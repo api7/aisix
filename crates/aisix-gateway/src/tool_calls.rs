@@ -203,9 +203,20 @@ pub fn client_tool_search_output_text(item: &Value) -> String {
 }
 
 /// The name a chat model calls a namespace member by: chat tools are one
-/// flat list, so the namespace is folded into the name.
+/// flat list, so the namespace is folded into the name. One past the 64
+/// characters a chat function name may have is cut to fit, ending in a digest
+/// of the whole name that keeps two cut names apart.
+/// <https://platform.openai.com/docs/api-reference/chat/create#chat_create-tools>
 pub fn responses_namespace_tool_name(namespace: &str, tool: &str) -> String {
-    format!("{namespace}__{tool}")
+    use sha2::Digest as _;
+    const MAX_CHARS: usize = 64;
+    let name = format!("{namespace}__{tool}");
+    if name.chars().count() <= MAX_CHARS {
+        return name;
+    }
+    let digest = hex::encode(&sha2::Sha256::digest(name.as_bytes())[..4]);
+    let head: String = name.chars().take(MAX_CHARS - digest.len() - 1).collect();
+    format!("{head}_{digest}")
 }
 
 fn is_deferred(tool: &Value) -> bool {

@@ -181,6 +181,19 @@ pub fn responses_request_to_chat(
                 .and_then(responses_tool_choice_to_chat)
             {
                 chat.extra.insert("tool_choice".to_string(), tc);
+                // Not every chat upstream takes a subset choice, and offering
+                // only the subset says the same to all of them.
+                if let Some((tools, mode)) =
+                    aisix_gateway::tool_calls::allowed_tools_only(&chat.extra)
+                {
+                    chat.extra.insert("tools".to_string(), tools);
+                    chat.extra.insert("tool_choice".to_string(), mode);
+                } else if let Some(mode) = chat.extra["tool_choice"]
+                    .pointer("/allowed_tools/mode")
+                    .cloned()
+                {
+                    chat.extra.insert("tool_choice".to_string(), mode);
+                }
             }
             // `parallel_tool_calls` is the same boolean in both APIs, and
             // travels under the same condition as `tool_choice`.
@@ -757,7 +770,8 @@ impl ChatContent {
 /// typed input parts) into chat-completions content.
 ///
 /// Part mapping, the OpenAI chat shape for each:
-///   * `input_text` / `output_text` / `text` → `{type:"text", text}`
+///   * `input_text` / `output_text` / `text` / `refusal` →
+///     `{type:"text", text}`
 ///   * `input_image` → `{type:"image_url", image_url:{url, detail?}}`, the
 ///     `image_url` passed through as given (an https URL or a `data:` URL)
 ///   * `input_file` → `{type:"file", file:{file_data?, filename?, file_id?}}`,
@@ -802,9 +816,15 @@ fn responses_content_to_chat(v: &Value, join: TextJoin, preserve_text_parts: boo
                         }
                     }
                     // `input_text` / `output_text` / `text`, and any other
-                    // part that carries a `text` member.
-                    _ => {
-                        if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    // part that carries a `text` member; an earlier
+                    // answer's refusal is what the assistant said.
+                    kind => {
+                        let member = if kind == Some("refusal") {
+                            "refusal"
+                        } else {
+                            "text"
+                        };
+                        if let Some(t) = part.get(member).and_then(Value::as_str) {
                             join.push(&mut text, t);
                             blocks.push(json!({"type": "text", "text": t}));
                         }
@@ -1226,9 +1246,19 @@ pub(crate) fn wrap_custom_tool_input(input: &str) -> String {
 /// or JSON without the parameter as a string — has its raw argument string
 /// forwarded instead. That is the text the caller's freeform tool was going
 /// to receive either way, and dropping it would lose the call's whole
-/// payload.
-fn unwrap_custom_tool_input(arguments: &str) -> String {
-    wrapped_custom_tool_input(arguments).unwrap_or_else(|| arguments.to_string())
+/// payload. One the answer was `truncated` in yields the input up to the cut,
+/// without the wrapper's opening around it.
+fn custom_tool_input(arguments: &str, truncated: bool) -> String {
+    let opened = || {
+        // A cut inside an escape sequence leaves up to eleven characters
+        // (`\ud83d\ude0`) that say nothing yet.
+        (0..12)
+            .filter_map(|cut| arguments.get(..arguments.len().checked_sub(cut)?))
+            .find_map(|whole| wrapped_custom_tool_input(&format!("{whole}\"}}")))
+    };
+    wrapped_custom_tool_input(arguments)
+        .or_else(|| truncated.then(opened).flatten())
+        .unwrap_or_else(|| arguments.to_string())
 }
 
 /// The freeform input inside `arguments`, when they are the wrapper object.
@@ -1402,7 +1432,8 @@ fn namespace_tool_map(
     for m in &members {
         let unique = declared[m.name.as_str()] == 1;
         if unique && !top_level.contains(m.name.as_str()) {
-            map.insert(m.name.clone(), m.clone());
+            // A name another member was offered under stays that member's.
+            map.entry(m.name.clone()).or_insert_with(|| m.clone());
         }
     }
     map
@@ -1431,9 +1462,8 @@ fn custom_tool_grammar_suffix(format: Option<&Value>) -> String {
 ///   * `"auto"` / `"none"` / `"required"` pass through
 ///   * `{type:"function", name}`, `{type:"custom", name}`,
 ///     `{type:"tool", name}` → `{type:"function", function:{name}}`
-///   * `{type:"allowed_tools", mode:"required"|"auto"}` → the bare mode;
-///     chat has no way to restrict the model to a subset of the tools it
-///     was given, so the subset itself is dropped
+///   * `{type:"allowed_tools", mode:"required"|"auto", tools}` → the chat
+///     `allowed_tools` choice over the functions among `tools`
 ///   * `{type:"any"}` → `"required"`
 ///   * a choice naming a hosted tool type, or anything else → `None`, so
 ///     the field stays off the wire
@@ -1448,11 +1478,21 @@ fn responses_tool_choice_to_chat(tc: &Value) -> Option<Value> {
             "any" => Some(Value::String("required".to_string())),
             "allowed_tools" => match o.get("mode").and_then(|v| v.as_str())? {
                 mode @ ("auto" | "required") => {
-                    tracing::debug!(
-                        %mode,
-                        "narrowing allowed_tools to its mode: the chat bridge cannot restrict the model to a subset of the tools"
-                    );
-                    Some(Value::String(mode.to_string()))
+                    let tools: Vec<Value> = o
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|tool| {
+                            let name = tool.get("name").and_then(Value::as_str)?;
+                            let name = qualified_tool_name(tool, name);
+                            Some(json!({"type": "function", "function": {"name": name}}))
+                        })
+                        .collect();
+                    Some(json!({
+                        "type": "allowed_tools",
+                        "allowed_tools": {"mode": mode, "tools": tools},
+                    }))
                 }
                 _ => None,
             },
@@ -1483,10 +1523,11 @@ pub fn chat_response_to_responses_json(
     envelope_key: Option<&EnvelopeKey>,
 ) -> Value {
     let (status, incomplete_reason) = responses_status(&resp.finish_reason);
-    let output = build_output_items(
+    let mut output = build_output_items(
         resp.message.reasoning_text().as_deref(),
         turn_envelope(&resp.message, provider_key, envelope_key).as_deref(),
         resp.message.text().as_deref(),
+        resp.message.extra.get("refusal").and_then(Value::as_str),
         resp.message
             .extra
             .get("annotations")
@@ -1496,7 +1537,12 @@ pub fn chat_response_to_responses_json(
             .get("tool_calls")
             .and_then(|v| v.as_array()),
         reply,
+        status != "completed",
     );
+    // What the answer was cut off in is its last item.
+    if let Some(item) = output.last_mut().filter(|_| status != "completed") {
+        item["status"] = "incomplete".into();
+    }
     response_resource(
         reply,
         ResponseState {
@@ -1722,7 +1768,7 @@ fn echo_text(text: Option<&Value>) -> Value {
 /// Map an internal finish reason to a Responses-API `status` plus optional
 /// `incomplete_details.reason`.
 fn responses_status(fr: &FinishReason) -> (&'static str, Option<&'static str>) {
-    match fr {
+    match fr.standard() {
         FinishReason::Length => ("incomplete", Some("max_output_tokens")),
         FinishReason::ContentFilter => ("incomplete", Some("content_filter")),
         _ => ("completed", None),
@@ -1734,11 +1780,11 @@ fn responses_status(fr: &FinishReason) -> (&'static str, Option<&'static str>) {
 /// human-readable reasoning a client is allowed to render (its `content`
 /// parts are the provider's own opaque/`reasoning_text` material, which a
 /// chat upstream does not give us).
-fn reasoning_item_json(item_id: &str, text: &str, envelope: Option<&str>) -> Value {
+fn reasoning_item_json(item_id: &str, text: &str, envelope: Option<&str>, status: &str) -> Value {
     let mut item = json!({
         "type": "reasoning",
         "id": item_id,
-        "status": "completed",
+        "status": status,
         "summary": if text.is_empty() {
             json!([])
         } else {
@@ -1756,6 +1802,7 @@ fn reasoning_item_json(item_id: &str, text: &str, envelope: Option<&str>) -> Val
 /// upstream put on the message is carried in the turn's envelope.
 const RENDERED_MESSAGE_FIELDS: &[&str] = &[
     "tool_calls",
+    "refusal",
     REASONING_CONTENT,
     "annotations",
     "images",
@@ -1800,14 +1847,33 @@ fn responses_annotation(annotation: &Value, base: u64, len: u64) -> Option<Value
     Some(Value::Object(citation))
 }
 
-/// A completed assistant `message` item carrying `text`.
-fn message_item_json(item_id: &str, text: &str, annotations: &[Value]) -> Value {
+/// What the one content part of a `message` item is.
+#[derive(Clone, Copy)]
+enum MessagePart<'a> {
+    /// The answer, with its annotations.
+    Text(&'a [Value]),
+    Refusal,
+}
+
+impl MessagePart<'_> {
+    fn rendered(self, text: &str) -> Value {
+        match self {
+            Self::Text(annotations) => {
+                json!({"type": "output_text", "text": text, "annotations": annotations})
+            }
+            Self::Refusal => json!({"type": "refusal", "refusal": text}),
+        }
+    }
+}
+
+/// An assistant `message` item whose one `part` holds `text`.
+fn message_item_json(item_id: &str, part: MessagePart<'_>, text: &str, status: &str) -> Value {
     json!({
         "type": "message",
         "id": item_id,
-        "status": "completed",
+        "status": status,
         "role": "assistant",
-        "content": [{"type": "output_text", "text": text, "annotations": annotations}],
+        "content": [part.rendered(text)],
     })
 }
 
@@ -1817,13 +1883,17 @@ fn message_item_json(item_id: &str, text: &str, annotations: &[Value]) -> Value 
 /// tool call — `custom_tool_call` for a call naming one of the request's
 /// `custom` tools, `function_call` for everything else (see
 /// [`ResponsesReplyContext`]).
+#[allow(clippy::too_many_arguments)]
 fn build_output_items(
     reasoning: Option<&str>,
     envelope: Option<&str>,
     text: Option<&str>,
+    refusal: Option<&str>,
     annotations: Option<&Vec<Value>>,
     tool_calls: Option<&Vec<Value>>,
     reply: &ResponsesReplyContext,
+    // The answer was cut off, so its last item is.
+    truncated: bool,
 ) -> Vec<Value> {
     let mut output: Vec<Value> = Vec::new();
     // Reasoning leads the output array, as it does on a native Responses
@@ -1835,6 +1905,7 @@ fn build_output_items(
             &format!("rs_{}", Uuid::new_v4().simple()),
             reasoning.unwrap_or_default(),
             envelope,
+            "completed",
         ));
     }
     if let Some(text) = text.filter(|s| !s.is_empty()) {
@@ -1846,12 +1917,22 @@ fn build_output_items(
             .collect();
         output.push(message_item_json(
             &format!("msg_{}", Uuid::new_v4().simple()),
+            MessagePart::Text(&annotations),
             text,
-            &annotations,
+            "completed",
+        ));
+    }
+    if let Some(refusal) = refusal.filter(|s| !s.is_empty()) {
+        output.push(message_item_json(
+            &format!("msg_{}", Uuid::new_v4().simple()),
+            MessagePart::Refusal,
+            refusal,
+            "completed",
         ));
     }
     if let Some(tool_calls) = tool_calls {
-        for tc in tool_calls {
+        for (i, tc) in tool_calls.iter().enumerate() {
+            let truncated = truncated && i + 1 == tool_calls.len();
             let call_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or_default();
             let name = tc
                 .get("function")
@@ -1878,7 +1959,7 @@ fn build_output_items(
                     call_id,
                     call.name,
                     call.namespace,
-                    &unwrap_custom_tool_input(arguments),
+                    &custom_tool_input(arguments, truncated),
                     "completed",
                 )
             } else {
@@ -2125,14 +2206,21 @@ impl ToolCallState {
         format!("{prefix}_{}", self.item_uuid)
     }
 
-    /// The completed output item for this call.
-    fn done_item(&self) -> Value {
+    /// The finished output item for this call: `completed`, or `incomplete`
+    /// when the answer was cut off in it.
+    fn done_item(&self, status: &str) -> Value {
         if self.tool_search {
-            tool_search_call_item(&self.item_id(), &self.call_id, Some(&self.arguments))
+            let mut item =
+                tool_search_call_item(&self.item_id(), &self.call_id, Some(&self.arguments));
+            if status == "incomplete" {
+                item["status"] = status.into();
+            }
+            item
         } else if self.custom {
-            self.item(&unwrap_custom_tool_input(&self.arguments), "completed")
+            let input = custom_tool_input(&self.arguments, status == "incomplete");
+            self.item(&input, status)
         } else {
-            self.item(&self.arguments, "completed")
+            self.item(&self.arguments, status)
         }
     }
 
@@ -2177,6 +2265,8 @@ pub struct ResponsesSseEncoder {
     next_output_index: u32,
     // Text message item.
     text_item_id: Option<String>,
+    /// The open message item carries a refusal, not answer text.
+    text_refusal: bool,
     text_output_index: u32,
     text_accum: String,
     /// Message items already closed, by their `output_index`.
@@ -2189,6 +2279,8 @@ pub struct ResponsesSseEncoder {
     /// Set once the per-item `*.done` events have been emitted, so
     /// `close_items` is idempotent across the finish chunk + `force_finish`.
     items_closed: bool,
+    /// The `output_index` of the item the answer was cut off in.
+    cut_item: Option<u32>,
     /// The reasoning item currently streaming, if any.
     reasoning_open: Option<ReasoningState>,
     /// Reasoning items already closed, kept so `response.completed` can
@@ -2264,12 +2356,14 @@ impl ResponsesSseEncoder {
             finished: false,
             next_output_index: 0,
             text_item_id: None,
+            text_refusal: false,
             text_output_index: 0,
             text_accum: String::new(),
             text_done: Vec::new(),
             text_done_chars: 0,
             annotations: Vec::new(),
             items_closed: false,
+            cut_item: None,
             reasoning_open: None,
             reasoning_done: Vec::new(),
             tool_calls: std::collections::BTreeMap::new(),
@@ -2340,7 +2434,8 @@ impl ResponsesSseEncoder {
             return Vec::new();
         };
         let envelope = self.take_envelope();
-        let item = reasoning_item_json(&r.item_id, &r.text, envelope.as_deref());
+        let status = self.item_status(r.output_index);
+        let item = reasoning_item_json(&r.item_id, &r.text, envelope.as_deref(), status);
         let output_index = r.output_index;
         self.reasoning_done.push(ReasoningState { envelope, ..r });
         vec![self.event(
@@ -2372,7 +2467,7 @@ impl ResponsesSseEncoder {
             "response.output_item.done",
             json!({
                 "output_index": output_index,
-                "item": reasoning_item_json(&item_id, "", Some(&envelope)),
+                "item": reasoning_item_json(&item_id, "", Some(&envelope), "completed"),
             }),
         );
         let anchor = self
@@ -2554,7 +2649,10 @@ impl ResponsesSseEncoder {
         let text = self
             .text_done
             .iter()
-            .filter_map(|(_, item)| item.pointer("/content/0/text")?.as_str())
+            .filter_map(|(_, item)| {
+                let part = item.pointer("/content/0")?;
+                part.get("text").or_else(|| part.get("refusal"))?.as_str()
+            })
             .chain([self.text_accum.as_str()])
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
@@ -2604,6 +2702,23 @@ impl ResponsesSseEncoder {
         )
     }
 
+    fn item_status(&self, output_index: u32) -> &'static str {
+        if self.cut_item == Some(output_index) {
+            "incomplete"
+        } else {
+            "completed"
+        }
+    }
+
+    /// What the open message item's part is.
+    fn message_part<'a>(&self, annotations: &'a [Value]) -> MessagePart<'a> {
+        if self.text_refusal {
+            MessagePart::Refusal
+        } else {
+            MessagePart::Text(annotations)
+        }
+    }
+
     /// Rebuild the completed `output` array from accumulated state.
     fn final_output_items(&self) -> Vec<Value> {
         let mut items: Vec<(u32, Value)> = Vec::new();
@@ -2615,18 +2730,29 @@ impl ResponsesSseEncoder {
         {
             items.push((
                 r.output_index,
-                reasoning_item_json(&r.item_id, &r.text, r.envelope.as_deref()),
+                reasoning_item_json(
+                    &r.item_id,
+                    &r.text,
+                    r.envelope.as_deref(),
+                    self.item_status(r.output_index),
+                ),
             ));
         }
         items.extend(self.text_done.iter().cloned());
         if let Some(id) = &self.text_item_id {
             items.push((
                 self.text_output_index,
-                message_item_json(id, &self.text_accum, &[]),
+                message_item_json(
+                    id,
+                    self.message_part(&[]),
+                    &self.text_accum,
+                    self.item_status(self.text_output_index),
+                ),
             ));
         }
         for tc in self.tool_calls.values() {
-            items.push((tc.output_index, tc.done_item()));
+            let item = tc.done_item(self.item_status(tc.output_index));
+            items.push((tc.output_index, item));
         }
         // The late carrier was announced last but went out ahead of the
         // items still open at the close; a client replaying this output must
@@ -2636,7 +2762,7 @@ impl ResponsesSseEncoder {
         if let Some((item_id, envelope, anchor)) = &self.late_carrier {
             keyed.push((
                 (anchor.unwrap_or(u32::MAX), 0),
-                reasoning_item_json(item_id, "", Some(envelope)),
+                reasoning_item_json(item_id, "", Some(envelope), "completed"),
             ));
         }
         keyed.sort_by_key(|(key, _)| *key);
@@ -2675,6 +2801,12 @@ impl ResponsesSseEncoder {
             .content
             .as_deref()
             .is_some_and(|s| !s.is_empty());
+        let refusal = chunk
+            .delta
+            .extra
+            .get("refusal")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
         let has_tools = chunk
             .delta
             .tool_calls
@@ -2689,7 +2821,9 @@ impl ResponsesSseEncoder {
 
         let mut events = Vec::new();
 
-        if !self.sent_created && (has_content || has_tools || has_reasoning || has_finish) {
+        if !self.sent_created
+            && (has_content || refusal.is_some() || has_tools || has_reasoning || has_finish)
+        {
             self.sent_created = true;
             events.extend(self.opening_events());
         }
@@ -2767,13 +2901,19 @@ impl ResponsesSseEncoder {
 
         // The first content or tool-call delta after a reasoning run ends it,
         // so the item that follows opens at the next `output_index`.
-        if has_content || has_tools {
+        if has_content || refusal.is_some() || has_tools {
             events.extend(self.close_reasoning());
         }
 
         // ── Text content ──
-        if has_content {
-            let delta = chunk.delta.content.clone().unwrap_or_default();
+        let content = chunk.delta.content.as_deref().filter(|s| !s.is_empty());
+        for (delta, is_refusal) in [(content, false), (refusal, true)] {
+            let Some(delta) = delta else { continue };
+            // A refusal is a message item of its own.
+            if self.text_refusal != is_refusal {
+                events.extend(self.close_text());
+                self.text_refusal = is_refusal;
+            }
             if self.text_item_id.is_none() {
                 let item_id = format!("msg_{}", Uuid::new_v4().simple());
                 let output_index = self.next_output_index;
@@ -2793,15 +2933,19 @@ impl ResponsesSseEncoder {
                         "item_id": item_id,
                         "output_index": output_index,
                         "content_index": 0,
-                        "part": {"type": "output_text", "text": "", "annotations": []},
+                        "part": self.message_part(&[]).rendered(""),
                     }),
                 ));
             }
             let item_id = self.text_item_id.clone().unwrap_or_default();
             let output_index = self.text_output_index;
-            self.text_accum.push_str(&delta);
+            self.text_accum.push_str(delta);
             events.push(self.event(
-                "response.output_text.delta",
+                if is_refusal {
+                    "response.refusal.delta"
+                } else {
+                    "response.output_text.delta"
+                },
                 json!({
                     "item_id": item_id,
                     "output_index": output_index,
@@ -2909,11 +3053,17 @@ impl ResponsesSseEncoder {
 
         // ── Finish ──
         if let Some(fr) = chunk.finish_reason.as_ref() {
+            let (status, reason) = responses_status(fr);
+            if status != "completed" {
+                let open = self.reasoning_open.iter().map(|r| r.output_index);
+                let text = self.text_item_id.iter().map(|_| self.text_output_index);
+                let calls = self.tool_calls.values().map(|tc| tc.output_index);
+                self.cut_item = open.chain(text).chain(calls).max();
+            }
             events.extend(self.close_items());
             // Hold response.completed until the trailing usage-only frame or
             // the end of the stream: usage reported up to here is
             // provisional (vLLM's running counts carry no cache hit).
-            let (status, reason) = responses_status(fr);
             self.pending_status = Some(status);
             self.pending_reason = reason;
         }
@@ -2962,7 +3112,7 @@ impl ResponsesSseEncoder {
                 "response.output_item.done",
                 json!({
                     "output_index": output_index,
-                    "item": reasoning_item_json(&item_id, &text, None),
+                    "item": reasoning_item_json(&item_id, &text, None, self.item_status(output_index)),
                 }),
             ));
         }
@@ -3010,17 +3160,22 @@ impl ResponsesSseEncoder {
                 )
             })
             .collect();
-        let item = message_item_json(&item_id, &text, &annotations);
+        let status = self.item_status(output_index);
+        let item = message_item_json(&item_id, self.message_part(&annotations), &text, status);
+        let mut done = json!({
+            "item_id": item_id,
+            "output_index": output_index,
+            "content_index": 0,
+        });
+        let event_type = if self.text_refusal {
+            done["refusal"] = text.into();
+            "response.refusal.done"
+        } else {
+            done["text"] = text.into();
+            "response.output_text.done"
+        };
         events.extend([
-            self.event(
-                "response.output_text.done",
-                json!({
-                    "item_id": item_id,
-                    "output_index": output_index,
-                    "content_index": 0,
-                    "text": text,
-                }),
-            ),
+            self.event(event_type, done),
             self.event(
                 "response.content_part.done",
                 json!({
@@ -3069,7 +3224,7 @@ impl ResponsesSseEncoder {
                     s.output_index,
                     s.custom,
                     s.tool_search,
-                    s.done_item(),
+                    s.done_item(self.item_status(s.output_index)),
                 )
             };
             if tool_search {
@@ -3079,7 +3234,7 @@ impl ResponsesSseEncoder {
                 // The buffered fragments become exactly one delta carrying
                 // the unwrapped input, then the done event — a custom tool
                 // never emits `response.function_call_arguments.*`.
-                let input = unwrap_custom_tool_input(&arguments);
+                let input = custom_tool_input(&arguments, self.cut_item == Some(output_index));
                 events.push(self.event(
                     "response.custom_tool_call_input.delta",
                     json!({
@@ -3192,6 +3347,8 @@ pub struct ResponsesStreamCompletion {
     /// mints for the client. The minted one is a gateway value and would be
     /// useless in the provider's console (AISIX-Cloud#1289).
     pub provider_request_id: String,
+    /// The model the upstream reported answering with.
+    pub provider_model_version: String,
     /// The last tier the upstream reported, in any protocol's vocabulary.
     pub service_tier: Option<String>,
     /// Attempt-scoped time to the upstream's first generated chunk.
@@ -3224,6 +3381,9 @@ pub struct ResponsesStreamCompletion {
     /// wants full content (bounded to the capture cap). Empty otherwise.
     /// Read by the on_complete telemetry closure; never reaches the CP sink.
     pub response_text: String,
+    /// `response_text` is still withheld from the client, unmasked: a client
+    /// that leaves now has received none of it.
+    response_text_held: bool,
     /// Set under a window hold, whose `response_text` is what went out plus
     /// the held text masked: a refused stream still reports it.
     pub capture_refused: bool,
@@ -3309,6 +3469,22 @@ impl<F: FnOnce(ResponsesStreamCompletion)> CompleteOnDrop<F> {
 impl<F: FnOnce(ResponsesStreamCompletion)> Drop for CompleteOnDrop<F> {
     fn drop(&mut self) {
         if let Some((f, mut comp)) = self.slot.take() {
+            if comp.response_text_held {
+                comp.response_text.clear();
+            }
+            // The client left before anything reached it: no completion
+            // crossed the wire (#419 parity).
+            if !comp.reached_end
+                && comp.downstream_latency_ms == 0
+                && !comp.guardrail_blocked
+                && comp.failure.is_none()
+            {
+                comp.completion_tokens = 0;
+                comp.usage_reported.completion = false;
+                comp.reasoning_tokens = 0;
+                comp.upstream_total_tokens = None;
+                comp.est_output_text.clear();
+            }
             // Token-estimation fallback (AISIX-Cloud#1074): fill the
             // counters the upstream never reported from the request +
             // the accumulated output text.
@@ -3385,7 +3561,7 @@ pub fn build_responses_bridge_stream(
     // Masks the content capture's held text; records nothing on the request.
     let capture_chain = output_guardrail
         .as_ref()
-        .filter(|_| windowed && content_cap.is_some())
+        .filter(|_| content_cap.is_some())
         .map(|chain| chain.without_audit());
     let stream = async_stream::stream! {
         let mut guard = CompleteOnDrop {
@@ -3436,6 +3612,21 @@ pub fn build_responses_bridge_stream(
         // events went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
+        // A whole-response hold that stops on a refusal or an upstream error
+        // exports what it held as the chain's local rules mask it. Text a
+        // member outside the gateway masks may not have been to it yet, so it
+        // stays out.
+        macro_rules! mask_held_capture {
+            () => {
+                if let (true, Some(chain)) = (guard.comp().response_text_held, capture_chain.as_ref()) {
+                    if !chain.masks_output_remotely() {
+                        let comp = guard.comp();
+                        crate::redact::redact_captured_output(chain, &mut comp.response_text);
+                        comp.response_text_held = false;
+                    }
+                }
+            };
+        }
         'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
@@ -3455,6 +3646,9 @@ pub fn build_responses_bridge_stream(
                             comp.provider_request_id =
                                 crate::usage_attr::sanitize_provider_response_id(&chunk.id);
                         }
+                        if !chunk.model.is_empty() {
+                            comp.provider_model_version.clone_from(&chunk.model);
+                        }
                         if let Some(tier) = &chunk.service_tier {
                             comp.service_tier = Some(tier.as_str().to_owned());
                         }
@@ -3467,12 +3661,9 @@ pub fn build_responses_bridge_stream(
                         // buffer without limit. Only when an exporter wants
                         // full content — mirrors chat.rs's stream capture.
                         // Under a window the capture reads what goes out.
-                        if let (Some(cap), Some(text), false) =
-                            (content_cap, chunk.delta.content.as_deref(), windowed)
-                        {
-                            if comp.response_text.len() < cap as usize {
-                                comp.response_text.push_str(text);
-                            }
+                        if let (Some(cap), false) = (content_cap, windowed) {
+                            crate::chunk_window::push_captured(&mut comp.response_text, &chunk, cap as usize);
+                            comp.response_text_held = buffering;
                         }
                         // Token-estimation accumulator (AISIX-Cloud#1074):
                         // all generated output, always on (whether the
@@ -3481,6 +3672,9 @@ pub fn build_responses_bridge_stream(
                         {
                             use crate::token_estimate::push_capped;
                             if let Some(text) = chunk.delta.content.as_deref() {
+                                push_capped(&mut comp.est_output_text, text);
+                            }
+                            if let Some(text) = chunk.delta.extra.get("refusal").and_then(Value::as_str) {
                                 push_capped(&mut comp.est_output_text, text);
                             }
                             if let Some(text) = chunk.delta.reasoning_content.as_deref() {
@@ -3661,6 +3855,7 @@ pub fn build_responses_bridge_stream(
                         // held unscanned and unmasked, then stream the rest.
                         buffering = false;
                         released = true;
+                        guard.comp().response_text_held = false;
                         if let Some(chain) = output_guardrail.as_ref() {
                             crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                         }
@@ -3678,6 +3873,7 @@ pub fn build_responses_bridge_stream(
                 Err(e) => {
                     let message = e.stream_frame_message();
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
+                    mask_held_capture!();
                     if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
                         w.held_rewrites(&mut held_chunks);
                         crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
@@ -3697,6 +3893,11 @@ pub fn build_responses_bridge_stream(
             }
         }
         crate::attribution::note_upstream_stream_ended();
+        // The answer is over; what trails it is read off so the connection
+        // goes back to the pool.
+        if encoder.is_finished() {
+            aisix_gateway::read_out(upstream);
+        }
 
         // Window hold, end of stream: each member scans what it has not,
         // the segment pass masks the held chunks as the hold-back release
@@ -3882,6 +4083,7 @@ pub fn build_responses_bridge_stream(
             if buffering && held_content.exceeds(max_buffer_bytes) {
                 if on_exceeded_fail_open {
                     released = true;
+                    guard.comp().response_text_held = false;
                     if let Some(chain) = output_guardrail.as_ref() {
                         crate::guardrail_stream::release_output_buffer_unscanned(chain.as_ref());
                     }
@@ -3925,6 +4127,7 @@ pub fn build_responses_bridge_stream(
                 guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
+            mask_held_capture!();
             yield Ok(guardrail_failure_frames(
                 &mut encoder,
                 sent_downstream,
@@ -4037,6 +4240,7 @@ pub fn build_responses_bridge_stream(
                 "guardrail blocked streaming /v1/responses (cross-provider) response",
             );
             guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+            mask_held_capture!();
             // On the live-forward path the terminal event is already on
             // the wire; the error frame is all that can follow it.
             let terminal_sent = !buffering && encoder.is_finished();
@@ -4049,6 +4253,7 @@ pub fn build_responses_bridge_stream(
             ));
             return;
         }
+        guard.comp().response_text_held = false;
         if seg_rewrote {
             held = vec![bytes::Bytes::from(joined)];
         }
@@ -4065,10 +4270,12 @@ pub fn build_responses_bridge_stream(
                 // The wire bytes were masked — mask the content-capture
                 // accumulator too, or the exported content would carry
                 // PII the client never saw (#932 × AISIX-Cloud#947).
-                crate::redact::redact_captured_output(
-                    chain.as_ref(),
-                    &mut guard.comp().response_text,
-                );
+                if let Some(chain) = capture_chain.as_ref() {
+                    crate::redact::redact_captured_output(
+                        chain,
+                        &mut guard.comp().response_text,
+                    );
+                }
                 crate::redact::merge_counts(
                     &mut guard.comp().redacted_entity_counts,
                     counts,

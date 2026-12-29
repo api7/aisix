@@ -2025,17 +2025,22 @@ pub(crate) fn note_upstream_first_frame() {
 }
 
 /// The duration of the attempt that began at `started` and has just been
-/// answered: up to [`note_upstream_wait_end`] when its handler marked it, so
+/// answered: up to [`note_upstream_wait_end`], or [`note_upstream_stream_ended`]
+/// for a stream held whole, when its handler marked it, so
 /// the output guardrails it ran after the answer stay out.
 pub(crate) fn answered_attempt_ms(started: Instant) -> u32 {
     let waited = CURRENT
         .try_with(|a| {
             let clock = &a.lock().upstream_clock;
-            clock.open.is_none().then_some(clock.winner)?
+            let read = clock.stream_ended;
+            read.map(|ended| ended.saturating_duration_since(started))
+                .or_else(|| {
+                    let (_, waited) = clock.winner.filter(|_| clock.open.is_none())?;
+                    Some(waited)
+                })
         })
         .ok()
-        .flatten()
-        .map(|(_, waited)| waited);
+        .flatten();
     crate::attempt::measured_ms(waited.unwrap_or_else(|| started.elapsed()))
 }
 

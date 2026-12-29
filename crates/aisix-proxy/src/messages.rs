@@ -3145,6 +3145,10 @@ fn build_anthropic_sse_stream(
                 ) {
                     if let Some(w) = window.as_mut() {
                         w.held_rewrites(&mut held_chunks);
+                    } else if chain.masks_output_remotely() {
+                        // Held whole, the text has not been to the member
+                        // that masks it, so it stays out of the capture.
+                        held_chunks.clear();
                     }
                     crate::chunk_window::capture_held(
                         &mut guard.comp().response_text,
@@ -3425,6 +3429,11 @@ fn build_anthropic_sse_stream(
             }
         }
         crate::attribution::note_upstream_stream_ended();
+        // The answer is over; what trails it is read off so the connection
+        // goes back to the pool.
+        if encoder.is_finished() {
+            aisix_gateway::read_out(upstream);
+        }
         // Hold-back overflow under a fail-closed policy: content that could
         // not be fully held to scan must not be released.
         if let (true, Some((max_hold, _))) = (overflowed, hold_policy) {
@@ -5238,11 +5247,15 @@ where
         macro_rules! mask_held_capture {
             () => {
                 if let (true, None, Some(c)) = (hold.is_some(), window.as_ref(), capture_chain.as_ref()) {
-                    let mut text = crate::redact::anthropic_sse_text(&held);
-                    crate::redact::redact_captured_output(c, &mut text);
                     guard.usage().response_text.clear();
                     guard.usage().response_text_held = false;
-                    capture_text(guard.usage(), content_cap, &text);
+                    // Text a member outside the gateway masks has not been
+                    // to it yet, so it stays out of the capture.
+                    if !c.masks_output_remotely() {
+                        let mut text = crate::redact::anthropic_sse_text(&held);
+                        crate::redact::redact_captured_output(c, &mut text);
+                        capture_text(guard.usage(), content_cap, &text);
+                    }
                 }
             };
         }

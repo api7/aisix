@@ -251,6 +251,17 @@ impl GuardrailChain {
         }
     }
 
+    /// Whether an enforced member masks response text by asking a script or a
+    /// service, which the chain's local [`Guardrail::redact_output_text`]
+    /// does not reproduce.
+    pub fn masks_output_remotely(&self) -> bool {
+        self.members.iter().any(|m| {
+            m.applies(false)
+                && m.guardrail.moderates_segments()
+                && m.guardrail.stream_output_policy().holds_back()
+        })
+    }
+
     /// The similarity scores recorded on this request so far
     /// (AISIX-Cloud#1467). Empty when no scoring guardrail ran or when the
     /// chain carries no log. Non-destructive — see
@@ -1550,6 +1561,16 @@ impl Guardrail for GuardrailChain {
             self.members.iter().filter(|m| m.guardrail.redacts_output()),
             false,
             self.audit.as_deref(),
+        )
+    }
+
+    /// The text was masked, and its hits recorded, where it first appeared.
+    fn redact_output_echo(&self, text: &str) -> Option<Redaction> {
+        fold_redactions(
+            text,
+            self.members.iter().filter(|m| m.guardrail.redacts_output()),
+            false,
+            None,
         )
     }
 }

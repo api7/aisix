@@ -681,6 +681,22 @@ pub enum FinishReason {
     Other(String),
 }
 
+impl FinishReason {
+    /// The standard reason a vendor's own name for one stands for, for an
+    /// ingress whose protocol has a closed set of them.
+    pub fn standard(&self) -> &FinishReason {
+        match self {
+            // Mistral's `model_length`; Zhipu's other two.
+            Self::Other(name) => match name.as_str() {
+                "model_length" | "model_context_window_exceeded" => &Self::Length,
+                "sensitive" => &Self::ContentFilter,
+                _ => self,
+            },
+            _ => self,
+        }
+    }
+}
+
 /// Token usage stats from one upstream chat completion. The four
 /// fine-grained counters that follow `total_tokens` carry the
 /// provider-specific cache / reasoning detail used by cp-api's cost

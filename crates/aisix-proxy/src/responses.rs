@@ -200,6 +200,8 @@ struct ResponseUsage {
     /// upstream's own id on the #825 cross-provider path. Empty when the
     /// upstream returned no id (AISIX-Cloud#1289).
     provider_request_id: String,
+    /// The model the upstream reported answering with.
+    provider_model_version: String,
     /// The tier the upstream reported serving on: the Response object's
     /// `service_tier`, or the bridged upstream's on the #825 path.
     service_tier: Option<String>,
@@ -1636,6 +1638,26 @@ async fn responses_to_target(
         // fail_open`: what was held goes out unscanned, ahead of the rest of
         // the response on the live-forward path below, with no output scan.
         let mut fail_open_prefix: Option<Vec<u8>> = None;
+        // The held response is all there is: its record, before the output
+        // guardrails run, so a refused one keeps its usage and first-frame
+        // latency.
+        macro_rules! held_usage {
+            ($buf:expr) => {{
+                crate::attribution::note_upstream_stream_ended();
+                let rate = || {
+                    crate::token_estimate::RateCommit::new(
+                        &state.limiter,
+                        [reservation.as_ref(), member_reservation.as_ref()],
+                        responses_committed_tokens,
+                    )
+                };
+                let mut usage =
+                    held_stream_usage($buf, &upstream_model, &body_bytes, rate, attempt_started)
+                        .await;
+                usage.upstream_ttft_ms = upstream_ttft_ms;
+                usage
+            }};
+        }
         if hold_back {
             // Hold the whole SSE response back to scan it, but cap what is
             // held so a huge (or malicious) upstream response can't OOM the
@@ -1772,6 +1794,14 @@ async fn responses_to_target(
                     "streaming /v1/responses output exceeded buffer cap; failing closed",
                 );
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain);
+                // What arrived was generated and billed.
+                let usage = held_usage!(&buf);
+                crate::quota::commit_answered_attempt(
+                    reservation,
+                    member_reservation,
+                    response_usage_charge(&usage),
+                )
+                .await;
                 // At least one upstream frame may already have arrived.
                 // Return the refusal as a terminal dispatch envelope so
                 // that measured TTFT is emitted exactly once even though
@@ -1785,10 +1815,7 @@ async fn responses_to_target(
                 return Ok(ResponseDispatchSuccess {
                     response: block.into_response(),
                     provider: provider_label,
-                    usage: Some(ResponseUsage {
-                        upstream_ttft_ms,
-                        ..Default::default()
-                    }),
+                    usage: Some(usage),
                     model_id: model_id.to_string(),
                     provider_key_id: provider_key_id.clone(),
                     upstream_model: upstream_model.clone(),
@@ -1847,6 +1874,13 @@ async fn responses_to_target(
             // was empty to begin with is an empty upstream response and
             // is left alone.
             if buf.is_empty() && seal.cut_anything() {
+                let usage = held_usage!(&buf);
+                crate::quota::commit_answered_attempt(
+                    reservation,
+                    member_reservation,
+                    response_usage_charge(&usage),
+                )
+                .await;
                 let block = crate::error::guardrail_block_error(
                     "response",
                     None,
@@ -1856,10 +1890,7 @@ async fn responses_to_target(
                 return Ok(ResponseDispatchSuccess {
                     response: block.into_response(),
                     provider: provider_label,
-                    usage: Some(ResponseUsage {
-                        upstream_ttft_ms,
-                        ..Default::default()
-                    }),
+                    usage: Some(usage),
                     model_id: model_id.to_string(),
                     provider_key_id: provider_key_id.clone(),
                     upstream_model: upstream_model.clone(),
@@ -1877,48 +1908,9 @@ async fn responses_to_target(
                     output_monitor_hits: Vec::new(),
                 });
             }
-            // #808: the whole SSE response is buffered here, so parse its
-            // terminal event for usage and let the handler emit (the body is
-            // a single complete chunk now, not a live stream). Do this before
-            // the guardrail verdict so a billed-then-blocked response keeps
-            // both its token usage and its first-frame latency.
-            //
-            // Token-estimation fallback (AISIX-Cloud#1074): a buffered
-            // stream with zero/missing usage fills the counters locally —
-            // telemetry only, the buffered bytes forward untouched.
-            let mut usage = responses_sse_usage(&buf).unwrap_or_default();
-            usage.upstream_ttft_ms = upstream_ttft_ms;
-            // The usage gate is independent of the id: a stream whose
-            // terminal frame reported no usage still names the upstream
-            // call it was (AISIX-Cloud#1289).
-            if usage.provider_request_id.is_empty() {
-                usage.provider_request_id = responses_sse_provider_request_id(&buf);
-            }
-            if usage.has_missing_count() {
-                let est = crate::token_estimate::Estimator::new(
-                    &upstream_model,
-                    crate::headroom::final_prompt(|| {
-                        crate::token_estimate::PromptInput::ResponsesWire(body_bytes.clone())
-                    }),
-                );
-                let filled = crate::token_estimate::fill_missing_recorded(
-                    est,
-                    usage.usage_stats(),
-                    Some(responses_sse_estimate_text(&buf)),
-                    || {
-                        crate::token_estimate::RateCommit::new(
-                            &state.limiter,
-                            [reservation.as_ref(), member_reservation.as_ref()],
-                            responses_committed_tokens,
-                        )
-                    },
-                    Some(attempt_started),
-                )
-                .await;
-                if filled.estimated {
-                    usage.apply_estimate(&filled);
-                    buf = estimated_usage_into_sse(&buf, &filled);
-                }
+            let usage = held_usage!(&buf);
+            if usage.usage_estimated {
+                buf = estimated_usage_into_sse(&buf, &usage.filled());
             }
             crate::quota::commit_answered_attempt(
                 reservation,
@@ -2839,6 +2831,7 @@ async fn responses_cross_provider_to_target(
                     upstream_ttft_ms: comp.upstream_ttft_ms,
                     downstream_latency_ms: comp.downstream_latency_ms,
                     provider_request_id: comp.provider_request_id,
+                    provider_model_version: comp.provider_model_version,
                     service_tier: comp.service_tier,
                     failure: comp.failure.clone(),
                 };
@@ -2997,6 +2990,7 @@ async fn responses_cross_provider_to_target(
             // below — that one is minted here and means nothing to the
             // provider (AISIX-Cloud#1289).
             provider_request_id: crate::usage_attr::sanitize_provider_response_id(&resp.id),
+            provider_model_version: resp.model.clone(),
             service_tier: resp.service_tier.as_ref().map(|t| t.as_str().to_owned()),
             failure: None,
         };
@@ -3186,6 +3180,45 @@ pub(crate) fn captured_request(body: &Value) -> String {
     serde_json::to_string(stripped.as_ref().unwrap_or(body)).unwrap_or_default()
 }
 
+/// The usage record of a held-back stream, read off what of it is in `buf`:
+/// a count its terminal event left out, or that never came, is estimated
+/// from `request` and the text that did.
+async fn held_stream_usage(
+    buf: &[u8],
+    upstream_model: &str,
+    request: &bytes::Bytes,
+    rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
+    attempt_started: Instant,
+) -> ResponseUsage {
+    let mut usage = responses_sse_usage(buf).unwrap_or_default();
+    // The usage gate is independent of the id: a stream whose terminal frame
+    // reported no usage still names the upstream call it was
+    // (AISIX-Cloud#1289).
+    if usage.provider_request_id.is_empty() {
+        usage.provider_request_id = responses_sse_provider_request_id(buf);
+    }
+    if usage.has_missing_count() {
+        let est = crate::token_estimate::Estimator::new(
+            upstream_model,
+            crate::headroom::final_prompt(|| {
+                crate::token_estimate::PromptInput::ResponsesWire(request.clone())
+            }),
+        );
+        let filled = crate::token_estimate::fill_missing_recorded(
+            est,
+            usage.usage_stats(),
+            Some(responses_sse_estimate_text(buf)),
+            rate,
+            Some(attempt_started),
+        )
+        .await;
+        if filled.estimated {
+            usage.apply_estimate(&filled);
+        }
+    }
+    usage
+}
+
 /// Pull the usage counters out of a Responses-API response object. `None`
 /// when it carries no `usage` object; otherwise each count is taken as
 /// reported, and `usage_reported` says which ones the upstream left out, for
@@ -3249,6 +3282,7 @@ fn extract_response_usage(body: &Value) -> Option<ResponseUsage> {
         // id it saw on an earlier frame across this replacement, so an
         // upstream that only stamps it on `response.created` still records.
         provider_request_id: crate::usage_attr::provider_response_id(body),
+        provider_model_version: response_model(body),
         service_tier: response_service_tier(body),
         failure: None,
     })
@@ -3258,11 +3292,18 @@ fn extract_response_usage(body: &Value) -> Option<ResponseUsage> {
 /// so it reports the counts its usage record carries: the counts the
 /// upstream reported stand, the ones it left out are filled, and the total
 /// is recomputed as input + output, since one reported beside a missing
-/// count does not add up once that count is filled.
+/// count does not add up once that count is filled. An answer that failed or
+/// has not finished owes no usage, so it keeps what the upstream sent.
 fn estimated_usage_into_response(response: &mut Value, filled: &crate::token_estimate::Filled) {
     let Some(response) = response.as_object_mut() else {
         return;
     };
+    if matches!(
+        response.get("status").and_then(Value::as_str),
+        Some("failed" | "cancelled" | "queued" | "in_progress")
+    ) {
+        return;
+    }
     let usage = response
         .entry("usage")
         .or_insert_with(|| Value::Object(Default::default()));
@@ -3294,6 +3335,15 @@ fn estimated_usage_into_sse(buf: &[u8], filled: &crate::token_estimate::Filled) 
         estimated_usage_into_response(event.get_mut("response")?, filled);
         serde_json::to_vec(&event).ok()
     })
+}
+
+/// The model a Response object says answered; empty when it does not say.
+fn response_model(response: &Value) -> String {
+    response
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// A Response object's top-level `service_tier` — the tier the upstream
@@ -3432,6 +3482,9 @@ async fn read_response_answer(
     // (AISIX-Cloud#1289).
     if u.provider_request_id.is_empty() {
         u.provider_request_id = crate::usage_attr::provider_response_id(answer);
+    }
+    if u.provider_model_version.is_empty() {
+        u.provider_model_version = response_model(answer);
     }
     if u.service_tier.is_none() {
         u.service_tier = response_service_tier(answer);
@@ -3605,6 +3658,7 @@ fn responses_sse_usage(bytes: &[u8]) -> Option<ResponseUsage> {
     let mut usage: Option<ResponseUsage> = None;
     let mut failure = None;
     let mut tier = None;
+    let mut model = String::new();
     // Per frame, like the scan and the redaction pass (#1100): a terminal
     // event written over several `data:` lines parses only once they are
     // joined, and reading one line at a time would bill it from the token
@@ -3621,6 +3675,13 @@ fn responses_sse_usage(bytes: &[u8]) -> Option<ResponseUsage> {
             if let Some(t) = terminal_response_service_tier(&json) {
                 tier = Some(t);
             }
+            if let Some(m) = json
+                .get("response")
+                .map(response_model)
+                .filter(|m| !m.is_empty())
+            {
+                model = m;
+            }
             if let Some(err) = responses_in_band_error(&json) {
                 crate::attempt::StreamFailure::record(&mut failure, &err);
             }
@@ -3633,6 +3694,11 @@ fn responses_sse_usage(bytes: &[u8]) -> Option<ResponseUsage> {
     }
     if tier.is_some() {
         usage.get_or_insert_with(Default::default).service_tier = tier;
+    }
+    if !model.is_empty() {
+        usage
+            .get_or_insert_with(Default::default)
+            .provider_model_version = model;
     }
     usage
 }
@@ -3675,18 +3741,27 @@ fn fold_responses_event(acc: &mut Option<ResponseUsage>, json: &Value) {
         acc.get_or_insert_with(Default::default).provider_request_id =
             crate::usage_attr::sanitize_provider_response_id(id);
     }
+    if let Some(model) = json
+        .get("response")
+        .map(response_model)
+        .filter(|m| !m.is_empty())
+    {
+        acc.get_or_insert_with(Default::default)
+            .provider_model_version = model;
+    }
     if let Some(u) = parse_responses_terminal_usage(json) {
         // The terminal frame replaces the token counters; carry
         // the latency figures and the id observed before it
         // across — an upstream that stamps the id only on
         // `response.created` would otherwise lose it here.
-        let (ttft, down, prev_id, prev_failure) = acc
+        let (ttft, down, prev_id, prev_model, prev_failure) = acc
             .as_ref()
             .map(|a| {
                 (
                     a.upstream_ttft_ms,
                     a.downstream_latency_ms,
                     a.provider_request_id.clone(),
+                    a.provider_model_version.clone(),
                     a.failure.clone(),
                 )
             })
@@ -3696,10 +3771,16 @@ fn fold_responses_event(acc: &mut Option<ResponseUsage>, json: &Value) {
         } else {
             u.provider_request_id.clone()
         };
+        let provider_model_version = if u.provider_model_version.is_empty() {
+            prev_model
+        } else {
+            u.provider_model_version.clone()
+        };
         *acc = Some(ResponseUsage {
             upstream_ttft_ms: ttft,
             downstream_latency_ms: down,
             provider_request_id,
+            provider_model_version,
             failure: prev_failure,
             ..u
         });
@@ -4632,13 +4713,8 @@ impl VerbatimWindow {
                     "guardrail blocked streaming /v1/responses response",
                 );
                 // What the capture reads of the held text.
-                let (_, mut text) = self.hold.finish(&held, &|_| None);
-                if let Some(c) = self.capture_chain.as_ref() {
-                    crate::redact::redact_captured_output(c, &mut text);
-                    if let (_, Some(capture)) = guard.parts() {
-                        capture.push_held(&text);
-                    }
-                }
+                let (_, text) = self.hold.finish(&held, &|_| None);
+                self.push_held(guard, text);
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) =
@@ -4666,20 +4742,30 @@ impl VerbatimWindow {
         None
     }
 
-    /// The held text, masked by the chain's local rules, into the content
-    /// capture of a stream that stops on a refusal or an upstream error.
+    /// Text that never goes out, into the accumulator a stream that stops
+    /// here is estimated and exported from: the upstream generated it, and an
+    /// export, if there is one, gets it masked by the chain's local rules.
+    fn push_held<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
+        &self,
+        guard: &mut ResponsesUsageGuard<F>,
+        mut text: String,
+    ) {
+        if let Some(chain) = self.capture_chain.as_ref() {
+            crate::redact::redact_captured_output(chain, &mut text);
+        }
+        if let (_, Some(capture)) = guard.parts() {
+            capture.push_held(&text);
+        }
+    }
+
+    /// [`Self::push_held`] of the text a stream that stops on a refusal or an
+    /// upstream error still holds.
     fn capture_held<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
         &mut self,
         guard: &mut ResponsesUsageGuard<F>,
     ) {
-        let Some(chain) = self.capture_chain.as_ref() else {
-            return;
-        };
-        let mut text = self.hold.held_text();
-        crate::redact::redact_captured_output(chain, &mut text);
-        if let (_, Some(capture)) = guard.parts() {
-            capture.push_held(&text);
-        }
+        let text = self.hold.held_text();
+        self.push_held(guard, text);
     }
 
     /// Record the refusal and render the frames that end the stream on it:
@@ -5523,9 +5609,8 @@ fn apply_passthrough_headers(
 /// Other fields left at `UsageEvent::default()`:
 ///   - cache_creation_tokens / cache_read_tokens — populated only on the
 ///     #825 cross-provider bridge path (Anthropic backends); 0 otherwise
-///   - provider_model_version — not yet plumbed for non-chat handlers
-///     (follow-up). `finish_reason` is derived from the client-facing
-///     result at the emission chokepoint (`usage_attr::emit_usage`).
+///   - finish_reason — derived from the client-facing result at the
+///     emission chokepoint (`usage_attr::emit_usage`)
 ///   - cache_status / cache_hit_* / ttft_ms — no caching/streaming
 ///     surface on Responses API non-streaming
 ///   - served_by_model / routing_* — Responses doesn't run routing
@@ -5613,6 +5698,7 @@ fn emit_usage_event(
         downstream_latency_ms: usage.downstream_latency_ms,
         status_code,
         provider_request_id: usage.provider_request_id.clone(),
+        provider_model_version: usage.provider_model_version.clone(),
         service_tier: usage.service_tier.clone(),
         inbound_protocol: "openai".to_string(),
         attempt_index: attempt.index,

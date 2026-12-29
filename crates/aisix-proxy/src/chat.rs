@@ -1798,6 +1798,9 @@ async fn dispatch(
     // work when the resolved source IP is outside the model's allowed_cidrs.
     crate::dispatch::check_ip_access(&virtual_entry.value, &client.source_ip)
         .map_err(with_model)?;
+    if client.endpoint != "/v1/chat/completions" {
+        crate::dispatch::refuse_ensemble(&virtual_entry.value).map_err(with_model)?;
+    }
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &virtual_entry.value, &req.model, auth.key())
             .map_err(with_model)?;
@@ -1836,11 +1839,7 @@ async fn dispatch(
     // gone.
     *audit_out = resolved.audit_log();
     // Masks text only an exporter reads, so it records nothing on the request.
-    let capture_chain: Option<std::sync::Arc<dyn aisix_guardrails::Guardrail>> =
-        content_cap.map(|_| {
-            std::sync::Arc::new(resolved.without_audit())
-                as std::sync::Arc<dyn aisix_guardrails::Guardrail>
-        });
+    let capture_chain = content_cap.map(|_| Arc::new(resolved.without_audit()));
     let resolved_chain: std::sync::Arc<dyn aisix_guardrails::Guardrail> =
         std::sync::Arc::new(resolved);
 
@@ -5933,7 +5932,7 @@ struct StreamGuardrailContext {
     chain: Arc<dyn aisix_guardrails::Guardrail>,
     /// `chain` without the request's audit log, for masking the content
     /// capture; `None` when nothing captures content.
-    capture_chain: Option<Arc<dyn aisix_guardrails::Guardrail>>,
+    capture_chain: Option<Arc<aisix_guardrails::GuardrailChain>>,
     /// Surface in tracing only; the wire envelope is intentionally
     /// generic per #153 ("response blocked by content policy").
     model_name: String,
@@ -6923,6 +6922,10 @@ where
                 ) {
                     if let Some(w) = window.as_mut() {
                         w.held_rewrites(&mut pending);
+                    } else if chain.masks_output_remotely() {
+                        // Held whole, the text has not been to the member
+                        // that masks it, so it stays out of the capture.
+                        pending.clear();
                     }
                     capture_held(&mut guard.comp().response_text, &pending, chain.as_ref(), cap as usize);
                     // Unread after the last call site.
@@ -9302,8 +9305,7 @@ mod refusal_capture_tests {
     /// refusal frame and then closed there (as a client closing on the frame
     /// does) or read to its end.
     async fn capture(close_at_refusal: bool) -> String {
-        let chain: Arc<dyn aisix_guardrails::Guardrail> =
-            Arc::new(GuardrailChain::new(vec![Arc::new(Bomb), pii()]));
+        let chain = Arc::new(GuardrailChain::new(vec![Arc::new(Bomb), pii()]));
         let upstream: aisix_gateway::ChatChunkStream = futures::stream::iter(vec![
             chunk("hello "),
             chunk("world "),
@@ -9320,7 +9322,7 @@ mod refusal_capture_tests {
             upstream,
             0,
             Some(StreamGuardrailContext {
-                chain: Arc::clone(&chain),
+                chain: chain.clone(),
                 capture_chain: Some(chain),
                 model_name: "m".to_owned(),
             }),

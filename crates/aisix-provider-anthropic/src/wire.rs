@@ -2294,7 +2294,7 @@ fn refusal_explanation<'a>(
 /// Claude's `refusal`, and so is an answer the upstream marked as a
 /// refusal, unless it ran out of tokens first.
 fn anthropic_stop_reason(reason: &FinishReason, refused: bool) -> &'static str {
-    match reason {
+    match reason.standard() {
         FinishReason::Length => "max_tokens",
         FinishReason::ContentFilter => "refusal",
         _ if refused => "refusal",

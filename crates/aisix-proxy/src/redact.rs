@@ -2716,8 +2716,8 @@ pub fn redact_responses_sse(
 /// end of a stream, whose deltas before them went out (and were counted) as
 /// their windows cleared. A frame that repeats only texts of `held_whole`
 /// (each channel's whole text, as the relay received it) is left for the
-/// relay to rewrite to what the client received; any other frame repeating
-/// a whole text is masked as an echo and never counted.
+/// relay to rewrite to what the client received; any other text repeating
+/// one of them is masked as an echo and not counted again.
 pub(crate) fn redact_responses_sse_after_deltas(
     chain: &dyn Guardrail,
     raw: &[u8],
@@ -2731,7 +2731,6 @@ fn redact_responses_sse_with(
     raw: &[u8],
     echoes_of: Option<&std::collections::BTreeSet<String>>,
 ) -> Option<(Vec<u8>, RedactionCounts)> {
-    let after_deltas = echoes_of.is_some();
     if !chain.redacts_output() {
         return None;
     }
@@ -2820,22 +2819,45 @@ fn redact_responses_sse_with(
         }
     }
 
-    // Aggregate events carry complete texts — mask them in place. Their
-    // counts are NOT merged into the totals: they duplicate the delta
-    // channels' matches (the audit count is per span served, not per
-    // wire occurrence). Only count them when the delta channel was absent
-    // (e.g. a `.done`-only encoder). A collector is told the same thing,
+    // Aggregate events carry complete texts — mask them in place. One that
+    // repeats a delta channel or an earlier aggregate is an echo: its matches
+    // are counted where the text first appeared (the count is per span
+    // served, not per wire occurrence). A collector is told the same thing,
     // so a monitor preview counts what this pass counts.
-    let aggregate = if !after_deltas && text_channels.is_empty() && args_channels.is_empty() {
-        Direction::Output
-    } else {
-        Direction::OutputEcho
+    let argument_texts = |encoded: &str| {
+        let collector = SegmentCollector::default();
+        redact_json_encoded(
+            &collector,
+            Direction::Output,
+            &mut encoded.to_owned(),
+            &mut RedactionCounts::new(),
+        );
+        collector.take().into_iter().map(|s| s.text)
     };
+    let mut seen: std::collections::HashSet<String> = text_channels
+        .values()
+        .map(|channel| channel.text.clone())
+        .chain(args_channels.values().flat_map(|c| argument_texts(&c.text)))
+        .chain(
+            echoes_of
+                .into_iter()
+                .flatten()
+                .flat_map(|known| std::iter::once(known.clone()).chain(argument_texts(known))),
+        )
+        .collect();
     let mut rendered: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     for fi in aggregates {
         let Some(mut data) = frames[fi].data() else {
             continue;
         };
+        let collector = SegmentCollector::default();
+        redact_responses_aggregate(
+            &collector,
+            Direction::Output,
+            &mut data.clone(),
+            &mut RedactionCounts::new(),
+        );
+        let texts = collector.take();
         // A frame that only repeats message texts the relay already holds
         // whole is left as it is: the relay rewrites each to what the client
         // received, and scanning it again would rescan the whole response
@@ -2843,24 +2865,27 @@ fn redact_responses_sse_with(
         // tool call is masked here, since that rewrite cannot reach a text
         // inside its encoded arguments.
         if let Some(known) = echoes_of {
-            let collector = SegmentCollector::default();
-            redact_responses_aggregate(
-                &collector,
-                aggregate,
-                &mut data.clone(),
-                &mut RedactionCounts::new(),
-            );
-            if repeats_only_message_text(&data)
-                && collector.take().iter().all(|s| known.contains(&s.text))
-            {
+            if repeats_only_message_text(&data) && texts.iter().all(|s| known.contains(&s.text)) {
                 continue;
             }
         }
+        let new_texts: Vec<String> = texts
+            .into_iter()
+            .filter(|s| s.role == aisix_guardrails::SegmentRole::Rewritable)
+            .map(|s| s.text)
+            .filter(|text| !seen.contains(text))
+            .collect();
+        let aggregate = if new_texts.is_empty() {
+            Direction::OutputEcho
+        } else {
+            Direction::Output
+        };
+        seen.extend(new_texts);
         let mut local = RedactionCounts::new();
         redact_responses_aggregate(chain, aggregate, &mut data, &mut local);
         if !local.is_empty() {
             rendered.insert(fi, frames[fi].render(&data));
-            if counts.is_empty() && !after_deltas {
+            if !matches!(aggregate, Direction::OutputEcho) {
                 merge_counts(&mut counts, local);
             }
         }
