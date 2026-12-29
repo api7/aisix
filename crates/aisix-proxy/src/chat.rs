@@ -5819,14 +5819,43 @@ struct StreamCompletion {
     /// still be abandoned midway, and a zero-chunk stream can still
     /// legitimately reach its end (an immediate error frame).
     reached_end: bool,
+    /// Whether any chunk carried something an answer is made of
+    /// ([`carries_answer`]).
+    answered: bool,
     /// The upstream error that ended the stream after its `200` went out,
     /// if one did. The terminal usage event reports it instead of a `200`.
     failure: Option<crate::attempt::StreamFailure>,
 }
 
+/// Whether `chunk` carries something an answer is made of: generated output
+/// of any kind, or a finish reason. A role, usage and stream metadata are not.
+fn carries_answer(chunk: &aisix_gateway::ChatChunk) -> bool {
+    let d = &chunk.delta;
+    chunk.finish_reason.is_some()
+        || d.content.as_deref().is_some_and(|t| !t.is_empty())
+        || d.reasoning_content
+            .as_deref()
+            .is_some_and(|t| !t.is_empty())
+        || d.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+        || d.audio.is_some()
+        || !d.reasoning_blocks.is_empty()
+        || d.extra.values().any(|v| !v.is_null())
+}
+
 impl StreamCompletion {
+    /// Record a stream the upstream closed without a single piece of an
+    /// answer: a failure, as on `/v1/messages` and `/v1/responses`.
+    fn record_empty_stream(&mut self) -> aisix_gateway::BridgeError {
+        let err = aisix_gateway::BridgeError::StreamAborted;
+        self.failure = Some(crate::attempt::StreamFailure {
+            error_message: crate::responses_bridge::EMPTY_STREAM_MESSAGE.to_string(),
+            ..crate::attempt::StreamFailure::from_bridge(&err)
+        });
+        err
+    }
+
     /// Record what `chunk` says of the answer, and what it generated.
-    fn observe_answer(&mut self, chunk: &aisix_gateway::ChatChunk, wire: Wire) {
+    fn observe_answer(&mut self, chunk: &aisix_gateway::ChatChunk) {
         if !chunk.id.is_empty() {
             self.provider_request_id = crate::usage_attr::sanitize_provider_response_id(&chunk.id);
         }
@@ -5836,11 +5865,13 @@ impl StreamCompletion {
         if let Some(tier) = &chunk.service_tier {
             self.service_tier = Some(tier.as_str().to_owned());
         }
-        // A Gemini output message describes candidate zero, including its finish reason.
+        self.answered |= carries_answer(chunk);
+        // The record describes choice zero, including its finish reason, as a
+        // buffered answer's does.
         if let Some(fr) = chunk
             .finish_reason
             .as_ref()
-            .filter(|_| wire == Wire::OpenAi || chunk.choice_index == 0)
+            .filter(|_| chunk.choice_index == 0)
         {
             self.finish_reason = finish_reason_label(fr);
         }
@@ -6531,6 +6562,8 @@ fn settle_completion(
     if delivered == 0 {
         c.completion_tokens = 0;
         c.reasoning_tokens = 0;
+        c.modality.completion_audio_tokens = None;
+        c.modality.completion_image_tokens = None;
         // The upstream's total describes counters no longer being
         // recorded.
         c.upstream_total_tokens = None;
@@ -6603,7 +6636,7 @@ impl crate::token_estimate::StreamReader for ChatStreamReader {
         match decoded {
             Ok(chunk) => {
                 for chunk in wire::stream_chunk_into_chat_chunks(chunk, &mut self.indexer) {
-                    self.comp.observe_answer(&chunk, Wire::OpenAi);
+                    self.comp.observe_answer(&chunk);
                     if let Some(u) = &chunk.usage {
                         self.comp.observe_usage(u, &mut self.usage);
                     }
@@ -6959,7 +6992,7 @@ where
                         last_chunk_tier.clone_from(&chunk.service_tier);
                     }
                     let comp = guard.comp();
-                    comp.observe_answer(&chunk, wire);
+                    comp.observe_answer(&chunk);
                     // Accumulate the assistant's content for the output
                     // guardrail. Window mode keeps only the current window
                     // (bounded memory); other modes accumulate the whole
@@ -7134,7 +7167,8 @@ where
                             service_tier: None,
                         }
                     };
-                    let mut bypass = std::mem::take(&mut guard.comp().bypass_reason);
+                    // Copied: a client that leaves during the scan drops this stream.
+                    let mut bypass = guard.comp().bypass_reason.clone();
                     let mut counts = crate::redact::RedactionCounts::new();
                     let mut hits = Vec::new();
                     let step = w
@@ -7247,6 +7281,17 @@ where
             // abort path (#419, audit follow-up).
         }
         crate::attribution::note_upstream_stream_ended();
+        if !errored && !guard.comp().answered {
+            tracing::warn!(model = %client_facing_model, "chat upstream returned an empty stream");
+            errored = true;
+            let err = guard.comp().record_empty_stream();
+            yield Ok::<_, Infallible>(gemini::stream_error(
+                wire,
+                err.http_status(),
+                error_frame_payload(err.error_type(), crate::responses_bridge::EMPTY_STREAM_MESSAGE),
+                None,
+            ));
+        }
         // Upstream EOF: the answer is delivered unless chunks are still held
         // back, which the release below settles. Recorded BEFORE the
         // end-of-stream guardrail work, which awaits remote provider calls
@@ -7746,6 +7791,7 @@ where
                 if let Some(tier) = &chunk.service_tier {
                     comp.service_tier = Some(tier.as_str().to_owned());
                 }
+                comp.answered |= carries_answer(chunk);
                 // The output message describes candidate zero, including its finish reason.
                 if let Some(fr) = chunk.finish_reason.as_ref() {
                     finished = true;
@@ -7838,7 +7884,8 @@ where
             if let (Some(w), Some(ctx)) = (window.as_mut(), output_guardrail.as_ref()) {
                 let synth = stream_scan_response(guard.comp());
                 let mut hits = Vec::new();
-                let mut bypass = std::mem::take(&mut guard.comp().bypass_reason);
+                // Copied: a client that leaves during the scan drops this stream.
+                    let mut bypass = guard.comp().bypass_reason.clone();
                 let (mut out, end) = w.offer_all(&raw, &synth, &mut hits, &mut bypass).await;
                 {
                     let comp = guard.comp();
@@ -7926,6 +7973,16 @@ where
             }
         }
         crate::attribution::note_upstream_stream_ended();
+        if !errored && !guard.comp().answered {
+            tracing::warn!("native Gemini upstream returned an empty stream");
+            errored = true;
+            let err = guard.comp().record_empty_stream();
+            yield Ok::<_, Infallible>(sse_data_frame(gemini::stream_error_body(
+                err.http_status(),
+                error_frame_payload(err.error_type(), crate::responses_bridge::EMPTY_STREAM_MESSAGE),
+                None,
+            )));
+        }
         // Delivered unless frames are still held; see `build_sse_stream`.
         guard.comp().reached_end = errored
             || !holding
@@ -9023,10 +9080,24 @@ mod complete_on_drop_tests {
             reasoning_tokens: 2,
             cache_creation_tokens: 1,
             cache_read_tokens: 1,
+            modality: aisix_gateway::ModalityTokens {
+                prompt_audio_tokens: Some(4),
+                completion_audio_tokens: Some(3),
+                completion_image_tokens: Some(2),
+                ..Default::default()
+            },
             ..Default::default()
         };
 
         let out = drop_and_capture(comp, 0);
+        assert_eq!(
+            (
+                out.modality.prompt_audio_tokens,
+                out.modality.completion_audio_tokens,
+                out.modality.completion_image_tokens,
+            ),
+            (Some(4), None, None)
+        );
 
         assert_eq!(
             out.completion_tokens, 0,
