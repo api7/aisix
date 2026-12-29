@@ -92,7 +92,7 @@ fn with_thought_signatures_for_target<'a>(
     {
         aisix_gateway::tool_calls::chat_with_google_thought_signatures(req, &ctx.provider_key_id)
     } else {
-        aisix_gateway::tool_calls::chat_without_thought_signatures(req)
+        aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id)
     }
 }
 
@@ -773,7 +773,7 @@ impl Bridge for OpenAiBridge {
                 .body(body)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -836,7 +836,7 @@ impl Bridge for OpenAiBridge {
                 .body(outbound)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -896,7 +896,7 @@ impl Bridge for OpenAiBridge {
                 .body(outbound)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();

@@ -170,12 +170,13 @@ async fn lookup(
         http,
         provider_key.upstream_connection().as_ref(),
     );
+    let started = Instant::now();
     let resp = client
         .get(&url)
         .headers(headers)
         .send()
         .await
-        .map_err(aisix_gateway::send_error)?;
+        .map_err(aisix_gateway::send_error(started))?;
     let status = resp.status();
     let body = resp
         .bytes()

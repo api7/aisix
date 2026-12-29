@@ -1094,15 +1094,13 @@ async fn dispatch_to_target(
     };
     let body = replayed.as_ref();
     let body = if crate::dispatch::is_first_party_anthropic(snapshot, model) {
-        aisix_provider_anthropic::strip_unsigned_thinking_blocks(body)
+        aisix_provider_anthropic::claude_history(body)
     } else if platform.is_some() {
         match aisix_provider_anthropic::strip_billing_header_attribution(body) {
-            std::borrow::Cow::Borrowed(b) => {
-                aisix_provider_anthropic::strip_unsigned_thinking_blocks(b)
+            std::borrow::Cow::Borrowed(b) => aisix_provider_anthropic::claude_history(b),
+            std::borrow::Cow::Owned(b) => {
+                std::borrow::Cow::Owned(aisix_provider_anthropic::claude_history(&b).into_owned())
             }
-            std::borrow::Cow::Owned(b) => std::borrow::Cow::Owned(
-                aisix_provider_anthropic::strip_unsigned_thinking_blocks(&b).into_owned(),
-            ),
         }
     } else {
         aisix_provider_anthropic::strip_billing_header_attribution(body)

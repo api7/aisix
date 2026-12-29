@@ -44,8 +44,8 @@ use aws_sdk_bedrockruntime::types::{
     OutputFormat, OutputFormatStructure, OutputFormatType, ReasoningContentBlock,
     ReasoningContentBlockDelta, ReasoningTextBlock, SpecificToolChoice,
     StopReason as SdkStopReason, SystemContentBlock, Tool, ToolChoice, ToolConfiguration,
-    ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolSpecification, ToolUseBlock,
-    VideoBlock, VideoFormat, VideoSource,
+    ToolInputSchema, ToolResultBlock, ToolResultContentBlock, ToolResultStatus, ToolSpecification,
+    ToolUseBlock, VideoBlock, VideoFormat, VideoSource,
 };
 use aws_sdk_bedrockruntime::Client as BedrockClient;
 use aws_smithy_json::deserialize::{
@@ -1308,7 +1308,8 @@ impl Bridge for BedrockBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<u64, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
@@ -1341,7 +1342,8 @@ impl Bridge for BedrockBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
@@ -1390,7 +1392,8 @@ impl Bridge for BedrockBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
@@ -1808,6 +1811,13 @@ impl BedrockBridge {
             let mut body_value = serde_json::to_value(&anthropic_req).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body: {e}"))
             })?;
+            if let (Some(obj), Some(overrides)) =
+                (body_value.as_object_mut(), &ctx.provider_key.request)
+            {
+                if anthropic_req.yields_max_tokens_to(overrides) {
+                    obj.remove("max_tokens");
+                }
+            }
             drop(anthropic_req);
             // Bedrock takes a marker's `type` and `ttl` and nothing else.
             retain_cache_control_fields(&mut body_value, |k| matches!(k, "type" | "ttl"));
@@ -2421,11 +2431,13 @@ fn build_converse_inputs(
     let mut tool_outputs: Vec<usize> = Vec::new();
 
     // Converse rejects a turn with nothing in it, so skip those before
-    // grouping adjacent tool results.
-    let conversation = conversation
-        .iter()
-        .enumerate()
-        .filter(|(_, msg)| !msg.is_silent_turn());
+    // grouping adjacent tool results. One holding only Claude's signed
+    // thinking goes back to Claude, unless it would end the request.
+    let last = conversation.len().saturating_sub(1);
+    let conversation = conversation.iter().enumerate().filter(|(index, msg)| {
+        !msg.is_silent_turn()
+            || (claude && *index < last && replayed_reasoning(msg, claude).next().is_some())
+    });
     for (index, msg) in instructions::tool_results_first(conversation) {
         let index = prefix.len() + index;
         if !matches!(msg.role, Role::Tool | Role::Function) && !pending_tool_results.is_empty() {
@@ -2473,7 +2485,10 @@ fn build_converse_inputs(
                     .tool_call_id
                     .clone()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let (result, images) = tool_result_block(msg, index, id, claude, fetched)?;
+                // Converse documents `status` for Claude and Nova only.
+                let failed = (claude || cache == CachePoints::Nova)
+                    && req.failed_tool_results.binary_search(&index).is_ok();
+                let (result, images) = tool_result_block(msg, index, id, failed, claude, fetched)?;
                 pending_tool_results.push(result);
                 // The result's breakpoint covers its images too.
                 let point = cache
@@ -2929,6 +2944,7 @@ fn tool_result_block(
     msg: &ChatMessage,
     index: usize,
     id: String,
+    failed: bool,
     claude: bool,
     fetched: &FetchedMedia,
 ) -> Result<(ContentBlock, Vec<ContentBlock>), BridgeError> {
@@ -2980,6 +2996,7 @@ fn tool_result_block(
     let block = ToolResultBlock::builder()
         .tool_use_id(id)
         .set_content(Some(content))
+        .set_status(failed.then_some(ToolResultStatus::Error))
         .build()
         .map_err(|e| BridgeError::Config(format!("bedrock converse: build tool_result: {e}")))?;
     Ok((ContentBlock::ToolResult(block), siblings))
@@ -3070,6 +3087,19 @@ fn build_message(
         .map_err(|e| BridgeError::Config(format!("bedrock converse: build message: {e}")))
 }
 
+/// The reasoning a turn carries that the target takes back: a Claude model
+/// Claude's signed thinking, any other model the signed reasoning its own
+/// provider key returned (the restore already dropped another key's).
+fn replayed_reasoning(
+    msg: &ChatMessage,
+    claude: bool,
+) -> impl Iterator<Item = aisix_gateway::reasoning_state::ClaudeBlock<'_>> {
+    msg.reasoning_blocks
+        .iter()
+        .filter(move |item| (item.origin.publisher == Publisher::Claude) == claude)
+        .filter_map(ReasoningItem::signed_block)
+}
+
 /// Translate an assistant [`ChatMessage`] into Converse content blocks:
 /// the assistant text (when it has any, see [`ChatMessage::answer_text`])
 /// followed by a `toolUse` block per OpenAI `tool_calls` entry (#560,
@@ -3084,15 +3114,8 @@ fn assistant_content_blocks(
         .get("tool_calls")
         .and_then(|v| v.as_array())
         .filter(|calls| !calls.is_empty());
-    // A Claude model takes back the Claude thinking the turn carries, any
-    // other model the signed reasoning its own provider key returned (the
-    // restore already dropped another key's), leading the turn as it was
-    // produced.
-    let mut blocks: Vec<ContentBlock> = msg
-        .reasoning_blocks
-        .iter()
-        .filter(|item| (item.origin.publisher == Publisher::Claude) == claude)
-        .filter_map(ReasoningItem::signed_block)
+    // It leads the turn, as it was produced.
+    let mut blocks: Vec<ContentBlock> = replayed_reasoning(msg, claude)
         .map(converse_reasoning_block)
         .collect::<Result<_, _>>()?;
     let before_text = blocks.len();
@@ -3216,6 +3239,7 @@ fn converse_output_into_chat_response(
             total_tokens: u.total_tokens().max(0) as u32,
             upstream_total_tokens: u.total_tokens().max(0) as u32,
             cache_read_tokens: u.cache_read_input_tokens().unwrap_or(0).max(0) as u32,
+            openai_details: cache_read_details(u.cache_read_input_tokens()),
             cache_creation_tokens: u.cache_write_input_tokens().unwrap_or(0).max(0) as u32,
             cache_creation_ttl: converse_cache_creation_ttl(
                 u.cache_details(),
@@ -3234,6 +3258,14 @@ fn converse_output_into_chat_response(
         finish_reason: finish,
         usage,
         service_tier: converse_service_tier(resp.service_tier()),
+    }
+}
+
+/// Marks a reported cache hit count, `0` included.
+fn cache_read_details(cache_read: Option<i32>) -> aisix_gateway::OpenAiUsageDetails {
+    aisix_gateway::OpenAiUsageDetails {
+        cached_tokens_reported: cache_read.is_some(),
+        ..Default::default()
     }
 }
 
@@ -3603,6 +3635,7 @@ fn emit_converse_chunk(
                         // Same mapping as the non-streaming branch — the
                         // metadata event carries the identical shape.
                         cache_read_tokens: u.cache_read_input_tokens.unwrap_or(0).max(0) as u32,
+                        openai_details: cache_read_details(u.cache_read_input_tokens),
                         cache_creation_tokens: u.cache_write_input_tokens.unwrap_or(0).max(0)
                             as u32,
                         cache_creation_ttl: converse_cache_creation_ttl(
@@ -4000,12 +4033,16 @@ fn build_tool_config(
     //
     // Beside a `response_format` that rides the synthetic tool, the schema
     // wins: only that tool is sent, and it is not forced.
-    let caller_forbade_tools =
-        req.extra.get("tool_choice").and_then(|v| v.as_str()) == Some("none");
+    let allowed = aisix_gateway::tool_calls::allowed_tools_only(&req.extra);
+    let (declared_tools, tool_choice) = match &allowed {
+        Some((tools, choice)) => (Some(tools), Some(choice)),
+        None => (req.extra.get("tools"), req.extra.get("tool_choice")),
+    };
+    let caller_forbade_tools = tool_choice.and_then(|v| v.as_str()) == Some("none");
     if caller_forbade_tools && json_tool.is_none() {
         return Ok(None);
     }
-    let tools_json = match req.extra.get("tools") {
+    let tools_json = match declared_tools {
         _ if caller_forbade_tools => &[][..],
         None | Some(serde_json::Value::Null) => &[][..],
         Some(serde_json::Value::Array(tools)) => tools.as_slice(),
@@ -4070,7 +4107,7 @@ fn build_tool_config(
     }
     // Checked even when no tool is sent, so an illegal choice is refused
     // the same way on every request.
-    let choice = map_tool_choice(req.extra.get("tool_choice"))?;
+    let choice = map_tool_choice(tool_choice)?;
     if tools.is_empty() {
         return Ok(None);
     }
@@ -4082,10 +4119,7 @@ fn build_tool_config(
         .and_then(|t| t.as_str())
         .is_some_and(|t| t != "disabled");
     let force_json_tool = json_tool.is_some_and(|(_, forced)| forced)
-        && req
-            .extra
-            .get("tool_choice")
-            .is_none_or(serde_json::Value::is_null)
+        && tool_choice.is_none_or(serde_json::Value::is_null)
         && !thinking_enabled;
     if force_json_tool {
         if let Ok(choice) = SpecificToolChoice::builder().name(JSON_TOOL_NAME).build() {
@@ -4100,8 +4134,9 @@ fn build_tool_config(
 /// Map an OpenAI `tool_choice` to a Converse [`ToolChoice`], or `None` to
 /// leave it unset (Converse then applies its `auto` default). `"none"` is
 /// handled by the caller (no toolConfig at all), and the shapes naming
-/// something Converse cannot be offered — an `allowed_tools` subset, a
-/// `custom` tool — set no choice. Any other shape is not a valid OpenAI
+/// something Converse cannot be offered — a `custom` tool, an
+/// `allowed_tools` subset with none of the declared functions — set no
+/// choice. Any other shape is not a valid OpenAI
 /// `tool_choice` and is refused, naming the field.
 fn map_tool_choice(choice: Option<&serde_json::Value>) -> Result<Option<ToolChoice>, BridgeError> {
     let invalid = || {
@@ -6590,6 +6625,58 @@ mod tests {
         assert_eq!(tools.len(), 1, "{body}");
         assert_eq!(tools[0]["toolSpec"]["name"], JSON_TOOL_NAME);
         assert!(body["toolConfig"].get("toolChoice").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn converse_offers_only_the_tools_an_allowed_tools_choice_names() {
+        let function =
+            |name: &str| serde_json::json!({"type": "function", "function": {"name": name}});
+        let mut req = ChatFormat::new("my-model", vec![ChatMessage::user("hi")]);
+        req.extra.insert(
+            "tools".into(),
+            serde_json::json!([function("a"), function("b")]),
+        );
+        req.extra.insert(
+            "tool_choice".into(),
+            serde_json::json!({"type": "allowed_tools",
+                "allowed_tools": {"mode": "required", "tools": [function("b")]}}),
+        );
+        let body = capture_bedrock_body("amazon.nova-pro-v1:0", "converse", &req, false).await;
+        let tools = body["toolConfig"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1, "{body}");
+        assert_eq!(tools[0]["toolSpec"]["name"], "b");
+        assert!(body["toolConfig"]["toolChoice"]["any"].is_object());
+    }
+
+    /// Converse documents a tool result's `status` for Claude and Nova.
+    #[tokio::test]
+    async fn converse_marks_a_failed_tool_result_where_the_publisher_reads_it() {
+        for (model, status) in [
+            ("amazon.nova-pro-v1:0", Some("error")),
+            ("mistral.mistral-large-3-675b-instruct", None),
+        ] {
+            let mut req: ChatFormat = serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "messages": [
+                    {"role": "user", "content": "weather?"},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "call_1", "type": "function",
+                         "function": {"name": "get_weather", "arguments": "{}"}}
+                    ]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "boom"}
+                ]
+            }))
+            .unwrap();
+            req.failed_tool_results = vec![2];
+            req.extra.insert(
+                "tools".into(),
+                serde_json::json!([{"type": "function", "function": {"name": "get_weather"}}]),
+            );
+            let body = capture_bedrock_body(model, "converse", &req, false).await;
+            let result = &body["messages"][2]["content"][0]["toolResult"];
+            assert_eq!(result["toolUseId"], "call_1", "{body}");
+            assert_eq!(result["status"].as_str(), status, "{model}");
+        }
     }
 
     #[tokio::test]

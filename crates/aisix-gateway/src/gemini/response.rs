@@ -60,7 +60,7 @@ pub fn stream_response(
     let mut end = super::stream_end::StreamEnd::for_response(&response);
     let mut byte_stream = Box::pin(crate::upstream_sse_stream(response));
     Box::pin(async_stream::try_stream! {
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::new().with_bare_errors();
         let mut state = GeminiStreamState {
             service_tier: header_tier,
             origin: Some(origin),
@@ -138,6 +138,8 @@ struct GeminiStreamState {
     service_tier: Option<ServiceTier>,
     /// The first `responseId` the stream reported, stamped on every chunk.
     response_id: Option<String>,
+    /// The first `modelVersion` the stream reported.
+    model_version: Option<String>,
     /// Who the stream's reasoning state comes from.
     origin: Option<ReasoningOrigin>,
 }
@@ -196,6 +198,9 @@ fn gemini_chunk_into_chat_chunks(
     if state.response_id.is_none() {
         state.response_id = raw.response_id.take().filter(|id| !id.is_empty());
     }
+    if state.model_version.is_none() {
+        state.model_version = raw.model_version.take().filter(|m| !m.is_empty());
+    }
     let blocked = raw.prompt_blocked();
     let candidates = raw.indexed_candidates();
     let mut usage = raw
@@ -208,7 +213,10 @@ fn gemini_chunk_into_chat_chunks(
         choice_index,
         logprobs: None,
         id: state.response_id.clone().unwrap_or_default(),
-        model: upstream_id.to_string(),
+        model: state
+            .model_version
+            .clone()
+            .unwrap_or_else(|| upstream_id.to_string()),
         delta,
         finish_reason: None,
         usage: None,
@@ -368,6 +376,10 @@ struct GeminiGenerateContentResponse {
     prompt_feedback: Option<GeminiPromptFeedback>,
     #[serde(default, rename = "responseId")]
     response_id: Option<String>,
+    /// The model that answered; an alias such as `gemini-flash-latest`
+    /// resolves to one.
+    #[serde(default, rename = "modelVersion")]
+    model_version: Option<String>,
 }
 
 impl GeminiGenerateContentResponse {
@@ -650,7 +662,10 @@ fn gemini_response_into_chat_response(
         logprobs: first.logprobs,
         more_choices,
         id: raw.response_id.unwrap_or_default(),
-        model: upstream_id.to_string(),
+        model: raw
+            .model_version
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| upstream_id.to_string()),
         message: first.message,
         finish_reason: first.finish_reason,
         usage,
@@ -738,6 +753,43 @@ mod tests {
         assert_eq!(chunks[0].delta.role, Some(Role::Assistant));
         assert_eq!(chunks[0].finish_reason, Some(FinishReason::ContentFilter));
         assert!(chunks[0].usage.is_some());
+    }
+
+    /// The model that answered replaces the configured alias, and Vertex's
+    /// `trafficType` names the tier that served it.
+    #[test]
+    fn the_answering_model_and_tier_are_the_upstreams() {
+        for (traffic, tier) in [
+            ("ON_DEMAND_PRIORITY", Some("priority")),
+            ("ON_DEMAND_FLEX", Some("flex")),
+            ("ON_DEMAND", Some("standard")),
+            ("PROVISIONED_THROUGHPUT", None),
+        ] {
+            let raw = || -> GeminiGenerateContentResponse {
+                serde_json::from_value(serde_json::json!({
+                    "candidates": [{"content": {"parts": [{"text": "A"}]}, "finishReason": "CONTINUATION"}],
+                    "modelVersion": "gemini-3.1-flash-002",
+                    "usageMetadata": {"totalTokenCount": 5, "trafficType": traffic},
+                }))
+                .unwrap()
+            };
+            let tier = tier.map(|t| ServiceTier::Native(t.into()));
+            let resp = gemini_response_into_chat_response(
+                raw(),
+                "gemini-flash-latest",
+                &gemini_origin("pk"),
+            );
+            assert_eq!(resp.model, "gemini-3.1-flash-002");
+            assert_eq!(resp.service_tier, tier);
+            assert_eq!(resp.finish_reason, FinishReason::Length);
+            let chunks = gemini_chunk_into_chat_chunks(
+                raw(),
+                "gemini-flash-latest",
+                &mut Default::default(),
+            );
+            assert_eq!(chunks[1].model, "gemini-3.1-flash-002");
+            assert_eq!(chunks[1].service_tier, tier);
+        }
     }
 
     fn logprobs_result(token: &str) -> serde_json::Value {

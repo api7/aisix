@@ -320,10 +320,12 @@ impl<'a> CalledFunctions<'a> {
 /// message does not carry: it is recovered from the latest earlier
 /// assistant call with the same base id, else from the message's own
 /// `name`. A JSON-object result is passed as the response itself;
-/// anything else is wrapped as `{"content": <text>}`. The result's media
-/// go in `functionResponse.parts`.
+/// anything else is wrapped as `{"content": <text>}`. A result whose tool
+/// `failed` goes under `error`, the key Gemini reads a failure from. The
+/// result's media go in `functionResponse.parts`.
 pub(super) fn function_response_part(
     message: &ChatMessage,
+    failed: bool,
     called: &CalledFunctions<'_>,
     media: Vec<Value>,
 ) -> Result<Value, BridgeError> {
@@ -346,6 +348,16 @@ pub(super) fn function_response_part(
         }
     } else {
         json!({ "content": content })
+    };
+    let response = match response {
+        Value::Object(mut wrapped) if failed => {
+            let error = match wrapped.len() {
+                1 => wrapped.remove("content"),
+                _ => None,
+            };
+            json!({ "error": error.unwrap_or(Value::Object(wrapped)) })
+        }
+        response => response,
     };
     let mut function_response = Map::new();
     if let Some(id) = call_id
@@ -637,6 +649,7 @@ mod tests {
         called.record(&calls);
         let part = function_response_part(
             &tool_message("call_a__thought__SIG", "sunny"),
+            false,
             &called,
             vec![],
         )
@@ -648,13 +661,26 @@ mod tests {
         );
         let part = function_response_part(
             &tool_message("call_a__thought__SIG", r#" {"temp": 21}"#),
+            false,
             &called,
             vec![],
         )
         .unwrap();
         assert_eq!(part["functionResponse"]["response"], json!({"temp": 21}));
+        for (text, error) in [
+            ("boom", json!("boom")),
+            (r#"{"code": 7}"#, json!({"code": 7})),
+        ] {
+            let part = function_response_part(&tool_message("call_a", text), true, &called, vec![])
+                .unwrap();
+            assert_eq!(
+                part["functionResponse"]["response"],
+                json!({ "error": error })
+            );
+        }
         let part = function_response_part(
             &tool_message("x", "[1,2]"),
+            false,
             &CalledFunctions::default(),
             vec![],
         );
@@ -705,8 +731,8 @@ mod tests {
         called.record(&first);
         called.record(&second);
         // The suffix was stripped on the way through another hop.
-        let part =
-            function_response_part(&tool_message("call_a", "sunny"), &called, vec![]).unwrap();
+        let part = function_response_part(&tool_message("call_a", "sunny"), false, &called, vec![])
+            .unwrap();
         assert_eq!(part["functionResponse"]["name"], "get_weather");
     }
 
@@ -722,7 +748,7 @@ mod tests {
             called.record(calls);
         }
         let name = |message: &ChatMessage| {
-            function_response_part(message, &called, vec![])
+            function_response_part(message, false, &called, vec![])
                 .map(|part| part["functionResponse"]["name"].clone())
         };
         assert_eq!(name(&tool_message("call_a", "noon")).unwrap(), "get_time");

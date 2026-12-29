@@ -233,7 +233,7 @@ pub async fn prepare(
         return Ok(Prepared(Outbound::Original(request)));
     };
     let (client, request) = request.build_split();
-    let mut request = request.map_err(crate::send_error)?;
+    let mut request = request.map_err(crate::send_error(Instant::now()))?;
     let Some(body) = request.body().and_then(reqwest::Body::as_bytes) else {
         return Ok(Prepared(Outbound::Prepared {
             client,
@@ -278,7 +278,7 @@ impl Prepared {
     }
 
     pub async fn send(self) -> Result<Response, BridgeError> {
-        self.send_with(crate::send_error).await
+        self.send_with(crate::send_error(Instant::now())).await
     }
 
     pub async fn send_with(

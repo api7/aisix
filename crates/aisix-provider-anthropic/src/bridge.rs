@@ -139,7 +139,7 @@ pub async fn count_tokens_body(
     ctx: &BridgeContext,
     platform: Option<&'static str>,
 ) -> Result<serde_json::Value, BridgeError> {
-    let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+    let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
     let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
     let upstream = upstream_model(ctx)?;
     let (urls, reads_claude_state, mid_system) = match platform {
@@ -451,8 +451,8 @@ fn outbound_bytes<T: serde::Serialize>(body: &T) -> Result<bytes::Bytes, BridgeE
 
 /// [`outbound_bytes`] with the Provider Key's `request.*` body overrides
 /// applied. A key that rewrites nothing keeps the typed serialization.
-fn outbound_bytes_with_overrides<T: serde::Serialize>(
-    body: &T,
+fn outbound_bytes_with_overrides(
+    request: &crate::wire::AnthropicRequest<'_>,
     ctx: &BridgeContext,
 ) -> Result<bytes::Bytes, BridgeError> {
     let Some(overrides) = ctx
@@ -461,10 +461,15 @@ fn outbound_bytes_with_overrides<T: serde::Serialize>(
         .as_ref()
         .filter(|r| r.rewrites_body())
     else {
-        return outbound_bytes(body);
+        return outbound_bytes(request);
     };
-    let mut body = serde_json::to_value(body)
+    let mut body = serde_json::to_value(request)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+    if let Some(obj) = body.as_object_mut() {
+        if request.yields_max_tokens_to(overrides) {
+            obj.remove("max_tokens");
+        }
+    }
     aisix_gateway::body_overrides::apply_request_body_overrides(&mut body, overrides);
     outbound_bytes(&body)
 }
@@ -496,7 +501,8 @@ impl Bridge for AnthropicBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let (req, legacy) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
@@ -575,7 +581,8 @@ impl Bridge for AnthropicBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let (req, legacy) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;

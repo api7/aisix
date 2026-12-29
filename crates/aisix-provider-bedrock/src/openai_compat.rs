@@ -417,7 +417,7 @@ async fn send(
             .body(body)
             .send()
             .await
-            .map_err(aisix_gateway::send_error)
+            .map_err(aisix_gateway::send_error(started))
     })
     .await?;
     let resp = aisix_gateway::tap_upstream_response(resp);

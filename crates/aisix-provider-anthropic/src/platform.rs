@@ -301,6 +301,17 @@ pub fn shape_request(
     let mut wanted: BTreeSet<String> = betas.into_iter().collect();
     match platform {
         Platform::Bedrock => {
+            // Bedrock's own place for betas: the caller or the provider
+            // key's body fields may have written some there.
+            match obj.remove("anthropic_beta") {
+                Some(Value::String(beta)) => {
+                    wanted.insert(beta);
+                }
+                Some(Value::Array(betas)) => {
+                    wanted.extend(betas.iter().filter_map(Value::as_str).map(str::to_string));
+                }
+                _ => {}
+            }
             if uses_tool_search(obj) {
                 wanted.insert(TOOL_SEARCH_BETA.to_string());
             }
@@ -751,6 +762,33 @@ mod tests {
             "service_tier": "auto",
             "unknown_future_field": 1
         })
+    }
+
+    /// Betas the body already holds, from the provider key's body fields or
+    /// the caller, join the header's and pass the same filter.
+    #[test]
+    fn betas_in_a_bedrock_body_are_merged_and_filtered() {
+        let shape = |in_body: Value, header: &[&str]| {
+            let mut body = json!({"anthropic_beta": in_body, "messages": []});
+            let header = header.iter().map(|b| b.to_string()).collect();
+            shape_request(&mut body, Platform::Bedrock, header, None);
+            body.get("anthropic_beta").cloned()
+        };
+        assert_eq!(
+            shape(
+                json!(["context-1m-2025-08-07", "no-such-beta"]),
+                &["interleaved-thinking-2025-05-14"]
+            ),
+            Some(json!([
+                "context-1m-2025-08-07",
+                "interleaved-thinking-2025-05-14"
+            ]))
+        );
+        assert_eq!(
+            shape(json!("context-1m-2025-08-07"), &[]),
+            Some(json!(["context-1m-2025-08-07"]))
+        );
+        assert_eq!(shape(json!(["no-such-beta"]), &[]), None);
     }
 
     #[test]

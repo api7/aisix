@@ -132,7 +132,8 @@ impl ResponsesChatBridge {
         let pk = &ctx.provider_key;
         let model = upstream_model(ctx)?;
         let (req, legacy) = legacy_functions_as_tools(req)?;
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
         drop(req);
         if let Some(r) = pk.request.as_ref() {
@@ -291,7 +292,8 @@ impl CountApi {
     ) -> Result<u64, BridgeError> {
         let model = upstream_model(ctx)?;
         let (req, _) = legacy_functions_as_tools(req)?;
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let mut body = build_request(&req, model, &ctx.provider_key_id, false);
         drop(req);
         // A summary is output, and asking for one is refused on accounts

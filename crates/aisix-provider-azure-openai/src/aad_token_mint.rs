@@ -268,18 +268,16 @@ impl TokenMinter {
         const PHASE: &str = ISSUER.mint_phase();
         creds.validate()?;
         let endpoint = self.resolve_token_endpoint(creds);
-        let resp = self
-            .client
-            .post(&endpoint)
-            .form(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.client.post(&endpoint).form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", &creds.client_id),
                 ("client_secret", &creds.client_secret),
                 ("scope", AZURE_OPENAI_SCOPE),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+            ]),
+        )
+        .await?;
 
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);

@@ -443,13 +443,29 @@ pub fn log_body_read_causes(err: &reqwest::Error) {
 /// [`BridgeError::reached_upstream`]) count it against the target's
 /// `aisix_deployment_*` health even though no provider was contacted.
 ///
+/// A timeout (the connect timeout, or the request's own) is
+/// [`BridgeError::Timeout`], `started` being when the request went out: the
+/// default retries do not repeat a wait the caller already sat through.
+///
 /// Use at `send()` sites only. A failure reading an already-open response
 /// body or stream is never a builder error and stays [`BridgeError::Transport`].
-pub fn send_error(err: reqwest::Error) -> BridgeError {
+pub fn send_error(started: Instant) -> impl Fn(reqwest::Error) -> BridgeError {
+    move |err| classify_send_error(&err, started)
+}
+
+/// [`send_error`] over a borrowed error.
+pub fn classify_send_error(err: &reqwest::Error, started: Instant) -> BridgeError {
     if !err.is_builder() {
-        return BridgeError::http_transport(&err);
+        return if err.is_timeout() {
+            BridgeError::Timeout {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cause: transport_error_message(err),
+            }
+        } else {
+            BridgeError::http_transport(err)
+        };
     }
-    let diagnostic = transport_error_message(&err);
+    let diagnostic = transport_error_message(err);
     if err.url().is_some() {
         BridgeError::InvalidUpstreamEndpoint {
             message: "could not build the upstream request".into(),
@@ -853,7 +869,8 @@ mod tests {
         let crates_dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let mut offenders = Vec::new();
         for file in rust_sources(crates_dir) {
-            let in_scope = file.components().any(|c| {
+            let relative = file.strip_prefix(crates_dir).expect("under crates");
+            let in_scope = relative.components().any(|c| {
                 let c = c.as_os_str().to_string_lossy();
                 c == "aisix-proxy" || c.starts_with("aisix-provider-")
             });
@@ -1268,6 +1285,28 @@ mod tests {
         );
     }
 
+    /// The client's own timeout running out is the upstream not answering in
+    /// time, not a broken connection.
+    #[tokio::test]
+    async fn a_send_that_times_out_is_a_timeout() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let started = Instant::now();
+        let err = client_builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .map_err(send_error(started))
+            .expect_err("nothing answers");
+        assert!(
+            matches!(err, BridgeError::Timeout { elapsed_ms, .. } if elapsed_ms >= 50),
+            "{err:?}"
+        );
+    }
+
     /// The distinction `send_error` exists to make. `EndpointUrl::Unparsed`
     /// hands a malformed `api_base` to the request builder verbatim, and
     /// reqwest reports the parse failure only here, at `send()`, as a
@@ -1284,7 +1323,7 @@ mod tests {
             .expect_err("a malformed api_base cannot produce a response");
         assert!(builder_err.is_builder());
         assert!(matches!(
-            send_error(builder_err),
+            send_error(Instant::now())(builder_err),
             BridgeError::InvalidUpstreamConfig(_)
         ));
 
@@ -1296,7 +1335,7 @@ mod tests {
             .await
             .expect_err("nothing listens on port 1");
         assert!(!io_err.is_builder());
-        let error = send_error(io_err);
+        let error = send_error(Instant::now())(io_err);
         assert_eq!(error.http_status(), 502);
         assert_eq!(error.error_type(), "transport_error");
         assert!(error.reached_upstream());
@@ -1310,7 +1349,7 @@ mod tests {
             .unwrap_err();
         assert!(err.is_builder());
         assert!(err.url().is_some());
-        let err = send_error(err);
+        let err = send_error(Instant::now())(err);
         assert_eq!(err.http_status(), 400);
         assert_eq!(err.error_type(), "invalid_request_error");
         assert!(!err.reached_upstream());

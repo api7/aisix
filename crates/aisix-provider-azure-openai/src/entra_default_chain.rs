@@ -411,16 +411,14 @@ impl TokenMinter {
                 tracing::warn!(error = %e, "azure default_chain: Service Fabric client build failed");
                 BridgeError::Transport(format!("{PHASE}: Service Fabric client: {e}"))
             })?;
-        let resp = client
-            .get(endpoint)
-            .header("Secret", secret)
-            .query(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            client.get(endpoint).header("Secret", secret).query(&[
                 ("api-version", "2019-07-01-preview"),
                 ("resource", AZURE_OPENAI_RESOURCE),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+            ]),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -446,27 +444,27 @@ impl TokenMinter {
         if let Some(id) = client_id {
             query.push(("client_id", id));
         }
-        let challenge = self
-            .direct_client
-            .get(endpoint)
-            .header("Metadata", "true")
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let challenge = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(endpoint)
+                .header("Metadata", "true")
+                .query(&query),
+        )
+        .await?;
         if challenge.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Err(BridgeError::token_exchange_rejected(ISSUER, challenge).await);
         }
         let key = self.read_arc_key(challenge.headers()).await?;
-        let resp = self
-            .direct_client
-            .get(endpoint)
-            .header("Metadata", "true")
-            .header("Authorization", format!("Basic {key}"))
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(endpoint)
+                .header("Metadata", "true")
+                .header("Authorization", format!("Basic {key}"))
+                .query(&query),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -543,14 +541,14 @@ impl TokenMinter {
         if let Some(id) = client_id {
             query.push(("client_id", id));
         }
-        let resp = self
-            .direct_client
-            .get(endpoint)
-            .header("X-IDENTITY-HEADER", secret)
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(endpoint)
+                .header("X-IDENTITY-HEADER", secret)
+                .query(&query),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -588,10 +586,9 @@ impl TokenMinter {
             "{}/{tenant_id}/oauth2/v2.0/token",
             authority.trim().trim_end_matches('/')
         );
-        let resp = self
-            .client
-            .post(&endpoint)
-            .form(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.client.post(&endpoint).form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", client_id),
                 (
@@ -600,10 +597,9 @@ impl TokenMinter {
                 ),
                 ("client_assertion", assertion.trim()),
                 ("scope", AZURE_OPENAI_SCOPE),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+            ]),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -629,14 +625,14 @@ impl TokenMinter {
         if let Some(id) = client_id {
             query.push(("client_id", id));
         }
-        let resp = self
-            .direct_client
-            .get(&url)
-            .header("Metadata", "true")
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(&url)
+                .header("Metadata", "true")
+                .query(&query),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }

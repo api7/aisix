@@ -794,7 +794,10 @@ impl Bridge for VertexBridge {
         // The thought signature in a tool call id is for Gemini alone.
         let req = match publisher {
             VertexPublisher::Google => req,
-            _ => aisix_gateway::tool_calls::chat_without_thought_signatures(req),
+            _ => aisix_gateway::tool_calls::chat_without_thought_signatures(
+                req,
+                &ctx.provider_key_id,
+            ),
         };
 
         match publisher {
@@ -841,7 +844,10 @@ impl Bridge for VertexBridge {
         // The thought signature in a tool call id is for Gemini alone.
         let req = match publisher {
             VertexPublisher::Google => req,
-            _ => aisix_gateway::tool_calls::chat_without_thought_signatures(req),
+            _ => aisix_gateway::tool_calls::chat_without_thought_signatures(
+                req,
+                &ctx.provider_key_id,
+            ),
         };
         // Gemini and Claude take tools, not the legacy fields.
         let (req, legacy) = match publisher {
@@ -976,7 +982,7 @@ impl Bridge for VertexBridge {
                 .body(body)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
@@ -1109,6 +1115,7 @@ impl VertexBridge {
             let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
             gemini_chat::add_vertex_labels(&mut body, &req);
             apply_body_overrides(&mut body, ctx);
+            gemini_chat::without_partial_arguments(&mut body);
             outbound_bytes(&body)?
         };
         // The owned request is not needed past its wire bytes.
@@ -1225,10 +1232,22 @@ impl VertexBridge {
             let mut body_value = serde_json::to_value(&anthropic_req).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body: {e}"))
             })?;
+            if let (Some(obj), Some(overrides)) =
+                (body_value.as_object_mut(), &ctx.provider_key.request)
+            {
+                if anthropic_req.yields_max_tokens_to(overrides) {
+                    obj.remove("max_tokens");
+                }
+            }
             drop(anthropic_req);
             // Vertex AI refuses the `scope` a marker may carry on the
             // Anthropic API.
             retain_cache_control_fields(&mut body_value, |k| k != "scope");
+            // The tier is the Anthropic API's own; the operator may still
+            // set one below.
+            if let Some(obj) = body_value.as_object_mut() {
+                obj.remove("service_tier");
+            }
             // Apply the per-ProviderKey override pipeline (#339) before the
             // Vertex-specific shaping below, so the `model`/`stream` strip keeps
             // the final say and an override can never reintroduce a URL-borne
@@ -1352,10 +1371,22 @@ impl VertexBridge {
             let mut body_value = serde_json::to_value(&anthropic_req).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body: {e}"))
             })?;
+            if let (Some(obj), Some(overrides)) =
+                (body_value.as_object_mut(), &ctx.provider_key.request)
+            {
+                if anthropic_req.yields_max_tokens_to(overrides) {
+                    obj.remove("max_tokens");
+                }
+            }
             drop(anthropic_req);
             // Vertex AI refuses the `scope` a marker may carry on the
             // Anthropic API.
             retain_cache_control_fields(&mut body_value, |k| k != "scope");
+            // The tier is the Anthropic API's own; the operator may still
+            // set one below.
+            if let Some(obj) = body_value.as_object_mut() {
+                obj.remove("service_tier");
+            }
             // Apply the per-ProviderKey override pipeline (#339) before the
             // Vertex-specific shaping below (see the non-stream path). Here
             // `stream` is intentionally KEPT in the body.
@@ -1966,6 +1997,7 @@ impl VertexBridge {
         let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
         gemini_chat::add_vertex_labels(&mut body, &req);
         apply_body_overrides(&mut body, ctx);
+        gemini_chat::without_partial_arguments(&mut body);
         // The owned request is not needed past its wire bytes.
         drop(req);
         // Resolve bearer (pre-minted OR minted-from-SA) BEFORE
@@ -5245,10 +5277,12 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             "req-1",
             sample_model_with("claude-sonnet-4-5"),
             sample_pk_with_request_overrides(serde_json::json!({
-                "default_body_fields": { "model": "should-be-stripped", "top_k": 5 }
+                "default_body_fields":
+                    { "model": "should-be-stripped", "top_k": 5, "max_tokens": 32000 }
             })),
         );
-        let req = ChatFormat::new("my-claude", vec![ChatMessage::user("hi")]);
+        let mut req = ChatFormat::new("my-claude", vec![ChatMessage::user("hi")]);
+        req.extra.insert("service_tier".into(), "auto".into());
         bridge.chat(&req, &ctx).await.unwrap();
 
         let body = responder
@@ -5266,6 +5300,14 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             obj.get("top_k").and_then(|v| v.as_u64()),
             Some(5),
             "a genuine extra default body field still lands on the Anthropic body; got {body}",
+        );
+        assert_eq!(
+            body["max_tokens"], 32000,
+            "the operator's default wins over the gateway's own fallback; got {body}",
+        );
+        assert!(
+            !obj.contains_key("service_tier"),
+            "Vertex has no such field; got {body}",
         );
         assert_eq!(
             obj.get("anthropic_version").and_then(|v| v.as_str()),

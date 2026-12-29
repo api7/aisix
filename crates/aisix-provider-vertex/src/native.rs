@@ -233,7 +233,7 @@ impl VertexBridge {
                 .body(bytes)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {

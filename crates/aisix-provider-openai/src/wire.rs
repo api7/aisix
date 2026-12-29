@@ -2523,6 +2523,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2560,6 +2561,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2607,6 +2609,7 @@ mod tests {
             let req = ChatFormat {
                 translated_from_other_api: false,
                 tool_output_turns: Vec::new(),
+                failed_tool_results: Vec::new(),
                 responses_store: None,
                 responses_reasoning_summary: None,
                 gateway_strict_schema: false,
@@ -2636,6 +2639,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2663,6 +2667,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2716,6 +2721,7 @@ mod tests {
         let req = ChatFormat {
             translated_from_other_api: false,
             tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,

@@ -155,8 +155,9 @@ pub struct CarriedFields {
 }
 
 impl CarriedFields {
-    /// The fields of `extra` the ingress does not render (`rendered`), as
-    /// returned by `provider_key`'s upstream. `None` when none is left.
+    /// The fields of `extra` the ingress does not render (`rendered`) and a
+    /// replay would put back ([`TurnState::restore_onto`]), as returned by
+    /// `provider_key`'s upstream. `None` when none is left.
     pub fn unrendered(
         extra: &Map<String, Value>,
         rendered: &[&str],
@@ -164,7 +165,11 @@ impl CarriedFields {
     ) -> Option<Self> {
         let fields: Map<String, Value> = extra
             .iter()
-            .filter(|(k, v)| !rendered.contains(&k.as_str()) && !holds_nothing(v))
+            .filter(|(k, v)| {
+                !rendered.contains(&k.as_str())
+                    && !MODELLED_FIELDS.contains(&k.as_str())
+                    && !holds_nothing(v)
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         (!fields.is_empty() && !provider_key.is_empty()).then(|| Self {
@@ -177,7 +182,7 @@ impl CarriedFields {
     /// the value streamed so far, anything else replaces it. A `null`
     /// fragment carries nothing.
     pub fn merge_streamed(fields: &mut Map<String, Value>, key: &str, value: &Value) {
-        if holds_nothing(value) {
+        if holds_nothing(value) || MODELLED_FIELDS.contains(&key) {
             return;
         }
         match (fields.get_mut(key), value) {
@@ -287,9 +292,7 @@ impl TurnState {
             }));
         if let Some(carried) = self.fields.filter(|c| same_key(Some(&c.provider_key))) {
             for (key, value) in carried.fields {
-                if !MODELLED_FIELDS.contains(&key.as_str()) {
-                    CarriedFields::merge_streamed(&mut message.extra, &key, &value);
-                }
+                CarriedFields::merge_streamed(&mut message.extra, &key, &value);
             }
         }
     }
@@ -351,6 +354,17 @@ mod tests {
         assert_eq!(TurnState::open("aisix_enc_v1:state_v2.!!", &key()), None);
         assert_eq!(TurnState::open("aisix_enc_v1:state_v1.!!", &key()), None);
         assert_eq!(TurnState::open("aisix_enc_v1:abc;x", &key()), None);
+    }
+
+    /// MiniMax puts a `name` on every message and delta: a replay never puts
+    /// it back, so it alone makes no envelope.
+    #[test]
+    fn a_field_no_replay_restores_is_not_carried() {
+        let extra = Map::from_iter([("name".to_string(), json!("MiniMax AI"))]);
+        assert_eq!(CarriedFields::unrendered(&extra, &[], "pk"), None);
+        let mut streamed = Map::new();
+        CarriedFields::merge_streamed(&mut streamed, "name", &json!("MiniMax AI"));
+        assert!(streamed.is_empty());
     }
 
     /// The client can neither read an envelope nor write one: a changed

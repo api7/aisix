@@ -436,7 +436,10 @@ async fn mantle_count_tokens(
         req = req.timeout(d);
     }
     let started = Instant::now();
-    let resp = req.send().await.map_err(aisix_gateway::send_error)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(aisix_gateway::send_error(started))?;
     let resp = aisix_gateway::tap_upstream_response(resp);
     let status = resp.status();
     if !status.is_success() {

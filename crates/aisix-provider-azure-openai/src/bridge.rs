@@ -835,7 +835,8 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -973,7 +974,7 @@ impl Bridge for AzureOpenAiBridge {
                 .body(bytes)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
@@ -1037,7 +1038,7 @@ impl Bridge for AzureOpenAiBridge {
                 .body(outbound)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
@@ -1053,7 +1054,8 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req =
+            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
