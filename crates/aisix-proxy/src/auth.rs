@@ -385,21 +385,7 @@ where
     let token = match extract_bearer(parts) {
         Ok(t) => t,
         Err(e) => {
-            // No credential at all: the scanner-probe shape, so the
-            // `aisix::auth` line stays at debug.
-            proxy_state
-                .metrics
-                .record_auth_decision("none", false, "missing_credentials");
-            tracing::debug!(
-                target: "aisix::auth",
-                method = "none",
-                reason = "missing_credentials",
-                http_method = %ctx.method,
-                path = %ctx.path,
-                request_id = %ctx.request_id,
-                source_ip = %ctx.source_ip.resolve(),
-                "rejected inbound request without a credential",
-            );
+            note_missing_credential(&proxy_state, &ctx);
             return Err(e);
         }
     };
@@ -416,6 +402,24 @@ where
         parts.extensions.insert(jwt.clone());
     }
     Ok(authed)
+}
+
+/// Count a request that carries no usable credential. The scanner-probe
+/// shape, so the `aisix::auth` line stays at debug.
+pub(crate) fn note_missing_credential(state: &ProxyState, ctx: &DenialContext<'_>) {
+    state
+        .metrics
+        .record_auth_decision("none", false, "missing_credentials");
+    tracing::debug!(
+        target: "aisix::auth",
+        method = "none",
+        reason = "missing_credentials",
+        http_method = %ctx.method,
+        path = %ctx.path,
+        request_id = %ctx.request_id,
+        source_ip = %ctx.source_ip.resolve(),
+        "rejected inbound request without a credential",
+    );
 }
 
 /// Authenticate a plaintext bearer and enforce key lifecycle. The single
