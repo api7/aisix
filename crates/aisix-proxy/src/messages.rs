@@ -3023,6 +3023,7 @@ fn build_anthropic_sse_stream(
         // a blocked response is signalled with a terminal `error` event.
         // A window hold scans as it goes and keeps none of it.
         let mut content_text = String::new();
+        let mut refusal_text = String::new();
         // Also collect streamed tool calls so tool-call output is scanned
         // too (parity with the non-streaming path), each call's argument
         // fragments joined so a value split across them is scanned whole.
@@ -3148,6 +3149,10 @@ fn build_anthropic_sse_stream(
                         } else {
                             if let Some(t) = chunk.delta.content.as_deref() {
                                 content_text.push_str(t);
+                            }
+                            // The client reads a refusal as text.
+                            if let Some(t) = chunk.delta.extra.get("refusal").and_then(Value::as_str) {
+                                refusal_text.push_str(t);
                             }
                             for tc in chunk.delta.tool_calls.iter().flatten() {
                                 merge_tool_call_delta(&mut tool_call_fragments, tc);
@@ -3388,6 +3393,11 @@ fn build_anthropic_sse_stream(
                         "tool_calls".to_string(),
                         serde_json::Value::Array(tool_call_fragments.clone()),
                     );
+                }
+                if !refusal_text.is_empty() {
+                    message
+                        .extra
+                        .insert("refusal".to_string(), refusal_text.as_str().into());
                 }
                 aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                     id: String::new(),
