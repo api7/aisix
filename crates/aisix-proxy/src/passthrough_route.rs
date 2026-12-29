@@ -254,12 +254,22 @@ impl MatchedRoute {
         if self.remainder.is_empty() || self.remainder.strip_prefix('/') == Some(rest) {
             return None;
         }
-        let prefix = route
-            .path_prefix
-            .as_deref()
+        let prefix = mount_prefix(route)
             .filter(|_| self.prefix_matched)
             .unwrap_or_default();
         Some(format!("{prefix}/{rest}"))
+    }
+}
+
+/// The route's `path_prefix` as a mount point: a slash at its end is not part
+/// of it. One of nothing but slashes adds no condition to a route's `hosts`,
+/// and is taken as written on a route that has none.
+fn mount_prefix(route: &PassthroughRoute) -> Option<&str> {
+    let prefix = route.path_prefix.as_deref()?;
+    match prefix.trim_end_matches('/') {
+        "" if route.hosts.is_none() => Some(prefix),
+        "" => None,
+        mount => Some(mount),
     }
 }
 
@@ -276,8 +286,9 @@ fn path_under_prefix(path: &str, prefix: &str) -> bool {
 ///
 /// A route matches when every dimension it configures matches (`hosts`,
 /// `path_prefix`, or both). The most specific match wins: host-matched
-/// routes beat path-only ones, longer path prefixes beat shorter, and a
-/// residual tie picks the smallest resource id so replicas agree.
+/// routes beat path-only ones, longer path prefixes beat shorter, a route
+/// naming the host itself beats one matching it by wildcard, and a residual
+/// tie picks the smallest resource id so replicas agree.
 ///
 /// The path is read the way the matched route forwards it: a spelling the
 /// join rewrites (`/openai//files`, or `/openai/v1/files` under a target that
@@ -304,7 +315,8 @@ fn match_route_as_sent(
     host: Option<&str>,
     path: &str,
 ) -> Option<MatchedRoute> {
-    let mut best: Option<(bool, usize, Arc<ResourceEntry<PassthroughRoute>>)> = None;
+    type Rank = (bool, usize, bool);
+    let mut best: Option<(Rank, Arc<ResourceEntry<PassthroughRoute>>)> = None;
     for e in snapshot.passthrough_routes.entries() {
         let r = &e.value;
         if !r.enabled {
@@ -320,7 +332,7 @@ fn match_route_as_sent(
         if r.hosts.is_some() && !host_matched {
             continue;
         }
-        let prefix_len = match &r.path_prefix {
+        let prefix_len = match mount_prefix(r) {
             Some(p) => {
                 if !path_under_prefix(path, p) {
                     continue;
@@ -333,21 +345,21 @@ fn match_route_as_sent(
             // Schema-unreachable, but never let such a row match everything.
             continue;
         }
-        let candidate = (host_matched, prefix_len, Arc::clone(&e));
+        let host_named = host.is_some_and(|host| {
+            let mut hosts = r.hosts.iter().flatten();
+            hosts.any(|pattern| pattern.eq_ignore_ascii_case(host))
+        });
+        let candidate = ((host_matched, prefix_len, host_named), Arc::clone(&e));
         best = Some(match best.take() {
             None => candidate,
-            Some(cur) => {
-                let cur_rank = (cur.0, cur.1);
-                let cand_rank = (candidate.0, candidate.1);
-                match cand_rank.cmp(&cur_rank) {
-                    std::cmp::Ordering::Greater => candidate,
-                    std::cmp::Ordering::Equal if candidate.2.id < cur.2.id => candidate,
-                    _ => cur,
-                }
-            }
+            Some(cur) => match candidate.0.cmp(&cur.0) {
+                std::cmp::Ordering::Greater => candidate,
+                std::cmp::Ordering::Equal if candidate.1.id < cur.1.id => candidate,
+                _ => cur,
+            },
         });
     }
-    best.map(|(_, prefix_len, entry)| {
+    best.map(|((_, prefix_len, _), entry)| {
         // A `preserve_host` route mirrors an upstream that owns its own
         // path space (the forward-proxy shape): the prefix is a MATCH
         // condition there, not a mount point, so the path is relayed whole.
@@ -433,7 +445,7 @@ pub async fn entry(
             emit_access_log(
                 &method,
                 &path,
-                &route_name,
+                BYO_PROVIDER_LABEL,
                 api_key_id,
                 status,
                 elapsed,
@@ -578,6 +590,13 @@ async fn dispatch(
             source_ip = %client.source_ip,
             "request rejected: client IP not in passthrough route source_cidrs"
         );
+        let auth_type = match route.auth_mode {
+            PassthroughAuthMode::Anonymous => "anonymous",
+            PassthroughAuthMode::GatewayKey | PassthroughAuthMode::HeaderKey => "none",
+        };
+        state
+            .metrics
+            .record_auth_decision(auth_type, false, "source_not_allowed");
         return Err(RouteError::pre_auth(ProxyError::RouteIpRestricted(
             route.name.clone(),
         )));
@@ -1117,6 +1136,10 @@ async fn dispatch(
 
     if !body_bytes.is_empty() {
         builder = builder.body(body_bytes.clone());
+    } else if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+        // The client sends no length for a request without a body, and some
+        // upstreams answer these methods 411 without one.
+        builder = builder.header(header::CONTENT_LENGTH, 0);
     }
 
     // Exchange bound. The timeout (route override, else the gateway
@@ -1222,6 +1245,7 @@ async fn dispatch(
         request_headers: client.request_headers.clone(),
         started,
         attempt_started,
+        upstream_latency: None,
         status: status.as_u16(),
         usage: None,
         labelled_usage: None,
@@ -1337,6 +1361,7 @@ async fn dispatch(
         None => body_fut.await,
     };
     crate::attribution::note_upstream_wait_end(read.is_ok());
+    telemetry.upstream_latency = Some(attempt_started.elapsed());
     let resp_body = match read {
         Ok(body) => body,
         Err(e) => {
@@ -1519,13 +1544,18 @@ async fn authenticate(
         request_id: &client.request_id,
         source_ip: crate::auth::LazySourceIp::Ready(&client.source_ip),
     };
+    let denied = |auth_type: &str, reason: &str| {
+        state.metrics.record_auth_decision(auth_type, false, reason);
+    };
     match route.auth_mode {
         PassthroughAuthMode::GatewayKey => {
             // Read exactly as `/v1/*` reads it: the first credential header
             // present decides, never a fall-through to the next.
-            let token = crate::auth::header_credential(headers).unwrap_or(Err(
-                ProxyError::MissingAuth(crate::auth::AUTHORIZATION_LABEL),
-            ))?;
+            let token = crate::auth::header_credential(headers)
+                .unwrap_or(Err(ProxyError::MissingAuth(
+                    crate::auth::AUTHORIZATION_LABEL,
+                )))
+                .inspect_err(|_| denied("none", "missing_credentials"))?;
             crate::auth::authenticate_token(state, &token, ctx).await
         }
         PassthroughAuthMode::HeaderKey => {
@@ -1540,7 +1570,10 @@ async fn authenticate(
                         .to_string()
                 })
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| ProxyError::MissingRouteAuthHeader(name.to_string()))?;
+                .ok_or_else(|| {
+                    denied("none", "missing_credentials");
+                    ProxyError::MissingRouteAuthHeader(name.to_string())
+                })?;
             crate::auth::authenticate_token(state, &token, ctx).await
         }
         PassthroughAuthMode::Anonymous => {
@@ -1548,6 +1581,7 @@ async fn authenticate(
             let entry = snapshot.apikeys.get_by_id(id).ok_or_else(|| {
                 // Operator misconfiguration, not a caller mistake — but
                 // never an anonymous pass.
+                denied("anonymous", "principal_missing");
                 ProxyError::InvalidRequest(format!(
                     "passthrough route {:?} anonymous key is not configured",
                     route.name
@@ -1556,9 +1590,11 @@ async fn authenticate(
             // The bound principal keeps its full lifecycle: a disabled or
             // expired anonymous key closes the route.
             if entry.value.disabled {
+                denied("anonymous", "principal_disabled");
                 return Err(ProxyError::ApiKeyDisabled);
             }
             if entry.value.expires_at.is_some() && entry.value.is_expired_at(chrono::Utc::now()) {
+                denied("anonymous", "principal_expired");
                 return Err(ProxyError::ApiKeyExpired);
             }
             state.metrics.record_auth_decision("anonymous", true, "");
@@ -2136,7 +2172,8 @@ fn detect_raw_usage_shape(protocol: PassthroughProtocol, body: &[u8]) -> Option<
     let [query, documents, passages, model, input] = raw_top_level_last(body, fields)?;
     let starts =
         |value: Option<RawJson<'_>>, open| value.is_some_and(|v| v.get().starts_with(open));
-    if query.is_some() && (starts(documents, '[') || starts(passages, '[')) {
+    let documents = starts(documents, '[') || starts(documents, '"');
+    if query.is_some() && (documents || starts(passages, '[')) {
         Some(RawUsageShape::Rerank)
     } else if starts(model, '"') && starts(input, '{') {
         Some(RawUsageShape::DashscopeNative)
@@ -2200,6 +2237,10 @@ fn metering_protocol(
     }
     if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
         return Metering::Images;
+    }
+    // Counts tokens and generates nothing, whatever envelope it is asked in.
+    if path.ends_with("/messages/count_tokens") || path.ends_with("/responses/input_tokens") {
+        return Metering::Opaque;
     }
     match raw_shape {
         Some(RawUsageShape::Rerank) => return Metering::Rerank,
@@ -2282,7 +2323,26 @@ fn collect_carrier_values(
     use crate::json_splice::PathSeg;
     let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
     let in_metadata = root == Some("metadata");
+    // The upstream's own ciphertext, replayed with the turn that carried it: a
+    // short pattern can match it by chance, and then does on every later turn.
+    let ciphertext = |path: &[PathSeg]| match (root, path) {
+        (
+            Some("reasoning_details" | "thinking_blocks"),
+            [PathSeg::Index(_), PathSeg::Key(field)],
+        ) => matches!(field.as_str(), "data" | "signature"),
+        (_, [parents @ .., last]) if key(last, "thought_signature") => {
+            let carrier = |name: &str| matches!(name, "extra_content" | "provider_specific_fields");
+            root.is_some_and(carrier)
+                || parents
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Key(k) if carrier(k)))
+        }
+        _ => false,
+    };
     crate::json_splice::collect_scan_values_where(body, |path| {
+        if ciphertext(path) {
+            return None;
+        }
         // A Chat call's `function.arguments` or a legacy
         // `function_call.arguments`, `root` naming the key the carrier was
         // read under; not a value of that name in a tool's schema or the
@@ -3309,7 +3369,8 @@ fn append_responses_item_strings(
     // Opaque handles and ciphertext are never scan text, matching the typed
     // `/v1/responses` scan: `call_id` / `approval_request_id` on every item,
     // the `id` of a tool call, tool result, item reference, MCP approval
-    // request or reasoning item, and a reasoning item's `encrypted_content`.
+    // request or reasoning item, and the `encrypted_content` of a
+    // reasoning or compaction item.
     let kind = raw_top_level_unique_type(item_body).ok().flatten();
     let kind = kind.as_deref().unwrap_or_default();
     let mut excluded = text_keys.to_vec();
@@ -3329,7 +3390,7 @@ fn append_responses_item_strings(
     {
         excluded.push("id");
     }
-    if kind == "reasoning" {
+    if matches!(kind, "reasoning" | "compaction") {
         excluded.push("encrypted_content");
     }
     // The generated image's base64 bytes.
@@ -4377,6 +4438,8 @@ struct StreamRecord {
     /// The protocol's last frame arrived. A client may leave once it has
     /// been sent, so the estimate is counted before it is.
     ended: bool,
+    /// Which of the answers asked for have finished.
+    finish: crate::answer_finish::AnswerFinish,
 }
 
 impl StreamRecord {
@@ -4390,6 +4453,12 @@ impl StreamRecord {
             recognised: false,
             saw_payload: false,
             ended: false,
+            finish: crate::answer_finish::AnswerFinish::for_choices(
+                model,
+                raw_top_level_last(request, ["n"])
+                    .and_then(|[n]| serde_json::from_str(n?.get()).ok())
+                    .unwrap_or(1),
+            ),
         })
     }
 
@@ -4438,11 +4507,33 @@ impl StreamRecord {
                 }
             }
         }
+        for choice in event
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let index = choice.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+            let reason = choice.get("finish_reason").and_then(|r| r.as_str());
+            self.finish.finished_with(
+                u32::try_from(index).unwrap_or(u32::MAX),
+                reason.unwrap_or_default(),
+            );
+        }
+        if let Some(reason) = event.pointer("/delta/stop_reason").and_then(|r| r.as_str()) {
+            self.finish.finished_with(0, reason);
+        }
         // An error frame is no answer, whatever envelope it comes in.
         let error = self.metering != Metering::Responses && chat_in_band_error(event).is_some();
         self.recognised |= self.reader.observe(event) && !error;
         self.ended |= event.get("type").and_then(|t| t.as_str()) == Some("message_stop")
             || crate::responses::is_terminal_response_event(event);
+    }
+
+    /// Whether the whole answer arrived, so that a failure of the upstream
+    /// after it is none of the request's.
+    fn complete(&self) -> bool {
+        self.ended || self.finish.is_complete()
     }
 
     /// Whether missing counts may be estimated: never for a stream that is
@@ -4668,9 +4759,10 @@ fn response_metering(body: &[u8], v: &serde_json::Value) -> Option<Metering> {
 /// total_tokens: 93}`), while the multimodal embedding and rerank services
 /// count it beside (`{input_tokens: 44, image_tokens: 64,
 /// total_tokens: 108}`). So `total_tokens` less the completion is the
-/// prompt whenever a total is reported; without one (only some embedding
-/// models omit it, and those report images beside the text), prompt is
-/// `input_tokens` (or `prompt_tokens`) plus the flat `image_tokens`. A
+/// prompt whenever a total is reported. Without one, prompt is
+/// `input_tokens` (or `prompt_tokens`), plus the flat `image_tokens` unless
+/// the reply generated something: a generation model omits the total on image
+/// input and counts the images inside `input_tokens`. A
 /// nested `input_tokens_details.image_tokens` is a breakdown already inside
 /// `input_tokens` and is never added. The cache hit and reasoning count
 /// are OpenAI-style subsets of prompt and completion.
@@ -4701,8 +4793,9 @@ fn dashscope_native_usage(
         None => {
             let input = flat("input_tokens").or_else(|| flat("prompt_tokens"));
             let image = flat("image_tokens");
+            let beside = image.filter(|image| completion.is_none() || Some(*image) > input);
             (input.is_some() || image.is_some())
-                .then(|| input.unwrap_or(0).saturating_add(image.unwrap_or(0)))
+                .then(|| input.unwrap_or(0).saturating_add(beside.unwrap_or(0)))
         }
     };
     let cached = detail(
@@ -6035,6 +6128,10 @@ fn completions_source_continuations(payload: &[u8]) -> SourceContinuations {
             Some(choices) => choices,
             None => return SourceContinuations::Unevaluable,
         },
+        // The upstream's own failure carries no answer.
+        Ok(None) if aisix_gateway::in_band_error_body(payload).is_some() => {
+            return SourceContinuations::Absent
+        }
         Ok(None) | Err(()) => return SourceContinuations::Unevaluable,
     };
     let mut out = Vec::new();
@@ -6440,12 +6537,12 @@ fn append_stream_guardrail_text(
             continuations.push(incoming.clone());
         }
     }
-    supplemental.extend(
-        text.supplemental
-            .iter()
-            .filter(|value| !value.is_empty())
-            .cloned(),
-    );
+    // Each is scanned on its own, so one repeated in every frame is kept once.
+    for value in text.supplemental.iter().filter(|value| !value.is_empty()) {
+        if !supplemental.contains(value) {
+            supplemental.push(value.clone());
+        }
+    }
 }
 
 fn stream_continuation_identity_conflicts(
@@ -6738,27 +6835,67 @@ fn frame_capture_text(protocol: PassthroughProtocol, frame: &[u8], scan: &str) -
     scan.to_string()
 }
 
-/// The SSE error frame appended when an output guardrail blocks mid-relay,
-/// in the protocol of the stream it ends: the frame `/v1/messages` emits for
-/// the same refusal on an Anthropic Messages stream, the one
-/// `/v1/chat/completions` emits on every other.
-fn guardrail_error_frame(
-    anthropic: bool,
-    guardrail_name: Option<&str>,
-    unavailable: Option<&str>,
-) -> Bytes {
-    if anthropic {
-        return Bytes::from(crate::messages::guardrail_block_frame(
-            guardrail_name,
-            unavailable,
-        ));
+/// The SSE error frames appended when an output guardrail blocks mid-relay, in
+/// the protocol of the stream they end: what the typed endpoint of that
+/// protocol emits for the same refusal.
+struct RefusalFrames {
+    protocol: PassthroughProtocol,
+    /// The chat envelope also carries Anthropic Messages streams; the first
+    /// frame that says which one decides.
+    anthropic: Option<bool>,
+    /// A Responses stream's opening Response object, and the
+    /// `sequence_number` after the last one read.
+    response: Option<serde_json::Value>,
+    next_seq: u64,
+}
+
+impl RefusalFrames {
+    fn new(protocol: PassthroughProtocol) -> Self {
+        Self {
+            protocol,
+            anthropic: None,
+            response: None,
+            next_seq: 0,
+        }
     }
-    let frame = format!(
-        "event: error\ndata: {}\n\n",
-        crate::error::guardrail_block_frame_payload(guardrail_name, unavailable)
-    );
-    crate::error::note_client_error_frame(&frame);
-    Bytes::from(frame)
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        if self.anthropic.is_none() && is_messages_family(self.protocol) {
+            self.anthropic = anthropic_stream_frame(event);
+        }
+        if self.protocol == PassthroughProtocol::OpenaiResponses {
+            if let Some(seq) = event.get("sequence_number").and_then(|seq| seq.as_u64()) {
+                self.next_seq = self.next_seq.max(seq.saturating_add(1));
+            }
+            if event.get("type").and_then(|t| t.as_str()) == Some("response.created") {
+                self.response = event.get("response").cloned();
+            }
+        }
+    }
+
+    fn render(&self, guardrail_name: Option<&str>, unavailable: Option<&str>) -> Bytes {
+        if self.protocol == PassthroughProtocol::OpenaiResponses {
+            return crate::responses::refusal_frames(
+                self.response.as_ref(),
+                self.next_seq,
+                guardrail_name,
+                unavailable,
+            );
+        }
+        let requested = self.protocol == PassthroughProtocol::AnthropicMessages;
+        if self.anthropic.unwrap_or(requested) {
+            return Bytes::from(crate::messages::guardrail_block_frame(
+                guardrail_name,
+                unavailable,
+            ));
+        }
+        let frame = format!(
+            "event: error\ndata: {}\n\n",
+            crate::error::guardrail_block_frame_payload(guardrail_name, unavailable)
+        );
+        crate::error::note_client_error_frame(&frame);
+        Bytes::from(frame)
+    }
 }
 
 /// Whether a relayed chat-envelope frame is an Anthropic Messages event
@@ -6798,6 +6935,15 @@ async fn wait_for_stream_lease_loss(receiver: &mut tokio::sync::watch::Receiver<
     }
 }
 
+/// The error that breaks a relayed body off where the upstream did, so the
+/// client does not take a cut answer for a complete one. The frames released
+/// before it are written out first: the connection drops what it still buffers
+/// when the body fails.
+async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
+    tokio::task::yield_now().await;
+    err
+}
+
 /// Relay an opaque upstream SSE representation without parsing or mutating
 /// its frames. This covers non-success error contracts and successful replies
 /// in a content coding. The telemetry guard still fires from `Drop` when the
@@ -6816,8 +6962,14 @@ fn stream_opaque_response(
 
     let route_name = telemetry.route_name.clone();
     let mut lease_loss = stream_hold.lease_loss_receiver();
+    // The server stops polling a sized body once that many bytes are written,
+    // so the relay never sees its own end: reaching the length is the end.
+    let expected_len = upstream_resp.content_length();
+    telemetry.reached_end = expected_len == Some(0);
     let stream = async_stream::stream! {
         let _stream_hold = stream_hold;
+        let mut relayed = 0;
+        let mut aborted: Option<axum::BoxError> = None;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
         let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
             aisix_gateway::upstream_body_stream(upstream_resp),
@@ -6847,7 +6999,9 @@ fn stream_opaque_response(
                     if !status.is_success() {
                         telemetry.keep_error_detail(&chunk);
                     }
-                    yield Ok::<_, std::convert::Infallible>(chunk);
+                    relayed += chunk.len() as u64;
+                    telemetry.reached_end = expected_len.is_some_and(|len| relayed >= len);
+                    yield Ok::<_, axum::BoxError>(chunk);
                 }
                 Err(err) => {
                     let bridge = if status.is_success() {
@@ -6861,6 +7015,7 @@ fn stream_opaque_response(
                         error = %telemetry.error_message,
                         "passthrough-route opaque SSE relay failed mid-stream",
                     );
+                    aborted = Some(err.into());
                     break;
                 }
             }
@@ -6872,8 +7027,12 @@ fn stream_opaque_response(
                 error = %telemetry.error_message,
                 "passthrough-route opaque SSE relay timed out mid-stream",
             );
+            aborted = Some(err.into());
         }
         telemetry.finish().await;
+        if let Some(err) = aborted {
+            yield Err(abort_relay(err).await);
+        }
     };
 
     let mut response = Response::builder()
@@ -6959,7 +7118,8 @@ fn stream_response(
         // Under a window, per held frame: the text it carries per channel
         // and the content it holds.
         let mut pending_spans: Vec<WindowFrame> = Vec::new();
-        let mut supplemental_seq = 0usize;
+        // The supplementary values given to the window.
+        let mut window_supplemental = std::collections::HashSet::new();
         // Under a window, the tool-call arguments streamed so far, read by
         // value and scanned whole with every window (as the typed relays
         // do), never a window channel; bounded by the hold cap.
@@ -7000,9 +7160,9 @@ fn stream_response(
         // Degrades a hold-back policy to live forwarding after a fail-open cap hit.
         let mut fail_opened = false;
         let mut blocked = false;
-        // The chat envelope also carries Anthropic Messages streams; the
-        // first frame that says which one decides the refusal frame's shape.
-        let mut anthropic: Option<bool> = None;
+        // What the upstream's stream broke off on, before its end.
+        let mut broken: Option<(aisix_gateway::BridgeError, axum::BoxError)> = None;
+        let mut refusal = RefusalFrames::new(protocol);
 
         'outer: loop {
             let chunk = match tokio::select! {
@@ -7017,16 +7177,8 @@ fn stream_response(
             } {
                 Some(Ok(c)) => c,
                 Some(Err(err)) => {
-                    // The response head is already on the wire, so there is
-                    // no status left to carry the failure — record it on the
-                    // event instead of ending as a silent success.
                     let bridge = crate::dispatch::reqwest_error_to_bridge(&err, telemetry.started);
-                    telemetry.record_failure(&bridge);
-                    tracing::warn!(
-                        route = %route_name,
-                        error = %telemetry.error_message,
-                        "passthrough-route upstream stream failed mid-relay",
-                    );
+                    broken = Some((bridge, err.into()));
                     break;
                 }
                 None => break,
@@ -7071,15 +7223,15 @@ fn stream_response(
                             capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
-                            yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                            yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                             break 'outer;
                             }
                         }
                     }
                 }
                 let event = frame_event(protocol, telemetry.metering, &frame);
-                if anthropic.is_none() && is_messages_family(protocol) {
-                    anthropic = event.as_ref().and_then(anthropic_stream_frame);
+                if let Some(event) = &event {
+                    refusal.observe(event);
                 }
                 if let Some(err) = event.as_ref().and_then(|event| frame_in_band_error(protocol, event)) {
                     telemetry.record_failure(&err);
@@ -7140,7 +7292,7 @@ fn stream_response(
                             capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
-                            yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                            yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                             break 'outer;
                             }
                         }
@@ -7174,9 +7326,7 @@ fn stream_response(
                         pending_held.clear();
                         blocked = true;
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
-                        yield Ok(guardrail_error_frame(
-                            anthropic.unwrap_or(false),
-                            None,
+                        yield Ok(refusal.render(None,
                             Some(crate::error::TAG_UNSCANNABLE_BODY),
                         ));
                         break 'outer;
@@ -7198,7 +7348,7 @@ fn stream_response(
                         telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
-                        yield Ok::<_, std::convert::Infallible>(frame);
+                        yield Ok::<_, axum::BoxError>(frame);
                     }
                     StreamOutputPolicy::EndOfStreamCheck => {
                         if let Some(text) = guardrail_text.as_ref().filter(|_| !unevaluable_output) {
@@ -7231,7 +7381,7 @@ fn stream_response(
                             );
                             if let Some(w) = window.as_mut() {
                                 let received = window_args.received;
-                                spans = push_window_text(w, text, &mut supplemental_seq, &mut window_args);
+                                spans = push_window_text(w, text, &mut window_supplemental, &mut window_args);
                                 frame_args = (window_args.received - received).min(held);
                             }
                         }
@@ -7283,7 +7433,7 @@ fn stream_response(
                                 capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 pending.clear();
                                 pending_held.clear();
-                                yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                                yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
@@ -7309,7 +7459,7 @@ fn stream_response(
                                     blocked = true;
                                     telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
                                     capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
-                                    yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                                    yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
                                 let args_vouched = w.vouches_for_extra(window_args.received);
@@ -7388,7 +7538,7 @@ fn stream_response(
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
                                 capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
-                                yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                                yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
                         }
@@ -7406,18 +7556,49 @@ fn stream_response(
         }
 
         if let Some(err) = read_timeout.fired() {
-            telemetry.record_failure(&err);
-            tracing::warn!(
-                route = %route_name,
-                error = %telemetry.error_message,
-                "passthrough-route upstream stream timed out mid-relay",
-            );
+            let cause = err.to_string().into();
+            broken = Some((err, cause));
+        }
+        let mut rest = splitter.take_rest();
+        let mut aborted = None;
+        if let Some((err, cause)) = broken.filter(|_| !blocked) {
+            // An event the upstream never finished is neither scanned nor
+            // sent on: a client discards it too. It can still name its usage.
+            if !live {
+                let rest = std::mem::take(&mut rest);
+                let event = frame_event(protocol, telemetry.metering, &rest);
+                let (_, usage, labelled) =
+                    read_frame(protocol, telemetry.metering, &rest, event.as_ref(), telemetry.record.as_mut());
+                if let Some(u) = labelled {
+                    merge_usage(&mut telemetry.labelled_usage, u);
+                }
+                if let Some(u) = usage {
+                    merge_usage(&mut telemetry.usage, u);
+                }
+            }
+            if telemetry.record.as_ref().is_some_and(StreamRecord::complete) {
+                tracing::warn!(
+                    route = %route_name,
+                    error = %err,
+                    "passthrough-route upstream stream failed after its complete answer",
+                );
+            } else {
+                // The response head is already on the wire, so there is no
+                // status left to carry the failure: record it on the event,
+                // and break the body off once what is held is released.
+                telemetry.record_failure(&err);
+                tracing::warn!(
+                    route = %route_name,
+                    error = %telemetry.error_message,
+                    "passthrough-route upstream stream failed mid-relay",
+                );
+                aborted = Some(cause);
+            }
         }
 
         if !blocked {
             // Trailing bytes with no frame terminator, plus the final scan
             // of whatever the policy has not cleared yet.
-            let rest = splitter.take_rest();
             if !rest.is_empty() {
                 // The raw half of the hold-back cap is knowable without
                 // decoding the unterminated tail. Decide it before a parser
@@ -7449,7 +7630,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                        yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                         telemetry.finish().await;
                         return;
                     }
@@ -7467,8 +7648,8 @@ fn stream_response(
                     }
                     None => {
                 let event = frame_event(protocol, telemetry.metering, &rest);
-                if anthropic.is_none() && is_messages_family(protocol) {
-                    anthropic = event.as_ref().and_then(anthropic_stream_frame);
+                if let Some(event) = &event {
+                    refusal.observe(event);
                 }
                 let (parts, usage, labelled) =
                     read_frame(protocol, telemetry.metering, &rest, event.as_ref(), telemetry.record.as_mut());
@@ -7522,7 +7703,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                        yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                         telemetry.finish().await;
                         return;
                     }
@@ -7565,9 +7746,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
-                        yield Ok(guardrail_error_frame(
-                            anthropic.unwrap_or(false),
-                            None,
+                        yield Ok(refusal.render(None,
                             Some(crate::error::TAG_UNSCANNABLE_BODY),
                         ));
                         telemetry.finish().await;
@@ -7594,7 +7773,7 @@ fn stream_response(
                     );
                     if let Some(w) = window.as_mut() {
                         let received = window_args.received;
-                        push_window_text(w, text, &mut supplemental_seq, &mut window_args);
+                        push_window_text(w, text, &mut window_supplemental, &mut window_args);
                         let args = (window_args.received - received).min(held);
                         window_args.in_held += args;
                         if args > 0 {
@@ -7633,7 +7812,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                        yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                         telemetry.finish().await;
                         return;
                     }
@@ -7699,7 +7878,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                        yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                         telemetry.finish().await;
                         return;
                     }
@@ -7735,7 +7914,7 @@ fn stream_response(
                             pending.clear();
                             pending_held.clear();
                             telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                            yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                            yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                             telemetry.finish().await;
                             return;
                         }
@@ -7758,6 +7937,9 @@ fn stream_response(
         // a guardrail block); only a client that went away first leaves this
         // unset, and the emit turns that into a 499.
         telemetry.finish().await;
+        if let Some(err) = aborted {
+            yield Err(abort_relay(err).await);
+        }
     };
 
     // Re-attach the request span (the body is polled after the request-id
@@ -7916,7 +8098,7 @@ impl WindowArguments {
 fn push_window_text(
     w: &mut crate::stream_window::WindowHold<String>,
     text: &StreamGuardrailText,
-    supplemental_seq: &mut usize,
+    supplemental: &mut std::collections::HashSet<String>,
     args: &mut WindowArguments,
 ) -> Vec<(String, usize)> {
     let mut spans = Vec::new();
@@ -7965,9 +8147,12 @@ fn push_window_text(
         spans.push((c.key.clone(), c.text.len()));
     }
     for v in text.supplemental.iter().filter(|v| !v.is_empty()) {
+        // One seen before is scanned, or held ahead of this frame until it is.
+        if !supplemental.insert(v.clone()) {
+            continue;
+        }
         // Never a carrier key, which is a protocol path.
-        let key = format!("{WINDOW_SUPPLEMENTAL}{supplemental_seq}");
-        *supplemental_seq += 1;
+        let key = format!("{WINDOW_SUPPLEMENTAL}{}", supplemental.len());
         w.push(key.clone(), v);
         spans.push((key, v.len()));
     }
@@ -8128,6 +8313,9 @@ struct RouteTelemetry {
     /// When the upstream call itself began — the scope the two `upstream_*`
     /// figures are measured in, distinct from `started` (request receipt).
     attempt_started: Instant,
+    /// How long a buffered answer took to arrive; a stream's upstream is done
+    /// when the exchange is.
+    upstream_latency: Option<Duration>,
     status: u16,
     /// Every token dimension the exchange reported, accumulated field-wise
     /// across the response (buffered) or its frames (streamed).
@@ -8418,7 +8606,7 @@ impl RouteTelemetry {
         emit_access_log(
             &self.method,
             &self.path,
-            &self.route_name,
+            &self.provider_label,
             &self.api_key_id,
             self.status,
             // Same rule as the typed streaming endpoints, and the same
@@ -8518,7 +8706,10 @@ impl RouteTelemetry {
             provider_request_id: self.provider_request_id.clone(),
             provider_model_version: std::mem::take(&mut self.provider_model_version),
             finish_reason: std::mem::take(&mut self.finish_reason),
-            upstream_latency_ms: crate::attempt::measured_ms(self.attempt_started.elapsed()),
+            upstream_latency_ms: crate::attempt::measured_ms(
+                self.upstream_latency
+                    .unwrap_or_else(|| self.attempt_started.elapsed()),
+            ),
             upstream_ttft_ms: self.upstream_ttft_ms,
             // Streaming reports the caller's wait to the FIRST relayed
             // frame, per the field's contract — a relay is a delivery
@@ -8661,7 +8852,8 @@ struct AccessLogTokens {
 fn emit_access_log(
     method: &Method,
     path: &str,
-    route: &str,
+    // The `provider` label of the request's metrics.
+    provider: &str,
     api_key_id: &str,
     status: u16,
     // What the caller waited for: the first relayed frame on a streamed
@@ -8688,7 +8880,7 @@ fn emit_access_log(
         status,
         latency,
         duration,
-        provider: Some(route),
+        provider: Some(provider),
         model: None,
         upstream_model: target.upstream_model(),
         provider_key_id: target.provider_key_id(),
@@ -9496,6 +9688,86 @@ mod tests {
             !m.prefix_matched,
             "a mirrored path is never version-deduped"
         );
+    }
+
+    #[test]
+    fn a_route_naming_the_host_wins_over_a_wildcard() {
+        let snap = AisixSnapshot::new();
+        for (id, name, hosts, prefix) in [
+            ("a", "wild", "*.example.com", None),
+            ("b", "named", "API.example.com", None),
+            ("c", "wild-mcp", "*.example.com", Some("/mcp")),
+        ] {
+            snap.passthrough_routes.insert(route_entry(
+                id,
+                serde_json::json!({"name": name, "hosts": [hosts], "path_prefix": prefix,
+                    "target_url": "http://a", "provider_key_id": "pk"}),
+            ));
+        }
+        for (host, path, served) in [
+            ("api.example.com", "/v1/x", "named"),
+            ("web.example.com", "/v1/x", "wild"),
+            ("api.example.com", "/mcp/x", "wild-mcp"),
+        ] {
+            let matched = match_route(&snap, Some(host), path).unwrap();
+            assert_eq!(matched.entry.value.name, served, "{host}{path}");
+        }
+    }
+
+    #[test]
+    fn a_slash_at_the_end_of_a_path_prefix_is_not_part_of_it() {
+        let snap = AisixSnapshot::new();
+        for (id, name, hosts, prefix) in [
+            ("a", "short", None, "/p"),
+            ("b", "slashed", None, "/p/openai/"),
+            ("c", "whole-host", Some(["h.example"]), "/"),
+        ] {
+            snap.passthrough_routes.insert(route_entry(
+                id,
+                serde_json::json!({"name": name, "hosts": hosts, "path_prefix": prefix,
+                    "target_url": "http://a/v1", "provider_key_id": "pk"}),
+            ));
+        }
+        for (host, path, served, remainder) in [
+            (None, "/p/openai/files", "slashed", "/files"),
+            (None, "/p/openai/v1/files", "slashed", "/v1/files"),
+            (None, "/p/openai", "slashed", ""),
+            (None, "/p/openaix", "short", "/openaix"),
+            (Some("h.example"), "/v1/files", "whole-host", "/v1/files"),
+        ] {
+            let matched = match_route(&snap, host, path).unwrap();
+            assert_eq!(matched.entry.value.name, served, "{path}");
+            assert_eq!(matched.remainder, remainder, "{path}");
+        }
+        assert!(match_route(&snap, None, "/elsewhere").is_none());
+    }
+
+    /// Several upstreams name the tool in every argument delta: the name is
+    /// scanned once, however many frames repeat it.
+    #[test]
+    fn a_tool_name_repeated_in_every_delta_is_kept_once() {
+        let mut kept = Vec::new();
+        for i in 0..50 {
+            let frame = format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "function": {"name": "lookup", "arguments": i.to_string()}}
+                ]}}]})
+            );
+            let text = stream_guardrail_text(
+                PassthroughProtocol::OpenaiChat,
+                frame.as_bytes(),
+                String::new(),
+            );
+            append_stream_guardrail_text(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut kept,
+                &mut Vec::new(),
+                &text,
+            );
+        }
+        assert_eq!(kept, ["lookup"]);
     }
 
     #[test]
@@ -10394,7 +10666,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 {"type": "mcp_approval_response", "approval_request_id": "mcpr_APPROVALID",
                  "approve": true, "reason": "APPROVEREASON"},
                 {"type": "reasoning", "id": "rs_REASONID", "encrypted_content": "CIPHERTEXT",
-                 "summary": [{"type": "summary_text", "text": "REASONSUMMARY"}]}
+                 "summary": [{"type": "summary_text", "text": "REASONSUMMARY"}]},
+                {"type": "compaction", "encrypted_content": "CIPHERTEXT"}
             ]
         })
         .to_string();
@@ -10421,6 +10694,34 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             "CUSTOMINPUT",
         ] {
             assert!(scanned.contains(text), "{text} missing from {scanned:?}");
+        }
+    }
+
+    /// The ciphertext a Chat upstream returns beside its reasoning and tool
+    /// calls is not scan text when the turn is replayed; what sits beside it is.
+    #[test]
+    fn replayed_chat_ciphertext_is_not_scan_text() {
+        let body = serde_json::json!({"messages": [{
+            "role": "assistant",
+            "reasoning_details": [
+                {"type": "reasoning.text", "text": "SAIDTEXT", "signature": "CIPHERTEXT"},
+                {"type": "reasoning.encrypted", "data": "CIPHERTEXT"},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "SAIDBLOCK", "signature": "CIPHERTEXT"}],
+            "tool_calls": [{
+                "id": "c", "type": "function",
+                "function": {
+                    "name": "f", "arguments": "{\"thought_signature\":\"SAIDARGUMENT\"}",
+                    "provider_specific_fields": {"thought_signature": "CIPHERTEXT"},
+                },
+                "extra_content": {"google": {"thought_signature": "CIPHERTEXT", "note": "SAIDNOTE"}},
+            }],
+        }]});
+        let scanned =
+            request_guardrail_text(PassthroughProtocol::OpenaiChat, body.to_string().as_bytes());
+        assert!(!scanned.contains("CIPHERTEXT"), "{scanned}");
+        for said in ["SAIDTEXT", "SAIDBLOCK", "SAIDARGUMENT", "SAIDNOTE"] {
+            assert!(scanned.contains(said), "{said} missing from {scanned}");
         }
     }
 
@@ -12036,6 +12337,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         // Newly recognised among Raw bodies.
         let rerank = br#"{"model":"m","query":"q","documents":["a"]}"#;
         assert_eq!(shape(rerank), Some(RawUsageShape::Rerank));
+        let one = br#"{"model":"m","query":"q","documents":"a"}"#;
+        assert_eq!(shape(one), Some(RawUsageShape::Rerank));
         let nvidia = br#"{"model":"m","query":{"text":"q"},"passages":[{"text":"a"}]}"#;
         assert_eq!(shape(nvidia), Some(RawUsageShape::Rerank));
         let native = br#"{"model":"m","input":{"contents":[{"text":"hi"}]}}"#;
@@ -12080,6 +12383,10 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         let no_total =
             br#"{"usage":{"duration":0,"image_count":1,"image_tokens":128,"input_tokens":5}}"#;
         assert_eq!(usage(no_total), Some(usage_dims(133, 0)));
+        // No total on a generation answer: images are inside the input.
+        let generated =
+            br#"{"usage":{"input_tokens":1271,"image_tokens":1247,"output_tokens":55}}"#;
+        assert_eq!(usage(generated), Some(usage_dims(1271, 55)));
         let total_only = br#"{"output":{"results":[]},"usage":{"total_tokens":29}}"#;
         assert_eq!(usage(total_only), Some(totalled(29, 0, 29)));
         // The generic dimensions ride along.

@@ -34,6 +34,11 @@ impl AnswerFinish {
     pub(crate) fn for_request(model: &str, req: &ChatFormat) -> Self {
         let n = req.extra.get("n").and_then(serde_json::Value::as_u64);
         let n = n.map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        Self::for_choices(model, n)
+    }
+
+    /// For `n` choices.
+    pub(crate) fn for_choices(model: &str, n: u32) -> Self {
         Self::of(model, Some(n.max(1)))
     }
 
