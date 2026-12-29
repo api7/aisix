@@ -115,7 +115,7 @@ describe("native Gemini generation", () => {
       content_mode: "full",
     });
     upstreams.tools = await startOpenAiUpstream({
-      scriptedResponses: [{ nonStreamBody: ANSWER }, { nonStreamBody: FINAL }],
+      scriptedResponses: [ANSWER, FINAL, ANSWER, FINAL].map((nonStreamBody) => ({ nonStreamBody })),
     });
     upstreams.stream = await startOpenAiUpstream({
       streamEvents: STREAM.map((frame) => JSON.stringify(frame)),
@@ -211,8 +211,8 @@ describe("native Gemini generation", () => {
     await sls?.close();
   });
 
-  function call(alias: string, method: string, body: unknown, signal?: AbortSignal) {
-    return fetch(app!.proxyUrl + "/v1beta/models/" + alias + ":" + method, {
+  function call(alias: string, method: string, body: unknown, signal?: AbortSignal, version = "v1beta") {
+    return fetch(app!.proxyUrl + `/${version}/models/` + alias + ":" + method, {
       method: "POST", signal, headers: {
         "content-type": "application/json", ...CLIENT_CREDENTIALS,
         "x-client-tag": "antigravity",
@@ -221,10 +221,12 @@ describe("native Gemini generation", () => {
     });
   }
 
-  test("preserves native parts, unknown fields and an unsigned client tool result", async (ctx) => {
+  // Google's SDKs default to /v1. The upstream address is the provider key's
+  // either way.
+  test.for(["v1beta", "v1"])("preserves native parts, unknown fields and an unsigned client tool result on /%s", async (version, ctx) => {
     if (!app) return ctx.skip();
     for (const [request, expected] of [[ASK, ANSWER], [TOOL_RESULT, FINAL]] as const) {
-      const res = await call("tools", "generateContent", request);
+      const res = await call("tools", "generateContent", request, undefined, version);
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual(tagged(expected, "tools"));
       const sent = upstreams.tools.receivedRequests.at(-1)!;

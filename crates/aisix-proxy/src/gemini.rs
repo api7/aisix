@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 
 use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyState};
 
+/// Labels name the method, not the API version the caller's path spells:
+/// `/v1/models/{model}:{method}` is the same endpoint as `/v1beta/models/…`.
 pub(crate) const ENDPOINT: &str = "/v1beta/models/:model:generateContent";
 pub(crate) const STREAM_ENDPOINT: &str = "/v1beta/models/:model:streamGenerateContent";
 pub(crate) const COUNT_ENDPOINT: &str = "/v1beta/models/:model:countTokens";
@@ -37,7 +39,10 @@ pub(crate) fn unsupported_target() -> ProxyError {
 /// gateway serves. Every reader of such a path goes through here, so a
 /// method served by one is reserved, authenticated and labelled by all.
 pub(crate) fn path(path: &str) -> Option<(&str, GeminiAction)> {
-    let model_action = if let Some(short) = path.strip_prefix("/v1beta/models/") {
+    let model_action = if let Some(short) = path
+        .strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))
+    {
         short
     } else {
         let mut segments = path.strip_prefix("/v1beta1/projects/")?.splitn(7, '/');

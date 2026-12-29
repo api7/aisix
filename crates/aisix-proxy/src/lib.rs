@@ -166,6 +166,7 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/readyz", get(readyz))
         .route("/v1/models", get(models::list_models))
         .route("/v1beta/models/*model_action", any(gemini::entry))
+        .route("/v1/models/*model_action", any(gemini::entry))
         .route("/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action", any(gemini::entry))
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
@@ -434,6 +435,7 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
     }
     match path {
         "/v1beta/models/*model_action"
+        | "/v1/models/*model_action"
         | "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action" => {
             gemini::ENDPOINT
         }

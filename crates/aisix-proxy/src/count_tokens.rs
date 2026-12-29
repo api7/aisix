@@ -2,7 +2,7 @@
 //!
 //! - `POST /v1/messages/count_tokens` (Anthropic)
 //! - `POST /v1/responses/input_tokens` (OpenAI)
-//! - `POST /v1beta/models/{model}:countTokens` (Gemini), entered from
+//! - `POST /v1beta/models/{model}:countTokens` and its `/v1` spelling (Gemini), entered from
 //!   `gemini::entry`
 //!
 //! Coding agents size their context with these, some of them dozens of times

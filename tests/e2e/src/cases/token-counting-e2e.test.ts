@@ -463,10 +463,14 @@ describe("token counting on three ingresses", () => {
       expect(local.status, local.text).toBe(200);
       expect(local.json.totalTokens).toBeGreaterThan(20);
     }
-    const aliased = await post(
-      "/v1beta1/projects/p/locations/l/publishers/google/models/tc-studio:countTokens", flat,
-    );
-    expect(aliased.json.totalTokens, aliased.text).toBe(COUNTS.gemini);
+    for (const path of [
+      "/v1beta1/projects/p/locations/l/publishers/google/models/tc-studio:countTokens",
+      "/v1/models/tc-studio:countTokens",
+    ]) {
+      const aliased = await post(path, flat);
+      expect(aliased.json.totalTokens, aliased.text).toBe(COUNTS.gemini);
+      expect(aliased.sent[0].path).toBe("/v1beta/models/gemini-3.5-flash:countTokens");
+    }
   });
 
   test("OpenAI is sent a caller's own fields, and no generation field the gateway adds", async (ctx) => {
