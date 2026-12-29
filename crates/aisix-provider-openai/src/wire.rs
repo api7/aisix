@@ -50,6 +50,10 @@ pub struct OpenAiRequest<'a> {
     pub top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// `max_tokens` under the name OpenAI's own endpoint takes, set by
+    /// [`OpenAiRequest::rename_token_cap`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     pub stream: bool,
     /// On a streaming request, the caller's `stream_options` with
     /// `include_usage` forced to `true` — OpenAI-protocol upstreams omit
@@ -63,6 +67,17 @@ pub struct OpenAiRequest<'a> {
     pub stream_options: Option<serde_json::Value>,
     #[serde(flatten)]
     pub extra: RequestExtra<'a>,
+}
+
+impl OpenAiRequest<'_> {
+    /// [`crate::reasoning::apply_max_completion_tokens`] on the typed
+    /// request.
+    pub(crate) fn rename_token_cap(&mut self) {
+        let cap = self.max_tokens.take();
+        if !self.extra.fields.contains_key("max_completion_tokens") {
+            self.max_completion_tokens = cap;
+        }
+    }
 }
 
 /// The caller's unmodelled request fields, minus `stream_options` when
@@ -168,6 +183,7 @@ pub fn build_request<'a>(
         temperature: req.temperature,
         top_p: req.top_p,
         max_tokens: req.max_tokens,
+        max_completion_tokens: None,
         stream,
         stream_options: stream.then(|| stream_options_with_usage(req.extra.get("stream_options"))),
         extra: RequestExtra {
@@ -360,18 +376,18 @@ pub fn translated_chat_has_mid_instruction(
     body: &Value,
     messages_field: Option<&str>,
 ) -> bool {
-    let is_instruction =
-        |message: &Value| matches!(message["role"].as_str(), Some("system" | "developer"));
     req.translated_from_other_api
         && messages_field
             .and_then(|key| body.get(key))
             .and_then(Value::as_array)
             .is_some_and(|messages| {
-                messages
-                    .iter()
-                    .skip_while(|message| is_instruction(message))
-                    .any(is_instruction)
+                has_mid_instruction(messages.iter().map(|m| m["role"].as_str().unwrap_or("")))
             })
+}
+
+pub(crate) fn has_mid_instruction<'a>(roles: impl Iterator<Item = &'a str>) -> bool {
+    let is_instruction = |role: &&str| matches!(*role, "system" | "developer");
+    roles.skip_while(is_instruction).any(|r| is_instruction(&r))
 }
 
 pub use aisix_gateway::instructions::with_system_placement_hint;

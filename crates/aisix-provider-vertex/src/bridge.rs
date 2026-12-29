@@ -89,6 +89,7 @@ use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
     apply_param_constraints, apply_param_renames_tracking,
 };
+use aisix_provider_openai::unrewritten_chat_body;
 
 /// `anthropic_version` value Vertex's Claude `:rawPredict` endpoint
 /// requires in the request body. Distinct from the Bedrock value
@@ -910,21 +911,6 @@ impl Bridge for VertexBridge {
                 .get("task_type")
                 .cloned()
                 .or_else(|| req.input_type.clone().map(Into::into));
-            let instances: Vec<serde_json::Value> = req
-                .input
-                .iter()
-                .map(|text| {
-                    let mut instance = serde_json::json!({"content": text});
-                    if let Some(task_type) = &task_type {
-                        instance["task_type"] = task_type.clone();
-                    }
-                    if let Some(title) = req.extra.get("title") {
-                        instance["title"] = title.clone();
-                    }
-                    instance
-                })
-                .collect();
-            let mut body = serde_json::json!({"instances": instances});
             let mut parameters = serde_json::Map::new();
             if let Some(dims) = req.dimensions {
                 parameters.insert("outputDimensionality".into(), dims.into());
@@ -946,10 +932,35 @@ impl Bridge for VertexBridge {
                         .entry(key.clone())
                         .or_insert_with(|| value.clone());
                 }
-                body["parameters"] = parameters.into();
             }
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
+            // Written straight from the caller's inputs: a JSON object per
+            // input costs hundreds of times a short one's text.
+            let body = PredictEmbeddingsRequest {
+                instances: req
+                    .input
+                    .iter()
+                    .map(|content| PredictEmbeddingsInstance {
+                        content,
+                        task_type: task_type.as_ref(),
+                        title: req.extra.get("title"),
+                    })
+                    .collect(),
+                parameters,
+            };
+            let key = &ctx.provider_key;
+            let rewritten = key.request.as_ref().is_some_and(|r| r.rewrites_body())
+                || key
+                    .response
+                    .as_ref()
+                    .is_some_and(|r| r.content_list_to_string);
+            if rewritten {
+                let mut body = serde_json::to_value(&body)
+                    .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+                apply_body_overrides(&mut body, ctx);
+                outbound_bytes(&body)?
+            } else {
+                outbound_bytes(&body)?
+            }
         };
 
         let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
@@ -2095,6 +2106,23 @@ fn gemini_shared_request_type(req: &ChatFormat) -> Result<Option<&'static str>, 
     }
 }
 
+/// The `:predict` body of an embedding request.
+#[derive(serde::Serialize)]
+struct PredictEmbeddingsRequest<'a> {
+    instances: Vec<PredictEmbeddingsInstance<'a>>,
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    parameters: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct PredictEmbeddingsInstance<'a> {
+    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_type: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a serde_json::Value>,
+}
+
 /// Set the tier header, unless the provider key's `default_headers` or a
 /// forwarded client header already names one.
 fn with_shared_request_type(headers: &mut HeaderMap, tier: Option<&'static str>) {
@@ -2121,6 +2149,9 @@ fn openai_chat_body(
         drop_replayed_reasoning(&mut messages);
     }
     let typed = build_openai_request(req, upstream_id, &messages, stream);
+    if let Some(body) = unrewritten_chat_body(req, typed.clone(), false, &ctx.provider_key) {
+        return body;
+    }
     let mut body = serde_json::to_value(&typed)
         .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
     let messages_field = apply_body_overrides(&mut body, ctx);
@@ -2133,7 +2164,7 @@ fn openai_chat_body(
 /// The wire bytes of an outbound body. Called where the `Value` is a
 /// temporary, so it is gone before the upstream is awaited — see
 /// [`aisix_gateway::json_body`].
-fn outbound_bytes(body: &serde_json::Value) -> Result<bytes::Bytes, BridgeError> {
+fn outbound_bytes<T: serde::Serialize>(body: &T) -> Result<bytes::Bytes, BridgeError> {
     aisix_gateway::json_body(body)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))
 }

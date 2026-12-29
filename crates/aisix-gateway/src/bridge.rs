@@ -197,9 +197,10 @@ impl BridgeContext {
         }
     }
 
-    pub fn note_chat_audio_format(&self, body: &serde_json::Value) {
-        if let Some(mime) = body
-            .pointer("/audio/format")
+    /// `audio` is the outbound Chat Completions request's field of that name.
+    pub fn note_chat_audio_format(&self, audio: Option<&serde_json::Value>) {
+        if let Some(mime) = audio
+            .and_then(|audio| audio.get("format"))
             .and_then(serde_json::Value::as_str)
             .and_then(crate::chat::audio_mime_type)
         {

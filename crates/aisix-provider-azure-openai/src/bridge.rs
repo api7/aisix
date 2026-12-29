@@ -31,7 +31,6 @@ use reqwest::{header, Client, StatusCode};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
     apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
@@ -40,8 +39,9 @@ use aisix_provider_openai::wire::{
     build_request, embed_request_body, embed_response_into, messages_with_system_policy,
     response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
-    OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    OpenAiEmbedResponse, OpenAiRequest, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
+use aisix_provider_openai::{close_strict_response_format_schema, unrewritten_chat_body};
 
 use crate::aad_token_mint::TokenMinter;
 use crate::endpoint::{
@@ -684,6 +684,34 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
     Some(view)
 }
 
+/// The wire bytes of a chat request, and whether it is a translated one
+/// with an instruction after its opening messages.
+fn chat_body(
+    req: &ChatFormat,
+    typed: OpenAiRequest<'_>,
+    ctx: &BridgeContext,
+) -> Result<(bytes::Bytes, bool), BridgeError> {
+    let key = &ctx.provider_key;
+    if let Some(body) = unrewritten_chat_body(req, typed.clone(), true, key) {
+        ctx.note_chat_audio_format(req.extra.get("audio"));
+        return body;
+    }
+    let (outbound, messages_field) = prepare_outbound_body(
+        &typed,
+        req.gateway_strict_schema,
+        true,
+        key.request.as_ref(),
+        key.response.as_ref(),
+    )?;
+    ctx.note_chat_audio_format(outbound.get("audio"));
+    let body = aisix_gateway::json_body(&outbound)
+        .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+    Ok((
+        body,
+        translated_chat_has_mid_instruction(req, &outbound, messages_field),
+    ))
+}
+
 /// Apply RequestOverrides + ResponseOverrides flag-driven body
 /// transforms before sending. Mirrors `OpenAiBridge::prepare_outbound_body`.
 fn prepare_outbound_body<'a, T: serde::Serialize>(
@@ -833,20 +861,7 @@ impl Bridge for AzureOpenAiBridge {
             let messages =
                 messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, false);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                true,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            let body = aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-            (
-                body,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -1052,20 +1067,7 @@ impl Bridge for AzureOpenAiBridge {
             let messages =
                 messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, true);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                true,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            let body = aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-            (
-                body,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
