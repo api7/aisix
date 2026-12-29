@@ -247,6 +247,7 @@ pub(crate) struct ResponsesHeldContent {
 impl ResponsesHeldContent {
     /// Returns `None` when this is not one parseable Responses SSE frame; the
     /// caller then uses the conservative generic held-content extraction.
+    #[cfg(test)]
     pub(crate) fn observe_sse_frame(&mut self, frame: &[u8]) -> Option<usize> {
         if self.saturated {
             return None;
