@@ -1210,6 +1210,12 @@ impl ProxyError {
     /// and upstream-message logic so the two envelope
     /// renderers can't drift on those rules.
     pub fn into_anthropic_response(self) -> Response {
+        self.anthropic_response()
+    }
+
+    /// [`Self::into_anthropic_response`] for a caller that still records the
+    /// error.
+    pub(crate) fn anthropic_response(&self) -> Response {
         let status = self.status();
         let retry_after = self.retry_after_secs();
         let rate_limit_detail = self.rate_limit_detail();
