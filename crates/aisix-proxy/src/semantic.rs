@@ -1717,7 +1717,7 @@ fn embed_part<'a>(
                         call.timeout,
                         call.request_id,
                         call.purpose,
-                        batch,
+                        batch.to_vec(),
                     )
                     .await
                     .map_err(Arc::new),
@@ -1794,7 +1794,7 @@ pub(crate) async fn embed_texts(
     timeout: Option<std::time::Duration>,
     request_id: &str,
     purpose: InternalCallPurpose,
-    texts: &[String],
+    texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>, EmbedTextsError> {
     // Detached: this is a dispatch the GATEWAY decided to make — for a
     // semantic guardrail, a semantic route, or the semantic cache — not one
@@ -1822,7 +1822,7 @@ async fn embed_texts_inner(
     timeout: Option<std::time::Duration>,
     request_id: &str,
     purpose: InternalCallPurpose,
-    texts: &[String],
+    texts: Vec<String>,
 ) -> Result<Vec<Vec<f32>>, EmbedTextsError> {
     let model = &embed_entry.value;
     crate::dispatch::require_provider(model)?;
@@ -1832,12 +1832,13 @@ async fn embed_texts_inner(
     let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
     let dimensions = model.embedding.as_ref().map(|e| e.dimensions);
 
+    let sent = texts.len();
     let req = EmbeddingRequest {
         extra: Default::default(),
         token_input: None,
         model: upstream_model,
-        input: texts.to_vec(),
-        input_was_single: texts.len() == 1,
+        input: texts,
+        input_was_single: sent == 1,
         encoding_format: Some("float".to_string()),
         dimensions,
         input_type: None,
@@ -1877,7 +1878,7 @@ async fn embed_texts_inner(
             match crate::embeddings::reported_prompt_tokens(&resp.usage) {
                 Some(reported) => (reported, false),
                 None => {
-                    let estimated = estimate_embedding_tokens(model, texts).await;
+                    let estimated = estimate_embedding_tokens(model, req.input).await;
                     (estimated, estimated > 0)
                 }
             },
@@ -1934,11 +1935,11 @@ async fn embed_texts_inner(
             }
         }
     }
-    if out.len() != texts.len() {
+    if out.len() != sent {
         return Err(EmbedTextsError::UnusableResponse(format!(
             "embedding endpoint returned {} vectors for {} inputs",
             out.len(),
-            texts.len(),
+            sent,
         )));
     }
     Ok(out)
@@ -1946,9 +1947,8 @@ async fn embed_texts_inner(
 
 /// The local token estimate of an embedding batch the upstream reported no
 /// usage for, counted off the request worker unless the input is small.
-async fn estimate_embedding_tokens(model: &Model, texts: &[String]) -> u32 {
+async fn estimate_embedding_tokens(model: &Model, texts: Vec<String>) -> u32 {
     let upstream_model = model.upstream_model().unwrap_or("unknown").to_owned();
-    let texts = texts.to_vec();
     let bytes = texts
         .iter()
         .fold(0usize, |n, s| n.saturating_add(s.len()).saturating_add(3));
@@ -2156,7 +2156,7 @@ mod tests {
                 None,
                 "req-embed",
                 InternalCallPurpose::SemanticRouteEmbedding,
-                &["scan me".to_string()],
+                vec!["scan me".to_string()],
             )
             .await
             .expect_err("premise: no bridge is registered, so this must fail");

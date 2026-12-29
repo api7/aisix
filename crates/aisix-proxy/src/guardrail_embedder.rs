@@ -21,6 +21,7 @@
 //! vector for the same text under the same model instead of each paying for
 //! it.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -109,12 +110,17 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
                 Some(Ok(hit.as_ref().clone()))
             })
             .collect();
-        let misses: Vec<String> = texts
-            .iter()
-            .zip(&vectors)
-            .filter(|(_, hit)| hit.is_none())
-            .map(|(text, _)| text.clone())
-            .collect();
+        // Screened text, never cached, is all missing: not worth a copy.
+        let misses: Cow<'_, [String]> = if cacheable {
+            texts
+                .iter()
+                .zip(&vectors)
+                .filter(|(_, hit)| hit.is_none())
+                .map(|(text, _)| text.clone())
+                .collect()
+        } else {
+            Cow::Borrowed(texts)
+        };
         if !misses.is_empty() {
             let answers = crate::semantic::embed_each(
                 &crate::semantic::EmbedCall {
@@ -129,7 +135,7 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
             )
             .await;
             let holes = vectors.iter_mut().filter(|slot| slot.is_none());
-            for ((hole, text), answer) in holes.zip(&misses).zip(answers) {
+            for ((hole, text), answer) in holes.zip(misses.iter()).zip(answers) {
                 if let (true, Ok(vector)) = (cacheable, &answer) {
                     self.cache.insert(&space, text, Arc::new(vector.clone()));
                 }

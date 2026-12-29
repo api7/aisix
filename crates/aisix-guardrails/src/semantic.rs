@@ -344,8 +344,8 @@ impl SemanticGuardrail {
                 return out;
             }
             size = size.div_ceil(2);
-            let mut pieces = crate::chunk::chunk_text(text, size)
-                .filter(|piece| !crate::chunk::is_blank(piece));
+            let mut pieces =
+                crate::chunk::chunk_text(text, size).filter(|piece| !crate::chunk::is_blank(piece));
             let Some(first) = pieces.next() else {
                 return out;
             };

@@ -1085,7 +1085,6 @@ async fn cache_semantic_embed(
     request_id: &str,
 ) -> Option<Vec<f32>> {
     let started = Instant::now();
-    let texts = [sem.text.clone()];
     // Same deadline chain as the semantic router's embed call: the
     // policy knob wins, then the embedding model's own `timeout`, then
     // the deployment default — a hung embedding upstream must not stall
@@ -1101,7 +1100,7 @@ async fn cache_semantic_embed(
         embed_deadline,
         request_id,
         aisix_obs::InternalCallPurpose::SemanticCacheEmbedding,
-        &texts,
+        vec![sem.text.clone()],
     )
     .await
     {
