@@ -20,6 +20,7 @@
 //! `thinking_blocks` ([`seal_message`], [`open_replayed`]).
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -534,12 +535,8 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
     if let Some(top) = extra.get("top_logprobs").filter(|v| !v.is_null()) {
         body.insert("top_logprobs".into(), top.clone());
     }
-    let mut seen = Vec::with_capacity(include.len());
-    include.retain(|v| {
-        let new = !seen.contains(v);
-        seen.push(v.clone());
-        new
-    });
+    let mut seen = HashSet::with_capacity(include.len());
+    include.retain(|v| seen.insert(v.clone()));
     if !include.is_empty() {
         body.insert("include".into(), include.into());
     }
@@ -570,7 +567,7 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
 /// the reasoning items it carries from `provider_key`'s upstream, its text
 /// as an assistant message, then its tool calls.
 fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
-    let custom_calls: Vec<&str> = messages
+    let custom_calls: HashSet<&str> = messages
         .iter()
         .filter(|m| m.role == Role::Assistant)
         .filter_map(|m| m.extra.get("tool_calls").and_then(Value::as_array))
@@ -607,7 +604,7 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
                     ),
                     _ => m.content_str().into_owned().into(),
                 };
-                let kind = if custom_calls.contains(&call_id.as_str()) {
+                let kind = if custom_calls.contains(call_id.as_str()) {
                     "custom_tool_call_output"
                 } else {
                     "function_call_output"
@@ -1726,6 +1723,44 @@ mod tests {
                 "reasoning.encrypted_content",
                 "message.output_text.logprobs"
             ])
+        );
+    }
+
+    #[test]
+    fn include_keeps_the_first_of_each_entry_in_the_callers_order() {
+        let req = chat(json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "logprobs": true,
+            "include": ["b", {"k": [1]}, "a", "b", 1, {"k": [1]}, 1.0, null, null],
+        }));
+        assert_eq!(
+            build_request(&req, "gpt-x", "pk", false)["include"],
+            json!(["b", {"k": [1]}, "a", 1, 1.0, null, "message.output_text.logprobs"])
+        );
+    }
+
+    #[test]
+    fn a_tool_result_takes_the_kind_of_the_call_it_answers() {
+        let req = chat(json!({"model": "m", "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "custom", "custom": {"name": "run", "input": "x"}},
+                {"id": "f1", "type": "function", "function": {"name": "look", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "f1", "content": "1"},
+            {"role": "tool", "tool_call_id": "c1", "content": "2"},
+            {"role": "tool", "tool_call_id": "none", "content": "3"},
+        ]}));
+        let body = build_request(&req, "gpt-x", "pk", false);
+        let kinds: Vec<_> = body["input"].as_array().unwrap()[2..]
+            .iter()
+            .map(|i| (i["type"].as_str().unwrap(), i["call_id"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("function_call_output", "f1"),
+                ("custom_tool_call_output", "c1"),
+                ("function_call_output", "none"),
+            ]
         );
     }
 
