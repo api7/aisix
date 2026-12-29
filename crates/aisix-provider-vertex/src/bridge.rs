@@ -666,6 +666,7 @@ async fn map_http_error(status: StatusCode, resp: reqwest::Response) -> BridgeEr
     } = aisix_gateway::read_body_capped(resp, aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES).await;
     // Only a body labelled JSON is read for `error.status`; this is Vertex's own
     // check, and `capture_upstream_error_http` parses whatever the label says.
+    let body = aisix_gateway::error_document(&body);
     let kind = is_json.then(|| parse_vertex_error_status(&body)).flatten();
     let message = aisix_gateway::upstream_error_message(&body);
     let parsed = kind.as_ref().map(|_| {

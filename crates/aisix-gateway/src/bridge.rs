@@ -950,6 +950,7 @@ pub fn upstream_status_of_body(
     wire: UpstreamWire,
     parse: impl FnOnce(&[u8]) -> Option<UpstreamErrorView>,
 ) -> BridgeError {
+    let body = &*error_document(body);
     let parsed = parse(body).map(cap_error_view);
     let message = parsed
         .as_ref()
@@ -1017,6 +1018,19 @@ pub async fn capture_upstream_error_http(
     // attempting it unconditionally is safe and strictly more robust.
     upstream_status_of_body(status.as_u16(), &body, retry_after, wire, parse)
         .with_body_read_error(read_error)
+}
+
+/// An error body as the one object its readers expect: Google's
+/// OpenAI-compatible API wraps it in an array of one.
+pub fn error_document(body: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if body.trim_ascii_start().first() == Some(&b'[') {
+        if let Ok([element]) = serde_json::from_slice::<[serde_json::Value; 1]>(body) {
+            if element.get("error").is_some_and(|e| e.is_object()) {
+                return element.to_string().into_bytes().into();
+            }
+        }
+    }
+    body.into()
 }
 
 /// Truncate every parsed string at the same cap as the outer `message`.

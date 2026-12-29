@@ -80,15 +80,44 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
             obj.insert(name.into(), count.into());
         }
     }
-    obj.shift_remove("propertyOrdering");
-    obj.shift_remove("property_ordering");
+    let ordering = obj
+        .shift_remove("propertyOrdering")
+        .or_else(|| obj.shift_remove("property_ordering"));
     if let Some(Value::Object(properties)) = obj.get_mut("properties") {
+        // JSON Schema has no ordering of its own: both sides write an
+        // object's members in the order the schema lists them.
+        if let Some(ordering) = ordering.as_ref().and_then(Value::as_array) {
+            let mut rest = std::mem::take(properties);
+            for name in ordering.iter().filter_map(Value::as_str) {
+                if let Some((name, prop)) = rest.shift_remove_entry(name) {
+                    properties.insert(name, prop);
+                }
+            }
+            properties.extend(rest);
+        }
         for prop in properties.values_mut() {
             *prop = json_schema(prop.take())?;
         }
     }
     if let Some(items) = obj.get_mut("items") {
         *items = json_schema(items.take())?;
+    }
+    if let Some(others) = obj
+        .shift_remove("additionalProperties")
+        .or_else(|| obj.shift_remove("additional_properties"))
+    {
+        obj.insert("additionalProperties".into(), json_schema(others)?);
+    }
+    // Vertex AI's spelling of shared definitions.
+    if let Some(mut defs) = obj.shift_remove("defs") {
+        for def in defs.as_object_mut().into_iter().flat_map(Map::values_mut) {
+            *def = json_schema(def.take())?;
+        }
+        obj.insert("$defs".into(), defs);
+    }
+    if let Some(Value::String(target)) = obj.shift_remove("ref") {
+        let target = target.replacen("#/defs/", "#/$defs/", 1);
+        obj.insert("$ref".into(), target.into());
     }
     if let Some(mut options) = obj
         .shift_remove("anyOf")
@@ -206,6 +235,26 @@ pub(super) fn contents(body: &Value) -> &[Value] {
             .map(Vec::as_slice)
             .unwrap_or_else(|| std::slice::from_ref(v))
     })
+}
+
+/// Write a lone part in `parts`, which Google reads as a list of one, as that
+/// list, the shape every reader of a turn expects.
+pub(super) fn list_parts(body: &mut Value) {
+    let list = |turn: &mut Value| {
+        if let Some(parts) = turn.get_mut("parts").filter(|p| p.is_object()) {
+            *parts = Value::Array(vec![parts.take()]);
+        }
+    };
+    for name in ["systemInstruction", "system_instruction"] {
+        if let Some(system) = body.get_mut(name) {
+            list(system);
+        }
+    }
+    match body.get_mut("contents") {
+        Some(Value::Array(turns)) => turns.iter_mut().for_each(list),
+        Some(turn) => list(turn),
+        None => {}
+    }
 }
 
 /// The generateContent request a countTokens body asks about: the body
@@ -409,7 +458,13 @@ impl History<'_> {
             blocks.push(json!({"type":"text","text":execution_text}));
         }
         if !blocks.is_empty() || !calls.is_empty() || !thoughts.is_empty() {
-            let mut msg = json!({"role":role,"content":if blocks.is_empty() {Value::Null} else {content(blocks)}});
+            // Chat Completions requires `content` of a turn without calls.
+            let content = match blocks.is_empty() {
+                false => content(blocks),
+                true if calls.is_empty() => "".into(),
+                true => Value::Null,
+            };
+            let mut msg = json!({"role":role,"content":content});
             if !calls.is_empty() {
                 msg["tool_calls"] = calls.into();
             }
@@ -495,8 +550,10 @@ pub(crate) fn translate(
                     Value::Number(n)
                 }
                 "max_tokens" | "n" | "top_logprobs" | "seed" => {
+                    // ProtoJSON writes an integer as `256.0` or "256" too.
                     let n = v
                         .as_i64()
+                        .or_else(|| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64))
                         .or_else(|| v.as_str()?.parse::<i64>().ok())
                         .ok_or_else(|| invalid(format!("expected integer for {camel}")))?;
                     Value::from(n)
@@ -547,6 +604,14 @@ pub(crate) fn translate(
     {
         req["reasoning_effort"] = level.to_ascii_lowercase().into();
     }
+    // `unspecified` is no tier, and any other value has no Chat Completions
+    // counterpart.
+    let tier = field(body, "serviceTier", "service_tier").and_then(Value::as_str);
+    match tier.map(str::to_ascii_lowercase).as_deref() {
+        Some(tier @ ("flex" | "priority")) => req["service_tier"] = tier.into(),
+        Some("standard") => req["service_tier"] = "default".into(),
+        _ => {}
+    }
     if let Some(tools) = present(body, "tools") {
         let mut declarations = Vec::new();
         for tool in array(tools)? {
@@ -578,7 +643,8 @@ pub(crate) fn translate(
         .and_then(|cfg| field(cfg, "functionCallingConfig", "function_calling_config"))
     {
         let names = field(config, "allowedFunctionNames", "allowed_function_names");
-        let choice = match config.get("mode").and_then(Value::as_str).unwrap_or("AUTO") {
+        let mode = config.get("mode").and_then(Value::as_str);
+        let choice = match mode.unwrap_or("AUTO").to_ascii_uppercase().as_str() {
             "ANY" if names.is_some_and(|n| n.as_array().is_some_and(|a| a.len() == 1)) => {
                 json!({"type":"function","function":{"name":names.unwrap()[0]}})
             }
@@ -596,7 +662,11 @@ pub(crate) fn translate(
             "NONE" => json!("none"),
             _ => return Err(invalid("unknown functionCallingConfig.mode")),
         };
-        req["tool_choice"] = choice;
+        // Chat Completions refuses a `tool_choice` without `tools`; Google's
+        // own tools have no place there.
+        if req.get("tools").is_some() {
+            req["tool_choice"] = choice;
+        }
     }
     let mut chat: ChatFormat = serde_json::from_value(req).map_err(|e| invalid(e.to_string()))?;
     chat.translated_from_other_api = true;

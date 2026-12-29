@@ -151,6 +151,35 @@ fn forward_client_headers(headers: &mut HeaderMap, ctx: &UpstreamHeaderContext<'
     }
 }
 
+/// Every spelling `body` writes the field at the dot-separated `path` in,
+/// whichever of its camelCase and snake_case names `path` uses.
+fn written_paths(body: &Value, path: &str) -> Vec<String> {
+    fn camel(name: &str) -> String {
+        let mut words = name.split('_');
+        let mut out = words.next().unwrap_or_default().to_owned();
+        for word in words {
+            let mut chars = word.chars();
+            out.extend(chars.next().map(|c| c.to_ascii_uppercase()));
+            out.push_str(chars.as_str());
+        }
+        out
+    }
+    let mut found = vec![(body, String::new())];
+    for segment in path.split('.').map(camel) {
+        let mut next = Vec::new();
+        for (node, prefix) in found {
+            for (key, value) in node.as_object().into_iter().flatten() {
+                if camel(key) == segment {
+                    let dot = if prefix.is_empty() { "" } else { "." };
+                    next.push((value, format!("{prefix}{dot}{key}")));
+                }
+            }
+        }
+        found = next;
+    }
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
 /// `platform` is the bridge that serves the model on its own Gemini routes
 /// (Gemini on Vertex AI); `None` sends to the provider key's Gemini API base.
 async fn send(
@@ -170,6 +199,11 @@ async fn send(
             (url, headers)
         }
         None => {
+            crate::attribution::note_egress_protocol(
+                &ctx.model_id,
+                &ctx.provider_key_id,
+                WIRE_PROTOCOL,
+            );
             let key = crate::dispatch::require_api_key(pk, &ctx.model)
                 .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
             (
@@ -184,7 +218,18 @@ async fn send(
         .map(|d| d.saturating_sub(token_started.elapsed()));
     if let Some(overrides) = pk.request.as_ref().filter(|r| r.rewrites_body()) {
         let body = body.to_mut();
-        apply_param_renames(body, &overrides.param_renames);
+        // Google takes a field under its camelCase and its snake_case name,
+        // so an override names both.
+        let renames = overrides
+            .param_renames
+            .iter()
+            .flat_map(|(from, to)| {
+                written_paths(body, from)
+                    .into_iter()
+                    .map(move |from| (from, to.clone()))
+            })
+            .collect();
+        apply_param_renames(body, &renames);
         if let Some(constraints) = &overrides.param_constraints {
             for name in ["generationConfig", "generation_config"] {
                 if let Some(temp) = body
@@ -197,8 +242,15 @@ async fn send(
                 }
             }
         }
-        apply_default_body_fields(body, &overrides.default_body_fields);
-        apply_drop_params(body, &overrides.drop_params);
+        let mut defaults = overrides.default_body_fields.clone();
+        defaults.retain(|name, _| written_paths(body, name).is_empty());
+        apply_default_body_fields(body, &defaults);
+        let drops: Vec<String> = overrides
+            .drop_params
+            .iter()
+            .flat_map(|path| written_paths(body, path))
+            .collect();
+        apply_drop_params(body, &drops);
     }
     // After the overrides, which name generateContent's own fields.
     if action == GeminiAction::CountTokens {
@@ -338,13 +390,6 @@ async fn send_chat(
     let body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
     drop(fetched);
     drop(req);
-    if platform.is_none() {
-        crate::attribution::note_egress_protocol(
-            &ctx.model_id,
-            &ctx.provider_key_id,
-            WIRE_PROTOCOL,
-        );
-    }
     let response = send(&charged, Cow::Owned(body), action, platform).await?;
     Ok((response, legacy))
 }
@@ -385,13 +430,6 @@ pub(crate) async fn count(
     request: &Value,
     platform: Option<&dyn Bridge>,
 ) -> Result<Value, BridgeError> {
-    if platform.is_none() {
-        crate::attribution::note_egress_protocol(
-            &ctx.model_id,
-            &ctx.provider_key_id,
-            WIRE_PROTOCOL,
-        );
-    }
     let request = with_signatures_for(request, &ctx.provider_key_id);
     counted(send(ctx, request, GeminiAction::CountTokens, platform).await?)
         .await

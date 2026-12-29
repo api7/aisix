@@ -5373,11 +5373,31 @@ fn emit_usage_event(
 /// PR #382 audit MEDIUM-3.
 /// The structured output parts of a buffered chat answer, read the way the
 /// caller receives it (`aisix_obs::output`).
+fn refusal_text(message: &aisix_gateway::ChatMessage) -> Option<&str> {
+    let refusal = message.extra.get("refusal").and_then(|r| r.as_str());
+    refusal.filter(|text| !text.is_empty())
+}
+
+/// A message's text followed by its refusal, the order a stream's capture
+/// reads them in.
+pub(crate) fn answer_with_refusal(
+    message: &aisix_gateway::ChatMessage,
+) -> std::borrow::Cow<'_, str> {
+    let text = message.content_str();
+    match refusal_text(message) {
+        None => text,
+        Some(refusal) if text.is_empty() => refusal.into(),
+        Some(refusal) => format!("{text}{refusal}").into(),
+    }
+}
+
 pub(crate) fn chat_message_output(
     message: &aisix_gateway::ChatMessage,
     cap: u32,
 ) -> Option<aisix_obs::OutputCapture> {
     let reasoning = message.reasoning_text();
+    let refusal = refusal_text(message);
+    let answer = answer_with_refusal(message);
     let mut message = serde_json::to_value(message).unwrap_or_default();
     // Reasoning the upstream answered as content parts is captured as
     // reasoning, as it is from `reasoning_content`.
@@ -5385,6 +5405,9 @@ pub(crate) fn chat_message_output(
         fields
             .entry("reasoning_content")
             .or_insert_with(|| reasoning.into_owned().into());
+    }
+    if refusal.is_some() {
+        message["content"] = answer.into();
     }
     let body = serde_json::json!({"choices": [{"index": 0, "message": message}]});
     Some(aisix_obs::OutputCollector::from_body(

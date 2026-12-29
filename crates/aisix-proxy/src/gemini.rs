@@ -189,10 +189,11 @@ pub(crate) async fn entry(
             );
         }
     };
-    let body = match action {
+    let mut body = match action {
         GeminiAction::CountTokens => request::counted_request(body),
         GeminiAction::Generate | GeminiAction::Stream => body,
     };
+    request::list_parts(&mut body);
     let chat = match request::translate(model, stream, &body) {
         Ok(r) => r,
         Err(e) => return reject_with_usage(&state.snapshot.load(), e, Some(&body)),
@@ -290,7 +291,7 @@ impl Wire {
         let capture = content_cap.map(|cap| {
             let content = CapturedContent::new(
                 &crate::chat::captured_request_json(req),
-                &resp.message.content_str(),
+                &crate::chat::answer_with_refusal(&resp.message),
                 cap as usize,
             );
             (content, cap)
