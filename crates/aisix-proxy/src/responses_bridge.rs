@@ -3551,7 +3551,7 @@ pub fn build_responses_bridge_stream(
                     if buffering && held_content.exceeds(max_buffer_bytes) {
                         if !on_exceeded_fail_open {
                             overflowed = true;
-                            break;
+                            break 'relay;
                         }
                         // `on_buffer_exceeded: fail_open`: release what is
                         // held unscanned and unmasked, then stream the rest.
