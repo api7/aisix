@@ -530,6 +530,7 @@ dependencies = [
  "aisix-redis",
  "async-trait",
  "dashmap",
+ "futures",
  "parking_lot",
  "redis",
  "thiserror 1.0.69",
