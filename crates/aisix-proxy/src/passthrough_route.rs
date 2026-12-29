@@ -1430,7 +1430,9 @@ async fn dispatch(
         None => body_fut.await,
     };
     crate::attribution::note_upstream_wait_end(read.is_ok());
-    telemetry.upstream_latency = Some(attempt_started.elapsed());
+    let took = attempt_started.elapsed();
+    crate::attribution::note_passthrough_read(took);
+    telemetry.upstream_latency = Some(took);
     let resp_body = match read {
         Ok(body) => body,
         Err(e) => {

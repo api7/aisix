@@ -10361,6 +10361,58 @@ data: [DONE]\n\n",
         assert_eq!(event.model_id, "");
     }
 
+    /// The upstream's share of a cancelled relay ends with its body: what an
+    /// output guardrail took after that is not the upstream's.
+    #[tokio::test]
+    async fn a_relay_cancelled_during_its_output_guardrail_times_only_the_upstream() {
+        use aisix_obs::UsageSink;
+
+        let upstream = MockServer::builder().start().await;
+        Mock::given(path("/v1/things"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"text": "hello"})),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(path("/moderations"))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(5)))
+            .mount(&upstream)
+            .await;
+        let snap = seed_snapshot("my-gpt4", &["my-gpt4"], &upstream.uri());
+        snap.passthrough_routes
+            .insert(host_matched_route_entry(&upstream.uri()));
+        let row: aisix_core::Guardrail = serde_json::from_value(serde_json::json!({
+            "name": "slow-output-check",
+            "enabled": true,
+            "kind": "openai_moderation",
+            "hook_point": "output",
+            "endpoint": upstream.uri(),
+            "api_key": "k",
+        }))
+        .unwrap();
+        seed_env_scoped_guardrail(&snap, ResourceEntry::new("g-slow-output", row, 1));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let state = build_state(snap, Arc::new(Hub::new())).with_usage_sink(UsageSink::new(tx));
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/things")
+            .header("host", "api.openai.example")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        cancel_in_flight(build_router(state), req).await;
+
+        let event = next_event(&mut rx).await;
+        assert_eq!(event.status_code, CLIENT_CLOSED_REQUEST);
+        assert!(
+            (1..300).contains(&event.upstream_latency_ms),
+            "{} ms",
+            event.upstream_latency_ms
+        );
+    }
+
     /// Build a guard in its body phase, as the middleware leaves one when a
     /// handler has returned an open-ended body nobody has read yet.
     ///

@@ -381,7 +381,7 @@ struct SenderState {
     /// proves otherwise, this sender behaves exactly as it did before
     /// re-sending existed.
     dedup_seen: bool,
-    /// Batches in a row that ended without any response.
+    /// Requests in a row the final flush sent that got no response.
     unanswered: u32,
     admission: admission::ClientState,
 }
@@ -840,7 +840,9 @@ async fn deliver(
             Ok(wait) => wait,
             Err(reason) => {
                 state.unanswered = match failure {
-                    SendFailure::NoResponse { .. } => state.unanswered + 1,
+                    SendFailure::NoResponse { .. } if retry == Retry::Disabled => {
+                        state.unanswered + 1
+                    }
                     _ => 0,
                 };
                 drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
@@ -2633,6 +2635,41 @@ mod tests {
         assert_eq!(
             drops_with_reason(&metrics, DROP_SEND_FAILED) as usize,
             QUEUED - MAX_BATCH,
+        );
+    }
+
+    /// What went unanswered while the gateway ran says nothing about the
+    /// control plane at shutdown.
+    #[tokio::test]
+    async fn a_closed_queue_is_flushed_after_unanswered_batches() {
+        let (server, posts) = scripted_server(vec![stalls(), stalls(), dedups(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (tx, rx) = tokio::sync::mpsc::channel(MAX_BATCH * 3);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::pause();
+        let mut sender = Box::pin(run(cfg, metrics.clone(), rx, &mut cancel_rx));
+        let wall_clock_deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for received in [1, 2] {
+            for event in ordered_events(MAX_BATCH) {
+                tx.try_send(event).unwrap();
+            }
+            while posts.lock().unwrap().len() < received {
+                assert!(poll_sender(sender.as_mut()).await.is_pending());
+                assert!(std::time::Instant::now() < wall_clock_deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(11)).await;
+            assert!(poll_sender(sender.as_mut()).await.is_pending());
+        }
+        tx.try_send(ordered_events(1).remove(0)).unwrap();
+        drop(tx);
+        finish_sender(sender.as_mut()).await;
+        assert_eq!(posts.lock().unwrap().len(), 3);
+        assert_eq!(
+            drops_with_reason(&metrics, DROP_SEND_FAILED) as usize,
+            2 * MAX_BATCH
         );
     }
 

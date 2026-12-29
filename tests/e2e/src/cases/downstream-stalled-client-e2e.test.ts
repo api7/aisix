@@ -17,9 +17,8 @@ import { spawnApp, waitConfigPropagation, waitForLogLine, type SpawnedApp } from
 //     `downstream.write_stall_timeout_secs`, which ends the upstream call;
 //     a slow reader and a silent upstream are not, on a Realtime session
 //     as well.
-//   - A request answered before its body was read says `Connection: close`,
-//     and the rest of the upload is still taken; a body that had already
-//     arrived keeps its connection.
+//   - A request answered before its body was read keeps its connection: the
+//     rest of the upload is taken.
 
 const CALLER = "sk-stalled-client";
 const STALL_S = 2;

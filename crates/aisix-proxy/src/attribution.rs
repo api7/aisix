@@ -145,6 +145,14 @@ pub(crate) struct SettledWinner {
     pub latency_ms: u32,
 }
 
+/// See [`RouteIdentity::answered_call`].
+#[derive(Debug, Clone)]
+pub(crate) struct AnsweredCall {
+    pub started: Instant,
+    /// How long the call took, once its body has been read.
+    pub took: Option<Duration>,
+}
+
 /// What a route that never names a model reports in place of one.
 ///
 /// `/mcp`, `/a2a/:agent` and the passthrough namespace tunnel to an upstream
@@ -158,9 +166,8 @@ pub(crate) struct RouteIdentity {
     pub passthrough_route: String,
     /// What the route's `identity_header` carried.
     pub client_identity: String,
-    /// When the call to a passthrough route's upstream began, once the
-    /// upstream has answered it.
-    pub answered_call_started: Option<Instant>,
+    /// The call a passthrough route's upstream answered.
+    pub answered_call: Option<AnsweredCall>,
     pub mcp_server: String,
     /// The tool the JSON-RPC body named, once it has been parsed — a cancel
     /// landing before that leaves it empty rather than guessing.
@@ -1657,7 +1664,21 @@ pub(crate) fn note_passthrough_route(route: &str) {
 
 /// Note that a passthrough route's upstream answered the call begun `started`.
 pub(crate) fn note_passthrough_answered(started: Instant) {
-    with_cancel(|c| c.route.answered_call_started = Some(started));
+    with_cancel(|c| {
+        c.route.answered_call = Some(AnsweredCall {
+            started,
+            took: None,
+        })
+    });
+}
+
+/// Note that the answered call's body ended, `took` after the call began.
+pub(crate) fn note_passthrough_read(took: Duration) {
+    with_cancel(|c| {
+        if let Some(call) = &mut c.route.answered_call {
+            call.took = Some(took);
+        }
+    });
 }
 
 /// Note who a passthrough route's `identity_header` names.
