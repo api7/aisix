@@ -1240,7 +1240,10 @@ impl<P: ConfigProvider> Supervisor<P> {
         // mutations: within one coalesced apply a row put earlier in the
         // batch is serving as far as this decision is concerned, even
         // though the snapshot carrying it has not been published yet.
-        if !view.present(base, parsed.table_kind(), parsed.id) {
+        if !parsed
+            .table_kind()
+            .is_some_and(|kind| view.present(base, kind, parsed.id))
+        {
             return;
         }
         let Some(good) = self
@@ -1469,7 +1472,9 @@ impl<P: ConfigProvider> Supervisor<P> {
         // reads through the batch's staged mutations as well as the
         // published snapshot, so a delete that follows a put of the same
         // key inside one batch sees the row the put staged.
-        let present = view.present(base, parsed.table_kind(), parsed.id);
+        let serving_from = parsed
+            .table_kind()
+            .filter(|kind| view.present(base, kind, parsed.id));
         let removed_rejection = self.remove_rejection_for_key(key_str);
         // A deleted key no longer serves, so its partially-compatible
         // signal (if any) goes with it — and so does its last-known-good
@@ -1483,7 +1488,7 @@ impl<P: ConfigProvider> Supervisor<P> {
         // in source_hash until the next resync and persist the deleted
         // document in the cache file.
         let removed_state = self.state.lock().unwrap().remove(key_str).is_some();
-        if !present {
+        let Some(table_kind) = serving_from else {
             if removed_rejection || removed_state {
                 // Clearing a rejected key changes the reported state.
                 // No per-event revision rides a wire delete, so stamp
@@ -1494,11 +1499,11 @@ impl<P: ConfigProvider> Supervisor<P> {
             }
             self.raise_revision_floor(revision, apply_stamp, dirty);
             return removed_rejection;
-        }
+        };
 
-        view.record_delete(parsed.table_kind(), parsed.id);
+        view.record_delete(table_kind, parsed.id);
         mutations.push(SnapshotMutation::Remove {
-            kind: parsed.table_kind().to_string(),
+            kind: table_kind.to_string(),
             id: parsed.id.to_string(),
         });
         stamp_max(apply_stamp, *self.revision.lock().unwrap());
@@ -1618,7 +1623,10 @@ impl<P: ConfigProvider> Supervisor<P> {
                 let Ok(parsed) = self.prefixes.resolve(&r.key) else {
                     continue;
                 };
-                if !snapshot_has(&prev_snap, parsed.table_kind(), parsed.id) {
+                if !parsed
+                    .table_kind()
+                    .is_some_and(|kind| snapshot_has(&prev_snap, kind, parsed.id))
+                {
                     continue;
                 }
                 if let Some(good) = prev_state.get(&r.key) {
@@ -2424,7 +2432,10 @@ impl BatchView {
         let Ok(parsed) = prefixes.resolve(key_str) else {
             return;
         };
-        let id = (parsed.table_kind().to_string(), parsed.id.to_string());
+        let Some(table_kind) = parsed.table_kind() else {
+            return;
+        };
+        let id = (table_kind.to_string(), parsed.id.to_string());
         self.removed.remove(&id);
         self.added.insert(id);
     }
@@ -4007,6 +4018,35 @@ mod tests {
         assert_eq!(snap.models.len(), 1, "the put after the delete survived");
         assert_eq!(snap.apikeys.len(), 1);
         assert_eq!(snap.guardrails.len(), 1);
+    }
+
+    /// A credential replaced by a narrower row while the old row's latest
+    /// bytes are rejected: the retained old value must not take the hash
+    /// back, however often the set is re-read, and repairing or deleting
+    /// the old row must not leave the hash without an owner.
+    #[test]
+    fn a_retained_row_does_not_take_its_name_back_on_resync() {
+        let sup = Supervisor::new(Arc::new(FakeProvider::new(vec![], 0)), "/aisix");
+        let owner = || {
+            let hash = "0".repeat(64);
+            let snap = sup.handle().load();
+            snap.apikeys.get_by_name(&hash).map(|e| e.id.clone())
+        };
+        let narrower = String::from_utf8_lossy(VALID_APIKEY).replace("my-gpt4", "small");
+        let old = "/aisix/api_keys/k-old";
+        let new = entry("/aisix/api_keys/k-new", narrower.as_bytes(), 3);
+        sup.apply_put(&entry(old, VALID_APIKEY, 1));
+        assert!(!sup.apply_put(&entry(old, b"{}", 2)));
+        sup.apply_put(&new);
+        assert_eq!(owner().as_deref(), Some("k-new"));
+
+        let stats = sup.apply_resync(&[entry(old, b"{}", 2), new.clone()]);
+        assert_eq!(stats.rejections.len(), 1);
+        assert!(sup.handle().load().apikeys.get_by_id("k-old").is_some());
+        assert_eq!(owner().as_deref(), Some("k-new"));
+
+        sup.apply_delete(old);
+        assert_eq!(owner().as_deref(), Some("k-new"));
     }
 
     #[tokio::test]
