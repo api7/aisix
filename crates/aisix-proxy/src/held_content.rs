@@ -695,15 +695,17 @@ fn response_event_base(event: &Value) -> Option<String> {
 }
 
 fn response_item_base(event: &Value, item: &Value) -> Option<String> {
+    let output_index = event.get("output_index").and_then(Value::as_u64);
     let top_level_id = event.get("item_id").and_then(Value::as_str);
-    let item_id = item.get("id").and_then(Value::as_str)?;
-    if top_level_id.is_some_and(|top_level_id| top_level_id != item_id) {
+    let item_id = item.get("id").and_then(Value::as_str);
+    if output_index.is_none()
+        && top_level_id
+            .zip(item_id)
+            .is_some_and(|(top_level, nested)| top_level != nested)
+    {
         return None;
     }
-    response_base(
-        Some(item_id),
-        event.get("output_index").and_then(Value::as_u64),
-    )
+    response_base(top_level_id.or(item_id), output_index)
 }
 
 fn response_item_base_at(item: &Value, output_index: usize) -> Option<String> {
@@ -713,11 +715,16 @@ fn response_item_base_at(item: &Value, output_index: usize) -> Option<String> {
     )
 }
 
+/// One output item's key: its `output_index`, or its id when an event has no
+/// index. An upstream (GitHub Copilot) can give each event of one item a
+/// different `item_id`.
 fn response_base(item_id: Option<&str>, output_index: Option<u64>) -> Option<String> {
-    let item_id = item_id?;
-    let output_index = output_index?;
-    (!item_id.is_empty() && item_id.len() <= MAX_RESPONSES_HELD_ID_BYTES)
-        .then(|| format!("{}:{item_id}:{output_index}", item_id.len()))
+    if let Some(index) = output_index {
+        return Some(index.to_string());
+    }
+    item_id
+        .filter(|id| !id.is_empty() && id.len() <= MAX_RESPONSES_HELD_ID_BYTES)
+        .map(|id| format!("{}:{id}", id.len()))
 }
 
 fn responses_part_text(part: &Value) -> Option<(&'static str, &str)> {
