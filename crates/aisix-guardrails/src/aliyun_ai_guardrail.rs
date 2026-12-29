@@ -62,6 +62,7 @@
 //! The RPC v1 signature, error-code extraction, and failure buckets are
 //! shared with the TextModerationPlus dispatcher (`crate::aliyun`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -179,7 +180,9 @@ impl AliyunAiGuardrail {
         output: bool,
         session_id: Option<&str>,
     ) -> SegmentsOutcome {
-        let scan = self.scan(&[text], output, session_id).await;
+        let scan = self
+            .scan(&[text], output, session_id, &AtomicBool::new(false))
+            .await;
         let asked = scan.chunks.iter().any(ScannedChunk::asks_to_mask);
         SegmentsOutcome {
             unplaced: (asked && !scan.verdict.is_block()).then(|| found_values(&scan.chunks)),
@@ -196,9 +199,18 @@ impl AliyunAiGuardrail {
     /// Content over the per-call cap is split and EVERY chunk submitted,
     /// never clipped: the text is assembled oldest-message-first, so
     /// truncating to the cap released the newest turn unscanned under a
-    /// clean verdict (AISIX-Cloud#1381). The first chunk that blocks or
-    /// fails decides.
-    async fn scan(&self, texts: &[String], output: bool, session_id: Option<&str>) -> Scan {
+    /// clean verdict (AISIX-Cloud#1381). The first chunk that blocks decides,
+    /// and so does the first that fails when failing closed. Failing open, a
+    /// chunk whose call failed passes as it is and the rest is still checked,
+    /// except that no call is made once one of those sharing `stalled` has
+    /// timed out: a service that does not answer costs one timeout.
+    async fn scan(
+        &self,
+        texts: &[String],
+        output: bool,
+        session_id: Option<&str>,
+        stalled: &AtomicBool,
+    ) -> Scan {
         let service = service_code(&self.service_level, output);
         let fail_open = if output {
             self.output_fail_open
@@ -210,16 +222,28 @@ impl AliyunAiGuardrail {
             chunks: Vec::new(),
         };
         for content in chunk_text(&texts.join("\n"), MAX_CONTENT_CHARS) {
-            if is_blank(&content) {
-                scan.chunks.push(ScannedChunk::blank(content));
+            if is_blank(&content) || stalled.load(Ordering::Relaxed) {
+                scan.chunks.push(ScannedChunk::unchecked(content));
                 continue;
             }
             let (outcome, diag) = self.call(service, &content, session_id).await;
             let reply = match outcome {
                 Ok(reply) => reply,
                 Err(failure) => {
-                    scan.verdict = self.handle_failure(failure, &diag, fail_open);
-                    return scan;
+                    let timed_out = matches!(failure.failure, AliyunFailure::Timeout);
+                    let verdict = self.handle_failure(failure, &diag, fail_open);
+                    if verdict.is_block() {
+                        scan.verdict = verdict;
+                        return scan;
+                    }
+                    if timed_out {
+                        stalled.store(true, Ordering::Relaxed);
+                    }
+                    if scan.verdict == GuardrailVerdict::Allow {
+                        scan.verdict = verdict;
+                    }
+                    scan.chunks.push(ScannedChunk::unchecked(content));
+                    continue;
                 }
             };
             // Diagnostics land here, once, with the verdict known. A block or
@@ -289,36 +313,44 @@ impl AliyunAiGuardrail {
     /// or none at all, sends the segments again in [`groups`]
     /// ([`Self::mask_groups`]). What cannot be placed then either goes
     /// out as it was; a `mask` of a single text without a rewrite blocks.
+    ///
+    /// Failing open, what a failed call was to check goes out as it was beside
+    /// the masks the other calls gave.
     async fn moderate_segments(
         &self,
         texts: &[String],
         output: bool,
         session_id: Option<&str>,
     ) -> SegmentsOutcome {
-        let scan = self.scan(texts, output, session_id).await;
-        if scan.verdict != GuardrailVerdict::Allow {
+        let scan = self
+            .scan(texts, output, session_id, &AtomicBool::new(false))
+            .await;
+        if scan.verdict.is_block() || !scan.chunks.iter().any(ScannedChunk::asks_to_mask) {
             return SegmentsOutcome::from_verdict(scan.verdict);
         }
-        if !scan.chunks.iter().any(ScannedChunk::asks_to_mask) {
-            return SegmentsOutcome::allow();
-        }
+        let mut verdict = scan.verdict.clone();
         let mut masks = Masks::none(texts);
         if !masks.place(texts, 0..texts.len(), &scan.chunks) {
             let request_id = scan.mask_request_id();
             if texts.len() == 1 {
-                return self.mask_not_applicable(request_id);
-            }
-            tracing::warn!(
-                guardrail_name = %self.row_name,
-                aliyun_request_id = %request_id,
-                "aliyun AI guardrail returned no rewrite that lines up with the texts sent; \
-                 checking fewer at a time",
-            );
-            if let Err(outcome) = self
-                .mask_groups(texts, output, session_id, &mut masks)
-                .await
-            {
-                return outcome;
+                if verdict == GuardrailVerdict::Allow {
+                    return self.mask_not_applicable(request_id);
+                }
+            } else {
+                tracing::warn!(
+                    guardrail_name = %self.row_name,
+                    aliyun_request_id = %request_id,
+                    "aliyun AI guardrail returned no rewrite that lines up with the texts sent; \
+                     checking fewer at a time",
+                );
+                match self
+                    .mask_groups(texts, output, session_id, &mut masks)
+                    .await
+                {
+                    Err(outcome) => return outcome,
+                    Ok(groups) if verdict == GuardrailVerdict::Allow => verdict = groups,
+                    Ok(_) => {}
+                }
             }
             masks.leave_unlisted(&scan.chunks);
         }
@@ -326,6 +358,7 @@ impl AliyunAiGuardrail {
         let unplaced = (masks.texts == texts || !left.is_empty()).then_some(left);
         self.warn_unplaced(unplaced.as_ref());
         SegmentsOutcome {
+            verdict,
             unplaced,
             ..SegmentsOutcome::masked(texts, masks.texts, masks.counts)
         }
@@ -335,19 +368,23 @@ impl AliyunAiGuardrail {
     /// text cannot be told apart by segment, and a group whose own cannot
     /// either in groups again, down to one segment. At most
     /// [`MAX_CONCURRENT_CALLS`] calls are open at a time, and answers are read
-    /// in order: the first group that blocks or fails decides.
+    /// in order: the first group that blocks, or fails when failing closed,
+    /// decides. The verdict is Allow, or the Bypass of the first group a call
+    /// failed for; such a group is not divided further.
     async fn mask_groups(
         &self,
         texts: &[String],
         output: bool,
         session_id: Option<&str>,
         masks: &mut Masks,
-    ) -> Result<(), SegmentsOutcome> {
+    ) -> Result<GuardrailVerdict, SegmentsOutcome> {
+        let mut verdict = GuardrailVerdict::Allow;
+        let stalled = AtomicBool::new(false);
         let mut pending: Vec<std::ops::Range<usize>> = groups(texts.len()).collect();
         while !pending.is_empty() {
             let calls: Vec<_> = pending
                 .iter()
-                .map(|group| self.scan(&texts[group.clone()], output, session_id))
+                .map(|group| self.scan(&texts[group.clone()], output, session_id, &stalled))
                 .collect();
             let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
             let mut divide = Vec::new();
@@ -355,10 +392,17 @@ impl AliyunAiGuardrail {
                 let Some(scan) = answers.next().await else {
                     break;
                 };
-                if scan.verdict != GuardrailVerdict::Allow {
+                if scan.verdict.is_block() {
                     return Err(SegmentsOutcome::from_verdict(scan.verdict));
                 }
-                if masks.place(texts, group.clone(), &scan.chunks) {
+                let placed = masks.place(texts, group.clone(), &scan.chunks);
+                if scan.verdict != GuardrailVerdict::Allow {
+                    if verdict == GuardrailVerdict::Allow {
+                        verdict = scan.verdict;
+                    }
+                    continue;
+                }
+                if placed {
                     continue;
                 }
                 if group.len() == 1 {
@@ -371,7 +415,7 @@ impl AliyunAiGuardrail {
             drop(answers);
             pending = divide;
         }
-        Ok(())
+        Ok(verdict)
     }
 
     fn warn_unplaced(&self, unplaced: Option<&std::collections::BTreeMap<String, u32>>) {
@@ -717,8 +761,8 @@ impl ScannedChunk {
         self.asks_to_mask() && self.reply.rewrite().is_some_and(|r| r != self.content)
     }
 
-    /// A blank chunk, never submitted: it passes as it is.
-    fn blank(content: String) -> Self {
+    /// A chunk that is blank or that no answer came for: it passes as it is.
+    fn unchecked(content: String) -> Self {
         Self {
             content,
             reply: CallReply {
@@ -1900,6 +1944,90 @@ mod tests {
             }
         }
         R
+    }
+
+    /// `fail_open: true`: what one failed call was to check goes out as it
+    /// was, beside the masks and blocks the other calls gave.
+    #[tokio::test]
+    async fn failing_open_on_one_call_keeps_what_the_others_found() {
+        struct R;
+        impl wiremock::Respond for R {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let has = |what: &str| body.contains(what);
+                // `%5Cn` is the line break of texts sent joined.
+                let answer = if has("forbidden") {
+                    suggestion_body("block")
+                } else if has("joined") && has("%5Cn") {
+                    mask_body(None)
+                } else if has("outage") {
+                    return ResponseTemplate::new(500);
+                } else if has("phone") {
+                    mask_body(Some("[MASKED]"))
+                } else {
+                    suggestion_body("pass")
+                };
+                ResponseTemplate::new(200).set_body_json(answer)
+            }
+        }
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(R)
+            .mount(&server)
+            .await;
+        let run = |fail_open: bool, texts: Vec<String>| {
+            let g = build(&server.uri(), fail_open);
+            async move { g.moderate_input_segments(&texts).await }
+        };
+        let chunk = |word: &str| format!("{word}{}", "x".repeat(MAX_CONTENT_CHARS - word.len()));
+
+        // Chunks of one text.
+        let long = chunk("phone") + &chunk("outage");
+        let out = run(true, vec![long.clone()]).await;
+        assert_eq!(out.verdict.bypass_reason(), Some("aliyun_5xx"));
+        assert_eq!(
+            out.masked,
+            Some(vec![format!("[MASKED]{}", chunk("outage"))])
+        );
+        let out = run(false, vec![long]).await;
+        assert!(out.verdict.is_block() && out.masked.is_none(), "{out:?}");
+        let out = run(true, vec![chunk("outage") + "forbidden"]).await;
+        assert!(
+            matches!(
+                out.verdict,
+                GuardrailVerdict::Block {
+                    unavailable: None,
+                    ..
+                }
+            ),
+            "{:?}",
+            out.verdict
+        );
+
+        // Texts sent apart because the rewrite of them joined did not line up.
+        let texts = ["joined outage", "joined phone", "joined clean"].map(str::to_owned);
+        let out = run(true, texts.to_vec()).await;
+        assert_eq!(out.verdict.bypass_reason(), Some("aliyun_5xx"));
+        let mut expected = texts.to_vec();
+        expected[1] = "[MASKED]".to_owned();
+        assert_eq!(out.masked, Some(expected));
+    }
+
+    /// A service that stops answering costs a text one timeout, not one per
+    /// chunk.
+    #[tokio::test]
+    async fn a_timeout_ends_the_calls_not_yet_made() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        let mut g = build(&server.uri(), true);
+        g.timeout = Duration::from_millis(100);
+        let long = "x".repeat(MAX_CONTENT_CHARS * 5);
+        let out = g.moderate_input_segments(&[long]).await;
+        assert_eq!(out.verdict.bypass_reason(), Some("aliyun_timeout"));
+        assert_eq!(calls(&server).await, 1);
     }
 
     #[tokio::test]
