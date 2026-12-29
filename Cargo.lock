@@ -124,6 +124,7 @@ dependencies = [
  "ipnet",
  "jsonschema",
  "once_cell",
+ "percent-encoding",
  "regex",
  "ring",
  "rustix",

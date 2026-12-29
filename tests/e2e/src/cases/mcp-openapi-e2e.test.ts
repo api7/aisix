@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -577,5 +578,188 @@ describe("mcp openapi e2e: tools/list input schemas follow the document", () => 
       summary: "Closed item",
       unevaluatedProperties: false,
     });
+  });
+});
+
+// What the API receives for a call: each argument where and how the document
+// says, whichever way the document's references are spelled.
+describe("mcp openapi e2e: requests follow the document", () => {
+  const KEY = "sk-mcp-openapi-requests";
+  let app: SpawnedApp | undefined;
+  let api: Server | undefined;
+  let etcdReachable = false;
+  let received: { url: string; type?: string; body: string }[] = [];
+
+  const list = { type: "array", items: { type: "string" } };
+  const flat = { type: "object" };
+  const query = (name: string, schema: unknown, rest = {}) => ({ name, in: "query", schema, ...rest });
+  const id = { name: "id", in: "path", required: true, schema: { type: "string" } };
+  const get = (operationId: string, parameters: unknown[]) => ({ operationId, parameters });
+  const patch = (operationId: string, content: Record<string, unknown>) => ({
+    ...get(operationId, [id]),
+    requestBody: { required: true, content },
+  });
+  const patchBody = { schema: { type: "object", description: "the item" } };
+  const spec = {
+    openapi: "3.0.3",
+    info: { title: "Requests", version: "1.0.0" },
+    components: {
+      pathItems: { Shared: { get: get("sharedItem", [id]) } },
+      schemas: {
+        Base: { properties: { id: { type: "string", readOnly: true } } },
+        Item: {
+          type: "object",
+          required: ["id", "title"],
+          allOf: [{ $ref: "#/components/schemas/Base" }],
+          properties: { title: { type: "string" }, minimum: { type: "number", minimum: 0, exclusiveMinimum: true } },
+        },
+      },
+    },
+    paths: {
+      "/search": {
+        get: get("search", [
+          query("ids", list, { explode: false }),
+          query("tags", list),
+          query("pipes", list, { style: "pipeDelimited" }),
+          query("range", flat, { style: "form" }),
+          query("filter", flat, { style: "deepObject", explode: true }),
+          query("plain", flat),
+        ]),
+      },
+      "/users/{userIds}": { get: get("getUsers", [{ ...id, name: "userIds", schema: list }]) },
+      "/items/{id}": {
+        get: get("getItem", [id]),
+        put: get("renamed", [id, query("id", { type: "string" }, { required: true })]),
+        patch: patch("mergeItem", {
+          "application/json-patch+json": patchBody,
+          "application/merge-patch+json": patchBody,
+        }),
+      },
+      "/items/{id}/notes": {
+        get: get("listNotes", [{ $ref: "#/paths/~1items~1%7Bid%7D/get/parameters/0" }]),
+        delete: get("undescribed", [{ $ref: "#/components/parameters/Missing" }]),
+      },
+      "/shared/{id}": { $ref: "#/components/pathItems/Shared" },
+      "/body": {
+        post: {
+          ...get("postBody", [query("body", { type: "string" })]),
+          requestBody: { content: { "application/json": { schema: { $ref: "#/components/schemas/Item" } } } },
+        },
+      },
+    },
+  };
+
+  const rpc = async (method: string, params: unknown) => {
+    const res = await fetch(`${app!.proxyUrl}/mcp/api`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${KEY}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return ((await res.json()) as { result: any }).result;
+  };
+  const call = async (name: string, args: unknown) => {
+    received = [];
+    const result = await rpc("tools/call", { name, arguments: args });
+    return { result, request: received.at(0) };
+  };
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    etcdReachable = await etcd.ping();
+    if (!etcdReachable) return;
+    api = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk: Buffer) => (body += chunk.toString("utf8")));
+      req.on("end", () => {
+        received.push({ url: decodeURIComponent(req.url ?? ""), type: req.headers["content-type"], body });
+        res.writeHead(200, { "content-type": "application/json" }).end("{}");
+      });
+    });
+    api.keepAliveTimeout = 120_000;
+    api.headersTimeout = 125_000;
+    await new Promise<void>((resolve) => api!.listen(0, "127.0.0.1", resolve));
+    app = await spawnApp();
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.update("mcp_servers", randomUUID(), {
+      name: "api",
+      type: "openapi",
+      url: `http://127.0.0.1:${(api.address() as { port: number }).port}`,
+      enabled: true,
+      spec,
+    });
+    await seed.createApiKey({
+      key_hash: sha256(KEY),
+      allowed_models: [],
+      mcp_access: { allow: ["*"] },
+    });
+    const gate = new ProxyClient(app.proxyUrl, KEY);
+    await waitConfigPropagation(async () => (await gate.listModels()).status === 200);
+  }, 120_000);
+
+  afterAll(async () => {
+    await app?.exit();
+    await new Promise<void>((resolve) => (api ? api.close(() => resolve()) : resolve()));
+  });
+
+  test("lists and objects are written the way the document says", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const object = { gte: 1, lte: 5 };
+    for (const [name, value, expected] of [
+      ["ids", ["a", "b"], "ids=a,b"],
+      ["tags", ["a", "b"], "tags=a&tags=b"],
+      ["pipes", ["a", "b"], "pipes=a|b"],
+      ["range", object, "gte=1&lte=5"],
+      ["filter", object, "filter[gte]=1&filter[lte]=5"],
+      // The document does not say.
+      ["plain", object, 'plain={"gte":1,"lte":5}'],
+    ] as const) {
+      const { request } = await call("search", { [name]: value });
+      expect(request?.url, name).toBe(`/search?${expected}`);
+    }
+    const { request } = await call("getusers", { userIds: ["1", "2"] });
+    expect(request?.url).toBe("/users/1,2");
+  });
+
+  test("parameters that share a name are separate arguments", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { tools } = await rpc("tools/list", {});
+    const renamed = tools.find((tool: ToolDef) => tool.name === "renamed").inputSchema;
+    expect(renamed.required).toEqual(["id", "query_id"]);
+    expect((await call("renamed", { id: "7", query_id: "8" })).request?.url).toBe("/items/7?id=8");
+
+    const { request } = await call("postbody", { query_body: "q", body: { title: "t" } });
+    expect(request).toEqual({ url: "/body?body=q", type: "application/json", body: '{"title":"t"}' });
+  });
+
+  test("a body goes out as the type the operation declares", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { request } = await call("mergeitem", { id: "7", body: { a: 1 } });
+    expect(request?.type).toBe("application/merge-patch+json");
+  });
+
+  test("references are followed wherever they point, and a gap is reported", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    expect((await call("listnotes", { id: "7" })).request?.url).toBe("/items/7/notes");
+    expect((await call("shareditem", { id: "7" })).request?.url).toBe("/shared/7");
+
+    const { result, request } = await call("undescribed", { id: "7" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("path parameter 'id'");
+    expect(request).toBeUndefined();
+  });
+
+  test("a 3.0 schema is listed as JSON Schema", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { tools } = await rpc("tools/list", {});
+    const body = tools.find((tool: ToolDef) => tool.name === "postbody").inputSchema.properties.body;
+    // Only the server fills `id`.
+    expect(body.required).toEqual(["title"]);
+    expect(body.allOf[0].properties.id).toEqual({ type: "string", readOnly: true });
+    // A property may be called like a keyword.
+    expect(body.properties.minimum).toEqual({ type: "number", exclusiveMinimum: 0 });
   });
 });
