@@ -3419,7 +3419,10 @@ fn build_anthropic_sse_stream(
                     guard.count_ahead().await;
                     let frame = format!(
                         "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{}\",\"message\":{}}}}}\n\n",
-                        e.error_type(),
+                        crate::error::anthropic_kind_from_status(
+                            axum::http::StatusCode::from_u16(e.http_status())
+                                .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                        ),
                         serde_json::to_string(&e.stream_frame_message()).unwrap_or_else(|_| "\"error\"".into()),
                     );
                     yield Ok(bytes::Bytes::from(frame));
