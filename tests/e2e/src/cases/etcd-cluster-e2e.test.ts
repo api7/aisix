@@ -172,7 +172,7 @@ describe.skipIf(!hasDocker)("etcd over TLS", () => {
       "etcd",
       // The plaintext listener is the test's own way in.
       "--listen-client-urls", "https://0.0.0.0:2379,http://0.0.0.0:2378",
-      "--advertise-client-urls", "https://localhost:2379",
+      "--advertise-client-urls", "https://etcd:2379",
       "--cert-file", "/tls/server.crt", "--key-file", "/tls/server.key",
       "--client-cert-auth", "--trusted-ca-file", "/tls/client-ca.crt",
     );
