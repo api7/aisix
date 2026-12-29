@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -304,4 +306,49 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
     const handshake = await accessLine(KEY_GRANTED, "initialize");
     expect(handshake).not.toContain("mcp_tool");
   });
+});
+
+test("a credential in an MCP server's URL stays out of the log when its event stream or session cleanup fails", async (ctx) => {
+  const etcd = new EtcdClient();
+  if (!(await etcd.ping())) return ctx.skip();
+  const dropped: string[] = [];
+  const upstream = createServer(async (req, res) => {
+    // The event stream and the session's deletion never get an answer.
+    if (req.method !== "POST") {
+      dropped.push(req.method!);
+      return void req.socket.destroy();
+    }
+    const parts: Buffer[] = [];
+    for await (const part of req) parts.push(part as Buffer);
+    const { id, method } = JSON.parse(Buffer.concat(parts).toString("utf8")) as { id?: number; method: string };
+    if (id === undefined) return void res.writeHead(202).end();
+    const result = method === "initialize"
+      ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "s", version: "1" } }
+      : { tools: [{ name: "echo", inputSchema: { type: "object" } }] };
+    res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "s-1" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const app = await spawnApp();
+  try {
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const { port } = upstream.address() as AddressInfo;
+    await seed.update("mcp_servers", randomUUID(), { name: "hosted", url: `http://127.0.0.1:${port}/k-in-url/mcp`, enabled: true });
+    await seed.createApiKey({ key_hash: sha256(KEY_GRANTED), allowed_models: [], mcp_access: { allow: ["*"] } });
+    const proxy = new ProxyClient(app.proxyUrl, KEY_GRANTED);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+    const listed = await fetch(`${app.proxyUrl}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${KEY_GRANTED}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }).then((r) => r.text());
+    expect(listed).toContain("hosted__echo");
+    await waitConfigPropagation(async () => dropped.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(app.output()).not.toContain("k-in-url");
+  } finally {
+    await app.exit();
+    upstream.closeAllConnections();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
 });
