@@ -1625,7 +1625,9 @@ pub fn redact_transcription_response(
         return None;
     }
     let mut counts = RedactionCounts::new();
-    if let Ok(mut json) = serde_json::from_slice::<Value>(body) {
+    // A plain-text transcript of digits alone is JSON too, a number.
+    let json = serde_json::from_slice::<Value>(body).ok();
+    if let Some(mut json) = json.filter(Value::is_object) {
         let before = crate::transcript_words::Texts::of(&json);
         apply_to_text_beside_logprobs(
             chain,
@@ -5214,6 +5216,19 @@ mod tests {
         assert_eq!(rewritten, b"speaker: [EMAIL_REDACTED]\n");
         assert_eq!(counts.get("email"), Some(&1));
         assert!(redact_transcription_response(chain.as_ref(), b"all clean\n").is_none());
+        // Digits alone are a JSON document too.
+        let phone = aisix_guardrails::PiiGuardrail::new(
+            vec![
+                aisix_guardrails::builtin_rule("china_mobile", aisix_guardrails::PiiAction::Mask)
+                    .unwrap(),
+            ],
+            aisix_core::models::GuardrailHookPoint::Output,
+            1 << 20,
+            false,
+        );
+        let (rewritten, _) =
+            redact_transcription_response(&phone, b"13812345678").expect("rewrite");
+        assert_eq!(rewritten, b"[CHINA_MOBILE_REDACTED]");
     }
 
     // ── remote segment moderation (#932 bedrock follow-up) ──────────────
