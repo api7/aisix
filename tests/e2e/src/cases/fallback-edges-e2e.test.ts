@@ -386,6 +386,7 @@ describe("fallback edge cases e2e", () => {
       "fb-edges-endpoint": 400,
       "fb-edges-credentials": 401,
       "fb-edges-adapter": 503,
+      "fb-edges-no-base": 400,
     };
     await model("fb-edges-endpoint", {
       provider: "azure",
@@ -406,6 +407,7 @@ describe("fallback edge cases e2e", () => {
       "amazon.titan-embed-text-v2:0",
     );
     await model("fb-edges-adapter", { provider: "no-such-vendor", adapter: undefined });
+    await model("fb-edges-no-base", { provider: "deepseek", adapter: "openai" });
     for (const name of Object.keys(broken)) {
       for (const [suffix, good] of [
         ["chat", "fb-edges-chat-good"],
@@ -437,19 +439,22 @@ describe("fallback edge cases e2e", () => {
       ["/v1/responses", "chat", { input: "hi" }],
       ["/v1/embeddings", "embed", { input: "hi" }],
     ];
+    // This endpoint builds the upstream URL itself and serves OpenAI-wire
+    // targets only.
+    const speech: (typeof surfaces)[number] = ["/v1/audio/speech", "chat", { input: "hi", voice: "alloy" }];
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
         headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
       });
-      return (await res.text()).includes("fb-edges-adapter-alone");
+      return (await res.text()).includes("fb-edges-no-base-alone");
     });
 
     for (const [name, status] of Object.entries(broken)) {
-      for (const [path, group, body] of surfaces) {
+      for (const [path, group, body] of name === "fb-edges-no-base" ? [...surfaces, speech] : surfaces) {
         const served = await post(path, { model: `${name}-${group}`, ...body });
         expect(served.status, `${name} ${path}: ${await served.text()}`).toBe(200);
-        // An Azure target's tokens are counted without calling it.
-        if (path === "/v1/messages/count_tokens" && name === "fb-edges-endpoint") continue;
+        // The tokens of these targets are counted without calling them.
+        if (path === "/v1/messages/count_tokens" && ["fb-edges-endpoint", "fb-edges-no-base"].includes(name)) continue;
         const alone = await post(path, { model: `${name}-alone`, ...body });
         expect(alone.status, `${name} alone ${path}: ${await alone.text()}`).toBe(status);
       }

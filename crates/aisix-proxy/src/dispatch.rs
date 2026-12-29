@@ -703,10 +703,14 @@ pub(crate) fn resolve_base_url(provider_key: &ProviderKey) -> Result<String, Pro
                  standalone: directly on the resource). Only the openai \
                  vendor has a built-in default base."
             );
-            Err(ProxyError::InvalidRequest(format!(
+            let message = format!(
                 "provider_key {:?} has no api_base configured",
                 provider_key.display_name
-            )))
+            );
+            Err(ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint {
+                diagnostic: message.clone(),
+                message,
+            }))
         }
     }
 }
@@ -1687,13 +1691,13 @@ mod tests {
             serde_json::from_str(r#"{"display_name":"x","api_key":"k"}"#).unwrap();
         let err = resolve_base_url(&pk).unwrap_err();
         match err {
-            ProxyError::InvalidRequest(msg) => {
+            ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint { message, .. }) => {
                 assert!(
-                    msg.contains("api_base"),
-                    "error must mention api_base; got: {msg}"
+                    message.contains("api_base"),
+                    "error must mention api_base; got: {message}"
                 );
             }
-            other => panic!("expected InvalidRequest, got {other:?}"),
+            other => panic!("expected InvalidUpstreamEndpoint, got {other:?}"),
         }
     }
 
@@ -1744,7 +1748,7 @@ mod tests {
             ))
             .unwrap();
             assert!(
-                matches!(resolve_base_url(&pk), Err(ProxyError::InvalidRequest(_))),
+                resolve_base_url(&pk).is_err(),
                 "adapter {adapter:?} must not fall back to the OpenAI default base"
             );
         }
@@ -1932,10 +1936,7 @@ mod tests {
             r#"{"display_name":"x","api_key":"k","provider":"deepseek","adapter":"openai"}"#,
         )
         .unwrap();
-        assert!(matches!(
-            resolve_base_url(&pk).unwrap_err(),
-            ProxyError::InvalidRequest(_)
-        ));
+        assert!(resolve_base_url(&pk).is_err());
     }
 
     fn pk_with_base(api_base: &str) -> ProviderKey {
