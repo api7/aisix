@@ -474,6 +474,11 @@ async fn open_upstream(
     builder = builder.headers(headers);
 
     builder = match body {
+        // The client sends no length for a request without a body, and some
+        // upstreams answer these methods 411 without one.
+        UpstreamBody::Empty if matches!(method, Method::POST | Method::PUT | Method::PATCH) => {
+            builder.header(header::CONTENT_LENGTH, 0)
+        }
         UpstreamBody::Empty => builder,
         UpstreamBody::Json(bytes) => builder
             .header(header::CONTENT_TYPE, "application/json")

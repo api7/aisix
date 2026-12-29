@@ -198,6 +198,8 @@ const ROUTE_GUARDED = "ib-route-guarded";
 const ROUTE_GUARDED_PREFIX = "/passthrough/ib-guarded";
 const ROUTE_GUARDED_MIXED = "ib-route-guarded-mixed";
 const ROUTE_GUARDED_MIXED_PREFIX = "/passthrough/ib-guarded-mixed";
+const ROUTE_GUARDED_BESIDE = "ib-route-guarded-beside";
+const ROUTE_GUARDED_BESIDE_PREFIX = "/passthrough/ib-guarded-beside";
 const GUARDED_ERROR_MESSAGE = `${PROVIDER_MESSAGE}: ${BLOCKED_PHRASE}`;
 const ROUTE_EMPTY = "ib-route-empty";
 const ROUTE_EMPTY_PREFIX = "/passthrough/ib-empty";
@@ -289,7 +291,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
       [
         ROUTE_GUARDED,
         ROUTE_GUARDED_PREFIX,
-        { nonStreamBody: { error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } } },
+        { nonStreamBody: { message: BLOCKED_PHRASE, error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } } },
       ],
       [
         ROUTE_GUARDED_MIXED,
@@ -306,6 +308,11 @@ describe("an upstream 200 that reports a failure in its body", () => {
             error: PROVIDER_ERROR,
           },
         },
+      ],
+      [
+        ROUTE_GUARDED_BESIDE,
+        ROUTE_GUARDED_BESIDE_PREFIX,
+        { nonStreamBody: { response: BLOCKED_PHRASE, error: PROVIDER_ERROR } },
       ],
       [ROUTE_EMPTY, ROUTE_EMPTY_PREFIX, EMPTY_ERROR_STREAM],
       ["ib-route-responses-failed", ROUTE_RESPONSES_FAILED_PREFIX, MODELS["ib-responses-native-failed-ns"].upstream],
@@ -324,7 +331,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
         target_url: upstream.baseUrl,
         provider_key_id: pk.id,
       });
-      if (name === ROUTE_GUARDED || name === ROUTE_GUARDED_MIXED) {
+      if ([ROUTE_GUARDED, ROUTE_GUARDED_MIXED, ROUTE_GUARDED_BESIDE].includes(name)) {
         await seed.update("guardrail_attachments", randomUUID(), {
           guardrail_id: outputGuard.id,
           scope_type: "passthrough_route",
@@ -643,7 +650,10 @@ describe("an upstream 200 that reports a failure in its body", () => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const res = await post(`${ROUTE_GUARDED_PREFIX}/v1/chat/completions`, chat("qwen/qwen-2.5-7b-instruct", false));
     expect(res.status).toBe(200);
-    expect(JSON.parse(res.text)).toEqual({ error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } });
+    expect(JSON.parse(res.text)).toEqual({
+      message: BLOCKED_PHRASE,
+      error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE },
+    });
     const row = await usageRow(res.requestId);
     expectInBandFailure(row, "502", PROVIDER_MESSAGE);
     expect(row.get("guardrail_blocked") ?? "false").toBe("false");
@@ -651,12 +661,11 @@ describe("an upstream 200 that reports a failure in its body", () => {
 
   test("passthrough route behind an output guardrail: answer text beside an error is still scanned", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await post(
-      `${ROUTE_GUARDED_MIXED_PREFIX}/v1/chat/completions`,
-      chat("qwen/qwen-2.5-7b-instruct", false),
-    );
-    expect(res.status).toBe(422);
-    expect(res.text).not.toContain(BLOCKED_PHRASE);
+    for (const prefix of [ROUTE_GUARDED_MIXED_PREFIX, ROUTE_GUARDED_BESIDE_PREFIX]) {
+      const res = await post(`${prefix}/v1/chat/completions`, chat("qwen/qwen-2.5-7b-instruct", false));
+      expect(res.status).toBe(422);
+      expect(res.text).not.toContain(BLOCKED_PHRASE);
+    }
   });
 
   // ── An `error` that reports nothing ────────────────────────────────

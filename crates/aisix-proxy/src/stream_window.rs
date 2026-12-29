@@ -377,6 +377,8 @@ impl<K: Ord + Clone> WindowHold<K> {
         let mut texts: Vec<&str> = self
             .channels
             .iter()
+            // One with nothing new was read by an earlier scan.
+            .filter(|(k, c)| c.end() > m.scanned.get(k).copied().unwrap_or(0))
             .map(|(k, c)| &c.text[m.from.get(k).copied().unwrap_or(0) - c.base..])
             .filter(|t| !t.is_empty())
             .collect();
@@ -433,6 +435,33 @@ impl<K: Ord + Clone> WindowHold<K> {
         if !text.is_empty() {
             self.channels.entry(key).or_default().text.push_str(text);
         }
+    }
+
+    /// Drop the channels `ended` names whose text every member has scanned and
+    /// the relay has released: nothing more continues them, so they are not
+    /// kept as context.
+    pub(crate) fn retire(&mut self, ended: impl Fn(&K) -> bool) {
+        let members = &mut self.members;
+        self.channels.retain(|k, c| {
+            let settled = ended(k)
+                && c.released == c.end()
+                && members
+                    .iter()
+                    .all(|m| m.scanned.get(k).copied().unwrap_or(0) == c.end());
+            if settled {
+                for m in members.iter_mut() {
+                    m.from.remove(k);
+                    m.scanned.remove(k);
+                    m.vouched.remove(k);
+                }
+            }
+            !settled
+        });
+    }
+
+    /// Whether a channel `named` matches is still kept.
+    pub(crate) fn holds(&self, named: impl Fn(&K) -> bool) -> bool {
+        self.channels.keys().any(named)
     }
 
     /// Whether some member's window is due: as much new text as its window
@@ -1231,6 +1260,28 @@ mod tests {
             "{}",
             w.member_text(0, "")
         );
+    }
+
+    /// Apart scans: a carrier that ended is neither scanned again nor kept,
+    /// and one still held or unscanned stays.
+    #[tokio::test]
+    async fn an_ended_channel_is_scanned_once_and_then_dropped() {
+        let (g, calls) = remote(10, 4);
+        let mut w = hold(g).unmaskable();
+        for key in 0..3 {
+            w.push(key, "0123456789");
+            step(&mut w).await;
+            w.retire(|k| *k < 2);
+            // One call per window: the carriers already read are not re-sent.
+            assert_eq!(calls.load(Ordering::SeqCst), key as usize + 1);
+            assert_eq!(w.holds(|k| *k == key), key == 2);
+        }
+        w.push(0, "bo");
+        w.retire(|_| true);
+        assert!(w.holds(|k| *k == 0), "unscanned text is kept");
+        w.push(0, "mb");
+        let (verdict, _) = w.scan_rest("", synth).await.expect("text is left");
+        assert!(verdict.is_block());
     }
 
     #[tokio::test]

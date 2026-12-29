@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, request, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { constants, createGzip, gunzipSync, gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -34,12 +34,15 @@ const CHAT = JSON.stringify({
   usage: { prompt_tokens: 11, completion_tokens: 5, total_tokens: 16 },
 });
 
+const EVENTS = [`data: ${CHAT}\n\n`, "data: [DONE]\n\n"];
+
 describe("passthrough route e2e: a caller that accepts compressed answers", () => {
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
   let upstream: Server | undefined;
   /** The `accept-encoding` each upstream call carried, by path. */
   const accepted = new Map<string, string | undefined>();
+  let finishStream = () => {};
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -48,6 +51,16 @@ describe("passthrough route e2e: a caller that accepts compressed answers", () =
       req.resume().on("end", () => {
         const offered = req.headers["accept-encoding"];
         accepted.set(req.url!, offered as string | undefined);
+        if (req.url === "/stream/v1/events") {
+          // Event by event, the way a compressing proxy flushes a live stream.
+          res.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+          const gzip = createGzip();
+          gzip.pipe(res);
+          gzip.write(EVENTS[0]!);
+          gzip.flush(constants.Z_SYNC_FLUSH);
+          finishStream = () => gzip.end(EVENTS[1]!);
+          return;
+        }
         const gzip = /\bgzip\b/.test(String(offered)) || req.url === "/always/v1/chat/completions";
         res.writeHead(200, { "content-type": JSON_TYPE, ...(gzip && { "content-encoding": "gzip" }) });
         res.end(gzip ? gzipSync(CHAT) : CHAT);
@@ -79,7 +92,7 @@ describe("passthrough route e2e: a caller that accepts compressed answers", () =
       api_key: "sk-mock",
       api_base: target,
     });
-    for (const name of ["chat", "unidentified", "form", "always"]) {
+    for (const name of ["chat", "unidentified", "form", "always", "stream"]) {
       await seed.createPassthroughRoute({
         name: `pt-enc-${name}`,
         path_prefix: `/${name}`,
@@ -168,6 +181,27 @@ describe("passthrough route e2e: a caller that accepts compressed answers", () =
     expect(res).toMatchObject({ offered: "gzip", encoding: "gzip", tokens: [0, 0] });
     expect(gunzipSync(res.body).toString()).toBe(CHAT);
   });
+
+  test("a compressed event stream reaches the caller as it arrives", async (ctx) => {
+    if (!app) return ctx.skip();
+    const chunks: Buffer[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const req = request(
+        `${app!.proxyUrl}/stream/v1/events`,
+        { headers: { authorization: `Bearer ${CALLER}`, "accept-encoding": "gzip" } },
+        (res) => {
+          // The upstream ends only once the caller has its first event.
+          res.once("data", () => finishStream());
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", resolve);
+          res.on("error", reject);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(gunzipSync(Buffer.concat(chunks)).toString()).toBe(EVENTS.join(""));
+  }, 10_000);
 
   test("an upstream that compresses anyway is relayed as is", async (ctx) => {
     if (!app) return ctx.skip();

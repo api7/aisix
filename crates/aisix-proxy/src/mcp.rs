@@ -3964,6 +3964,19 @@ mod tests {
             Some(crate::error::TAG_UNSCANNABLE_BODY),
         );
 
+        // A row that only observes releases it whatever its `fail_open` says.
+        const OUTPUT_MONITOR_GUARD: &str = r#"{"name":"mcp-output-monitor","kind":"keyword","hook_point":"output","enforcement_mode":"monitor","patterns":[{"kind":"literal","value":"forbidden-token"}]}"#;
+        let output_monitor = env_chain_with(OUTPUT_MONITOR_GUARD);
+        assert!(
+            output_guardrail_block(&output_monitor, sse_body, "echo", &mut Vec::new())
+                .await
+                .is_none(),
+        );
+        assert_eq!(
+            output_monitor.bypass_reason().as_deref(),
+            Some(crate::error::TAG_UNSCANNABLE_BODY),
+        );
+
         const INPUT_ONLY_GUARD: &str = r#"{"name":"mcp-input-only","kind":"keyword","hook_point":"input","patterns":[{"kind":"literal","value":"forbidden-token"}]}"#;
         let input_only = env_chain_with(INPUT_ONLY_GUARD);
         assert!(

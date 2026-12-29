@@ -27,6 +27,7 @@
 mod a2a;
 mod a2a_output;
 mod answer_finish;
+mod answer_json;
 mod attempt;
 mod attribution;
 mod audio;
