@@ -1439,9 +1439,7 @@ async fn refresh_jwks(url: &str, unknown_kid: bool) -> Result<Arc<JwkSet>, Strin
             }
         }
     }
-    let result = fetch_json(url).await.and_then(|v| {
-        serde_json::from_value::<JwkSet>(v).map_err(|e| format!("not a JWKS document: {e}"))
-    });
+    let result = fetch_json(url).await.and_then(parse_jwks);
     // The lock covers in-flight requests; the interval covers completed
     // attempts, including failures slower than the interval itself.
     write_recover(jwks_cache())
@@ -1471,6 +1469,39 @@ async fn refresh_jwks(url: &str, unknown_kid: bool) -> Result<Arc<JwkSet>, Strin
             Err(e)
         }
     }
+}
+
+/// Parse a key set, leaving out the keys of a type or curve this gateway does
+/// not know, as RFC 7517 section 5 asks. A set with none left is an error.
+/// Runs once per fetch, which is what bounds the warning.
+fn parse_jwks(document: serde_json::Value) -> Result<JwkSet, String> {
+    #[derive(serde::Deserialize)]
+    struct Document {
+        keys: Vec<serde_json::Value>,
+    }
+    let Document { keys } =
+        serde_json::from_value(document).map_err(|e| format!("not a JWKS document: {e}"))?;
+    let total = keys.len();
+    let mut set = JwkSet { keys: Vec::new() };
+    let mut unknown = None;
+    for key in keys {
+        match serde_json::from_value(key) {
+            Ok(key) => set.keys.push(key),
+            Err(e) => unknown = Some(e),
+        }
+    }
+    if let Some(error) = unknown {
+        if set.keys.is_empty() {
+            return Err(format!("not a JWKS document: {error}"));
+        }
+        tracing::warn!(
+            target: "aisix::auth",
+            skipped = total - set.keys.len(),
+            %error,
+            "skipped JWKS keys this gateway cannot read",
+        );
+    }
+    Ok(set)
 }
 
 async fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
