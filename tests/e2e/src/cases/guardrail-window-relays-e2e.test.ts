@@ -1915,7 +1915,9 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     await sse.rest();
   });
 
-  test.for(relays)("%s: the text after the call goes out before the upstream ends", async (r, ctx) => {
+  // A converted Messages stream writes the text once the call's block has
+  // ended, which only the upstream's finish tells.
+  test.for(relays.filter((r) => r !== "msg-tr"))("%s: the text after the call goes out before the upstream ends", async (r, ctx) => {
     if (!env) return ctx.skip();
     const res = await send(env.app, `overcap-${r}`, RELAYS[r]!);
     expect(res.status).toBe(200);
@@ -2092,9 +2094,11 @@ describe("window mode: what a call whose arguments never parse holds back counts
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
     // What windows scanned goes out before the upstream ends.
-    // So does the rest of the call, though no text follows it.
+    // So does the rest of the call, though no text follows it. A converted
+    // Messages stream writes the text once the call's block has ended.
+    const ahead = r === "msg-tr" ? [] : T.slice(0, 4);
     const early = await sse.until(
-      (s) => T.slice(0, 4).every((t) => s.raw.includes(t)) && s.raw.includes("LATEARGSMARK3"),
+      (s) => ahead.every((t) => s.raw.includes(t)) && s.raw.includes("LATEARGSMARK3"),
       5_000,
     );
     env.gates[alias]!.open();

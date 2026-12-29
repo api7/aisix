@@ -96,8 +96,10 @@ describe("native-provider embeddings e2e (#723)", () => {
     const res = await fetch(`${app!.proxyUrl}/v1/models`, {
       headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
     });
-    if (res.status !== 200) return false;
-    const body = (await res.json()) as { data?: Array<{ id?: string }> };
+    const text = await res.text();
+    if (res.status === 401) return false;
+    expect(res.status, text).toBe(200);
+    const body = JSON.parse(text) as { data?: Array<{ id?: string }> };
     return (body.data ?? []).some((m) => m.id === name);
   };
 
@@ -305,7 +307,7 @@ describe("native-provider embeddings e2e (#723)", () => {
     ]);
   });
 
-  test("a titan batch that fails part-way records and limits the tokens already spent", async (ctx) => {
+  test.concurrent("a titan batch that fails part-way records and limits the tokens already spent", async (ctx) => {
     if (!etcdReachable || !app || !seed) return ctx.skip();
     let calls = 0;
     const upstream = await startJsonUpstream(

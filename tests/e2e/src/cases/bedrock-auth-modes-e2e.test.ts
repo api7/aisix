@@ -754,10 +754,15 @@ describe("Bedrock default chain on a shared credentials file", () => {
     if (!etcdReachable) return;
     bedrock = await listen(bedrockReply);
     sts = await startSts();
-    const env = awsEnv(sts.url);
-    delete env.AWS_ACCESS_KEY_ID;
-    delete env.AWS_SECRET_ACCESS_KEY;
-    app = await spawnApp({ extraEnv: { ...env, AWS_SHARED_CREDENTIALS_FILE: credentialsFile } });
+    app = await spawnApp({
+      extraEnv: {
+        ...awsEnv(sts.url),
+        AWS_ACCESS_KEY_ID: "",
+        AWS_SECRET_ACCESS_KEY: "",
+        AWS_SESSION_TOKEN: "",
+        AWS_SHARED_CREDENTIALS_FILE: credentialsFile,
+      },
+    });
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const pk = await seed.createProviderKey({
       display_name: "auth-file-pk",

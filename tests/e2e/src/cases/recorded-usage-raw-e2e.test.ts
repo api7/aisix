@@ -506,7 +506,7 @@ describe("the usage record carries upstream usage as reported", () => {
     expect(log.get("total_tokens")).toBe(String(OAI_TOTAL));
   });
 
-  test("an OpenAI-compatible upstream counting reasoning beside its completion is read like Gemini", async (ctx) => {
+  test.concurrent("an OpenAI-compatible upstream counting reasoning beside its completion is read like Gemini", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const messages = [{ role: "user", content: "hi" }];
     for (const [model, stream] of [[XAI_MODEL, false], [XAI_STREAM_MODEL, true]] as const) {
