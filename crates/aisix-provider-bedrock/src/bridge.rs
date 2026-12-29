@@ -1710,9 +1710,12 @@ fn shape_invoke_body(
         obj.remove(key);
     }
     if let Some(serde_json::Value::Object(fields)) = req.extra.get("additionalModelRequestFields") {
-        for (k, v) in fields {
-            obj.insert(k.clone(), v.clone());
-        }
+        let mut fields = fields.clone();
+        aisix_gateway::conversation_fields::drop_conversation_fields(
+            &mut fields,
+            aisix_gateway::conversation_fields::Wire::Anthropic,
+        );
+        obj.extend(fields);
     }
     aisix_provider_anthropic::platform::retain_bedrock_thinking_display(obj);
     fold_betas(obj, header_betas);
