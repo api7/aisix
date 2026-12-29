@@ -10,12 +10,29 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use super::http::{send, Gate, HttpFailure};
-use super::UserOAuthServer;
+use super::{normalized_issuer, UserOAuthServer};
 use crate::error::UserOAuthFailure;
 
 /// How long a discovered document set is reused. Short, because nothing
 /// tells a gateway when an upstream moves its endpoints.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
+
+/// The same, when they contradict the issuer a credential came from; and how
+/// long until the next try after they could not be read again.
+const RECHECK_TTL: Duration = Duration::from_secs(10);
+
+/// Why there is no token endpoint to send a credential to.
+pub(super) enum TokenEndpointError {
+    Discovery(UserOAuthFailure),
+    /// The upstream names another authorization server than the credential's.
+    OtherIssuer,
+}
+
+impl From<UserOAuthFailure> for TokenEndpointError {
+    fn from(failure: UserOAuthFailure) -> Self {
+        Self::Discovery(failure)
+    }
+}
 
 /// A server's OAuth endpoints, each from configuration when configured.
 #[derive(Clone, Debug, Default)]
@@ -30,11 +47,21 @@ pub(super) struct Endpoints {
     pub issuer: Option<String>,
     /// Scopes the server's protected-resource metadata asks for.
     pub scopes: Vec<String>,
+    /// A document that comes before these could not be read, so another
+    /// authorization server may be the right one. Not cached.
+    provisional: bool,
 }
 
 #[derive(Default)]
 pub(super) struct DiscoveryCache {
-    entries: Mutex<HashMap<(String, String), (Instant, Endpoints)>>,
+    entries: Mutex<HashMap<(String, String), Entry>>,
+}
+
+struct Entry {
+    read_at: Instant,
+    /// Set while the documents cannot be read again.
+    retry_at: Option<Instant>,
+    endpoints: Endpoints,
 }
 
 impl DiscoveryCache {
@@ -64,43 +91,121 @@ impl DiscoveryCache {
             resource: discovered.resource,
             issuer: discovered.issuer,
             scopes: discovered.scopes,
+            provisional: discovered.provisional,
         })
     }
 
-    /// The token endpoint alone, which is all a refresh needs.
+    /// The token endpoint alone, for a code or refresh token that the
+    /// authorization server `issuer` gave out. Credentials belong to one
+    /// authorization server, so if the upstream has moved to another this is
+    /// [`TokenEndpointError::OtherIssuer`]. A configured `token_url` is the
+    /// operator's word on where they go, and an unknown issuer is not compared.
     pub(super) async fn token_endpoint(
         &self,
         server: &UserOAuthServer,
-    ) -> Result<String, UserOAuthFailure> {
+        issuer: Option<&str>,
+    ) -> Result<String, TokenEndpointError> {
         if let Some(url) = &server.token_url {
             return Ok(url.clone());
         }
-        self.discovered(server)
-            .await?
+        let moved = |found: &Endpoints| match (issuer, found.issuer.as_deref()) {
+            (Some(issuer), Some(now)) => normalized_issuer(issuer) != normalized_issuer(now),
+            _ => false,
+        };
+        let mut found = self.discovered(server).await?;
+        // `issuer` may be the newer of the two: another gateway may have
+        // discovered it after this one last looked.
+        if moved(&found) && !found.provisional {
+            found = self.rechecked(server).await?;
+        }
+        if moved(&found) {
+            return Err(if found.provisional {
+                UserOAuthFailure::Unavailable.into()
+            } else {
+                TokenEndpointError::OtherIssuer
+            });
+        }
+        found
             .token
-            .ok_or(UserOAuthFailure::Misconfigured)
+            .ok_or_else(|| UserOAuthFailure::Misconfigured.into())
     }
 
+    /// `server`'s documents. While they cannot be read, the last ones that
+    /// could be stay in use.
     async fn discovered(&self, server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailure> {
-        let key = (server.id.clone(), server.url.clone());
-        {
-            let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((at, endpoints)) = entries.get(&key) {
-                if at.elapsed() < DISCOVERY_TTL {
-                    return Ok(endpoints.clone());
-                }
+        let stale = match self.lock().get(&cache_key(server)) {
+            Some(entry)
+                if entry.read_at.elapsed() < DISCOVERY_TTL
+                    || entry.retry_at.is_some_and(|at| Instant::now() < at) =>
+            {
+                return Ok(entry.endpoints.clone())
+            }
+            entry => entry.map(|entry| entry.endpoints.clone()),
+        };
+        match (self.fetch(server).await, stale) {
+            (Ok(Endpoints { provisional, .. }), Some(stale)) if provisional => {
+                Ok(self.keep(server, stale))
+            }
+            (Err(UserOAuthFailure::Unavailable), Some(stale)) => Ok(self.keep(server, stale)),
+            (found, _) => found,
+        }
+    }
+
+    /// `server`'s documents, read no longer than [`RECHECK_TTL`] ago.
+    async fn rechecked(&self, server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailure> {
+        if let Some(entry) = self.lock().get(&cache_key(server)) {
+            if entry.read_at.elapsed() < RECHECK_TTL {
+                return Ok(entry.endpoints.clone());
             }
         }
+        self.fetch(server).await
+    }
+
+    fn keep(&self, server: &UserOAuthServer, stale: Endpoints) -> Endpoints {
+        tracing::warn!(
+            target: "aisix::mcp_oauth",
+            server = %server.name,
+            "could not refresh an MCP server's OAuth metadata; going on with what was read before",
+        );
+        if let Some(entry) = self.lock().get_mut(&cache_key(server)) {
+            entry.retry_at = Some(Instant::now() + RECHECK_TTL);
+        }
+        stale
+    }
+
+    async fn fetch(&self, server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailure> {
         // One budget for however many documents it takes to find them.
         let endpoints = tokio::time::timeout(server.timeout, discover(server))
             .await
             .map_err(|_| UserOAuthFailure::Unavailable)??;
-        self.entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(key, (Instant::now(), endpoints.clone()));
+        if !endpoints.provisional {
+            self.lock().insert(
+                cache_key(server),
+                Entry {
+                    read_at: Instant::now(),
+                    retry_at: None,
+                    endpoints: endpoints.clone(),
+                },
+            );
+        }
         Ok(endpoints)
     }
+
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        for entry in self.lock().values_mut() {
+            entry.read_at -= by;
+            entry.retry_at = entry.retry_at.map(|at| at - by);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Entry>> {
+        self.entries.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+fn cache_key(server: &UserOAuthServer) -> (String, String) {
+    (server.id.clone(), server.url.clone())
 }
 
 #[derive(Deserialize)]
@@ -123,6 +228,14 @@ struct ServerMetadata {
     token_endpoint: Option<String>,
     #[serde(default)]
     registration_endpoint: Option<String>,
+}
+
+impl ServerMetadata {
+    fn is_of(&self, issuer: &str) -> bool {
+        self.issuer
+            .as_deref()
+            .is_some_and(|own| normalized_issuer(own) == normalized_issuer(issuer))
+    }
 }
 
 /// What one metadata fetch produced.
@@ -149,16 +262,16 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(
         Err(HttpFailure::Blocked) => return Err(UserOAuthFailure::Misconfigured),
     };
     let status = response.status();
-    if status.is_server_error() {
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
         return Ok(Fetched::Unknown);
     }
     if !status.is_success() {
         return Ok(Fetched::Absent);
     }
-    Ok(response
-        .json::<T>()
-        .await
-        .map_or(Fetched::Absent, Fetched::Document))
+    let Ok(body) = response.bytes().await else {
+        return Ok(Fetched::Unknown);
+    };
+    Ok(serde_json::from_slice(&body).map_or(Fetched::Absent, Fetched::Document))
 }
 
 /// `resource_metadata` out of a `WWW-Authenticate` header (RFC 9728 §5.1).
@@ -246,6 +359,17 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
             Fetched::Unknown => uncertain = true,
         }
     }
+    // The document that names the authorization server may well exist, so what
+    // is found without it stands in for now and has to name its issuer. Some
+    // servers that are their own authorization server never answer for it.
+    let unread = resource_metadata.is_none() && uncertain;
+    if unread {
+        tracing::warn!(
+            target: "aisix::mcp_oauth",
+            server = %server.name,
+            "could not read an MCP server's protected-resource metadata",
+        );
+    }
 
     let (resource, mut issuers, mut scopes) = match resource_metadata {
         Some(document) => (
@@ -266,7 +390,12 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
         issuers.push(url.origin().ascii_serialization());
     }
 
+    // Whether an earlier authorization server is passed over without knowing
+    // that it publishes nothing.
+    let mut provisional = uncertain;
+    let mut uncertain = unread;
     for issuer in &issuers {
+        provisional |= uncertain;
         let Ok(parsed) = Url::parse(issuer) else {
             continue;
         };
@@ -282,11 +411,15 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
         }
         urls.push(format!("{origin}/.well-known/oauth-authorization-server"));
         urls.push(format!("{origin}/.well-known/openid-configuration"));
+        // Past a document that could not be read, one counts only if it says it
+        // is this authorization server's: the one at the root of its host may
+        // belong to another.
         for candidate in &urls {
             match fetch_json::<ServerMetadata>(server, candidate).await? {
                 Fetched::Document(document)
-                    if document.authorization_endpoint.is_some()
-                        || document.token_endpoint.is_some() =>
+                    if (document.authorization_endpoint.is_some()
+                        || document.token_endpoint.is_some())
+                        && (!uncertain || document.is_of(issuer)) =>
                 {
                     return Ok(Endpoints {
                         authorization: document.authorization_endpoint,
@@ -295,6 +428,7 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
                         resource,
                         issuer: document.issuer.or_else(|| Some(issuer.clone())),
                         scopes,
+                        provisional,
                     });
                 }
                 Fetched::Document(_) | Fetched::Absent => {}

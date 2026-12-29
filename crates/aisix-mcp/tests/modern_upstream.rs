@@ -165,9 +165,30 @@ async fn stub_mcp(
             "tools": [{
                 "name": "echo",
                 "description": "echo",
-                "inputSchema": { "type": "object" },
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "region": { "type": "string", "x-mcp-header": "Region" },
+                    },
+                },
             }],
         })),
+        "tools/call"
+            if message["params"]["arguments"]["region"].is_string()
+                && !headers.contains_key("mcp-param-region") =>
+        {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32020, "message": "missing Mcp-Param-Region header" },
+                })
+                .to_string(),
+            )
+                .into_response()
+        }
         "tools/call" => {
             let mut seen = stub
                 .recorder
@@ -241,6 +262,38 @@ async fn modern_only_upstream_works_with_the_dated_protocol_version() {
         "a 2026-07-28 session must never attempt the legacy handshake"
     );
     assert!(recorder.discover.load(Ordering::SeqCst) >= 1);
+}
+
+/// An argument the tool's schema marks with `x-mcp-header` reaches the server
+/// in its header too, on a connection that never listed the tools.
+#[tokio::test]
+async fn an_argument_marked_for_a_header_is_sent_in_it() {
+    let (addr, recorder) = spawn_stub(StubGeneration::ModernOnly).await;
+    let bridge = EphemeralBridge::new(
+        McpUpstream::new(format!("http://{addr}/mcp")).with_protocol(McpProtocol::V20260728),
+    );
+    let result = bridge
+        .call_tool("echo", serde_json::json!({ "region": "eu" }))
+        .await
+        .expect("call tool");
+    assert!(!result.is_error);
+    assert!(recorder
+        .call_headers
+        .lock()
+        .unwrap()
+        .contains(&("mcp-param-region".to_string(), "eu".to_string())));
+
+    // A tool that asks for no header costs no listing.
+    recorder.sequence.lock().unwrap().clear();
+    bridge
+        .call_tool("echo", serde_json::json!({}))
+        .await
+        .expect("call tool");
+    assert!(!recorder
+        .sequence
+        .lock()
+        .unwrap()
+        .contains(&"tools/list".to_string()));
 }
 
 /// A modern-only upstream under the DEFAULT (legacy handshake) config

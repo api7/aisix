@@ -172,9 +172,10 @@ pub(crate) struct CancelContext {
     /// The caller, as the [`ClientContext`] extractor resolved it. `None`
     /// on the routes that resolve their principal themselves — `/mcp` and
     /// `/a2a` never run that extractor — where [`auth`](Self::auth) carries
-    /// the identity instead and the two IP-derived fields stay empty,
-    /// exactly as those families' own events leave them.
+    /// the identity and [`origin`](Self::origin) where it came from.
     pub client: Option<ClientContext>,
+    /// What [`note_client_origin`] noted.
+    pub origin: crate::client_ip::ClientOrigin,
     /// The authenticated principal, from the one extractor every
     /// authenticated route passes through. Carries the caller identity and
     /// the anonymous flag for the families that build no [`ClientContext`].
@@ -184,7 +185,7 @@ pub(crate) struct CancelContext {
     /// Provider Key confirmed by an upstream call outside the attempt loop.
     pub confirmed_provider_key_id: String,
     /// `UsageEvent::request_headers`, from [`note_client`] or, on `/mcp`
-    /// and `/a2a`, from [`note_request_headers`].
+    /// and `/a2a`, from [`note_client_origin`].
     pub request_headers: std::collections::BTreeMap<String, String>,
     /// The surface the request RESOLVED, when the path cannot say.
     ///
@@ -1554,10 +1555,19 @@ pub(crate) fn note_client(client: &ClientContext, api_key_id: &str) {
     });
 }
 
-/// Note the request headers a usage event records, for the routes that
-/// build no [`ClientContext`] (`/mcp`, `/a2a`).
+/// Replace the noted request headers, for a passthrough route whose own
+/// credential slot must not be among them.
 pub(crate) fn note_request_headers(headers: &std::collections::BTreeMap<String, String>) {
     with_cancel(|c| c.request_headers = headers.clone());
+}
+
+/// Note where the request came from, for the routes that build no
+/// [`ClientContext`] (`/mcp`, `/a2a`).
+pub(crate) fn note_client_origin(origin: &crate::client_ip::ClientOrigin) {
+    with_cancel(|c| {
+        c.request_headers = origin.request_headers.clone();
+        c.origin = origin.clone();
+    });
 }
 
 /// Note the authenticated principal. Called from the `AuthenticatedKey`

@@ -162,6 +162,13 @@ const STREAM_ENDING_STATES: &[&str] = &[
     "auth-required",
 ];
 
+/// Whether an answer is a Message, an agent's whole answer with no task behind
+/// it, given its `result`.
+pub fn is_message(result: &Value) -> bool {
+    result.get("kind").and_then(Value::as_str) == Some("message")
+        || result.get("message").is_some_and(Value::is_object)
+}
+
 /// Whether a streamed event is the last one its stream will carry.
 ///
 /// A caller stops reading here, which makes this — not the upstream's
@@ -172,11 +179,15 @@ const STREAM_ENDING_STATES: &[&str] = &[
 /// 0.3 says so with `final`. 1.0's `TaskStatusUpdateEvent` has no such field
 /// at all, so there the task's own state is the only signal: a task that is
 /// neither `submitted` nor `working` has nothing further to stream until the
-/// caller acts.
+/// caller acts. A Message is an agent's whole answer in either version, and
+/// closes the stream it comes on.
 pub fn is_stream_end(event: &Value) -> bool {
     let Some(result) = event.get("result") else {
         return false;
     };
+    if is_message(result) {
+        return true;
+    }
     let payload = unwrap_payload(result);
     if payload.get("final").and_then(Value::as_bool) == Some(true) {
         return true;
@@ -321,6 +332,8 @@ pub struct ResultText {
     /// artifact with the same ID"), so a chunk for a DIFFERENT artifact opens
     /// a new segment rather than discarding what came before.
     artifact_id: String,
+    /// Where that artifact's text begins in `artifacts`.
+    artifact_start: usize,
     /// The answer so far.
     artifacts: String,
     /// The agent's latest word about the task. Only ever the latest: a
@@ -357,13 +370,14 @@ impl ResultText {
                 // The same artifact again. Without `append` it is a
                 // replacement of itself, not a continuation.
                 if payload.get("append").and_then(Value::as_bool) != Some(true) {
-                    self.artifacts.clear();
+                    self.artifacts.truncate(self.artifact_start);
                 }
             } else {
                 id.clone_into(&mut self.artifact_id);
                 if !self.artifacts.is_empty() {
                     push(&mut self.artifacts, "\n");
                 }
+                self.artifact_start = self.artifacts.len();
             }
             push(&mut self.artifacts, &fresh);
             self.revision = self.revision.wrapping_add(1);
@@ -381,6 +395,7 @@ impl ResultText {
             if !fresh.is_empty() {
                 self.artifacts.clear();
                 self.artifact_id.clear();
+                self.artifact_start = 0;
                 push(&mut self.artifacts, &fresh);
                 self.revision = self.revision.wrapping_add(1);
             }
@@ -842,6 +857,13 @@ mod tests {
             artifact_chunk("report", "the answer", None),
         ]);
         assert_eq!(text, "the answer");
+        // And only itself: what other artifacts said stays.
+        let text = observed(&[
+            artifact_chunk("summary", "the summary", None),
+            artifact_chunk("table", "a draft", None),
+            artifact_chunk("table", "the table", None),
+        ]);
+        assert_eq!(text, "the summary\nthe table");
     }
 
     #[test]
@@ -932,6 +954,9 @@ mod tests {
             json!({"result": {"statusUpdate": {"taskId": "t",
                               "status": {"state": "TASK_STATE_FAILED"}}}}),
             json!({"result": {"task": {"id": "t", "status": {"state": "TASK_STATE_CANCELED"}}}}),
+            // An agent that answers at once sends one Message and no task.
+            json!({"result": {"kind": "message", "messageId": "m", "parts": []}}),
+            json!({"result": {"message": {"messageId": "m", "parts": []}}}),
         ] {
             assert!(is_stream_end(&terminal), "{terminal} ends the stream");
         }
