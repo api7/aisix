@@ -158,12 +158,8 @@ pub struct EtcdConfig {
     /// (see the note on `0` under [`EtcdConfig::request_timeout`]),
     /// leaving it to the OS TCP stack.
     ///
-    /// The whole dial gets this budget once per configured endpoint —
-    /// `dial_timeout_ms × max(1, endpoints)`, see
-    /// [`EtcdConfig::dial_budget`] — and the value also reaches the
-    /// connector as its per-TCP-connect bound. The TLS handshake and the
-    /// `Authenticate` exchange sit outside that connector option, which
-    /// is why the whole-dial bound exists at all.
+    /// Per endpoint: one that did not answer in time is given up for the
+    /// next one configured, see [`EtcdConfig::dial_timeout`].
     ///
     /// The default is finite, unlike `request_timeout_ms`, because the
     /// two bound different things. A range read's cost scales with the
@@ -187,10 +183,12 @@ pub struct EtcdConfig {
     /// Bound on a single request/response etcd call, in milliseconds.
     /// Unset — the default — and `0` both mean unbounded (see the note on
     /// `0` below), except the watch-create handshake, which then gets four
-    /// `dial_budget`s (at least 30 s), and a count-only point read of
+    /// `dial_timeout_ms` per endpoint tried (at least 30 s), and a count-only point read of
     /// `<prefix>/aisix-liveness-probe` that precedes the unbounded reads
     /// under the same bound. With `dial_timeout_ms: 0` as well, those are
     /// unbounded too.
+    ///
+    /// Applied to each endpoint a call is tried on.
     ///
     /// When set it covers the configuration range read (`load_all`), the
     /// watch-create handshake, and the admin surface's reads — including
@@ -221,11 +219,8 @@ pub struct EtcdConfig {
 }
 
 /// Paths to the mTLS bundle used for etcd client auth. Files are read
-/// lazily at connect time — absent files surface as a BootstrapError.
-///
-/// When `domain_name` is unset, callers typically derive it from the
-/// first endpoint's hostname so the tonic TLS layer knows what SNI /
-/// cert-subject-alt-name to match against.
+/// at boot, where an absent one is fatal, and again on every connect, so
+/// a certificate renewed in place is used from the next connect on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct EtcdTlsConfig {
@@ -235,9 +230,10 @@ pub struct EtcdTlsConfig {
     pub client_cert_file: String,
     /// PEM-encoded client private key. Paired with `client_cert_file`.
     pub client_key_file: String,
-    /// Expected server name for TLS verification. Usually the hostname
-    /// portion of `etcd.endpoints[0]`. Only required when the CA issues
-    /// certs under a different SNI than the endpoint DNS name.
+    /// Server name every endpoint's certificate is verified against.
+    /// Unset, each endpoint is verified against its own host name. Only
+    /// required when the certificates carry a different name, or one name
+    /// shared by all members.
     #[serde(default)]
     pub domain_name: Option<String>,
 }
@@ -596,50 +592,20 @@ impl EtcdConfig {
     fn default_prefix() -> String {
         "/aisix".into()
     }
-    /// What a whole dial may spend, as opposed to one attempt of it.
+    /// What dialling ONE endpoint may spend — the value the operator wrote.
     ///
     /// `None` only when `dial_timeout_ms` is an explicit `0` — omitting
     /// the key gets [`DEFAULT_ETCD_DIAL_TIMEOUT_MS`]. See
     /// [`EtcdConfig::request_timeout`] for why `0` means unbounded here
     /// and "fall back to the next level" elsewhere in this repo.
     ///
-    /// One budget per configured endpoint, as headroom rather than as a
-    /// claim about the client's internals. `Client::connect` opens one
-    /// balanced channel over the whole set and the driver exposes no
-    /// per-endpoint bound to set instead, so the only lever is the total
-    /// — and a total sized for one endpoint would cut a dial that has to
-    /// get past unreachable members, which is the deployment a multi-
-    /// endpoint cluster exists to survive.
-    ///
-    /// `× max(1, endpoints)`, with no `+1`: unlike the Redis side, where
-    /// a sentinel or cluster walk ends in a connection to a node the walk
-    /// merely pointed at, the channel here IS the endpoints and there is
-    /// no extra hop to pay for.
-    ///
-    /// What an operator actually sees is the window in which no listener
-    /// is bound, and boot dials TWO providers (the environment prefix and
-    /// the shared pricing catalog) one after the other — so against a
-    /// wholly unreachable cluster that window is
-    /// `dial_timeout_ms × endpoints × 2`.
-    ///
-    /// Blank entries are excluded from the count because they are not
-    /// endpoints anything can dial: `Client::connect` rejects the whole
-    /// set at URI parsing if one is present, which ends the boot. Paying
-    /// a budget for them would be paying for a dial that cannot happen.
-    pub fn dial_budget(&self) -> Option<Duration> {
-        let endpoints = self
-            .endpoints
-            .iter()
-            .filter(|e| !e.trim().is_empty())
-            .count()
-            .max(1);
-        self.dial_timeout()
-            .map(|per_attempt| per_attempt.saturating_mul(endpoints.try_into().unwrap_or(u32::MAX)))
-    }
-
-    /// What ONE connection attempt inside a dial may spend — the value
-    /// the operator wrote. [`Self::dial_budget`] is what the whole dial
-    /// gets.
+    /// A connection goes to one endpoint, and one that did not answer is
+    /// given up for the next, so getting past the whole list costs
+    /// `dial_timeout_ms × endpoints`. What an operator actually sees is
+    /// the window in which no listener is bound, and boot dials TWO
+    /// providers (the environment prefix and the shared pricing catalog)
+    /// one after the other — so against a wholly unreachable cluster that
+    /// window is `dial_timeout_ms × endpoints × 2`.
     pub const fn dial_timeout(&self) -> Option<Duration> {
         Self::bound(self.dial_timeout_ms)
     }
@@ -3310,62 +3276,6 @@ admin:
             Some(Duration::from_millis(DEFAULT_ETCD_DIAL_TIMEOUT_MS))
         );
         assert_eq!(cfg.etcd.request_timeout(), None);
-    }
-
-    // The whole dial gets a budget per endpoint, because the client
-    // opens ONE balanced channel over all of them and a single
-    // authentication call may fail over across the set. A flat bound
-    // would cut a dial working exactly as designed on the one topology
-    // built to survive a dead member.
-    #[test]
-    fn the_dial_budget_pays_for_every_configured_endpoint() {
-        // `ms` is written out on every case: a struct literal cannot
-        // express "the key was omitted" — that is serde's job, and the
-        // load test above pins it. What is pinned here is the arithmetic
-        // built on top of whatever value arrives.
-        let cfg = |endpoints: Vec<&str>, ms: Option<u64>| EtcdConfig {
-            endpoints: endpoints.into_iter().map(String::from).collect(),
-            dial_timeout_ms: ms,
-            ..Default::default()
-        };
-        let per = DEFAULT_ETCD_DIAL_TIMEOUT_MS;
-        let dflt = Some(per);
-
-        assert_eq!(
-            cfg(vec!["http://a:2379"], dflt).dial_budget(),
-            Some(Duration::from_millis(per))
-        );
-        assert_eq!(
-            cfg(
-                vec!["http://a:2379", "http://b:2379", "http://c:2379"],
-                dflt
-            )
-            .dial_budget(),
-            Some(Duration::from_millis(per * 3))
-        );
-        // Blank entries are dropped before anything is dialled, so they
-        // must not buy a budget the dial will never spend.
-        assert_eq!(
-            cfg(vec!["http://a:2379", "  ", ""], dflt).dial_budget(),
-            Some(Duration::from_millis(per))
-        );
-        // No endpoints at all is a config `validate` rejects; the floor
-        // keeps the arithmetic from reading as "no budget".
-        assert_eq!(
-            cfg(vec![], dflt).dial_budget(),
-            Some(Duration::from_millis(per))
-        );
-        // Unbounded scales to unbounded, not to zero.
-        assert_eq!(
-            cfg(vec!["http://a:2379", "http://b:2379"], Some(0)).dial_budget(),
-            None
-        );
-        // And the per-attempt value is untouched by the count — it is
-        // what reaches the connector for one TCP connect.
-        assert_eq!(
-            cfg(vec!["http://a:2379", "http://b:2379"], Some(1500)).dial_timeout(),
-            Some(Duration::from_millis(1500))
-        );
     }
 
     #[test]

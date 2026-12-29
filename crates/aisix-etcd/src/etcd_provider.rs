@@ -12,7 +12,7 @@
 //!   supervisor can trigger a full resync
 
 use async_trait::async_trait;
-use etcd_client::{ConnectOptions, EventType, GetOptions, WatchOptions};
+use etcd_client::{EventType, GetOptions, WatchOptions};
 use futures::{Stream, StreamExt};
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crate::client::{
     announce_while_pending, classify, failed_on_transport, format_etcd_error, kv_client,
-    watch_client, CallError, ConnectError, LazyEtcdClient, DIAL_WAIT_LOG_INTERVAL,
+    watch_client, CallError, ConnectError, DialOptions, LazyEtcdClient, DIAL_WAIT_LOG_INTERVAL,
 };
 use crate::provider::{ConfigProvider, ProviderError, RawEntry, WatchEvent};
 
@@ -100,7 +100,7 @@ impl EtcdConfigProvider {
     pub async fn connect(
         endpoints: &[String],
         prefix: impl Into<String>,
-        options: Option<ConnectOptions>,
+        options: impl Into<DialOptions>,
         request_timeout: Option<Duration>,
         dial_timeout: Option<Duration>,
     ) -> Result<Self, ProviderError> {
@@ -144,7 +144,7 @@ impl EtcdConfigProvider {
     pub async fn connect_with_policy(
         endpoints: &[String],
         prefix: impl Into<String>,
-        options: Option<ConnectOptions>,
+        options: impl Into<DialOptions>,
         request_timeout: Option<Duration>,
         dial_timeout: Option<Duration>,
         policy: ConnectPolicy,
@@ -564,6 +564,7 @@ impl Stream for EtcdWatchStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use etcd_client::ConnectOptions;
 
     /// Credentials for a dial. Any user is enough to make
     /// `Client::connect` issue the `Authenticate` RPC, which is the only
