@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 // The retry budget is measured on the same clock the backoff sleeps on, so
 // a paused-clock test drives the whole ladder rather than only its sleeps.
 use tokio::time::Instant;
@@ -62,10 +62,8 @@ impl Default for PipelineConfig {
             // Deep enough to hold what arrives while one batch is being
             // retried: the retry budget is minutes now, and this queue is
             // what stands between that and losing the newest records.
-            // It is also what a stalled exporter now holds in memory,
-            // which is not free on the one path where records are not
-            // shared between exporters: a full-capture exporter owns its
-            // records, prompt and completion included.
+            // The prompts and completions those records carry are bounded on
+            // their own, by CONTENT_QUEUE_MAX_BYTES.
             queue_capacity: 8192,
             max_batch: 100,
             flush_interval: Duration::from_secs(5),
@@ -75,6 +73,11 @@ impl Default for PipelineConfig {
         }
     }
 }
+
+/// How much captured content one exporter's undelivered records may hold: five
+/// full batches at the default `content_max_bytes`, both sides at the cap. A
+/// record past it is still queued, without its content.
+const CONTENT_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 /// Live delivery counters for one sink, shared between the producer handle
 /// and the worker. Cheap atomics; read via [`SinkStats::snapshot`].
@@ -195,6 +198,7 @@ impl SinkStats {
 pub struct SinkHandle {
     name: Arc<str>,
     tx: mpsc::Sender<Arc<SinkRecord>>,
+    content_quota: Arc<Semaphore>,
     stats: Arc<SinkStats>,
     /// Prometheus view of the drop counters below. `SinkStats` is the
     /// heartbeat's view and resets whenever an exporter is reconfigured
@@ -213,9 +217,15 @@ impl SinkHandle {
     /// Non-blocking enqueue. Returns `false` (and counts a drop) when the
     /// bounded queue is full or the worker has stopped — never blocks the
     /// request hot path.
-    pub fn try_enqueue(&self, record: Arc<SinkRecord>) -> bool {
+    pub fn try_enqueue(&self, mut record: Arc<SinkRecord>) -> bool {
+        let whole = record.reserve_content(&self.content_quota, CONTENT_QUEUE_MAX_BYTES);
         match self.tx.try_send(record) {
-            Ok(()) => true,
+            Ok(()) => {
+                if let (false, Some(m)) = (whole, &self.metrics) {
+                    m.record_otlp_fanout_content_omitted(&self.name);
+                }
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.stats.add_dropped(1);
                 self.record_drop("queue_full");
@@ -282,6 +292,7 @@ impl SinkPipeline {
         let handle = SinkHandle {
             name: Arc::from(sink.name()),
             tx,
+            content_quota: Arc::new(Semaphore::new(CONTENT_QUEUE_MAX_BYTES)),
             stats: Arc::clone(&stats),
             metrics: metrics.clone(),
         };
@@ -1391,6 +1402,49 @@ mod tests {
         assert!(handle.try_enqueue(rec(1)));
         assert!(!handle.try_enqueue(rec(2)), "third enqueue is dropped");
         assert_eq!(handle.stats().dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn captured_content_past_the_quota_is_left_out_of_the_record_not_the_record() {
+        let content = |bytes: usize| {
+            let captured = crate::sink::CapturedContent::new(&"p".repeat(bytes), "", bytes);
+            let usage = UsageEvent::default();
+            Arc::new(SinkRecord::metadata_only(usage).with_content(captured.for_exporter(bytes)))
+        };
+        let metrics = crate::metrics::Metrics::new(false);
+        let (mut handle, mut worker) =
+            SinkPipeline::with_metrics(FakeSink::new(Mode::Ok), cfg(), Some(metrics.clone()));
+        handle.content_quota = Arc::new(tokio::sync::Semaphore::new(100));
+
+        for bytes in [60, 60, 40] {
+            assert!(handle.try_enqueue(content(bytes)));
+        }
+        assert!(
+            handle.try_enqueue(rec(0)),
+            "no content, nothing to leave out"
+        );
+        assert_eq!(handle.stats().dropped, 0);
+        assert!(metrics
+            .render()
+            .contains("aisix_otlp_fanout_content_omitted_total{exporter=\"fake\"} 1"));
+
+        let first = worker.rx.recv().await.unwrap();
+        assert_eq!(first.content.as_ref().unwrap().prompt.len(), 60);
+        let second = worker.rx.recv().await.unwrap();
+        assert!(second.content.is_none());
+        assert_eq!(second.content_omitted, Some("queue_capacity"));
+        let wire = serde_json::to_value(&*second).unwrap();
+        assert_eq!(wire["content_omitted"], "queue_capacity");
+        let third = worker.rx.recv().await.unwrap();
+        assert!(third.content.is_some());
+
+        // The room comes back once the record is delivered.
+        worker.rx.recv().await.unwrap();
+        assert!(handle.try_enqueue(content(60)));
+        assert!(worker.rx.recv().await.unwrap().content.is_none());
+        drop(first);
+        assert!(handle.try_enqueue(content(60)));
+        assert!(worker.rx.recv().await.unwrap().content.is_some());
     }
 
     #[tokio::test]

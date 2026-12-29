@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 use super::truncate::{truncate_content, truncate_sse, truncate_without_media};
 use crate::usage::UsageEvent;
 
@@ -45,12 +47,19 @@ pub struct SinkContent {
     pub max_bytes: Option<usize>,
     /// The response as structured parts, for the encoders that report them
     /// through [`SinkContent::encode`]. `None` when it was not captured that
-    /// way.
+    /// way. Shared by every exporter's record of the event.
     #[serde(skip)]
-    pub output: Option<crate::output::OutputCapture>,
+    pub output: Option<Arc<crate::output::OutputCapture>>,
 }
 
 impl SinkContent {
+    /// The memory the captured text takes.
+    fn held_bytes(&self) -> usize {
+        self.prompt.capacity()
+            + self.response.capacity()
+            + self.output.as_ref().map_or(0, |output| output.text_bytes())
+    }
+
     /// Build captured content, truncating `prompt` and `response` to at most
     /// `max_bytes` each. Oversized valid JSON is reduced structurally so it
     /// stays valid JSON; other text is cut on a UTF-8 char boundary (see
@@ -135,7 +144,7 @@ impl SinkContent {
         let response_whole = !self.response.is_empty() && !self.response_truncated;
         // The structured parts stand on their own completeness, not the flat
         // text's: they hold reasoning and tool calls the text never carried.
-        let output = self.output.as_ref().filter(|o| !o.truncated);
+        let output = self.output.as_deref().filter(|o| !o.truncated);
         let mut enc = ContentEncoding {
             raw_prompt: (!self.prompt.is_empty()).then_some(self.prompt.as_str()),
             raw_response: (!self.response.is_empty()).then_some(self.response.as_str()),
@@ -202,7 +211,7 @@ pub struct CapturedContent {
     pub(crate) response_format: ResponseFormat,
     /// The response as structured parts ([`crate::output`]), when the
     /// surface captures it that way.
-    pub output: Option<crate::output::OutputCapture>,
+    pub output: Option<Arc<crate::output::OutputCapture>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -223,7 +232,7 @@ impl ResponseFormat {
 impl CapturedContent {
     /// Attach the response's structured parts.
     pub fn with_output(mut self, output: Option<crate::output::OutputCapture>) -> Self {
-        self.output = output;
+        self.output = output.map(Arc::new);
         self
     }
 
@@ -319,6 +328,11 @@ pub struct SinkRecord {
     /// Opt-in captured content; omitted entirely under `metadata_only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<SinkContent>,
+    /// Why the captured content was left out of this record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_omitted: Option<&'static str>,
+    #[serde(skip)]
+    pub(crate) content_queue_permit: Option<Arc<OwnedSemaphorePermit>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sse_summary: Option<crate::sse_diagnostics::SsePairSummary>,
     #[serde(
@@ -331,7 +345,7 @@ pub struct SinkRecord {
     #[serde(skip)]
     pub(crate) sse_tail_fallback: Option<Arc<crate::sse_diagnostics::SseCapture>>,
     #[serde(skip)]
-    pub(crate) sse_queue_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub(crate) sse_queue_permit: Option<Arc<OwnedSemaphorePermit>>,
     /// The event's span snapshot (AISIX-Cloud#1279): ids + boundaries
     /// frozen at emission time, so the encoder — which runs inside the
     /// delivery retry loop — reproduces byte-identical ids on every retry.
@@ -359,6 +373,34 @@ pub struct SinkRecord {
 }
 
 impl SinkRecord {
+    /// Hold room in `quota`, of `limit` bytes, for the captured content for as
+    /// long as the record lives, or leave the content out when there is none.
+    /// Content larger than the whole quota is admitted alone. `false` when the
+    /// content was left out.
+    pub(super) fn reserve_content(
+        self: &mut Arc<Self>,
+        quota: &Arc<Semaphore>,
+        limit: usize,
+    ) -> bool {
+        let Some(content) = &self.content else {
+            return true;
+        };
+        let permits = content.held_bytes().min(limit) as u32;
+        let permit = Arc::clone(quota).try_acquire_many_owned(permits);
+        let record = Arc::make_mut(self);
+        match permit {
+            Ok(permit) => {
+                record.content_queue_permit = Some(Arc::new(permit));
+                true
+            }
+            Err(_) => {
+                record.content = None;
+                record.content_omitted = Some("queue_capacity");
+                false
+            }
+        }
+    }
+
     pub(crate) fn sse_wire_bytes(&self) -> usize {
         self.sse_capture
             .as_ref()
@@ -395,6 +437,8 @@ impl SinkRecord {
             schema_version: SCHEMA_VERSION,
             usage,
             content: None,
+            content_omitted: None,
+            content_queue_permit: None,
             sse_summary: None,
             sse_capture: None,
             sse_binding: None,

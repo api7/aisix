@@ -90,6 +90,10 @@ pub struct OutputCapture {
 }
 
 impl OutputCapture {
+    pub(crate) fn text_bytes(&self) -> usize {
+        self.parts.iter().map(Part::len).sum()
+    }
+
     /// The conventions' message parts, `None` when nothing was captured.
     pub fn parts_json(&self) -> Option<Vec<Value>> {
         let parts: Vec<Value> = self.parts.iter().filter_map(Part::to_json).collect();

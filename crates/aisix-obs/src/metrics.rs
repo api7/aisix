@@ -374,6 +374,7 @@ pub const M_CACHE_SEMANTIC_EMBED_FAILURES_TOTAL: &str =
 /// The in-process store cannot fail today; shared (redis) stores can.
 pub const M_CACHE_SEMANTIC_STORE_FAILURES_TOTAL: &str = "aisix_cache_semantic_store_failures_total";
 pub const M_OTLP_FANOUT_DROPS_TOTAL: &str = "aisix_otlp_fanout_drops_total";
+pub const M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL: &str = "aisix_otlp_fanout_content_omitted_total";
 pub const M_OTLP_FANOUT_FAILURES_TOTAL: &str = "aisix_otlp_fanout_failures_total";
 /// AISIX-Cloud#1011: SLO-grade latency distributions as REAL bucketed
 /// histograms (`_bucket{le=…}`), aggregatable across DP instances with
@@ -2941,6 +2942,22 @@ impl Metrics {
                     "provider_key_name" => labels.provider_key_name.to_string(),
                     "user_id" => labels.user_id.to_string(),
                     "user_name" => labels.user_name.to_string(),
+                )
+            },
+        );
+    }
+
+    /// Count one record queued without its captured content, because the
+    /// exporter's undelivered records already held as much as they may.
+    pub fn record_otlp_fanout_content_omitted(&self, exporter: &str) {
+        self.cached_counter(
+            M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL,
+            1,
+            |k| k.label(exporter),
+            || {
+                metrics::counter!(
+                    M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL,
+                    "exporter" => exporter.to_string(),
                 )
             },
         );

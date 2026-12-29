@@ -304,6 +304,10 @@ fn to_log(record: &SinkRecord) -> Result<Log, SinkError> {
         }
     }
 
+    if let Some(reason) = record.content_omitted {
+        log.add_content_kv("content_omitted", reason);
+    }
+
     if let Some(summary) = &record.sse_summary {
         log.add_content_kv(
             "sse_summary",
@@ -734,7 +738,7 @@ mod tests {
             prompt_truncated: false,
             response_truncated: false,
             max_bytes: None,
-            output: Some(output),
+            output: Some(Arc::new(output)),
         });
         sink.append_batch(&batch_of(vec![record]), &IdempotencyMarker::None)
             .await

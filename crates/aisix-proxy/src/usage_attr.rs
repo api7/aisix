@@ -791,7 +791,7 @@ fn failure_row_content(
         // A failed stream may have delivered parts without a finish reason.
         let delivered = row
             .output
-            .as_ref()
+            .as_deref()
             .and_then(aisix_obs::OutputCapture::parts_json)
             .map(|parts| serde_json::Value::Array(parts).to_string());
         let response = delivered

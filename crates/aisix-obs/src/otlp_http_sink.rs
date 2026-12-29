@@ -1572,6 +1572,9 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
     if let Some(content) = &record.content {
         push_content(&mut attributes, event, content);
     }
+    if let Some(reason) = record.content_omitted {
+        attributes.push(attr_string("aisix.content_omitted", reason));
+    }
     attributes
 }
 
@@ -2825,6 +2828,17 @@ mod tests {
         assert!(!keys.contains(&"gen_ai.prompt"));
         assert!(!keys.contains(&"gen_ai.completion"));
         assert!(!keys.contains(&"aisix.content_truncated"));
+        assert!(!keys.contains(&"aisix.content_omitted"));
+
+        let left_out = SinkRecord {
+            content_omitted: Some("queue_capacity"),
+            ..meta
+        };
+        let span = build_otlp_span(&left_out, "x");
+        assert!(span["attributes"].as_array().unwrap().contains(&json!({
+            "key": "aisix.content_omitted",
+            "value": {"stringValue": "queue_capacity"},
+        })));
 
         // Content-bearing record (content_mode = full) of a payload that is
         // not a message list (the sample is an image generation): it rides

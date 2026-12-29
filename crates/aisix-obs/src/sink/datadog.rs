@@ -287,6 +287,10 @@ impl DatadogSink {
             }
         }
 
+        if let Some(reason) = record.content_omitted {
+            obj.insert("content_omitted".into(), json!(reason));
+        }
+
         if let Some(summary) = &record.sse_summary {
             obj.insert("sse_summary".into(), json!(summary));
         }
@@ -740,7 +744,7 @@ mod tests {
             prompt_truncated: false,
             response_truncated: false,
             max_bytes: None,
-            output: Some(output),
+            output: Some(Arc::new(output)),
         });
         sink.append_batch(&batch_of(vec![record]), &IdempotencyMarker::None)
             .await
