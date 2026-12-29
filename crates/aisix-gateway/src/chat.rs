@@ -216,17 +216,27 @@ impl<'de> serde::de::Visitor<'de> for ReadChat {
                 }
             }
         }
-        let (Some(model), Some(messages)) = (model, messages) else {
-            return Err(serde::de::Error::custom("a field is missing"));
-        };
-        let messages = messages.into_iter().map(|ReadMessage(m)| m).collect();
+        let missing = || serde::de::Error::custom("a field is missing");
+        let messages = messages.ok_or_else(missing)?;
+        // Each field by name, not `..ChatFormat::new(..)`: one that is added
+        // to `ChatFormat` must not compile until it is read here as well.
         Ok(ChatFormat {
+            model: model.ok_or_else(missing)?,
+            messages: messages.into_iter().map(|ReadMessage(m)| m).collect(),
             temperature: temperature.flatten(),
             top_p: top_p.flatten(),
             max_tokens: max_tokens.flatten(),
             stream: stream.flatten(),
             extra,
-            ..ChatFormat::new(model, messages)
+            gateway_strict_schema: false,
+            top_k: None,
+            thinking_budget_tokens: None,
+            thoughts_requested: false,
+            translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
+            responses_store: None,
+            responses_reasoning_summary: None,
         })
     }
 }
@@ -2389,6 +2399,36 @@ mod tests {
         };
         assert!(read_as_derived(&deep(126)));
         assert!(!read_as_derived(&deep(127)));
+    }
+
+    #[test]
+    fn a_named_field_that_is_there_twice_is_refused() {
+        let request = [
+            r#""model": "m""#,
+            r#""messages": []"#,
+            r#""temperature": 1"#,
+            r#""top_p": 1"#,
+            r#""max_tokens": 1"#,
+            r#""stream": true"#,
+        ];
+        let message = [
+            r#""role": "user""#,
+            r#""content": null"#,
+            r#""content_blocks": null"#,
+            r#""name": "n""#,
+            r#""tool_call_id": "c""#,
+        ];
+        let of_message = |m: String| format!(r#"{{"model": "m", "messages": [{{{m}}}]}}"#);
+        assert!(read_as_derived(&format!("{{{}}}", request.join(","))));
+        assert!(read_as_derived(&of_message(message.join(","))));
+        for again in request {
+            let twice = format!("{{{}, {again}}}", request.join(","));
+            assert!(!read_as_derived(&twice), "{twice}");
+        }
+        for again in message {
+            let twice = of_message(format!("{}, {again}", message.join(",")));
+            assert!(!read_as_derived(&twice), "{twice}");
+        }
     }
 
     /// The same for texts nobody thought of: the request above with bytes

@@ -22,10 +22,10 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 
 /// `value.to_string()`, which writes through `core::fmt`.
 pub fn to_string(value: &serde_json::Value) -> String {
-    let text = to_vec(value)
-        .ok()
-        .and_then(|buf| String::from_utf8(buf).ok());
-    text.unwrap_or_else(|| value.to_string())
+    let mut buf = to_vec(value).expect("a serde_json::Value always serializes");
+    // The text is held as long as the request is.
+    buf.shrink_to_fit();
+    String::from_utf8(buf).expect("JSON is UTF-8")
 }
 
 /// `serde_json::to_vec(value)`.
@@ -434,6 +434,8 @@ mod tests {
         same(&value);
         assert!(taken(&value));
         assert_eq!(to_string(&value), value.to_string());
+        let text = to_string(&json!({"path": "src/main.rs"}));
+        assert_eq!(text.capacity(), text.len());
         for float in [f64::NAN, f64::INFINITY, f64::MIN_POSITIVE] {
             same(&float);
         }

@@ -7499,6 +7499,44 @@ mod tests {
     }
 
     #[test]
+    fn tools_and_calls_with_odd_parts_are_translated() {
+        let tools = translate_openai_tools_to_anthropic(serde_json::json!([
+            {"type": "function", "function": {"name": 7}},
+            {"type": "function", "function": {
+                "name": "f", "description": null, "strict": null,
+                "parameters": {"type": ["object", "null"]},
+            }},
+        ]));
+        assert_eq!(
+            serde_json::json!(tools),
+            serde_json::json!([{
+                "name": "f", "description": null, "input_schema": {"type": ["object", "null"]},
+            }])
+        );
+        let tools = translate_anthropic_tools_to_openai(serde_json::json!([
+            {"name": 7, "input_schema": {}},
+            {"name": "f", "strict": null, "input_schema": {"type": "object"}},
+        ]));
+        assert_eq!(
+            tools,
+            Some(serde_json::json!([{
+                "type": "function",
+                "function": {"name": "f", "parameters": {"type": "object"}},
+            }]))
+        );
+        let no_input = serde_json::json!({"type": "tool_use", "id": "a", "name": "f"});
+        let chat = parse_inbound_request(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "assistant", "content": [no_input]}],
+        }))
+        .unwrap();
+        assert_eq!(
+            chat.messages[0].extra["tool_calls"][0]["function"],
+            serde_json::json!({"name": "f", "arguments": "{}"})
+        );
+    }
+
+    #[test]
     fn anthropic_tools_non_array_returns_none() {
         assert!(translate_anthropic_tools_to_openai(serde_json::json!("not_array")).is_none());
     }
