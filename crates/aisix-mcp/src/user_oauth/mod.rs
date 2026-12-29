@@ -75,11 +75,43 @@ const LEASE_POLL: Duration = Duration::from_millis(200);
 /// gone would otherwise hold everyone else off for up to [`LEASE_TTL`].
 const PROACTIVE_WAIT: Duration = Duration::from_secs(5);
 
-/// Error codes a token endpoint answers a refresh with when the grant itself
-/// is finished, so only a new sign-in can help. Anything else leaves the
-/// stored record alone.
-const DEFINITIVE_REFRESH_ERRORS: &[&str] =
-    &["invalid_grant", "invalid_token", "unauthorized_client"];
+/// RFC 6749 §5.2 and RFC 6750 codes that say the grant is finished, whatever
+/// the status they come with.
+const FINISHED_GRANT_ERRORS: &[&str] = &["invalid_grant", "invalid_token", "unauthorized_client"];
+
+/// Codes that say nothing about the grant: the server is in trouble, or it
+/// refuses the gateway's client or the request as configured, which a new
+/// sign-in would only run into again. The standard ones come first, then those
+/// of GitHub and Slack.
+const UNRELATED_REFRESH_ERRORS: &[&str] = &[
+    "server_error",
+    "temporarily_unavailable",
+    "slow_down",
+    "invalid_client",
+    "unsupported_grant_type",
+    "invalid_target",
+    "incorrect_client_credentials",
+    "invalid_client_id",
+    "bad_client_secret",
+    "internal_error",
+    "fatal_error",
+    "service_unavailable",
+    "ratelimited",
+    "request_timeout",
+];
+
+/// Whether a refused refresh means that only a new sign-in can help, rather
+/// than leaving the stored record alone. Token endpoints name a dead refresh
+/// token in their own words (GitHub `bad_refresh_token`, Slack
+/// `invalid_refresh_token`), so a code counts unless it is known to mean
+/// something else. It has to come as a token endpoint's own refusal does: an
+/// `error` in, say, a `404` is some other server's page.
+fn ends_sign_in(code: &str, status: ::http::StatusCode) -> bool {
+    FINISHED_GRANT_ERRORS.contains(&code)
+        || (matches!(status.as_u16(), 200 | 400 | 401)
+            && !code.is_empty()
+            && !UNRELATED_REFRESH_ERRORS.contains(&code))
+}
 
 /// Who a stored token belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -779,11 +811,21 @@ impl UserOAuthManager {
                 )
             });
         };
+        // A registered client the upstream no longer knows is replaced by the
+        // next sign-in; a configured one is the operator's to fix.
+        let registered = server.client_id.is_none() && record.registered_client.is_some();
         let issued = match flow::token_request(server, &token_endpoint, &form, budget).await {
             flow::TokenOutcome::Issued(issued) => issued,
             flow::TokenOutcome::Rejected { code, status }
-                if DEFINITIVE_REFRESH_ERRORS.contains(&code.as_str()) =>
+                if ends_sign_in(&code, status) || (code == "invalid_client" && registered) =>
             {
+                if code == "invalid_client" {
+                    if let (Some(client), Some(redirect_uri)) =
+                        (&record.registered_client, &record.redirect_uri)
+                    {
+                        self.forget_registration(server, client, redirect_uri).await;
+                    }
+                }
                 tracing::info!(target: "aisix::mcp_oauth", server = %server.name, error = %code,
                     "the upstream refused a user's refresh token; the user must sign in again");
                 self.evict(key);
@@ -1747,6 +1789,30 @@ mod tests {
             manager.access_token(&original, &subject).await.as_deref(),
             Ok("t")
         );
+    }
+
+    #[test]
+    fn a_refusal_ends_the_sign_in_unless_its_code_is_about_something_else() {
+        use ::http::StatusCode;
+        for (code, status, ends) in [
+            ("invalid_grant", 400, true),
+            ("invalid_grant", 403, true),
+            ("bad_refresh_token", 200, true),
+            ("invalid_refresh_token", 200, true),
+            ("token_revoked", 400, true),
+            ("token_expired", 401, true),
+            ("", 400, false),
+            ("", 401, false),
+            ("Not Found", 404, false),
+            ("server_error", 400, false),
+            ("slow_down", 400, false),
+            ("invalid_client", 401, false),
+            ("incorrect_client_credentials", 200, false),
+            ("internal_error", 200, false),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(ends_sign_in(code, status), ends, "{code:?} with {status}");
+        }
     }
 
     #[test]

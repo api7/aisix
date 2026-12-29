@@ -26,7 +26,7 @@ use super::{
     UserOAuthServer, UserSubject, CLIENT_TTL, CODE_TTL, NS_CLIENT, NS_CODE, NS_TOKEN, TOKEN_TTL,
 };
 use crate::error::UserOAuthFailure;
-use crate::shared_store::{consume, PutCondition, StoreError};
+use crate::shared_store::{consume, PutCondition, StoreError, StoredValue};
 
 /// How many times a sign-in re-reads a record that keeps moving under it.
 const STORE_TOKEN_ATTEMPTS: usize = 3;
@@ -247,7 +247,7 @@ pub(super) async fn token_request_named(
         Err(HttpFailure::Blocked) => return TokenOutcome::Blocked,
     };
     let status = response.status();
-    if status.is_server_error() || status.as_u16() == 429 || status.is_redirection() {
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) || status.is_redirection() {
         return TokenOutcome::Transient(format!("token endpoint returned HTTP {status}"));
     }
     if !status.is_success() {
@@ -502,8 +502,14 @@ impl UserOAuthManager {
         add_client(&mut form, server, leg.registered_client.as_ref());
         let issued = match token_request(server, &token_endpoint, &form, server.timeout).await {
             TokenOutcome::Issued(issued) => issued,
-            // The gateway's own registration, which no new sign-in can fix.
+            // The gateway's own client. A new sign-in registers another one if
+            // this one was registered, and cannot fix it if it was configured.
             TokenOutcome::Rejected { code: error, .. } if error == "invalid_client" => {
+                if let (None, Some(client)) = (&server.client_id, &leg.registered_client) {
+                    self.forget_registration(server, client, &leg.upstream_redirect_uri)
+                        .await;
+                    return Err(RedeemError::InvalidGrant);
+                }
                 tracing::warn!(target: "aisix::mcp_oauth", server = %server.name,
                     "the upstream refused the gateway's OAuth client");
                 return Err(RedeemError::Misconfigured);
@@ -592,7 +598,7 @@ impl UserOAuthManager {
             .registration
             .as_deref()
             .ok_or(UserOAuthFailure::Misconfigured)?;
-        let key = digest(&[&server.id, registration_endpoint, redirect_uri]);
+        let key = registration_key(server, registration_endpoint, redirect_uri);
         let lock = Arc::clone(
             self.registrations
                 .lock()
@@ -601,9 +607,7 @@ impl UserOAuthManager {
                 .or_default(),
         );
         let _registering = lock.lock().await;
-        let read = |stored: Option<crate::shared_store::StoredValue>| {
-            stored.and_then(|s| serde_json::from_slice::<RegisteredClient>(&s.value).ok())
-        };
+        let read = |stored: Option<StoredValue>| stored.as_ref().and_then(decode_client);
         let stored = self
             .store
             .get(NS_CLIENT, &key)
@@ -639,6 +643,51 @@ impl UserOAuthManager {
             Err(error) => Err(store_failure(error)),
         }
     }
+
+    /// The upstream no longer knows `client`: drop the stored registration, so
+    /// that the next sign-in makes a new one. One that has already replaced it
+    /// stays. If this fails, the next refusal tries again.
+    pub(super) async fn forget_registration(
+        &self,
+        server: &UserOAuthServer,
+        client: &RegisteredClient,
+        redirect_uri: &str,
+    ) {
+        tracing::warn!(target: "aisix::mcp_oauth", server = %server.name,
+            "the upstream no longer accepts the OAuth client registered for this server; \
+             the next sign-in registers a new one");
+        let Ok(endpoints) = self.discovery.endpoints(server).await else {
+            return;
+        };
+        let Some(registration_endpoint) = endpoints.registration.as_deref() else {
+            return;
+        };
+        let key = registration_key(server, registration_endpoint, redirect_uri);
+        let Ok(Some(stored)) = self.store.get(NS_CLIENT, &key).await else {
+            return;
+        };
+        if decode_client(&stored).is_some_and(|stored| stored.client_id == client.client_id) {
+            if let Err(error) = self
+                .store
+                .delete(NS_CLIENT, &key, Some(stored.version))
+                .await
+            {
+                store_failure(error);
+            }
+        }
+    }
+}
+
+fn registration_key(
+    server: &UserOAuthServer,
+    registration_endpoint: &str,
+    redirect_uri: &str,
+) -> String {
+    digest(&[&server.id, registration_endpoint, redirect_uri])
+}
+
+fn decode_client(stored: &StoredValue) -> Option<RegisteredClient> {
+    serde_json::from_slice(&stored.value).ok()
 }
 
 /// RFC 7591 registration, as a public client.
@@ -667,7 +716,7 @@ async fn register(
         HttpFailure::Blocked => UserOAuthFailure::Misconfigured,
     })?;
     let status = response.status();
-    if status.is_server_error() {
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
         return Err(UserOAuthFailure::Unavailable);
     }
     if !status.is_success() {
