@@ -728,8 +728,8 @@ fn default_aliyun_window_overlap_size() -> u32 {
 /// `ApplyGuardrail` on every governed request.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct BedrockConfig {
-    /// Guardrail identifier issued by the AWS console.
-    #[schemars(length(min = 1, max = 64))]
+    /// Guardrail identifier issued by the AWS console, or its ARN.
+    #[schemars(length(min = 1, max = 2048))]
     pub guardrail_id: String,
     /// Version label: `DRAFT`, `1`, `2`, ...
     #[schemars(length(min = 1, max = 16))]
@@ -1729,7 +1729,7 @@ pub struct Guardrail {
     #[serde(default = "default_direction")]
     pub direction: String,
 
-    /// RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.
+    /// RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 

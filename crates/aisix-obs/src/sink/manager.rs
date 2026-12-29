@@ -22,6 +22,7 @@
 //! that worker for life and take batching, encoding and delivery with it.
 //! [`ExporterPipelines::set_runtime`] names where pipelines run instead.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
@@ -35,6 +36,8 @@ use crate::metrics::Metrics;
 
 /// One running pipeline plus the bookkeeping needed to stop/rebuild it.
 struct Running {
+    /// The exporter's display name, for logs and health reports.
+    name: String,
     /// Hash of the exporter's delivery-relevant config. A change rebuilds the
     /// pipeline (old stops, new starts).
     fingerprint: u64,
@@ -104,7 +107,7 @@ impl ExporterPipelines {
         fingerprint: u64,
         build: impl FnOnce() -> Arc<dyn ObservabilitySink>,
     ) -> SinkHandle {
-        self.get_or_create_if(key, fingerprint, || true, build)
+        self.get_or_create_if(key, key, fingerprint, || true, build)
             .expect("admitted unconditionally")
     }
 
@@ -115,13 +118,14 @@ impl ExporterPipelines {
     pub fn get_or_create_if(
         &self,
         key: &str,
+        name: &str,
         fingerprint: u64,
         admit: impl FnOnce() -> bool,
         build: impl FnOnce() -> Arc<dyn ObservabilitySink>,
     ) -> Option<SinkHandle> {
         let mut running = self.running.lock();
         if let Some(existing) = running.get(key) {
-            if existing.fingerprint == fingerprint {
+            if existing.fingerprint == fingerprint && existing.name == name {
                 return Some(existing.handle.clone());
             }
         }
@@ -131,8 +135,8 @@ impl ExporterPipelines {
         // Config changed — stop the stale pipeline, then rebuild below.
         if let Some(old) = running.remove(key) {
             let _ = old.cancel.send(true);
-            self.retire(key, old.worker);
-            tracing::info!(exporter = %key, "rebuilding reconfigured exporter pipeline");
+            self.retire(&old.name, old.worker);
+            tracing::info!(exporter = %name, "rebuilding reconfigured exporter pipeline");
         }
         let sink = build();
         let (handle, pipeline) =
@@ -145,6 +149,7 @@ impl ExporterPipelines {
         running.insert(
             key.to_string(),
             Running {
+                name: name.to_string(),
                 fingerprint,
                 handle: handle.clone(),
                 cancel: cancel_tx,
@@ -167,38 +172,45 @@ impl ExporterPipelines {
         for key in removed {
             if let Some(pipeline) = running.remove(&key) {
                 let _ = pipeline.cancel.send(true);
-                self.retire(&key, pipeline.worker);
-                tracing::info!(exporter = %key, "stopping removed exporter pipeline");
+                self.retire(&pipeline.name, pipeline.worker);
+                tracing::info!(exporter = %pipeline.name, "stopping removed exporter pipeline");
             }
         }
     }
 
     /// Keep a stopped pipeline's worker until it has drained, so a shutdown
     /// right after a configuration change still waits for it.
-    fn retire(&self, key: &str, worker: JoinHandle<()>) {
+    fn retire(&self, name: &str, worker: JoinHandle<()>) {
         let mut retiring = self.retiring.lock();
         retiring.retain(|(_, w)| !w.is_finished());
-        retiring.push((key.to_string(), worker));
+        retiring.push((name.to_string(), worker));
     }
 
-    /// Per-exporter delivery stats, keyed by exporter name (health/dashboard).
+    /// Per-exporter delivery stats, keyed by exporter name
+    /// (health/dashboard). Exporters sharing a name are reported as one.
     pub fn stats(&self) -> HashMap<String, SinkStatsSnapshot> {
-        self.running
-            .lock()
-            .iter()
-            .map(|(key, pipeline)| (key.clone(), pipeline.handle.stats()))
-            .collect()
+        let mut by_name: HashMap<String, SinkStatsSnapshot> = HashMap::new();
+        for pipeline in self.running.lock().values() {
+            let stats = pipeline.handle.stats();
+            match by_name.entry(pipeline.name.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(stats);
+                }
+                Entry::Occupied(mut slot) => slot.get_mut().add(stats),
+            }
+        }
+        by_name
     }
 
     /// Records waiting in each running pipeline's queue, keyed by exporter
-    /// name. A pipeline already stopped by a config change drains outside
+    /// name, one entry per name. A pipeline already stopped by a config change drains outside
     /// this map and is not counted.
     pub fn queue_depths(&self) -> Vec<(String, u64)> {
-        self.running
-            .lock()
-            .iter()
-            .map(|(key, pipeline)| (key.clone(), pipeline.handle.queued()))
-            .collect()
+        let mut by_name: HashMap<String, u64> = HashMap::new();
+        for pipeline in self.running.lock().values() {
+            *by_name.entry(pipeline.name.clone()).or_default() += pipeline.handle.queued();
+        }
+        by_name.into_iter().collect()
     }
 
     /// Stop every pipeline and wait for its final drain, including the
@@ -210,9 +222,9 @@ impl ExporterPipelines {
     pub async fn shutdown(&self) -> bool {
         let pipelines: Vec<(String, Running)> = self.running.lock().drain().collect();
         let mut workers = std::mem::take(&mut *self.retiring.lock());
-        for (key, pipeline) in pipelines {
+        for (_, pipeline) in pipelines {
             let _ = pipeline.cancel.send(true);
-            workers.push((key, pipeline.worker));
+            workers.push((pipeline.name, pipeline.worker));
         }
         let drained = async {
             for (_, worker) in &mut workers {
@@ -228,7 +240,7 @@ impl ExporterPipelines {
         let pending: Vec<&str> = workers
             .iter()
             .filter(|(_, w)| !w.is_finished())
-            .map(|(key, _)| key.as_str())
+            .map(|(name, _)| name.as_str())
             .collect();
         tracing::warn!(
             exporters = ?pending,

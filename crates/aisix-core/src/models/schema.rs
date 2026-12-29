@@ -42,7 +42,7 @@
 //! take down the gateway.
 
 use crate::models::model::Model;
-use jsonschema::Validator;
+use jsonschema::{ValidationError, Validator};
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -456,6 +456,15 @@ pub struct SchemaError {
 pub fn validate(validator: &Validator, value: &Value) -> Result<(), SchemaError> {
     let mut errors = validator.iter_errors(value);
     if let Some(err) = errors.next() {
+        let err = match innermost_error(&err) {
+            Ok(err) => err,
+            Err(path) => {
+                return Err(SchemaError {
+                    path,
+                    message: "not one of the kinds this version supports".into(),
+                })
+            }
+        };
         return Err(SchemaError {
             path: err.instance_path().to_string(),
             // Mask instance values in the message. Validation errors flow
@@ -467,6 +476,38 @@ pub fn validate(validator: &Validator, value: &Value) -> Result<(), SchemaError>
         });
     }
     Ok(())
+}
+
+/// The error that names the field at fault. For a document matching none of
+/// several shapes, `jsonschema` reports only that; the shape it was written
+/// for is the one its `kind` selects, or the one a non-null value has, and
+/// that shape's own first error says what is wrong. `Err` is the path of a
+/// `kind` no shape has. Where neither rule leaves exactly one shape, the
+/// outer error stands.
+fn innermost_error<'a, 'i>(
+    mut err: &'a ValidationError<'i>,
+) -> Result<&'a ValidationError<'i>, String> {
+    use jsonschema::error::ValidationErrorKind::{AnyOf, OneOfNotValid, Type};
+
+    while let AnyOf { context } | OneOfNotValid { context } = err.kind() {
+        let here = err.instance_path().to_string();
+        let kind = format!("{here}/kind");
+        let other_kind = |e: &ValidationError<'_>| e.instance_path().to_string() == kind;
+        if context.iter().all(|shape| shape.iter().any(other_kind)) {
+            return Err(kind);
+        }
+        let mut meant = context.iter().filter(|shape| {
+            !shape.iter().any(|e| {
+                other_kind(e)
+                    || (matches!(e.kind(), Type { .. }) && e.instance_path().to_string() == here)
+            })
+        });
+        match (meant.next().and_then(|shape| shape.first()), meant.next()) {
+            (Some(inner), None) => err = inner,
+            _ => break,
+        }
+    }
+    Ok(err)
 }
 
 /// Strict model validation, with the per-kind dead-knob case named.
@@ -4025,6 +4066,42 @@ mod tests {
         );
         // The environment layer carries no scope_ref.
         validate_mcp_policy(&json!({"scope": "env", "allow": []})).unwrap();
+    }
+
+    /// A refusal names the field at fault inside the shape the document was
+    /// written for, instead of saying it matches no shape.
+    #[test]
+    fn a_refusal_names_the_field_inside_the_kind_it_was_written_for() {
+        let bedrock = json!({
+            "name": "g", "hook_point": "both", "kind": "bedrock",
+            "guardrail_id": "", "guardrail_version": "1", "region": "us-east-1",
+            "latency_mode": {"kind": "serial"},
+            "aws_credentials": {"kind": "static", "access_key_id": "a", "secret_access_key": "s"},
+        });
+        let exporter = json!({
+            "name": "e", "kind": "datadog", "site": "datadoghq.com", "credential_ref": "r",
+        });
+        let mut unknown_kind = exporter.clone();
+        unknown_kind["kind"] = json!("nope");
+        let key = json!({"key_hash": "h", "rate_limit": {"rpm": "10"}});
+        for (result, path, message) in [
+            (validate_guardrail_lenient(&bedrock), "/guardrail_id", ""),
+            (
+                validate_observability_exporter_lenient(&exporter),
+                "",
+                "\"service\" is a required property",
+            ),
+            (
+                validate_observability_exporter_lenient(&unknown_kind),
+                "/kind",
+                "not one of the kinds this version supports",
+            ),
+            (validate_apikey_lenient(&key), "/rate_limit/rpm", ""),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.path, path, "{err:?}");
+            assert!(err.message.contains(message), "{err:?}");
+        }
     }
 
     #[test]

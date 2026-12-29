@@ -448,7 +448,7 @@
       "description": "In-process literal/regex blocklist. Always available.",
       "properties": {
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -528,7 +528,7 @@
           "description": "IAM credentials for Bedrock requests."
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -553,8 +553,8 @@
           "type": "boolean"
         },
         "guardrail_id": {
-          "description": "Guardrail identifier issued by the AWS console.",
-          "maxLength": 64,
+          "description": "Guardrail identifier issued by the AWS console, or its ARN.",
+          "maxLength": 2048,
           "minLength": 1,
           "type": "string"
         },
@@ -632,7 +632,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -750,7 +750,7 @@
           "type": "array"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -922,7 +922,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1068,7 +1068,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1195,7 +1195,7 @@
       "description": "Built-in sensitive-data detection and redaction inside AISIX. Built-in detectors and custom regex patterns can mask matched spans or block traffic on input, output, or both, including streaming output. Always available and does not call an external service.",
       "properties": {
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1353,7 +1353,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1468,7 +1468,7 @@
           "type": "object"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1567,7 +1567,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1752,7 +1752,7 @@
           "type": "number"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1891,7 +1891,7 @@
       "description": "Screening by an operator-supplied script the gateway runs in a sandboxed engine, for a screening service that speaks its own protocol. The script can allow, block, or rewrite content. Applies on input, output, or both, including streaming output.",
       "properties": {
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -2046,7 +2046,7 @@
           "type": "boolean"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -2109,7 +2109,7 @@
   ],
   "properties": {
     "created_at": {
-      "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+      "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
       "format": "date-time",
       "type": "string"
     },

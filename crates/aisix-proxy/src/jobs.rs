@@ -3169,7 +3169,7 @@ async fn attribute_batch_usage(
             None,
             None,
             Some(&facts),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(std::sync::Arc::as_ref),
         );
         tracing::info!(
             batch_id = %raw_batch_id,

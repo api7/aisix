@@ -205,7 +205,7 @@ impl KeyOwnerNames {
     pub fn user_name<'a>(&'a self, key: &'a ApiKey) -> Option<&'a str> {
         match &self.user {
             Some(e) => Some(e.value.name.as_str()).filter(|n| !n.is_empty()),
-            None => key.user_name.as_deref(),
+            None => key.user_name.as_deref().filter(|n| !n.is_empty()),
         }
     }
 
