@@ -229,6 +229,40 @@ struct MatchedRoute {
     host: Option<String>,
 }
 
+impl MatchedRoute {
+    /// The part of `remainder` that is joined below the target. The `/v1`
+    /// dedup (#164) only applies when an operator-written prefix joins an
+    /// operator-written target; a host-matched full path is the real client's
+    /// own URL and is never rewritten.
+    fn forwarded_rest<'a>(&self, base: &str, remainder: &'a str) -> &'a str {
+        let rest = remainder.trim_start_matches('/');
+        if self.prefix_matched {
+            strip_redundant_version_segment(base, rest)
+        } else {
+            rest
+        }
+    }
+
+    /// The request path as this route forwards it, when that is not how it
+    /// was sent.
+    fn forwarded_spelling(&self) -> Option<String> {
+        let route = &self.entry.value;
+        let rest = self.forwarded_rest(
+            route.target_url.as_deref().unwrap_or_default(),
+            &self.remainder,
+        );
+        if self.remainder.is_empty() || self.remainder.strip_prefix('/') == Some(rest) {
+            return None;
+        }
+        let prefix = route
+            .path_prefix
+            .as_deref()
+            .filter(|_| self.prefix_matched)
+            .unwrap_or_default();
+        Some(format!("{prefix}/{rest}"))
+    }
+}
+
 /// `true` when `path` sits under `prefix` on a segment boundary:
 /// `/copilot` matches `/copilot` and `/copilot/x`, never `/copilotx`.
 fn path_under_prefix(path: &str, prefix: &str) -> bool {
@@ -244,7 +278,28 @@ fn path_under_prefix(path: &str, prefix: &str) -> bool {
 /// `path_prefix`, or both). The most specific match wins: host-matched
 /// routes beat path-only ones, longer path prefixes beat shorter, and a
 /// residual tie picks the smallest resource id so replicas agree.
+///
+/// The path is read the way the matched route forwards it: a spelling the
+/// join rewrites (`/openai//files`, or `/openai/v1/files` under a target that
+/// ends in `/v1`) belongs to the route that claims `/openai/files`. What the
+/// selected route forwards is unchanged.
 fn match_route(
+    snapshot: &aisix_core::AisixSnapshot,
+    host: Option<&str>,
+    path: &str,
+) -> Option<MatchedRoute> {
+    let mut matched = match_route_as_sent(snapshot, host, path)?;
+    // Each change of route is to a longer prefix, so this ends.
+    while let Some(forwarded) = matched.forwarded_spelling() {
+        match match_route_as_sent(snapshot, host, &forwarded) {
+            Some(claimed) if claimed.entry.id != matched.entry.id => matched = claimed,
+            _ => break,
+        }
+    }
+    Some(matched)
+}
+
+fn match_route_as_sent(
     snapshot: &aisix_core::AisixSnapshot,
     host: Option<&str>,
     path: &str,
@@ -608,22 +663,11 @@ async fn dispatch(
             .to_string()
     };
 
-    // Build the target URL from the matched remainder. The `/v1` dedup
-    // (#164) only applies when an operator-written prefix joins an
-    // operator-written target; a host-matched full path is the real
-    // client's own URL and is never rewritten.
+    // Build the target URL from the matched remainder.
     let ids = crate::job_ids::IdOpener::new(state, snapshot, &auth);
     let remainder = crate::responses_affinity::passthrough_path(&matched.remainder, &ids)
         .map_err(|e| RouteError::of(e, &auth))?;
-    let rest_raw = remainder
-        .as_deref()
-        .unwrap_or(&matched.remainder)
-        .trim_start_matches('/');
-    let rest = if matched.prefix_matched {
-        strip_redundant_version_segment(&base, rest_raw)
-    } else {
-        rest_raw
-    };
+    let rest = matched.forwarded_rest(&base, remainder.as_deref().unwrap_or(&matched.remainder));
     let url =
         join_target_url(&base, rest, query.as_deref()).map_err(|e| RouteError::of(e, &auth))?;
 
