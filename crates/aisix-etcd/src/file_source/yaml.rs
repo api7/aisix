@@ -85,14 +85,22 @@ pub(crate) fn yaml_to_json(
         Yaml::Null => Ok(Value::Null),
         Yaml::Boolean(b) => Ok(Value::Bool(*b)),
         Yaml::Integer(i) => Ok(Value::Number(Number::from(*i))),
-        Yaml::Real(raw) => {
-            let f: f64 = raw
-                .parse()
-                .map_err(|_| at(format!("invalid number {raw:?}")))?;
-            Number::from_f64(f)
+        // The parser hands an integer beyond `i64` over as a `Real`.
+        Yaml::Real(raw) => match raw.parse::<u64>() {
+            Ok(integer) => Ok(Value::Number(Number::from(integer))),
+            // The text is not quoted: an unquoted secret can read as a number.
+            Err(_) => raw
+                .parse::<f64>()
+                .ok()
+                .and_then(Number::from_f64)
                 .map(Value::Number)
-                .ok_or_else(|| at(format!("number {raw:?} is not representable in JSON")))
-        }
+                .ok_or_else(|| {
+                    at(
+                        "the value reads as a number JSON cannot hold; quote it if it is text"
+                            .into(),
+                    )
+                }),
+        },
         Yaml::String(s) => interpolate_str(s, env).map(Value::String).map_err(at),
         Yaml::Array(items) => {
             let mut out = Vec::with_capacity(items.len());

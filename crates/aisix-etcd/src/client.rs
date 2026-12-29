@@ -59,13 +59,16 @@ pub fn watch_client(client: &Client) -> WatchClient {
 /// payload to get there.
 pub(crate) fn format_etcd_error(err: &EtcdError) -> String {
     let mut out = format_error_chain(err);
-    if let EtcdError::GRpcStatus(status) = err {
-        if let Some(source) = StdError::source(status) {
-            let chain = format_error_chain(source);
-            if !chain.is_empty() && !out.ends_with(&chain) {
-                out.push_str(": ");
-                out.push_str(&chain);
-            }
+    let source = match err {
+        EtcdError::GRpcStatus(status) => StdError::source(status),
+        EtcdError::TransportError(transport) => StdError::source(transport),
+        _ => None,
+    };
+    if let Some(source) = source {
+        let chain = format_error_chain(source);
+        if !chain.is_empty() && !out.ends_with(&chain) {
+            out.push_str(": ");
+            out.push_str(&chain);
         }
     }
     out
@@ -108,6 +111,13 @@ pub enum ConnectError {
     /// these, so they are fatal at boot.
     #[error("etcd refused the connection: {0}")]
     Rejected(String),
+    /// The client certificate, private key or CA read from disk cannot be
+    /// used: truncated, not PEM, or not a pair. Nothing was dialled. Fatal at
+    /// boot like [`Self::Rejected`]; on a running gateway it is what reading
+    /// a renewal halfway through looks like, so there it is retried and never
+    /// taken for etcd's answer.
+    #[error("the etcd TLS files cannot be used: {0}")]
+    Unusable(String),
     /// etcd answered and refused *the token this connection is using*,
     /// not the configured credentials: the gateway authenticated once
     /// and etcd has since forgotten that token. Either the token's
@@ -213,9 +223,10 @@ impl ConnectError {
     /// two prefixes in front of what etcd actually said.
     pub fn detail(&self) -> &str {
         match self {
-            Self::Unreachable(detail) | Self::Rejected(detail) | Self::Unauthenticated(detail) => {
-                detail
-            }
+            Self::Unreachable(detail)
+            | Self::Rejected(detail)
+            | Self::Unusable(detail)
+            | Self::Unauthenticated(detail) => detail,
         }
     }
 }
@@ -262,8 +273,11 @@ impl ConnectError {
 pub(crate) fn classify(err: &EtcdError) -> ConnectError {
     let detail = format_etcd_error(err);
     match err {
+        // Building the channel is all that returns this, and with a URI that
+        // parsed only the TLS material can fail it.
+        EtcdError::TransportError(_) => ConnectError::Unusable(detail),
         // The call never reached a server.
-        EtcdError::TransportError(_) | EtcdError::IoError(_) => ConnectError::Unreachable(detail),
+        EtcdError::IoError(_) => ConnectError::Unreachable(detail),
         EtcdError::GRpcStatus(status) => match status.code() as i32 {
             // etcd knows the call arrived with a token it no longer
             // holds — the TTL elapsed, or its token store was cleared.
@@ -553,7 +567,9 @@ impl LazyEtcdClient {
             untried = untried.saturating_sub(1);
             match self.connection().await {
                 Ok(_) => return Ok(()),
-                Err(err @ ConnectError::Rejected(_)) => return Err(err),
+                Err(err @ (ConnectError::Rejected(_) | ConnectError::Unusable(_))) => {
+                    return Err(err)
+                }
                 Err(err) if untried == 0 => return Err(err),
                 Err(_) => {}
             }
@@ -672,7 +688,7 @@ impl LazyEtcdClient {
                         reauthenticated = true;
                         continue;
                     }
-                    ConnectError::Unreachable(_) => true,
+                    ConnectError::Unreachable(_) | ConnectError::Unusable(_) => true,
                     ConnectError::Unauthenticated(_) | ConnectError::Rejected(_) => false,
                 },
             };

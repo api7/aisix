@@ -19,8 +19,8 @@ use aisix_core::config_status::{
     hash_record, hash_records, AppliedSnapshot, ConfigStatus, IncomingRejection, LazyHash,
     LoadObservation, PartialCompatResource, SourceKind,
 };
-use aisix_core::snapshot::SnapshotHandle;
-use aisix_core::AisixSnapshot;
+use aisix_core::snapshot::{ResourceTable, SnapshotHandle};
+use aisix_core::{AisixSnapshot, Resource};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1023,16 +1023,8 @@ impl<P: ConfigProvider> Supervisor<P> {
                 stale.insert(s.entry.key.clone(), s);
             }
         }
-        let stats = self.apply_resync(&cached.entries);
-        // Track the last cached revision so the first live cycle's
-        // resync reflects the right "from where" in logs. We don't
-        // try to use it as the watch start revision — the etcd server
-        // may have compacted past it; load_all + watch from latest is
-        // always safer.
-        *self.revision.lock().unwrap() = cached.revision;
-        // Reflect the cached revision on the status view (apply_resync above
-        // synced with the entry-max revision).
-        self.sync_config_status(false);
+        let stats = self.apply_resync_at(&cached.entries, Some(cached.revision));
+        self.config_status.forget_source_contact();
         tracing::info!(
             accepted = stats.accepted,
             revision = cached.revision,
@@ -1336,9 +1328,9 @@ impl<P: ConfigProvider> Supervisor<P> {
             // staged mutations are a fixed ordered list replayed onto a
             // fresh clone each attempt.
             self.handle.rcu(|current| {
-                let new = clone_snapshot(current);
+                let mut new = clone_snapshot(current);
                 for mutation in &mutations {
-                    mutation.apply_to(&new);
+                    mutation.apply_to(&mut new);
                 }
                 new
             });
@@ -1458,6 +1450,13 @@ impl<P: ConfigProvider> Supervisor<P> {
             Ok(k) => k,
             Err(err) => {
                 tracing::warn!(key = %key_str, error = %err, "ignoring delete with bad key");
+                let removed_rejection = self.remove_rejection_for_key(key_str);
+                let removed_state = self.state.lock().unwrap().remove(key_str).is_some();
+                if removed_rejection || removed_state {
+                    stamp_max(apply_stamp, *self.revision.lock().unwrap());
+                    dirty.status = true;
+                    dirty.cache = true;
+                }
                 self.raise_revision_floor(revision, apply_stamp, dirty);
                 return false;
             }
@@ -1578,7 +1577,7 @@ impl<P: ConfigProvider> Supervisor<P> {
     /// outage would then serve a cache claiming a revision whose changes it
     /// does not contain.
     pub fn apply_resync_at(&self, entries: &[RawEntry], read_revision: Option<i64>) -> BuildStats {
-        let (snap, mut stats) = loader::build_snapshot(&self.prefixes, entries);
+        let (mut snap, mut stats) = loader::build_snapshot(&self.prefixes, entries);
 
         // Reconcile the last-known-good state against this build, then
         // inject the retained values into the fresh snapshot.
@@ -1654,7 +1653,7 @@ impl<P: ConfigProvider> Supervisor<P> {
                     stale.remove(&r.key);
                 }
             }
-            merge_snapshot(&snap, &lkg_snap);
+            merge_snapshot(&mut snap, &lkg_snap);
             stats.partial_rows.extend(lkg_stats.partial_rows);
             stats.partially_compatible = loader::aggregate_partial_compat(&stats.partial_rows);
             if lkg_stats.accepted > 0 {
@@ -1839,7 +1838,15 @@ impl<P: ConfigProvider> Supervisor<P> {
                     // Surface the source outage on /status/config: connected
                     // flips false and a fetch-reason reload failure is counted.
                     // The last-good applied snapshot keeps serving.
-                    self.config_status.record_fetch_failure();
+                    self.config_status.record_fetch_failure(match err {
+                        ProviderError::Rejected(_) => {
+                            "configuration source refused the credentials or their permissions"
+                        }
+                        ProviderError::Unauthenticated(_) => {
+                            "configuration source refused the gateway as unauthenticated"
+                        }
+                        _ => "configuration source unreachable",
+                    });
                     // A cycle that stayed healthy for at least as long as
                     // the wait before it earned a fresh start: an
                     // occasional failure after a long healthy run (kine
@@ -1929,32 +1936,43 @@ impl<P: ConfigProvider> Supervisor<P> {
         after_failure: bool,
     ) -> Result<(), SupervisorError> {
         *steady_since = None;
-        let load = tokio::select! {
-            biased;
-            _ = wait_for_cancel(cancel.clone()) => return Err(SupervisorError::Cancelled),
-            load = self.load_all_prefixes() => load.map_err(SupervisorError::Provider)?,
-        };
-        let revision = load.applied_revision();
+        let applied = *self.revision.lock().unwrap();
+        let revisions = if self
+            .sources
+            .iter()
+            .all(|source| source.provider.unchanged_since(applied))
+        {
+            vec![Some(applied); self.sources.len()]
+        } else {
+            let load = tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancel.clone()) => return Err(SupervisorError::Cancelled),
+                load = self.load_all_prefixes() => load.map_err(SupervisorError::Provider)?,
+            };
+            let revision = load.applied_revision();
+            let PrefixLoad { entries, revisions } = load;
 
-        // ONE resync over the union: the snapshot is published only after
-        // every prefix has been read, so readiness means every prefix's
-        // initial load completed and no request can observe the
-        // environment loaded and the catalog not.
-        config_work(self.apply_observer(), "full", load.entries.len(), || {
-            self.apply_resync_at(&load.entries, Some(revision));
-            self.record_read_revision(revision);
-        });
+            // ONE resync over the union: the snapshot is published only after
+            // every prefix has been read, so readiness means every prefix's
+            // initial load completed and no request can observe the
+            // environment loaded and the catalog not.
+            config_work(self.apply_observer(), "full", entries.len(), || {
+                self.apply_resync_at(&entries, Some(revision));
+                self.record_read_revision(revision);
+            });
+            revisions
+        };
         self.status.record_prefix_reads(
             self.sources
                 .iter()
-                .zip(&load.revisions)
+                .zip(&revisions)
                 .filter_map(|(source, rev)| rev.map(|rev| (source.prefix.prefix.clone(), rev))),
         );
 
         let mut streams = Vec::with_capacity(self.sources.len());
         let mut opened = Vec::with_capacity(self.sources.len());
         let mut watching = Vec::with_capacity(self.sources.len());
-        for (source, from) in self.sources.iter().zip(&load.revisions) {
+        for (source, from) in self.sources.iter().zip(&revisions) {
             // Each prefix resumes from its own read, never from the
             // maximum across prefixes. A prefix whose read was refused
             // has no revision to resume from and no stream this cycle.
@@ -2007,7 +2025,7 @@ impl<P: ConfigProvider> Supervisor<P> {
         let read_owners = PrefixSet::new(
             self.sources
                 .iter()
-                .zip(&load.revisions)
+                .zip(&revisions)
                 .filter(|(_, rev)| rev.is_some())
                 .map(|(source, _)| source.prefix.clone())
                 .collect(),
@@ -2015,7 +2033,7 @@ impl<P: ConfigProvider> Supervisor<P> {
         let read_revision = |prefix: &str| {
             self.sources
                 .iter()
-                .zip(&load.revisions)
+                .zip(&revisions)
                 .find(|(source, _)| source.prefix.prefix == prefix)
                 .and_then(|(_, rev)| *rev)
         };
@@ -2411,7 +2429,7 @@ enum SnapshotMutation {
 }
 
 impl SnapshotMutation {
-    fn apply_to(&self, dst: &AisixSnapshot) {
+    fn apply_to(&self, dst: &mut AisixSnapshot) {
         match self {
             // `merge_snapshot` must cover every ResourceTable on
             // AisixSnapshot — a missing kind there means a watch event
@@ -2528,11 +2546,11 @@ fn served_records(
     out
 }
 
-/// Structural clone: the new snapshot shares every
-/// [`Arc<ResourceEntry>`][aisix_core::ResourceEntry] with `src` and copies
-/// each table's generation, so the copy-on-write cycle behind one watch
-/// event costs a per-row `Arc` bump rather than a deep copy of every
-/// payload in the configuration, and leaves every derived cache valid.
+/// Structural clone: the new snapshot shares every table with `src`, and a
+/// table that is then changed shares its rows. A watch event so costs the
+/// index of the one kind it touches, an older snapshot a request still holds
+/// keeps nothing else alive, and the tables' generations carry over, which
+/// leaves every other derived cache valid.
 fn clone_snapshot(src: &AisixSnapshot) -> AisixSnapshot {
     src.clone()
 }
@@ -2543,7 +2561,7 @@ fn clone_snapshot(src: &AisixSnapshot) -> AisixSnapshot {
 /// [`AisixSnapshot`] a compile error here — a missing kind would mean
 /// entries silently drop on the floor when a watch put merges or a
 /// last-known-good row is re-injected on resync.
-fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
+fn merge_snapshot(dst: &mut AisixSnapshot, src: &AisixSnapshot) {
     let AisixSnapshot {
         models,
         apikeys,
@@ -2569,74 +2587,38 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
         usage_accounting,
         id_signing_key,
     } = src;
-    for e in models.entries() {
-        dst.models.insert_arc(e);
+    merge_table(&mut dst.models, models);
+    merge_table(&mut dst.apikeys, apikeys);
+    merge_table(&mut dst.provider_keys, provider_keys);
+    merge_table(&mut dst.guardrails, guardrails);
+    merge_table(&mut dst.guardrail_attachments, guardrail_attachments);
+    merge_table(&mut dst.cache_policies, cache_policies);
+    merge_table(&mut dst.observability_exporters, observability_exporters);
+    merge_table(&mut dst.rate_limit_policies, rate_limit_policies);
+    merge_table(&mut dst.mcp_servers, mcp_servers);
+    merge_table(&mut dst.mcp_policies, mcp_policies);
+    merge_table(&mut dst.a2a_agents, a2a_agents);
+    merge_table(&mut dst.oidc_providers, oidc_providers);
+    merge_table(&mut dst.claim_mappings, claim_mappings);
+    merge_table(&mut dst.passthrough_routes, passthrough_routes);
+    merge_table(&mut dst.mcp_auth_settings, mcp_auth_settings);
+    merge_table(&mut dst.pricing, pricing);
+    merge_table(&mut dst.global_pricing, global_pricing);
+    merge_table(&mut dst.teams, teams);
+    merge_table(&mut dst.users, users);
+    merge_table(&mut dst.budgets, budgets);
+    merge_table(&mut dst.budget_policy, budget_policy);
+    merge_table(&mut dst.usage_accounting, usage_accounting);
+    merge_table(&mut dst.id_signing_key, id_signing_key);
+}
+
+fn merge_table<T: Resource>(dst: &mut Arc<ResourceTable<T>>, src: &ResourceTable<T>) {
+    if src.is_empty() {
+        return;
     }
-    for e in apikeys.entries() {
-        dst.apikeys.insert_arc(e);
-    }
-    for e in provider_keys.entries() {
-        dst.provider_keys.insert_arc(e);
-    }
-    for e in guardrails.entries() {
-        dst.guardrails.insert_arc(e);
-    }
-    for e in guardrail_attachments.entries() {
-        dst.guardrail_attachments.insert_arc(e);
-    }
-    for e in cache_policies.entries() {
-        dst.cache_policies.insert_arc(e);
-    }
-    for e in observability_exporters.entries() {
-        dst.observability_exporters.insert_arc(e);
-    }
-    for e in rate_limit_policies.entries() {
-        dst.rate_limit_policies.insert_arc(e);
-    }
-    for e in mcp_servers.entries() {
-        dst.mcp_servers.insert_arc(e);
-    }
-    for e in mcp_policies.entries() {
-        dst.mcp_policies.insert_arc(e);
-    }
-    for e in a2a_agents.entries() {
-        dst.a2a_agents.insert_arc(e);
-    }
-    for e in oidc_providers.entries() {
-        dst.oidc_providers.insert_arc(e);
-    }
-    for e in claim_mappings.entries() {
-        dst.claim_mappings.insert_arc(e);
-    }
-    for e in passthrough_routes.entries() {
-        dst.passthrough_routes.insert_arc(e);
-    }
-    for e in mcp_auth_settings.entries() {
-        dst.mcp_auth_settings.insert_arc(e);
-    }
-    for e in pricing.entries() {
-        dst.pricing.insert_arc(e);
-    }
-    for e in global_pricing.entries() {
-        dst.global_pricing.insert_arc(e);
-    }
-    for e in teams.entries() {
-        dst.teams.insert_arc(e);
-    }
-    for e in users.entries() {
-        dst.users.insert_arc(e);
-    }
-    for e in budgets.entries() {
-        dst.budgets.insert_arc(e);
-    }
-    for e in budget_policy.entries() {
-        dst.budget_policy.insert_arc(e);
-    }
-    for e in usage_accounting.entries() {
-        dst.usage_accounting.insert_arc(e);
-    }
-    for e in id_signing_key.entries() {
-        dst.id_signing_key.insert_arc(e);
+    let dst = Arc::make_mut(dst);
+    for entry in src.entries() {
+        dst.insert_arc(entry);
     }
 }
 
@@ -2646,7 +2628,7 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
 /// [`merge_snapshot`] and [`snapshot_has`]: a kind added to the snapshot
 /// but missed here would be found present by `snapshot_has`, stage a
 /// removal, and then silently no-op — the row would never be deletable.
-fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
+fn remove_from_snapshot(snap: &mut AisixSnapshot, kind: &str, id: &str) {
     let AisixSnapshot {
         models,
         apikeys,
@@ -2674,76 +2656,76 @@ fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
     } = snap;
     match kind {
         "models" => {
-            models.remove(id);
+            Arc::make_mut(models).remove(id);
         }
         "api_keys" => {
-            apikeys.remove(id);
+            Arc::make_mut(apikeys).remove(id);
         }
         "provider_keys" => {
-            provider_keys.remove(id);
+            Arc::make_mut(provider_keys).remove(id);
         }
         "guardrails" => {
-            guardrails.remove(id);
+            Arc::make_mut(guardrails).remove(id);
         }
         "guardrail_attachments" => {
-            guardrail_attachments.remove(id);
+            Arc::make_mut(guardrail_attachments).remove(id);
         }
         "cache_policies" => {
-            cache_policies.remove(id);
+            Arc::make_mut(cache_policies).remove(id);
         }
         "observability_exporters" => {
-            observability_exporters.remove(id);
+            Arc::make_mut(observability_exporters).remove(id);
         }
         "rate_limit_policies" => {
-            rate_limit_policies.remove(id);
+            Arc::make_mut(rate_limit_policies).remove(id);
         }
         "mcp_servers" => {
-            mcp_servers.remove(id);
+            Arc::make_mut(mcp_servers).remove(id);
         }
         "mcp_policies" => {
-            mcp_policies.remove(id);
+            Arc::make_mut(mcp_policies).remove(id);
         }
         "a2a_agents" => {
-            a2a_agents.remove(id);
+            Arc::make_mut(a2a_agents).remove(id);
         }
         "oidc_providers" => {
-            oidc_providers.remove(id);
+            Arc::make_mut(oidc_providers).remove(id);
         }
         "claim_mappings" => {
-            claim_mappings.remove(id);
+            Arc::make_mut(claim_mappings).remove(id);
         }
         "passthrough_routes" => {
-            passthrough_routes.remove(id);
+            Arc::make_mut(passthrough_routes).remove(id);
         }
         "mcp_auth_settings" => {
-            mcp_auth_settings.remove(id);
+            Arc::make_mut(mcp_auth_settings).remove(id);
         }
         // Not the `pricing` kind but the table selector — a global-prefix
         // pricing row arrives here as `global_pricing`. See
         // [`crate::key::ScopedKey::table_kind`].
         "pricing" => {
-            pricing.remove(id);
+            Arc::make_mut(pricing).remove(id);
         }
         "global_pricing" => {
-            global_pricing.remove(id);
+            Arc::make_mut(global_pricing).remove(id);
         }
         "teams" => {
-            teams.remove(id);
+            Arc::make_mut(teams).remove(id);
         }
         "users" => {
-            users.remove(id);
+            Arc::make_mut(users).remove(id);
         }
         "budgets" => {
-            budgets.remove(id);
+            Arc::make_mut(budgets).remove(id);
         }
         "budget_policy" => {
-            budget_policy.remove(id);
+            Arc::make_mut(budget_policy).remove(id);
         }
         "usage_accounting" => {
-            usage_accounting.remove(id);
+            Arc::make_mut(usage_accounting).remove(id);
         }
         "id_signing_key" => {
-            id_signing_key.remove(id);
+            Arc::make_mut(id_signing_key).remove(id);
         }
         _ => {}
     }
@@ -3919,6 +3901,10 @@ mod tests {
             &guardrail_before,
             &after.guardrails.get_by_id("g-1").unwrap()
         ));
+        // A table the write did not touch is shared whole, index included.
+        assert!(Arc::ptr_eq(&before.models, &after.models));
+        assert!(!Arc::ptr_eq(&before.apikeys, &after.apikeys));
+        assert!(before.apikeys.is_empty());
     }
 
     /// A write bumps the generation of the table it touched and of no
@@ -6176,6 +6162,73 @@ mod tests {
             clean_hash,
             "a deleted key must leave the observed etcd state immediately",
         );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_not_reported_as_an_unreachable_source() {
+        let sup = scoped_supervisor(ScopedProvider::refusing(), ScopedProvider::refusing());
+        let status = sup.config_status();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(sup.run(stopped));
+        while status.metrics().reload_failures.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let view = serde_json::to_value(status.view()).unwrap();
+        assert_eq!(view["last_failure"]["last_error_kind"], "fetch", "{view}");
+        assert_eq!(
+            view["last_failure"]["last_error"],
+            "configuration source refused the credentials or their permissions",
+        );
+        stop.send(true).unwrap();
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_key_that_names_no_resource_clears_its_rejection() {
+        let sup = Supervisor::new(Arc::new(FakeProvider::new(vec![], 0)), "/aisix");
+        sup.load_once().await.unwrap();
+        let clean_hash = sup.config_status().view().source.source_hash;
+        sup.apply_put(&entry("/aisix/hello", b"{}", 1));
+        assert_eq!(sup.recent_rejections().len(), 1);
+
+        sup.apply_delete("/aisix/hello");
+        assert!(sup.recent_rejections().is_empty());
+        let view = sup.config_status().view();
+        assert_eq!(view.rejected.len(), 0);
+        assert_eq!(view.source.source_hash, clean_hash);
+    }
+
+    #[tokio::test]
+    async fn a_restored_cache_does_not_claim_the_source_was_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.json");
+        // Read at a revision above every row's own.
+        SnapshotCache::new(&path)
+            .store(&[entry("/aisix/models/m-1", VALID_MODEL, 7)], 42, &[])
+            .await;
+
+        let provider = Arc::new(FakeProvider::new(
+            vec![entry("/aisix/models/m-1", VALID_MODEL, 7)],
+            43,
+        ));
+        let sup = Supervisor::with_cache(provider, "/aisix", SnapshotCache::new(&path));
+        sup.restore_from_cache();
+        sup.await_pending_cache_writes().await;
+        assert!(sup.config_status().is_ready());
+        let view = serde_json::to_value(sup.config_status().view()).unwrap();
+        assert_eq!(view["source"]["connected"], false, "{view}");
+        assert_eq!(view["applied"]["applied_revision"], 42, "{view}");
+        assert_eq!(sup.config_status().metrics().reloads_total, 0);
+        assert_eq!(
+            SnapshotCache::new(&path).load().unwrap().revision,
+            42,
+            "restoring must not lower the revision the next restart reports",
+        );
+
+        sup.load_once().await.unwrap();
+        let view = serde_json::to_value(sup.config_status().view()).unwrap();
+        assert_eq!(view["source"]["connected"], true, "{view}");
+        assert_eq!(sup.config_status().metrics().reloads_total, 1);
     }
 
     #[tokio::test]

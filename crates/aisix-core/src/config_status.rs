@@ -145,10 +145,11 @@ impl ReloadReason {
     /// Map a rejected entry's `last_error_kind` (the loader's `RejectionKind`
     /// rendered snake_case, or a file classification) to a coarse reason.
     ///
-    /// `non_json` is the only source-format ("parse") kind; every other
-    /// resource-level rejection is a shape/identity ("validate") failure.
+    /// `fetch` is a source that could not be read and `non_json` the only
+    /// source-format ("parse") kind; every other resource-level rejection is a shape/identity ("validate") failure.
     pub fn from_error_kind(last_error_kind: &str) -> Self {
         match last_error_kind {
+            "fetch" => ReloadReason::Fetch,
             "non_json" => ReloadReason::Parse,
             _ => ReloadReason::Validate,
         }
@@ -799,8 +800,9 @@ impl ConfigStatus {
 
     /// Record that the source became unreachable (etcd connect / load failed).
     /// Counts a fetch-reason reload failure and marks the source disconnected;
-    /// leaves the last-good applied state intact.
-    pub fn record_fetch_failure(&self) {
+    /// leaves the last-good applied state intact. `reason` is served without
+    /// authentication, so it is a fixed text and never the source's own error.
+    pub fn record_fetch_failure(&self, reason: &'static str) {
         let now = Utc::now();
         let mut inner = self.inner.lock().unwrap();
         inner.connected = false;
@@ -814,8 +816,21 @@ impl ConfigStatus {
         inner.last_failure = Some(StickyFailure {
             at: now,
             last_error_kind: "fetch".to_string(),
-            last_error: "configuration source unreachable".to_string(),
+            last_error: reason.to_string(),
         });
+    }
+
+    /// What was recorded so far came from the on-disk cache: the
+    /// configuration serves, but the source has not been heard from.
+    pub fn forget_source_contact(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.connected = false;
+        inner.observed_at = None;
+        inner.last_reload_successful = false;
+        inner.last_reload_at = None;
+        inner.last_reload_success_at = None;
+        inner.reloads_total = 0;
+        inner.reload_failures.clear();
     }
 
     /// Whether a valid configuration has ever been applied. Gates
@@ -1461,7 +1476,7 @@ mod tests {
             wholly_rejected: true,
             ..clean_load()
         });
-        cs.record_fetch_failure();
+        cs.record_fetch_failure("configuration source unreachable");
         assert!(!cs.is_ready());
         tokio::time::timeout(
             std::time::Duration::from_millis(50),
@@ -2316,7 +2331,7 @@ mod tests {
     #[test]
     fn fetch_failure_marks_disconnected_and_counts_fetch_reason() {
         let cs = ConfigStatus::new(SourceKind::Etcd);
-        cs.record_fetch_failure();
+        cs.record_fetch_failure("configuration source unreachable");
         let m = cs.metrics();
         assert_eq!(m.connected, Some(false));
         assert_eq!(m.reload_failures.get("fetch"), Some(&1));

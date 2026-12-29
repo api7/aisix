@@ -2213,7 +2213,7 @@ mod tests {
         .unwrap();
         table.insert(ResourceEntry::new("m-star", wildcard, 1));
         let snap = AisixSnapshot {
-            models: table,
+            models: table.into(),
             ..Default::default()
         };
         // Exact configured name labels as itself (the wildcard row's own
