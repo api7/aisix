@@ -97,6 +97,49 @@ impl AwsAuthSpec {
     }
 }
 
+impl AwsAuthSpec {
+    /// The configured credential field a request cannot carry in its
+    /// headers, if any. The SDK signer does not check: it panics on one.
+    pub fn unsendable_credential(&self) -> Option<&'static str> {
+        match &self.mode {
+            AwsAuthMode::AccessKey {
+                access_key_id,
+                session_token,
+                ..
+            } => unsendable_key_field(access_key_id, session_token.as_deref()),
+            AwsAuthMode::ApiKey(key) => (!fits_header(key)).then_some("api_key"),
+            AwsAuthMode::DefaultChain => None,
+        }
+    }
+}
+
+fn fits_header(value: &str) -> bool {
+    http::HeaderValue::from_str(value).is_ok()
+}
+
+/// The parts of an access key that travel in headers. The secret key only
+/// keys the signature.
+fn unsendable_key_field(access_key_id: &str, session_token: Option<&str>) -> Option<&'static str> {
+    if !fits_header(access_key_id) {
+        return Some("access_key_id");
+    }
+    session_token
+        .is_some_and(|t| !fits_header(t))
+        .then_some("session_token")
+}
+
+/// Why the SDK could not send to `endpoint`, if it could not. Its own error
+/// for one quotes the whole request, body included.
+pub fn unusable_endpoint(endpoint: &str) -> Option<&'static str> {
+    let Ok(uri) = endpoint.parse::<http::Uri>() else {
+        return Some("is not a valid URL");
+    };
+    match uri.scheme_str() {
+        Some("http" | "https") if uri.host().is_some_and(|h| !h.is_empty()) => None,
+        _ => Some("must start with https:// (or http://)"),
+    }
+}
+
 /// What a request carries to authenticate.
 #[derive(Clone)]
 pub enum AwsAuth {
@@ -318,6 +361,11 @@ impl RefreshingCredentials {
                 ))
             }
         };
+        if let Some(field) = unsendable_key_field(base.access_key_id(), base.session_token()) {
+            return Err(CredentialsError::invalid_configuration(format!(
+                "`{field}` contains characters an HTTP header cannot carry"
+            )));
+        }
         let Some(role) = &self.spec.assume_role else {
             return Ok(base);
         };

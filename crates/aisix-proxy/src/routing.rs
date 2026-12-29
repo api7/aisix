@@ -99,9 +99,10 @@ pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses:
             }
             None => true,
         },
-        // Customer-fixable config / credentials (#367) is the caller's
-        // mistake — retrying or failing over won't help, same as a
-        // non-429 4xx.
+        // Customer-fixable config / credentials (#367) or a refusal of the
+        // request itself — retrying won't help, same as a non-429 4xx. A
+        // group still moves past a misconfigured target: see
+        // [`target_misconfigured`].
         BridgeError::InvalidUpstreamConfig(_)
         | BridgeError::InvalidUpstreamEndpoint { .. }
         | BridgeError::InvalidRequest(_)
@@ -135,6 +136,39 @@ pub fn is_retryable(err: &BridgeError, retry_on_429: bool, fallback_on_statuses:
         | BridgeError::TransportWithDiagnostic { .. }
         | BridgeError::Config(_)
         | BridgeError::StreamAborted => true,
+    }
+}
+
+/// Whether the gateway could not address `err`'s target with what the
+/// operator configured for it — an endpoint, a credential or a model name
+/// it cannot use — so no request was sent. Another target of the group has
+/// its own configuration and may serve the request; the same target cannot,
+/// so a caller never spends a same-target retry on it. An answer from the
+/// upstream is never this, whatever its status.
+pub(crate) fn target_misconfigured(err: &BridgeError) -> bool {
+    matches!(
+        err,
+        BridgeError::InvalidUpstreamConfig(_)
+            | BridgeError::InvalidUpstreamEndpoint { .. }
+            | BridgeError::InvalidUpstreamCredentials(_)
+    )
+}
+
+/// Whether a failure that is not retryable still leaves the group's next
+/// target worth trying: `target` is unusable as configured, down to a
+/// provider key that is missing or that no adapter serves.
+pub(crate) fn target_unusable(snapshot: &AisixSnapshot, target: &Model, err: &ProxyError) -> bool {
+    match err {
+        ProxyError::Bridge(be) => target_misconfigured(be),
+        ProxyError::ProviderUnavailable => true,
+        // The refusal a target without a resolvable provider key gets; any
+        // other one is about the caller's request.
+        ProxyError::InvalidRequest(_) => target
+            .provider_key_id
+            .as_deref()
+            .and_then(|id| snapshot.provider_keys.get_by_id(id))
+            .is_none(),
+        _ => false,
     }
 }
 
@@ -573,8 +607,9 @@ pub(crate) fn refused_model_label(addressed: &str, target: &aisix_core::Model) -
 /// target's resolved deadlines. It must build all the per-target state it
 /// needs (provider key, upstream model id, request body rewrite) from
 /// the target, never from the caller-addressed entry — a group has no
-/// provider. Only a retryable `ProxyError::Bridge` moves on; any other error
-/// (a config gap, a 4xx) is returned as-is. `permit` can veto spending the
+/// provider. Only a retryable `ProxyError::Bridge` or a target unusable as
+/// configured ([`target_unusable`]) moves on; any other error (an upstream
+/// 4xx) is returned as-is. `permit` can veto spending the
 /// retry/fail-over budget on a failure after which a replay would duplicate
 /// a non-idempotent upstream write (see [`retrying_dispatch_gated`]).
 ///
@@ -787,13 +822,14 @@ where
                         ),
                         _ => (false, true),
                     };
+                    let moves_on = retryable || target_unusable(snapshot, &target.model, &e);
                     if routing.is_some() || retryable {
                         log_attempt_failure(
                             &client.request_id,
                             &target.model.display_name,
                             attempt_idx + 1,
                             &e,
-                            retryable,
+                            moves_on,
                             fallback_statuses,
                         );
                     }
@@ -814,11 +850,11 @@ where
                             dispatched: crate::attempt::attempt_reached_upstream(&e),
                         },
                     );
-                    if !retryable {
+                    if !moves_on {
                         return Err(e);
                     }
                     last_err = Some(e);
-                    if !budget_covers {
+                    if !retryable || !budget_covers {
                         break;
                     }
                 }

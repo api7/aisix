@@ -777,8 +777,8 @@ async fn dispatch(
         .with_trace(client.trace.clone());
 
     // Walk targets, failing over to the next only on a retryable upstream
-    // failure. A 4xx / config error is returned as-is — retrying other
-    // targets won't help. Streaming and non-streaming share this loop:
+    // failure or a target unusable as configured. Any other error is
+    // returned as-is. Streaming and non-streaming share this loop:
     // `dispatch_to_target` branches internally and, for streaming, only
     // returns Ok once the first chunk has arrived under `stream_timeout`
     // (#554) — so the 200 is committed to exactly one target and a slow
@@ -956,12 +956,14 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    let moves_on =
+                        retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &target.model.display_name,
                         attempt_idx + 1,
                         &e,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     let (error_class, error_message) = attempt_error_from_proxy(&e);
@@ -988,14 +990,14 @@ async fn dispatch(
                         _ => true,
                     };
                     last_err = Some(e);
-                    // Non-retryable → stop entirely (retrying or failing over
-                    // won't help). Retryable → re-hit the same target until
+                    // Neither retryable nor the target's own configuration →
+                    // stop entirely. Retryable → re-hit the same target until
                     // `retries` is exhausted, then fall over to the next target
                     // if there is one.
-                    if !retryable {
+                    if !moves_on {
                         break 'targets;
                     }
-                    if attempt_idx == budget.attempts || !budget_covers {
+                    if !retryable || attempt_idx == budget.attempts || !budget_covers {
                         if i + 1 >= n {
                             break 'targets;
                         }

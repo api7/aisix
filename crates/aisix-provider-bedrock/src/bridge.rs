@@ -509,13 +509,17 @@ impl BedrockSecret {
                 None
             }
         };
-        Ok(Self {
-            auth: AwsAuthSpec {
-                mode,
-                assume_role,
-                region: raw.region,
-            },
-        })
+        let auth = AwsAuthSpec {
+            mode,
+            assume_role,
+            region: raw.region,
+        };
+        if let Some(field) = auth.unsendable_credential() {
+            return Err(secret_error(&format!(
+                "has a `{field}` with characters an HTTP header cannot carry"
+            )));
+        }
+        Ok(Self { auth })
     }
 
     pub(crate) fn region(&self) -> &str {
@@ -567,6 +571,15 @@ impl BedrockSecret {
                 "bedrock provider_key.api_key.region is empty — \
                  AWS Bedrock dispatch is region-keyed and requires e.g. \"us-west-2\""
                     .into(),
+            ));
+        }
+        if !self
+            .region()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(BridgeError::InvalidUpstreamConfig(
+                "bedrock provider_key.api_key.region is not an AWS region name".into(),
             ));
         }
         let provider = match aisix_gateway::aws_auth::resolve(&self.auth) {
@@ -1864,6 +1877,25 @@ impl BedrockBridge {
         })
     }
 
+    /// The provider key's `api_base`, where an empty one is none: that is
+    /// how an override is cleared.
+    fn api_base<'a>(&'a self, ctx: &'a BridgeContext) -> Result<Option<&'a str>, BridgeError> {
+        let configured = ctx.provider_key.api_base.as_deref();
+        #[cfg(test)]
+        let configured = self.endpoint_url_override.as_deref().or(configured);
+        let Some(base) = configured.filter(|b| !b.trim().is_empty()) else {
+            return Ok(None);
+        };
+        match aisix_gateway::aws_auth::unusable_endpoint(base) {
+            Some(reason) => Err(BridgeError::invalid_upstream_endpoint(
+                &format!("bedrock api_base {reason}"),
+                base,
+                None,
+            )),
+            None => Ok(Some(base)),
+        }
+    }
+
     /// Resolve credentials + build an SDK client. Pulled out of
     /// `chat_converse` / `chat_converse_stream` because both methods
     /// need it and the body is identical.
@@ -1897,18 +1929,7 @@ impl BedrockBridge {
         // credential rotation lands as soon as the PK snapshot
         // refreshes, no client cache invalidation needed.
         let creds = BedrockSecret::parse(&ctx.provider_key.api_key)?;
-        let endpoint_url = {
-            #[cfg(test)]
-            {
-                self.endpoint_url_override
-                    .as_deref()
-                    .or(ctx.provider_key.api_base.as_deref())
-            }
-            #[cfg(not(test))]
-            {
-                ctx.provider_key.api_base.as_deref()
-            }
-        };
+        let endpoint_url = self.api_base(ctx)?;
         // Converse paths carry no JSON body, but default_headers still apply
         // (header-level, publisher-agnostic) via the signing interceptor.
         let auth = creds.request_auth(ctx.deadline).await?;
@@ -8390,6 +8411,54 @@ mod tests {
             body["messages"][0]["content"][0]["cache_control"], marker,
             "{body}"
         );
+    }
+
+    /// A provider key the gateway cannot address a request with is refused
+    /// as configuration, before the request is built from it.
+    #[tokio::test]
+    async fn an_unusable_provider_key_is_refused_as_configuration() {
+        let secret = |field: &str, value: &str| {
+            let mut secret: serde_json::Value = serde_json::from_str(valid_secret_json()).unwrap();
+            if field == "api_key" {
+                secret = serde_json::json!({"auth_type": "api_key", "region": "us-east-1"});
+            }
+            secret[field] = value.into();
+            secret.to_string()
+        };
+        let https = "https://bedrock.example.invalid";
+        let cases = [
+            ("not a url", valid_secret_json().into(), 400),
+            (
+                "ftp://bedrock.example.invalid",
+                valid_secret_json().into(),
+                400,
+            ),
+            (
+                "bedrock.example.invalid:8443",
+                valid_secret_json().into(),
+                400,
+            ),
+            (https, secret("access_key_id", "AKIA\nEXAMPLE"), 401),
+            (https, secret("session_token", "token\u{7f}"), 401),
+            (https, secret("api_key", "key\r\n"), 401),
+            (https, secret("region", "us-east-1 "), 400),
+        ];
+        for (api_base, secret, status) in cases {
+            for model in [
+                "anthropic.claude-3-5-haiku-20241022-v1:0",
+                "amazon.nova-lite-v1:0",
+                "us.openai.gpt-6-luna",
+            ] {
+                let mut key = (*sample_pk_with_secret(&secret)).clone();
+                key.api_base = Some(api_base.into());
+                let ctx = BridgeContext::new("r", sample_model_with(model), key.into());
+                let req = ChatFormat::new("m", vec![ChatMessage::user("the prompt text")]);
+                let bridge = BedrockBridge::new();
+                let err = bridge.chat(&req, &ctx).await.unwrap_err();
+                assert_eq!(err.http_status(), status, "{api_base} {secret}: {err:?}");
+                assert!(!err.to_string().contains("the prompt text"), "{err}");
+            }
+        }
     }
 
     #[test]

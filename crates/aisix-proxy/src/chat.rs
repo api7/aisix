@@ -2369,12 +2369,13 @@ async fn dispatch(
                             },
                         );
                         let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
+                        let moves_on = retryable || crate::routing::target_misconfigured(&err);
                         crate::routing::log_attempt_failure(
                             request_id,
                             &model.display_name,
                             attempt_idx + 1,
                             &err,
-                            retryable,
+                            moves_on,
                             fallback_statuses,
                         );
                         if retryable {
@@ -2392,10 +2393,10 @@ async fn dispatch(
                         let budget_covers = budget.covers(&err);
                         last_reserve_reject = None;
                         last_err = Some(err);
-                        if !retryable {
+                        if !moves_on {
                             break 'targets;
                         }
-                        if attempt_idx == budget.attempts || !budget_covers {
+                        if !retryable || attempt_idx == budget.attempts || !budget_covers {
                             break;
                         }
                         // Upstream `Retry-After` when it gave one, else
@@ -3370,7 +3371,8 @@ async fn dispatch(
 
     // Walk the target list. Retry the current target first, then fail over
     // to later targets only after retries are exhausted. Non-retryable
-    // (non-429 4xx) errors stop immediately.
+    // (non-429 4xx) errors stop immediately, except a target's own
+    // misconfiguration, which goes straight to the next target.
     let mut last_err: Option<BridgeError> = None;
     // See the streaming loop: latest per-target quota rejection, surfaced
     // un-flattened on exhaustion for `error.policy` attribution (#892).
@@ -3602,12 +3604,13 @@ async fn dispatch(
                         },
                     );
                     let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
+                    let moves_on = retryable || crate::routing::target_misconfigured(&err);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &model.display_name,
                         attempt_idx + 1,
                         &err,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     if retryable {
@@ -3630,10 +3633,10 @@ async fn dispatch(
                     let budget_covers = budget.covers(&err);
                     last_reserve_reject = None;
                     last_err = Some(err);
-                    if !retryable {
-                        break;
+                    if !moves_on {
+                        break 'targets;
                     }
-                    if attempt_idx == budget.attempts || !budget_covers {
+                    if !retryable || attempt_idx == budget.attempts || !budget_covers {
                         break;
                     }
                     // #788 P2: upstream `Retry-After` when supplied, else
@@ -3655,11 +3658,6 @@ async fn dispatch(
         }
         if upstream.is_some() {
             break;
-        }
-        if let Some(err) = last_err.as_ref() {
-            if !is_retryable(err, retry_on_429, fallback_statuses) {
-                break;
-            }
         }
     }
 

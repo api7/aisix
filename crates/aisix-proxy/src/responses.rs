@@ -1019,12 +1019,14 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    let moves_on =
+                        retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &target.model.display_name,
                         attempt_idx + 1,
                         &e,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     let (error_class, error_message) = attempt_error_from_proxy(&e);
@@ -1051,13 +1053,14 @@ async fn dispatch(
                         _ => true,
                     };
                     last_err = Some(e);
-                    // Non-retryable → stop entirely. Retryable → re-hit the
+                    // Neither retryable nor the target's own configuration →
+                    // stop entirely. Retryable → re-hit the
                     // same target until `retries` is exhausted, then fall over
                     // to the next target (the outer loop advances).
-                    if !retryable {
+                    if !moves_on {
                         break 'targets;
                     }
-                    if attempt_idx == budget.attempts || !budget_covers {
+                    if !retryable || attempt_idx == budget.attempts || !budget_covers {
                         break;
                     }
                 }
