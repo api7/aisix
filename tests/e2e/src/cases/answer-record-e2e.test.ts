@@ -28,7 +28,7 @@ const VERSION = "m-2026-01-01";
 const SLOW_MS = 600;
 const LONG = "The quarterly report covers revenue and staffing. ".repeat(60);
 
-type Ending = "whole" | "cut" | "empty" | "failed" | "call";
+type Ending = "whole" | "cut" | "empty" | "failed" | "call" | "unterminated";
 type Protocol = "chat" | "messages" | "responses";
 
 const sse = (value: object, event?: string) =>
@@ -60,6 +60,8 @@ function streamOf(protocol: Protocol, text: string, ending: Ending): string {
       { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
     ];
+    // The stream ends on the text, with no blank line after it.
+    if (ending === "unterminated") return frames.map((f) => sse(f, String(f.type))).join("").trimEnd();
     if (ending !== "cut") {
       frames.push(
         { type: "content_block_stop", index: 0 },
@@ -416,6 +418,16 @@ describe("the usage event of an answer", () => {
       expect(hits).toMatchObject([{ counts: { email: 1 } }]);
     });
   }
+
+  test.concurrent("a last frame without its blank line is exported once, masked", async (ctx) => {
+    if (!reachable) return ctx.skip();
+    const c = await setUp("messages-native", { guard: "piiWindow", ending: "unterminated" });
+    const res = await c.post(requestOf("messages-native", c.name, true));
+    expect(await res.text()).not.toContain(EMAIL);
+    const row = JSON.stringify([...(await c.row())]);
+    expect(row.split("for the full report")).toHaveLength(2);
+    expect(row).not.toContain(EMAIL);
+  });
 
   test.concurrent("an ensemble model is refused before a guardrail runs", async (ctx) => {
     if (!reachable) return ctx.skip();
