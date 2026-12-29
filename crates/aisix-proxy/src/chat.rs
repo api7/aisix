@@ -27,7 +27,7 @@ use aisix_obs::{
 };
 use axum::extract::State;
 use axum::http::HeaderValue;
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::{Stream, StreamExt};
@@ -2789,7 +2789,7 @@ async fn dispatch(
                 );
                 let mut response = Sse::new(sse_stream);
                 if let Some(d) = crate::sse_keepalive::interval() {
-                    response = response.keep_alive(KeepAlive::new().interval(d));
+                    response = response.keep_alive(wire.keep_alive(d));
                 }
                 response.into_response()
             }
@@ -2804,7 +2804,10 @@ async fn dispatch(
                     on_complete,
                 );
                 let mut response = Response::new(axum::body::Body::from_stream(
-                    crate::sse_keepalive::with_heartbeat(relay, crate::sse_keepalive::interval()),
+                    crate::sse_keepalive::with_gemini_heartbeat(
+                        relay,
+                        crate::sse_keepalive::interval(),
+                    ),
                 ));
                 response.headers_mut().insert(
                     axum::http::header::CONTENT_TYPE,
@@ -4610,8 +4613,9 @@ async fn dispatch_ensemble(
             judge_model.upstream_model().unwrap_or("unknown"),
             crate::token_estimate::PromptInput::Chat(Box::new(build_judge_req())),
         );
+        let wire = Wire::for_target(client, false);
         let sse_stream = build_sse_stream(
-            Wire::for_target(client, false),
+            wire,
             // The judge writes one answer, whatever `n` the caller sent.
             complete_chunks(judge_stream, AnswerFinish::single(&req.model)),
             created_ts,
@@ -4736,7 +4740,7 @@ async fn dispatch_ensemble(
         );
         let mut response = Sse::new(sse_stream);
         if let Some(d) = crate::sse_keepalive::interval() {
-            response = response.keep_alive(KeepAlive::new().interval(d));
+            response = response.keep_alive(wire.keep_alive(d));
         }
         return Ok(Success {
             response: response.into_response(),

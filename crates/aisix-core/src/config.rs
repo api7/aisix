@@ -2197,8 +2197,9 @@ pub struct DownstreamConfig {
     /// is set and shorter), or has not completed its TLS handshake within 60
     /// seconds, is closed.
     pub idle_timeout_secs: u64,
-    /// Interval between SSE heartbeat comments (`:\n\n`) sent on a
-    /// streaming response while the upstream produces nothing.
+    /// Interval between SSE heartbeats sent on a streaming response while
+    /// the upstream produces nothing: a comment (`:\n\n`), or on a Gemini
+    /// stream a response with no candidates.
     ///
     /// Keeps a proxy between the client and the gateway from treating a
     /// model that is slow to its first token as an abandoned connection.

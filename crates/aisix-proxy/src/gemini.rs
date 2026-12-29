@@ -5,7 +5,7 @@ mod response;
 
 use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse, GeminiAction};
 use aisix_obs::{CapturedContent, OutputCollector, OutputWire};
-use axum::response::sse::Event;
+use axum::response::sse::{Event, KeepAlive};
 use axum::{
     extract::{FromRequestParts, State},
     http::Method,
@@ -249,6 +249,17 @@ impl Wire {
             Self::Converted {
                 audio_mime: None,
                 origin: None,
+            }
+        }
+    }
+
+    /// The heartbeat of a stream on this wire.
+    pub(crate) fn keep_alive(self, interval: std::time::Duration) -> KeepAlive {
+        let keep_alive = KeepAlive::new().interval(interval);
+        match self {
+            Self::OpenAi => keep_alive,
+            Self::Converted { .. } | Self::Native => {
+                keep_alive.event(Event::default().data(crate::sse_keepalive::GEMINI_HEARTBEAT_DATA))
             }
         }
     }
