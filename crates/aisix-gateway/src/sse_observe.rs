@@ -468,7 +468,7 @@ impl SseRecorder {
     }
 
     pub fn into_side(mut self) -> SseSide {
-        self.finish(SseEnd::Dropped);
+        self.stop_reading();
         self.side
     }
 

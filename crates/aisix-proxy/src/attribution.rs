@@ -158,6 +158,9 @@ pub(crate) struct RouteIdentity {
     pub passthrough_route: String,
     /// What the route's `identity_header` carried.
     pub client_identity: String,
+    /// When the call to a passthrough route's upstream began, once the
+    /// upstream has answered it.
+    pub answered_call_started: Option<Instant>,
     pub mcp_server: String,
     /// The tool the JSON-RPC body named, once it has been parsed — a cancel
     /// landing before that leaves it empty rather than guessing.
@@ -1650,6 +1653,11 @@ pub(crate) fn note_passthrough_route(route: &str) {
         // says something else entirely.
         c.surface = Some(crate::operation::PASSTHROUGH);
     });
+}
+
+/// Note that a passthrough route's upstream answered the call begun `started`.
+pub(crate) fn note_passthrough_answered(started: Instant) {
+    with_cancel(|c| c.route.answered_call_started = Some(started));
 }
 
 /// Note who a passthrough route's `identity_header` names.

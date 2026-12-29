@@ -1294,6 +1294,7 @@ async fn dispatch(
     let bypass_uninspectable_output = success_response_is_encoded
         && !aisix_guardrails::Guardrail::refuses_unevaluable_output(&resolved_chain);
 
+    crate::attribution::note_passthrough_answered(attempt_started);
     let mut telemetry = RouteTelemetry {
         state: state.clone(),
         route_name: route.name.clone(),

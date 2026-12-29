@@ -309,6 +309,26 @@ impl SinkHandle {
     }
 }
 
+/// The records of the next batch.
+#[derive(Default)]
+struct Buffer {
+    records: Vec<Arc<SinkRecord>>,
+    /// The sum of their [`SinkRecord::encoded_bytes`], which reads the whole
+    /// content of a record.
+    bytes: u64,
+    captures_sse: bool,
+}
+
+impl Buffer {
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 /// The per-sink worker: drains the queue, batches, and delivers with
 /// retry/backoff. Build with [`SinkPipeline::new`]; the caller spawns
 /// [`SinkPipeline::run`].
@@ -368,7 +388,7 @@ impl SinkPipeline {
     pub async fn run(mut self, mut cancel: watch::Receiver<bool>) {
         let mut ticker = tokio::time::interval(self.cfg.flush_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut buffer: Vec<Arc<SinkRecord>> = Vec::with_capacity(self.cfg.max_batch);
+        let mut buffer = Buffer::default();
         // The retry loop watches the same signal, through its own handle:
         // `cancel` is borrowed by the select below for as long as each
         // iteration lasts, including the arm bodies.
@@ -426,11 +446,7 @@ impl SinkPipeline {
     /// over as one batch is how a drain exceeds a receiver's payload
     /// limit, and a 413 is a PERMANENT error — the whole backlog would be
     /// dropped on its first attempt rather than delivered in pieces.
-    async fn drain(
-        &mut self,
-        buffer: &mut Vec<Arc<SinkRecord>>,
-        shutdown: &mut watch::Receiver<bool>,
-    ) {
+    async fn drain(&mut self, buffer: &mut Buffer, shutdown: &mut watch::Receiver<bool>) {
         // ONE deadline for the whole drain, not one per batch: batches go
         // out sequentially, so a per-batch budget multiplies by however
         // many the queue holds — 8192 records at 100 a batch is 82 of
@@ -450,7 +466,7 @@ impl SinkPipeline {
                 // than let it vanish unaccounted.
                 self.rx.close();
                 let mut lost = buffer.len();
-                buffer.clear();
+                *buffer = Buffer::default();
                 while self.rx.recv().await.is_some() {
                     lost += 1;
                 }
@@ -468,42 +484,42 @@ impl SinkPipeline {
 
     async fn push(
         &self,
-        buffer: &mut Vec<Arc<SinkRecord>>,
+        buffer: &mut Buffer,
         record: Arc<SinkRecord>,
         deadline: Option<Instant>,
         shutdown: &mut watch::Receiver<bool>,
     ) {
+        let bytes = record.encoded_bytes() as u64;
+        let captures_sse = record.sse_wire_bytes() > 0;
         if !buffer.is_empty() {
-            let captures_sse =
-                record.sse_wire_bytes() > 0 || buffer.iter().any(|r| r.sse_wire_bytes() > 0);
+            let captures_sse = captures_sse || buffer.captures_sse;
             let limit = match self.sink.capabilities().max_batch_bytes {
                 Some(limit) if captures_sse => limit.min(HTTP_BATCH_MAX_BYTES),
                 Some(limit) => limit,
                 None if captures_sse => HTTP_BATCH_MAX_BYTES,
                 None => u64::MAX,
             };
-            let bytes =
-                record.encoded_bytes() + buffer.iter().map(|r| r.encoded_bytes()).sum::<usize>();
-            if bytes as u64 >= limit && deadline.is_none_or(|at| Instant::now() < at) {
+            if bytes + buffer.bytes >= limit && deadline.is_none_or(|at| Instant::now() < at) {
                 self.flush(buffer, deadline, shutdown).await;
             }
         }
-        buffer.push(record);
+        buffer.bytes += bytes;
+        buffer.captures_sse |= captures_sse;
+        buffer.records.push(record);
     }
 
     /// Take the buffer and deliver it as one batch (with retry). No-op when
     /// empty.
     async fn flush(
         &self,
-        buffer: &mut Vec<Arc<SinkRecord>>,
+        buffer: &mut Buffer,
         deadline: Option<Instant>,
         shutdown: &mut watch::Receiver<bool>,
     ) {
         if buffer.is_empty() {
             return;
         }
-        let records = std::mem::take(buffer);
-        buffer.reserve(self.cfg.max_batch);
+        let records = std::mem::take(buffer).records;
         let count = records.len();
         let batch = EventBatch::new(records);
         self.deliver(&batch, count, deadline, shutdown).await;
@@ -1429,7 +1445,11 @@ mod tests {
             })),
             ..SinkRecord::metadata_only(UsageEvent::default())
         });
-        let mut buffer = vec![record.clone(), record.clone()];
+        let mut buffer = super::Buffer {
+            records: vec![record.clone(), record.clone()],
+            bytes: 2 * record.encoded_bytes() as u64,
+            captures_sse: true,
+        };
         let (_stop, mut shutdown) = watch::channel(true);
         let deadline = tokio::time::Instant::now();
         worker

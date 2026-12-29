@@ -931,16 +931,44 @@ mod tests {
         }
     }
 
-    /// What an answer leaves unread of an upload is drained behind it, on a
-    /// connection the answer says will close. HTTP/2 resets the stream
-    /// instead, and `Expect: 100-continue` has not started.
+    /// The drain stops short of an upload this long, and of one that stalled.
+    #[tokio::test]
+    async fn an_upload_that_will_not_be_read_to_its_end_closes_the_connection() {
+        use axum::http::{header, StatusCode, Version};
+
+        for (status, declared, closes) in [
+            (StatusCode::UNAUTHORIZED, 1024, false),
+            (StatusCode::UNAUTHORIZED, 40 * 1024 * 1024, true),
+            (StatusCode::REQUEST_TIMEOUT, 1024, true),
+        ] {
+            let mut response = axum::response::IntoResponse::into_response(status);
+            let unread = crate::attribution::UnreadRequestBody {
+                body: axum::body::Body::from("{"),
+                begun: true,
+            };
+            crate::settle_unread_body(
+                &Version::HTTP_11,
+                false,
+                false,
+                Some(declared),
+                unread,
+                &mut response,
+            );
+            let connection = response.headers().get(header::CONNECTION);
+            assert_eq!(connection.is_some(), closes, "{status}, {declared} bytes");
+        }
+    }
+
+    /// What an answer leaves unread of an upload is drained behind it, which
+    /// keeps the connection. HTTP/2 resets the stream instead, and a client
+    /// that sent `Expect: 100-continue` has not started: its connection closes.
     #[tokio::test]
     async fn an_upload_answered_early_is_drained_behind_the_answer() {
         use axum::http::{header, Version};
 
         for path in ["/v1/messages", "/v1/chat/completions", "/no/such/route"] {
             for (version, expect, closes, drained) in [
-                (Version::HTTP_11, None, true, true),
+                (Version::HTTP_11, None, false, true),
                 (Version::HTTP_11, Some("100-continue"), true, false),
                 (Version::HTTP_2, None, false, false),
             ] {

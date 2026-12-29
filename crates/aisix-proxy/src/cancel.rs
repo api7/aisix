@@ -299,6 +299,10 @@ pub(crate) fn emit(
     };
     let mut event = event;
     let mut dispatched = attempt.as_ref().is_some_and(|a| a.dispatched);
+    if let Some(started) = ctx.route.answered_call_started {
+        dispatched = true;
+        event.upstream_latency_ms = crate::attempt::measured_ms(started.elapsed());
+    }
     if let Some(usage) = cancelled_usage {
         dispatched |= usage.answered_after_ms.is_some();
         usage.apply(&mut event);

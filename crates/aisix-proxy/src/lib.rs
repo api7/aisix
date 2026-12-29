@@ -838,7 +838,14 @@ async fn record_request_telemetry(
     // The head exists; from here the guard rides the body (see `GuardPhase`).
     if let Some(unread) = guard.attribution.handler_returned() {
         let discarded = guard.attribution.request_body_discarded();
-        settle_unread_body(&version, expects_continue, discarded, unread, &mut response).await;
+        settle_unread_body(
+            &version,
+            expects_continue,
+            discarded,
+            declared_length,
+            unread,
+            &mut response,
+        );
     }
     guard.attribution.note_head_written();
     capture_streamed_output(&state, output_endpoint, &response, &guard.attribution);
@@ -1135,67 +1142,37 @@ impl Drop for RequestBodyCounter {
 /// unread, without having said so in the response. A proxy in front takes
 /// the connection for reusable and loses the next request it sends on it,
 /// and a client still sending may take the failed write as fatal and never
-/// read the answer. So the response says `Connection: close`, and what is
-/// left of the body is read and discarded behind it, in the bounds of
-/// [`drain_body`]. It is not counted: the gateway holds none of it.
+/// read the answer. So what is left of the body is read and discarded behind
+/// the answer, in the bounds of [`drain_body`], which keeps the connection.
+/// It is not counted: the gateway holds none of it. Where the rest is known
+/// not to be read to its end, the response says `Connection: close`.
 ///
-/// A body that has arrived in full keeps its connection. HTTP/2 needs none
-/// of this: a stream reset tells the client to stop sending.
-async fn settle_unread_body(
+/// HTTP/2 needs none of this: a stream reset tells the client to stop
+/// sending.
+fn settle_unread_body(
     version: &axum::http::Version,
     expects_continue: bool,
     already_drained: bool,
+    declared_length: Option<u64>,
     unread: attribution::UnreadRequestBody,
     response: &mut Response,
 ) {
     if *version >= axum::http::Version::HTTP_2 {
         return;
     }
-    let attribution::UnreadRequestBody { mut body, begun } = unread;
+    let attribution::UnreadRequestBody { body, begun } = unread;
     // Reading would invite a client that has not started to start.
     let uninvited = expects_continue && !begun;
-    if !uninvited && rest_has_arrived(&mut body).await {
-        return;
+    if uninvited
+        || already_drained
+        || response.status() == axum::http::StatusCode::REQUEST_TIMEOUT
+        || declared_length.is_some_and(|declared| declared >= DRAIN_CAP as u64)
+    {
+        retire_connection(version, response);
     }
-    retire_connection(version, response);
     if !uninvited && !already_drained {
         tokio::spawn(drain_body(body));
     }
-}
-
-/// Whether the rest of `body` is already here, reading it if so. Waits for
-/// nothing but the connection task's own turns: hyper passes on what it has
-/// buffered only when that task runs again.
-async fn rest_has_arrived(body: &mut axum::body::Body) -> bool {
-    use axum::body::HttpBody;
-
-    const TURNS: usize = 2;
-    const MAX_BYTES: usize = 64 * 1024;
-
-    let mut turns = 0;
-    let mut read = 0;
-    while read < MAX_BYTES {
-        let polled = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::pin::Pin::new(&mut *body).poll_frame(cx))
-        })
-        .await;
-        match polled {
-            std::task::Poll::Ready(None) => return true,
-            std::task::Poll::Ready(Some(Err(_))) => return false,
-            std::task::Poll::Ready(Some(Ok(frame))) => {
-                read += frame.data_ref().map_or(0, |data| data.len());
-                if body.is_end_stream() {
-                    return true;
-                }
-            }
-            std::task::Poll::Pending if turns == TURNS => return false,
-            std::task::Poll::Pending => {
-                turns += 1;
-                tokio::task::yield_now().await;
-            }
-        }
-    }
-    false
 }
 
 /// Ask an HTTP/1.1 client to retire this connection once the response is
@@ -1699,6 +1676,8 @@ struct Drain {
 
 const REJECTED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+const DRAIN_CAP: usize = 32 * 1024 * 1024;
+
 /// Read and discard the inbound body, bounded by both bytes and time.
 ///
 /// Byte cap (32 MiB) prevents a huge `Content-Length` from consuming
@@ -1711,8 +1690,6 @@ const REJECTED_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// indistinguishable from one caused anywhere else.
 async fn drain_body(body: axum::body::Body) -> Drain {
     use http_body_util::BodyExt;
-
-    const DRAIN_CAP: usize = 32 * 1024 * 1024;
 
     let mut drained = 0usize;
     // Bound the future to its own statement: holding it in the `match`

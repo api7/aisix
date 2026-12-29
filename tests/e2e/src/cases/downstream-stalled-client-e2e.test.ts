@@ -243,13 +243,13 @@ api_keys:
     expect(Date.now() - startedAt).toBeGreaterThan(STALL_S * 1000);
   }, 60_000);
 
-  test("an answer given before the body was read closes the connection after taking the rest", async () => {
+  test("an answer given before the body was read takes the rest and keeps the connection", async () => {
     const size = 5 * 1024 * 1024;
     for (const [path, key, status] of [
       ["/v1/chat/completions", "sk-wrong", 401],
       ["/no/such/path", CALLER, 404],
     ] as const) {
-      const { socket, received, closed } = await dial();
+      const { socket, received } = await dial();
       let failed: Error | undefined;
       socket.on("error", (e) => (failed = e));
       socket.write(head(path, size, key));
@@ -261,10 +261,13 @@ api_keys:
         }
         if (!socket.write(piece)) await once(socket, "drain");
       }
-      await closed;
+      const answer = new RegExp(`HTTP/1\\.1 ${status} `, "g");
+      socket.write(head(path, 2, key) + "{}");
+      await waitConfigPropagation(async () => received().match(answer)?.length === 2);
       expect(failed, path).toBeUndefined();
       expect(received()).toMatch(new RegExp(`^HTTP/1\\.1 ${status} `));
-      expect(received().toLowerCase()).toContain("connection: close");
+      expect(received().toLowerCase()).not.toContain("connection: close");
+      socket.destroy();
     }
   }, 30_000);
 

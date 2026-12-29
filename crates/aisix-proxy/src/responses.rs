@@ -195,9 +195,6 @@ struct ResponseUsage {
     /// 0 until the stream forwards something (or the handler stamps it on
     /// the non-streaming paths).
     downstream_latency_ms: u32,
-    /// The whole answer was held back and refused, so the caller got none
-    /// of it and there is no downstream first frame to report.
-    undelivered: bool,
     /// Responses-API response object `id` (`resp_…`), or the bridged
     /// upstream's own id on the #825 cross-provider path. Empty when the
     /// upstream returned no id (AISIX-Cloud#1289).
@@ -416,7 +413,6 @@ pub async fn responses(
                     // responses stamp this from inside the stream and never
                     // reach this branch (`usage` is None there).
                     usage.downstream_latency_ms = crate::attempt::measured_ms(elapsed);
-                    usage.undelivered = success.guardrail_blocked;
                     // Winning-attempt classification (#655). Direct models
                     // have no recorded attempt → AttemptInfo defaults.
                     let winner = success.routing.winner();
@@ -2790,7 +2786,6 @@ async fn responses_cross_provider_to_target(
                     usage_estimated: comp.usage_estimated,
                     upstream_ttft_ms: comp.upstream_ttft_ms,
                     downstream_latency_ms: comp.downstream_latency_ms,
-                    undelivered: false,
                     provider_request_id: comp.provider_request_id,
                     service_tier: comp.service_tier,
                     failure: comp.failure.clone(),
@@ -2945,7 +2940,6 @@ async fn responses_cross_provider_to_target(
             usage_estimated: false,
             upstream_ttft_ms: 0,
             downstream_latency_ms: 0,
-            undelivered: false,
             // The bridged upstream's own id, not the `resp_…` re-encoded
             // below — that one is minted here and means nothing to the
             // provider (AISIX-Cloud#1289).
@@ -3197,7 +3191,6 @@ fn extract_response_usage(body: &Value) -> Option<ResponseUsage> {
         // measured these before this terminal frame arrived.
         upstream_ttft_ms: 0,
         downstream_latency_ms: 0,
-        undelivered: false,
         // `resp_…` straight off the upstream's own response object
         // (AISIX-Cloud#1289). On the streaming path the caller carries the
         // id it saw on an earlier frame across this replacement, so an
@@ -5579,11 +5572,7 @@ fn emit_usage_event(
                 },
             },
             ttft,
-            if usage.undelivered {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(u64::from(usage.downstream_latency_ms))
-            },
+            Duration::from_millis(u64::from(usage.downstream_latency_ms)),
         );
     }
 }

@@ -686,6 +686,7 @@ const EVENT_FIELDS: &[&str] = &[
     "content_index",
     "custom",
     "delta",
+    "environment",
     "execution",
     "function",
     "functionCall",
@@ -712,6 +713,7 @@ const EVENT_FIELDS: &[&str] = &[
 
 /// Every field [`ResponsesFinishObserver`] and [`responses_finish_reason`] read.
 const FINISH_FIELDS: &[&str] = &[
+    "environment",
     "execution",
     "incomplete_details",
     "output",
@@ -989,6 +991,13 @@ mod tests {
             json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call"}]}}),
         ]));
         assert_eq!(o.finish(), Some("tool_calls"));
+        // One the provider ran in its own container leaves the caller nothing to do.
+        let mut o = ResponsesFinishObserver::default();
+        o.feed_sse(&sse(&[
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"shell_call","environment":{"type":"container_reference"}}]}}),
+        ]));
+        assert_eq!(o.finish(), Some("stop"));
     }
 
     #[test]

@@ -91,13 +91,6 @@ describe("usage rows and metrics name the request on every outcome", () => {
     const event = (type: string, data: Record<string, unknown>) =>
       `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
     const leakyResponses = await mock({ nonStreamBody: response });
-    const leakyStream = await mock({
-      rawStreamFrames: [
-        event("response.created", { response: { ...response, status: "in_progress", output: [] } }),
-        event("response.output_text.delta", { delta: `here is ${FORBIDDEN}` }),
-        event("response.completed", { response }),
-      ],
-    });
     const failing = await mock({ status: 500, errorBody: { error: { message: "down" } } });
     // Sends one frame, then nothing: never a whole answer to hand over.
     stalling = await mock({
@@ -215,7 +208,6 @@ describe("usage rows and metrics name the request on every outcome", () => {
     for (const [name, base] of [
       ["ueo-leaky-chat", `${leakyChat.baseUrl}/v1`],
       ["ueo-leaky-responses", `${leakyResponses.baseUrl}/v1`],
-      ["ueo-leaky-stream", `${leakyStream.baseUrl}/v1`],
       ["ueo-guarded-audio", `${dead}/v1`],
     ]) {
       await seed.attachGuardrailToModel(guard.id, (await model(name, base)).id);
@@ -356,20 +348,6 @@ describe("usage rows and metrics name the request on every outcome", () => {
     }
   });
 
-  test("a held-back Responses stream that was refused has no downstream first frame", async (ctx) => {
-    if (!etcdReachable) return ctx.skip();
-    const before = await scrape();
-    await post("/v1/responses", { model: "ueo-leaky-stream", input: "hi", stream: true });
-    const after = await scrape();
-    const frames = (side: string) =>
-      metricDelta(before, after, "aisix_request_ttft_seconds_count", {
-        endpoint: "/v1/responses",
-        side,
-      });
-    expect(frames("upstream")).toBe(1);
-    expect(frames("downstream")).toBe(0);
-  });
-
   test("a failed passthrough request and realtime session name their caller", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const before = await scrape();
@@ -448,6 +426,7 @@ describe("usage rows and metrics name the request on every outcome", () => {
     expect(row.get("status_code")).toBe("499");
     expect(row.get("passthrough_route_name")).toBe("ueo-half-body");
     expect(row.get("client_identity")).toBe("badge-8");
+    expect(Number(row.get("upstream_latency_ms"))).toBeGreaterThan(0);
     await waitForLogLine(
       app!,
       (l) => l.includes("proxy request completed") && l.includes(requestId),

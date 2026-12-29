@@ -162,6 +162,9 @@ const MAX_ANSWERED_FAILURES: usize = 8;
 /// failure was not retryable, or the gateway is shutting down.
 const DROP_SEND_FAILED: &str = "send_failed";
 
+/// How many requests in a row the final flush lets go unanswered.
+const MAX_UNANSWERED: u32 = 2;
+
 /// `aisix_usage_event_drops_total{reason}` for a batch that ran out of room
 /// to keep trying: its events aged past [`RETRY_BUDGET`] (with or without
 /// an attempt ever being made), or it was answered and refused
@@ -330,19 +333,18 @@ async fn run(
             // out a backoff would hold the whole shutdown open for a
             // control plane that is already failing.
             // A control plane that accepts the connection and never answers
-            // costs each batch the whole request timeout, so two of those in
-            // a row end it.
-            let mut unanswered = 0;
+            // costs each request its whole timeout, so two of those in a row
+            // end it.
+            state.unanswered = 0;
             loop {
                 fill_ready_batch(&mut buffer, &mut rx);
                 if buffer.is_empty() {
                     break;
                 }
-                if unanswered == 2 {
+                if state.unanswered >= MAX_UNANSWERED {
                     abandon_queue(&metrics, &mut buffer, &mut rx);
                     break;
                 }
-                state.unanswered = false;
                 state.admission.unanswered = false;
                 flush(
                     &client,
@@ -354,10 +356,8 @@ async fn run(
                     cancel,
                 )
                 .await;
-                if state.unanswered || state.admission.unanswered {
-                    unanswered += 1;
-                } else {
-                    unanswered = 0;
+                if state.admission.unanswered {
+                    state.unanswered += 1;
                 }
             }
             tracing::info!("telemetry sender shutting down");
@@ -381,8 +381,8 @@ struct SenderState {
     /// proves otherwise, this sender behaves exactly as it did before
     /// re-sending existed.
     dedup_seen: bool,
-    /// The last batch ended without any response.
-    unanswered: bool,
+    /// Batches in a row that ended without any response.
+    unanswered: u32,
     admission: admission::ClientState,
 }
 
@@ -620,6 +620,13 @@ async fn flush_group(
             } else {
                 retry
             };
+            if retry == Retry::Disabled && state.unanswered >= MAX_UNANSWERED {
+                for i in part {
+                    note_event_drop(metrics, DROP_SEND_FAILED, outbound_events[i]);
+                }
+                outcome = FlushOutcome::RawFailed;
+                continue;
+            }
             // An earlier part that landed cleared the waiting mark; this one's
             // events are still waiting.
             metrics.usage_delivery().note_waiting();
@@ -815,6 +822,7 @@ async fn deliver(
                 } else {
                     tracing::debug!(count, "telemetry batch flushed");
                 }
+                state.unanswered = 0;
                 return true;
             }
             Attempt::Failed(failure) => failure,
@@ -831,7 +839,10 @@ async fn deliver(
         let wait = match schedule.next_delay(&failure, may_resend) {
             Ok(wait) => wait,
             Err(reason) => {
-                state.unanswered = matches!(failure, SendFailure::NoResponse { .. });
+                state.unanswered = match failure {
+                    SendFailure::NoResponse { .. } => state.unanswered + 1,
+                    _ => 0,
+                };
                 drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
                 return reached;
             }
@@ -2623,6 +2634,42 @@ mod tests {
             drops_with_reason(&metrics, DROP_SEND_FAILED) as usize,
             QUEUED - MAX_BATCH,
         );
+    }
+
+    /// Events far apart in age are sent apart, each a request of its own to
+    /// wait for.
+    #[tokio::test]
+    async fn shutdown_counts_unanswered_requests_within_one_batch() {
+        let (server, posts) = scripted_server(vec![stalls(), stalls(), dedups(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::pause();
+        let mut sender = Box::pin(run(cfg, metrics.clone(), rx, &mut cancel_rx));
+        assert!(poll_sender(sender.as_mut()).await.is_pending());
+        for (event, minutes) in ordered_events(4).into_iter().zip([18, 12, 6, 0]) {
+            let occurred_at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            tx.try_send(UsageEvent {
+                occurred_at: occurred_at.to_rfc3339(),
+                ..event
+            })
+            .unwrap();
+        }
+        cancel_tx.send(true).unwrap();
+        let wall_clock_deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for received in [1, 2] {
+            while posts.lock().unwrap().len() < received {
+                assert!(poll_sender(sender.as_mut()).await.is_pending());
+                assert!(std::time::Instant::now() < wall_clock_deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(11)).await;
+        }
+        finish_sender(sender.as_mut()).await;
+        assert_eq!(posts.lock().unwrap().len(), 2);
+        assert_eq!(drops_with_reason(&metrics, DROP_SEND_FAILED), 4);
     }
 
     /// A batch this worker gives up on is gone — there is no retry — so the
