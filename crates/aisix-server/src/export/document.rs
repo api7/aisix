@@ -662,13 +662,8 @@ fn dangling_references(snapshot: &AisixSnapshot) -> Vec<String> {
                 );
             }
         }
-        let target = match a.scope_type {
-            GuardrailScopeType::Model => "models",
-            GuardrailScopeType::McpServer => "mcp_servers",
-            GuardrailScopeType::ApiKey => "api_keys",
-            GuardrailScopeType::PassthroughRoute => "passthrough_routes",
-            // `env` carries no scope_id; a team is not a resource here.
-            GuardrailScopeType::Env | GuardrailScopeType::Team => continue,
+        let Some(target) = scope_target(&a.scope_type) else {
+            continue;
         };
         check(
             "guardrail_attachments",
@@ -679,6 +674,57 @@ fn dangling_references(snapshot: &AisixSnapshot) -> Vec<String> {
         );
     }
     warnings
+}
+
+/// The kind of resource an attachment's `scope_id` names. `env` carries no
+/// scope_id; a team is not a resource here.
+fn scope_target(scope_type: &GuardrailScopeType) -> Option<&'static str> {
+    match scope_type {
+        GuardrailScopeType::Model => Some("models"),
+        GuardrailScopeType::McpServer => Some("mcp_servers"),
+        GuardrailScopeType::ApiKey => Some("api_keys"),
+        GuardrailScopeType::PassthroughRoute => Some("passthrough_routes"),
+        GuardrailScopeType::Env | GuardrailScopeType::Team => None,
+    }
+}
+
+/// The enabled attachments whose scope matches no traffic, as `(id, why)`:
+/// the `scope_id` is missing, or names nothing in the snapshot.
+pub(crate) fn attachments_matching_nothing(snapshot: &AisixSnapshot) -> Vec<(String, String)> {
+    let mut out: Vec<_> = snapshot
+        .guardrail_attachments
+        .entries()
+        .into_iter()
+        .filter(|e| e.value.enabled && e.value.scope_type != GuardrailScopeType::Env)
+        .filter_map(|e| {
+            let scope_type = &e.value.scope_type;
+            let Some(id) = e.value.scope_id.as_deref().filter(|id| !id.is_empty()) else {
+                let scope_type = serde_json::to_value(scope_type).ok()?;
+                return Some((
+                    e.id.clone(),
+                    format!("scope_type {scope_type} needs a scope_id"),
+                ));
+            };
+            let target = scope_target(scope_type)?;
+            let known = match scope_type {
+                GuardrailScopeType::Model => snapshot.models.get_by_id(id).is_some(),
+                GuardrailScopeType::McpServer => snapshot.mcp_servers.get_by_id(id).is_some(),
+                GuardrailScopeType::ApiKey => snapshot.apikeys.get_by_id(id).is_some(),
+                GuardrailScopeType::PassthroughRoute => {
+                    snapshot.passthrough_routes.get_by_id(id).is_some()
+                }
+                GuardrailScopeType::Env | GuardrailScopeType::Team => true,
+            };
+            (!known).then(|| {
+                (
+                    e.id.clone(),
+                    format!("scope_id {id:?} is not the id of any entry under {target}"),
+                )
+            })
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 fn to_docs<T>(table: &aisix_core::snapshot::ResourceTable<T>) -> Vec<(String, Value)>

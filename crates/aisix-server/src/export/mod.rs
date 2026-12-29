@@ -30,6 +30,7 @@ use aisix_etcd::{
     build_snapshot, ConfigProvider, ConnectPolicy, EtcdConfigProvider, PrefixSet, WatchedPrefix,
 };
 
+pub(crate) use document::attachments_matching_nothing;
 use document::build_export_document;
 use yaml_emit::emit_yaml;
 
