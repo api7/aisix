@@ -476,6 +476,9 @@ pub struct ToolsListCounts {
     pub total: u32,
     /// Tools left after the caller's ACL filtered the list.
     pub returned: u32,
+    /// Servers are registered, but none was asked: the caller's ACL reaches no
+    /// tool of any of them, so `total` says nothing about them.
+    pub none_reachable: bool,
 }
 
 /// The outcome of the tool call and whether a bridge began an upstream operation.
@@ -521,6 +524,8 @@ pub struct McpGateway {
     /// builds one from `*_for_request`; a gateway kept alive across requests
     /// (conformance server, tests) keeps the first numbers forever.
     tools_list: Arc<OnceLock<ToolsListCounts>>,
+    /// See [`ToolsListCounts::none_reachable`].
+    none_reachable: bool,
     /// The first token-exchange failure an upstream operation hit while
     /// serving the request, shared with every clone like `tools_list`. The
     /// single-server endpoint answers it with an HTTP status rather than
@@ -597,6 +602,7 @@ impl McpGateway {
             tool_acl: ToolAcl::allow_all(),
             scoped: None,
             tools_list: Arc::new(OnceLock::new()),
+            none_reachable: false,
             auth_failure: Arc::new(OnceLock::new()),
             user_oauth_failure: Arc::new(OnceLock::new()),
             tool_call: Arc::new(ToolCallTelemetry::default()),
@@ -714,8 +720,8 @@ impl McpGateway {
     /// default. `caller` carries the agent's own credentials to the
     /// `oauth_delegate` and `oauth2_token_exchange` servers — only to those
     /// `acl` (the caller's tool ACL, which also scopes the gateway) can
-    /// reach. Any other server is still listed, without them, and its
-    /// tools are filtered out by the same ACL.
+    /// reach. Any other server is left out: none of its tools could be listed
+    /// or called, and asking it would only make the caller wait for it.
     pub fn from_snapshot_for_request(
         snapshot: &AisixSnapshot,
         client_headers: Option<&http::HeaderMap>,
@@ -723,11 +729,14 @@ impl McpGateway {
         acl: ToolAcl,
     ) -> Self {
         crate::openapi::sweep_tool_cache(&snapshot.mcp_servers);
+        let mut any_enabled = false;
         let upstreams = snapshot
             .mcp_servers
             .entries()
             .into_iter()
             .filter(|entry| entry.value.enabled)
+            .inspect(|_| any_enabled = true)
+            .filter(|entry| acl.may_reach_server(&entry.value.name, &entry.id))
             .map(|entry| {
                 // Here, not inside one bridge constructor: `type: mcp` and
                 // `type: openapi` rows share the credential fields, so the
@@ -738,7 +747,10 @@ impl McpGateway {
                 (name, bridge)
             })
             .collect::<Vec<_>>();
-        McpGateway::new(upstreams).with_tool_acl(acl)
+        let none_reachable = any_enabled && upstreams.is_empty();
+        let mut gateway = McpGateway::new(upstreams).with_tool_acl(acl);
+        gateway.none_reachable = none_reachable;
+        gateway
     }
 
     /// Build a gateway scoped to the single **enabled** `mcp_servers` entry
@@ -804,8 +816,8 @@ impl ServerHandler for McpGateway {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        // Fan out concurrently; each upstream call is already deadline-bounded
-        // by its bridge, so a slow upstream cannot stall the aggregate.
+        // Fan out concurrently. The aggregate waits for its slowest upstream,
+        // which each bridge bounds with that server's own timeout.
         let listed = futures::future::join_all(
             self.upstreams
                 .iter()
@@ -870,6 +882,7 @@ impl ServerHandler for McpGateway {
         let _ = self.tools_list.set(ToolsListCounts {
             total,
             returned: tools.len() as u32,
+            none_reachable: self.none_reachable,
         });
         // A scoped gateway serves its single upstream's tools under their
         // original names — the namespace prefix exists to disambiguate the

@@ -167,14 +167,13 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
     expect(listed.json?.result?.tools).toEqual([]);
 
     const line = await accessLine(KEY_NO_GRANT, "tools/list");
-    expect(line).toContain("tools_total=2");
+    expect(line).toContain("tools_total=0");
     expect(line).toContain("tools_returned=0");
 
     const warns = await matchingLines(
       (l) => l.includes(NO_GRANT_WARN) && l.includes(`api_key_id="${keyIds[KEY_NO_GRANT]}"`),
     );
     expect(warns).toHaveLength(1);
-    expect(warns[0]).toContain("upstream_tools=2");
   });
 
   test("a grant that matches nothing is a different warning", async (ctx) => {
@@ -185,7 +184,7 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
     expect(listed.json?.result?.tools).toEqual([]);
 
     const line = await accessLine(KEY_NO_MATCH, "tools/list");
-    expect(line).toContain("tools_total=2");
+    expect(line).toContain("tools_total=0");
     expect(line).toContain("tools_returned=0");
 
     const warns = await matchingLines(

@@ -1026,12 +1026,13 @@ async fn dispatch(
     }
 
     // `tools/list` only — nothing else writes the slot. An empty list where
-    // the upstreams did return tools is an ACL misconfiguration the operator
-    // has to be able to see without turning on debug logging; an upstream
+    // the upstreams did return tools, or where the ACL left no upstream to
+    // ask, is an ACL misconfiguration the operator has to be able to see
+    // without turning on debug logging; an upstream
     // that returned nothing is not (and already warns when it failed).
     if let Some(counts) = tools_list_counts.get().copied() {
         log.tools = Some(counts);
-        if counts.returned == 0 && counts.total > 0 {
+        if counts.returned == 0 && (counts.total > 0 || counts.none_reachable) {
             if acl_has_grant {
                 tracing::warn!(
                     api_key_id = auth.entry.id.as_str(),
