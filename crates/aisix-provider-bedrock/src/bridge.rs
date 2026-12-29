@@ -1482,32 +1482,45 @@ impl Bridge for BedrockBridge {
             usage_reported = !req.input.is_empty();
             for (i, text) in req.input.iter().enumerate() {
                 let mut body = serde_json::json!({"inputText": text});
-                // Text V2 takes `dimensions`, Multimodal G1 takes
-                // `embeddingConfig.outputEmbeddingLength`, and Text G1 has
-                // no vector length (and rejects unknown keys).
-                if let Some(dims) = req.dimensions {
-                    if base_id.starts_with("amazon.titan-embed-image") {
+                // Multimodal G1 takes `embeddingConfig.outputEmbeddingLength`;
+                // Text V2 takes `dimensions`, `normalize` and
+                // `embeddingTypes`; Text G1 has none of them and rejects
+                // unknown keys.
+                if base_id.starts_with("amazon.titan-embed-image") {
+                    if let Some(dims) = req.dimensions {
                         body["embeddingConfig"] =
                             serde_json::json!({"outputEmbeddingLength": dims});
-                    } else if base_id.contains("v2") {
+                    }
+                } else if base_id.contains("v2") {
+                    if let Some(dims) = req.dimensions {
                         body["dimensions"] = dims.into();
                     }
+                    if let Some(normalize) = req.extra.get("normalize") {
+                        body["normalize"] = normalize.clone();
+                    }
+                    let types = req.embedding_types.as_ref();
+                    if let Some(types) = types.or_else(|| req.extra.get("embeddingTypes")) {
+                        body["embeddingTypes"] = types.clone();
+                    }
                 }
-                let body_bytes = embed_body(&body, ctx)?;
-                let resp = client
-                    .invoke_model()
-                    .model_id(upstream_id)
-                    .content_type("application/json")
-                    .accept("application/json")
-                    .body(Blob::new(body_bytes))
-                    .send()
-                    .await
-                    .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
-                let parsed: TitanEmbedResponse = serde_json::from_slice(resp.body().as_ref())
-                    .map_err(|e| {
+                let embedded = async {
+                    let resp = client
+                        .invoke_model()
+                        .model_id(upstream_id)
+                        .content_type("application/json")
+                        .accept("application/json")
+                        .body(Blob::new(embed_body(&body, ctx)?))
+                        .send()
+                        .await
+                        .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
+                    let parsed: TitanEmbedResponse = serde_json::from_slice(resp.body().as_ref())
+                        .map_err(|e| {
                         BridgeError::upstream_json_decode("Bedrock Titan embedding response", &e)
                     })?;
-                if let Some(token_count) = parsed.input_text_token_count {
+                    parsed.into_parts()
+                };
+                let (embedding, token_count) = embedded.await?;
+                if let Some(token_count) = token_count {
                     prompt_tokens += token_count;
                 } else {
                     usage_reported = false;
@@ -1515,7 +1528,7 @@ impl Bridge for BedrockBridge {
                 data.push(EmbeddingObject {
                     index: i as u32,
                     object: "embedding".to_string(),
-                    embedding: EmbeddingVector::Float(parsed.embedding),
+                    embedding: EmbeddingVector::Float(embedding),
                 });
             }
         } else if base_id.starts_with("cohere.embed") {
@@ -1634,13 +1647,33 @@ impl Bridge for BedrockBridge {
     }
 }
 
-/// Titan embed response per the Amazon Titan Embeddings docs
-/// (`embedding` + `inputTextTokenCount`).
+/// Titan embed response per the Amazon Titan Embeddings docs: the vector
+/// and `inputTextTokenCount`. Text V2 names the vector `embedding` unless
+/// only `binary` was requested, when it is in `embeddingsByType` alone.
 #[derive(Debug, Deserialize)]
 struct TitanEmbedResponse {
-    embedding: Vec<f32>,
+    embedding: Option<Vec<f32>>,
+    #[serde(rename = "embeddingsByType", default)]
+    by_type: std::collections::BTreeMap<String, Vec<f32>>,
     #[serde(rename = "inputTextTokenCount")]
     input_text_token_count: Option<u64>,
+}
+
+impl TitanEmbedResponse {
+    /// The vector of the response, `float` when both types came back, and
+    /// its token count.
+    fn into_parts(mut self) -> Result<(Vec<f32>, Option<u64>), BridgeError> {
+        let vector = self
+            .embedding
+            .or_else(|| self.by_type.remove("float"))
+            .or_else(|| self.by_type.into_values().next())
+            .ok_or_else(|| {
+                BridgeError::UpstreamDecode(
+                    "Bedrock Titan embedding response carries no embedding".into(),
+                )
+            })?;
+        Ok((vector, self.input_text_token_count))
+    }
 }
 
 /// Cohere-on-Bedrock embed response: `embeddings` is one vector per text

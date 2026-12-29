@@ -20,7 +20,8 @@ import {
 //      `instances[{content}]` body and OAuth bearer; per-prediction
 //      `statistics.token_count` sums into OpenAI-shape usage.
 //   2. Bedrock Titan: one SigV4-signed InvokeModel per input text
-//      (`{"inputText": …}`), vectors reassembled in input order.
+//      (`{"inputText": …}`), vectors reassembled in input order. Text V2
+//      takes `normalize` and `embedding_types`; G1 takes neither.
 
 const CALLER_PLAINTEXT = "sk-nembed-e2e-caller";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -55,9 +56,10 @@ async function startJsonUpstream(
           ]),
         ),
       });
+      const answer = reply(path, body);
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(reply(path, body)));
+      res.end(JSON.stringify(answer));
     });
   });
   server.keepAliveTimeout = 120_000;
@@ -81,6 +83,15 @@ describe("native-provider embeddings e2e (#723)", () => {
   let etcdReachable = false;
   const upstreams: RecordingUpstream[] = [];
   let client: OpenAI;
+
+  const modelListed = (name: string) => async () => {
+    const res = await fetch(`${app!.proxyUrl}/v1/models`, {
+      headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
+    });
+    if (res.status !== 200) return false;
+    const body = (await res.json()) as { data?: Array<{ id?: string }> };
+    return (body.data ?? []).some((m) => m.id === name);
+  };
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -223,5 +234,52 @@ describe("native-provider embeddings e2e (#723)", () => {
     expect(JSON.parse(invokes[0].body)).toEqual({ inputText: "a" });
     expect(JSON.parse(invokes[1].body)).toEqual({ inputText: "b" });
     expect(invokes[0].headers.authorization).toContain("AWS4-HMAC-SHA256");
+  });
+
+  const bedrockKey = async (name: string, api_base: string) =>
+    seed!.createProviderKey({
+      display_name: name,
+      provider: "bedrock",
+      adapter: "bedrock",
+      api_key: JSON.stringify({
+        access_key_id: "AKIA-e2e",
+        secret_access_key: "sk-e2e",
+        region: "us-west-2",
+      }),
+      api_base,
+    });
+
+  test("titan V2 takes normalize and embedding_types, G1 takes neither", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    // V2 asked for `binary` alone answers without an `embedding` field.
+    const upstream = await startJsonUpstream((path) =>
+      path.includes("-v2")
+        ? { embeddingsByType: { binary: [1, 0, 1] }, inputTextTokenCount: 4 }
+        : { embedding: [0.5], inputTextTokenCount: 4 },
+    );
+    upstreams.push(upstream);
+    const pk = await bedrockKey("titan-options-pk", upstream.baseUrl);
+    for (const [name, model] of [
+      ["titan-options-v2", "amazon.titan-embed-text-v2:0"],
+      ["titan-options-g1", "amazon.titan-embed-text-v1"],
+    ]) {
+      await seed.createModel({
+        display_name: name,
+        provider: "bedrock",
+        model_name: model,
+        provider_key_id: pk.id,
+      });
+    }
+    await waitConfigPropagation(modelListed("titan-options-g1"));
+
+    const options = { input: "a", normalize: false, embedding_types: ["binary"], encoding_format: "float" as const };
+    const v2 = await client.embeddings.create({ model: "titan-options-v2", ...options });
+    expect(v2.data[0].embedding).toEqual([1, 0, 1]);
+    const g1 = await client.embeddings.create({ model: "titan-options-g1", ...options });
+    expect(g1.data[0].embedding).toEqual([0.5]);
+    expect(upstream.received.map((r) => JSON.parse(r.body))).toEqual([
+      { inputText: "a", normalize: false, embeddingTypes: ["binary"] },
+      { inputText: "a" },
+    ]);
   });
 });
