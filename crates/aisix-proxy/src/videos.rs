@@ -1179,7 +1179,7 @@ fn provider_call_once<'a>(
     target: &'a VideoTarget,
     method: reqwest::Method,
     url: &str,
-    body: Option<&serde_json::Value>,
+    body: Option<bytes::Bytes>,
     request_id: &str,
     timeout: Option<Duration>,
 ) -> impl std::future::Future<Output = Result<serde_json::Value, aisix_gateway::BridgeError>> + 'a {
@@ -1203,6 +1203,12 @@ fn provider_call_once<'a>(
     }
     if let Ok(v) = header::HeaderValue::from_str(request_id) {
         headers.insert(header::HeaderName::from_static("x-aisix-request-id"), v);
+    }
+    if body.is_some() {
+        headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
     }
     // A provider header required on every call (submit and poll) — e.g.
     // Runway's mandatory `X-Runway-Version`. Applied unconditionally,
@@ -1234,9 +1240,7 @@ fn provider_call_once<'a>(
 
     let mut builder = client.request(method, url).headers(headers);
     if let Some(b) = body {
-        builder = builder
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(aisix_gateway::json_body(b).expect("a serde_json::Value always serializes"));
+        builder = builder.body(b);
     }
     if let Some(d) = timeout {
         builder = builder.timeout(d);
@@ -1977,19 +1981,20 @@ async fn dispatch_create(
                 };
                 let upstream_model =
                     crate::dispatch::require_upstream_model(&target.model_entry.value)?.to_string();
-                let submit_body = target.provider.submit_body(
+                let submit_body = aisix_gateway::json_body(&target.provider.submit_body(
                     &upstream_model,
                     &body.prompt,
                     seconds,
                     body.size.as_deref(),
-                )?;
+                )?)
+                .expect("a serde_json::Value always serializes");
                 let url = target.provider.submit_url(&target.base_url);
                 let resp = provider_call_once(
                     state,
                     &target,
                     reqwest::Method::POST,
                     &url,
-                    Some(&submit_body),
+                    Some(submit_body),
                     &client.request_id,
                     timeouts.request,
                 )

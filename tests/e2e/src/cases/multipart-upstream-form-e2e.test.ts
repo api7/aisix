@@ -13,7 +13,8 @@ import {
 
 // The form the gateway rebuilds from an upload, on every route that takes
 // one: an upload of many parts goes through whole, and a Content-Type among
-// the provider key's default headers does not go out beside the form's own.
+// the provider key's default headers does not go out beside the form's own,
+// nor beside that of the JSON requests on the same surfaces.
 
 const CALLER_PLAINTEXT = "sk-multipart-upstream-form";
 const PARTS = 20_000;
@@ -42,6 +43,11 @@ const ROUTES = [
   },
 ];
 
+const JSON_REPLIES: Record<string, unknown> = {
+  "/v1/batches": { id: "batch_1", object: "batch", status: "validating", input_file_id: "file-1" },
+  "/v1/videos": { id: "video_1", object: "video", status: "queued", model: "upstream-model" },
+};
+
 describe("the form rebuilt for the upstream", () => {
   let app: SpawnedApp | undefined;
   let upstream: Server | undefined;
@@ -65,10 +71,10 @@ describe("the form rebuilt for the upstream", () => {
           contentLength: req.headers["content-length"],
           body: Buffer.concat(chunks),
         };
-        const route = ROUTES.find((r) => r.path === req.url);
-        res.statusCode = route ? 200 : 404;
+        const reply = ROUTES.find((r) => r.path === req.url)?.reply ?? JSON_REPLIES[req.url!];
+        res.statusCode = reply ? 200 : 404;
         res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify(route?.reply ?? {}));
+        res.end(JSON.stringify(reply ?? {}));
       });
     });
     const port = await pickFreePort();
@@ -132,5 +138,43 @@ describe("the form rebuilt for the upstream", () => {
     expect([upload.name, upload.type, await upload.text()]).toEqual(["a.png", "image/png", "bytes"]);
     // A file belongs to an account, not to a model.
     expect(sent.get("model")).toBe(path === "/v1/files" ? null : "upstream-model");
+  });
+
+  test("a JSON request on these surfaces has one Content-Type too", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const post = async (path: string, body: BodyInit, contentType?: string) => {
+      const resp = await fetch(`${app!.proxyUrl}${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${CALLER_PLAINTEXT}`,
+          ...(contentType && { "content-type": contentType }),
+        },
+        body,
+      });
+      expect(resp.status, path).toBe(200);
+      return (await resp.json()) as { id: string };
+    };
+    const form = new FormData();
+    form.set("model", "multipart-form");
+    form.set("purpose", "batch");
+    form.set("file", new Blob(["{}\n"]), "a.jsonl");
+    const file = await post("/v1/files", form);
+
+    const json = "application/json";
+    await post(
+      "/v1/batches",
+      JSON.stringify({
+        input_file_id: file.id,
+        endpoint: "/v1/chat/completions",
+        completion_window: "24h",
+      }),
+      json,
+    );
+    expect(received!.contentTypes).toEqual([json]);
+    await post("/v1/videos", JSON.stringify({ model: "multipart-form", prompt: "a cat" }), json);
+    expect(received!.contentTypes).toEqual([json]);
   });
 });
