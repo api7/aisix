@@ -13,8 +13,8 @@ import {
 // in both directions.
 //
 // - The history: several text blocks of a user, system or tool turn become
-//   one string with a line break between them; the text of `document`,
-//   `search_result` and `compaction` blocks reaches a Chat upstream; an
+//   one string with a line break between them; the text of `document`
+//   and `search_result` blocks reaches a Chat upstream; an
 //   assistant turn that says nothing is left out for Claude, whose API
 //   refuses an empty text block, and one that only refused says so.
 // - The answer: `/v1/messages` streams one content block at a time, a tool
@@ -179,7 +179,7 @@ describe("conversation content survives protocol conversion", () => {
       .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
       .map((l) => JSON.parse(l.slice(6)));
 
-  test("text blocks, documents, search results and compaction summaries reach a Chat upstream", async (ctx) => {
+  test("text blocks, documents and search results reach a Chat upstream", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const text = (t: string) => ({ type: "text", text: t });
     const document = { type: "document", title: "Q3", source: { type: "text", media_type: "text/plain", data: "Revenue 12" } };
@@ -191,7 +191,6 @@ describe("conversation content survives protocol conversion", () => {
         {
           role: "assistant",
           content: [
-            { type: "compaction", content: "Earlier: chose plan B." },
             text("Reading "),
             text("it."),
             { type: "tool_use", id: "t1", name: "read", input: {} },
@@ -205,7 +204,7 @@ describe("conversation content survives protocol conversion", () => {
     expect(res.status, res.text).toBe(200);
     const messages = res.sent[0].messages as Json[];
     expect(messages[0]).toEqual({ role: "user", content: "total 12\n34 items" });
-    expect(messages[1].content).toBe("Earlier: chose plan B.\nReading it.");
+    expect(messages[1].content).toBe("Reading it.");
     expect(messages[2].role).toBe("tool");
     for (const part of ["row 1", "Q3", "Revenue 12", "KB", "Rule 7"]) {
       expect((messages[2].content as string).split("\n"), part).toContain(part);

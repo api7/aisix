@@ -3959,8 +3959,7 @@ fn translate_user_blocks(
 }
 
 /// Collapse one Anthropic assistant message's content blocks into a
-/// ChatMessage: text concatenates, a `compaction` block's summary is text
-/// on a line of its own (dispatch only), `tool_use` becomes OpenAI
+/// ChatMessage: text concatenates, `tool_use` becomes OpenAI
 /// `tool_calls`. `thinking` blocks become the turn's `reasoning_content`
 /// for [`InboundUse::Dispatch`] and contribute to its text for
 /// [`InboundUse::Scan`]. For dispatch, a signed `thinking` block and a
@@ -3976,8 +3975,6 @@ fn translate_assistant_blocks(
     let mut text = String::new();
     let mut text_parts: Vec<Value> = Vec::new();
     let mut marked_text = false;
-    // A `compaction` summary is a passage of its own beside the answer.
-    let mut after_summary = false;
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut reasoning: Vec<&str> = Vec::new();
     let mut reasoning_blocks: Vec<ReasoningItem> = Vec::new();
@@ -3992,24 +3989,9 @@ fn translate_assistant_blocks(
 
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
-            Some(kind @ ("text" | "compaction"))
-                if kind == "text" || purpose == InboundUse::Dispatch =>
-            {
-                let summary = kind == "compaction";
-                let key = if summary { "content" } else { "text" };
-                if let Some(t) = block
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|t| !summary || !t.is_empty())
-                {
-                    let apart = (summary || after_summary) && !text.is_empty() && !t.is_empty();
-                    let t = if apart {
-                        std::borrow::Cow::Owned(format!("\n{t}"))
-                    } else {
-                        std::borrow::Cow::Borrowed(t)
-                    };
-                    after_summary = summary || (after_summary && t.is_empty());
-                    text.push_str(&t);
+            Some("text") => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
                     marked_text |= markers == CacheMarkers::Keep && has_cache_control(block);
                     text_parts.push(with_marker_of(
                         serde_json::json!({"type": "text", "text": t}),
