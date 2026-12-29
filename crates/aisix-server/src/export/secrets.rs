@@ -4,7 +4,8 @@
 //! clear — a provider key's `api_key` and per-key request overrides, an
 //! MCP / A2A server's `secret`, a guardrail's moderation-service
 //! `api_key` / `access_key_secret` / `secret_access_key`, an OTLP
-//! exporter's auth `headers`. The default export must never write any of
+//! exporter's auth `headers`, a key in the query string of any of their
+//! URLs. The default export must never write any of
 //! these verbatim: each is replaced with an `${ENV_VAR}` placeholder the
 //! resources file interpolates at load time, and the operator populates
 //! the variable out of band.
@@ -19,6 +20,7 @@
 //! harness and the codebase's own `SLS_CRED_…` / `OBJSTORE_CRED_…`
 //! conventions keep secret variables off the `AISIX_` prefix.
 
+use aisix_core::error_redaction::replace_credential_query_values;
 use serde_json::Value;
 
 /// Namespace every derived secret variable shares. Config-safe (does not
@@ -65,6 +67,11 @@ pub struct RedactionCtx<'a> {
 impl RedactionCtx<'_> {
     /// Record a placeholder and return its interpolation value.
     fn placeholder(&mut self, field_key: &str, field_label: String) -> Value {
+        Value::String(self.placeholder_ref(field_key, field_label))
+    }
+
+    /// The same, as text to place inside a longer value.
+    fn placeholder_ref(&mut self, field_key: &str, field_label: String) -> String {
         let env_var = secret_var(self.kind_token, self.identity, field_key);
         self.out.push(SecretPlaceholder {
             env_var: env_var.clone(),
@@ -73,7 +80,7 @@ impl RedactionCtx<'_> {
             id: self.id.to_string(),
             field: field_label,
         });
-        Value::String(format!("${{{env_var}}}"))
+        format!("${{{env_var}}}")
     }
 }
 
@@ -168,27 +175,76 @@ pub fn redact_headers(doc: &mut Value, ctx: &mut RedactionCtx<'_>) {
     }
 }
 
-/// Replace every non-empty **string** value under `doc[field]` (an object)
-/// with a per-entry placeholder. Non-string values are left intact, so a
-/// `default_body_fields: { safe_prompt: true }` flag survives while a
-/// string credential in the same map is redacted. Used for a provider
-/// key's `request.default_headers` (outbound auth headers to the upstream)
-/// and `request.default_body_fields`, whose values are operator-supplied
-/// and may carry a secondary credential the dedicated `api_key` field does
-/// not cover. No-op when `reveal` is set or `field` is absent / not an
-/// object.
+/// Replace every non-empty **string** value under `doc[field]`, at any
+/// depth, with a per-value placeholder named by its path. Other values are
+/// left intact, so a `default_body_fields: { safe_prompt: true }` flag
+/// survives while a string credential in the same map is redacted. Used for a
+/// provider key's `request.default_headers` (outbound auth headers to the
+/// upstream) and `request.default_body_fields`, whose values are
+/// operator-supplied and may carry a secondary credential the dedicated
+/// `api_key` field does not cover. No-op when `reveal` is set or `field` is
+/// absent / not an object.
 pub fn redact_string_map(doc: &mut Value, field: &str, label: &str, ctx: &mut RedactionCtx<'_>) {
     if ctx.reveal {
         return;
     }
-    let Some(Value::Object(map)) = doc.get_mut(field) else {
+    let Some(map @ Value::Object(_)) = doc.get_mut(field) else {
         return;
     };
-    for (name, value) in map.iter_mut() {
-        if is_nonempty_str(value) {
-            let field_key = format!("{}_{}", sanitize(field), sanitize(name));
-            *value = ctx.placeholder(&field_key, format!("{label} {name}"));
+    redact_strings(map, &sanitize(field), label, "", ctx);
+}
+
+fn redact_strings(
+    value: &mut Value,
+    field_key: &str,
+    label: &str,
+    path: &str,
+    ctx: &mut RedactionCtx<'_>,
+) {
+    let mut descend = |name: &str, child: &mut Value| {
+        let path = match path {
+            "" => name.to_string(),
+            _ => format!("{path}.{name}"),
+        };
+        let field_key = format!("{field_key}_{}", sanitize(name));
+        redact_strings(child, &field_key, label, &path, ctx);
+    };
+    match value {
+        Value::Object(map) => map
+            .iter_mut()
+            .for_each(|(name, child)| descend(name, child)),
+        Value::Array(items) => items
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, child)| descend(&i.to_string(), child)),
+        Value::String(s) if !s.is_empty() => {
+            *value = ctx.placeholder(field_key, format!("{label} {path}"));
         }
+        _ => {}
+    }
+}
+
+/// Replace the credential query values of the URLs in `fields`, each a
+/// dot-separated path, with placeholders, leaving the rest of each URL readable. The value is
+/// taken as it is spelled in the URL, so the variable has to be set to the
+/// percent-encoded form. No-op when `reveal` is set.
+pub fn redact_url_queries(doc: &mut Value, fields: &[&str], ctx: &mut RedactionCtx<'_>) {
+    if ctx.reveal {
+        return;
+    }
+    for field in fields {
+        let Some(Value::String(url)) = doc.pointer_mut(&format!("/{}", field.replace('.', "/")))
+        else {
+            continue;
+        };
+        *url = replace_credential_query_values(url, |name, value| {
+            (!value.is_empty()).then(|| {
+                ctx.placeholder_ref(
+                    &format!("{field}_QUERY_{name}"),
+                    format!("{field} query parameter {name}"),
+                )
+            })
+        });
     }
 }
 
@@ -320,7 +376,11 @@ mod tests {
     fn redact_string_map_masks_string_values_and_keeps_non_strings() {
         let mut request = json!({
             "default_headers": { "x-tenant-token": "tok-SECRET", "x-request-source": "" },
-            "default_body_fields": { "api_key": "body-SECRET", "safe_prompt": true }
+            "default_body_fields": {
+                "api_key": "body-SECRET",
+                "safe_prompt": true,
+                "tools": [{ "headers": { "authorization": "nested-SECRET" }, "limit": 3 }]
+            }
         });
         let mut out = Vec::new();
         let mut c = ctx("pk", false, &mut out);
@@ -341,7 +401,43 @@ mod tests {
         // Empty string skipped; non-string (bool) left intact.
         assert_eq!(request["default_headers"]["x-request-source"], json!(""));
         assert_eq!(request["default_body_fields"]["safe_prompt"], json!(true));
+        assert_eq!(
+            request["default_body_fields"]["tools"],
+            json!([{
+                "headers": { "authorization":
+                    "${AISIXSECRET_PROVIDER_KEY_PK_DEFAULT_BODY_FIELDS_TOOLS_0_HEADERS_AUTHORIZATION}" },
+                "limit": 3
+            }])
+        );
+        assert_eq!(out.len(), 3);
+        assert!(out
+            .iter()
+            .any(|p| p.field == "default body field tools.0.headers.authorization"));
+    }
+
+    #[test]
+    fn redact_url_queries_replaces_only_credential_values() {
+        let mut doc = json!({
+            "url": "https://u:p@mcp.example.com/mcp/?tavilyApiKey=tvly-SECRET&mode=fast&token=#top",
+            "api_base": "https://api.example.com/v1",
+            "apis": { "messages": { "base": "https://api.example.com/m?key=k-SECRET" } },
+        });
+        let mut out = Vec::new();
+        redact_url_queries(
+            &mut doc,
+            &["url", "api_base", "token_url", "apis.messages.base"],
+            &mut ctx("pk", false, &mut out),
+        );
+        assert_eq!(
+            doc,
+            json!({
+                "url": "https://u:p@mcp.example.com/mcp/?tavilyApiKey=${AISIXSECRET_PROVIDER_KEY_PK_URL_QUERY_TAVILYAPIKEY}&mode=fast&token=#top",
+                "api_base": "https://api.example.com/v1",
+                "apis": { "messages": { "base": "https://api.example.com/m?key=${AISIXSECRET_PROVIDER_KEY_PK_APIS_MESSAGES_BASE_QUERY_KEY}" } },
+            })
+        );
         assert_eq!(out.len(), 2);
+        assert_eq!(out[0].field, "url query parameter tavilyApiKey");
     }
 
     #[test]

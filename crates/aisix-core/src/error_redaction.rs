@@ -14,6 +14,16 @@ const SENSITIVE_PARAM_SUFFIXES: &[&str] = &[
 
 /// Mask credential query values while preserving the rest of the URL verbatim.
 pub fn redact_url_query(url: &str) -> String {
+    replace_credential_query_values(url, |_, _| Some("REDACTED".to_owned()))
+}
+
+/// Replace each credential query value of `url` with what `replace` returns
+/// for its name and value; `None` keeps the pair. The rest of the URL stays
+/// verbatim.
+pub fn replace_credential_query_values(
+    url: &str,
+    mut replace: impl FnMut(&str, &str) -> Option<String>,
+) -> String {
     let Some((base, query, fragment)) = split_url_query(url) else {
         return url.to_owned();
     };
@@ -22,11 +32,15 @@ pub fn redact_url_query(url: &str) -> String {
         if index != 0 {
             result.push('&');
         }
-        if let Some((key, _)) = credential_query_pair(pair) {
-            result.push_str(key);
-            result.push_str("=REDACTED");
-        } else {
-            result.push_str(pair);
+        match credential_query_pair(pair)
+            .and_then(|(key, value)| replace(key, value).map(|new| (key, new)))
+        {
+            Some((key, new)) => {
+                result.push_str(key);
+                result.push('=');
+                result.push_str(&new);
+            }
+            None => result.push_str(pair),
         }
     }
     result.push_str(fragment);
