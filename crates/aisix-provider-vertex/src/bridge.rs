@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aisix_gateway::media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding};
+use aisix_gateway::upstream_http::with_deadline;
 
 use crate::token_mint::{ServiceAccountKey, TokenMinter};
 use crate::wire;
@@ -171,6 +172,24 @@ impl VertexBridge {
         let new_minter = TokenMinter::new(self.client.clone()).with_token_endpoint_override(url);
         self.token_minter = Arc::new(new_minter);
         self
+    }
+
+    /// The bearer token for this request, waited for no longer than the
+    /// request's own deadline, and how long that took: the upstream call
+    /// gets what is left.
+    async fn access_token(
+        &self,
+        creds: &VertexSecret,
+        ctx: &BridgeContext,
+    ) -> Result<(String, Duration), BridgeError> {
+        let started = Instant::now();
+        let token = with_deadline(
+            ctx.deadline,
+            started,
+            creds.resolve_access_token(&self.token_minter),
+        )
+        .await?;
+        Ok((token, started.elapsed()))
     }
 
     /// Resolve the base host the bridge POSTs to.
@@ -633,27 +652,6 @@ fn upstream_model(ctx: &BridgeContext) -> Result<&str, BridgeError> {
         .ok_or_else(|| BridgeError::InvalidUpstreamConfig("model.model_name missing".into()))
 }
 
-/// Wrap a future in the optional deadline. `None` → no timeout.
-async fn with_deadline<T, F>(
-    deadline: Option<Duration>,
-    started: Instant,
-    fut: F,
-) -> Result<T, BridgeError>
-where
-    F: std::future::Future<Output = Result<T, BridgeError>>,
-{
-    match deadline {
-        None => fut.await,
-        Some(d) => match tokio::time::timeout(d, fut).await {
-            Ok(r) => r,
-            Err(_) => Err(BridgeError::Timeout {
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cause: String::new(),
-            }),
-        },
-    }
-}
-
 /// Map an upstream HTTP error to a [`BridgeError::UpstreamStatus`]
 /// carrying Vertex's own error message. The upstream's `error.status` (a
 /// gRPC canonical code such as `"RESOURCE_EXHAUSTED"`) is read into
@@ -954,10 +952,10 @@ impl Bridge for VertexBridge {
             outbound_bytes(&body)?
         };
 
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
         let model_echo = req.model.clone();
 
         with_deadline(ctx.deadline, started, async move {
@@ -1107,7 +1105,7 @@ impl VertexBridge {
         // Resolve bearer: pre-minted token verbatim, or mint+cache
         // via the in-process token minter from SA JSON. Failure
         // surfaces as a Config error (operator-actionable).
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         with_shared_request_type(&mut headers, shared_request_type);
         let client = self.client_for(ctx);
@@ -1117,7 +1115,7 @@ impl VertexBridge {
             upstream_id,
         )
         .await?;
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         with_deadline(ctx.deadline, started, async move {
             let resp = outbound.send().await?;
@@ -1238,7 +1236,7 @@ impl VertexBridge {
         // The owned request is not needed past its wire bytes.
         drop(req);
 
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         retain_vertex_betas(&mut headers)?;
         let client = self.client_for(ctx);
@@ -1249,7 +1247,7 @@ impl VertexBridge {
         )
         .await?;
         let deadline = outbound.separate_provider_deadline(ctx.deadline);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
@@ -1365,7 +1363,7 @@ impl VertexBridge {
 
         // Resolve bearer BEFORE entering the stream future so a
         // token-mint error surfaces as a direct Err, not mid-stream.
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         retain_vertex_betas(&mut headers)?;
         let client = self.client_for(ctx);
@@ -1375,7 +1373,7 @@ impl VertexBridge {
             upstream_id,
         )
         .await?;
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         let resp =
             with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
@@ -1503,7 +1501,7 @@ impl VertexBridge {
         // The owned request is not needed past its wire bytes.
         drop(req);
 
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
         let mut outbound = aisix_gateway::headroom::prepare(
@@ -1513,7 +1511,7 @@ impl VertexBridge {
         )
         .await?;
         let deadline = outbound.separate_provider_deadline(ctx.deadline);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
@@ -1574,7 +1572,7 @@ impl VertexBridge {
 
         // Resolve bearer BEFORE entering the stream future so a
         // token-mint error surfaces as a direct Err, not mid-stream.
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
         let outbound = aisix_gateway::headroom::prepare(
@@ -1583,7 +1581,7 @@ impl VertexBridge {
             upstream_id,
         )
         .await?;
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         let resp =
             with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
@@ -1733,7 +1731,7 @@ impl VertexBridge {
         // The owned request is not needed past its wire bytes.
         drop(req);
 
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
         let mut outbound = aisix_gateway::headroom::prepare(
@@ -1743,7 +1741,7 @@ impl VertexBridge {
         )
         .await?;
         let deadline = outbound.separate_provider_deadline(ctx.deadline);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
@@ -1822,7 +1820,7 @@ impl VertexBridge {
 
         // Resolve bearer BEFORE entering the stream future so a
         // token-mint error surfaces as a direct Err, not mid-stream.
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
         let outbound = aisix_gateway::headroom::prepare(
@@ -1831,7 +1829,7 @@ impl VertexBridge {
             upstream_id,
         )
         .await?;
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         let resp =
             with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
@@ -1962,7 +1960,7 @@ impl VertexBridge {
         // Resolve bearer (pre-minted OR minted-from-SA) BEFORE
         // entering the stream future so token-mint errors surface
         // as a direct Err return rather than being yielded mid-stream.
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         with_shared_request_type(&mut headers, shared_request_type);
         let (client, framing) = match gemini_chat::preserve_stream_framing(
@@ -1982,7 +1980,7 @@ impl VertexBridge {
             upstream_id,
         )
         .await?;
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         let resp =
             with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;

@@ -104,7 +104,7 @@ impl VertexBridge {
                 ))
             },
         )?;
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, _) = self.access_token(&creds, ctx).await?;
         let headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         Ok((url, headers))
     }
@@ -134,7 +134,7 @@ impl VertexBridge {
             .map_err(BridgeError::InvalidRequest)?;
         drop(fetched);
 
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         // Every `anthropic-beta` value reaching Vertex AI — the caller's
         // own, and any an operator header adds — is filtered to the ones it
@@ -169,7 +169,7 @@ impl VertexBridge {
         )
         .await?;
         let deadline = outbound.separate_provider_deadline(ctx.deadline);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
         let resp = with_deadline(deadline, started, async { outbound.send().await }).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
@@ -182,8 +182,12 @@ impl VertexBridge {
             );
         }
         if !stream || aisix_gateway::response_is_json(&resp) {
-            let json =
-                with_deadline(ctx.deadline, started, aisix_gateway::upstream_json(resp)).await?;
+            let json = with_deadline(
+                ctx.deadline,
+                Instant::now(),
+                aisix_gateway::upstream_json(resp),
+            )
+            .await?;
             return Ok(NativeMessages::Json(json));
         }
         let frames = aisix_gateway::upstream_sse_stream(resp)
@@ -208,7 +212,7 @@ impl VertexBridge {
         }
         let url =
             self.anthropic_url(ctx, &creds, "count-tokens", "vertex/anthropic-count-tokens")?;
-        let access_token = creds.resolve_access_token(&self.token_minter).await?;
+        let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         // Only the betas the body needs: an unknown one is a 400.
         headers.remove("anthropic-beta");
@@ -218,7 +222,7 @@ impl VertexBridge {
         }
         let bytes = outbound_bytes(&body)?;
         let client = self.client_for(ctx);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
         with_deadline(ctx.deadline, started, async {
             let resp = url
                 .post_on(&client)

@@ -142,6 +142,7 @@ impl ResponsesChatBridge {
             aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;
         drop(body);
 
+        let token_started = Instant::now();
         let (url, auth) = if self.azure {
             let url = aisix_provider_azure_openai::endpoint_url(
                 &ctx.provider_key_id,
@@ -149,17 +150,21 @@ impl ResponsesChatBridge {
                 model,
                 aisix_provider_azure_openai::AzureOperation::Responses,
             )?;
-            let credential = aisix_provider_azure_openai::resolve_credential(&pk.api_key).await?;
+            let credential =
+                aisix_provider_azure_openai::resolve_credential(&pk.api_key, ctx.deadline).await?;
             (url, aisix_provider_azure_openai::auth_header(&credential)?)
         } else {
             openai_route(ctx, "proxy/responses", "/responses")?
         };
+        let deadline = ctx
+            .deadline
+            .map(|d| d.saturating_sub(token_started.elapsed()));
         let headers = request_headers(ctx, auth, streaming)?;
 
         let client = crate::http_client::client_for(pk.upstream_connection().as_ref());
         let mut request = url.post_on(&client).headers(headers).body(bytes);
         if !streaming {
-            if let Some(deadline) = ctx.deadline {
+            if let Some(deadline) = deadline {
                 request = request.timeout(deadline);
             }
         }
@@ -170,7 +175,9 @@ impl ResponsesChatBridge {
         )
         .await?;
         let connect = if streaming { ctx.deadline } else { None };
-        let resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
+        let resp =
+            crate::stream_timeout::send_prepared(prepared, connect.and(deadline), Instant::now())
+                .await?;
         if resp.status().is_success() {
             return Ok((resp, legacy));
         }

@@ -55,6 +55,7 @@
 use std::sync::Arc;
 
 use aisix_gateway::bridge::TokenIssuer;
+use aisix_gateway::token_cache::MINT_TIMEOUT;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use serde::Deserialize;
 
@@ -267,11 +268,17 @@ impl TokenMinter {
                     &token_file,
                     &authority,
                 ]);
-                self.cached(
-                    key,
-                    self.mint_workload_identity(&tenant_id, &client_id, &token_file, &authority),
-                )
-                .await
+                let mint = || {
+                    let minter = self.clone();
+                    let (tenant_id, client_id) = (tenant_id.clone(), client_id.clone());
+                    let (token_file, authority) = (token_file.clone(), authority.clone());
+                    async move {
+                        minter
+                            .mint_workload_identity(&tenant_id, &client_id, &token_file, &authority)
+                            .await
+                    }
+                };
+                self.cache.get(key, MINT_TIMEOUT, mint).await
             }
             Source::ManagedIdentity {
                 client_id,
@@ -282,11 +289,16 @@ impl TokenMinter {
                     client_id.as_deref().unwrap_or(""),
                     &endpoint,
                 ]);
-                self.cached(
-                    key,
-                    self.mint_managed_identity(client_id.as_deref(), &endpoint),
-                )
-                .await
+                let mint = || {
+                    let minter = self.clone();
+                    let (client_id, endpoint) = (client_id.clone(), endpoint.clone());
+                    async move {
+                        minter
+                            .mint_managed_identity(client_id.as_deref(), &endpoint)
+                            .await
+                    }
+                };
+                self.cache.get(key, MINT_TIMEOUT, mint).await
             }
             Source::AppServiceIdentity {
                 client_id,
@@ -299,11 +311,17 @@ impl TokenMinter {
                     &endpoint,
                     &secret,
                 ]);
-                self.cached(
-                    key,
-                    self.mint_app_service_identity(client_id.as_deref(), &endpoint, &secret),
-                )
-                .await
+                let mint = || {
+                    let minter = self.clone();
+                    let (client_id, endpoint) = (client_id.clone(), endpoint.clone());
+                    let secret = secret.clone();
+                    async move {
+                        minter
+                            .mint_app_service_identity(client_id.as_deref(), &endpoint, &secret)
+                            .await
+                    }
+                };
+                self.cache.get(key, MINT_TIMEOUT, mint).await
             }
             Source::ServiceFabricIdentity {
                 client_id,
@@ -325,11 +343,17 @@ impl TokenMinter {
                     &secret,
                     &thumbprint,
                 ]);
-                self.cached(
-                    key,
-                    self.mint_service_fabric_identity(&endpoint, &secret, &thumbprint),
-                )
-                .await
+                let mint = || {
+                    let minter = self.clone();
+                    let (endpoint, secret) = (endpoint.clone(), secret.clone());
+                    let thumbprint = thumbprint.clone();
+                    async move {
+                        minter
+                            .mint_service_fabric_identity(&endpoint, &secret, &thumbprint)
+                            .await
+                    }
+                };
+                self.cache.get(key, MINT_TIMEOUT, mint).await
             }
             Source::IncompleteIdentityEndpoint => Err(BridgeError::InvalidUpstreamCredentials(
                 "azure default_chain: no managed identity is available: IDENTITY_ENDPOINT is set \
@@ -345,8 +369,16 @@ impl TokenMinter {
                     client_id.as_deref().unwrap_or(""),
                     &endpoint,
                 ]);
-                self.cached(key, self.mint_arc_identity(client_id.as_deref(), &endpoint))
-                    .await
+                let mint = || {
+                    let minter = self.clone();
+                    let (client_id, endpoint) = (client_id.clone(), endpoint.clone());
+                    async move {
+                        minter
+                            .mint_arc_identity(client_id.as_deref(), &endpoint)
+                            .await
+                    }
+                };
+                self.cache.get(key, MINT_TIMEOUT, mint).await
             }
         }
     }

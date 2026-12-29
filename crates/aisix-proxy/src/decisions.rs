@@ -507,6 +507,7 @@ async fn dispatch(
                     || upstream_url(upstream, pk),
                 )?;
 
+                let token_started = Instant::now();
                 let mut headers = axum::http::HeaderMap::new();
                 let invalid = |what: &str, e: axum::http::header::InvalidHeaderValue| {
                     ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
@@ -514,28 +515,30 @@ async fn dispatch(
                     )))
                 };
                 let (auth_name, auth_value) = match upstream {
-                    Upstream::Foundry => {
-                        match aisix_provider_azure_openai::resolve_credential(&api_key)
-                            .await
-                            .map_err(ProxyError::Bridge)?
-                        {
-                            aisix_provider_azure_openai::AzureCredential::ApiKey(key) => (
-                                axum::http::HeaderName::from_static("api-key"),
-                                HeaderValue::from_str(&key).map_err(|e| invalid("api key", e))?,
-                            ),
-                            aisix_provider_azure_openai::AzureCredential::Bearer(token) => (
-                                axum::http::header::AUTHORIZATION,
-                                HeaderValue::from_str(&format!("Bearer {token}"))
-                                    .map_err(|e| invalid("access token", e))?,
-                            ),
-                        }
-                    }
+                    Upstream::Foundry => match aisix_provider_azure_openai::resolve_credential(
+                        &api_key,
+                        timeouts.request,
+                    )
+                    .await
+                    .map_err(ProxyError::Bridge)?
+                    {
+                        aisix_provider_azure_openai::AzureCredential::ApiKey(key) => (
+                            axum::http::HeaderName::from_static("api-key"),
+                            HeaderValue::from_str(&key).map_err(|e| invalid("api key", e))?,
+                        ),
+                        aisix_provider_azure_openai::AzureCredential::Bearer(token) => (
+                            axum::http::header::AUTHORIZATION,
+                            HeaderValue::from_str(&format!("Bearer {token}"))
+                                .map_err(|e| invalid("access token", e))?,
+                        ),
+                    },
                     _ => (
                         axum::http::header::AUTHORIZATION,
                         HeaderValue::from_str(&format!("Bearer {api_key}"))
                             .map_err(|e| invalid("api key", e))?,
                     ),
                 };
+                let token_wait = token_started.elapsed();
                 headers.insert(auth_name.clone(), auth_value);
                 headers.insert(
                     axum::http::header::CONTENT_TYPE,
@@ -638,7 +641,7 @@ async fn dispatch(
                 let cooldown_cfg = model.cooldown.as_ref();
                 let mut req = url.post_on(&http).headers(headers).body(outbound);
                 if let Some(d) = request_timeout {
-                    req = req.timeout(d);
+                    req = req.timeout(d.saturating_sub(token_wait));
                 }
                 let send_started = Instant::now();
                 let upstream_resp = req.send().await.map_err(|e| {

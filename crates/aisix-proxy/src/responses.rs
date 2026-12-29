@@ -1374,11 +1374,16 @@ async fn responses_to_target(
     };
 
     let azure = crate::dispatch::is_azure_key(&pk_entry.value);
-    let (url, (auth_name, auth_hv)) = if azure {
+    let (url, (auth_name, auth_hv), token_wait) = if azure {
         crate::dispatch::azure_upstream(
             &pk_entry,
             &upstream_model,
             aisix_provider_azure_openai::AzureOperation::Responses,
+            if is_stream {
+                timeouts.stream
+            } else {
+                timeouts.request
+            },
         )
         .await
         .map_err(|e| {
@@ -1414,7 +1419,11 @@ async fn responses_to_target(
                 "api key contains invalid header chars: {e}"
             )))
         })?;
-        (url, (axum::http::header::AUTHORIZATION, auth_hv))
+        (
+            url,
+            (axum::http::header::AUTHORIZATION, auth_hv),
+            Duration::ZERO,
+        )
     };
 
     // Build headers explicitly so the PK's `request.default_headers` and
@@ -1457,7 +1466,7 @@ async fn responses_to_target(
     // read timeout instead.
     if !is_stream {
         if let Some(d) = timeouts.request {
-            req = req.timeout(d);
+            req = req.timeout(d.saturating_sub(token_wait));
         }
     }
     let send_started = Instant::now();
@@ -1477,18 +1486,16 @@ async fn responses_to_target(
         &upstream_model,
     )
     .await?;
-    let upstream_resp =
-        crate::stream_timeout::send_prepared(outbound, connect_deadline, send_started)
-            .await
-            .map_err(|be| {
-                crate::cooldown::note_failure(
-                    &state.runtime_status,
-                    model_id,
-                    model.cooldown.as_ref(),
-                    be,
-                )
-            })
-            .map_err(ProxyError::Bridge)?;
+    let upstream_resp = crate::stream_timeout::send_prepared(
+        outbound,
+        connect_deadline.map(|d| d.saturating_sub(token_wait)),
+        send_started,
+    )
+    .await
+    .map_err(|be| {
+        crate::cooldown::note_failure(&state.runtime_status, model_id, model.cooldown.as_ref(), be)
+    })
+    .map_err(ProxyError::Bridge)?;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
     let captured_prompt = content_cap.map(|_| serde_json::to_string(body).unwrap_or_default());

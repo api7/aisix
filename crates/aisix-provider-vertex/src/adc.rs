@@ -43,6 +43,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use aisix_gateway::bridge::TokenIssuer;
+use aisix_gateway::token_cache::MINT_TIMEOUT;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use serde::Deserialize;
 
@@ -109,7 +110,7 @@ struct ImpersonatedServiceAccount {
 /// The bound on a mint from a credential file: one naming an executable
 /// source may run it for up to its own `timeout_millis` before the token
 /// exchange starts. Any other file's mint keeps the ordinary bound.
-const FILE_MINT_TIMEOUT: std::time::Duration = crate::token_mint::MINT_TIMEOUT.saturating_add(
+const FILE_MINT_TIMEOUT: std::time::Duration = MINT_TIMEOUT.saturating_add(
     std::time::Duration::from_millis(*crate::adc_external::EXECUTABLE_TIMEOUT_RANGE_MS.end()),
 );
 
@@ -130,7 +131,11 @@ impl TokenMinter {
         match file {
             Some(path) => {
                 let key = credential_fingerprint(&["adc_file", &path]);
-                self.cached_within(key, FILE_MINT_TIMEOUT, self.mint_from_file(&path))
+                self.cache
+                    .get(key, FILE_MINT_TIMEOUT, || {
+                        let (minter, path) = (self.clone(), path.clone());
+                        async move { minter.mint_from_file(&path).await }
+                    })
                     .await
             }
             None => {
@@ -138,7 +143,11 @@ impl TokenMinter {
                     .or_else(|| (self.env)("GCE_METADATA_ROOT"))
                     .unwrap_or_else(|| DEFAULT_METADATA_HOST.to_string());
                 let key = credential_fingerprint(&["metadata_server", &host]);
-                self.cached(key, self.mint_from_metadata_server(&host))
+                self.cache
+                    .get(key, MINT_TIMEOUT, || {
+                        let (minter, host) = (self.clone(), host.clone());
+                        async move { minter.mint_from_metadata_server(&host).await }
+                    })
                     .await
             }
         }
@@ -170,8 +179,7 @@ impl TokenMinter {
         if runs_an_executable(&value) {
             self.mint_credential(value).await
         } else {
-            crate::token_mint::within(crate::token_mint::MINT_TIMEOUT, self.mint_credential(value))
-                .await
+            aisix_gateway::token_cache::within(MINT_TIMEOUT, self.mint_credential(value)).await
         }
     }
 
@@ -538,7 +546,7 @@ pub(crate) mod tests {
             assert!(err.contains("did not finish within 30s"), "{name}: {err}");
             assert_eq!(
                 started.elapsed().as_secs(),
-                crate::token_mint::MINT_TIMEOUT.as_secs(),
+                MINT_TIMEOUT.as_secs(),
                 "{name}"
             );
         }
