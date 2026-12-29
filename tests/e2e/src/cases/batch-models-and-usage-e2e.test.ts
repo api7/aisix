@@ -529,6 +529,24 @@ describe("batch input models, output usage and file downloads", () => {
     expect(seen).toEqual({ "org-listed": undefined, "org-retrieved": "observer" });
   });
 
+  test("every finished batch one list observes is billed, however many there are", async (ctx) => {
+    if (!etcdReachable || !otlp) return ctx.skip();
+    const names = Array.from({ length: 12 }, (_, i) => `many-${String(i).padStart(2, "0")}`);
+    const held: Array<() => void> = [];
+    for (const name of names) {
+      await createRan("bm-first", name);
+      upstream!.downloads.set(`file-out-${name}`, (res) => {
+        held.push(() => res.end(upstream!.files.get(`file-out-${name}`)));
+      });
+    }
+    await observe("/v1/batches?model=bm-first&limit=100");
+    await expect.poll(() => held.length, { timeout: 15_000 }).toBe(8);
+    held.splice(0).forEach((finish) => finish());
+    await expect.poll(() => held.length, { timeout: 15_000 }).toBe(4);
+    held.splice(0).forEach((finish) => finish());
+    await expect.poll(() => billedModels("many-"), { timeout: 15_000 }).toEqual(names);
+  });
+
   test("a file download is relayed as it arrives", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     let finish = () => {};

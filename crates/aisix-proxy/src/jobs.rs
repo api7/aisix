@@ -2877,8 +2877,8 @@ fn batch_attribution_request_id(raw_batch_id: &str, idx: usize, multi: bool) -> 
 /// Batch output downloads in flight at once, process-wide.
 const MAX_CONCURRENT_ATTRIBUTIONS: usize = 8;
 
-static ATTRIBUTION_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ATTRIBUTIONS)));
+static ATTRIBUTION_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_ATTRIBUTIONS);
 
 /// The Model and credential a batch's usage is attributed and downloaded
 /// through.
@@ -3012,17 +3012,8 @@ fn maybe_attribute_batch(
         tracing::warn!(batch_id = %raw_batch_id, "batch output_file_id failed charset guard; skipping attribution");
         return;
     }
-    if state.billed_batches.contains(raw_batch_id) {
-        return; // already attributed by this process
-    }
-    // Each download reads a whole output file; past the bound the batch is
-    // left unclaimed, so a later retrieve or list settles it.
-    let Ok(slot) = Arc::clone(&ATTRIBUTION_SLOTS).try_acquire_owned() else {
-        tracing::debug!(batch_id = %raw_batch_id, "batch attribution deferred: downloads at capacity");
-        return;
-    };
     if !state.billed_batches.insert(raw_batch_id.to_string()) {
-        return;
+        return; // already attributed, or about to be, by this process
     }
 
     let state = state.clone();
@@ -3040,7 +3031,9 @@ fn maybe_attribute_batch(
 
     let livez = Arc::clone(&state.livez);
     livez.spawn_background(async move {
-        let _slot = slot;
+        // Each download reads a whole output file. Waited for here: nobody may
+        // ask about this batch again.
+        let _slot = ATTRIBUTION_SLOTS.acquire().await;
         if let Err(e) = attribute_batch_usage(
             &state,
             &resource_tags,
