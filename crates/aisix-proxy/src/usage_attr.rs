@@ -1504,6 +1504,9 @@ pub(crate) fn emit_usage(
     } else {
         None
     };
+    if is_failure_row(&event) && event.prompt_tokens == 0 {
+        event.prompt_tokens = response.billed_prompt_tokens;
+    }
     if response.caller_credential {
         event.provider_key_id.clear();
     }

@@ -374,6 +374,7 @@ fn take_window_release(
     if let Some(part) = split {
         let rest = &mut pending[0];
         let mut front = ChatChunk {
+            provider_fields: Default::default(),
             id: rest.id.clone(),
             model: rest.model.clone(),
             choice_index: rest.choice_index,
@@ -768,6 +769,7 @@ mod tests {
 
     fn chunk(delta: serde_json::Value) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             id: String::new(),
             model: String::new(),
             choice_index: 0,

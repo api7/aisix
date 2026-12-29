@@ -609,6 +609,7 @@ mod tests {
         // outage must still block the OUTPUT hook.
         let g = build(&server.uri(), true);
         let resp = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),

@@ -38,6 +38,9 @@ const FAILURES: Record<string, { status: number; type: string }> = {
  * the call is never signed, so ApplyGuardrail is never reached. */
 const DENIED_ROLE_GUARDRAIL = "deniedrole01";
 
+/** A guardrail whose access key id no HTTP header can carry. */
+const UNSENDABLE_KEY_GUARDRAIL = "unsendable01";
+
 async function startDenyingSts(): Promise<{ url: string; server: Server; calls: () => number }> {
   let calls = 0;
   const server = createServer((req, res) => {
@@ -119,7 +122,7 @@ describe("Bedrock guardrail failure tags", () => {
       api_base: `${upstream.baseUrl}/v1`,
     });
     const models: string[] = [];
-    for (const id of [...Object.keys(FAILURES), DENIED_ROLE_GUARDRAIL]) {
+    for (const id of [...Object.keys(FAILURES), DENIED_ROLE_GUARDRAIL, UNSENDABLE_KEY_GUARDRAIL]) {
       const model = await seed.createModel({
         display_name: `bft-${id}`,
         provider: "openai",
@@ -138,7 +141,7 @@ describe("Bedrock guardrail failure tags", () => {
           region: "us-east-1",
           aws_credentials: {
             kind: "static",
-            access_key_id: "AKIDFAILURETAG000001",
+            access_key_id: id === UNSENDABLE_KEY_GUARDRAIL ? "AKIDFAILURE\nTAG" : "AKIDFAILURETAG000001",
             secret_access_key: "s",
             ...(id === DENIED_ROLE_GUARDRAIL ? { role_arn: "arn:aws:iam::111122223333:role/Denied" } : {}),
           },
@@ -198,6 +201,12 @@ describe("Bedrock guardrail failure tags", () => {
     const before = sts!.calls();
     const deltas = await bypassReasonOf(DENIED_ROLE_GUARDRAIL);
     expect(sts!.calls()).toBeGreaterThan(before);
+    expect(deltas).toEqual({ bedrock_config_error: 1, bedrock_5xx: 0 });
+  });
+
+  test("an access key id no header can carry fails open as bedrock_config_error", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const deltas = await bypassReasonOf(UNSENDABLE_KEY_GUARDRAIL);
     expect(deltas).toEqual({ bedrock_config_error: 1, bedrock_5xx: 0 });
   });
 });

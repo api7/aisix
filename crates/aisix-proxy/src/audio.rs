@@ -1831,6 +1831,7 @@ impl TranscriptWindow {
         let mut bypass = String::new();
         let model = self.model.clone();
         let synth = move |text: String| ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),
@@ -1906,6 +1907,7 @@ impl TranscriptWindow {
         let rest = {
             let model = self.model.clone();
             let synth = move |text: String| ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),
@@ -2402,13 +2404,18 @@ async fn multipart_dispatch(
                 let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
 
                 let azure = crate::dispatch::is_azure_key(&pk_entry.value);
-                let (url, auth) = if azure {
+                let (url, auth, token_wait) = if azure {
                     let operation = if upstream_path == "/audio/translations" {
                         aisix_provider_azure_openai::AzureOperation::AudioTranslations
                     } else {
                         aisix_provider_azure_openai::AzureOperation::AudioTranscriptions
                     };
-                    crate::dispatch::azure_upstream(&pk_entry, &upstream_model, operation)
+                    let deadline = if stream_requested {
+                        timeouts.stream
+                    } else {
+                        timeouts.request
+                    };
+                    crate::dispatch::azure_upstream(&pk_entry, &upstream_model, operation, deadline)
                         .await
                         .map_err(|e| {
                             ProxyError::Bridge(crate::cooldown::note_failure(
@@ -2450,7 +2457,7 @@ async fn multipart_dispatch(
                                 "api key contains invalid header chars: {e}"
                             )))
                         })?;
-                    (url, (header::AUTHORIZATION, auth_hv))
+                    (url, (header::AUTHORIZATION, auth_hv), Duration::ZERO)
                 };
                 let provider_label = provider.to_ascii_lowercase();
 
@@ -2548,11 +2555,11 @@ async fn multipart_dispatch(
                     // buffer cap it is relayed from mid-stream.
                     if !stream_requested {
                         if let Some(d) = request_budget {
-                            req = req.timeout(d);
+                            req = req.timeout(d.saturating_sub(token_wait));
                         }
                     }
                     let connect_deadline = if stream_requested {
-                        stream_budget
+                        stream_budget.map(|d| d.saturating_sub(token_wait))
                     } else {
                         None
                     };
@@ -3011,6 +3018,7 @@ async fn multipart_dispatch(
         }
         if refusal.is_none() {
             let synth = ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),
@@ -3405,11 +3413,12 @@ async fn speech_dispatch(
             };
 
             let azure = crate::dispatch::is_azure_key(&pk_entry.value);
-            let (speech_url, auth) = if azure {
+            let (speech_url, auth, token_wait) = if azure {
                 crate::dispatch::azure_upstream(
                     &pk_entry,
                     &upstream_model,
                     aisix_provider_azure_openai::AzureOperation::AudioSpeech,
+                    timeouts.stream,
                 )
                 .await
                 .map_err(|e| {
@@ -3440,7 +3449,7 @@ async fn speech_dispatch(
                             "api key contains invalid header chars: {e}"
                         )))
                     })?;
-                (speech_url, (header::AUTHORIZATION, auth_hv))
+                (speech_url, (header::AUTHORIZATION, auth_hv), Duration::ZERO)
             };
             let mut headers = axum::http::HeaderMap::new();
             headers.insert(auth.0.clone(), auth.1);
@@ -3504,12 +3513,15 @@ async fn speech_dispatch(
                     // timeout as transport made the model's own timeout get
                     // retried, turning a 400ms budget into ~2s.
                     let send_started = Instant::now();
-                    let resp =
-                        crate::stream_timeout::send_with_deadline(req, stream_budget, send_started)
-                            .await
-                            .map_err(|be| {
-                                crate::cooldown::note_failure(tracker, model_id, cooldown_cfg, be)
-                            })?;
+                    let resp = crate::stream_timeout::send_with_deadline(
+                        req,
+                        stream_budget.map(|d| d.saturating_sub(token_wait)),
+                        send_started,
+                    )
+                    .await
+                    .map_err(|be| {
+                        crate::cooldown::note_failure(tracker, model_id, cooldown_cfg, be)
+                    })?;
 
                     let status = resp.status();
                     if !status.is_success() {

@@ -104,6 +104,8 @@ pub struct UpstreamResponseCapture {
     pub headers: BTreeMap<String, String>,
     /// See [`provider_request_id`].
     pub request_id: String,
+    /// See [`note_billed_prompt_tokens`].
+    pub billed_prompt_tokens: u32,
     body: Option<Arc<UpstreamBodyTap>>,
     pub sse: Option<Arc<SseHttpTap>>,
 }
@@ -114,6 +116,7 @@ impl UpstreamResponseCapture {
             && !self.caller_credential
             && self.headers.is_empty()
             && self.request_id.is_empty()
+            && self.billed_prompt_tokens == 0
             && self.body.is_none()
             && self.sse.is_none()
     }
@@ -374,6 +377,7 @@ impl ResponseHeaderTap {
             caller_credential: current.caller_credential,
             headers: capture_header_values(headers, &self.names),
             request_id: provider_request_id(headers),
+            billed_prompt_tokens: current.billed_prompt_tokens,
             body,
             sse: None,
         };
@@ -423,6 +427,18 @@ pub fn sync_scope<T>(tap: &Arc<ResponseHeaderTap>, f: impl FnOnce() -> T) -> T {
 /// attempt, as soon as the head is in hand — success or failure.
 pub fn note_upstream_response(headers: &http::HeaderMap) {
     let _ = TAP.try_with(|tap| tap.record(headers, None));
+}
+
+/// Record the prompt tokens the upstream charged in an attempt that made
+/// several calls and then failed: it has no answer to read them from, and is
+/// still accounted for them.
+pub fn note_billed_prompt_tokens(tokens: u32) {
+    let _ = TAP.try_with(|tap| tap.lock().billed_prompt_tokens = tokens);
+}
+
+pub fn billed_prompt_tokens() -> u32 {
+    TAP.try_with(|tap| tap.lock().billed_prompt_tokens)
+        .unwrap_or(0)
 }
 
 /// Record the source of the credential in the upstream's own auth slot.
