@@ -679,12 +679,13 @@ describe("Bedrock default chain on web identity (IRSA)", () => {
     writeFileSync(tokenFile, "header.payload.signature");
     bedrock = await listen(bedrockReply);
     sts = await startSts();
-    const env = awsEnv(sts.url);
-    delete env.AWS_ACCESS_KEY_ID;
-    delete env.AWS_SECRET_ACCESS_KEY;
     app = await spawnApp({
       extraEnv: {
-        ...env,
+        ...awsEnv(sts.url),
+        // Not even the ones this process has: they win over web identity.
+        AWS_ACCESS_KEY_ID: undefined,
+        AWS_SECRET_ACCESS_KEY: undefined,
+        AWS_SESSION_TOKEN: undefined,
         AWS_ROLE_ARN: `arn:aws:iam::${ACCOUNT}:role/WebRole`,
         AWS_WEB_IDENTITY_TOKEN_FILE: tokenFile,
       },
