@@ -9,7 +9,7 @@
 //! what it fetched until shortly before it expires.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use aws_config::default_provider::credentials::DefaultCredentialsChain;
@@ -20,6 +20,7 @@ use aws_credential_types::provider::{
     error::CredentialsError, future, ProvideCredentials, SharedCredentialsProvider,
 };
 use aws_credential_types::Credentials;
+use tracing::Instrument as _;
 
 /// Credentials are refreshed this long before they expire, so a request
 /// never signs with credentials that die while it is in flight.
@@ -152,11 +153,12 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
             if providers.len() >= MAX_PROVIDERS {
                 providers.clear();
             }
-            let provider = SharedCredentialsProvider::new(RefreshingCredentials {
-                spec: spec.clone(),
-                cached: tokio::sync::Mutex::new(None),
-                sdk_config: tokio::sync::OnceCell::new(),
-            });
+            let provider =
+                SharedCredentialsProvider::new(RefreshingCredentials(Arc::new(Refresher {
+                    spec: spec.clone(),
+                    cached: Arc::default(),
+                    sdk_config: tokio::sync::OnceCell::new(),
+                })));
             providers.insert(spec.clone(), provider.clone());
             AwsAuth::SigV4(provider)
         }
@@ -165,17 +167,21 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
 
 /// Fetches credentials for the default chain and for AssumeRole, and keeps
 /// them until [`EXPIRY_MARGIN`] before they expire.
-struct RefreshingCredentials {
+struct RefreshingCredentials(Arc<Refresher>);
+
+/// The last credentials fetched, and when.
+type Cached = Option<(Credentials, SystemTime)>;
+
+struct Refresher {
     spec: AwsAuthSpec,
-    /// The last credentials fetched, and when.
-    cached: tokio::sync::Mutex<Option<(Credentials, SystemTime)>>,
+    cached: Arc<tokio::sync::Mutex<Cached>>,
     sdk_config: tokio::sync::OnceCell<SdkConfig>,
 }
 
 impl std::fmt::Debug for RefreshingCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RefreshingCredentials")
-            .field("spec", &self.spec)
+            .field("spec", &self.0.spec)
             .finish()
     }
 }
@@ -185,13 +191,13 @@ impl ProvideCredentials for RefreshingCredentials {
     where
         Self: 'a,
     {
-        future::ProvideCredentials::new(self.credentials())
+        future::ProvideCredentials::new(self.0.credentials())
     }
 }
 
-impl RefreshingCredentials {
-    async fn credentials(&self) -> Result<Credentials, CredentialsError> {
-        let mut cached = self.cached.lock().await;
+impl Refresher {
+    async fn credentials(self: &Arc<Self>) -> Result<Credentials, CredentialsError> {
+        let cached = Arc::clone(&self.cached).lock_owned().await;
         let now = SystemTime::now();
         if let Some((c, fetched_at)) = cached.as_ref() {
             let fresh = match c.expiry() {
@@ -202,6 +208,20 @@ impl RefreshingCredentials {
                 return Ok(c.clone());
             }
         }
+        // On a task of its own, holding the lock: a caller whose deadline is
+        // shorter than the fetch stops waiting for it, and the fetch still
+        // completes and fills the cache for the next one.
+        let this = Arc::clone(self);
+        tokio::spawn(async move { this.refresh(cached).await }.in_current_span())
+            .await
+            .unwrap_or_else(|e| Err(CredentialsError::unhandled(e)))
+    }
+
+    async fn refresh(
+        &self,
+        mut cached: tokio::sync::OwnedMutexGuard<Cached>,
+    ) -> Result<Credentials, CredentialsError> {
+        let now = SystemTime::now();
         let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.fetch())
             .await
             .unwrap_or_else(|_| Err(CredentialsError::provider_timed_out(FETCH_TIMEOUT)));
