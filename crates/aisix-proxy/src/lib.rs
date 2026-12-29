@@ -1635,10 +1635,9 @@ async fn readyz(
     State(state): State<ProxyState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let config_block = state
-        .config_apply_age
-        .as_ref()
-        .and_then(|probe| crate::health::config_readiness_block(probe()));
+    let config_block = crate::health::config_readiness_block(
+        state.config_apply_age.as_ref().and_then(|probe| probe()),
+    );
     crate::health::readyz_response(&state.livez, config_block, params.contains_key("verbose"))
 }
 
@@ -2504,10 +2503,6 @@ mod tests {
     async fn readyz_503s_when_the_config_probe_reports_no_apply_yet() {
         // Pins the config_apply_age plumbing through the router: a wired
         // probe reporting "no apply yet" must gate readiness with a 503.
-        // Without this, dropping the probe wiring would leave readyz
-        // reporting `[+]config ok` unconditionally (the field-None path),
-        // byte-identical to wired-and-fresh — a silent downgrade of
-        // readiness to shutdown-only that no other test would notice.
         let hub = Arc::new(Hub::new());
         let snap = seed_snapshot("my-gpt4", &["my-gpt4"], "http://unused");
         let state = build_state(snap, hub).with_config_apply_age(Arc::new(|| None));
@@ -2524,6 +2519,58 @@ mod tests {
         let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains("[-]config failed: not ready"));
+    }
+
+    #[tokio::test]
+    async fn readyz_defaults_to_fail_closed_and_allows_always_fresh_opt_out() {
+        async fn get_readyz(state: ProxyState) -> (StatusCode, String) {
+            let req = Request::builder()
+                .method("GET")
+                .uri("/readyz?verbose")
+                .body(Body::empty())
+                .unwrap();
+            let resp = run(build_router(state), req).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1024).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        let metrics = Arc::new(aisix_obs::Metrics::new(false));
+        let states = [
+            build_state(AisixSnapshot::new(), Arc::new(Hub::new())),
+            ProxyState::with_components(
+                SnapshotHandle::new(AisixSnapshot::new()),
+                Arc::new(Hub::new()),
+                Arc::new(aisix_ratelimit::Limiter::new()),
+                metrics,
+                None,
+                &cfg(),
+                |dispatcher| {
+                    aisix_guardrails::LiveGuardrailIndex::new_with_sink(
+                        SnapshotHandle::new(AisixSnapshot::new()),
+                        None,
+                        None,
+                        dispatcher,
+                    )
+                },
+            ),
+        ];
+
+        for state in states {
+            let (status, body) = get_readyz(state.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(body.contains("[-]config failed: not ready"));
+
+            let fresh = state.with_config_always_fresh();
+            let (status, body) = get_readyz(fresh.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains("[+]config ok"));
+
+            fresh.livez.mark_shutting_down();
+            let (status, body) = get_readyz(fresh).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(body.contains("[-]shutdown failed: draining"));
+        }
     }
 
     #[tokio::test]

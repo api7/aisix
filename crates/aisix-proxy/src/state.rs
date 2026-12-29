@@ -332,10 +332,10 @@ pub struct ProxyStateInner {
     /// `proxy.expose_debug_headers`: whether the chat-family routes carry the
     /// `x-aisix-call-id` / `-served-by` / `-route` / `-cache*` headers.
     pub expose_debug_headers: bool,
-    /// Optional config-freshness probe for `GET /readyz`: returns the time
+    /// Config-freshness probe for `GET /readyz`: returns the time
     /// since the etcd watch last applied config (`None` = never applied).
-    /// Wired from the watch supervisor in aisix-server; `None` here means
-    /// no freshness signal, so readiness gates on shutdown only (#591).
+    /// Wired from the watch supervisor in aisix-server. Without a freshness
+    /// signal, readiness stays unavailable (#591, #803).
     pub config_apply_age: Option<Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>>,
     /// Batch ids whose completed output this process has already attributed
     /// (#720), kept for the life of the process and never pruned. It spares
@@ -489,7 +489,7 @@ impl ProxyState {
             managed: false,
             health: Arc::new(HealthTracker::new()),
             livez: Arc::new(LivezState::new()),
-            config_apply_age: None,
+            config_apply_age: Some(Arc::new(|| None)),
             runtime_status: Arc::new(ModelRuntimeStatusTracker::new()),
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
@@ -549,7 +549,7 @@ impl ProxyState {
             managed: false,
             health: Arc::new(HealthTracker::new()),
             livez: Arc::new(LivezState::new()),
-            config_apply_age: None,
+            config_apply_age: Some(Arc::new(|| None)),
             runtime_status: Arc::new(ModelRuntimeStatusTracker::new()),
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
@@ -624,7 +624,7 @@ impl ProxyState {
             managed: false,
             health: Arc::new(HealthTracker::with_flags(bookkeeping_flags)),
             livez: Arc::new(LivezState::new()),
-            config_apply_age: None,
+            config_apply_age: Some(Arc::new(|| None)),
             runtime_status,
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
@@ -723,6 +723,13 @@ impl ProxyState {
     ) -> Self {
         Arc::make_mut(&mut self.inner).config_apply_age = Some(probe);
         self
+    }
+
+    /// Report the config as always fresh for `GET /readyz`. For file mode
+    /// and for tests or callers that intentionally do not wire a
+    /// config-freshness probe. Shutdown still makes the instance unready.
+    pub fn with_config_always_fresh(self) -> Self {
+        self.with_config_apply_age(Arc::new(|| Some(std::time::Duration::ZERO)))
     }
 }
 
