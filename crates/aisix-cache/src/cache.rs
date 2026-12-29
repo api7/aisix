@@ -55,6 +55,17 @@ pub trait Cache: Send + Sync + 'static {
         self.put(key, value).await
     }
 
+    /// Whether this cache backend will admit `(key, value)` rather than
+    /// bypassing admission due to per-entry size limits.
+    fn accepts_entry(&self, _key: &str, _value: &ChatResponse) -> bool {
+        true
+    }
+
+    /// Remove any existing entry stored under `key`.
+    async fn invalidate(&self, _key: &str) -> Result<(), CacheError> {
+        Ok(())
+    }
+
     /// Entries held in this process, for an in-process store; `None` for
     /// a shared backend whose contents live elsewhere.
     fn local_entry_count(&self) -> Option<u64> {
