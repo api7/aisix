@@ -1353,8 +1353,14 @@ async fn poll_task(
     let state = gate.state;
     let request_reservation =
         crate::quota::enforce_credential_request(state, gate.snapshot, gate.auth).await?;
-    gate.budget.check_provider_key(&target.pk_id)?;
-    crate::jobs::require_safe_upstream_id(task_id)?;
+    if let Err(error) = gate
+        .budget
+        .check_provider_key(&target.pk_id)
+        .and_then(|()| crate::jobs::require_safe_upstream_id(task_id))
+    {
+        request_reservation.refund().await;
+        return Err(error);
+    }
     let url = target.provider.poll_url(&target.base_url, task_id);
     let timeout =
         crate::routing::effective_timeouts(&target.model_entry.value, None, state.default_timeouts)
@@ -1531,7 +1537,7 @@ async fn proxy_content(
         .and_then(|v| v.parse::<u64>().ok());
 
     let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
-    let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
+    let chunks = crate::stream_timeout::with_read_timeout_bytes(
         aisix_gateway::upstream_body_stream(resp),
         stream_budget,
         stalled.clone(),
@@ -1544,18 +1550,19 @@ async fn proxy_content(
             yield chunk;
         }
     };
-    // A stall breaks the body: a short video must not pass for a complete one.
     let model = target.display_name().to_string();
-    let body =
-        crate::audio::relay_bytes(chunks, stalled, expected_len, true, None, move |outcome| {
-            if let Some(failure) = outcome.failure {
-                tracing::warn!(
-                    model = %model,
-                    error = %failure.error_message,
-                    "video download ended early",
-                );
-            }
-        });
+    let model_id = target.model_entry.id.clone();
+    let state_c = state.clone();
+    let body = crate::audio::relay_bytes(chunks, stalled, expected_len, None, move |outcome| {
+        if let Some(failure) = outcome.failure {
+            failure.count_against(&state_c, &model_id, started);
+            tracing::warn!(
+                model = %model,
+                error = %failure.error_message,
+                "video download ended early",
+            );
+        }
+    });
     let mut response = Response::new(axum::body::Body::from_stream(body));
     *response.status_mut() = status;
     *response.headers_mut() = relayed;

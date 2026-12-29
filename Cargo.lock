@@ -181,7 +181,6 @@ dependencies = [
  "aws-lc-rs",
  "aws-sdk-sts",
  "aws-sigv4",
- "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.22.1",
@@ -278,6 +277,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -287,9 +287,10 @@ dependencies = [
  "aisix-core",
  "aisix-gateway",
  "aliyun-log-sdk-protobuf",
- "aliyun-log-sdk-sign",
  "async-trait",
+ "aws-lc-rs",
  "backtrace",
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "crossbeam-queue",
@@ -300,6 +301,7 @@ dependencies = [
  "http 1.4.0",
  "lz4_flex",
  "mappings",
+ "md5",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util",
@@ -542,6 +544,7 @@ dependencies = [
  "aisix-redis",
  "async-trait",
  "dashmap",
+ "futures",
  "parking_lot",
  "redis",
  "thiserror 1.0.69",
@@ -556,8 +559,12 @@ version = "0.0.0"
 dependencies = [
  "aisix-core",
  "arc-swap",
+ "rcgen",
  "redis",
+ "rustls",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -590,8 +597,10 @@ dependencies = [
  "clap",
  "config",
  "etcd-client",
+ "futures",
  "h2",
  "hostname",
+ "http-body 1.0.1",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -627,23 +636,6 @@ dependencies = [
  "getset",
  "prost-build",
  "quick-protobuf",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "aliyun-log-sdk-sign"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c7706f485ba7c668a0a4f2cb27417fa7bc41bd43c60743079b482c76325dc0b"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "chrono",
- "hmac-sha1",
- "http 1.4.0",
- "log",
- "md5",
- "string-builder",
  "thiserror 2.0.18",
 ]
 
@@ -1019,7 +1011,7 @@ dependencies = [
  "bytes",
  "form_urlencoded",
  "hex",
- "hmac 0.13.0",
+ "hmac",
  "http 0.2.12",
  "http 1.4.0",
  "percent-encoding",
@@ -1894,7 +1886,6 @@ checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
 dependencies = [
  "block-buffer 0.10.4",
  "crypto-common 0.1.7",
- "subtle",
 ]
 
 [[package]]
@@ -2362,30 +2353,11 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hmac"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
-dependencies = [
- "digest 0.10.7",
-]
-
-[[package]]
-name = "hmac"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.2",
-]
-
-[[package]]
-name = "hmac-sha1"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b05da5b9e5d4720bfb691eebb2b9d42da3570745da71eac8a1f5bb7e59aab88"
-dependencies = [
- "hmac 0.12.1",
- "sha1",
 ]
 
 [[package]]
@@ -4771,12 +4743,6 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
-
-[[package]]
-name = "string-builder"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bd10a070fb1f2796a288abec42695db4682a82b6f12ffacd60fb8d5ad3a4a12"
 
 [[package]]
 name = "strsim"

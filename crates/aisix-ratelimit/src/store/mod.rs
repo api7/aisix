@@ -223,6 +223,12 @@ pub trait RateStore: Send + Sync + 'static {
         self.release(key, member);
     }
 
+    /// Release the slot an [`Self::acquire`] may have taken for `member`
+    /// although its caller was dropped before the answer came. Only a store
+    /// that suspends between asking and answering needs it, and only for the
+    /// shared slot: nothing was counted in this process.
+    fn release_unanswered(&self, _key: &str, _member: &str) {}
+
     /// Post-stream token accounting: add `tokens` to tpm/tpd only (no
     /// concurrency change). Sync so it can run from the synchronous SSE
     /// completion callback; the Redis impl makes it fire-and-forget.

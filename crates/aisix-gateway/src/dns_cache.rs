@@ -27,7 +27,10 @@
 use std::{
     collections::HashMap,
     net::{SocketAddr, ToSocketAddrs},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -52,7 +55,36 @@ const FAILURE_TTL: Duration = Duration::from_secs(1);
 /// without bound.
 const MAX_NAMES: usize = 1024;
 
-type Answer = Result<Arc<Vec<SocketAddr>>, String>;
+type Answer = Result<Arc<Addresses>, String>;
+
+/// One name's addresses, in the resolver's order.
+#[derive(Debug)]
+struct Addresses {
+    addrs: Vec<SocketAddr>,
+    /// Connections that have asked for them.
+    asked: AtomicUsize,
+}
+
+impl Addresses {
+    /// The addresses for one connection. A client dials the first that
+    /// answers, so each connection starts one address further on; otherwise
+    /// every connection of the window goes to the same backend. Addresses only
+    /// trade places with others of their family, which keeps the resolver's
+    /// preference between IPv6 and IPv4.
+    fn for_connection(&self) -> Vec<SocketAddr> {
+        let turn = self.asked.fetch_add(1, Ordering::Relaxed);
+        let mut out = self.addrs.clone();
+        for v4 in [true, false] {
+            let places: Vec<usize> = (0..out.len())
+                .filter(|&i| self.addrs[i].is_ipv4() == v4)
+                .collect();
+            for (i, &place) in places.iter().enumerate() {
+                out[place] = self.addrs[places[(i + turn) % places.len()]];
+            }
+        }
+        out
+    }
+}
 
 enum Entry {
     /// A lookup is running. Every later caller for this name waits for
@@ -81,9 +113,14 @@ enum Claim {
 }
 
 impl DnsCache {
-    /// The addresses for `host`, resolved at most once per name per
-    /// window however many callers ask at once.
-    pub async fn lookup(&self, host: &str) -> Result<Arc<Vec<SocketAddr>>, String> {
+    /// The addresses a new connection to `host` should try, in order.
+    pub async fn addresses(&self, host: &str) -> Result<Vec<SocketAddr>, String> {
+        Ok(self.lookup(host).await?.for_connection())
+    }
+
+    /// The answer for `host`, resolved at most once per name per window
+    /// however many callers ask at once.
+    async fn lookup(&self, host: &str) -> Answer {
         let mut waiting = match self.claim(host) {
             Claim::Ready(answer) => return answer,
             Claim::Wait(waiting) => waiting,
@@ -184,7 +221,10 @@ async fn resolve(host: String) -> Answer {
     })
     .await
     {
-        Ok(Ok(addrs)) => Ok(Arc::new(addrs)),
+        Ok(Ok(addrs)) => Ok(Arc::new(Addresses {
+            addrs,
+            asked: AtomicUsize::new(0),
+        })),
         Ok(Err(error)) => Err(error),
         Err(error) => Err(error.to_string()),
     }
@@ -199,10 +239,9 @@ impl std::fmt::Debug for DnsCache {
 impl Resolve for DnsCache {
     fn resolve(&self, name: Name) -> Resolving {
         let cache = self.clone();
-        Box::pin(async move {
-            let addrs = cache.lookup(name.as_str()).await?;
-            Ok(Box::new(addrs.iter().copied().collect::<Vec<_>>().into_iter()) as Addrs)
-        })
+        Box::pin(
+            async move { Ok(Box::new(cache.addresses(name.as_str()).await?.into_iter()) as Addrs) },
+        )
     }
 }
 
@@ -239,12 +278,34 @@ mod tests {
             answers.push(caller.await.unwrap());
         }
         let first = &answers[0];
-        assert!(!first.is_empty(), "localhost has addresses");
+        assert!(!first.addrs.is_empty(), "localhost has addresses");
         assert!(
             answers.iter().all(|answer| Arc::ptr_eq(answer, first)),
             "every caller in the burst must share the one answer",
         );
         assert_eq!(cache.remembered(), 1);
+    }
+
+    #[test]
+    fn connections_start_at_each_address_of_a_family_in_turn() {
+        let parse = |addrs: &[&str]| -> Vec<SocketAddr> {
+            addrs
+                .iter()
+                .map(|a| SocketAddr::new(a.parse().unwrap(), 0))
+                .collect()
+        };
+        let answer = Addresses {
+            addrs: parse(&["::1", "::2", "10.0.0.1", "10.0.0.2", "10.0.0.3"]),
+            asked: AtomicUsize::new(0),
+        };
+        for expected in [
+            ["::1", "::2", "10.0.0.1", "10.0.0.2", "10.0.0.3"],
+            ["::2", "::1", "10.0.0.2", "10.0.0.3", "10.0.0.1"],
+            ["::1", "::2", "10.0.0.3", "10.0.0.1", "10.0.0.2"],
+            ["::2", "::1", "10.0.0.1", "10.0.0.2", "10.0.0.3"],
+        ] {
+            assert_eq!(answer.for_connection(), parse(&expected));
+        }
     }
 
     #[tokio::test]
@@ -272,7 +333,10 @@ mod tests {
             !Arc::ptr_eq(&first, &third),
             "an expired answer must be resolved again",
         );
-        assert_eq!(*first, *third, "and localhost still has the same addresses");
+        assert_eq!(
+            first.addrs, third.addrs,
+            "and localhost still has the same addresses"
+        );
     }
 
     /// A name that changes address must be picked up once the window
@@ -280,7 +344,10 @@ mod tests {
     #[tokio::test]
     async fn a_changed_address_is_picked_up_after_the_window() {
         let cache = DnsCache::default();
-        let stale: Arc<Vec<SocketAddr>> = Arc::new(vec!["203.0.113.1:0".parse().unwrap()]);
+        let stale = Arc::new(Addresses {
+            addrs: vec!["203.0.113.1:0".parse().unwrap()],
+            asked: AtomicUsize::new(0),
+        });
         {
             let mut names = cache.names.lock().unwrap();
             names.insert(
@@ -291,7 +358,7 @@ mod tests {
                 },
             );
         }
-        assert_eq!(*cache.lookup(HOST).await.unwrap(), *stale);
+        assert_eq!(cache.lookup(HOST).await.unwrap().addrs, stale.addrs);
         {
             let mut names = cache.names.lock().unwrap();
             let Some(Entry::Settled { until, .. }) = names.get_mut(HOST) else {
@@ -300,7 +367,10 @@ mod tests {
             *until = Instant::now() - Duration::from_secs(1);
         }
         let fresh = cache.lookup(HOST).await.unwrap();
-        assert_ne!(*fresh, *stale, "the window having passed, resolve again");
+        assert_ne!(
+            fresh.addrs, stale.addrs,
+            "the window having passed, resolve again"
+        );
     }
 
     #[tokio::test]

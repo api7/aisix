@@ -425,6 +425,15 @@ impl SseRecorder {
         }
     }
 
+    /// The gateway stops reading. After an answer that said it ended, whole
+    /// frames and all, that is the end of the stream: an adapter does not wait
+    /// for the connection to close behind `[DONE]`.
+    pub fn stop_reading(&mut self) {
+        let ended = self.pending_len == 0
+            && matches!(self.side.summary.terminal, Some("success" | "incomplete"));
+        self.finish(if ended { SseEnd::Eof } else { SseEnd::Dropped });
+    }
+
     pub fn finish(&mut self, end: SseEnd) {
         if self.finished {
             return;
@@ -459,7 +468,7 @@ impl SseRecorder {
     }
 
     pub fn into_side(mut self) -> SseSide {
-        self.finish(SseEnd::Dropped);
+        self.stop_reading();
         self.side
     }
 

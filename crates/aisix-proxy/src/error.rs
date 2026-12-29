@@ -342,11 +342,12 @@ pub enum ProxyError {
         router: String,
         reason: crate::semantic::DecisionFailure,
     },
-    /// Background health checks marked every eligible routing candidate
-    /// unhealthy and the routing model's `when_all_unavailable` policy is
-    /// `fail`. The caller receives 503 with a coarse Retry-After hint.
+    /// Every eligible routing candidate is cooling down or marked unhealthy
+    /// by background health checks, and the routing model's `when_all_unavailable` policy is
+    /// `fail`. The caller receives 503 with a Retry-After hint.
     #[error("all routing candidates are unavailable")]
     AllCandidatesUnavailable {
+        cooling_candidates: usize,
         unhealthy_candidates: usize,
         retry_after_secs: Option<u64>,
     },
@@ -405,6 +406,10 @@ pub enum ProxyError {
     /// when the inbound `Content-Length` exceeds the configured cap.
     #[error("request body exceeds {limit_bytes}-byte limit")]
     RequestTooLarge { limit_bytes: usize },
+    /// The client stopped sending the request body part-way for longer than
+    /// `downstream.request_body_stall_timeout_secs` (RFC 9110 §15.5.9).
+    #[error("no request body data arrived for {timeout_secs} seconds")]
+    RequestBodyStalled { timeout_secs: u64 },
     #[error(transparent)]
     RateLimit(#[from] RateLimitError),
     /// A policy-layer rate-limit rejection carrying the offending
@@ -566,6 +571,7 @@ impl ProxyError {
             ProxyError::BudgetExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::BudgetUnverified => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            ProxyError::RequestBodyStalled { .. } => StatusCode::REQUEST_TIMEOUT,
             ProxyError::RateLimit(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::PolicyRateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::Bridge(b) => {
@@ -621,6 +627,7 @@ impl ProxyError {
             ProxyError::InvalidRequest(_) => "invalid_request_error",
             ProxyError::WebSocketUpgradeRequired { .. } => "websocket_upgrade_required",
             ProxyError::RequestTooLarge { .. } => "invalid_request_error",
+            ProxyError::RequestBodyStalled { .. } => "invalid_request_error",
             ProxyError::ProviderUnavailable => "provider_unavailable",
             // A gateway-side dependency failed, like `JwksUnavailable`;
             // `error.code` carries the distinction.
@@ -1204,6 +1211,12 @@ impl ProxyError {
     /// and upstream-message logic so the two envelope
     /// renderers can't drift on those rules.
     pub fn into_anthropic_response(self) -> Response {
+        self.anthropic_response()
+    }
+
+    /// [`Self::into_anthropic_response`] for a caller that still records the
+    /// error.
+    pub(crate) fn anthropic_response(&self) -> Response {
         let status = self.status();
         let retry_after = self.retry_after_secs();
         let rate_limit_detail = self.rate_limit_detail();
@@ -1601,6 +1614,7 @@ mod tests {
     #[test]
     fn all_candidates_unavailable_is_503_with_optional_retry_after() {
         let with_hint = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
@@ -1609,6 +1623,7 @@ mod tests {
         assert_eq!(with_hint.retry_after_secs(), Some(42));
 
         let no_hint = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: None,
         };
@@ -1898,6 +1913,7 @@ mod tests {
     #[tokio::test]
     async fn anthropic_envelope_503_all_candidates_unavailable_maps_to_overloaded_error() {
         let err = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(7),
         };
@@ -1912,6 +1928,7 @@ mod tests {
         // The Anthropic envelope renderer must propagate it the same
         // way the OpenAI envelope renderer does.
         let err = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };

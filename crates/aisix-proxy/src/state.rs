@@ -431,6 +431,8 @@ pub struct ProxyStateInner {
     /// no-exporters case = empty snapshot table = no spawned tasks).
     pub otlp_fan_out: OtlpHttpFanOut,
     pub request_body_limit_bytes: usize,
+    /// `downstream.request_body_stall_timeout_secs`; `None` waits forever.
+    pub request_body_stall_timeout: Option<std::time::Duration>,
     /// Pre-parsed `proxy.real_ip` config for resolving the downstream
     /// client IP on each request (#492). Default = trust nothing → the
     /// logged source IP is the immediate TCP peer.
@@ -607,6 +609,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            request_body_stall_timeout: None,
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -667,6 +670,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            request_body_stall_timeout: None,
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -742,6 +746,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            request_body_stall_timeout: None,
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -820,6 +825,11 @@ impl ProxyState {
     /// Apply the startup `id_signing_key`.
     pub fn with_id_signing_key(mut self, secret: Option<aisix_core::models::HmacSecret>) -> Self {
         Arc::make_mut(&mut self.inner).id_signing_key = secret;
+        self
+    }
+
+    pub fn with_request_body_stall_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.request_body_stall_timeout = timeout;
         self
     }
 

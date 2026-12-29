@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { connect } from "node:net";
 import OpenAI, { APIError } from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -422,6 +423,28 @@ describe("body edges e2e: multi-turn, oversize body, empty messages", () => {
       (r) => r.path === "/v1/chat/completions",
     ).length;
     expect(upstreamChatHitsAfter).toBe(upstreamChatHitsBefore);
+  });
+
+  test("an oversize body announced with Expect: 100-continue is refused before it is sent", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const { hostname, port } = new URL(app.proxyUrl);
+    const answer = await new Promise<string>((resolve, reject) => {
+      let received = "";
+      const socket = connect(Number(port), hostname, () => {
+        socket.write(
+          `POST /v1/completions HTTP/1.1\r\nhost: gw\r\nauthorization: Bearer ${CALLER_PLAINTEXT}\r\n` +
+            `content-type: application/json\r\ncontent-length: ${11 * 1024 * 1024}\r\n` +
+            "expect: 100-continue\r\n\r\n",
+        );
+      });
+      socket.on("data", (chunk) => (received += chunk));
+      socket.on("close", () => resolve(received));
+      socket.on("error", reject);
+    });
+    expect(answer).toMatch(/^HTTP\/1\.1 413 /);
   });
 });
 

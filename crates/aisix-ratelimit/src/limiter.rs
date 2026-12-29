@@ -155,7 +155,15 @@ impl Limiter {
         limits: &RateLimit,
     ) -> Result<Reservation, RateLimitError> {
         let member = self.next_member();
-        let stamp = self.store.acquire(key, limits, &member).await?;
+        let mut pending = PendingAcquire {
+            store: limits.concurrency.is_some().then_some(&*self.store),
+            key,
+            member: &member,
+        };
+        let acquired = self.store.acquire(key, limits, &member).await;
+        pending.store = None;
+        drop(pending);
+        let stamp = acquired?;
         let has_concurrency_slot = limits.concurrency.is_some();
         // Keep this state from acquire onward. A slow upstream-header phase
         // can discover a missing Redis member before the response is known
@@ -205,6 +213,24 @@ impl Limiter {
     /// nothing meaningful to report. Read-only — affects no counters.
     pub async fn peek(&self, key: &str, limits: &RateLimit) -> Option<RateLimitStatus> {
         self.store.peek(key, limits).await
+    }
+}
+
+/// Gives back the concurrency slot of an acquire whose answer nobody waited
+/// for: the caller went away while a shared store was still replying, so the
+/// slot may have been taken with no [`Reservation`] to release it.
+struct PendingAcquire<'a> {
+    /// `None` once the acquire has answered.
+    store: Option<&'a dyn RateStore>,
+    key: &'a str,
+    member: &'a str,
+}
+
+impl Drop for PendingAcquire<'_> {
+    fn drop(&mut self) {
+        if let Some(store) = self.store {
+            store.release_unanswered(self.key, self.member);
+        }
     }
 }
 

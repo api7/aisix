@@ -2117,6 +2117,12 @@ pub struct EmbeddingRequest {
     /// (Cohere's `embedding_types`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_types: Option<serde_json::Value>,
+    /// Have the upstream refuse a text over its input limit instead of
+    /// embedding the front of it. Set by the gateway for its own calls;
+    /// honoured where the upstream truncates by default and takes a switch
+    /// (Vertex `autoTruncate`).
+    #[serde(skip)]
+    pub reject_truncation: bool,
     /// The caller's `input` when it is token ids (`[1, 2]` or
     /// `[[1, 2], [3]]`), verbatim; `input` is then empty. Only an
     /// OpenAI-wire upstream takes it; any other refuses the request.

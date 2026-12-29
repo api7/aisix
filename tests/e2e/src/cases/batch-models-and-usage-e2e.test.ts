@@ -19,6 +19,7 @@ import {
   EtcdClient,
   SeedClient,
   signedJobId,
+  AdminClient,
   spawnApp,
   waitConfigPropagation,
   type SpawnedApp,
@@ -156,7 +157,7 @@ describe("batch input models, output usage and file downloads", () => {
     const near = await pk("batch-near");
     const far = await pk("batch-far");
     const model = (display_name: string, model_name: string, provider_key_id: string) =>
-      seed.createModel({ display_name, provider: "openai", model_name, provider_key_id });
+      seed.createModel({ display_name, provider: "openai", model_name, provider_key_id, cooldown: { enabled: true } });
     await model("bm-first", "up-first", near);
     await model("bm-second", "up-second", near);
     await model("bm-hidden", "up-hidden", near);
@@ -615,12 +616,18 @@ describe("batch input models, output usage and file downloads", () => {
     abort.abort();
     await recorded(left).toEqual([[499, "client_disconnected"]]);
 
+    const status = async () =>
+      (await new AdminClient(app!.adminUrl, app!.adminKey, app!.metricsUrl).listModelStatuses())
+        .find((m) => m.display_name === "bm-first")?.status;
+    expect(await status()).not.toBe("cooldown");
+
     // One that breaks off fails the download: it must not pass for complete.
     upstream!.downloads.set("file-broken", (broken) => {
       broken.writeHead(200, { "content-type": "application/jsonl" });
       broken.write("part", () => broken.destroy());
     });
     await expect(get("file-broken").then((r) => r.text())).rejects.toThrow();
+    await expect.poll(status).toBe("cooldown");
 
     const gone = await get("file-gone");
     expect(gone.status).toBe(404);

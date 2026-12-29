@@ -76,6 +76,9 @@ pub(crate) struct AttemptRecord {
     /// and the initial/retry/fallback classification the next attempt is
     /// measured against.
     pub dispatched: bool,
+    /// The upstream's error names something wrong with the request, so it
+    /// says nothing about the target ([`is_request_error`]).
+    pub request_error: bool,
 }
 
 /// Per-attempt telemetry accumulated while serving one request. Direct
@@ -97,6 +100,8 @@ pub(crate) struct RoutingTelemetry {
     /// the same chokepoints the per-attempt metrics use, so a dispatch
     /// path cannot record an attempt without its span boundaries.
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
+    /// See [`Self::for_token_count`].
+    token_count: bool,
 }
 
 /// The target of an attempt about to be dispatched, as
@@ -126,6 +131,16 @@ impl RoutingTelemetry {
         }
     }
 
+    /// Telemetry of a token-counting request. Its attempts leave the
+    /// `least_latency` ranking alone: an upstream without a counting endpoint
+    /// answers 404 there and still serves completions.
+    pub fn for_token_count(requested_model: &str) -> Self {
+        Self {
+            token_count: true,
+            ..Self::for_request(requested_model)
+        }
+    }
+
     /// Attach the request's trace bundle so attempt boundaries land on it.
     pub fn with_trace(
         mut self,
@@ -146,12 +161,32 @@ impl RoutingTelemetry {
     /// functions existed on `Metrics` from the start and simply had no
     /// caller.
     pub fn record(&mut self, state: &crate::state::ProxyState, rec: AttemptRecord) {
+        // An output guardrail's refusal of the answer (`content_filter`, or a
+        // success with no class of its own) says nothing against the upstream
+        // that gave it.
+        let upstream_ok = if rec.success {
+            rec.error_class.is_empty()
+        } else {
+            rec.dispatched && rec.error_class == GUARDRAIL_BLOCK_CLASS
+        };
         if rec.dispatched {
-            Self::record_deployment(state, &rec.target_model_id, rec.status);
+            let status = if upstream_ok { 200 } else { rec.status };
+            Self::record_deployment(state, &rec.target_model_id, status);
+        }
+        // A failure inside an answer that was served counts through
+        // `StreamFailure::count_against`.
+        if !self.token_count
+            && !rec.success
+            && !rec.request_error
+            && is_target_failure(&rec.error_class, rec.status)
+        {
+            state
+                .runtime_status
+                .record_target_failure(&rec.target_model_id, rec.latency_ms);
         }
         if rec.kind == "fallback" {
             state.metrics.record_routing_fallback(
-                rec.success && rec.error_class.is_empty(),
+                upstream_ok,
                 &self.requested_model,
                 &rec.target_model,
             );
@@ -197,6 +232,7 @@ impl RoutingTelemetry {
                 error_message,
                 latency_ms: 0,
                 dispatched: false,
+                request_error: false,
             },
         );
     }
@@ -223,7 +259,14 @@ impl RoutingTelemetry {
     /// served entirely from `Drop`, and the guard can only name the target
     /// it was waiting on if the target was recorded BEFORE the dispatch it
     /// may never come back from.
-    pub fn begin_attempt(&mut self, target: AttemptTarget<'_>) -> (u32, &'static str) {
+    pub fn begin_attempt(
+        &mut self,
+        runtime_status: &crate::ModelRuntimeStatusTracker,
+        target: AttemptTarget<'_>,
+    ) -> (u32, &'static str) {
+        if !self.token_count {
+            runtime_status.claim_retry(target.model_id);
+        }
         let index = self.attempts.len() as u32;
         let kind = if self.attempts.is_empty() {
             "initial"
@@ -384,6 +427,23 @@ pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
     }
 }
 
+/// Whether an attempt's [`routing_error_class`] and status say the target
+/// itself failed, rather than the caller's request or a limit of the
+/// gateway's own.
+fn is_target_failure(error_class: &str, status: u16) -> bool {
+    match error_class {
+        "timeout" | "transport" | "stream_aborted" | "invalid_config" | "invalid_credentials" => {
+            true
+        }
+        "upstream_status" | "upstream_in_band" => {
+            matches!(status, 401 | 403 | 404 | 408 | 429 | 500..)
+        }
+        // 501 is a capability the target's adapter lacks.
+        "config" => status == 500,
+        _ => false,
+    }
+}
+
 /// Upper bound on the per-attempt `error_message` telemetry field.
 ///
 /// Sized as a backstop, not as the real limit: an `UpstreamStatus`
@@ -423,11 +483,14 @@ pub(crate) fn attempt_error_message(err: &BridgeError) -> String {
 /// produced had it arrived before the headers ([`BridgeError::http_status`]),
 /// and the error itself as its `error_class` / `error_message` — not the
 /// `200` the client's response line says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct StreamFailure {
     pub status: u16,
     pub error_class: &'static str,
     pub error_message: String,
+    /// The upstream's error; `None` when the gateway or the caller ended the
+    /// stream.
+    pub cause: Option<Box<BridgeError>>,
 }
 
 impl StreamFailure {
@@ -436,6 +499,44 @@ impl StreamFailure {
             status: err.http_status(),
             error_class: routing_error_class(err),
             error_message: attempt_error_message(err),
+            cause: Some(Box::new(err.clone())),
+        }
+    }
+
+    /// Count this failure against the target that answered, as the same error
+    /// counts before the response head: it starts a cooldown where the
+    /// target's settings say so, and ranks the target last under
+    /// `least_latency`. Call it once, when the answer ends. Not counted: an
+    /// error that names something wrong with the request. A failure after the
+    /// complete answer is never recorded as one ([`crate::answer_finish`]),
+    /// so it does not get here.
+    pub fn count_against(
+        &self,
+        state: &crate::state::ProxyState,
+        model_id: &str,
+        attempt_started: Instant,
+    ) {
+        let Some(cause) = self
+            .cause
+            .as_deref()
+            .filter(|cause| !names_a_request_error(cause))
+        else {
+            return;
+        };
+        // The stream can outlive the configuration it started on.
+        let cooldown = state
+            .snapshot
+            .load()
+            .models
+            .get_by_id(model_id)
+            .and_then(|m| crate::cooldown::decide_cooldown(cause, m.value.cooldown.as_ref()));
+        if let Some((ttl, reason)) = cooldown {
+            state.runtime_status.mark_cooldown(model_id, ttl, reason);
+        }
+        if is_target_failure(self.error_class, self.status) {
+            state
+                .runtime_status
+                .record_target_failure(model_id, ms_since(attempt_started));
         }
     }
 
@@ -452,6 +553,68 @@ impl StreamFailure {
         attempt.error_class = self.error_class.to_string();
         attempt.error_message = self.error_message.clone();
     }
+}
+
+/// Count a stream that broke off while the gateway held it back, as the live
+/// relay counts the same break. The error itself is that of any answer read
+/// whole that could not be read, which counts against no target.
+pub(crate) fn count_held_stream_cut(
+    err: &BridgeError,
+    state: &crate::state::ProxyState,
+    model_id: &str,
+    attempt_started: Instant,
+) {
+    if matches!(err, BridgeError::UpstreamBodyUnread { .. }) {
+        StreamFailure::from_bridge(&BridgeError::StreamAborted).count_against(
+            state,
+            model_id,
+            attempt_started,
+        );
+    }
+}
+
+/// Whether an in-band error without a status names, in OpenAI's vocabulary,
+/// something wrong with the request, which any target would answer the same
+/// way: the Responses API accepts a request first and reports these inside the
+/// stream.
+/// <https://platform.openai.com/docs/api-reference/responses/object>
+pub(crate) fn names_a_request_error(err: &BridgeError) -> bool {
+    let BridgeError::UpstreamInBand {
+        status: None,
+        parsed: Some(view),
+        ..
+    } = err
+    else {
+        return false;
+    };
+    view.kind.as_deref() == Some("invalid_request_error")
+        || matches!(
+            view.code.as_deref(),
+            Some(
+                "context_length_exceeded"
+                    | "invalid_prompt"
+                    | "cyber_policy"
+                    | "invalid_image"
+                    | "invalid_image_format"
+                    | "invalid_base64_image"
+                    | "invalid_image_url"
+                    | "invalid_image_mode"
+                    | "image_too_large"
+                    | "image_too_small"
+                    | "image_parse_error"
+                    | "image_content_policy_violation"
+                    | "image_file_too_large"
+                    | "image_file_not_found"
+                    | "unsupported_image_media_type"
+                    | "empty_image_file"
+                    | "failed_to_download_image"
+            )
+        )
+}
+
+/// [`names_a_request_error`] for a dispatch loop's error.
+pub(crate) fn is_request_error(err: &ProxyError) -> bool {
+    matches!(err, ProxyError::Bridge(err) if names_a_request_error(err))
 }
 
 /// A guardrail refusal that ended a stream after its `200` head. The
@@ -541,6 +704,13 @@ pub(crate) fn guarded_stream_status(
 /// Failure class and reason for the access log and usage event.
 pub(crate) fn access_log_error(err: &ProxyError) -> (&'static str, String) {
     let message = match err {
+        ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: cooling @ 1..,
+            unhealthy_candidates,
+            ..
+        } => format!(
+            "{err}: {cooling} cooling down, {unhealthy_candidates} marked unhealthy by background health checks"
+        ),
         ProxyError::AllCandidatesUnavailable {
             unhealthy_candidates,
             ..
@@ -655,11 +825,7 @@ pub(crate) fn relayed_failure(status: u16, body: &[u8]) -> (&'static str, String
 ///
 /// `ContentFiltered` is `true` because only the **output** hook can fire
 /// inside a dispatch call — the input hook runs once, before the loop — so
-/// the provider had already answered when we blocked it. (That attempt is
-/// therefore counted as a deployment *failure* by
-/// `RequestOutcome::from_status`, even though the upstream was healthy;
-/// that is a defect in the outcome mapping, not in this predicate, and
-/// fixing it needs the error to carry which hook fired.) Every remaining
+/// the provider had already answered when we blocked it. Every remaining
 /// variant is a gateway-side decision — auth, ACL, budget, rate limit,
 /// unknown model — taken without contacting any provider. Exhaustive so a
 /// new variant has to declare its side of the network boundary.
@@ -702,6 +868,7 @@ pub(crate) fn attempt_reached_upstream(err: &ProxyError) -> bool {
         | ProxyError::BudgetExceeded(_)
         | ProxyError::BudgetUnverified
         | ProxyError::RequestTooLarge { .. }
+        | ProxyError::RequestBodyStalled { .. }
         | ProxyError::RateLimit(_)
         | ProxyError::PolicyRateLimit { .. } => false,
     }

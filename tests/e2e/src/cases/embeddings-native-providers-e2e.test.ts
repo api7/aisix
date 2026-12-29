@@ -4,6 +4,7 @@ import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startMockSls,
@@ -192,6 +193,79 @@ describe("native-provider embeddings e2e (#723)", () => {
     expect(seen.headers.authorization).toBe("Bearer ya29.e2e-test");
     const sent = JSON.parse(seen.body) as { instances: { content: string }[] };
     expect(sent.instances).toEqual([{ content: "hello" }, { content: "world" }]);
+  });
+
+  test("the semantic cache has Vertex refuse a text it would cut short", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+
+    const vertex = await startJsonUpstream(() => ({
+      predictions: [{ embeddings: { values: [0.6, 0.8], statistics: { token_count: 3 } } }],
+    }));
+    const chat = await startJsonUpstream(() => ({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1_700_000_000,
+      model: "gpt-4o",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    upstreams.push(vertex, chat);
+
+    const vertexKey = await seed.createProviderKey({
+      display_name: "vertex-cache-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.e2e-test", project: "proj-e2e", region: "us-central1" }),
+      api_base: vertex.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "vertex-cache-embed",
+      provider: "google",
+      model_name: "text-embedding-005",
+      provider_key_id: vertexKey.id,
+      embedding: { dimensions: 2 },
+    });
+    const chatKey = await seed.createProviderKey({
+      display_name: "vertex-cache-chat-pk",
+      api_key: "sk-mock",
+      api_base: `${chat.baseUrl}/v1`,
+    });
+    await seed.createCachePolicy({
+      name: "vertex-semantic",
+      backend: "memory",
+      applies_to: "model:vertex-cache-chat",
+      ttl_seconds: 600,
+      semantic: { embedding_model: "vertex-cache-embed", threshold: 0.85 },
+    });
+    await seed.createModel({
+      display_name: "vertex-cache-chat",
+      provider: "openai",
+      model_name: "gpt-4o",
+      provider_key_id: chatKey.id,
+    });
+    const caller = "sk-vertex-cache-caller";
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(caller).digest("hex"),
+      allowed_models: ["*"],
+    });
+    const proxy = new ProxyClient(app.proxyUrl, caller);
+    await waitConfigPropagation(async () => {
+      const { status } = await proxy.listModels();
+      if (status === 401) return false;
+      expect(status).toBe(200);
+      return true;
+    });
+
+    await client.chat.completions.create({
+      model: "vertex-cache-chat",
+      messages: [{ role: "user", content: "a question" }],
+    });
+    await client.embeddings.create({ model: "vertex-cache-embed", input: "a caller's text" });
+    const parameters = vertex.received.map((call) => JSON.parse(call.body).parameters?.autoTruncate);
+    expect(parameters).toEqual([false, undefined]);
   });
 
   test("bedrock titan model embeds via one SigV4 InvokeModel per input", async (ctx) => {

@@ -14,6 +14,7 @@ aisix-core = { path = "../aisix-core" }
 # connection settings like every other outbound call.
 aisix-gateway = { path = "../aisix-gateway" }
 tokio.workspace = true
+futures.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 metrics.workspace = true
@@ -38,12 +39,14 @@ chrono.workspace = true
 flate2.workspace = true
 sha2.workspace = true
 hex.workspace = true
-# Aliyun SLS sink — official protobuf + signature sub-crates (pure-Rust),
-# lz4 block compression, and `http` types for sign_v1. Transport is reqwest
+# Aliyun SLS sink — the official protobuf sub-crate (pure-Rust), lz4 block
+# compression, and what its request signature needs. Transport is reqwest
 # (rustls), so no native-tls / OpenSSL is pulled in.
 http.workspace = true
 aliyun-log-sdk-protobuf.workspace = true
-aliyun-log-sdk-sign.workspace = true
+aws-lc-rs.workspace = true
+base64.workspace = true
+md5.workspace = true
 lz4_flex.workspace = true
 # `/proc`-free page size, clock ticks and fd limit for the `process_*` gauges.
 rustix.workspace = true
@@ -66,7 +69,6 @@ backtrace = "0.3"
 [dev-dependencies]
 tempfile.workspace = true
 wiremock.workspace = true
-futures.workspace = true
 # `test-util` plays the delivery retry ladder out on a paused clock: the
 # budget is minutes of wall time and the cases assert where each attempt
 # lands in it.

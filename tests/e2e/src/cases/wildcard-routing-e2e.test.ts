@@ -79,19 +79,20 @@ describe("wildcard (provider/*) model routing e2e", () => {
     displayName: string,
     modelName: string,
     upstream: OpenAiUpstream,
-  ): Promise<void> {
+  ): Promise<string> {
     if (!seed) throw new Error("seed client not initialized");
     const providerKey = await seed.createProviderKey({
       display_name: `${displayName.replace(/[^a-z0-9]/gi, "-")}-pk`,
       api_key: "sk-mock",
       api_base: `${upstream.baseUrl}/v1`,
     });
-    await seed.createModel({
+    const model = await seed.createModel({
       display_name: displayName,
       provider: "openai",
       model_name: modelName,
       provider_key_id: providerKey.id,
     });
+    return model.id;
   }
 
   function client(plaintext = CALLER_PLAINTEXT): OpenAI {
@@ -144,6 +145,39 @@ describe("wildcard (provider/*) model routing e2e", () => {
     expect(up.receivedRequests.length - baseline).toBe(1);
     // `openai/*` + template `*` → the captured `gpt-4o` is sent upstream.
     expect(sentModel(up)).toBe("gpt-4o");
+  });
+
+  test("a cache policy scoped to a wildcard model covers the names it serves", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+
+    const up = await startOpenAiUpstream({ nonStreamBody: okBody("cached") });
+    upstreams.push(up);
+    const rowId = await createDirectModel("cached/*", "*", up);
+    await createDirectModel("uncached/*", "*", up);
+    await seed.createCachePolicy({
+      name: "wildcard-cache",
+      enabled: true,
+      applies_to_model_id: rowId,
+    });
+    await waitSeedApplied("wild-cache");
+
+    const twice = async (model: string) => {
+      const before = up.receivedRequests.length;
+      for (let i = 0; i < 2; i++) {
+        await client().chat.completions.create({
+          model,
+          messages: [{ role: "user", content: "hi" }],
+        });
+      }
+      return up.receivedRequests.length - before;
+    };
+    expect(await twice("cached/gpt-4o")).toBe(1);
+    // Another name of the same row is another answer.
+    expect(await twice("cached/gpt-4o-mini")).toBe(1);
+    expect(await twice("uncached/gpt-4o")).toBe(2);
   });
 
   test("an exact model name wins over a matching wildcard", async (ctx) => {

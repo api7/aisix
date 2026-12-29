@@ -20,7 +20,8 @@ use aisix_gateway::{
     UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
-    apply_default_body_fields, apply_drop_params, apply_param_renames, apply_temperature_constraint,
+    apply_default_body_fields, apply_drop_params, apply_gemini_param_constraints,
+    apply_param_renames,
 };
 use async_trait::async_trait;
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -186,16 +187,7 @@ async fn send(
         let body = body.to_mut();
         apply_param_renames(body, &overrides.param_renames);
         if let Some(constraints) = &overrides.param_constraints {
-            for name in ["generationConfig", "generation_config"] {
-                if let Some(temp) = body
-                    .get_mut(name)
-                    .and_then(|cfg| cfg.get_mut("temperature"))
-                {
-                    if let Some(current) = super::request::number(temp) {
-                        apply_temperature_constraint(temp, current, constraints);
-                    }
-                }
-            }
+            apply_gemini_param_constraints(body, constraints);
         }
         apply_default_body_fields(body, &overrides.default_body_fields);
         apply_drop_params(body, &overrides.drop_params);
