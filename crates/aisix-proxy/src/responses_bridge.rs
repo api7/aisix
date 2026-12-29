@@ -1484,6 +1484,10 @@ pub fn chat_response_to_responses_json(
         resp.message.text().as_deref(),
         resp.message
             .extra
+            .get("annotations")
+            .and_then(Value::as_array),
+        resp.message
+            .extra
             .get("tool_calls")
             .and_then(|v| v.as_array()),
         reply,
@@ -1741,7 +1745,13 @@ fn reasoning_item_json(item_id: &str, text: &str, envelope: Option<&str>) -> Val
 /// The fields of a chat message this ingress renders itself, and the
 /// generated media (`images`, `audio`) it discards; whatever else an
 /// upstream put on the message is carried in the turn's envelope.
-const RENDERED_MESSAGE_FIELDS: &[&str] = &["tool_calls", REASONING_CONTENT, "images", "audio"];
+const RENDERED_MESSAGE_FIELDS: &[&str] = &[
+    "tool_calls",
+    REASONING_CONTENT,
+    "annotations",
+    "images",
+    "audio",
+];
 
 /// The envelope a response's assistant turn carries its reasoning state in
 /// (see [`aisix_gateway::reasoning_envelope`]): its reasoning items and the
@@ -1760,27 +1770,49 @@ fn turn_envelope(
     .seal(envelope_key?)
 }
 
+/// A chat message's `url_citation` annotation as a Responses one, for the
+/// `len` characters of the message's text from `base` that one item
+/// carries: its position counts from the item's start. `None` for any other
+/// annotation, and for one whose span starts outside that text.
+fn responses_annotation(annotation: &Value, base: u64, len: u64) -> Option<Value> {
+    if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
+        return None;
+    }
+    let mut citation = annotation.get("url_citation")?.as_object()?.clone();
+    if let Some(start) = citation.get("start_index").and_then(Value::as_u64) {
+        let start = start.checked_sub(base).filter(|start| *start < len)?;
+        citation.insert("start_index".to_string(), start.into());
+        if let Some(end) = citation.get("end_index").and_then(Value::as_u64) {
+            let end = end.saturating_sub(base).min(len);
+            citation.insert("end_index".to_string(), end.into());
+        }
+    }
+    citation.insert("type".to_string(), "url_citation".into());
+    Some(Value::Object(citation))
+}
+
 /// A completed assistant `message` item carrying `text`.
-fn message_item_json(item_id: &str, text: &str) -> Value {
+fn message_item_json(item_id: &str, text: &str, annotations: &[Value]) -> Value {
     json!({
         "type": "message",
         "id": item_id,
         "status": "completed",
         "role": "assistant",
-        "content": [{"type": "output_text", "text": text, "annotations": []}],
+        "content": [{"type": "output_text", "text": text, "annotations": annotations}],
     })
 }
 
 /// Assemble the `output` array: a `reasoning` item carrying the upstream's
 /// chain-of-thought (when any), then a `message` item carrying the assistant
-/// text (when any), followed by one tool-call item per tool call —
-/// `custom_tool_call` for a call naming one of the request's `custom`
-/// tools, `function_call` for everything else (see
+/// text and its `annotations` (when any), followed by one tool-call item per
+/// tool call — `custom_tool_call` for a call naming one of the request's
+/// `custom` tools, `function_call` for everything else (see
 /// [`ResponsesReplyContext`]).
 fn build_output_items(
     reasoning: Option<&str>,
     envelope: Option<&str>,
     text: Option<&str>,
+    annotations: Option<&Vec<Value>>,
     tool_calls: Option<&Vec<Value>>,
     reply: &ResponsesReplyContext,
 ) -> Vec<Value> {
@@ -1797,13 +1829,17 @@ fn build_output_items(
         ));
     }
     if let Some(text) = text.filter(|s| !s.is_empty()) {
-        output.push(json!({
-            "type": "message",
-            "id": format!("msg_{}", Uuid::new_v4().simple()),
-            "status": "completed",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
-        }));
+        let len = text.chars().count() as u64;
+        let annotations: Vec<Value> = annotations
+            .into_iter()
+            .flatten()
+            .filter_map(|a| responses_annotation(a, 0, len))
+            .collect();
+        output.push(message_item_json(
+            &format!("msg_{}", Uuid::new_v4().simple()),
+            text,
+            &annotations,
+        ));
     }
     if let Some(tool_calls) = tool_calls {
         for tc in tool_calls {
@@ -2134,9 +2170,13 @@ pub struct ResponsesSseEncoder {
     text_item_id: Option<String>,
     text_output_index: u32,
     text_accum: String,
-    /// Message items already closed by reasoning that followed their text,
-    /// as `(item_id, output_index, text)`.
-    text_done: Vec<(String, u32, String)>,
+    /// Message items already closed, by their `output_index`.
+    text_done: Vec<(u32, Value)>,
+    /// How many characters those items' texts hold.
+    text_done_chars: u64,
+    /// The chat message's annotations not yet on an item. They go out as
+    /// the item whose text they cite closes.
+    annotations: Vec<Value>,
     /// Set once the per-item `*.done` events have been emitted, so
     /// `close_items` is idempotent across the finish chunk + `force_finish`.
     items_closed: bool,
@@ -2216,6 +2256,8 @@ impl ResponsesSseEncoder {
             text_output_index: 0,
             text_accum: String::new(),
             text_done: Vec::new(),
+            text_done_chars: 0,
+            annotations: Vec::new(),
             items_closed: false,
             reasoning_open: None,
             reasoning_done: Vec::new(),
@@ -2506,7 +2548,7 @@ impl ResponsesSseEncoder {
         let text = self
             .text_done
             .iter()
-            .map(|(_, _, text)| text.as_str())
+            .filter_map(|(_, item)| item.pointer("/content/0/text")?.as_str())
             .chain([self.text_accum.as_str()])
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
@@ -2563,17 +2605,12 @@ impl ResponsesSseEncoder {
                 reasoning_item_json(&r.item_id, &r.text, r.envelope.as_deref()),
             ));
         }
-        let open_text = self
-            .text_item_id
-            .as_ref()
-            .map(|id| (id, self.text_output_index, &self.text_accum));
-        for (id, output_index, text) in self
-            .text_done
-            .iter()
-            .map(|(id, index, text)| (id, *index, text))
-            .chain(open_text)
-        {
-            items.push((output_index, message_item_json(id, text)));
+        items.extend(self.text_done.iter().cloned());
+        if let Some(id) = &self.text_item_id {
+            items.push((
+                self.text_output_index,
+                message_item_json(id, &self.text_accum, &[]),
+            ));
         }
         for tc in self.tool_calls.values() {
             items.push((tc.output_index, tc.done_item()));
@@ -2702,6 +2739,10 @@ impl ResponsesSseEncoder {
         // went out, so that item carries only the state that preceded it.
         for delta in &chunk.delta.reasoning_blocks {
             aisix_gateway::reasoning_state::fold_delta(&mut self.state_items, delta);
+        }
+        if let Some(annotations) = chunk.delta.extra.get("annotations") {
+            self.annotations
+                .extend(annotations.as_array().into_iter().flatten().cloned());
         }
         for (key, value) in &chunk.delta.extra {
             if !RENDERED_MESSAGE_FIELDS.contains(&key.as_str()) {
@@ -2913,15 +2954,49 @@ impl ResponsesSseEncoder {
         events
     }
 
-    /// Close the open message item, if any: its text, then its part, then
-    /// the item. Empty when no message item is open.
+    /// Close the open message item, if any: its annotations, its text, then
+    /// its part, then the item. Empty when no message item is open.
     fn close_text(&mut self) -> Vec<ResponsesSseEvent> {
         let Some(item_id) = self.text_item_id.take() else {
             return Vec::new();
         };
         let output_index = self.text_output_index;
         let text = std::mem::take(&mut self.text_accum);
-        let events = vec![
+        let len = text.chars().count() as u64;
+        let base = self.text_done_chars;
+        self.text_done_chars += len;
+        // One that cites later text waits for the item carrying it.
+        let (now, later) = std::mem::take(&mut self.annotations)
+            .into_iter()
+            .partition(|a| {
+                a.pointer("/url_citation/start_index")
+                    .and_then(Value::as_u64)
+                    .is_none_or(|start| start < base + len)
+            });
+        self.annotations = later;
+        let now: Vec<Value> = now;
+        let annotations: Vec<Value> = now
+            .iter()
+            .filter_map(|a| responses_annotation(a, base, len))
+            .collect();
+        let mut events: Vec<_> = annotations
+            .iter()
+            .enumerate()
+            .map(|(annotation_index, annotation)| {
+                self.event(
+                    "response.output_text.annotation.added",
+                    json!({
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": 0,
+                        "annotation_index": annotation_index,
+                        "annotation": annotation,
+                    }),
+                )
+            })
+            .collect();
+        let item = message_item_json(&item_id, &text, &annotations);
+        events.extend([
             self.event(
                 "response.output_text.done",
                 json!({
@@ -2937,15 +3012,15 @@ impl ResponsesSseEncoder {
                     "item_id": item_id,
                     "output_index": output_index,
                     "content_index": 0,
-                    "part": {"type": "output_text", "text": text, "annotations": []},
+                    "part": item["content"][0],
                 }),
             ),
             self.event(
                 "response.output_item.done",
-                json!({"output_index": output_index, "item": message_item_json(&item_id, &text)}),
+                json!({"output_index": output_index, "item": item}),
             ),
-        ];
-        self.text_done.push((item_id, output_index, text));
+        ]);
+        self.text_done.push((output_index, item));
         events
     }
 
