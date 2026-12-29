@@ -620,9 +620,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     // Operator-supplied extra trust root, threaded into every
     // outbound mTLS client (etcd, heartbeat, telemetry).
-    // Needed for e2e / on-prem deployments where the
-    // CP serves a cert distinct from the cert-manager-issued client-
-    // cert CA. Production with public-CA certs leaves this `None`.
+    // Needed wherever the CP serves a cert another CA than the
+    // client-cert one signed, a public CA included: the etcd dial does not
+    // read the system trust store.
     let extra_ca_pem =
         managed_bundle::read_optional_ca_pem(cfg.managed.cp_ca_cert_file.as_deref())?;
 
@@ -1892,6 +1892,8 @@ impl EtcdTlsPem {
 ///   every dial: a certificate manager renews them in place, and etcd
 ///   refuses a reconnect that presents the expired one. A read that fails
 ///   after boot leaves that dial on the last files read.
+/// - The only trust roots are `tls.ca_cert_file` and `extra_ca_pem`, not the
+///   system trust store, so a public CA has to be named there too.
 /// - Without `domain_name`, each endpoint's certificate is verified
 ///   against that endpoint's own host name.
 fn etcd_dial_options(
