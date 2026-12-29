@@ -299,8 +299,23 @@ async fn atomic_write(
         }
     }
     let tmp = path.with_extension("tmp");
+    let written = write_and_rename(&tmp, path, entries, revision, stale).await;
+    if written.is_err() {
+        // A write that ran out of space would otherwise keep holding it.
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    written
+}
+
+async fn write_and_rename(
+    tmp: &Path,
+    path: &Path,
+    entries: &[Arc<[u8]>],
+    revision: i64,
+    stale: &[Arc<[u8]>],
+) -> std::io::Result<()> {
     {
-        let mut writer = BufWriter::with_capacity(64 * 1024, tokio::fs::File::create(&tmp).await?);
+        let mut writer = BufWriter::with_capacity(64 * 1024, tokio::fs::File::create(tmp).await?);
         writer
             .write_all(
                 format!(r#"{{"version":{FORMAT_VERSION},"revision":{revision},"entries":["#)
@@ -314,7 +329,7 @@ async fn atomic_write(
         writer.flush().await?;
         writer.get_ref().sync_all().await?;
     }
-    tokio::fs::rename(&tmp, path).await
+    tokio::fs::rename(tmp, path).await
 }
 
 async fn write_records(
@@ -357,6 +372,17 @@ mod tests {
         assert_eq!(cached.revision, 42);
         assert_eq!(cached.entries, entries);
         assert!(cached.stale.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempdir().unwrap();
+        // The rename onto a directory fails after the file is written.
+        let path = dir.path().join("snap.json");
+        std::fs::create_dir(&path).unwrap();
+        let written = atomic_write(&path, &[encode_entry(&entry("/k", b"v", 1))], 1, &[]).await;
+        assert!(written.is_err());
+        assert!(!dir.path().join("snap.tmp").exists());
     }
 
     #[tokio::test]
