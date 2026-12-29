@@ -2021,6 +2021,19 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
                         ]),
                     );
                     if strict {
+                        // An embedding endpoint refuses a batch holding an
+                        // empty input, which would fail the whole row. Not on
+                        // the read path, where rejecting the row would leave
+                        // its traffic unscreened.
+                        for list in ["deny_examples", "allow_examples"] {
+                            if let Some(Value::Object(properties)) = b.get_mut("properties") {
+                                if let Some(items) =
+                                    properties.get_mut(list).and_then(|f| f.get_mut("items"))
+                                {
+                                    items["minLength"] = json!(1);
+                                }
+                            }
+                        }
                         // The type-level default exists so a direction with
                         // no example list may omit its key. Advertised on the
                         // write contract it reads as a suggested value — a
@@ -3157,6 +3170,23 @@ mod tests {
             "embedding_model_id": "m-e", "deny_examples": ["x"]
         });
         assert!(validate_guardrail(&unthresholded).is_err());
+    }
+
+    #[test]
+    fn guardrail_semantic_empty_example_is_refused_on_write_and_loads_on_read() {
+        for (list, threshold) in [
+            ("deny_examples", "deny_threshold"),
+            ("allow_examples", "allow_threshold"),
+        ] {
+            let mut row = json!({
+                "name": "g", "kind": "semantic", "embedding_model": "e",
+                list: ["x", ""], threshold: 0.8
+            });
+            assert!(validate_guardrail(&row).is_err(), "{list}");
+            validate_guardrail_lenient(&row).unwrap();
+            row[list] = json!(["x"]);
+            validate_guardrail(&row).unwrap();
+        }
     }
 
     // ---- semantic-routing + embedding-modality schema tests (#641) ----

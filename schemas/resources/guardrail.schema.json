@@ -1774,6 +1774,7 @@
           "default": [],
           "description": "Example texts whose meaning is PERMITTED. When non-empty, a screened text that clears none of them blocks — an allow-list narrows traffic to the listed topics. Empty (the default) means \"no allow-list\": only `deny_examples` can block.",
           "items": {
+            "minLength": 1,
             "type": "string"
           },
           "maxItems": 100,
@@ -1795,6 +1796,7 @@
           "default": [],
           "description": "Example texts whose meaning must be REFUSED. A screened text scoring at or above `deny_threshold` against any of them blocks.",
           "items": {
+            "minLength": 1,
             "type": "string"
           },
           "maxItems": 100,
