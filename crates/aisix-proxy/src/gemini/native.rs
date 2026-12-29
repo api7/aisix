@@ -737,6 +737,49 @@ fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
 /// What describes a candidate's tokens, gone once a mask rewrote its text.
 pub(crate) const LOGPROBS_KEYS: &[&str] = &["logprobsResult", "avgLogprobs"];
 
+/// Whether `path` is the text a candidate's search grounding quotes from its
+/// answer. A candidate a mask rewrote loses it: it repeats the answer as it
+/// was. Its offsets and sources stay.
+fn is_grounding_text(path: &[PathSeg]) -> Option<usize> {
+    match path {
+        [c, PathSeg::Index(i), meta, supports, PathSeg::Index(_), segment, text]
+            if c.is_key("candidates")
+                && meta.is_key("groundingMetadata")
+                && supports.is_key("groundingSupports")
+                && segment.is_key("segment")
+                && text.is_key("text") =>
+        {
+            Some(*i)
+        }
+        _ => None,
+    }
+}
+
+/// The frames of `raw` without the grounding text ([`is_grounding_text`]) of
+/// each candidate `rewritten` names by its index.
+pub(crate) fn drop_grounding_text(raw: Vec<u8>, rewritten: impl Fn(&str) -> bool) -> Vec<u8> {
+    let mentions = b"\"groundingSupports\"";
+    if !raw.windows(mentions.len()).any(|w| w == mentions) {
+        return raw;
+    }
+    crate::model_echo::splice_sse_buffer(&raw, |payload| {
+        let frame: Value = serde_json::from_slice(payload).ok()?;
+        crate::json_splice::remove_members(payload, |p| {
+            is_grounding_text(p).is_some_and(|c| rewritten(&candidate_key(&frame, c)))
+        })
+        .ok()
+        .flatten()
+    })
+}
+
+/// The text channel of the candidate at position `c` of a frame.
+fn candidate_key(frame: &Value, c: usize) -> String {
+    frame["candidates"][c]["index"]
+        .as_u64()
+        .unwrap_or(c as u64)
+        .to_string()
+}
+
 fn part_path(candidate: usize, part: usize, rest: &[&str]) -> Vec<PathSeg> {
     let mut path = vec![
         PathSeg::Key("candidates".into()),
@@ -774,7 +817,8 @@ fn argument_value(encoded: &str) -> Value {
 /// The body a client receives for a non-streamed response: `raw` as
 /// [`chat`] returned it, with what the output policy rewrote in `resp`
 /// spliced into it. A candidate's answer text is spread back over the
-/// parts that carried it, and that candidate loses its log probabilities;
+/// parts that carried it, and that candidate loses its log probabilities and
+/// the answer text its grounding quotes;
 /// a rewritten tool argument replaces the value it came from. Every other
 /// byte is the upstream's.
 pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
@@ -863,6 +907,17 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
                     for key in LOGPROBS_KEYS {
                         candidate.remove(*key);
                     }
+                    let supports = candidate
+                        .get_mut("groundingMetadata")
+                        .and_then(|m| m.get_mut("groundingSupports"))
+                        .and_then(Value::as_array_mut);
+                    for segment in supports
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.get_mut("segment")?.as_object_mut())
+                    {
+                        segment.remove("text");
+                    }
                 }
             }
             frame.to_string().into_bytes()
@@ -909,6 +964,7 @@ fn splice_body(
             matches!(p, [c, PathSeg::Index(i), key]
                 if c.is_key("candidates") && rewritten.contains(i)
                     && LOGPROBS_KEYS.iter().any(|k| key.is_key(k)))
+                || is_grounding_text(p).is_some_and(|c| rewritten.contains(&c))
         })? {
             out = b;
         }
@@ -1126,7 +1182,7 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
     let mut reasoning = 0;
     let candidates = v.get("candidates").and_then(Value::as_array);
     for (c, candidate) in candidates.into_iter().flatten().enumerate() {
-        let key = candidate["index"].as_u64().unwrap_or(c as u64).to_string();
+        let key = candidate_key(v, c);
         for (j, part) in parts(candidate).iter().enumerate() {
             if part["thought"] == true {
                 thought = true;
@@ -1352,6 +1408,22 @@ pub(crate) fn frames_text(raw: &[u8]) -> String {
         .collect()
 }
 
+/// Each candidate's answer text over the frames of `raw`, by its index.
+fn candidate_texts(raw: &[u8]) -> HashMap<String, String> {
+    let mut texts: HashMap<String, String> = HashMap::new();
+    for frame in crate::redact::sse_frame_payloads(raw) {
+        let Ok(v) = serde_json::from_str::<Value>(frame.trim()) else {
+            continue;
+        };
+        if let crate::sse_window::FrameClass::Text { slots, .. } = frame_class(&v) {
+            for slot in slots {
+                texts.entry(slot.key).or_default().push_str(&slot.text);
+            }
+        }
+    }
+    texts
+}
+
 /// Mask the held frames of a native stream whole with `chain`'s output
 /// rules: each candidate's answer text across the frames that carried it,
 /// and each tool call's arguments or code as the chat relay masks them.
@@ -1363,8 +1435,14 @@ pub(crate) fn redact_frames(
     if !chain.redacts_output() {
         return None;
     }
-    let (out, mut counts) = crate::sse_window::redact_frames(raw, frame_class, chain)
-        .unwrap_or_else(|| (raw.to_vec(), crate::redact::RedactionCounts::new()));
+    let (out, mut counts) = match crate::sse_window::redact_frames(raw, frame_class, chain) {
+        Some((out, counts)) => {
+            let (was, now) = (candidate_texts(raw), candidate_texts(&out));
+            let out = drop_grounding_text(out, |key| was.get(key) != now.get(key));
+            (out, counts)
+        }
+        None => (raw.to_vec(), crate::redact::RedactionCounts::new()),
+    };
     let mut partial = redact_partial_args(chain, &out, &mut counts).into_iter();
     let out = crate::model_echo::splice_sse_buffer(&out, |payload| {
         let frame: Value = serde_json::from_slice(payload).ok()?;

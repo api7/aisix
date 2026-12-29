@@ -726,20 +726,21 @@ impl Held {
 }
 
 /// Spread `masked`, the rewrite of channel `key`'s text over `frames`, back
-/// over the slots that carried it.
-fn place(frames: &mut [Held], key: &str, masked: &str) {
+/// over the slots that carried it. Whether that changed any.
+fn place(frames: &mut [Held], key: &str, masked: &str) -> bool {
     let at = Held::sites(frames, key);
     let texts: Vec<&str> = at
         .iter()
         .map(|&(i, j)| frames[i].slots()[j].text.as_str())
         .collect();
     if texts.concat() == masked {
-        return;
+        return false;
     }
     let parts = distribute(&texts, masked);
     for ((i, j), part) in at.into_iter().zip(parts) {
         set_text(&mut frames[i], j, part);
     }
+    true
 }
 
 /// A channel's text as the upstream sent it and as the client received it.
@@ -985,6 +986,8 @@ pub(crate) struct FrameWindow {
     /// `cut_read`: those of the cut. Later ones go out unread.
     cut_pending: usize,
     seen: Seen,
+    /// The channels a mask rewrote text of.
+    rewritten: std::collections::BTreeSet<String>,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
     /// Text of the frames that went out, not yet taken by the relay.
@@ -1014,6 +1017,7 @@ impl FrameWindow {
             cut_read: false,
             cut_pending: 0,
             seen: Seen::default(),
+            rewritten: Default::default(),
             counts: RedactionCounts::new(),
             wire_text: String::new(),
         })
@@ -1022,6 +1026,12 @@ impl FrameWindow {
     /// Masks applied to what went out since the last call.
     pub(crate) fn take_counts(&mut self) -> RedactionCounts {
         std::mem::take(&mut self.counts)
+    }
+
+    /// Whether a mask rewrote text of channel `key` in a frame that went out
+    /// or in one still held.
+    pub(crate) fn rewrote(&self, key: &str) -> bool {
+        self.rewritten.contains(key)
     }
 
     /// The text of the frames that went out since the last call, for the
@@ -1348,7 +1358,9 @@ impl FrameWindow {
     fn emit(&mut self, mut frames: Vec<Held>, released: &BTreeMap<String, Released>) -> Vec<u8> {
         for (key, r) in released {
             if let Some(masked) = r.masked.as_deref() {
-                place(&mut frames, key, masked);
+                if place(&mut frames, key, masked) {
+                    self.rewritten.insert(key.clone());
+                }
             }
         }
         let mut out = Vec::new();
@@ -1405,7 +1417,9 @@ impl FrameWindow {
         let (views, counts) = self.hold.held_rewrites();
         crate::redact::merge_counts(&mut self.counts, counts);
         for (key, view) in views {
-            place(&mut self.pending, &key, &view);
+            if place(&mut self.pending, &key, &view) {
+                self.rewritten.insert(key);
+            }
         }
         self.sync_gauge();
     }

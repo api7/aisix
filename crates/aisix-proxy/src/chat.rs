@@ -7581,7 +7581,8 @@ fn sse_data_frame(data: String) -> bytes::Bytes {
 /// [`crate::sse_window::FrameWindow`], a `buffer_full` one by holding the
 /// whole response, and one that does not hold scans once at the end. A mask
 /// is spliced into the frames that carried the value, and the candidate it
-/// rewrote loses its log probabilities; every other byte is the upstream's.
+/// rewrote loses its log probabilities and the answer text its grounding
+/// quotes; every other byte is the upstream's.
 // `refuse!` also ends the stream past the loop, where its flags go unread.
 #[allow(clippy::too_many_arguments, unused_assignments)]
 fn build_native_relay<F>(
@@ -7797,6 +7798,10 @@ where
             }
             let raw = frame.raw;
             if !holding {
+                let raw = match window.as_ref() {
+                    Some(w) => gemini::native::drop_grounding_text(raw, |key| w.rewrote(key)),
+                    None => raw,
+                };
                 let text = gemini::native::frames_text(&raw);
                 push_capture(&mut guard.comp().response_text, content_cap, &text);
                 if finished {
@@ -7856,6 +7861,7 @@ where
                 if finished && refusal.is_none() {
                     guard.count_ahead(true).await;
                 }
+                out = gemini::native::drop_grounding_text(out, |key| w.rewrote(key));
                 emit!(out);
                 if let Some((name, unavailable)) = refusal {
                     refuse!(name, unavailable);
@@ -7988,6 +7994,7 @@ where
                     guard.count_ahead(true).await;
                     guard.comp().reached_end = true;
                 }
+                out = gemini::native::drop_grounding_text(out, |key| w.rewrote(key));
                 emit!(out);
                 if let Some((name, unavailable)) = refusal {
                     refuse!(name, unavailable);
