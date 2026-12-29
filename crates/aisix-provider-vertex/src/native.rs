@@ -219,11 +219,11 @@ impl VertexBridge {
         if !stream || aisix_gateway::response_is_json(&resp) {
             // The one deadline covers the send and the read. `deadline` is
             // `None` when each provider call of a turn has its own.
-            let (left, clock) = match deadline {
-                Some(d) if !stream => (Some(d.saturating_sub(started.elapsed())), started),
+            let (budget, clock) = match deadline {
+                Some(_) if !stream => (deadline, started),
                 _ => (ctx.deadline, Instant::now()),
             };
-            let json = with_deadline(left, clock, aisix_gateway::upstream_json(resp)).await?;
+            let json = with_deadline(budget, clock, aisix_gateway::upstream_json(resp)).await?;
             return Ok(NativeMessages::Json(json));
         }
         Ok(NativeMessages::Stream(Box::pin(whole_frames(
@@ -338,16 +338,17 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 65536];
-            let _ = socket.read(&mut buf).await;
-            let pause = || tokio::time::sleep(std::time::Duration::from_millis(400));
-            pause().await;
-            let head =
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let _ = socket.read(&mut buf).await;
+                let pause = || tokio::time::sleep(std::time::Duration::from_millis(400));
+                pause().await;
+                let head =
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n";
-            socket.write_all(head.as_bytes()).await.unwrap();
-            pause().await;
-            let _ = socket.write_all(b"{}").await;
+                socket.write_all(head.as_bytes()).await.unwrap();
+                pause().await;
+                let _ = socket.write_all(b"{}").await;
+            }
         });
         let model: aisix_core::Model = serde_json::from_value(serde_json::json!({
             "display_name": "m", "provider": "google-vertex", "model_name": "claude-sonnet-4-5",
@@ -361,10 +362,17 @@ mod tests {
         }))
         .unwrap();
         let mut ctx = BridgeContext::new("r", std::sync::Arc::new(model), std::sync::Arc::new(key));
-        ctx.deadline = Some(std::time::Duration::from_millis(600));
         let body = serde_json::json!({
             "model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}],
         });
+        // 400 ms to the headers and 400 more to the body. The time the headers
+        // took counts once: 1.1 s is enough, 0.6 s is not.
+        ctx.deadline = Some(std::time::Duration::from_millis(1_100));
+        let answer = VertexBridge::new()
+            .native_messages(body.clone(), &ctx)
+            .await;
+        assert!(matches!(answer, Ok(NativeMessages::Json(_))));
+        ctx.deadline = Some(std::time::Duration::from_millis(600));
         let answer = VertexBridge::new().native_messages(body, &ctx).await;
         assert!(matches!(answer, Err(BridgeError::Timeout { .. })));
     }

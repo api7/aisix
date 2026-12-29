@@ -2194,9 +2194,13 @@ fn openai_chat_body(
         drop_replayed_reasoning(&mut messages);
         mistral_tool_call_ids(&mut messages);
     }
-    // A versioned id (`mistral-large@2407`) belongs in the URL; the body
-    // names the model without its version.
-    let model = upstream_id.split('@').next().unwrap_or(upstream_id);
+    // A publisher endpoint has the versioned id (`mistral-large@2407`) in its
+    // URL and the body names the model without it. The shared OpenAI endpoint
+    // learns the model from the body alone.
+    let model = match publisher {
+        Some(_) => upstream_id.split('@').next().unwrap_or(upstream_id),
+        None => upstream_id,
+    };
     let typed = build_openai_request(req, model, &messages, stream);
     if let Some(body) = unrewritten_chat_body(req, typed.clone(), false, &ctx.provider_key) {
         return body;
@@ -3728,6 +3732,19 @@ mod tests {
             assert!(body.get("anthropic_beta").is_none(), "{body}");
             assert_eq!(sent.headers["anthropic-beta"], "context-1m-2025-08-07");
         }
+    }
+
+    #[test]
+    fn the_shared_openai_endpoint_is_told_the_model_version() {
+        let ctx = BridgeContext::new(
+            "req-1",
+            sample_model_with("meta/llama-4@001"),
+            sample_pk_with_secret(valid_secret_json()),
+        );
+        let req = ChatFormat::new("m", vec![ChatMessage::user("hi")]);
+        let (body, _) = openai_chat_body(&req, &ctx, "meta/llama-4@001", None, false).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"], "meta/llama-4@001");
     }
 
     /// D5.4 — AI21 Jamba on Vertex dispatches through
