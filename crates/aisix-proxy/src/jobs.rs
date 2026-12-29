@@ -346,62 +346,53 @@ fn upstream_url(target: &JobTarget, path: &str, query: &str) -> Result<String, P
                 target.pk_entry.value.api_base.as_deref(),
             )
             .map_err(ProxyError::Bridge)?;
-            let has_api_version = query
-                .split('&')
-                .any(|pair| pair.split('=').next() == Some("api-version"));
-            let mut url = azure_jobs_url(
+            Ok(azure_jobs_url(
                 &base,
                 target.pk_entry.value.api_version.as_deref(),
                 path,
-                has_api_version,
-            );
-            // The v1 route takes no api-version, the caller's included.
-            let query = if aisix_provider_azure_openai::dated_api_version(
-                target.pk_entry.value.api_version.as_deref(),
-                "",
-            )
-            .is_none()
-            {
-                query
-                    .split('&')
-                    .filter(|pair| pair.split('=').next() != Some("api-version"))
-                    .collect::<Vec<_>>()
-                    .join("&")
-            } else {
-                query.to_string()
-            };
-            if !query.is_empty() {
-                url.push(if url.contains('?') { '&' } else { '?' });
-                url.push_str(&query);
-            }
-            Ok(url)
+                query,
+            ))
         }
         // resolve_target only admits the two adapters above.
         _ => unreachable!("unsupported adapter reached upstream_url"),
     }
 }
 
-/// The Azure jobs URL for `path`, before the client's query: the dated
-/// route `{base}/openai{path}?api-version=…` (the key's `api_version`, else
-/// [`AZURE_JOBS_API_VERSION`]; left off when the client sent its own), or
-/// the v1 route `{base}/openai/v1{path}` with none.
-fn azure_jobs_url(
-    base: &str,
-    api_version: Option<&str>,
-    path: &str,
-    client_sent_api_version: bool,
-) -> String {
-    match aisix_provider_azure_openai::dated_api_version(api_version, AZURE_JOBS_API_VERSION) {
-        Some(_) if client_sent_api_version => format!("{base}/openai{path}"),
-        Some(version) => format!("{base}/openai{path}?api-version={version}"),
-        None => format!("{base}/openai/v1{path}"),
+/// The Azure jobs URL for `path` and the client's `query`: the dated route
+/// `{base}/openai{path}?api-version=…` (the client's version, else the key's
+/// `api_version`, else [`AZURE_JOBS_API_VERSION`]), or the v1 route
+/// `{base}/openai/v1{path}`, which takes none, the client's included.
+fn azure_jobs_url(base: &str, api_version: Option<&str>, path: &str, query: &str) -> String {
+    let is_version = |pair: &&str| pair.split('=').next() == Some("api-version");
+    let dated = aisix_provider_azure_openai::dated_api_version(api_version, AZURE_JOBS_API_VERSION);
+    let (mut url, query) = match dated {
+        Some(_) if query.split('&').any(|pair| is_version(&pair)) => {
+            (format!("{base}/openai{path}"), query.to_string())
+        }
+        Some(version) => (
+            format!("{base}/openai{path}?api-version={version}"),
+            query.to_string(),
+        ),
+        None => (
+            format!("{base}/openai/v1{path}"),
+            query
+                .split('&')
+                .filter(|pair| !is_version(pair))
+                .collect::<Vec<_>>()
+                .join("&"),
+        ),
+    };
+    if !query.is_empty() {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(&query);
     }
+    url
 }
 
 /// The client's `api-version` pair of `raw_query`, for a call that forwards
 /// nothing else of it. Only Azure takes one.
-fn api_version_query<'a>(target: &JobTarget, raw_query: Option<&'a str>) -> &'a str {
-    if target.adapter != Adapter::AzureOpenai {
+fn api_version_query(adapter: Adapter, raw_query: Option<&str>) -> &str {
+    if adapter != Adapter::AzureOpenai {
         return "";
     }
     raw_query
@@ -1543,7 +1534,7 @@ pub(crate) async fn create_file(
         let url = upstream_url(
             &target,
             "/files",
-            api_version_query(&target, query.as_deref()),
+            api_version_query(target.adapter, query.as_deref()),
         )?;
         let (status, resp_headers, bytes) = send_upstream(
             &state,
@@ -1716,7 +1707,7 @@ async fn check_input_models(
     let url = upstream_url(
         target,
         &format!("/files/{raw_file_id}/content"),
-        api_version_query(target, query),
+        api_version_query(target.adapter, query),
     )?;
     let resp = open_upstream(
         state,
@@ -1902,7 +1893,7 @@ pub(crate) async fn create_batch(
         let url = upstream_url(
             &target,
             "/batches",
-            api_version_query(&target, query.as_deref()),
+            api_version_query(target.adapter, query.as_deref()),
         )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         // The lines, not the batch, name the models that run.
@@ -2021,7 +2012,7 @@ pub(crate) async fn get_batch(
         let url = upstream_url(
             &target,
             &format!("/batches/{}", batch.raw),
-            api_version_query(&target, query.as_deref()),
+            api_version_query(target.adapter, query.as_deref()),
         )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let response = send_upstream(
@@ -2044,7 +2035,7 @@ pub(crate) async fn get_batch(
                     &snapshot,
                     &batch.owner,
                     &client,
-                    BillingTarget::of(&target),
+                    BillingTarget::of(&target, query.as_deref()),
                     &batch.raw,
                     &v,
                 );
@@ -2292,7 +2283,7 @@ pub(crate) async fn create_ft_job(
         let url = upstream_url(
             &target,
             "/fine_tuning/jobs",
-            api_version_query(&target, query.as_deref()),
+            api_version_query(target.adapter, query.as_deref()),
         )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let response = send_upstream(
@@ -2633,7 +2624,9 @@ async fn list_owned(
             Bytes::from(serde_json::to_vec(&page).unwrap_or_default()),
         );
         for (model, owner, raw, entry) in &settle {
-            if let Some(billing) = BillingTarget::resolve(&snapshot, model, &client) {
+            if let Some(billing) =
+                BillingTarget::resolve(&snapshot, model, &client, raw_query.as_deref())
+            {
                 maybe_attribute_batch(&state, &snapshot, owner, &client, billing, raw, entry);
             }
         }
@@ -2862,7 +2855,7 @@ async fn forward_simple(
         let url = upstream_url(
             &target,
             &spec.upstream_path.replace("{id}", &owned.raw),
-            api_version_query(&target, spec.query.as_deref()),
+            api_version_query(target.adapter, spec.query.as_deref()),
         )?;
         if let Some(asked) = &spec.relay_raw_body {
             let resp = relay_file(&state, &target, &url, asked, &request_id, reservation).await?;
@@ -2991,10 +2984,12 @@ struct BillingTarget {
     adapter: Adapter,
     extra_headers: Vec<(header::HeaderName, HeaderValue)>,
     forwarded_client: aisix_gateway::ForwardedClientHeaders,
+    /// [`api_version_query`] of the call that found the batch finished.
+    version_query: String,
 }
 
 impl BillingTarget {
-    fn of(target: &JobTarget) -> Self {
+    fn of(target: &JobTarget, raw_query: Option<&str>) -> Self {
         Self {
             model_id: target.model_entry.id.clone(),
             display_name: target.display_name().to_string(),
@@ -3003,6 +2998,7 @@ impl BillingTarget {
             adapter: target.adapter,
             extra_headers: target.extra_headers.clone(),
             forwarded_client: target.forwarded_client.clone(),
+            version_query: api_version_query(target.adapter, raw_query).to_string(),
         }
     }
 
@@ -3014,6 +3010,7 @@ impl BillingTarget {
         snapshot: &aisix_core::AisixSnapshot,
         model: &JobModel,
         client: &ClientContext,
+        raw_query: Option<&str>,
     ) -> Option<Self> {
         let (model_entry, _) =
             crate::model_resolve::find_recorded_model(snapshot, model.id.as_deref(), &model.name)?;
@@ -3046,6 +3043,7 @@ impl BillingTarget {
             adapter,
             extra_headers,
             forwarded_client: Default::default(),
+            version_query: api_version_query(adapter, raw_query).to_string(),
         })
     }
 }
@@ -3195,7 +3193,7 @@ async fn attribute_batch_usage(
                 &base,
                 provider_key.api_version.as_deref(),
                 &format!("/files/{output_file_id}/content"),
-                false,
+                &billing.version_query,
             )
         }
         _ => {
@@ -3782,21 +3780,26 @@ mod tests {
     fn azure_jobs_url_follows_the_key_api_version() {
         let b = "https://acme.openai.azure.com";
         assert_eq!(
-            azure_jobs_url(b, None, "/files", false),
+            azure_jobs_url(b, None, "/files", ""),
             format!("{b}/openai/files?api-version={AZURE_JOBS_API_VERSION}")
         );
         assert_eq!(
-            azure_jobs_url(b, Some("2025-03-01-preview"), "/batches", false),
-            format!("{b}/openai/batches?api-version=2025-03-01-preview")
+            azure_jobs_url(b, Some("2025-03-01-preview"), "/batches", "after=b1"),
+            format!("{b}/openai/batches?api-version=2025-03-01-preview&after=b1")
         );
         // The client's own api-version is the one sent.
         assert_eq!(
-            azure_jobs_url(b, Some("2025-03-01-preview"), "/batches", true),
-            format!("{b}/openai/batches")
+            azure_jobs_url(
+                b,
+                Some("2025-03-01-preview"),
+                "/batches",
+                "api-version=2024-10-21"
+            ),
+            format!("{b}/openai/batches?api-version=2024-10-21")
         );
         for v in ["v1", "preview", "latest"] {
             assert_eq!(
-                azure_jobs_url(b, Some(v), "/fine_tuning/jobs", false),
+                azure_jobs_url(b, Some(v), "/fine_tuning/jobs", "api-version=2024-10-21"),
                 format!("{b}/openai/v1/fine_tuning/jobs")
             );
         }

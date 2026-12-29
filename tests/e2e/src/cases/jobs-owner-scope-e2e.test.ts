@@ -766,17 +766,21 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       });
     const row = { provider: "openai", model_name: "gpt-4o", provider_key_id: pkId };
     const model = await seed.createModel({ ...row, display_name: "rename-before" });
+    // Its member stays out of the key's reach under its own name.
+    const member = await seed.createModel({ ...row, display_name: "rename-member" });
+    const routing = { strategy: "failover", targets: [{ model: "rename-member" }] };
+    const group = await seed.createModel({ display_name: "rename-group-before", routing });
     const key = await seed.createApiKey({
       key_hash: sha256(RENAMER),
       allowed_models: [],
-      allowed_model_ids: [model.id],
+      allowed_model_ids: [model.id, group.id],
     });
     const modelNames = async () => {
       const res = await as("GET", "/v1/models");
       const body = (await res.json()) as { data?: { id: string }[] };
-      return (body.data ?? []).map((m) => m.id);
+      return (body.data ?? []).map((m) => m.id).sort();
     };
-    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-before"]);
+    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-before", "rename-group-before"]);
 
     const form = new FormData();
     form.set("model", "rename-before");
@@ -798,23 +802,31 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       return ((await res.json()) as { id: string }).id;
     };
     const batch = await newBatch();
-    const video = signedVideoId(model.id, "rename-before", "video_rename", key.id, null, SECRET);
+    const newVideo = async (name: string) => {
+      const res = await as("POST", "/v1/videos", { model: name, prompt: "a cat" });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const video = await newVideo("rename-before");
+    const groupVideo = await newVideo("rename-group-before");
 
     // The old name goes to a model of another account.
     await seed.update("models", model.id, { ...row, display_name: "rename-after" });
+    await seed.update("models", group.id, { display_name: "rename-group-after", routing });
     const otherPk = await seed.createProviderKey({
       display_name: "rename-other-pk",
       api_key: "sk-other",
       api_base: "http://127.0.0.1:9/v1",
     });
     await seed.createModel({ ...row, display_name: "rename-before", provider_key_id: otherPk.id });
-    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-after"]);
+    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-after", "rename-group-after"]);
 
     for (const [method, path] of [
       ["GET", `/v1/files/${file}`],
       ["GET", `/v1/files/${file}/content`],
       ["POST", `/v1/batches/${batch}/cancel`],
       ["GET", `/v1/videos/${video}`],
+      ["GET", `/v1/videos/${groupVideo}`],
     ] as const) {
       const res = await as(method, path);
       expect(res.status, `${method} ${path}`).toBe(200);
@@ -823,6 +835,15 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
         expect(JSON.parse(text).id).toBe(path.split("/")[3]);
       }
     }
+    const polled = async (id: string) => (await (await as("GET", `/v1/videos/${id}`)).json()) as { model: string };
+    expect((await polled(video)).model).toBe("rename-after");
+    expect((await polled(groupVideo)).model).toBe("rename-group-after");
+    // The member's id is no way in: the key was never granted it.
+    const direct = signedVideoId(member.id, "rename-member", "video_direct", key.id, null, SECRET);
+    expect((await as("GET", `/v1/videos/${direct}`)).status).toBe(404);
+    // An id that records its model by name alone finds the row's own name.
+    const byName = signedVideoId(model.id, "rename-gone", "video_by_name", key.id, null, SECRET);
+    expect((await as("GET", `/v1/videos/${byName}`)).status).toBe(200);
     const later = await newBatch();
 
     // Observed by a list only, both are billed to the model they ran on.

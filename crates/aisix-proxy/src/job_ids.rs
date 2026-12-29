@@ -496,52 +496,55 @@ impl IdSigner {
     }
 
     /// A `/v1/videos` id: the Model entry that accepted the task, the model
-    /// name the caller addressed, the provider's task id, and the owner.
+    /// the caller addressed, the provider's task id, and the owner.
     /// Sealed under its own domain, so it never passes as a jobs id or the
     /// reverse. Videos are billed at submit, so no token identity rides in
     /// it.
     pub(crate) fn sign_video_id(
         &self,
         entry_id: &str,
-        alias: &str,
+        addressed: &JobModel,
         task_id: &str,
         owner: &Owner,
     ) -> String {
-        let payload = serde_json::json!([entry_id, alias, task_id, owner.key_id, owner.team_id]);
+        let payload = addressed.append_id(serde_json::json!([
+            entry_id,
+            addressed.name,
+            task_id,
+            owner.key_id,
+            owner.team_id
+        ]));
         self.seal(Domain::Video, &payload)
     }
 
-    /// `(entry_id, alias, task_id)` of a video id the caller may use, or
+    /// `(entry_id, addressed, task_id)` of a video id the caller may use, or
     /// `None` for every other id alike.
     pub(crate) fn open_video_for(
         &self,
         id: &str,
         auth: &AuthenticatedKey,
-    ) -> Option<(String, String, String)> {
-        let (entry_id, alias, task_id, owner) = self.open_video(id)?;
-        owner.admits(auth).then_some((entry_id, alias, task_id))
+    ) -> Option<(String, JobModel, String)> {
+        let (entry_id, addressed, task_id, owner) = self.open_video(id)?;
+        owner.admits(auth).then_some((entry_id, addressed, task_id))
     }
 
     /// Open a video id, whoever asks.
-    pub(crate) fn open_video(&self, id: &str) -> Option<(String, String, String, Owner)> {
+    pub(crate) fn open_video(&self, id: &str) -> Option<(String, JobModel, String, Owner)> {
         let payload = self.opened_payload(Domain::Video, id)?;
-        let (entry_id, alias, task_id, key_id, team_id): (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-        ) = leading(&payload, 5)?;
+        let ((entry_id, name, task_id, key_id, team_id), id): (
+            (String, String, String, String, Option<String>),
+            _,
+        ) = leading_and_next(&payload, 5)?;
         let owner = Owner {
             key_id,
             team_id,
             jwt: None,
         };
         (!entry_id.is_empty()
-            && !alias.is_empty()
+            && !name.is_empty()
             && !task_id.is_empty()
             && !owner.key_id.is_empty())
-        .then_some((entry_id, alias, task_id, owner))
+        .then_some((entry_id, JobModel { name, id }, task_id, owner))
     }
 
     /// The `/v1/responses` id handed to the caller for `inner` — the id it
@@ -859,7 +862,7 @@ mod tests {
         let sealed = [
             signer.sign_id("batch_1", &named("jobs-a"), &creator),
             signer.sign_owner(&named("jobs-a"), &creator),
-            signer.sign_video_id("m-1", "my-video", "task-1", &creator),
+            signer.sign_video_id("m-1", &named("my-video"), "task-1", &creator),
             signer.seal(
                 Domain::Cursor,
                 &serde_json::json!(["batch_1", "key-of-alice"]),
@@ -891,7 +894,7 @@ mod tests {
             "aisix-v2.KYIwHSBA_E1Ea0cAVbiGDTKjq9j8P1h6Zq4CW8ckp7uMHHyR_nNpIfqgKKyE8T52"
         );
         assert_eq!(
-            signer.sign_video_id("m-1", "my-video", "task-1", &owner("k1", None)),
+            signer.sign_video_id("m-1", &named("my-video"), "task-1", &owner("k1", None)),
             "v2.znZaX_qFqcncVovyM4vTHPNLNHpC1IMw-Ml71IvkE6mAVTeEYv7AlLmuhAYBDr8Z"
         );
     }
@@ -926,7 +929,7 @@ mod tests {
             video,
             Some((
                 "m-1".into(),
-                "my-video".into(),
+                named("my-video"),
                 "task-1".into(),
                 owner("k1", None)
             ))
@@ -1131,12 +1134,16 @@ mod tests {
         let signer = IdSigner::new(SECRET);
         let creator = owner("k1", Some("t1"));
         // An alias or task id carrying `:` or `.` cannot break the framing.
-        let id = signer.sign_video_id("m-1", "weird:alias", "ns:task.9", &creator);
+        let addressed = JobModel {
+            name: "weird:alias".into(),
+            id: Some("g-1".into()),
+        };
+        let id = signer.sign_video_id("m-1", &addressed, "ns:task.9", &creator);
         assert_eq!(
             signer.open_video(&id),
             Some((
                 "m-1".into(),
-                "weird:alias".into(),
+                addressed.clone(),
                 "ns:task.9".into(),
                 creator.clone()
             ))

@@ -82,6 +82,7 @@ async fn fail_with(
         ws.send(Message::Close(close)).await
     })
     .await;
+    super::await_client_close(ws).await;
 }
 
 async fn bounded<F: std::future::Future>(
@@ -242,6 +243,7 @@ async fn serve(
                 let _ =
                     tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, ws.send(Message::Close(None)))
                         .await;
+                super::await_client_close(ws).await;
                 return;
             }
             Err(err) => {

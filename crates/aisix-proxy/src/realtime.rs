@@ -1128,14 +1128,21 @@ fn restamp_session_model_in(
 /// Name the session's own model in the transcription configuration a client
 /// sends on a transcription session: it is the only model of such a session, so
 /// it is the one the caller was authorized for, whatever name the client puts
-/// there or leaves out.
-fn force_transcription_model(text: String, upstream_model: &str) -> String {
+/// there or leaves out. `transcription` says the session is one already; the
+/// client's own event can also make it one.
+fn force_transcription_model(text: String, upstream_model: &str, transcription: bool) -> String {
     if !text.contains("transcription") && !text.contains('\\') {
         return text;
     }
     let Ok(event) = serde_json::from_str::<Value>(&text) else {
         return text;
     };
+    if !transcription
+        && event["session"]["type"] != "transcription"
+        && event["type"] != "transcription_session.update"
+    {
+        return text;
+    }
     let mut edited = event.clone();
     for path in [
         "/session/audio/input/transcription",
@@ -1586,9 +1593,11 @@ async fn run_session(
                     }
                     let mut text =
                         restamp_session_model_in(text, &requested_model, &upstream_model);
-                    if transcription {
-                        text = force_transcription_model(text, &upstream_model);
-                    }
+                    text = force_transcription_model(
+                        text,
+                        &upstream_model,
+                        transcription || usage.transcription,
+                    );
                     Message::Text(text)
                 }
                 Some(Ok(Message::Binary(b))) => Message::Binary(b),

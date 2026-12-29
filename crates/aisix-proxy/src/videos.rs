@@ -2142,7 +2142,10 @@ async fn dispatch_create(
     let video = VideoObject {
         id: signer.sign_video_id(
             &target.model_entry.id,
-            &body.model,
+            &crate::job_ids::JobModel {
+                name: body.model.clone(),
+                id: Some(model_id),
+            },
             &submit.task_id,
             &crate::job_ids::Owner::of(auth),
         ),
@@ -2181,9 +2184,10 @@ async fn dispatch_create(
 /// The key ACL runs against the REQUESTED ALIAS carried inside the id —
 /// the identical check the submit performed — so wildcard-alias journeys
 /// (Model `wan/*`, key allowlisted for `wan/turbo`) can poll their own
-/// tasks. Once neither the row nor a group answers to that alias, a key that
-/// may use the row under its present name keeps its tasks: the id names the
-/// row itself. Two deliberate 404 folds close a disclosure oracle on guessed
+/// tasks. A model renamed since is taken under its present name, found by the
+/// id recorded beside the alias. An id from an earlier release records none:
+/// once neither the row nor a group answers to its alias, a key that may use
+/// the row under its present name keeps its tasks. Two deliberate 404 folds close a disclosure oracle on guessed
 /// entry UUIDs: an ACL denial and the unsupported-provider case both
 /// surface as `video_not_found`, because a 403 (which would echo a model
 /// identity) or a 501 (which reveals the entry exists and names its
@@ -2193,7 +2197,8 @@ async fn dispatch_create(
 /// nothing to disclose.
 ///
 /// Returns the resolved target, the provider-side task id, and the model
-/// name the CALLER addressed at submit time. That last one is NOT the row's
+/// name the CALLER addressed at submit time, or that model's present name.
+/// That last one is NOT the row's
 /// `display_name`: a wildcard row serves many caller-minted names, and the
 /// client-facing `model` echoes the one the caller used. Telemetry labels
 /// use [`followup_label`].
@@ -2212,9 +2217,15 @@ fn resolve_get_target(
         .map_err(|err| GetTargetFailure { err, model: None })?;
     // Another key's id, an unsigned one and a forged one all read as an id
     // this gateway never minted.
-    let (entry_id, alias, task_id) = signer
+    let (entry_id, addressed, task_id) = signer
         .open_video_for(video_id, auth)
         .ok_or_else(not_found)?;
+    let alias = match addressed.id.and_then(|id| snapshot.models.get_by_id(&id)) {
+        Some(entry) if !crate::model_resolve::row_serves_name(&entry.value, &addressed.name) => {
+            entry.value.display_name.clone()
+        }
+        _ => addressed.name,
+    };
     let model_entry = snapshot.models.get_by_id(&entry_id).ok_or_else(not_found)?;
     let display_name = model_entry.value.display_name.clone();
     let renamed = !crate::model_resolve::row_serves_name(&model_entry.value, &alias)
@@ -2554,7 +2565,10 @@ mod tests {
     fn encode_video_id(model_entry_id: &str, alias: &str, task_id: &str) -> String {
         crate::job_ids::IdSigner::new(VIDEO_TEST_SECRET.as_bytes()).sign_video_id(
             model_entry_id,
-            alias,
+            &crate::job_ids::JobModel {
+                name: alias.into(),
+                id: None,
+            },
             task_id,
             &crate::job_ids::Owner {
                 key_id: "k-1".into(),
@@ -2567,7 +2581,7 @@ mod tests {
     fn decode_video_id(id: &str) -> Option<(String, String, String)> {
         crate::job_ids::IdSigner::new(VIDEO_TEST_SECRET.as_bytes())
             .open_video(id)
-            .map(|(entry, alias, task, _)| (entry, alias, task))
+            .map(|(entry, model, task, _)| (entry, model.name, task))
     }
 
     use super::*;

@@ -332,8 +332,17 @@ describe("realtime model echo e2e: session frames name what the caller asked for
         session: { input_audio_transcription: { model } },
       });
       expect(await relayed(beta(ALIAS))).toEqual(beta(CONFIGURED_MODEL_NAME));
-
       s.close();
+
+      // The client's own event can make a session one, without the intent.
+      const plain = session(app);
+      await plain.opened;
+      await plain.next(); // session.created
+      const baseline = upstream.frames.length;
+      plain.send(update({ model: CLIENT_TRANSCRIPTION_MODEL }));
+      await plain.next();
+      expect(JSON.parse(upstream.frames[baseline]!)).toEqual(update({ model: CONFIGURED_MODEL_NAME }));
+      plain.close();
     },
     60_000,
   );
