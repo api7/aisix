@@ -823,8 +823,15 @@ fn turn_finish_reason(raw: Option<&str>, called_tools: bool) -> FinishReason {
     }
 }
 
+/// The finish reason an upstream stated. Some OpenAI-compatible servers send
+/// an empty string (StepFun), or the text `null`, on every chunk before the
+/// last, which states none.
+fn stated_finish_reason(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|r| !matches!(*r, "" | "null"))
+}
+
 fn finish_reason(raw: Option<&str>) -> FinishReason {
-    match raw {
+    match stated_finish_reason(raw) {
         Some("stop") | None => FinishReason::Stop,
         Some("length") => FinishReason::Length,
         Some("content_filter") => FinishReason::ContentFilter,
@@ -1157,9 +1164,7 @@ pub fn stream_chunk_into_chat_chunks(
             });
             last.delta.audio = c.delta.audio.filter(|a| !a.is_null());
             last.delta.extra = c.delta.extra;
-            last.finish_reason = c
-                .finish_reason
-                .as_deref()
+            last.finish_reason = stated_finish_reason(c.finish_reason.as_deref())
                 .map(|r| turn_finish_reason(Some(r), indexer.saw_tool_call()));
             last.logprobs = c.logprobs.filter(|l| !l.is_null());
             chunks
