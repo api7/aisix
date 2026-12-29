@@ -733,7 +733,7 @@ async fn dispatch(
             tracing::warn!(
                 guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                 guardrail_hook = "input",
-                tool = %mcp_tool,
+                tool = ?truncate_for_log(&mcp_tool),
                 reason = %reason,
                 "guardrail blocked MCP tool call"
             );
@@ -820,7 +820,7 @@ async fn dispatch(
                     // JSON for the peek) — fail closed rather than forward
                     // content the operator's mask policy should have hidden.
                     tracing::warn!(
-                        tool = %mcp_tool,
+                        tool = ?truncate_for_log(&mcp_tool),
                         error = %err,
                         "mcp input mask splice failed; blocking tool call",
                     );
@@ -1148,12 +1148,9 @@ async fn dispatch(
     let mut captured_result: Option<axum::body::Bytes> = None;
     let response = if guardrail_chain.is_some() || capture_cap.is_some() {
         let (mut resp_parts, resp_body) = response.into_parts();
-        let mut resp_bytes = match to_bytes(
-            resp_body,
-            crate::error::body_read_cap(state.request_body_limit_bytes),
-        )
-        .await
-        {
+        // Rendered in this process from a result the upstream client has
+        // already bounded; the caller's request limit says nothing about it.
+        let mut resp_bytes = match to_bytes(resp_body, usize::MAX).await {
             Ok(bytes) => bytes,
             Err(_) => {
                 crate::attribution::note_error_source(aisix_obs::ErrorSource::Upstream);
@@ -1188,7 +1185,11 @@ async fn dispatch(
                 return (StatusCode::BAD_GATEWAY, "invalid upstream response").into_response();
             }
         };
-        if let Some(chain) = &guardrail_chain {
+        // A transport refusal is the gateway's own text, not a tool result.
+        if let Some(chain) = guardrail_chain
+            .as_ref()
+            .filter(|_| resp_parts.status.is_success())
+        {
             match apply_output_guardrails(chain, &resp_bytes, &mcp_tool, &mut monitor_hits).await {
                 ToolResultOutcome::Block {
                     guardrail_name,
@@ -1818,7 +1819,7 @@ async fn apply_output_guardrails(
         tracing::warn!(
             guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
             guardrail_hook = "output",
-            tool = %tool,
+            tool = ?truncate_for_log(tool),
             reason = %reason,
             "guardrail blocked MCP tool result"
         );
@@ -1851,7 +1852,7 @@ async fn apply_output_guardrails(
                 // closed rather than release a result the mask policy
                 // should rewrite.
                 tracing::warn!(
-                    tool = %tool,
+                    tool = ?truncate_for_log(tool),
                     error = %err,
                     "mcp output mask splice failed; blocking tool result",
                 );
