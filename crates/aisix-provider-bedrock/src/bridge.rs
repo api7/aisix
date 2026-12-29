@@ -1428,6 +1428,7 @@ impl Bridge for BedrockBridge {
     ) -> Result<bytes::Bytes, BridgeError> {
         let model_id = upstream_model(ctx)?;
         validate_model_id_chars(model_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, model_id).await;
         if !strip_region_prefix(&capability_id(model_id)).starts_with("cohere.rerank-") {
             return Err(BridgeError::InvalidRequest(
                 "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
