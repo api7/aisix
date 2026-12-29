@@ -1193,20 +1193,26 @@ fn is_signed_thinking(block: &Value) -> bool {
 /// `redacted_thinking` carries only provider ciphertext under `data`, so
 /// there is no plaintext in it to screen.
 ///
-/// Every text is marked outside the latest-turn window, as it always has
-/// been on this route.
+/// Each text carries whether its message sits in the latest-turn window,
+/// judged as [`redact_anthropic_request`] judges the slots it does offer.
 pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
     body.get("messages")
         .and_then(Value::as_array)
         .map(|msgs| {
+            let window_from = anthropic_latest_turn_start(msgs);
             msgs.iter()
-                .filter_map(|m| m.get("content").and_then(Value::as_array))
-                .flatten()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
-                .filter(|b| is_signed_thinking(b))
-                .filter_map(|b| b.get("thinking").and_then(Value::as_str))
-                .filter(|t| !t.is_empty())
-                .map(|t| (t.to_owned(), false))
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    let is_system = m.get("role").and_then(Value::as_str) == Some("system");
+                    let blocks = m.get("content").and_then(Value::as_array)?;
+                    Some((i >= window_from && !is_system, blocks))
+                })
+                .flat_map(|(in_turn, blocks)| blocks.iter().map(move |b| (in_turn, b)))
+                .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                .filter(|(_, b)| is_signed_thinking(b))
+                .filter_map(|(in_turn, b)| Some((in_turn, b.get("thinking")?.as_str()?)))
+                .filter(|(_, t)| !t.is_empty())
+                .map(|(in_turn, t)| (t.to_owned(), in_turn))
                 .collect()
         })
         .unwrap_or_default()
