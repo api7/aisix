@@ -292,6 +292,32 @@ pub(crate) fn source_ip_from_parts(parts: &Parts, cfg: &ResolvedRealIp) -> Strin
         .unwrap_or_default()
 }
 
+/// Where a request came from, as its usage event records it, for the routes
+/// that build no [`ClientContext`] (`/mcp`, `/a2a`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClientOrigin {
+    pub(crate) source_ip: String,
+    pub(crate) user_agent: String,
+    /// See [`capture_request_headers`].
+    pub(crate) request_headers: BTreeMap<String, String>,
+}
+
+impl ClientOrigin {
+    pub(crate) fn of(
+        parts: &Parts,
+        state: &ProxyState,
+        snapshot: &aisix_core::AisixSnapshot,
+    ) -> Self {
+        Self {
+            source_ip: source_ip_from_parts(parts, &state.real_ip),
+            user_agent: crate::attribution::user_agent()
+                .map(|ua| ua.value.clone())
+                .unwrap_or_default(),
+            request_headers: capture_request_headers(&parts.headers, snapshot),
+        }
+    }
+}
+
 #[axum::async_trait]
 impl<S> FromRequestParts<S> for ClientContext
 where

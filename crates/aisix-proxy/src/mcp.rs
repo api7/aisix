@@ -15,7 +15,6 @@
 //! limit to the shared layers), guardrails on both the tool arguments (input)
 //! and the tool result (output), and a usage event into the shared sink.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use aisix_core::models::McpServerAllowlist;
@@ -312,9 +311,8 @@ async fn serve(state: ProxyState, request: Request, scope: Option<String>) -> Re
         auth,
         anonymous_allowlist,
     } = caller;
-    let request_headers =
-        crate::client_ip::capture_request_headers(&parts.headers, &state.snapshot.load());
-    crate::attribution::note_request_headers(&request_headers);
+    let client = crate::client_ip::ClientOrigin::of(&parts, &state, &state.snapshot.load());
+    crate::attribution::note_client_origin(&client);
     let request = Request::from_parts(parts, body);
     // #698: /mcp emits the same access log + request metrics as every other
     // handler — pre-fix the endpoint was invisible in both. One wrapper
@@ -351,7 +349,7 @@ async fn serve(state: ProxyState, request: Request, scope: Option<String>) -> Re
         &state,
         request,
         &request_id,
-        &request_headers,
+        &client,
         trace.as_ref(),
         &mut mcp_log,
     )
@@ -424,7 +422,7 @@ async fn dispatch(
     state: &ProxyState,
     request: Request,
     request_id: &str,
-    request_headers: &BTreeMap<String, String>,
+    client: &crate::client_ip::ClientOrigin,
     trace: Option<&std::sync::Arc<aisix_obs::RequestTraceBundle>>,
     log: &mut McpRequestLog,
 ) -> Response {
@@ -622,7 +620,7 @@ async fn dispatch(
                     &snapshot,
                     &auth,
                     request_id,
-                    request_headers,
+                    client,
                     &mcp_server,
                     &mcp_tool,
                     err.status().as_u16(),
@@ -758,7 +756,7 @@ async fn dispatch(
                 &snapshot,
                 &auth,
                 request_id,
-                request_headers,
+                client,
                 &mcp_server,
                 &mcp_tool,
                 StatusCode::OK.as_u16(),
@@ -844,7 +842,7 @@ async fn dispatch(
                         &snapshot,
                         &auth,
                         request_id,
-                        request_headers,
+                        client,
                         &mcp_server,
                         &mcp_tool,
                         StatusCode::OK.as_u16(),
@@ -918,7 +916,7 @@ async fn dispatch(
                         &snapshot,
                         &auth,
                         request_id,
-                        request_headers,
+                        client,
                         &mcp_server,
                         &mcp_tool,
                         StatusCode::OK.as_u16(),
@@ -1072,7 +1070,7 @@ async fn dispatch(
                 &snapshot,
                 &auth,
                 request_id,
-                request_headers,
+                client,
                 &mcp_server,
                 &mcp_tool,
                 response.status().as_u16(),
@@ -1098,7 +1096,7 @@ async fn dispatch(
                 &snapshot,
                 &auth,
                 request_id,
-                request_headers,
+                client,
                 &mcp_server,
                 &mcp_tool,
                 response.status().as_u16(),
@@ -1168,7 +1166,7 @@ async fn dispatch(
                         &snapshot,
                         &auth,
                         request_id,
-                        request_headers,
+                        client,
                         &mcp_server,
                         &mcp_tool,
                         StatusCode::BAD_GATEWAY.as_u16(),
@@ -1214,7 +1212,7 @@ async fn dispatch(
                         &snapshot,
                         &auth,
                         request_id,
-                        request_headers,
+                        client,
                         &mcp_server,
                         &mcp_tool,
                         StatusCode::OK.as_u16(),
@@ -1263,7 +1261,7 @@ async fn dispatch(
             &snapshot,
             &auth,
             request_id,
-            request_headers,
+            client,
             &mcp_server,
             &mcp_tool,
             response.status().as_u16(),
@@ -2018,7 +2016,7 @@ fn emit_tool_call_usage(
     snap: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     request_id: &str,
-    request_headers: &BTreeMap<String, String>,
+    client: &crate::client_ip::ClientOrigin,
     mcp_server: &str,
     mcp_tool: &str,
     status_code: u16,
@@ -2075,7 +2073,9 @@ fn emit_tool_call_usage(
         inbound_protocol: "mcp".to_string(),
         mcp_server_name: mcp_server.to_string(),
         mcp_tool_name: mcp_tool.to_string(),
-        request_headers: request_headers.clone(),
+        client_source_ip: client.source_ip.clone(),
+        client_user_agent: client.user_agent.clone(),
+        request_headers: client.request_headers.clone(),
         guardrail_blocked: refusal.is_some_and(crate::error::ProxyError::is_guardrail_block),
         error_class: refusal
             .map(crate::attempt::error_class)
