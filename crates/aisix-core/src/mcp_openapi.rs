@@ -10,7 +10,9 @@
 //! tools, so the resource loaders (file source, etcd, `aisix validate`) judge
 //! a document with the very walk the runtime serves tools from.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
@@ -156,22 +158,41 @@ pub fn generate(spec: &Value) -> Result<Generation, String> {
     let mut duplicates: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
 
+    let mut own = Vec::new();
+    let mut referenced = Vec::new();
     for (path, path_item) in paths {
-        let Some(path_item) = path_item.as_object() else {
+        let Some(inline) = path_item.as_object() else {
             continue;
         };
-        let referenced = path_item
+        let target = inline
             .get("$ref")
             .and_then(Value::as_str)
             .and_then(|reference| lookup_ref(spec, reference))
             .and_then(Value::as_object)
             .map(|target| {
                 let mut item = target.clone();
-                item.extend(path_item.clone());
+                item.extend(inline.clone());
                 item
             });
-        let path_item = referenced.as_ref().unwrap_or(path_item);
+        let item = Rc::new(target.map_or(Cow::Borrowed(inline), Cow::Owned));
         for method in METHODS {
+            if item.get(method).is_some_and(Value::is_object) {
+                let operations = if inline.contains_key(method) {
+                    &mut own
+                } else {
+                    &mut referenced
+                };
+                operations.push((path, method, item.clone()));
+            }
+        }
+    }
+
+    // Names are handed out in this order, and grants hold a tool by its name:
+    // an operation behind a `$ref` never takes one from an operation written
+    // in place.
+    for operations in [own, referenced] {
+        for (path, method, path_item) in operations {
+            let path_item: &Map<String, Value> = &path_item;
             let Some(operation) = path_item.get(method).and_then(Value::as_object) else {
                 continue;
             };
@@ -860,6 +881,26 @@ mod tests {
         );
         let long = "x".repeat(200);
         assert_eq!(sanitize_tool_name(&long).len(), TOOL_NAME_MAX_LEN);
+    }
+
+    #[test]
+    fn an_operation_behind_a_reference_takes_no_name_from_one_written_in_place() {
+        let generation = generate(&json!({
+            "paths": {
+                "/a": { "$ref": "#/components/pathItems/shared" },
+                "/b": { "get": { "operationId": "list" } },
+            },
+            "components": { "pathItems": {
+                "shared": { "get": { "operationId": "list" } }
+            } }
+        }))
+        .unwrap();
+        let tools: Vec<_> = generation
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.path.as_str()))
+            .collect();
+        assert_eq!(tools, [("list", "/b"), ("list_2", "/a")]);
     }
 
     #[test]

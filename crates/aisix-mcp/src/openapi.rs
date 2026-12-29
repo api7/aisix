@@ -583,7 +583,7 @@ fn path_value(value: &Value, param: &str) -> Result<String, String> {
         Value::Null => return Err(format!("missing required path parameter '{param}'")),
         _ => {
             return Err(format!(
-                "path parameter '{param}' must be a string, number, or boolean, or a list of them"
+                "path parameter '{param}' must be a string, number, or boolean, or a non-empty list of them"
             ))
         }
     };

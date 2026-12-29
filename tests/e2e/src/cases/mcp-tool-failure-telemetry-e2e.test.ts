@@ -444,7 +444,7 @@ describe.each(["full", "metadata_only"] as const)(
 
     test.for([
       [{}, "missing required path parameter 'id'"],
-      [{ id: [] }, "path parameter 'id' must be a string, number, or boolean"],
+      [{ id: [] }, "path parameter 'id' must be a string, number, or boolean, or a non-empty list of them"],
     ] as const)("OpenAPI path argument %j is attributed to the gateway", async ([args, message], ctx) => {
       if (!etcdReachable) return ctx.skip();
       const before = await scrapeMetrics(app!.metricsUrl);
