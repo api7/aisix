@@ -1220,7 +1220,19 @@ fn json_response(
         .cloned()
         .unwrap_or_else(|| HeaderValue::from_static("application/json"));
     resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+    relay_retry_after(&mut resp, upstream_headers);
     resp
+}
+
+/// Tell the caller of a rate-limited upstream how long it asked to wait.
+fn relay_retry_after(resp: &mut Response, upstream_headers: &HeaderMap) {
+    if resp.status() != StatusCode::TOO_MANY_REQUESTS {
+        return;
+    }
+    if let Some(wait) = aisix_gateway::parse_retry_after(upstream_headers) {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(wait.as_secs()));
+    }
 }
 
 // ──────────────────────────── /v1/files ────────────────────────────
@@ -2625,6 +2637,7 @@ async fn relay_file(
         if let Some(ct) = headers.get(header::CONTENT_TYPE) {
             resp.headers_mut().insert(header::CONTENT_TYPE, ct.clone());
         }
+        relay_retry_after(&mut resp, &headers);
         resp
     };
     Ok(resp)
@@ -4403,6 +4416,49 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(upstream.received_requests().await.unwrap().len(), before);
+    }
+
+    /// A key naming only its provider is an OpenAI key, and the upstream's
+    /// `Retry-After` reaches the caller on both kinds of relay.
+    #[tokio::test]
+    async fn a_rate_limited_job_call_keeps_the_retry_after() {
+        let upstream = MockServer::builder().start().await;
+        Mock::given(wm_method("GET"))
+            .respond_with(
+                ResponseTemplate::new(429)
+                    .insert_header("retry-after", "17")
+                    .set_body_json(serde_json::json!({
+                        "error": {"message": "slow down", "type": "rate_limit_error"}
+                    })),
+            )
+            .expect(2)
+            .mount(&upstream)
+            .await;
+        let snap = AisixSnapshot::new();
+        let key: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "pk", "api_key": "sk-up", "provider": "openai",
+            "api_base": upstream.uri()
+        }))
+        .unwrap();
+        snap.provider_keys.insert(ResourceEntry::new(PK_A, key, 1));
+        snap.models.insert(model("m-a", "jobs-a", PK_A));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let app = build_app(snap);
+
+        for uri in [
+            format!("/v1/batches/{}", signed("batch_1", "jobs-a")),
+            format!("/v1/files/{}/content", signed("file-1", "jobs-a")),
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(&uri)
+                .header("authorization", "Bearer sk-caller")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS, "{uri}");
+            assert_eq!(resp.headers()["retry-after"], "17", "{uri}");
+        }
     }
 
     // ---- guards ----
