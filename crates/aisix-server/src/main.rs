@@ -234,11 +234,15 @@ pub fn main() -> anyhow::Result<()> {
     aisix_gateway::tls_policy::install_process_default(&cfg)
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
 
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(CONTROL_RUNTIME_THREADS)
-        .build()?
-        .block_on(async_main(cfg))
+        .build()?;
+    let served = rt.block_on(async_main(cfg));
+    // Dropping the runtime would wait for every blocking task, and a name
+    // lookup its caller gave up on runs until the resolver gives up too.
+    rt.shutdown_background();
+    served
 }
 
 async fn async_main(cfg: Config) -> anyhow::Result<()> {
@@ -393,13 +397,23 @@ fn run_validate(resources: &Path) -> anyhow::Result<()> {
     // Operations whose ids collide after tool-name sanitization load and
     // stay callable under a `_2` / `_3` … suffix, so this is not an error —
     // but the suffixed names are not the ones the spec's author wrote.
-    for (name, duplicates) in openapi_tool_name_collisions(&snapshot.mcp_servers) {
-        eprintln!(
-            "resources file {}: warning: mcp_servers ({name:?}): operations share a tool name \
-             after sanitization and are served with a _2, _3 … suffix: {}",
-            resources.display(),
-            duplicates.join(", "),
-        );
+    for (name, duplicates, skipped) in openapi_generation_anomalies(&snapshot.mcp_servers) {
+        if !duplicates.is_empty() {
+            eprintln!(
+                "resources file {}: warning: mcp_servers ({name:?}): operations share a tool name \
+                 after sanitization and are served with a _2, _3 … suffix: {}",
+                resources.display(),
+                duplicates.join(", "),
+            );
+        }
+        if !skipped.is_empty() {
+            eprintln!(
+                "resources file {}: warning: mcp_servers ({name:?}): operations without an \
+                 application/json request body are not served as tools: {}",
+                resources.display(),
+                skipped.join(", "),
+            );
+        }
     }
     println!(
         "OK: {} loaded {} resource(s)",
@@ -409,19 +423,21 @@ fn run_validate(resources: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `(server name, colliding base tool names)` for each `type: openapi`
-/// server whose operations collide after tool-name sanitization.
-fn openapi_tool_name_collisions(
+/// `(server name, colliding base tool names, skipped operations)` for each
+/// `type: openapi` server that has either.
+fn openapi_generation_anomalies(
     servers: &aisix_core::ResourceTable<aisix_core::McpServer>,
-) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = servers
+) -> Vec<(String, Vec<String>, Vec<String>)> {
+    let mut out: Vec<_> = servers
         .entries()
         .into_iter()
         .filter(|e| e.value.server_type == aisix_core::McpServerType::Openapi)
         .filter_map(|e| {
             let spec = e.value.spec.as_ref()?;
-            let duplicates = aisix_core::mcp_openapi::generate(spec).ok()?.duplicates;
-            (!duplicates.is_empty()).then(|| (e.value.name.clone(), duplicates))
+            let generation = aisix_core::mcp_openapi::generate(spec).ok()?;
+            let (duplicates, skipped) = (generation.duplicates, generation.skipped);
+            (!duplicates.is_empty() || !skipped.is_empty())
+                .then(|| (e.value.name.clone(), duplicates, skipped))
         })
         .collect();
     out.sort();
@@ -841,7 +857,10 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // resolved addresses (DNS works; the failure is higher in the
             // tonic / TLS stack) or logs the raw io::Error (DNS actually
             // fails). Both outcomes narrow triage substantially.
-            probe_etcd_dns(&cfg.etcd.endpoints).await;
+            //
+            // In the background: a DNS server that does not answer takes the
+            // resolver many seconds per endpoint to give up on.
+            tokio::spawn(probe_etcd_dns(cfg.etcd.endpoints.clone()));
 
             // Same extra trust root reused by the etcd dial options.
             let dial_options = etcd_dial_options(&cfg.etcd, extra_ca_pem.as_deref())?;
@@ -1902,7 +1921,7 @@ fn etcd_dial_options(
         if endpoint.starts_with("http://") {
             anyhow::bail!("etcd.tls is set but endpoint {endpoint:?} is not https://");
         }
-        default_domain_from_endpoint(endpoint)?;
+        parse_host_port(endpoint)?;
     }
     let extra_ca_pem = extra_ca_pem.map(<[u8]>::to_vec);
     let last_read = std::sync::Mutex::new(EtcdTlsPem::read(&tls, extra_ca_pem.as_deref())?);
@@ -1921,7 +1940,7 @@ fn etcd_dial_options(
         let domain = tls
             .domain_name
             .clone()
-            .or_else(|| default_domain_from_endpoint(endpoint).ok());
+            .or_else(|| parse_host_port(endpoint).ok().map(|(host, _)| host));
         if let Some(domain) = domain {
             tls_opts = tls_opts.domain_name(domain);
         }
@@ -2150,18 +2169,15 @@ fn spawn_cache_attach(
     });
 }
 
-/// Extract the host portion of a URL-like endpoint (`http://host:2379`,
-/// `https://host:2379`, or bare `host:2379`) for use as the TLS SNI.
 /// Per-endpoint DNS probe logged at info / warn. Not part of the
 /// connect path — purely diagnostic. See the call site in [`run`]
 /// for why this exists.
-async fn probe_etcd_dns(endpoints: &[String]) {
-    for raw in endpoints {
+async fn probe_etcd_dns(endpoints: Vec<String>) {
+    for raw in &endpoints {
         let (host, port) = match parse_host_port(raw) {
             Ok(hp) => hp,
             Err(err) => {
                 tracing::warn!(
-                    endpoint = %raw,
                     error = %err,
                     "etcd endpoint parse failed; skipping DNS probe",
                 );
@@ -2172,7 +2188,6 @@ async fn probe_etcd_dns(endpoints: &[String]) {
             Ok(iter) => {
                 let addrs: Vec<String> = iter.map(|a| a.to_string()).collect();
                 tracing::info!(
-                    endpoint = %raw,
                     host = %host,
                     port,
                     addrs = ?addrs,
@@ -2191,7 +2206,6 @@ async fn probe_etcd_dns(endpoints: &[String]) {
                     cur = src.source();
                 }
                 tracing::warn!(
-                    endpoint = %raw,
                     host = %host,
                     port,
                     error = %chain,
@@ -2203,42 +2217,33 @@ async fn probe_etcd_dns(endpoints: &[String]) {
     }
 }
 
-/// Shared endpoint → (host, port) splitter. Mirrors the logic in
-/// [`default_domain_from_endpoint`] plus a port parse.
+/// The host and port an etcd endpoint names, whatever else its URL carries
+/// (a user, a path). An IPv6 host comes without its brackets.
 fn parse_host_port(endpoint: &str) -> anyhow::Result<(String, u16)> {
-    let without_scheme = endpoint
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(endpoint);
-    let (host, port) = match without_scheme.rsplit_once(':') {
-        Some((h, p)) => (
-            h.trim_matches(|c| c == '[' || c == ']'),
-            p.parse::<u16>()
-                .map_err(|e| anyhow::anyhow!("invalid port {p:?} in {endpoint:?}: {e}"))?,
-        ),
-        // No explicit port — default to the etcd v3 port.
-        None => (without_scheme.trim_matches(|c| c == '[' || c == ']'), 2379),
+    let url = if endpoint.contains("://") {
+        endpoint.to_string()
+    } else {
+        format!("http://{endpoint}")
     };
+    let uri: axum::http::Uri = url
+        .parse()
+        .map_err(|e| anyhow::anyhow!("etcd endpoint is not a valid URL: {e}"))?;
+    let host = uri
+        .host()
+        .unwrap_or_default()
+        .trim_matches(|c| c == '[' || c == ']');
     if host.is_empty() {
-        anyhow::bail!("endpoint {endpoint:?} has no host");
+        anyhow::bail!("etcd endpoint has no host");
     }
+    let authority = uri.authority().map_or("", |a| a.as_str());
+    let port = match authority.rsplit_once(']').unwrap_or(("", authority)).1 {
+        // No explicit port — default to the etcd v3 port.
+        rest if !rest.rsplit('@').next().unwrap_or_default().contains(':') => 2379,
+        _ => uri
+            .port_u16()
+            .ok_or_else(|| anyhow::anyhow!("etcd endpoint has an invalid port"))?,
+    };
     Ok((host.to_string(), port))
-}
-
-fn default_domain_from_endpoint(endpoint: &str) -> anyhow::Result<String> {
-    let without_scheme = endpoint
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(endpoint);
-    let host = without_scheme
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(without_scheme)
-        .trim_matches(|c| c == '[' || c == ']'); // strip IPv6 brackets
-    if host.is_empty() {
-        anyhow::bail!("cannot derive TLS domain_name from endpoint {endpoint:?}");
-    }
-    Ok(host.to_string())
 }
 
 /// The dpmgr origin: the heartbeat URL with its path stripped back off.
@@ -3667,7 +3672,7 @@ fn run_tpc_worker(
     // upstream response is read by the same runtime that is waiting for
     // it. Marked inside the worker because the marker is per thread.
     aisix_gateway::upstream_tls::mark_worker_thread();
-    rt.block_on(async move {
+    let served = rt.block_on(async move {
         // This worker's share of every configured listener, accepted
         // concurrently on its own runtime.
         let mut serving = tokio::task::JoinSet::new();
@@ -3719,7 +3724,10 @@ fn run_tpc_worker(
             }
         }
         served
-    })
+    });
+    // As in `main`: no waiting for a lookup nobody wants any more.
+    rt.shutdown_background();
+    served
 }
 
 /// One thread-per-core worker's share of one configured listener.
@@ -4227,7 +4235,7 @@ models:
     }
 
     #[test]
-    fn validate_reports_colliding_openapi_tool_names_without_failing() {
+    fn validate_reports_openapi_operations_not_served_as_written_without_failing() {
         use std::io::Write as _;
         let mut f = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
         f.write_all(
@@ -4244,6 +4252,11 @@ mcp_servers:
     type: openapi
     url: https://clean.test
     spec: {"paths": {"/a": {"get": {"operationId": "one"}}, "/b": {"get": {"operationId": "two"}}}}
+  - id: 9e3f2c74-6da0-4b5c-9c83-3b2a4f5e6d7c
+    name: uploads
+    type: openapi
+    url: https://uploads.test
+    spec: {"paths": {"/a": {"get": {"operationId": "one"}}, "/up": {"post": {"operationId": "up", "requestBody": {"content": {"multipart/form-data": {}}}}}}}
 "#,
         )
         .unwrap();
@@ -4252,35 +4265,11 @@ mcp_servers:
         let (snapshot, _) =
             aisix_etcd::build_snapshot(&aisix_etcd::file_source::prefixes(), &entries);
         assert_eq!(
-            openapi_tool_name_collisions(&snapshot.mcp_servers),
-            vec![("erp".to_string(), vec!["foo_list".to_string()])]
-        );
-    }
-
-    #[test]
-    fn default_domain_strips_scheme_port_and_brackets() {
-        // Plain hostnames.
-        assert_eq!(
-            default_domain_from_endpoint("http://etcd.aisix.cloud:2379").unwrap(),
-            "etcd.aisix.cloud"
-        );
-        assert_eq!(
-            default_domain_from_endpoint("https://etcd.aisix.cloud:2379").unwrap(),
-            "etcd.aisix.cloud"
-        );
-        assert_eq!(
-            default_domain_from_endpoint("etcd.aisix.cloud:2379").unwrap(),
-            "etcd.aisix.cloud"
-        );
-        assert_eq!(
-            default_domain_from_endpoint("etcd.aisix.cloud").unwrap(),
-            "etcd.aisix.cloud"
-        );
-        // IPv6 addresses show up with brackets; the SNI value should be
-        // the bare numeric literal (TLS libraries reject brackets).
-        assert_eq!(
-            default_domain_from_endpoint("https://[::1]:2379").unwrap(),
-            "::1"
+            openapi_generation_anomalies(&snapshot.mcp_servers),
+            vec![
+                ("erp".to_string(), vec!["foo_list".to_string()], vec![]),
+                ("uploads".to_string(), vec![], vec!["POST /up".to_string()]),
+            ]
         );
     }
 
@@ -4311,41 +4300,44 @@ mcp_servers:
     }
 
     #[test]
-    fn parse_host_port_strips_scheme_and_keeps_port() {
-        let (h, p) = parse_host_port("https://dp-manager:7943").unwrap();
-        assert_eq!(h, "dp-manager");
-        assert_eq!(p, 7943);
-    }
-
-    #[test]
-    fn parse_host_port_defaults_to_2379_when_port_is_omitted() {
-        let (h, p) = parse_host_port("http://etcd.aisix.cloud").unwrap();
-        assert_eq!(h, "etcd.aisix.cloud");
-        assert_eq!(p, 2379);
-    }
-
-    #[test]
-    fn parse_host_port_accepts_bare_host_port() {
-        let (h, p) = parse_host_port("etcd.aisix.cloud:2379").unwrap();
-        assert_eq!(h, "etcd.aisix.cloud");
-        assert_eq!(p, 2379);
+    fn parse_host_port_reads_every_accepted_endpoint_shape() {
+        for (endpoint, host, port) in [
+            ("https://dp-manager:7943", "dp-manager", 7943),
+            ("http://etcd.aisix.cloud", "etcd.aisix.cloud", 2379),
+            ("etcd.aisix.cloud:2379", "etcd.aisix.cloud", 2379),
+            ("etcd.aisix.cloud", "etcd.aisix.cloud", 2379),
+            // TLS libraries reject an IPv6 server name in brackets.
+            ("https://[::1]:2379", "::1", 2379),
+            (
+                "https://user:p%40ss@cp.example.com:7943",
+                "cp.example.com",
+                7943,
+            ),
+            ("https://cp.example.com/api", "cp.example.com", 2379),
+            (
+                "https://user:pass@cp.example.com:7943/",
+                "cp.example.com",
+                7943,
+            ),
+        ] {
+            assert_eq!(
+                parse_host_port(endpoint).unwrap(),
+                (host.to_string(), port),
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]
     fn parse_host_port_rejects_empty_host() {
         // Host portion before the port colon is empty — real-world
         // shape: a stripped prefix that left just ":<port>".
-        let err = parse_host_port(":7943").unwrap_err();
-        assert!(err.to_string().contains("no host"), "unexpected: {err}");
+        assert!(parse_host_port(":7943").is_err());
     }
 
     #[test]
     fn parse_host_port_rejects_non_numeric_port() {
-        let err = parse_host_port("host:abc").unwrap_err();
-        assert!(
-            err.to_string().contains("invalid port"),
-            "unexpected: {err}"
-        );
+        assert!(parse_host_port("host:abc").is_err());
     }
 
     fn managed_with_urls(
