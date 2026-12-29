@@ -829,7 +829,7 @@ where
                     let (retryable, budget_covers) = match &e {
                         ProxyError::Bridge(be) => {
                             let retryable = is_retryable(be, retry_on_429, fallback_statuses);
-                            if retryable {
+                            if retryable && !crate::attempt::names_a_request_error(be) {
                                 state.health.record_failure(&target.model.display_name);
                             }
                             (retryable && permit(be), budget.covers(be))

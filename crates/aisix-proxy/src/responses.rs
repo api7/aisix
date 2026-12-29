@@ -1024,7 +1024,7 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
-                    if retryable {
+                    if retryable && !crate::attempt::is_request_error(&e) {
                         state.health.record_failure(&target.model.display_name);
                     }
                     let moves_on =

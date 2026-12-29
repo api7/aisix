@@ -340,9 +340,13 @@ describe("videos e2e: unified submit/poll/content surface", () => {
       const { id } = await seed!.createApiKey({
         key_hash: createHash("sha256").update(secret).digest("hex"), allowed_models: ["*"], ...extra,
       });
-      await waitConfigPropagation(async () => (await fetch(`${app!.proxyUrl}/v1/models`, {
-        headers: { authorization: `Bearer ${secret}` },
-      })).status === 200);
+      await waitConfigPropagation(async () => {
+        const res = await fetch(`${app!.proxyUrl}/v1/models`, {
+          headers: { authorization: `Bearer ${secret}` },
+        });
+        await res.arrayBuffer();
+        return res.status === 200;
+      });
       return { id, secret };
     };
     await awaitWindowHeadroom();

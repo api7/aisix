@@ -757,7 +757,8 @@ impl HealthTracker {
         }
     }
 
-    /// Record a failed upstream call (any non-4xx bridge error) for `model`.
+    /// Record a failed upstream call for `model`: a retryable error that names
+    /// nothing wrong with the request itself.
     pub fn record_failure(&self, model: &str) {
         self.entries
             .entry(model.to_string())

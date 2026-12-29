@@ -2381,7 +2381,7 @@ async fn dispatch(
                             moves_on,
                             fallback_statuses,
                         );
-                        if retryable {
+                        if retryable && !crate::attempt::names_a_request_error(&err) {
                             state.health.record_failure(&model.display_name);
                         }
                         if let Some((ttl, reason)) =
@@ -3630,7 +3630,7 @@ async fn dispatch(
                         moves_on,
                         fallback_statuses,
                     );
-                    if retryable {
+                    if retryable && !crate::attempt::names_a_request_error(&err) {
                         state.health.record_failure(&model.display_name);
                     }
                     // Cooldown decision is independent of retry — a
