@@ -210,8 +210,12 @@ impl VertexBridge {
             self.anthropic_url(ctx, &creds, "count-tokens", "vertex/anthropic-count-tokens")?;
         let access_token = creds.resolve_access_token(&self.token_minter).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
-        // Token counting takes no beta, and an unknown one is a 400.
+        // Only the betas the body needs: an unknown one is a 400.
         headers.remove("anthropic-beta");
+        let betas = platform::count_tokens_betas(&body).join(",");
+        if let (false, Ok(betas)) = (betas.is_empty(), HeaderValue::from_str(&betas)) {
+            headers.insert("anthropic-beta", betas);
+        }
         let bytes = outbound_bytes(&body)?;
         let client = self.client_for(ctx);
         let started = Instant::now();
