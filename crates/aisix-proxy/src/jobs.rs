@@ -154,7 +154,7 @@ impl JobTarget {
 }
 
 fn supported_adapter(pk: &ProviderKey) -> Option<Adapter> {
-    match pk.adapter {
+    match pk.effective_adapter() {
         Some(Adapter::Openai) => Some(Adapter::Openai),
         Some(Adapter::AzureOpenai) => Some(Adapter::AzureOpenai),
         _ => None,

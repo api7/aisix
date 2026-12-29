@@ -15,8 +15,9 @@ import {
 // E2E: an `azure-openai` Provider Key's `api_version` also picks the route
 // for realtime sessions and the files / batches surface:
 //
-// - unset: the dated routes with their own defaults —
-//   `/openai/realtime?api-version=2024-10-01-preview&deployment=<d>` and
+// - unset: `/openai/v1/realtime?model=<d>`, or for a client that opts into
+//   the preview events (`OpenAI-Beta: realtime=v1`)
+//   `/openai/realtime?api-version=2024-10-01-preview&deployment=<d>`; and
 //   `/openai/files/<id>?api-version=2024-10-21`;
 // - a dated value: the same routes with that version;
 // - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files/<id>`, no
@@ -113,11 +114,17 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     await jobs?.close();
   });
 
-  test.each(versions)("realtime session (%s)", async (version) => {
+  test.each([
+    ["unset", false, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+    ["unset", true, `/openai/realtime?api-version=2024-10-01-preview&deployment=${DEPLOYMENT}`],
+    ["dated", false, `/openai/realtime?api-version=${DATED}&deployment=${DEPLOYMENT}`],
+    ["v1", false, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+    ["v1", true, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+  ] as [Version, boolean, string][])("realtime session (api_version %s, beta client %s)", async (version, beta, expected) => {
     if (!etcdReachable || !app || !realtime) return;
     const before = realtime.handshakes.length;
     const c = new WsClient(`${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=az-rt-${version}`, {
-      headers: { authorization: `Bearer ${CALLER}` },
+      headers: { authorization: `Bearer ${CALLER}`, ...(beta ? { "openai-beta": "realtime=v1" } : {}) },
     });
     const relayed = await new Promise<string>((resolve, reject) => {
       c.on("open", () => c.send(JSON.stringify({ type: "session.update" })));
@@ -129,10 +136,6 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     expect(JSON.parse(relayed).type).toBe("session.updated");
 
     const hs = realtime.handshakes[before]!;
-    const expected =
-      version === "v1"
-        ? `/openai/v1/realtime?model=${DEPLOYMENT}`
-        : `/openai/realtime?api-version=${version === "dated" ? DATED : "2024-10-01-preview"}&deployment=${DEPLOYMENT}`;
     expect(hs.url).toBe(expected);
     expect(hs.headers["api-key"]).toBe(SECRET);
     expect(hs.headers["authorization"]).toBeUndefined();

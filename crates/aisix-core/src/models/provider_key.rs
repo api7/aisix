@@ -84,12 +84,14 @@ pub struct ProviderKey {
     /// they always use the v1 API, `/openai/v1/responses`, with no
     /// `api-version` query, whatever this value.
     ///
-    /// When omitted, each operation uses its own default dated version:
+    /// When omitted, realtime sessions use the v1 API, except that a client
+    /// asking for the preview event format (`OpenAI-Beta: realtime=v1`) is
+    /// connected with `2024-10-01-preview`. Every other operation uses its
+    /// own default dated version:
     /// `2024-10-21` for chat completions (and the Messages requests
     /// translated to it), embeddings, audio transcriptions, audio
     /// translations, files, batches and fine-tuning; `2025-04-01-preview` for
-    /// audio speech, image generations and image edits; `2024-10-01-preview`
-    /// for realtime sessions.
+    /// audio speech, image generations and image edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(regex(pattern = r"^(\d{4}-\d{2}-\d{2}(-preview)?|v1|preview|latest)$"))]
     pub api_version: Option<String>,
@@ -437,6 +439,16 @@ impl UpstreamConnection {
 }
 
 impl ProviderKey {
+    /// The protocol this key's upstream speaks: `adapter`, or the one the
+    /// vendor's own `provider` id implies when `adapter` is not set.
+    pub fn effective_adapter(&self) -> Option<Adapter> {
+        self.adapter.or(match self.provider.as_str() {
+            "openai" => Some(Adapter::Openai),
+            "anthropic" => Some(Adapter::Anthropic),
+            _ => None,
+        })
+    }
+
     /// The OpenAI Chat configuration follows the Hub's provider and adapter precedence.
     pub fn openai_chat_endpoint(&self) -> Option<&ChatCompletionsEndpoint> {
         match (self.provider.as_str(), self.adapter) {
