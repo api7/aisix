@@ -202,6 +202,23 @@ impl Cache for RedisCache {
         }
         Ok(())
     }
+
+    async fn invalidate(&self, key: &str) -> Result<(), CacheError> {
+        let mut conn = match self.conn.acquire().await {
+            Ok(c) => c,
+            Err(e) => {
+                self.note_failure("cache_put");
+                return Err(CacheError::Backend(format!("redis acquire: {e}")));
+            }
+        };
+        let full = self.full_key(key);
+        if let Err(e) = conn.del::<_, ()>(&full).await {
+            self.note_failure("cache_put");
+            self.conn.note_error().await;
+            return Err(CacheError::Backend(format!("redis DEL: {e}")));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

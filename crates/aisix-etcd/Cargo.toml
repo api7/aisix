@@ -27,6 +27,7 @@ hex.workspace = true
 # dependency pulls in, keyed by UUID ids.
 yaml-rust2.workspace = true
 uuid.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

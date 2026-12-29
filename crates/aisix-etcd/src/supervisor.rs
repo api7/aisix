@@ -207,10 +207,6 @@ const MAX_RETAINED_PARTIAL_ROWS: usize = 1024;
 /// here, and a knob would only offer a way to make shutdown hang longer.
 const CACHE_WRITE_DRAIN: Duration = Duration::from_secs(5);
 
-/// The pause before re-entering the cycle after a graceful stream end
-/// (compaction, a server-initiated close), so reconnecting never spins.
-const GRACEFUL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
-
 /// One key whose latest etcd bytes are rejected while its last
 /// successfully loaded value keeps serving (#871, xDS-NACK style).
 /// `entry` pins the last-known-good raw document with the revision it
@@ -1792,7 +1788,16 @@ impl<P: ConfigProvider> Supervisor<P> {
         self.drain_pending_cache_writes().await;
     }
 
-    async fn watch_loop(&self, mut cancel: tokio::sync::watch::Receiver<bool>) {
+    async fn watch_loop(&self, cancel: tokio::sync::watch::Receiver<bool>) {
+        self.watch_loop_with(cancel, crate::backoff::sample_inclusive)
+            .await;
+    }
+
+    async fn watch_loop_with(
+        &self,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        pick_ms: fn(u64, u64) -> u64,
+    ) {
         let mut backoff = ExpBackoff::default();
         // The wait that preceded the current cycle, and when that cycle
         // reached steady state (applied its read and opened its watches).
@@ -1809,12 +1814,13 @@ impl<P: ConfigProvider> Supervisor<P> {
             match outcome {
                 Ok(()) => {
                     // Graceful stream end (compaction or server-initiated
-                    // close). Reset backoff, but still yield a short
-                    // interval before reconnecting so we never spin.
+                    // close). Reset backoff, and wait a jittered interval
+                    // ([100ms, 1500ms]) so gateways do not reconnect in lockstep.
                     backoff.reset();
-                    preceding_delay = GRACEFUL_RECONNECT_DELAY;
+                    let delay = crate::backoff::graceful_delay_with(pick_ms);
+                    preceding_delay = Duration::from_millis(crate::backoff::GRACEFUL_MIN_MS);
                     tokio::select! {
-                        _ = tokio::time::sleep(GRACEFUL_RECONNECT_DELAY) => {}
+                        _ = tokio::time::sleep(delay) => {}
                         _ = cancel.changed() => {
                             if *cancel.borrow() { return; }
                         }
@@ -1839,8 +1845,9 @@ impl<P: ConfigProvider> Supervisor<P> {
                     }) {
                         backoff.reset();
                     }
-                    let delay = backoff.next_delay();
-                    preceding_delay = delay;
+                    let step_ceiling = backoff.current_ceiling();
+                    let delay = backoff.next_delay_with(pick_ms);
+                    preceding_delay = step_ceiling;
                     // A refusal is not a transport hiccup: etcd answered
                     // and said no, and no amount of backing off changes
                     // that. The boot path exits on one, but by here the
@@ -6282,13 +6289,18 @@ mod tests {
         /// The read succeeds and the watch opens, then the server cancels
         /// it after this long.
         Cancelled(Duration),
+        /// The read succeeds and the watch stream closes cleanly after this
+        /// long (`Ok` EOF, e.g. graceful close).
+        GracefulEnd(Duration),
+        /// The read succeeds and the watch stream reports revision compaction.
+        Compacted(Duration),
         /// The read succeeds and the watch create fails after this long:
         /// the cycle never reaches steady state.
         WatchFails(Duration),
     }
 
     /// Fails every cycle the way its script says, and records when each
-    /// failure landed and when the next read began.
+    /// failure or graceful stream close landed and when the next read began.
     struct FlakyProvider {
         script: Mutex<std::collections::VecDeque<Flake>>,
         reads: Mutex<Vec<tokio::time::Instant>>,
@@ -6331,6 +6343,25 @@ mod tests {
             let step = self.script.lock().unwrap().pop_front();
             let after = match step {
                 Some(Flake::Cancelled(after)) => after,
+                Some(Flake::GracefulEnd(after)) => {
+                    let failures = self.failures.clone();
+                    return Ok(Box::new(
+                        stream::once(Box::pin(async move {
+                            tokio::time::sleep(after).await;
+                            failures.lock().unwrap().push(tokio::time::Instant::now());
+                            None::<Result<WatchEvent, ProviderError>>
+                        }))
+                        .filter_map(futures::future::ready),
+                    ));
+                }
+                Some(Flake::Compacted(after)) => {
+                    let failures = self.failures.clone();
+                    return Ok(Box::new(stream::once(Box::pin(async move {
+                        tokio::time::sleep(after).await;
+                        failures.lock().unwrap().push(tokio::time::Instant::now());
+                        Err(ProviderError::Compacted)
+                    }))));
+                }
                 Some(Flake::WatchFails(after)) => {
                     tokio::time::sleep(after).await;
                     self.failures
@@ -6352,8 +6383,9 @@ mod tests {
         }
     }
 
-    /// Runs the supervisor over `script` on virtual time and returns the
-    /// wait between each failure and the read that followed it.
+    /// Runs the supervisor over `script` on virtual time with ceiling delays
+    /// (`|_lo, hi| hi`) to pin exact steady-state threshold boundaries, and
+    /// returns the wait between each failure and the read that followed it.
     async fn retry_delays(script: Vec<Flake>) -> Vec<Duration> {
         let cycles = script.len();
         let provider = Arc::new(FlakyProvider {
@@ -6363,10 +6395,18 @@ mod tests {
         });
         let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let run = tokio::spawn(sup.run(cancel_rx));
-        while provider.reads.lock().unwrap().len() <= cycles {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let sup_task = Arc::clone(&sup);
+        let run = tokio::spawn(async move {
+            sup_task.watch_loop_with(cancel_rx, |_lo, hi| hi).await;
+            sup_task.drain_pending_cache_writes().await;
+        });
+        tokio::time::timeout(S(600), async {
+            while provider.reads.lock().unwrap().len() <= cycles {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("retry_delays scripted cycles did not finish");
         cancel_tx.send(true).unwrap();
         run.await.unwrap();
         let reads = provider.reads.lock().unwrap();
@@ -6435,5 +6475,143 @@ mod tests {
         ])
         .await;
         assert_eq!(delays, vec![S(1), S(2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn production_run_jitters_graceful_and_failure_reconnects_and_cancels_promptly() {
+        const PAIRS: usize = 12;
+        let mut steps = Vec::with_capacity(PAIRS * 2 + 3);
+        for _ in 0..PAIRS {
+            steps.push(Flake::GracefulEnd(Duration::ZERO));
+            steps.push(Flake::ReadFails(Duration::ZERO));
+        }
+        steps.push(Flake::ReadFails(Duration::ZERO));
+        steps.push(Flake::Cancelled(S(10)));
+        steps.push(Flake::ReadFails(Duration::ZERO));
+        let total_events = steps.len();
+
+        let provider = Arc::new(FlakyProvider {
+            script: Mutex::new(steps.into()),
+            reads: Mutex::new(Vec::new()),
+            failures: Arc::new(Mutex::new(Vec::new())),
+        });
+        let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(sup.run(cancel_rx));
+        tokio::time::timeout(S(600), async {
+            while provider.failures.lock().unwrap().len() < total_events {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("scripted cycles did not all record a failure");
+        let cancel_at = tokio::time::Instant::now();
+        cancel_tx.send(true).unwrap();
+        run.await.unwrap();
+        assert_eq!(tokio::time::Instant::now(), cancel_at);
+
+        let reads = provider.reads.lock().unwrap().clone();
+        let events = provider.failures.lock().unwrap().clone();
+        let mut graceful_delays = Vec::with_capacity(PAIRS);
+        let mut step1_delays = Vec::with_capacity(PAIRS);
+        for i in 0..PAIRS {
+            let g_ms = (reads[2 * i + 1] - events[2 * i]).as_millis() as u64;
+            let f1_ms = (reads[2 * i + 2] - events[2 * i + 1]).as_millis() as u64;
+            assert!(
+                (crate::backoff::GRACEFUL_MIN_MS..=crate::backoff::GRACEFUL_MAX_MS).contains(&g_ms),
+                "graceful delay {g_ms}ms outside [100, 1500]"
+            );
+            assert!(
+                (500..=1_000).contains(&f1_ms),
+                "step 1 {f1_ms}ms outside [500, 1000]"
+            );
+            graceful_delays.push(g_ms);
+            step1_delays.push(f1_ms);
+        }
+        assert!(
+            graceful_delays
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 3,
+            "Supervisor::run graceful delays did not jitter: {graceful_delays:?}"
+        );
+        assert!(
+            step1_delays.iter().any(|&d| d < 1_000)
+                && step1_delays
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 3,
+            "Supervisor::run failure delays did not jitter: {step1_delays:?}"
+        );
+
+        let fail2_idx = 2 * PAIRS;
+        let reset_idx = 2 * PAIRS + 1;
+        let fail2_ms = (reads[fail2_idx + 1] - events[fail2_idx]).as_millis() as u64;
+        let reset_ms = (reads[reset_idx + 1] - events[reset_idx]).as_millis() as u64;
+        assert!(
+            (1_000..=2_000).contains(&fail2_ms),
+            "step 2 {fail2_ms}ms outside [1000, 2000]"
+        );
+        assert!(
+            (500..=1_000).contains(&reset_ms),
+            "post-healthy delay {reset_ms}ms did not reset to [500, 1000]"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_loop_honors_interior_jitter_samples_and_tracks_preceding_delay() {
+        let provider = Arc::new(FlakyProvider {
+            script: Mutex::new(
+                vec![
+                    // Midpoint of [100ms, 1500ms] = 800ms.
+                    Flake::GracefulEnd(Duration::ZERO),
+                    // Midpoint of [500ms, 1000ms] = 750ms (ceiling = 1000ms).
+                    Flake::ReadFails(Duration::ZERO),
+                    // Midpoint of [1000ms, 2000ms] = 1500ms (ceiling = 2000ms).
+                    Flake::ReadFails(Duration::ZERO),
+                    // Healthy for 1800ms (>= 1500ms sampled wait, < 2000ms step ceiling)
+                    // -> must NOT reset backoff; escalates to [2000ms, 4000ms] midpoint = 3000ms (ceiling = 4000ms).
+                    Flake::Cancelled(Duration::from_millis(1_800)),
+                    // Healthy for 4000ms (>= 4000ms step ceiling) -> resets to [500ms, 1000ms] midpoint = 750ms.
+                    Flake::Cancelled(Duration::from_millis(4_000)),
+                    // Compaction triggers Ok(()) -> resets backoff and pauses 800ms.
+                    Flake::Compacted(Duration::ZERO),
+                ]
+                .into(),
+            ),
+            reads: Mutex::new(Vec::new()),
+            failures: Arc::new(Mutex::new(Vec::new())),
+        });
+        let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let sup_task = Arc::clone(&sup);
+        let run = tokio::spawn(async move {
+            sup_task
+                .watch_loop_with(cancel_rx, |lo, hi| (lo + hi) / 2)
+                .await;
+            sup_task.drain_pending_cache_writes().await;
+        });
+        tokio::time::timeout(S(600), async {
+            while provider.reads.lock().unwrap().len() <= 6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scripted watch_loop_with cycles did not complete");
+        cancel_tx.send(true).unwrap();
+        run.await.unwrap();
+
+        let reads = provider.reads.lock().unwrap().clone();
+        let events = provider.failures.lock().unwrap().clone();
+        let delays_ms: Vec<u64> = events
+            .iter()
+            .zip(reads.iter().skip(1))
+            .map(|(ev, next)| (*next - *ev).as_millis() as u64)
+            .collect();
+        assert_eq!(delays_ms, vec![800, 750, 1_500, 3_000, 750, 800]);
     }
 }

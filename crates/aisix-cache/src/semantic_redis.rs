@@ -615,6 +615,65 @@ impl SemanticCacheStore for RedisSemanticCache {
         }
         Ok(())
     }
+
+    async fn invalidate_exact(
+        &self,
+        policy_id: &str,
+        generation: u32,
+        scope_fp: &str,
+        exact_key: &str,
+    ) -> Result<(), CacheError> {
+        const CONDITIONAL_DEL_LUA: &str =
+            "if redis.call('HGET', KEYS[1], 'scope_fp') == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
+
+        let memo_index = match self.ensured.get(policy_id) {
+            Some(e) if generation < e.generation => return Ok(()),
+            Some(e) if e.generation == generation => Some(e.index.clone()),
+            _ => None,
+        };
+        let mut conn = self.acquire().await?;
+        let names: Vec<String> = match redis::cmd("FT._LIST").query_async(&mut conn).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.note_failure("semantic_store");
+                self.conn.note_error().await;
+                return Err(CacheError::Backend(format!("redis FT._LIST: {e}")));
+            }
+        };
+        if let Some(ref idx) = memo_index {
+            if !names.iter().any(|n| n == idx) {
+                // Another replica rotated dimensions or dropped this index.
+                self.ensured.remove_if(policy_id, |_, v| &v.index == idx);
+            }
+        }
+        let idx_prefix = format!("{}:idx:{policy_id}:{generation}:", self.prefix);
+        let dims_list: Vec<usize> = names
+            .into_iter()
+            .filter_map(|n| n.strip_prefix(&idx_prefix)?.parse::<usize>().ok())
+            .collect();
+        if dims_list.is_empty() {
+            return Ok(());
+        }
+        let expected_tag = Self::scope_tag(scope_fp);
+        let script = redis::Script::new(CONDITIONAL_DEL_LUA);
+        for dims in dims_list {
+            let doc_key = format!(
+                "{}{exact_key}",
+                self.doc_prefix(policy_id, generation, dims)
+            );
+            if let Err(e) = script
+                .key(&doc_key)
+                .arg(&expected_tag)
+                .invoke_async::<i64>(&mut conn)
+                .await
+            {
+                self.note_failure("semantic_store");
+                self.conn.note_error().await;
+                return Err(CacheError::Backend(format!("redis DEL: {e}")));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

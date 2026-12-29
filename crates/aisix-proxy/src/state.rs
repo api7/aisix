@@ -49,6 +49,103 @@ use crate::routing::RoutingRegistry;
 /// the process.
 pub type SemanticRedisCell = std::sync::OnceLock<Arc<dyn SemanticCacheStore>>;
 
+const CACHE_WRITE_EPOCH_STRIPES: usize = 4096;
+
+struct CacheEpochStripe {
+    /// Even when no post-upstream cache mutation is in progress on this stripe;
+    /// odd while an L2+L1 refresh or invalidation critical section is active.
+    epoch: std::sync::atomic::AtomicU64,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl Default for CacheEpochStripe {
+    fn default() -> Self {
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+/// Fixed-size striped epoch coordinator that prevents concurrent L2->L1
+/// backfills from resurrecting stale responses across an L2+L1 refresh or
+/// oversized invalidation. Never held across remote embedding HTTP calls.
+pub struct CacheWriteEpochs {
+    stripes: Box<[CacheEpochStripe]>,
+    hasher: std::collections::hash_map::RandomState,
+}
+
+pub struct CacheEpochWriteGuard<'a> {
+    stripe: &'a CacheEpochStripe,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for CacheEpochWriteGuard<'_> {
+    fn drop(&mut self) {
+        // Advance from odd (in-flight write) to the next even epoch while
+        // `_guard` is still held (struct fields drop after `Drop::drop`).
+        self.stripe.epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Default for CacheWriteEpochs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CacheWriteEpochs {
+    pub fn new() -> Self {
+        let mut vec = Vec::with_capacity(CACHE_WRITE_EPOCH_STRIPES);
+        vec.resize_with(CACHE_WRITE_EPOCH_STRIPES, CacheEpochStripe::default);
+        Self {
+            stripes: vec.into_boxed_slice(),
+            hasher: std::collections::hash_map::RandomState::new(),
+        }
+    }
+
+    fn stripe(&self, partition_key: &str) -> &CacheEpochStripe {
+        use std::hash::BuildHasher;
+        let idx = (self.hasher.hash_one(partition_key) as usize) % CACHE_WRITE_EPOCH_STRIPES;
+        &self.stripes[idx]
+    }
+
+    /// Lock-free epoch read taken immediately before `SemanticCacheStore::lookup`.
+    pub fn snapshot(&self, partition_key: &str) -> u64 {
+        self.stripe(partition_key).epoch.load(Ordering::Acquire)
+    }
+
+    /// Enter an L2+L1 post-upstream write/invalidation critical section.
+    pub async fn begin_write(&self, partition_key: &str) -> CacheEpochWriteGuard<'_> {
+        let stripe = self.stripe(partition_key);
+        let guard = stripe.lock.lock().await;
+        stripe.epoch.fetch_add(1, Ordering::AcqRel);
+        CacheEpochWriteGuard {
+            stripe,
+            _guard: guard,
+        }
+    }
+
+    /// Acquire the stripe mutex for an L2->L1 backfill only if no write was
+    /// active at `observed_epoch` and no write has occurred since.
+    pub async fn lock_if_unchanged(
+        &self,
+        partition_key: &str,
+        observed_epoch: u64,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if observed_epoch & 1 != 0 {
+            return None;
+        }
+        let stripe = self.stripe(partition_key);
+        let guard = stripe.lock.lock().await;
+        if stripe.epoch.load(Ordering::Acquire) == observed_epoch {
+            Some(guard)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CacheBackends {
     memory: Arc<dyn Cache>,
@@ -101,21 +198,37 @@ pub struct CacheBackends {
     /// embedding call.
     exact_degraded: Arc<AtomicBool>,
     semantic_degraded: Arc<AtomicBool>,
+    write_epochs: Arc<CacheWriteEpochs>,
 }
 
 impl CacheBackends {
     pub fn new(memory: Arc<dyn Cache>, redis: Option<Arc<dyn Cache>>) -> Self {
+        Self::with_stores(memory, Arc::new(MemorySemanticCache::new()), redis)
+    }
+
+    /// Construct with explicit exact and semantic in-process stores (used by
+    /// `new` and deterministic cross-layer interleaving tests).
+    pub fn with_stores(
+        memory: Arc<dyn Cache>,
+        semantic_memory: Arc<dyn SemanticCacheStore>,
+        redis: Option<Arc<dyn Cache>>,
+    ) -> Self {
         Self {
             memory,
             redis,
-            semantic_memory: Arc::new(MemorySemanticCache::new()),
+            semantic_memory,
             semantic_redis: Arc::new(SemanticRedisCell::new()),
             redis_warned: Arc::new(DashSet::new()),
             semantic_redis_warned: Arc::new(DashSet::new()),
             semantic_resolve_warned: Arc::new(DashSet::new()),
             exact_degraded: Arc::new(AtomicBool::new(false)),
             semantic_degraded: Arc::new(AtomicBool::new(false)),
+            write_epochs: Arc::new(CacheWriteEpochs::new()),
         }
+    }
+
+    pub(crate) fn write_epochs(&self) -> &CacheWriteEpochs {
+        &self.write_epochs
     }
 
     /// Entries held by the in-process exact-match response cache.
