@@ -197,7 +197,7 @@ impl PiiGuardrail {
         on_buffer_exceeded_fail_open: bool,
     ) -> Self {
         use aisix_core::models::GuardrailHookPoint as HP;
-        let finds_private_keys = rules.iter().any(|r| r.name() == "private_key");
+        let finds_private_keys = rules.iter().any(|r| r.pattern_contains("-----BEGIN"));
         Self {
             finds_private_keys,
             rules,
@@ -871,6 +871,13 @@ mod tests {
                 0,
                 "key: -----BEGIN RSA PRIVATE KEY-----\nMIIEabc\nxyz "
             ),
+            "key: ",
+        );
+        // An operator's rule for them, whatever its name.
+        let pem = r"(?s)-----BEGIN PRIVATE KEY-----.*?-----END PRIVATE KEY-----";
+        let custom = PiiRule::new("pem", pem, PiiAction::Mask, None).unwrap();
+        assert_eq!(
+            released(vec![custom], 0, "key: -----BEGIN PRIVATE KEY-----\nMIIE "),
             "key: ",
         );
         // Closed, or not a private key: released.

@@ -454,13 +454,13 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
       .join("");
   const LAST = (events: string[]) => events.some((e) => e === "[DONE]" || /"type":"(message_stop|response\.completed)"/.test(e));
 
-  test.each([
+  test.for([
     ["the first of two choices", "pw-ended-choice", "/v1/chat/completions", { messages, n: 2 }, INTRO + CLEAN_TEXT],
     ["the first of two content blocks", "pw-ended-block", "/v1/messages", { messages, max_tokens: 99 }, INTRO + CLEAN_TEXT],
     ["the first of two output items", "pw-ended-item", "/v1/responses", { input: "report" }, INTRO + CLEAN_TEXT],
     ["a delta with no tool call in its list", "pw-no-calls", "/v1/chat/completions", { messages }, CLEAN_TEXT],
-  ] as const)("%s does not hold back what follows it", async (_what, model, path, body, text) => {
-    if (!app) return;
+  ] as const)("%s does not hold back what follows it", async ([_what, model, path, body, text], ctx) => {
+    if (!app) return ctx.skip();
     const res = await post(path, { model, ...body });
     expect(res.status).toBe(200);
     const sse = new SseReader(res.body!.getReader());

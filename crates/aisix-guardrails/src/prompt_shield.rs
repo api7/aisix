@@ -121,8 +121,8 @@ impl PromptShieldGuardrail {
     /// Check `text` against Prompt Shield, splitting it into ≤10 000-char
     /// chunks. Returns `Block` on the first chunk where
     /// `attackDetected=true`; returns `Allow` when all chunks pass. Failing
-    /// open, the chunks after a failed one are still checked, unless it timed
-    /// out: a service that does not answer costs one timeout.
+    /// open, the chunks after a failed one are still checked, unless they would
+    /// fail the same way.
     async fn shield(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         let mut verdict = GuardrailVerdict::Allow;
         for chunk in chunk_text(text, MAX_PROMPT_CHARS) {
@@ -138,13 +138,13 @@ impl PromptShieldGuardrail {
                 }
                 Ok(false) => {} // clean — continue to next chunk
                 Err(failure) => {
-                    let timed_out = matches!(failure.failure, AcsFailure::Timeout);
+                    let repeats = failure.failure.repeats();
                     let failed = self.handle_failure(failure, fail_open);
                     if failed.is_block() {
                         return failed;
                     }
                     verdict = verdict.merged_with(failed);
-                    if timed_out {
+                    if repeats {
                         break;
                     }
                 }
@@ -265,6 +265,15 @@ enum AcsFailure {
 }
 
 impl AcsFailure {
+    /// Whether a call with another text would fail the same way: the service
+    /// does not answer, or refuses the caller rather than the text.
+    fn repeats(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Throttled | Self::IoError | Self::ConfigError
+        )
+    }
+
     fn bypass_tag(&self) -> &'static str {
         match self {
             Self::Timeout => "azure_cs_timeout",
@@ -959,8 +968,8 @@ mod tests {
     }
 
     /// Failing open, one chunk the service could not judge does not let the
-    /// rest of the text through unread; one it did not answer in time does,
-    /// so a hung service costs one timeout.
+    /// rest of the text through unread; one that every other chunk would get
+    /// too does.
     #[tokio::test]
     async fn a_chunk_after_a_failed_one_is_still_checked() {
         for (failed, want_block) in [
@@ -969,6 +978,8 @@ mod tests {
                 ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
                 false,
             ),
+            (ResponseTemplate::new(401), false),
+            (ResponseTemplate::new(429), false),
         ] {
             let server = MockServer::builder().start().await;
             Mock::given(method("POST"))

@@ -348,6 +348,16 @@ pub(crate) fn carries_no_scanned_output(chunk: &ChatChunk) -> bool {
         && !carries_tool_call(chunk)
 }
 
+/// Whether a chunk carries audio, an image or a field no guardrail knows.
+fn carries_unread_output(chunk: &ChatChunk) -> bool {
+    chunk.delta.audio.is_some()
+        || (chunk.delta.extra.iter()).any(|(name, value)| {
+            !value.is_null()
+                && !matches!(name.as_str(), "refusal" | "function_call")
+                && !REASONING_FIELDS.contains(&name.as_str())
+        })
+}
+
 /// Whether a held chunk carries a tool call, which a `hold_tail` window holds
 /// until the response ends so its arguments are masked whole.
 fn carries_tool_call(chunk: &ChatChunk) -> bool {
@@ -644,8 +654,10 @@ impl ChunkWindow {
 
     /// Whether `chunk` carries nothing the guardrails read and nothing of its
     /// choice is held ahead of it in `pending`, so it goes out as it arrives.
+    /// Audio and images do not while a rule may refuse them for themselves.
     pub(crate) fn passes(&self, pending: &[ChatChunk], chunk: &ChatChunk) -> bool {
         carries_no_scanned_output(chunk)
+            && !(self.chain.refuses_output_without_text() && carries_unread_output(chunk))
             && self
                 .hold
                 .passes_unscanned(pending.iter().any(|c| c.choice_index == chunk.choice_index))

@@ -204,12 +204,13 @@ describe("guardrails scan content text, not wire framing", () => {
     const ask = async (content: OpenAI.ChatCompletionContentPart[]) => {
       moderated.length = 0;
       await client.chat.completions.create({ model: "scan-text-jobs", messages: [{ role: "user", content }] });
-      return moderated[0];
+      return [...moderated];
     };
-    expect(await ask([{ type: "text", text: "What is in this picture?" }, image])).toBe("What is in this picture?");
-    expect(await ask([{ type: "text", text: "Compare these:" }, image, { type: "text", text: "and explain." }])).toBe(
+    expect(await ask([{ type: "text", text: "What is in this picture?" }, image])).toEqual(["What is in this picture?", "ok"]);
+    expect(await ask([{ type: "text", text: "Compare these:" }, image, { type: "text", text: "and explain." }])).toEqual([
       "Compare these:\nand explain.",
-    );
+      "ok",
+    ]);
   });
 
   test("Realtime: each frame is read by its text, and a value split across deltas is read whole", async (ctx) => {

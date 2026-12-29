@@ -518,9 +518,8 @@ impl PresidioGuardrail {
     }
 }
 
-/// `call`, or `None` without making it once an earlier one has timed out: a
-/// service that does not answer costs the request one timeout, not one per
-/// batch of texts.
+/// `call`, or `None` without making it once an earlier one failed in a way
+/// every other would ([`PresidioFailure::repeats`]).
 async fn unless_stalled<T>(
     stalled: &AtomicBool,
     call: impl std::future::Future<Output = Result<T, CallFailure<PresidioFailure>>>,
@@ -530,7 +529,7 @@ async fn unless_stalled<T>(
     }
     let answer = call.await;
     if let Err(failure) = &answer {
-        if matches!(failure.failure, PresidioFailure::Timeout) {
+        if failure.failure.repeats() {
             stalled.store(true, Ordering::Relaxed);
         }
     }
@@ -574,6 +573,15 @@ enum PresidioFailure {
 }
 
 impl PresidioFailure {
+    /// Whether a call with another text would fail the same way: the service
+    /// does not answer, or refuses the caller rather than the text.
+    fn repeats(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Throttled | Self::IoError | Self::ConfigError
+        )
+    }
+
     fn bypass_tag(&self) -> &'static str {
         match self {
             Self::Timeout => "presidio_timeout",

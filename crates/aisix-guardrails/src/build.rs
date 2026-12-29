@@ -299,7 +299,17 @@ impl GuardrailInstances {
             embedder,
             salt.as_deref(),
         );
-        let previous = self.by_id.remove(&entry.id).map(|slot| slot.outcome);
+        let previous = self.by_id.get(&entry.id).map(|slot| slot.outcome.clone());
+        let (serving, stale_since) = match (&built, previous) {
+            (Err(_), Some(previous)) => (
+                previous.serving,
+                previous.rejection.and_then(|r| r.serving_stale_since),
+            ),
+            _ => (None, None),
+        };
+        let serving_stale_since = serving
+            .is_some()
+            .then(|| stale_since.unwrap_or_else(chrono::Utc::now));
         let outcome = match built {
             Ok(built) => RowBuild {
                 serving: built.map(|g| (Arc::clone(entry), g)),
@@ -310,30 +320,26 @@ impl GuardrailInstances {
                     guardrail_id = %entry.id,
                     guardrail_name = %entry.value.name,
                     error = %err,
-                    "skipping guardrail with invalid config",
+                    "{}",
+                    if serving.is_some() {
+                        "guardrail could not be built; its last good version stays in force"
+                    } else {
+                        "skipping guardrail that could not be built"
+                    },
                 );
                 // Says nothing about the row, so the next build tries
-                // again rather than remembering it.
+                // again rather than remembering it. The slot keeps the last
+                // good version, under the row that was built from.
                 return RowBuild {
-                    serving: None,
+                    serving,
                     rejection: Some(GuardrailBuildRejection {
                         id: entry.id.clone(),
                         reason: err.status_reason(),
-                        serving_stale_since: None,
+                        serving_stale_since,
                     }),
                 };
             }
             Err(err) => {
-                let (serving, stale_since) = match previous {
-                    Some(previous) => (
-                        previous.serving,
-                        previous.rejection.and_then(|r| r.serving_stale_since),
-                    ),
-                    None => (None, None),
-                };
-                let serving_stale_since = serving
-                    .is_some()
-                    .then(|| stale_since.unwrap_or_else(chrono::Utc::now));
                 tracing::warn!(
                     guardrail_id = %entry.id,
                     guardrail_name = %entry.value.name,
@@ -535,7 +541,9 @@ fn apply_enforcement_mode(row: &DomainGuardrail, inner: Arc<dyn Guardrail>) -> A
 
 fn build_one_inner(
     row: &DomainGuardrail,
-    bedrock_endpoint_url: Option<&str>,
+    #[cfg_attr(not(feature = "bedrock"), allow(unused_variables))] bedrock_endpoint_url: Option<
+        &str,
+    >,
     embedder: &GuardrailEmbedderSlot,
     #[cfg_attr(not(feature = "presidio"), allow(unused_variables))] salt: Option<&str>,
 ) -> Result<Option<Arc<dyn Guardrail>>, BuildError> {
@@ -1727,6 +1735,9 @@ fn build_index_from_snapshot_reported(
                     && row.enforcement_mode == "block"
                     && row.input_messages == GuardrailInputMessages::All =>
             {
+                // What the row was before it became this kind is not a version
+                // to fall back to.
+                instances.by_id.remove(gid);
                 let policy =
                     IndexedGuardrail::Headroom(Arc::new(aisix_gateway::headroom::Policy::new(
                         gid,
@@ -2442,6 +2453,25 @@ mod tests {
             );
             assert_eq!(unbuildable_guardrail_rows(&table, None), vec![], "{config}");
 
+            crate::FAIL_HTTP_CLIENT.set(false);
+            let (chain, rejected) =
+                build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
+            assert_eq!(chain.applied().len(), 2, "{config}");
+            assert_eq!(rejected, vec![], "{config}");
+
+            // Nor does it take the version in force away from an edited row.
+            table.insert(entry(
+                "remote",
+                "g-remote",
+                parse(&format!(r#"{{"name":"renamed",{config}}}"#)),
+            ));
+            crate::FAIL_HTTP_CLIENT.set(true);
+            for _ in 0..2 {
+                let (chain, rejected) =
+                    build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
+                assert_eq!(chain.applied().len(), 2, "{config}");
+                assert!(rejected[0].serving_stale_since.is_some(), "{config}");
+            }
             crate::FAIL_HTTP_CLIENT.set(false);
             let (chain, rejected) =
                 build_chain_from_snapshot_reported(&table, None, &none, &mut instances);

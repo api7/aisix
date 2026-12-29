@@ -28,7 +28,6 @@ mod bedrock;
 mod build;
 mod call_error;
 mod chain;
-#[cfg(any(feature = "azure-content-safety", feature = "aliyun-text-moderation"))]
 mod chunk;
 mod custom;
 mod index;
@@ -1383,6 +1382,13 @@ pub trait Guardrail: Send + Sync + 'static {
     fn redact_input_text_in_turn(&self, text: &str, in_latest_turn: bool) -> Option<Redaction> {
         let _ = in_latest_turn;
         self.redact_input_text(text)
+    }
+
+    /// Whether an OUTPUT hook that enforces can refuse a response for something
+    /// other than its text. A relay then holds audio and images, which carry
+    /// none, for its verdict; only an operator's script can.
+    fn refuses_output_without_text(&self) -> bool {
+        false
     }
 
     // --- remote segment moderation (#932 bedrock follow-up) ---------------

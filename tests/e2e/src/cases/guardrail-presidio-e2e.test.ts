@@ -14,6 +14,7 @@ import {
   type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
+  waitStatusConfigSynced,
 } from "../harness/index.js";
 
 // E2E: the `presidio` guardrail (#52) — PII detection + anonymization
@@ -468,8 +469,8 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
       return;
     }
     await seed.update("guardrails", guardrailId, guardrailBody("hash"));
+    await waitStatusConfigSynced(app.metricsUrl, seed);
 
-    // Propagation probe: the anonymized reply stops naming the entity type.
     const reply = async () => {
       const r = await client().chat.completions.create({
         model: "presidio-e2e",
@@ -477,7 +478,6 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
       });
       return r.choices[0]?.message?.content ?? "";
     };
-    await waitConfigPropagation(async () => !(await reply()).includes("<EMAIL_ADDRESS>"));
 
     // One value hashes to one pseudonym, request after request and on both
     // hooks: the salt comes from the environment, not from the anonymizer.

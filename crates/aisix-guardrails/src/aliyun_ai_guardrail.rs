@@ -203,8 +203,8 @@ impl AliyunAiGuardrail {
     /// clean verdict (AISIX-Cloud#1381). The first chunk that blocks decides,
     /// and so does the first that fails when failing closed. Failing open, a
     /// chunk whose call failed passes as it is and the rest is still checked,
-    /// except that no call is made once one of those sharing `stalled` has
-    /// timed out: a service that does not answer costs one timeout.
+    /// except that no call is made once one of those sharing `stalled` failed
+    /// in a way every other would ([`AliyunFailure::repeats`]).
     async fn scan(
         &self,
         joined: Arc<String>,
@@ -238,13 +238,13 @@ impl AliyunAiGuardrail {
             let reply = match outcome {
                 Ok(reply) => reply,
                 Err(failure) => {
-                    let timed_out = matches!(failure.failure, AliyunFailure::Timeout);
+                    let repeats = failure.failure.repeats();
                     let verdict = self.handle_failure(failure, &diag, fail_open);
                     if verdict.is_block() {
                         scan.verdict = verdict;
                         return scan;
                     }
-                    if timed_out {
+                    if repeats {
                         stalled.store(true, Ordering::Relaxed);
                     }
                     if scan.verdict == GuardrailVerdict::Allow {

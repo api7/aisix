@@ -10,6 +10,7 @@ import {
   waitConfigPropagation,
   type OpenAiUpstream,
   type SpawnedApp,
+  waitStatusConfigSynced,
 } from "../harness/index.js";
 import { pickFreePort } from "../harness/ports.js";
 
@@ -444,12 +445,8 @@ describe("semantic routing e2e", () => {
       ...value,
       api_base: `${after.baseUrl}/v1`,
     });
-    let route: string | null = null;
-    await waitConfigPropagation(async () => {
-      route = (await chat("moved-router", "a contract, again")).route;
-      return after.receivedInputs().length > 0;
-    });
-    expect(route).toBe("legal");
+    await waitStatusConfigSynced(app.metricsUrl, seed);
+    expect((await chat("moved-router", "a contract, again")).route).toBe("legal");
     expect(after.receivedInputs()[0]).toEqual(["a contract, again", COLD_LEGAL_EXAMPLE]);
   });
 

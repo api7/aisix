@@ -90,6 +90,7 @@
 //! The score sink is the request's [`GuardrailAuditLog`], bound per request
 //! by the chain — see [`Guardrail::bind_score_log`].
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -97,6 +98,7 @@ use aisix_core::best_similarity_by;
 use aisix_core::models::{GuardrailHookPoint, GuardrailScore, SemanticConfig};
 use aisix_gateway::{ChatFormat, ChatMessage, ChatResponse, Role};
 use async_trait::async_trait;
+use futures::StreamExt;
 
 use crate::{
     EmbedError, EmbedFailure, Embedded, Guardrail, GuardrailAuditLog, GuardrailEmbedder,
@@ -248,24 +250,34 @@ impl SemanticGuardrail {
         let mut verdict = GuardrailVerdict::Allow;
         let mut failures: Vec<EmbedError> = Vec::new();
 
-        for (text, answer) in texts.iter().zip(embedded.vectors) {
-            let pieces = match answer {
-                Ok(vector) => Pieces {
-                    vectors: vec![(vector, 1)],
-                    failed: None,
-                },
-                // Once a call failed for another reason, the next would too.
-                Err(failure)
-                    if failure.failure == EmbedFailure::TooLarge
-                        && failures.iter().all(|f| f.failure == EmbedFailure::TooLarge) =>
-                {
-                    self.embed_in_pieces(text, failure).await
+        // Once a call failed for another reason than the length of its text,
+        // the next would too.
+        let (texts, gave_up) = (&texts, &AtomicBool::new(gave_up(&embedded.vectors)));
+        let mut answers = futures::stream::iter(embedded.vectors.into_iter().enumerate())
+            .map(|(i, answer)| async move {
+                let pieces = match answer {
+                    Ok(vector) => Pieces {
+                        vectors: vec![(vector, 1)],
+                        failed: None,
+                    },
+                    Err(failure)
+                        if failure.failure == EmbedFailure::TooLarge
+                            && !gave_up.load(Ordering::Relaxed) =>
+                    {
+                        self.embed_in_pieces(&texts[i], failure).await
+                    }
+                    Err(failure) => Pieces {
+                        vectors: Vec::new(),
+                        failed: Some(failure),
+                    },
+                };
+                if (pieces.failed.as_ref()).is_some_and(|f| f.failure != EmbedFailure::TooLarge) {
+                    gave_up.store(true, Ordering::Relaxed);
                 }
-                Err(failure) => Pieces {
-                    vectors: Vec::new(),
-                    failed: Some(failure),
-                },
-            };
+                pieces
+            })
+            .buffered(crate::MAX_CONCURRENT_CALLS);
+        while let Some(pieces) = answers.next().await {
             let scored = self.judge(&pieces, deny_vecs, allow_vecs);
             failures.extend(pieces.failed);
             if let Some((i, score)) = scored.deny {
@@ -373,11 +385,14 @@ impl SemanticGuardrail {
                 return out;
             }
         };
+        let gave_up = gave_up(&answers);
         for (piece, answer) in rest.iter().zip(answers) {
             match answer {
                 Ok(vector) => out.vectors.push((vector, piece.chars().count())),
                 Err(failure)
-                    if failure.failure == EmbedFailure::TooLarge && out.failed.is_none() =>
+                    if failure.failure == EmbedFailure::TooLarge
+                        && out.failed.is_none()
+                        && !gave_up =>
                 {
                     let more = Box::pin(self.embed_in_pieces(piece, failure)).await;
                     out.vectors.extend(more.vectors);
@@ -495,6 +510,15 @@ impl SemanticGuardrail {
             )
         }
     }
+}
+
+/// Whether a call failed for another reason than the length of its text: the
+/// next would too.
+fn gave_up(answers: &[Result<Vec<f32>, EmbedError>]) -> bool {
+    (answers.iter()).any(|a| {
+        a.as_ref()
+            .is_err_and(|f| f.failure != EmbedFailure::TooLarge)
+    })
 }
 
 /// The vectors of one screened text, each with the length of its piece in

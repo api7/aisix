@@ -132,8 +132,8 @@ impl TextModerationGuardrail {
     /// Scan `text` in ≤10 000-char chunks. Returns `Block` on the first
     /// chunk that crosses a category threshold or hits a blocklist;
     /// `Allow` when every chunk is clean; the fail-open mapping on error,
-    /// with the chunks after a failed one still checked unless it timed out:
-    /// a service that does not answer costs one timeout.
+    /// with the chunks after a failed one still checked unless they would fail
+    /// the same way.
     async fn scan(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         let mut verdict = GuardrailVerdict::Allow;
         for chunk in chunk_text(text, MAX_TEXT_CHARS) {
@@ -147,13 +147,13 @@ impl TextModerationGuardrail {
                     }
                 }
                 Err(failure) => {
-                    let timed_out = matches!(failure.failure, AcsFailure::Timeout);
+                    let repeats = failure.failure.repeats();
                     let failed = self.handle_failure(failure, fail_open);
                     if failed.is_block() {
                         return failed;
                     }
                     verdict = verdict.merged_with(failed);
-                    if timed_out {
+                    if repeats {
                         break;
                     }
                 }
@@ -295,6 +295,15 @@ enum AcsFailure {
 }
 
 impl AcsFailure {
+    /// Whether a call with another text would fail the same way: the service
+    /// does not answer, or refuses the caller rather than the text.
+    fn repeats(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Throttled | Self::IoError | Self::ConfigError
+        )
+    }
+
     fn bypass_tag(&self) -> &'static str {
         match self {
             Self::Timeout => "azure_cs_timeout",

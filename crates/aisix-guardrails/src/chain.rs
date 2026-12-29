@@ -1254,6 +1254,12 @@ impl Guardrail for GuardrailChain {
         (verdict, hits)
     }
 
+    fn refuses_output_without_text(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.guardrail.refuses_output_without_text())
+    }
+
     fn moderates_segments(&self) -> bool {
         self.members
             .iter()

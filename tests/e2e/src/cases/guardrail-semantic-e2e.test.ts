@@ -58,6 +58,8 @@ interface EmbeddingMock {
   baseUrl: string;
   /** The texts of each call, in order. */
   received(): string[][];
+  /** How often a call came in while no other was open. */
+  rounds(): number;
   close(): Promise<void>;
 }
 
@@ -95,11 +97,16 @@ async function startEmbeddingMock(
   opts: { fail?: boolean; unusable?: Unusable; limits?: Limits } = {},
 ): Promise<EmbeddingMock> {
   const received: string[][] = [];
+  let open = 0;
+  let rounds = 0;
   const server: Server = createServer((req, res) => {
     res.on("error", () => {});
+    if (open++ === 0) rounds++;
+    res.on("close", () => open--);
     let raw = "";
     req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
-    req.on("end", () => {
+    req.on("end", async () => {
+      if (opts.limits) await new Promise((resolve) => setTimeout(resolve, 10));
       if (!req.url?.includes("/embeddings")) {
         res.statusCode = 404;
         res.end("{}");
@@ -159,6 +166,7 @@ async function startEmbeddingMock(
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     received: () => received,
+    rounds: () => rounds,
     async close() {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -192,6 +200,7 @@ describe("semantic guardrail kind e2e", () => {
   let etcdReachable = false;
   const upstreams: OpenAiUpstream[] = [];
   const embedMocks: EmbeddingMock[] = [];
+  let limitedEmbeddings: EmbeddingMock | undefined;
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -345,6 +354,7 @@ describe("semantic guardrail kind e2e", () => {
     const limited = await startEmbeddingMock({
       limits: { maxInputs: 4, maxChars: 64, never: "~" },
     });
+    limitedEmbeddings = limited;
     embedMocks.push(limited);
     await createEmbeddingModel("embed-limited", limited);
     const limitedClosed = await chatUpstreamReplying("upstream-answered");
@@ -626,6 +636,21 @@ describe("semantic guardrail kind e2e", () => {
       expect(buried.errorMessage).not.toContain("semantic_");
     },
   );
+
+  test("many texts over the limit are not divided one after another", async (ctx) => {
+    if (!etcdReachable || !app || !limitedEmbeddings) {
+      ctx.skip();
+      return;
+    }
+    const filler = "what is the weather like over there today? ";
+    const turns = [...Array(20).keys()].map((i) => ({
+      role: "user",
+      content: `${i} ${filler.repeat(8)}`,
+    }));
+    const before = limitedEmbeddings.rounds();
+    expect((await chat("limited-closed-chat", turns)).status).toBe(200);
+    expect(limitedEmbeddings.rounds() - before).toBeLessThan(40);
+  });
 
   test("a text too long however divided follows fail_open and keeps other matches", async (ctx) => {
     if (!etcdReachable || !app) {

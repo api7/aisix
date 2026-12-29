@@ -1723,31 +1723,35 @@ fn embed_part<'a>(
                     .map_err(Arc::new),
                 }
             };
-            match answered {
+            let part = match answered {
                 Ok(vectors) => {
                     out.extend(vectors.into_iter().map(Ok));
-                    let parts: Vec<_> = texts[out.len()..]
-                        .chunks(batch.len())
-                        .map(|part| embed_part(call, part, shared))
-                        .collect();
-                    let mut answers =
-                        futures::stream::iter(parts).buffered(MAX_CONCURRENT_EMBED_CALLS);
-                    while let Some(part) = answers.next().await {
-                        out.extend(part);
-                    }
+                    batch.len()
                 }
                 Err(e) if batch.len() > 1 && refuses_request(&e) => {
                     size = batch.len().div_ceil(2);
+                    continue;
                 }
                 Err(e) if input_too_long(&e) => {
                     out.push(Err(e));
-                    // It may have been what the larger batches were refused for.
-                    size = texts.len();
+                    // It may have been what the larger batches were refused
+                    // for, so the rest starts over, in parts at a time: each
+                    // can hold another such text.
+                    (rest.len() - 1).div_ceil(MAX_CONCURRENT_EMBED_CALLS)
                 }
                 Err(e) => {
                     let _ = shared.failed.set(Arc::clone(&e));
                     out.resize_with(texts.len(), || Err(Arc::clone(&e)));
+                    break;
                 }
+            };
+            let parts: Vec<_> = texts[out.len()..]
+                .chunks(part.max(1))
+                .map(|part| embed_part(call, part, shared))
+                .collect();
+            let mut answers = futures::stream::iter(parts).buffered(MAX_CONCURRENT_EMBED_CALLS);
+            while let Some(part) = answers.next().await {
+                out.extend(part);
             }
         }
         out

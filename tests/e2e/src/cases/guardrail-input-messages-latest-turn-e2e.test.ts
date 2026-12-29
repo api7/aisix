@@ -512,9 +512,9 @@ describe("guardrail input_messages: latest_turn (AISIX-Cloud#1558)", () => {
         "a trailing assistant message belongs to the current turn",
       ).toBe(true);
       expect(
-        await blocked(anthropic(scriptLatest.model, [question, thinking, question])),
+        (await anthropic(scriptLatest.model, [question, thinking, question])).status,
         "an answered turn does not",
-      ).toBe(false);
+      ).toBe(200);
     },
     60_000,
   );

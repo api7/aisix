@@ -696,19 +696,23 @@ impl<K: Ord + Clone> WindowHold<K> {
     /// held, so a match released in part reads whole.
     fn unread(&self, i: usize) -> Vec<String> {
         let m = &self.members[i];
-        let at = |ends: &BTreeMap<K, usize>, k| ends.get(k).copied().unwrap_or(0);
         self.channels
             .iter()
-            .filter(|(k, c)| c.released > at(&m.vouched, k))
+            .filter(|(k, c)| self.is_unread(i, k, c))
             .map(|(k, c)| {
                 let to = if m.guardrail.moderates_segments() {
                     c.released
                 } else {
                     c.end()
                 };
-                c.text[at(&m.from, k) - c.base..to - c.base].to_owned()
+                c.text[m.from.get(k).copied().unwrap_or(0) - c.base..to - c.base].to_owned()
             })
             .collect()
+    }
+
+    /// Whether text of channel `k` has gone out that member `i` has not judged.
+    fn is_unread(&self, i: usize, k: &K, c: &Channel) -> bool {
+        c.released > self.members[i].vouched.get(k).copied().unwrap_or(0)
     }
 
     /// Whether something has gone out that member `i` has not read.
@@ -771,6 +775,10 @@ impl<K: Ord + Clone> WindowHold<K> {
     ) -> GuardrailVerdict {
         let guardrail = Arc::clone(&self.members[i].guardrail);
         let mut verdict = GuardrailVerdict::Allow;
+        let held = (self.channels.iter())
+            .filter(|(k, c)| self.is_unread(i, k, c) && c.end() > c.released)
+            .map(|(_, c)| c.text[c.released - c.base..].to_owned())
+            .collect();
         let texts = if last || guardrail.moderates_segments() {
             self.unread(i)
         } else {
@@ -783,6 +791,8 @@ impl<K: Ord + Clone> WindowHold<K> {
                 verdict = outcome.verdict;
             } else {
                 let (v, mut h) = check_local_texts(guardrail.as_ref(), texts);
+                // The relay's segment pass counts the text still held.
+                uncount(&mut h, &check_local_texts(guardrail.as_ref(), held).1);
                 hits.append(&mut h);
                 verdict = v;
             }
@@ -1119,6 +1129,27 @@ fn check_local_texts(
         })
         .collect();
     guardrail.check_local_segments(&segments, false)
+}
+
+/// Take the counts of `other` off `hits`, and what is left of none.
+fn uncount(hits: &mut Vec<GuardrailMonitorHit>, other: &[GuardrailMonitorHit]) {
+    hits.retain_mut(|hit| {
+        if hit.counts.is_empty() {
+            return true;
+        }
+        for o in other
+            .iter()
+            .filter(|o| o.guardrail_name == hit.guardrail_name && o.action == hit.action)
+        {
+            for (name, n) in &o.counts {
+                if let Some(count) = hit.counts.get_mut(name) {
+                    *count = count.saturating_sub(*n);
+                }
+            }
+        }
+        hit.counts.retain(|_, n| *n > 0);
+        !hit.counts.is_empty()
+    });
 }
 
 /// Byte offset of the last `chars` chars of `text` (0 when shorter).
@@ -1628,6 +1659,102 @@ mod tests {
             // What the relay's segment pass reads: the text still held.
             hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
             assert!(!hits.is_empty(), "missed at {at}/{tail}, {sent} bytes sent");
+        }
+    }
+
+    /// Wherever a window ends: a custom pattern's label and the value it
+    /// names are judged, and masked, together.
+    #[tokio::test]
+    async fn a_labelled_value_is_found_wherever_a_window_ends() {
+        for action in ["block", "mask"] {
+            let table = aisix_core::ResourceTable::new();
+            let row: aisix_core::Guardrail = serde_json::from_value(serde_json::json!({
+                "name": "g", "kind": "pii", "hook_point": "output",
+                "custom_patterns": [{"name": "id", "regex": r"employee id (\d{6})", "action": action}],
+            }))
+            .unwrap();
+            table.insert(aisix_core::ResourceEntry::new("g", row, 1));
+            let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
+                &table,
+                None,
+                &aisix_guardrails::GuardrailEmbedderSlot::none(),
+            ));
+            for at in 0..256 {
+                let text = format!(
+                    "{}employee id 123456 {}",
+                    "a".repeat(at) + " ",
+                    "b ".repeat(200)
+                );
+                let mut w = hold(Arc::clone(&chain));
+                let (mut sent, mut blocked) = (0, false);
+                for c in text.as_bytes().chunks(4) {
+                    w.push(0, std::str::from_utf8(c).unwrap());
+                    if w.due() {
+                        let scanned = w.scan_due("", 0, synth).await;
+                        blocked = scanned.is_some_and(|(v, _)| v.is_block());
+                        if blocked {
+                            break;
+                        }
+                        let to = sent + w.release(|l| l.clone()).0[&0].bytes;
+                        // Released text is masked on its own.
+                        let cut = |i: usize| sent.max(i).min(to);
+                        let part = &text[cut(at + 1)..cut(at + 19)];
+                        assert!(
+                            part.is_empty() || part.len() == 18,
+                            "{action} at {at}: {part}"
+                        );
+                        sent = to;
+                    }
+                }
+                assert_eq!(blocked, action == "block", "{at}");
+            }
+        }
+    }
+
+    /// Wherever the last release falls, against the text and in it.
+    #[tokio::test]
+    async fn a_monitored_value_is_counted_once_at_the_end_of_the_response() {
+        let table = aisix_core::ResourceTable::new();
+        for (i, row) in [
+            serde_json::json!({"name": "enforcing", "kind": "pii", "hook_point": "output",
+                "detectors": [{"type": "us_ssn", "action": "block"}],
+                "stream_processing_mode": "window", "window_size": 40, "window_overlap_size": 16}),
+            serde_json::json!({"name": "monitored", "kind": "pii", "hook_point": "output",
+                "enforcement_mode": "monitor",
+                "stream_processing_mode": "window", "window_size": 64, "window_overlap_size": 16,
+                "detectors": [{"type": "email", "action": "mask"}]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
+            table.insert(aisix_core::ResourceEntry::new(format!("g{i}"), row, 1));
+        }
+        let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
+            &table,
+            None,
+            &aisix_guardrails::GuardrailEmbedderSlot::none(),
+        ));
+        for (at, tail) in (0..60).flat_map(|at| (0..20).map(move |tail| (at, tail))) {
+            let text = format!("{}ann@example.com {}", "a ".repeat(at), "b ".repeat(tail));
+            let mut w = hold(Arc::clone(&chain));
+            let (mut hits, mut sent) = (Vec::new(), 0);
+            for c in text.chars() {
+                w.push(0, &c.to_string());
+                if w.due() {
+                    if let Some((_, h)) = w.scan_due("", 0, synth).await {
+                        hits.extend(h);
+                    }
+                    sent += w.release(|l| l.clone()).0[&0].bytes;
+                }
+            }
+            if let Some((_, h)) = w.scan_rest("", synth).await {
+                hits.extend(h);
+            }
+            // What the relay's segment pass reads: the text still held.
+            hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
+            let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
+            assert_eq!(counted, 1, "at {at}/{tail}, {sent} bytes sent: {hits:?}");
         }
     }
 

@@ -139,8 +139,8 @@ impl AliyunTextModerationGuardrail {
     /// EVERY chunk is submitted — the first one that reaches the risk
     /// threshold blocks the request, and so does the first that fails when
     /// failing closed. Failing open, the chunks after a failed one are still
-    /// checked, unless it timed out: a service that does not answer costs one
-    /// timeout. It is deliberately not truncated:
+    /// checked, unless they would fail the same way. It is deliberately not
+    /// truncated:
     /// the text is assembled oldest-message-first, so clipping to the cap
     /// dropped the newest turn — the one actually being screened — and
     /// released it under a clean verdict (AISIX-Cloud#1381).
@@ -156,30 +156,29 @@ impl AliyunTextModerationGuardrail {
             if crate::chunk::is_blank(content) {
                 continue;
             }
-            let chunk = self
+            let (chunk, repeats) = self
                 .moderate_chunk(service, content, session_id, fail_open)
                 .await;
             if chunk.is_block() {
                 return chunk;
             }
-            let timed_out = matches!(&chunk, GuardrailVerdict::Bypass { reason }
-                if reason == AliyunFailure::Timeout.bypass_tag());
             verdict = verdict.merged_with(chunk);
-            if timed_out {
+            if repeats {
                 break;
             }
         }
         verdict
     }
 
-    /// One provider call over one already-bounded chunk.
+    /// One provider call over one already-bounded chunk, and whether it
+    /// failed in a way every other would ([`AliyunFailure::repeats`]).
     async fn moderate_chunk(
         &self,
         service: &str,
         content: &str,
         session_id: Option<&str>,
         fail_open: bool,
-    ) -> GuardrailVerdict {
+    ) -> (GuardrailVerdict, bool) {
         let (outcome, diag) = self.call(service, content, session_id).await;
         match outcome {
             Ok(level) => {
@@ -211,16 +210,20 @@ impl AliyunTextModerationGuardrail {
                         "aliyun text moderation passed content",
                     );
                 }
-                if blocked {
+                let verdict = if blocked {
                     GuardrailVerdict::block(format!(
                         "aliyun text moderation: risk level {} >= threshold (row: {})",
                         level, self.row_name
                     ))
                 } else {
                     GuardrailVerdict::Allow
-                }
+                };
+                (verdict, false)
             }
-            Err(failure) => self.handle_failure(failure, &diag, fail_open),
+            Err(failure) => {
+                let repeats = failure.failure.repeats();
+                (self.handle_failure(failure, &diag, fail_open), repeats)
+            }
         }
     }
 
@@ -592,6 +595,15 @@ pub(crate) enum AliyunFailure {
 }
 
 impl AliyunFailure {
+    /// Whether a call with another text would fail the same way: the service
+    /// does not answer, or refuses the caller rather than the text.
+    pub(crate) fn repeats(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Throttled | Self::IoError | Self::ConfigError
+        )
+    }
+
     pub(crate) fn bypass_tag(&self) -> &'static str {
         match self {
             Self::Timeout => "aliyun_timeout",
@@ -634,9 +646,13 @@ pub(crate) fn http_4xx_meaning(status: reqwest::StatusCode) -> &'static str {
 /// meaning string is what tells the two apart in the log.
 pub(crate) fn classify_body_error_code(code: i32) -> (AliyunFailure, &'static str) {
     match code {
-        429 | 588 => (
+        429 => (
             AliyunFailure::Throttled,
-            "request rate exceeded the Aliyun quota (Code 429 TOO_MANY_REQUESTS or 588 EXCEED_QUOTA)",
+            "request rate exceeded the Aliyun quota (Code 429 TOO_MANY_REQUESTS)",
+        ),
+        588 => (
+            AliyunFailure::Throttled,
+            "request rate exceeded the Aliyun quota (Code 588 EXCEED_QUOTA)",
         ),
         581 => (
             AliyunFailure::Timeout,

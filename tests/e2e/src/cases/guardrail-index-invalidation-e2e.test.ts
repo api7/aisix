@@ -12,6 +12,7 @@ import {
   waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
+  waitStatusConfigSynced,
 } from "../harness/index.js";
 
 // E2E for what invalidates the runtime guardrail index (AISIX-Cloud#1542).
@@ -300,6 +301,7 @@ describe("guardrail index invalidation", () => {
       ...extra,
     });
     const rejected = async () => {
+      await waitStatusConfigSynced(app!.metricsUrl, seed!);
       const res = await fetch(`${app!.metricsUrl}/status/config`);
       return ((await res.json()) as {
         rejected: Array<{ resource_id: string; last_error: string; serving_stale_since?: string }>;

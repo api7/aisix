@@ -29,17 +29,17 @@ async fn slow_sts() -> (String, Arc<AtomicUsize>) {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     raw.extend_from_slice(&buf[..n]);
                     let text = String::from_utf8_lossy(&raw).into_owned();
-                    if n == 0 || text.contains("Action=") {
+                    if n == 0 || text.contains("Action=AssumeRole&") {
                         break text;
                     }
                 };
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                let (status, body) = if request.contains("Action=AssumeRole") {
+                let (status, body) = if request.contains("Action=AssumeRole&") {
                     counter.fetch_add(1, Ordering::SeqCst);
                     ("200 OK", ASSUMED)
                 } else {
                     ("403 Forbidden", "")
                 };
+                tokio::time::sleep(Duration::from_millis(400)).await;
                 let _ = sock
                     .write_all(
                         format!(

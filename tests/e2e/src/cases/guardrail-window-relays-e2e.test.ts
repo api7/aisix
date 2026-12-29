@@ -596,6 +596,12 @@ describe("window mode on every streaming relay", () => {
     rows: [pii],
     gated: true,
   };
+  // The same before a script, which may refuse a response for anything.
+  cases["chat-f-script"] = {
+    relay: "chat",
+    frames: [...media, chatEvent({}, "stop"), "data: [DONE]\n\n"],
+    rows: [() => ({ kind: "custom", script: `export function checkOutput() { return { action: "block", reason_code: "R" }; }` })],
+  };
   const TWO_ITEMS = twoItemFrames("The report is ready. ", ["completed", " by the finance team. ", FILLER]);
   cases["resp-nat-two"] = { relay: "resp-nat", frames: TWO_ITEMS, rows: [(u) => azure(u, 24)] };
   // (g) a passthrough route: an Azure row on its own 1,000-char window and a
@@ -775,6 +781,15 @@ describe("window mode on every streaming relay", () => {
     expect(audio(sse)).toBe("AAAABBBBCCCC");
     expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
     expect(relay.done(sse.events())).toBe(true);
+  });
+
+  test("(f) chat: generated audio and images wait for a script's verdict", async (ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, "chat-f-script", RELAYS.chat!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("blocked by content policy");
+    expect(sse.raw).not.toMatch(/AAAA|DDDD/);
   });
 
   test("resp-nat: text not yet sent changes nothing in an earlier item's finished events", async (ctx) => {

@@ -99,8 +99,15 @@ impl Matcher {
     /// an operator's regex only when the next value starts past the whole
     /// match, as what it matched after group 1 is text it meant to leave.
     fn targets<'t>(&self, text: &'t str) -> Vec<regex::Match<'t>> {
+        (self.matches(text).into_iter())
+            .map(|(target, _)| target)
+            .collect()
+    }
+
+    /// [`Self::targets`], each with the whole match it is in.
+    fn matches<'t>(&self, text: &'t str) -> Vec<(regex::Match<'t>, regex::Match<'t>)> {
         if !self.group_scoped {
-            return self.regex.find_iter(text).collect();
+            return self.regex.find_iter(text).map(|m| (m, m)).collect();
         }
         let mut out = Vec::new();
         let mut at = 0;
@@ -122,7 +129,7 @@ impl Matcher {
             let whole = caps.get(0).expect("group 0 always participates");
             let next = match self.target_span(&caps) {
                 Some(g) => {
-                    out.push(g);
+                    out.push((g, whole));
                     if !self.resume_after_group {
                         floor = whole.end();
                     }
@@ -154,15 +161,24 @@ impl Matcher {
     }
 
     /// Byte ranges the stream window must not cut inside: every raw match
-    /// (the spans [`Self::targets`] yields, so a value whose leading boundary
-    /// the previous match consumed is held too),
+    /// (those [`Self::targets`] yields a span of, so a value whose leading
+    /// boundary the previous match consumed is held too),
     /// and for a keyword-scoped matcher every keyword and value close
     /// enough to pair, a value that text still to come could pair with, and
     /// the last stretch of `text`. A range open to text still to come ends at
     /// `usize::MAX`.
     fn hold_ranges(&self, text: &str, out: &mut Vec<(usize, usize)>) {
         let Some((keywords, within)) = &self.context else {
-            out.extend(self.targets(text).iter().map(|m| (m.start(), m.end())));
+            // An operator's regex finds the value by all it matches, so a cut
+            // between the value and its label would hide it.
+            out.extend((self.matches(text).iter()).map(|(target, whole)| {
+                let held = if self.resume_after_group {
+                    target
+                } else {
+                    whole
+                };
+                (held.start(), held.end())
+            }));
             return;
         };
         let reach = within + 64;
@@ -270,6 +286,11 @@ impl PiiRule {
         validate: Option<MatchValidator>,
     ) -> Result<Self, regex::Error> {
         Self::with_matchers(name, &[(pattern, None)], action, validate)
+    }
+
+    /// Whether the rule's expression spells `literal` out.
+    pub fn pattern_contains(&self, literal: &str) -> bool {
+        (self.matchers.iter()).any(|m| m.regex.as_str().contains(literal))
     }
 
     fn with_matchers(

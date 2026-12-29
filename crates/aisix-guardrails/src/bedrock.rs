@@ -368,6 +368,14 @@ impl BedrockGuardrail {
     ) -> Result<SplitOutcome<'t>, BedrockFailure> {
         let sent = {
             let _permit = check.open.acquire().await;
+            // Another part may have failed while this one waited.
+            if check.stopped.load(Ordering::Relaxed) {
+                return Ok(SplitOutcome::Allow {
+                    masked: as_sent(texts),
+                    counts: Default::default(),
+                    unplaced: None,
+                });
+            }
             self.send(source.clone(), texts).await
         };
         match sent {

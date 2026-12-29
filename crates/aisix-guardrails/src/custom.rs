@@ -774,6 +774,10 @@ impl Guardrail for CustomGuardrail {
             .release_mask()
     }
 
+    fn refuses_output_without_text(&self) -> bool {
+        self.hook_enabled(GuardrailHookPoint::Output)
+    }
+
     /// kind=custom moderates via the segment pass wherever the call site
     /// supports mask write-back, so a script can rewrite content the way
     /// the built-in redacting kinds do.
