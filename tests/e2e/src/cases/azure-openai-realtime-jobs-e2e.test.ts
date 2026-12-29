@@ -113,10 +113,9 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     await jobs?.close();
   });
 
-  test.each(versions)("realtime session (%s)", async (version) => {
-    if (!etcdReachable || !app || !realtime) return;
-    const before = realtime.handshakes.length;
-    const c = new WsClient(`${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=az-rt-${version}`, {
+  async function handshake(version: Version, query = ""): Promise<Handshake> {
+    const before = realtime!.handshakes.length;
+    const c = new WsClient(`${app!.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=az-rt-${version}${query}`, {
       headers: { authorization: `Bearer ${CALLER}` },
     });
     const relayed = await new Promise<string>((resolve, reject) => {
@@ -127,8 +126,12 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     });
     c.terminate();
     expect(JSON.parse(relayed).type).toBe("session.updated");
+    return realtime!.handshakes[before]!;
+  }
 
-    const hs = realtime.handshakes[before]!;
+  test.each(versions)("realtime session (%s)", async (version) => {
+    if (!etcdReachable || !app || !realtime) return;
+    const hs = await handshake(version);
     const expected =
       version === "v1"
         ? `/openai/v1/realtime?model=${DEPLOYMENT}`
@@ -136,6 +139,18 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     expect(hs.url).toBe(expected);
     expect(hs.headers["api-key"]).toBe(SECRET);
     expect(hs.headers["authorization"]).toBeUndefined();
+  });
+
+  // The v1 route opens a transcription session when no model is named; it is
+  // the default for one, since the dated default serves conversations.
+  test.each(versions)("realtime transcription session (%s)", async (version) => {
+    if (!etcdReachable || !app || !realtime) return;
+    const hs = await handshake(version, "&intent=transcription");
+    expect(hs.url).toBe(
+      version === "dated"
+        ? `/openai/realtime?api-version=${DATED}&deployment=${DEPLOYMENT}&intent=transcription`
+        : "/openai/v1/realtime?intent=transcription",
+    );
   });
 
   for (const route of ["files", "batches"] as const) {

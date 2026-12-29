@@ -4,8 +4,9 @@
 //! Authenticates on connect, resolves the target Model from `?model=`,
 //! opens the provider WebSocket and relays frames bidirectionally.
 //!
-//! The relay is verbatim with one exception, `session.model` — see
-//! [`restamp_session_model_out`] and its mirror.
+//! The relay is verbatim with one exception, the model a session names — see
+//! [`restamp_session_model_out`] and its mirror, and
+//! [`force_transcription_model`].
 //!
 //! ## Protocol scope
 //!
@@ -25,6 +26,14 @@
 //! events: a client that sends the beta opt-in — as the `openai-beta`
 //! header, or as the `openai-beta.realtime-v1` subprotocol item that the
 //! browser flow uses — has it forwarded upstream, and nothing else does.
+//!
+//! ## Transcription sessions
+//!
+//! `intent` is forwarded. OpenAI and Azure's v1 route open a transcription
+//! session for `intent=transcription` only when the URL names no model, so it
+//! is left out there and the session's transcription configuration names it
+//! instead ([`force_transcription_model`]). `model` stays required on the
+//! gateway: it is what the caller is authorized for and billed by.
 //!
 //! ## Auth
 //!
@@ -731,6 +740,8 @@ struct Prepared {
     /// Provider-side model id the upstream session was opened with. Only
     /// [`restamp_session_model_in`] reads it — see there for why.
     upstream_model: String,
+    /// Opened with `intent=transcription`.
+    transcription: bool,
     provider_label: String,
 }
 
@@ -754,6 +765,12 @@ async fn prepare(
             "`model` query parameter is required on /v1/realtime".into(),
         ));
     }
+
+    let intent = params
+        .get("intent")
+        .map(|intent| intent.trim())
+        .filter(|intent| !intent.is_empty());
+    let transcription = intent == Some("transcription");
 
     let model_entry = crate::model_resolve::resolve_model(snapshot, &requested_model)
         .ok_or_else(|| ProxyError::ModelNotFound(requested_model.to_string()))?;
@@ -800,11 +817,7 @@ async fn prepare(
         Some(Adapter::Openai) => {
             let base = crate::dispatch::resolve_base_url(&pk_entry.value)?;
             let url = crate::dispatch::build_openai_url(&base, "/realtime");
-            let url = format!(
-                "{}?model={}",
-                to_ws_scheme(&url)?,
-                urlencode(&upstream_model)
-            );
+            let url = openai_url(&to_ws_scheme(&url)?, &upstream_model, intent);
             let mut req = url.as_str().into_client_request().map_err(|e| {
                 realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
             })?;
@@ -831,23 +844,12 @@ async fn prepare(
                 pk_entry.value.api_base.as_deref(),
             )
             .map_err(ProxyError::Bridge)?;
-            // The v1 route names the deployment as `model` and takes no
-            // api-version; the dated route names it as `deployment`.
-            let url = match aisix_provider_azure_openai::dated_api_version(
+            let url = azure_url(
+                &to_ws_scheme(&base)?,
                 pk_entry.value.api_version.as_deref(),
-                AZURE_REALTIME_API_VERSION,
-            ) {
-                Some(version) => format!(
-                    "{}/openai/realtime?api-version={version}&deployment={}",
-                    to_ws_scheme(&base)?,
-                    urlencode(&upstream_model)
-                ),
-                None => format!(
-                    "{}/openai/v1/realtime?model={}",
-                    to_ws_scheme(&base)?,
-                    urlencode(&upstream_model)
-                ),
-            };
+                &upstream_model,
+                intent,
+            );
             let mut req = url.as_str().into_client_request().map_err(|e| {
                 realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
             })?;
@@ -904,8 +906,66 @@ async fn prepare(
         reservation,
         requested_model,
         upstream_model,
+        transcription,
         provider_label,
     })
+}
+
+/// `endpoint` with the query an OpenAI-compatible upstream reads. OpenAI's own
+/// API takes no `model` with `intent=transcription`; another server behind the
+/// same protocol may route on it.
+fn openai_url(endpoint: &str, upstream_model: &str, intent: Option<&str>) -> String {
+    let own_api = url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(crate::responses_upstream::is_openai_host)
+        })
+        .unwrap_or(false);
+    let model = (intent != Some("transcription") || !own_api).then_some(upstream_model);
+    with_query(endpoint, &[("model", model), ("intent", intent)])
+}
+
+/// The v1 route names the deployment as `model`, except for a transcription
+/// session, and takes no api-version; the dated route names it as
+/// `deployment`. Without a configured version a transcription session takes the
+/// v1 route: the dated default serves conversations.
+fn azure_url(
+    base: &str,
+    api_version: Option<&str>,
+    deployment: &str,
+    intent: Option<&str>,
+) -> String {
+    let transcription = intent == Some("transcription");
+    let dated = match api_version {
+        None if transcription => None,
+        _ => {
+            aisix_provider_azure_openai::dated_api_version(api_version, AZURE_REALTIME_API_VERSION)
+        }
+    };
+    match dated {
+        Some(version) => with_query(
+            &format!("{base}/openai/realtime?api-version={version}"),
+            &[("deployment", Some(deployment)), ("intent", intent)],
+        ),
+        None => with_query(
+            &format!("{base}/openai/v1/realtime"),
+            &[
+                ("model", (!transcription).then_some(deployment)),
+                ("intent", intent),
+            ],
+        ),
+    }
+}
+
+fn with_query(url: &str, params: &[(&str, Option<&str>)]) -> String {
+    let mut out = url.to_owned();
+    for (name, value) in params {
+        let Some(value) = value else { continue };
+        out.push(if out.contains('?') { '&' } else { '?' });
+        out.push_str(&format!("{name}={}", urlencode(value)));
+    }
+    out
 }
 
 /// Header credential (`x-aisix-api-key` / `Authorization` / `x-api-key`,
@@ -1036,6 +1096,32 @@ fn restamp_session_model_in(
     })
 }
 
+/// Name the session's own model in the transcription configuration a client
+/// sends on a transcription session: it is the only model of such a session, so
+/// it is the one the caller was authorized for, whatever name the client puts
+/// there or leaves out.
+fn force_transcription_model(text: String, upstream_model: &str) -> String {
+    if !text.contains("transcription") && !text.contains('\\') {
+        return text;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    let mut edited = event.clone();
+    for path in [
+        "/session/audio/input/transcription",
+        "/session/input_audio_transcription",
+    ] {
+        if let Some(Value::Object(transcription)) = edited.pointer_mut(path) {
+            transcription.insert("model".into(), upstream_model.into());
+        }
+    }
+    if edited == event {
+        return text;
+    }
+    String::from_utf8(crate::json_splice::apply_edits(text.as_bytes(), &edited)).unwrap_or(text)
+}
+
 /// Run a splice over one WebSocket text frame, keeping the original string
 /// whenever there is nothing to rewrite.
 ///
@@ -1151,6 +1237,7 @@ async fn run_session(
         reservation,
         requested_model,
         upstream_model,
+        transcription,
         provider_label,
     } = prep;
 
@@ -1448,7 +1535,11 @@ async fn run_session(
                             continue;
                         }
                     }
-                    let text = restamp_session_model_in(text, &requested_model, &upstream_model);
+                    let mut text =
+                        restamp_session_model_in(text, &requested_model, &upstream_model);
+                    if transcription {
+                        text = force_transcription_model(text, &upstream_model);
+                    }
                     TgMessage::Text(text)
                 }
                 Some(Ok(AxMessage::Binary(b))) => TgMessage::Binary(b),
@@ -1546,7 +1637,16 @@ async fn run_session(
                             break;
                         }
                     }
-                    let text = restamp_session_model_out(text, &requested_model);
+                    let mut text = restamp_session_model_out(text, &requested_model);
+                    if transcription {
+                        text = splice_or_keep(text, |bytes| {
+                            crate::model_echo::restamp_json_bytes(
+                                bytes,
+                                &requested_model,
+                                crate::model_echo::realtime_transcription_model,
+                            )
+                        });
+                    }
                     if client_tx.send(AxMessage::Text(text)).await.is_err() {
                         break;
                     }
@@ -2184,7 +2284,9 @@ fn is_protocol_id(path: &[crate::json_splice::PathSeg]) -> bool {
                 "call_id",
             ],
         ),
-        [object, id] => key(object, &["session", "response", "item"]) && key(id, &["id", "call_id"]),
+        [object, id] => {
+            key(object, &["session", "response", "item"]) && key(id, &["id", "call_id"])
+        }
         [response, items, PathSeg::Index(_), id] => {
             response.is_key("response")
                 && key(items, &["input", "output"])
@@ -2375,6 +2477,30 @@ mod tests {
     /// Every value of a duplicated key is read; a nested `audio` object's
     /// text is read while a base64 `audio` string is not; `type` is read only
     /// inside caller metadata.
+    #[test]
+    fn a_transcription_session_names_no_model_on_openais_own_api() {
+        let url =
+            |base: &str, intent| openai_url(&format!("wss://{base}/v1/realtime"), "gpt a", intent);
+        for host in ["api.openai.com", "eu.api.openai.com"] {
+            assert_eq!(
+                url(host, Some("transcription")),
+                format!("wss://{host}/v1/realtime?intent=transcription")
+            );
+            assert_eq!(
+                url(host, Some("other")),
+                format!("wss://{host}/v1/realtime?model=gpt%20a&intent=other")
+            );
+            assert_eq!(
+                url(host, None),
+                format!("wss://{host}/v1/realtime?model=gpt%20a")
+            );
+        }
+        assert_eq!(
+            url("api.openai.com.example", Some("transcription")),
+            "wss://api.openai.com.example/v1/realtime?model=gpt%20a&intent=transcription"
+        );
+    }
+
     #[test]
     fn frame_text_reads_values_not_framing() {
         let frame = r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"prompt":"PROMPTMARK"}}}},"item":{"content":[{"type":"input_audio","audio":"QUJD"}]},"item":{"text":"FIRSTDUP"},"response":{"metadata":{"type":"METAMARK"}}}"#;
