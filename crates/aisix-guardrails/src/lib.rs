@@ -134,7 +134,8 @@ pub(crate) async fn read_body_capped(
 /// another. These are independent wire fields and the bridges forward
 /// whichever is present:
 ///   * flat `content`;
-///   * the `text`-type entries of `content_blocks` (empty `content` with
+///   * the entries of `content_blocks` that hold a `text`, whatever their
+///     type (`aisix_gateway::chat::text_part_slot`; empty `content` with
 ///     the text only in blocks is the round-trip shape, #465; a benign
 ///     `content` plus a payload in blocks is the split-field bypass);
 ///   * `extra["tool_calls"]` — history-replay tool calls travel upstream
@@ -174,8 +175,7 @@ pub(crate) fn message_scan_text(m: &ChatMessage) -> String {
         parts.extend(
             blocks
                 .iter()
-                .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+                .filter_map(aisix_gateway::chat::text_part_slot)
                 .map(str::to_string),
         );
     }

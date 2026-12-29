@@ -268,6 +268,15 @@ pub fn is_reasoning_part(part: &Value) -> bool {
     reasoning_shape(part).is_some()
 }
 
+/// The `text` of a content part that is not a reasoning part, whatever its
+/// `type`: `text`, and the Responses spellings `input_text` and
+/// `output_text`, which some upstreams read here too.
+pub fn text_part_slot(part: &Value) -> Option<&str> {
+    part.get("text")
+        .and_then(Value::as_str)
+        .filter(|_| !is_reasoning_part(part))
+}
+
 /// The text slots of one reasoning content part, empty for any other
 /// part. The single parser of these shapes: every reader of replayed or
 /// generated reasoning parts goes through this or its `_mut` twin.

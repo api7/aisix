@@ -834,10 +834,8 @@ pub fn redact_chat_format(chain: &dyn Guardrail, req: &mut ChatFormat) -> Redact
         }
         if let Some(blocks) = msg.content_blocks.as_mut() {
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(text) = block.get_mut("text") {
-                        apply_to_value_string(chain, dir, text, &mut counts);
-                    }
+                if aisix_gateway::chat::text_part_slot(block).is_some() {
+                    apply_to_value_string(chain, dir, &mut block["text"], &mut counts);
                 }
                 // Replayed reasoning written as a content part is masked
                 // like `reasoning_content` below — unless a signature
