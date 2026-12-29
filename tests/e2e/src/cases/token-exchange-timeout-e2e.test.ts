@@ -151,19 +151,19 @@ describe("a token exchange that never answers", () => {
     return { status: res.status, text: await res.text(), ms: Date.now() - started };
   }
 
-  test.concurrent.for(REQUESTS)("%s to %s times out with the model", async ([, model, path, body], ctx) => {
+  test.concurrent.for(REQUESTS)("%s to %s times out with the model", { timeout: 60_000 }, async ([, model, path, body], ctx) => {
     if (!app) return ctx.skip();
     const r = await send(path, body instanceof FormData ? body : { model, ...body });
     expect(r.status, r.text).toBe(504);
     expect(r.ms).toBeGreaterThanOrEqual(TIMEOUT_MS - 50);
     expect(r.ms).toBeLessThan(10_000);
-  }, 60_000);
+  });
 
-  test.concurrent.for(["azure-gpt", "vertex-gemini", "vertex-claude"])("a group moves past %s to its next target", async (model, ctx) => {
+  test.concurrent.for(["azure-gpt", "vertex-gemini", "vertex-claude"])("a group moves past %s to its next target", { timeout: 60_000 }, async (model, ctx) => {
     if (!app) return ctx.skip();
     const r = await send("/v1/chat/completions", { model: `${model}-group`, messages: MESSAGES });
     expect(r.status, r.text).toBe(200);
     expect(r.text).toContain("served");
     expect(r.ms).toBeLessThan(10_000);
-  }, 60_000);
+  });
 });

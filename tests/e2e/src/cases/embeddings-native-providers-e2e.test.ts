@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import OpenAI, { APIError } from "openai";
+import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -331,7 +331,7 @@ describe("native-provider embeddings e2e (#723)", () => {
     const embed = (input: string[]) =>
       client.embeddings
         .create({ model: "titan-partial", input }, { maxRetries: 0 })
-        .then(() => 200, (e: APIError) => e.status);
+        .then(() => 200, (e: InstanceType<typeof OpenAI.APIError>) => e.status);
     expect(await embed(["a", "b", "c", "d"])).toBe(400);
     // Failed at the third text, and not retried from the first one.
     expect(calls).toBe(3);
