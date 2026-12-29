@@ -953,6 +953,19 @@ fn conn_config(timeout: Duration) -> AsyncConnectionConfig {
         .set_response_timeout(timeout)
 }
 
+/// The credential the `redis:` block itself names. A deployment that sets
+/// `AISIX_…__PASSWORD` to nothing has not named one, so an empty value counts
+/// as unset — except an empty password beside a username, which is the login
+/// of a passwordless ACL user.
+fn explicit_credential(cfg: &RedisConnConfig) -> (Option<String>, Option<String>) {
+    let username = cfg.username.clone().filter(|u| !u.is_empty());
+    let password = cfg
+        .password
+        .clone()
+        .filter(|p| !p.is_empty() || username.is_some());
+    (username, password)
+}
+
 /// Apply the explicitly configured connection settings on top of what
 /// the URL carried.
 ///
@@ -972,9 +985,10 @@ fn conn_config(timeout: Duration) -> AsyncConnectionConfig {
 /// `database` is left alone in `cluster` mode, where Redis has only DB 0
 /// and `SELECT` is rejected outright.
 fn apply_explicit_settings(info: &mut redis::RedisConnectionInfo, cfg: &RedisConnConfig) {
-    if cfg.username.is_some() || cfg.password.is_some() {
-        info.username = cfg.username.clone();
-        info.password = cfg.password.clone();
+    let (username, password) = explicit_credential(cfg);
+    if username.is_some() || password.is_some() {
+        info.username = username;
+        info.password = password;
     }
     match cfg.mode {
         // Redis Cluster has only DB 0 and rejects `SELECT` outright, so
@@ -1038,7 +1052,7 @@ pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
 /// being noticed — and it now outranks the URL's. Never the values, and
 /// never the URL: both carry the secret.
 pub fn warn_on_credential_shadowing(cfg: &RedisConnConfig) {
-    if cfg.username.is_none() && cfg.password.is_none() {
+    if explicit_credential(cfg) == (None, None) {
         return;
     }
     let in_url = |url: &String| {
@@ -1634,6 +1648,7 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
                 .map(|_| !cfg.tls.verify);
             // `ca_file` is not applied in this mode;
             // `warn_on_unapplied_tls_settings` says so at boot.
+            let (username, password) = explicit_credential(cfg);
             Dialer::Sentinel(SentinelDialer {
                 sentinels: sentinels
                     .iter()
@@ -1646,8 +1661,8 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
                 // of the sentinels' own.
                 master_settings: redis::RedisConnectionInfo {
                     db: cfg.database.unwrap_or(0),
-                    username: cfg.username.clone(),
-                    password: cfg.password.clone(),
+                    username,
+                    password,
                     ..Default::default()
                 },
             })
@@ -1938,15 +1953,36 @@ mod boot_check_tests {
     }
 
     #[test]
-    fn an_unset_credential_leaves_the_urls_alone() {
-        let mut info = redis::RedisConnectionInfo {
-            username: Some("alice".into()),
-            password: Some("s3cret".into()),
-            ..Default::default()
+    fn an_unset_or_empty_credential_leaves_the_urls_alone() {
+        for empty in [None, Some(String::new())] {
+            let mut info = redis::RedisConnectionInfo {
+                username: Some("alice".into()),
+                password: Some("s3cret".into()),
+                ..Default::default()
+            };
+            let cfg = RedisConnConfig {
+                username: empty.clone(),
+                password: empty,
+                ..cfg(RedisMode::Single)
+            };
+            apply_explicit_settings(&mut info, &cfg);
+            assert_eq!(info.username.as_deref(), Some("alice"));
+            assert_eq!(info.password.as_deref(), Some("s3cret"));
+        }
+    }
+
+    /// The login of an ACL user that needs no password.
+    #[test]
+    fn an_empty_password_beside_a_username_is_sent() {
+        let cfg = RedisConnConfig {
+            username: Some("app".into()),
+            password: Some(String::new()),
+            ..cfg(RedisMode::Single)
         };
-        apply_explicit_settings(&mut info, &cfg(RedisMode::Single));
-        assert_eq!(info.username.as_deref(), Some("alice"));
-        assert_eq!(info.password.as_deref(), Some("s3cret"));
+        assert_eq!(
+            explicit_credential(&cfg),
+            (Some("app".into()), Some(String::new()))
+        );
     }
 
     /// Two classifications the operator's next step depends on, and

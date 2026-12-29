@@ -110,12 +110,30 @@ const ACCESS_LOG_DIRECTIVE: &str = "aisix_obs::access_log=info";
 pub const FIPS_STATUS_TARGET: &str = "aisix::fips";
 const FIPS_STATUS_DIRECTIVE: &str = "aisix::fips=info";
 
+/// Whether `log_level` is a lone word that names no level. The filter syntax
+/// reads such a word as a module name, so `warning` would mean "only the
+/// module called warning" and silence everything else.
+fn is_unknown_level(log_level: &str) -> bool {
+    let word = log_level.trim();
+    word.chars().all(|c| c.is_ascii_alphabetic())
+        && !word.is_empty()
+        && !word.starts_with("aisix")
+        && word
+            .parse::<tracing_subscriber::filter::LevelFilter>()
+            .is_err()
+}
+
 /// The subscriber's level filter: `RUST_LOG` when set, else the
 /// configured level, with [`QUIET_TARGETS`], [`FIPS_STATUS_DIRECTIVE`] and,
 /// when the access log is on, [`ACCESS_LOG_DIRECTIVE`] applied on top.
 fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
+    let level = if is_unknown_level(&cfg.log_level) {
+        ObservabilityConfig::default().log_level
+    } else {
+        cfg.log_level.clone()
+    };
     let filter = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(&cfg.log_level))
+        .or_else(|_| EnvFilter::try_new(&level))
         .map_err(|source| ObsError::Filter {
             directive: cfg.log_level.clone(),
             source,
@@ -172,6 +190,13 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
         level = %cfg.log_level,
         "tracing initialised",
     );
+    if is_unknown_level(&cfg.log_level) {
+        tracing::warn!(
+            log_level = %cfg.log_level,
+            "observability.log_level names no level (error, warn, info, debug, trace, off), so \
+             the default is used"
+        );
+    }
     Ok(())
 }
 
@@ -323,6 +348,32 @@ mod tests {
     fn already_initialised_variant_is_displayable() {
         let err = ObsError::AlreadyInitialised;
         assert_eq!(err.to_string(), "tracing subscriber already initialised");
+    }
+
+    #[test]
+    fn a_word_that_is_no_level_falls_back_to_the_default() {
+        for (log_level, unknown) in [
+            ("warning", true),
+            ("Verbose", true),
+            ("warn", false),
+            ("INFO", false),
+            ("off", false),
+            ("aisix", false),
+            ("aisix_proxy", false),
+            ("warn,aisix_proxy=debug", false),
+        ] {
+            assert_eq!(is_unknown_level(log_level), unknown, "{log_level}");
+        }
+        let cfg = ObservabilityConfig {
+            log_level: "warning".into(),
+            access_log: false,
+            ..Default::default()
+        };
+        let filter = apply_fixed_directives(
+            EnvFilter::new(ObservabilityConfig::default().log_level),
+            &cfg,
+        );
+        assert_eq!(build_filter(&cfg).unwrap().to_string(), filter.to_string());
     }
 
     #[test]

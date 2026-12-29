@@ -372,7 +372,10 @@ cache:
   #   # Trust settings for a `rediss://` URL, ignored on plaintext
   #   # `redis://`. Separate from `upstream.tls` because an in-cluster
   #   # Redis is normally issued by a different authority than the model
-  #   # endpoints. Same fields and same meanings.
+  #   # endpoints. Same fields and same meanings, except that ca_file
+  #   # REPLACES the built-in public roots here instead of adding to them:
+  #   # a Redis with a publicly issued certificate needs its issuer in the
+  #   # file too.
   #   # tls:
   #   #   ca_file: "/etc/aisix/tls/redis-ca.pem"
   #   #   client_cert_file: "/etc/aisix/tls/redis-client.crt"
@@ -447,7 +450,7 @@ ratelimit:
   #   # nodes: ["redis://10.0.0.1:6379"]        # mode: cluster
   #   # sentinels: ["redis://10.0.0.1:26379"]   # mode: sentinel
   #   # master_name: "mymaster"                  # mode: sentinel
-  #   # tls: { ca_file: "/etc/aisix/tls/redis-ca.pem" }   # for rediss://
+  #   # tls: { ca_file: "/etc/aisix/tls/redis-ca.pem" }   # for rediss://; replaces the built-in roots
   #   # As in cache.redis: post_quantum_key_exchange has no effect on Redis,
   #   # which always offers the default key-exchange groups.
   #   # Data-node credentials, as in cache.redis above: applied in every
@@ -535,10 +538,14 @@ upstream:
   # Cap on idle connections kept per upstream host. Unset = unbounded.
   # pool_max_idle_per_host: 32
 
-  # Retry attempts after a retryable upstream failure (5xx, timeout,
-  # transport). Applies to every model that does not set its own `retries`,
-  # and to every model group that does not set `routing.retries`. Set to 0
-  # to disable retrying deployment-wide.
+  # Retry attempts after a retryable upstream failure (5xx, transport).
+  # Applies to every model that does not set its own `retries`, and to
+  # every model group that does not set `routing.retries`. Set to 0 to
+  # disable retrying deployment-wide.
+  #
+  # Two things only an explicit `retries` on the model or the group does:
+  # re-send a request that timed out, and retry the same target while the
+  # group still has another one to move on to.
   #
   # Each retry re-sends the full request body and stacks on top of any retry
   # the provider's own edge performs, so raising this multiplies the load a

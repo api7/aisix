@@ -1037,7 +1037,17 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 .with_metrics((*metrics).clone());
             Limiter::with_store(Arc::new(store))
         }
-        RateLimitBackend::Memory => Limiter::new(),
+        RateLimitBackend::Memory => {
+            if cfg.ratelimit.redis.is_some() {
+                tracing::warn!(
+                    target: "aisix::ratelimit",
+                    "ratelimit.redis is configured but not used: ratelimit.backend is `memory`, \
+                     so every replica counts on its own. Set ratelimit.backend to `redis` to \
+                     share the counters."
+                );
+            }
+            Limiter::new()
+        }
     });
     let metrics_upkeep_task = {
         let metrics = metrics.clone();

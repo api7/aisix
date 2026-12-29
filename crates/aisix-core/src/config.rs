@@ -1848,9 +1848,11 @@ pub struct UpstreamConfig {
     /// Cap on idle connections kept per upstream host. `null` (the
     /// default) leaves reqwest's unbounded behaviour.
     pub pool_max_idle_per_host: Option<usize>,
-    /// Retry attempts after a retryable upstream failure, applied to every
+    /// Retry attempts after a 5xx or transport failure, applied to every
     /// dispatch that does not override it via `Model.retries` or a model
     /// group's `routing.retries`. `0` disables retrying deployment-wide.
+    /// This default does not re-send a request that timed out, nor retry
+    /// while a group has another target to move on to; the two overrides do.
     ///
     /// The default matches the OpenAI SDK / LiteLLM router default (2), so
     /// a transient upstream fault is absorbed instead of surfacing to the
@@ -2388,6 +2390,9 @@ impl EnvOverrides {
 /// array instead. The test `env_only_deployments_can_set_every_sequence_field`
 /// derives the sequence fields from the config types and fails on any that
 /// neither mechanism covers.
+///
+/// Every other variable reaches its field as the text it is: guessing a
+/// number or a boolean first would rewrite a password such as `0123456`.
 const ENV_LIST_PARSE_KEYS: &[&str] = &[
     "etcd.endpoints",
     "admin.admin_keys",
@@ -2407,6 +2412,28 @@ const ENV_LIST_PARSE_KEYS: &[&str] = &[
     "proxy.tls.key_exchange_groups",
     "admin.tls.key_exchange_groups",
 ];
+
+/// Splits the variables naming one of [`ENV_LIST_PARSE_KEYS`] off, under
+/// that key, from the ones holding a single value.
+fn split_list_variables(
+    vars: impl Iterator<Item = (String, String)>,
+) -> (Vec<(&'static str, String)>, HashMap<String, String>) {
+    let mut lists = Vec::new();
+    let mut scalars = HashMap::new();
+    for (name, value) in vars {
+        let key = name.to_lowercase().replace("__", ".");
+        let list = key
+            .strip_prefix("aisix_")
+            .and_then(|key| ENV_LIST_PARSE_KEYS.iter().find(|k| **k == key));
+        match list {
+            Some(list) => lists.push((*list, value)),
+            None => {
+                scalars.insert(name, value);
+            }
+        }
+    }
+    (lists, scalars)
+}
 
 /// The `AISIX_*` variable among `names` that set `key` or a value
 /// containing it (`outbound.ssrf_protection.allowed_hosts[1]` comes from
@@ -2552,24 +2579,24 @@ impl Config {
         // distinct: `AISIX_` strips the prefix, `__` splits keys.
         let overrides = EnvOverrides::from_env();
         let env_names: Vec<String> = overrides.source.keys().cloned().collect();
-        let mut env = Environment::with_prefix("AISIX")
+        // Only the variables `EnvOverrides` kept. Handing the source an
+        // explicit map is what lets a variable this process did not name be
+        // dropped before config-rs turns it into a key the root struct has
+        // to recognise.
+        let (lists, scalars): (Vec<_>, HashMap<_, _>) =
+            split_list_variables(overrides.source.into_iter());
+        builder = builder.add_source(
+            Environment::with_prefix("AISIX")
                 .prefix_separator("_")
                 .separator("__")
-                // Only the variables `EnvOverrides` kept. Handing the
-                // source an explicit map is what lets a variable this
-                // process did not name be dropped before config-rs turns
-                // it into a key the root struct has to recognise.
-                .source(Some(overrides.source))
-                // Per-key list parsing: setting `list_separator` without
-                // `with_list_parse_key` would comma-split EVERY string env
-                // override, breaking secrets that contain a comma. See
-                // `ENV_LIST_PARSE_KEYS`.
-                .list_separator(",")
-                .try_parsing(true);
-        for key in ENV_LIST_PARSE_KEYS {
-            env = env.with_list_parse_key(key);
+                .source(Some(scalars)),
+        );
+        for (key, value) in lists {
+            let items: Vec<&str> = value.split(',').collect();
+            builder = builder
+                .set_override(key, items)
+                .map_err(|e| BootstrapError::Config(format!("environment: {e}")))?;
         }
-        builder = builder.add_source(env);
 
         let raw = builder
             .build()
@@ -2594,6 +2621,10 @@ impl Config {
         let cfg = result.map_err(|e| {
             let key = e.path().to_string();
             BootstrapError::Config(match key.as_str() {
+                // The type error quotes the value, which is a key here.
+                "admin.admin_keys" => {
+                    "deserialize: admin.admin_keys: expected a list of keys".into()
+                }
                 "." => format!("deserialize: {}", e.inner()),
                 _ => match env_var_setting(&env_names, &key) {
                     Some(var) => format!("deserialize: {key} (set by {var}): {}", e.inner()),
@@ -2761,6 +2792,17 @@ impl Config {
         if let Err(bad) = self.proxy.real_ip.parse_trusted() {
             return Err(BootstrapError::Config(format!(
                 "proxy.real_ip.trusted_proxies invalid CIDR/IP: {bad}"
+            )));
+        }
+        // Such a name matches no header, so every request would be
+        // attributed to the proxy in front.
+        let real_ip = &self.proxy.real_ip;
+        if !real_ip.trusted_proxies.is_empty()
+            && http::HeaderName::from_bytes(real_ip.header.as_bytes()).is_err()
+        {
+            return Err(BootstrapError::Config(format!(
+                "proxy.real_ip.header {:?} is not a valid HTTP header name",
+                real_ip.header
             )));
         }
         // A malformed name here would otherwise just never match any
@@ -4314,6 +4356,66 @@ admin:
             };
             assert!(matches, "{key}: expected {expected}, got {value}");
         }
+    }
+
+    /// Text that looks like a number or a boolean stays the text it is, and
+    /// a list of one such element is still a list.
+    #[test]
+    fn env_values_are_not_rewritten_on_the_way_to_their_field() {
+        if !in_child_with_env(
+            "config::tests::env_values_are_not_rewritten_on_the_way_to_their_field",
+            "TEST_ENV_VALUES_CHILD",
+            &[
+                ("AISIX_RESOURCES_FILE", "/etc/aisix/resources.yaml"),
+                ("AISIX_PROXY__ADDR", "0.0.0.0:3000"),
+                ("AISIX_PROXY__REAL_IP__RECURSIVE", "TRUE"),
+                ("AISIX_ADMIN__ADMIN_KEYS", "00123"),
+                ("AISIX_SHUTDOWN__MIN_DRAIN_SECS", "7"),
+                ("AISIX_RATELIMIT__REDIS__URL", "redis://127.0.0.1:6379"),
+                ("AISIX_RATELIMIT__REDIS__USERNAME", "TRUE"),
+                ("AISIX_RATELIMIT__REDIS__PASSWORD", "0123456"),
+            ],
+        ) {
+            return;
+        }
+        let cfg = Config::load_from_path(None).unwrap();
+        assert!(cfg.proxy.real_ip.recursive);
+        assert_eq!(cfg.admin.admin_keys, ["00123"]);
+        assert_eq!(cfg.shutdown.min_drain_secs, 7);
+        let redis = cfg.ratelimit.redis.unwrap();
+        assert_eq!(redis.username.as_deref(), Some("TRUE"));
+        assert_eq!(redis.password.as_deref(), Some("0123456"));
+    }
+
+    #[test]
+    fn a_single_admin_key_that_is_no_list_is_refused_without_printing_it() {
+        let f = write_yaml(
+            "etcd:\n  endpoints: [\"http://localhost:2379\"]\nproxy:\n  addr: \"0.0.0.0:3000\"\n\
+             admin:\n  admin_keys: \"the-admin-key\"\n",
+        );
+        let err = Config::load_from_path(Some(f.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("admin.admin_keys"), "{err}");
+        assert!(!err.contains("the-admin-key"), "{err}");
+    }
+
+    #[test]
+    fn a_real_ip_header_no_request_can_carry_is_refused() {
+        let load = |header: &str, trusted: &str| {
+            let f = write_yaml(&format!(
+                "etcd:\n  endpoints: [\"http://localhost:2379\"]\nproxy:\n  addr: \"0.0.0.0:3000\"\n  \
+                 real_ip:\n    trusted_proxies: [{trusted}]\n    header: \"{header}\"\n\
+                 admin:\n  admin_keys: [\"k1\"]\n"
+            ));
+            Config::load_from_path(Some(f.path())).map(|_| ())
+        };
+        let err = load("X-Real-IP:", "\"10.0.0.0/8\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("proxy.real_ip.header"), "{err}");
+        load("X-Real-IP", "\"10.0.0.0/8\"").unwrap();
+        load("X-Real-IP:", "").unwrap();
     }
 
     #[test]
