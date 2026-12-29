@@ -90,6 +90,15 @@ struct NamedUpstream {
     bridge: Arc<dyn McpBridge>,
 }
 
+/// Whether the MCP service takes `body` for a `tools/call`.
+pub fn reads_as_tool_call(body: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice(body),
+        Ok(rmcp::model::ClientJsonRpcMessage::Request(request))
+            if matches!(request.request, rmcp::model::ClientRequest::CallToolRequest(_))
+    )
+}
+
 /// Strip `server`'s namespace prefix from `name`: `Some(bare)` when `name`
 /// is `<server>__<bare>`, `None` otherwise. The one primitive both the
 /// scoped gateway and the proxy's attribution peek use to interpret a tool

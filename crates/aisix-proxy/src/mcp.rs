@@ -100,8 +100,9 @@ struct PeekParams<'a> {
 }
 
 /// A JSON value left as text, because parsed it takes many times the room.
-/// Accepts exactly what parses as a [`serde_json::Value`]: a [`RawValue`] alone
-/// lets through strings and numbers that one refuses.
+/// Accepts what parses as a [`serde_json::Value`], but for an object that starts
+/// with [`RESERVED_KEY`]: a [`RawValue`] alone lets through strings and numbers
+/// that one refuses.
 struct UnparsedJson<'a>(&'a RawValue);
 
 impl UnparsedJson<'_> {
@@ -118,7 +119,12 @@ impl<'de: 'a, 'a> Deserialize<'de> for UnparsedJson<'a> {
     }
 }
 
-/// Reads what a [`serde_json::Value`] reads and keeps none of it.
+/// A `RawValue`'s own key. Text refuses an object that starts with it already,
+/// unless the key is written with escapes.
+const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+/// Reads what a [`serde_json::Value`] reads, but for [`RESERVED_KEY`], and keeps
+/// none of it.
 struct ParsesAsValue;
 
 impl<'de> Deserialize<'de> for ParsesAsValue {
@@ -162,11 +168,10 @@ impl<'de> Deserialize<'de> for ParsesAsValue {
                 let Some(first) = map.next_key::<std::borrow::Cow<'_, str>>()? else {
                     return Ok(ParsesAsValue);
                 };
-                // `Value` reads an object under this key as the JSON text it
-                // holds.
-                if first == "$serde_json::private::RawValue" {
-                    let text = map.next_value::<String>()?;
-                    return serde_json::from_str(&text).map_err(serde::de::Error::custom);
+                // `Value` reads an object under this key as something else than
+                // the MCP service does.
+                if first == RESERVED_KEY {
+                    return Err(serde::de::Error::custom("reserved key"));
                 }
                 map.next_value::<ParsesAsValue>()?;
                 while map.next_entry::<ParsesAsValue, ParsesAsValue>()?.is_some() {}
@@ -175,12 +180,6 @@ impl<'de> Deserialize<'de> for ParsesAsValue {
         }
         deserializer.deserialize_any(Visitor)
     }
-}
-
-/// `body` as a [`serde_json::Value`] reads it.
-fn plain_json(body: &[u8]) -> Option<Vec<u8>> {
-    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    serde_json::to_vec(&value).ok()
 }
 
 /// The arguments of the `tools/call` in `body`, parsed.
@@ -494,7 +493,7 @@ async fn dispatch(
     // `parts` is mutable so the input mask write-back below can refresh
     // Content-Length when it changes the body.
     let (mut parts, body) = request.into_parts();
-    let mut bytes = match to_bytes(
+    let bytes = match to_bytes(
         body,
         crate::error::body_read_cap(state.request_body_limit_bytes),
     )
@@ -513,19 +512,12 @@ async fn dispatch(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
 
-    let mut peek = serde_json::from_slice::<JsonRpcPeek<'_>>(&bytes).ok();
-    if peek.is_none() {
-        // Read plainly, a body can still be a call the MCP service takes: a
-        // [`RawValue`] refuses one object key that a `Value` reads. Written
-        // back, both read the same request.
-        if let Some(plain) = plain_json(&bytes) {
-            parts.headers.insert(
-                axum::http::header::CONTENT_LENGTH,
-                axum::http::HeaderValue::from(plain.len()),
-            );
-            bytes = plain.into();
-            peek = serde_json::from_slice(&bytes).ok();
-        }
+    let peek = serde_json::from_slice::<JsonRpcPeek<'_>>(&bytes).ok();
+    // Everything below sees the request through `peek`. What the MCP service
+    // would run all the same, its arguments under [`RESERVED_KEY`], has to
+    // stop here.
+    if peek.is_none() && aisix_mcp::reads_as_tool_call(&bytes) {
+        return invalid_tool_call();
     }
 
     let is_tool_call = peek.as_ref().and_then(|p| p.method.as_deref()) == Some("tools/call");
@@ -2209,6 +2201,22 @@ fn reject_unsupported_protocol_version(
         )
             .into_response(),
     )
+}
+
+/// The answer to a `tools/call` this endpoint cannot read the way the MCP
+/// service does.
+fn invalid_tool_call() -> Response {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -32600, "message": "invalid tools/call request" },
+    });
+    (
+        StatusCode::BAD_REQUEST,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
 }
 
 /// Build the MCP-native response for a guardrail block: a `tools/call` result
@@ -4149,11 +4157,6 @@ mod tests {
     #[test]
     fn unparsed_json_accepts_what_a_value_accepts() {
         let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-        // What the endpoint goes on with.
-        let readable = |body: String| match serde_json::from_str::<JsonRpcPeek<'_>>(&body) {
-            Ok(_) => body.into_bytes(),
-            Err(_) => plain_json(body.as_bytes()).unwrap_or(body.into_bytes()),
-        };
         for (json, parses) in [
             (
                 r#"{"a":[1,-2.5e3,true,null,"x\u00e9\ud83d\ude00"],"a":{}}"#,
@@ -4165,10 +4168,6 @@ mod tests {
             (r#"{"$serde_json::private::RawValue":1}"#, false),
             (r#"{"$serde_json::private::RawValue":"[1e999]"}"#, false),
             (r#"{"$serde_json::private::RawValue":"[1]","a":1}"#, false),
-            (
-                r#"[{"$serde_json::private::RawValue":"{\"a\":[1]}"}]"#,
-                true,
-            ),
             (r#"{"a":1,"$serde_json::private::RawValue":1}"#, true),
             (&deep(100), true),
             (&deep(200), false),
@@ -4180,13 +4179,21 @@ mod tests {
                 format!(r#"{{"method":"tools/call","id":{json}}}"#),
             ] {
                 assert_eq!(
-                    serde_json::from_slice::<JsonRpcPeek<'_>>(&readable(body.clone())).is_ok(),
+                    serde_json::from_slice::<JsonRpcPeek<'_>>(body.as_bytes()).is_ok(),
                     parses,
                     "{body}"
                 );
             }
-            let body = readable(format!(r#"{{"params":{{"arguments":{json}}}}}"#));
-            assert_eq!(tool_call_arguments(&body), value.ok(), "{json}");
+            let body = format!(r#"{{"params":{{"arguments":{json}}}}}"#);
+            assert_eq!(tool_call_arguments(body.as_bytes()), value.ok(), "{json}");
+        }
+        // Here a `Value` and the MCP service can read different things.
+        for key in [
+            "$serde_json::private::RawValue",
+            r"\u0024serde_json::private::RawValue",
+        ] {
+            let body = format!(r#"{{"params":{{"arguments":{{"a":{{"{key}":"[1]"}}}}}}}}"#);
+            assert!(serde_json::from_str::<JsonRpcPeek<'_>>(&body).is_err());
         }
     }
 

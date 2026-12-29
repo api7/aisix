@@ -203,18 +203,31 @@ describe("mcp guardrails e2e: /mcp", () => {
     expect(blocked.json?.result?.structuredContent).toBeUndefined();
   });
 
-  test("arguments are scanned as the tool receives them", async (ctx) => {
+  test("a call that can be read in two ways is refused", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
-    // The MCP service reads an object under this key as the JSON it holds.
-    const text = { "$serde_json::private::RawValue": JSON.stringify(EVERYWHERE_PATTERN) };
-    const reply = await post({
-      jsonrpc: "2.0",
-      id: 5,
-      method: "tools/call",
-      params: { name: "beta__echo", arguments: { text } },
-    });
-    expect(reply.json?.result?.isError).toBe(true);
-    expect(reply.json?.result?.content?.[0]?.text).toContain("mcp-everywhere");
+    // The MCP service would run each of these with the text it finds.
+    const text = JSON.stringify(EVERYWHERE_PATTERN);
+    const key = "$serde_json::private::RawValue";
+    const call = (args: string) =>
+      `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"beta__echo","arguments":${args}}}`;
+    for (const body of [
+      call(`{"text":{"${key}":${JSON.stringify(text)}}}`),
+      call(`{"text":{"${key}":${JSON.stringify(text)}},"${key}":"x"}`),
+      call(`{"${key}":"x","text":${text}}`),
+      call(`{"\\u0024${key.slice(1)}":"x","text":${text}}`),
+    ]) {
+      const res = await fetch(`${app.proxyUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${KEY}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body,
+      });
+      expect(res.status, body).toBe(400);
+      expect(await res.json(), body).toMatchObject({ error: { code: -32600 } });
+    }
   });
 
   test("a result larger than the request limit is scanned and returned", async (ctx) => {
