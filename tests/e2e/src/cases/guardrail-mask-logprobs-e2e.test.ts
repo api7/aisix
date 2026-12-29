@@ -68,7 +68,7 @@ const chatChunk = (delta: Ev, logprobs: unknown, finish: string | null = null, e
   `data: ${JSON.stringify({ id: "chatcmpl-lp", object: "chat.completion.chunk", model: "gpt-4o-mini", choices: [{ index: 0, delta, finish_reason: finish, logprobs, ...extra }] })}\n\n`;
 // The address shares its chunk with text the first window releases only in
 // part, so the rest of that chunk is held with the chunk's log probabilities.
-const CHAT_PIECES = [FILLER, "Mail ", `${EMAIL} now. ${FILLER}${FILLER}`, FILLER];
+const CHAT_PIECES = [FILLER, "Mail ", `${EMAIL} now. ${FILLER}${FILLER}`, ...Array<string>(12).fill(FILLER)];
 const chatFrames = [
   chatChunk({ role: "assistant" }, null),
   // Each chunk's `message` repeats the answer so far.
