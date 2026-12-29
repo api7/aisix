@@ -804,12 +804,7 @@ pub(crate) fn judge_request(
         .synthesis_prompt
         .as_deref()
         .unwrap_or(DEFAULT_SYNTHESIS_TEMPLATE);
-    let prompt = template
-        .replace(
-            "{original_request}",
-            &render_original_request(&req.messages),
-        )
-        .replace("{labeled_candidates}", &label_candidates(candidates));
+    let prompt = fill_template(template, &req.messages, candidates);
 
     let mut out = ChatFormat::new(judge.model.clone(), vec![ChatMessage::user(prompt)]);
     if let Some(effort) = req.extra.get("reasoning_effort") {
@@ -819,6 +814,32 @@ pub(crate) fn judge_request(
     out.thoughts_requested = req.thoughts_requested;
     out.temperature = Some(JUDGE_TEMPERATURE);
     out.stream = Some(false);
+    out
+}
+
+/// `template` with its placeholders filled. Read once, left to right: text
+/// filled in is not searched, so a conversation that contains a placeholder
+/// reaches the judge as it was written.
+fn fill_template(template: &str, messages: &[ChatMessage], candidates: &[ChatResponse]) -> String {
+    const REQUEST: &str = "{original_request}";
+    const CANDIDATES: &str = "{labeled_candidates}";
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix(REQUEST) {
+            out.push_str(&render_original_request(messages));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(CANDIDATES) {
+            out.push_str(&label_candidates(candidates));
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -1273,5 +1294,41 @@ mod tests {
         assert!(judge_prompt.starts_with("PICK BEST."));
         assert!(judge_prompt.contains("which?"));
         assert!(judge_prompt.contains("alpha"));
+    }
+
+    /// Text filled into the template is not itself read as a template: a
+    /// placeholder a caller or a candidate wrote reaches the judge as text.
+    #[tokio::test]
+    async fn a_placeholder_in_the_conversation_reaches_the_judge_as_written() {
+        let caller = MockCaller::new()
+            .on("a", vec![ok("a", "alpha {original_request}")])
+            .on("judge", vec![ok("judge", "done")]);
+        let cfg = config(
+            r#"{"panel":[{"model":"a"}],"judge":{"model":"judge","synthesis_prompt":"{x} A={labeled_candidates} Q={original_request} {"}}"#,
+        );
+
+        run_ensemble(
+            &user_request("what does {labeled_candidates} mean?"),
+            &cfg,
+            &caller,
+            &EnsembleProgress::default(),
+        )
+        .await
+        .unwrap();
+
+        let judge_prompt = caller.calls_to("judge")[0].messages[0]
+            .content_str()
+            .to_string();
+        assert!(judge_prompt.starts_with("{x} A="), "{judge_prompt}");
+        assert!(judge_prompt.ends_with(" {"), "{judge_prompt}");
+        assert!(
+            judge_prompt.contains("alpha {original_request}"),
+            "{judge_prompt}"
+        );
+        assert!(
+            judge_prompt.contains("what does {labeled_candidates} mean?"),
+            "{judge_prompt}"
+        );
+        assert_eq!(judge_prompt.matches("alpha").count(), 1, "{judge_prompt}");
     }
 }
