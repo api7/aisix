@@ -2241,7 +2241,10 @@ fn anthropic_response_text(body: &Value) -> String {
 /// an Anthropic non-streaming response body. Best-effort: missing
 /// fields land as zero / empty string.
 fn anthropic_metrics_from_response_json(body: &Value) -> AnthropicUsageMetrics {
-    let usage = body.get("usage");
+    let usage = body
+        .get("usage")
+        .map(aisix_gateway::chat::anthropic_usage_with_iterations);
+    let usage = usage.as_deref();
     let count = |key: &str| {
         usage
             .and_then(|u| u.get(key))
@@ -4344,6 +4347,7 @@ fn update_anthropic_usage(
         Some("message_start") => {
             let msg = json.get("message");
             if let Some(usage) = msg.and_then(|m| m.get("usage")) {
+                let usage = &*aisix_gateway::chat::anthropic_usage_with_iterations(usage);
                 if let Some(tier) = aisix_gateway::chat::anthropic_usage_service_tier(usage) {
                     acc.service_tier = Some(tier);
                 }
@@ -4449,6 +4453,7 @@ fn update_anthropic_usage(
         }
         Some("message_delta") => {
             if let Some(usage) = json.get("usage") {
+                let usage = &*aisix_gateway::chat::anthropic_usage_with_iterations(usage);
                 if let Some(tier) = aisix_gateway::chat::anthropic_usage_service_tier(usage) {
                     acc.service_tier = Some(tier);
                 }

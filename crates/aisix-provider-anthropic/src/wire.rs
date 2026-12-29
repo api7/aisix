@@ -1801,7 +1801,7 @@ pub struct AnthropicResponse {
     pub content: Vec<AnthropicResponseBlock>,
     #[serde(default)]
     pub stop_reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "usage_with_iterations")]
     pub usage: Option<AnthropicUsage>,
 }
 
@@ -1936,6 +1936,23 @@ pub struct AnthropicUsage {
     pub speed: Option<serde_json::Value>,
     #[serde(default)]
     pub service_tier: Option<serde_json::Value>,
+}
+
+/// Reads a `usage` object through
+/// [`aisix_gateway::chat::anthropic_usage_with_iterations`].
+fn usage_with_iterations<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let usage = serde_json::Value::deserialize(deserializer)?;
+    if usage.is_null() {
+        return Ok(None);
+    }
+    let usage = aisix_gateway::chat::anthropic_usage_with_iterations(&usage).into_owned();
+    serde_json::from_value(usage)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
 }
 
 /// [`response_into_chat_response_from`] for an upstream that is not an
@@ -2174,7 +2191,7 @@ pub enum AnthropicStreamEvent {
     #[serde(rename = "message_delta")]
     MessageDelta {
         delta: AnthropicStreamMessageDelta,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "usage_with_iterations")]
         usage: Option<AnthropicStreamUsage>,
     },
     #[serde(rename = "message_stop")]

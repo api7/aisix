@@ -1599,6 +1599,53 @@ pub fn anthropic_usage_service_tier(usage: &serde_json::Value) -> Option<String>
     anthropic_service_tier(field("speed"), field("service_tier"))
 }
 
+/// An Anthropic `usage` object with every sampling iteration counted. The
+/// top-level counts leave a server-side compaction out, so where the upstream
+/// itemizes `iterations` their sum stands in for them. An advisor's tokens
+/// belong to another model and stay out, as they do at the top level.
+pub fn anthropic_usage_with_iterations(
+    usage: &serde_json::Value,
+) -> std::borrow::Cow<'_, serde_json::Value> {
+    use std::borrow::Cow;
+    let iterations: Vec<&Value> = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| i.is_object() && i["type"] != "advisor_message")
+        .collect();
+    if iterations.is_empty() {
+        return Cow::Borrowed(usage);
+    }
+    let sum = |path: &str| -> Option<Value> {
+        let counts: Vec<u64> = iterations
+            .iter()
+            .filter_map(|i| i.pointer(path).and_then(Value::as_u64))
+            .collect();
+        (!counts.is_empty()).then(|| counts.into_iter().fold(0, u64::saturating_add).into())
+    };
+    let mut total = usage.clone();
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ] {
+        if let Some(n) = sum(&format!("/{key}")) {
+            total[key] = n;
+        }
+    }
+    let split: serde_json::Map<String, Value> =
+        ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), sum(&format!("/cache_creation/{key}"))?)))
+            .collect();
+    if !split.is_empty() {
+        total["cache_creation"] = Value::Object(split);
+    }
+    Cow::Owned(total)
+}
+
 /// MIME type for a Chat Completions audio output format.
 /// <https://platform.openai.com/docs/api-reference/chat/create#chat-create-audio>
 pub fn audio_mime_type(format: &str) -> Option<&'static str> {
