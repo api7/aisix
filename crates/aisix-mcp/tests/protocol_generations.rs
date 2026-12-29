@@ -46,6 +46,7 @@ impl McpBridge for StaticEcho {
                     serde_json::json!({ "text": { "type": "string" } }),
                 ),
             ])),
+            ..McpTool::default()
         }])
     }
 

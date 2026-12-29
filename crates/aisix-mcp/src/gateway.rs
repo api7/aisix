@@ -702,9 +702,10 @@ impl McpGateway {
     /// snapshot: a `type: mcp` server is reached through an [`EphemeralBridge`]
     /// (connect per request), a `type: openapi` server through an
     /// [`OpenApiBridge`] that serves tools generated from its spec. Disabled
-    /// servers are skipped. Registration order follows the snapshot's
-    /// iteration order; duplicate names are deduped (first wins) by
-    /// [`McpGateway::new`], though the Admin API already enforces uniqueness.
+    /// servers are skipped. Servers are ordered by name, so that every gateway
+    /// lists the same tools in the same order: clients key prompt caches on it.
+    /// Duplicate names are deduped (first wins) by [`McpGateway::new`], though
+    /// the Admin API already enforces uniqueness.
     pub fn from_snapshot(snapshot: &AisixSnapshot) -> Self {
         Self::from_snapshot_for_request(
             snapshot,
@@ -735,9 +736,9 @@ impl McpGateway {
     ) -> Self {
         crate::openapi::sweep_tool_cache(&snapshot.mcp_servers);
         let mut any_enabled = false;
-        let upstreams = snapshot
-            .mcp_servers
-            .entries()
+        let mut servers = snapshot.mcp_servers.entries();
+        servers.sort_by(|a, b| (&a.value.name, &a.id).cmp(&(&b.value.name, &b.id)));
+        let upstreams = servers
             .into_iter()
             .filter(|entry| entry.value.enabled)
             .inspect(|_| any_enabled = true)
@@ -1271,11 +1272,17 @@ pub fn streamable_http_service(
 /// Namespace an upstream tool: `server<SEP>tool`, with its schema and
 /// (optional) description.
 fn prefixed_tool(server: &str, tool: crate::McpTool) -> Tool {
-    Tool::new_with_raw(
+    let mut listed = Tool::new_with_raw(
         format!("{server}{TOOL_NAMESPACE_SEPARATOR}{}", tool.name),
         tool.description.map(Cow::Owned),
         tool.input_schema,
-    )
+    );
+    listed.title = tool.title;
+    listed.output_schema = tool.output_schema;
+    listed.annotations = tool.annotations;
+    listed.icons = tool.icons;
+    listed.meta = tool.meta;
+    listed
 }
 
 /// Map our [`crate::McpToolResult`] back onto rmcp's `CallToolResult`,

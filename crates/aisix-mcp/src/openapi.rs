@@ -488,6 +488,7 @@ impl McpBridge for OpenApiBridge {
                 name: t.name.clone(),
                 description: Some(t.description.clone()),
                 input_schema: Arc::clone(&t.input_schema),
+                ..McpTool::default()
             })
             .collect())
     }

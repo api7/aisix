@@ -11,7 +11,7 @@
 //! the rest of the data plane never depends on the SDK directly. That keeps
 //! rmcp's still-moving API contained to this file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,9 +21,10 @@ use async_trait::async_trait;
 use futures::future::{BoxFuture, FutureExt};
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientConfig, ErrorCode, ErrorData, ProtocolVersion,
+    CallToolRequestParams, CallToolResponse, ClientConfig, ErrorCode, ErrorData, Icon, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, ToolAnnotations,
 };
-use rmcp::service::{ClientInitializeError, RoleClient, RunningService};
+use rmcp::service::{ClientInitializeError, RoleClient, RunningService, ServiceError};
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClientTransportConfig, StreamableHttpError,
 };
@@ -67,7 +68,8 @@ pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 ///   MCP server behind an enterprise CA is exactly as common as a model
 ///   endpoint behind one, and the PEM has to be re-parsed rather than
 ///   reused because rmcp's `Certificate` is a different crate version's
-///   type than the one `upstream_tls` caches for the workspace line.
+///   type than the one `upstream_tls` caches for the workspace line;
+/// - redirects follow [`redirect_policy`].
 ///
 /// One client for all MCP upstreams = one shared pool, matching how the
 /// provider bridges share theirs (auth is injected per-request by the
@@ -75,7 +77,7 @@ pub const DEFAULT_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) fn build_http_client_for(
     cfg: &aisix_gateway::upstream_http::UpstreamHttpConfig,
 ) -> Result<rmcp_reqwest::Client, String> {
-    let mut b = rmcp_reqwest::Client::builder()
+    let mut b = client_defaults()
         // rmcp pins its own reqwest major, so this client cannot
         // be built from `client_builder()` — but it resolves
         // through the same process-wide cache, via that crate
@@ -170,10 +172,42 @@ fn shared_http_client() -> rmcp_reqwest::Client {
             if !cfg.tls.uses_library_handshake() {
                 build_http_client_for(cfg).expect("configured MCP HTTP client builds")
             } else {
-                build_http_client_for(cfg).unwrap_or_else(|_| rmcp_reqwest::Client::new())
+                build_http_client_for(cfg)
+                    .unwrap_or_else(|_| client_defaults().build().expect("plain HTTP client"))
             }
         })
         .clone()
+}
+
+fn client_defaults() -> rmcp_reqwest::ClientBuilder {
+    rmcp_reqwest::Client::builder()
+        .user_agent(format!("aisix/{}", &*aisix_core::BUILD_VERSION))
+        .redirect(redirect_policy())
+        .referer(false)
+}
+
+/// Follow a 307 or 308 on the configured host, as a server that answers `/mcp`
+/// from `/mcp/`, or `http` from `https`, sends. Any other redirect is the
+/// upstream's answer: a 301, 302 or 303 would lose the message, and another
+/// host would be handed the credential headers and the tool arguments.
+fn redirect_policy() -> rmcp_reqwest::redirect::Policy {
+    rmcp_reqwest::redirect::Policy::custom(|attempt| {
+        let keeps_body = matches!(attempt.status().as_u16(), 307 | 308);
+        let on_host = attempt.previous().last().is_some_and(|from| {
+            let to = attempt.url();
+            from.origin() == to.origin()
+                || (from.scheme() == "http"
+                    && to.scheme() == "https"
+                    && from.host_str() == to.host_str())
+        });
+        if !keeps_body || !on_host {
+            attempt.stop()
+        } else if attempt.previous().len() > 10 {
+            attempt.error("too many redirects")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 /// The workspace DNS cache, behind rmcp's reqwest major's resolver trait.
@@ -542,12 +576,8 @@ impl McpUpstream {
     }
 }
 
-/// One tool advertised by an upstream server, normalised off the wire shape.
-///
-/// Minimal for this step: tool annotations (`readOnlyHint` / `destructiveHint`)
-/// and `output_schema` are dropped here and will be carried when the per-tool
-/// ACL / guardrail layer (DP-4) needs them.
-#[derive(Debug, Clone, PartialEq)]
+/// One tool advertised by an upstream server.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct McpTool {
     /// The tool's name, as the upstream advertises it (no gateway prefix yet).
     pub name: String,
@@ -555,6 +585,13 @@ pub struct McpTool {
     pub description: Option<String>,
     /// JSON Schema for the tool's arguments.
     pub input_schema: Arc<serde_json::Map<String, serde_json::Value>>,
+    /// The rest is what clients show the user and check results with. The
+    /// gateway reads none of it.
+    pub title: Option<String>,
+    pub output_schema: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
+    pub annotations: Option<ToolAnnotations>,
+    pub icons: Option<Vec<Icon>>,
+    pub meta: Option<MetaObject>,
 }
 
 /// The outcome of a `tools/call`, normalised off the wire shape.
@@ -605,6 +642,7 @@ pub trait McpBridge: Send + Sync {
 pub struct RmcpBridge {
     running: RunningService<RoleClient, ClientConfig>,
     timeout: Duration,
+    protocol: McpProtocol,
     redactor: ErrorRedactor,
     /// After `running`, so the session is closed before its requests are ended.
     _requests: SessionGuard,
@@ -827,6 +865,7 @@ impl RmcpBridge {
         Ok(Self {
             running,
             timeout: upstream.timeout,
+            protocol: upstream.protocol,
             redactor,
             _requests: requests,
         })
@@ -864,11 +903,39 @@ impl RmcpBridge {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<McpTool>, McpError> {
-        let result = tokio::time::timeout_at(deadline, self.running.list_tools(None))
-            .await
-            .map_err(|_| McpError::Request("upstream tools/list timed out".to_string()))?
-            .map_err(|error| request_error(error, "tools/list", &self.redactor))?;
-        Ok(result.tools.into_iter().map(into_mcp_tool).collect())
+        let mut tools = Vec::new();
+        let mut asked: HashSet<String> = HashSet::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let params = cursor
+                .take()
+                .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
+            let page = tokio::time::timeout_at(deadline, self.running.list_tools(params))
+                .await
+                .map_err(|_| McpError::Request("upstream tools/list timed out".to_string()))
+                .and_then(|page| {
+                    page.map_err(|error| request_error(error, "tools/list", &self.redactor))
+                });
+            let page = match page {
+                Ok(page) => page,
+                Err(error) if asked.is_empty() => return Err(error),
+                // The pages before this one hold tools that can be used.
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        listed = tools.len(),
+                        "upstream tools/list stopped before its last page",
+                    );
+                    return Ok(tools);
+                }
+            };
+            tools.extend(page.tools.into_iter().map(into_mcp_tool));
+            match page.next_cursor {
+                // A server that hands out a cursor twice would never end.
+                Some(next) if asked.insert(next.clone()) => cursor = Some(next),
+                _ => return Ok(tools),
+            }
+        }
     }
 }
 
@@ -1230,9 +1297,24 @@ impl McpBridge for RmcpBridge {
         // per-call quota, budget, and timeout assumption in the gateway. The
         // `_once` variant sends exactly one request; a non-final response is
         // surfaced as a clean tool failure instead of a hidden retry loop.
-        let response = tokio::time::timeout(self.timeout, async {
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        // From 2026-07-28 on a tool's schema can ask for arguments to be
+        // repeated in headers. rmcp does so for the tools it has seen listed
+        // in this session, and without them the server refuses the call before
+        // running the tool: list, then send it once more.
+        let again = (self.protocol == McpProtocol::V20260728).then(|| params.clone());
+        let response = tokio::time::timeout_at(deadline, async {
             crate::gateway::note_tool_dispatch();
-            self.running.call_tool_once(params).await
+            let response = self.running.call_tool_once(params).await;
+            match (response, again) {
+                (Err(ServiceError::McpError(refused)), Some(params))
+                    if refused.code == ErrorCode::HEADER_MISMATCH
+                        && self.list_tools_by(deadline).await.is_ok() =>
+                {
+                    self.running.call_tool_once(params).await
+                }
+                (response, _) => response,
+            }
         })
         .await
         .map_err(|_| McpError::Upstream {
@@ -1279,6 +1361,11 @@ fn into_mcp_tool(tool: rmcp::model::Tool) -> McpTool {
         name: tool.name.into_owned(),
         description: tool.description.map(|d| d.into_owned()),
         input_schema: tool.input_schema,
+        title: tool.title,
+        output_schema: tool.output_schema,
+        annotations: tool.annotations,
+        icons: tool.icons,
+        meta: tool.meta,
     }
 }
 
