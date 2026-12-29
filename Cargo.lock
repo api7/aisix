@@ -558,6 +558,7 @@ dependencies = [
  "aisix-etcd",
  "aisix-gateway",
  "aisix-guardrails",
+ "aisix-hooks",
  "aisix-mcp",
  "aisix-obs",
  "aisix-provider-anthropic",

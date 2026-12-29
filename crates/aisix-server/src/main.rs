@@ -1240,7 +1240,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
                 snapshot_handle.clone(),
                 bedrock_endpoint_url,
-                Some(metrics.clone()),
+                Some(aisix_hooks::guardrail_metrics_sink!(metrics.clone())),
                 embedder,
                 Some(config_status.clone()),
             )
