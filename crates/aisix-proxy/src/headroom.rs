@@ -6,6 +6,7 @@ use aisix_core::AisixSnapshot;
 use aisix_gateway::headroom::{self, Compression, IntermediateRound, Observer, Policy, Wire};
 use aisix_gateway::{chat::UsageStats, BridgeError};
 use aisix_ratelimit::MultiReservation;
+use futures::future::Either;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -76,17 +77,18 @@ impl Attempt<'_> {
     }
 }
 
-pub(crate) async fn scope<T>(
+/// Not an `async fn`, for the same reason as [`headroom::scope`].
+pub(crate) fn scope<F: Future>(
     attempt: Option<Arc<AttemptObserver>>,
-    work: impl Future<Output = T>,
-) -> T {
+    work: F,
+) -> impl Future<Output = F::Output> {
     match attempt {
         Some(observer) => {
             let policy = Arc::clone(&observer.policy);
             let streaming = observer.streaming;
-            headroom::scope(policy, observer, streaming, work).await
+            Either::Left(headroom::scope(policy, observer, streaming, work))
         }
-        None => work.await,
+        None => Either::Right(work),
     }
 }
 

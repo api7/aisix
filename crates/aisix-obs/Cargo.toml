@@ -38,6 +38,9 @@ chrono.workspace = true
 flate2.workspace = true
 sha2.workspace = true
 hex.workspace = true
+aho-corasick.workspace = true
+foldhash.workspace = true
+itoa.workspace = true
 # Aliyun SLS sink — official protobuf + signature sub-crates (pure-Rust),
 # lz4 block compression, and `http` types for sign_v1. Transport is reqwest
 # (rustls), so no native-tls / OpenSSL is pulled in.

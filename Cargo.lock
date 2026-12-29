@@ -119,6 +119,7 @@ dependencies = [
  "chrono-tz",
  "config",
  "dashmap",
+ "foldhash 0.2.0",
  "hex",
  "http 1.4.0",
  "ipnet",
@@ -284,6 +285,7 @@ dependencies = [
 name = "aisix-obs"
 version = "0.0.0"
 dependencies = [
+ "aho-corasick",
  "aisix-core",
  "aisix-gateway",
  "aliyun-log-sdk-protobuf",
@@ -294,10 +296,12 @@ dependencies = [
  "chrono",
  "crossbeam-queue",
  "flate2",
+ "foldhash 0.2.0",
  "futures",
  "hex",
  "hostname",
  "http 1.4.0",
+ "itoa",
  "lz4_flex",
  "mappings",
  "metrics",

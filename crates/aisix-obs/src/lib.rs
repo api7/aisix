@@ -16,6 +16,7 @@
 pub mod access_log;
 pub mod genai;
 pub mod heap_profile;
+mod log_format;
 mod log_writer;
 pub mod memory;
 pub mod metric_labels;
@@ -166,10 +167,16 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
     // (AISIX-Cloud#1060). tracing-subscriber's `ansi` default feature is on
     // and it does not probe the writer itself.
     let (queue, writer) = log_writer::LogWriter::start(std::io::stderr(), log_writer::CAPACITY);
-    let fmt_layer = fmt::layer()
-        .with_target(true)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_writer(queue);
+    let fmt_layer = fmt::layer().with_target(true).with_writer(queue);
+    let fmt_layer = if std::io::stderr().is_terminal() {
+        fmt_layer.with_ansi(true).boxed()
+    } else {
+        fmt_layer
+            .with_ansi(false)
+            .fmt_fields(log_format::PlainFields)
+            .event_format(log_format::PlainLine::default())
+            .boxed()
+    };
 
     if tracing_subscriber::registry()
         .with(filter)

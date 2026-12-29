@@ -168,23 +168,23 @@ pub fn is_active() -> bool {
     CURRENT.try_with(|_| ()).is_ok()
 }
 
-pub async fn scope<T>(
+/// Not an `async fn`: that would store `future` once more for each time it
+/// is moved, and an attempt's future is several KB.
+pub fn scope<F: Future>(
     policy: Arc<Policy>,
     observer: Arc<dyn Observer>,
     streaming: bool,
-    future: impl Future<Output = T>,
-) -> T {
-    CURRENT
-        .scope(
-            Arc::new(Context {
-                policy,
-                observer,
-                streaming,
-                question: OnceLock::new(),
-            }),
-            future,
-        )
-        .await
+    future: F,
+) -> impl Future<Output = F::Output> {
+    CURRENT.scope(
+        Arc::new(Context {
+            policy,
+            observer,
+            streaming,
+            question: OnceLock::new(),
+        }),
+        future,
+    )
 }
 
 /// Name the text of the user's latest turn when a tool output sent as a

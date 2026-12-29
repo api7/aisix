@@ -81,15 +81,20 @@ pub fn provider_request_id(headers: &http::HeaderMap) -> String {
     PROVIDER_REQUEST_ID_HEADERS
         .iter()
         .find_map(|name| {
-            let value: String = headers
-                .get(*name)?
-                .to_str()
-                .ok()?
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_VALUE_CHARS)
-                .collect();
-            let value = value.trim();
+            // ASCII, as `to_str` passes nothing else.
+            let value = headers.get(*name)?.to_str().ok()?;
+            let kept: String;
+            let value =
+                if value.len() <= MAX_VALUE_CHARS && !value.bytes().any(|b| b.is_ascii_control()) {
+                    value.trim()
+                } else {
+                    kept = value
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(MAX_VALUE_CHARS)
+                        .collect();
+                    kept.trim()
+                };
             (!value.is_empty()).then(|| value.to_string())
         })
         .unwrap_or_default()

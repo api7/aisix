@@ -15,6 +15,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 arc-swap.workspace = true
 dashmap.workspace = true
+foldhash.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 config.workspace = true
