@@ -4443,11 +4443,17 @@ async fn dispatch_ensemble(
             Arc::new(judge_pk.value.clone()),
             Some(client),
         );
-        if let Some(deadline) =
-            crate::routing::effective_timeouts(judge_model, None, state.default_timeouts).request
-        {
+        // The deadlines a direct stream of this model gets, within the
+        // ensemble's own per-call one, which the buffered judge is under too.
+        let within_ensemble =
+            |limit: Option<Duration>| limit.into_iter().chain(ensemble_cfg.timeout()).min();
+        let judge_timeouts =
+            crate::routing::effective_timeouts(judge_model, None, state.default_timeouts);
+        let judge_stream_timeout = within_ensemble(judge_timeouts.stream);
+        if let Some(deadline) = judge_stream_timeout {
             judge_ctx = judge_ctx.with_deadline(deadline);
         }
+        judge_ctx = judge_ctx.with_non_streaming_deadline(within_ensemble(judge_timeouts.request));
 
         // #620: enforce the judge's OWN model rate limit for the streamed
         // synthesis too. The panel was reserved per-member in
@@ -4614,7 +4620,10 @@ async fn dispatch_ensemble(
         let sse_stream = build_sse_stream(
             wire,
             // The judge writes one answer, whatever `n` the caller sent.
-            complete_chunks(judge_stream, AnswerFinish::single(&req.model)),
+            complete_chunks(
+                crate::stream_timeout::with_read_timeout(judge_stream, judge_stream_timeout),
+                AnswerFinish::single(&req.model),
+            ),
             created_ts,
             stream_guardrail,
             started,
