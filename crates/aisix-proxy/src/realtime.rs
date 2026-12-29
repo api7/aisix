@@ -78,27 +78,29 @@
 //! charged as they are reported, and the limit applies to the next session.
 
 pub(crate) mod fun_asr;
+mod socket;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aisix_core::models::model::Adapter;
 use aisix_obs::{AccessLog, ErrorSource, UsageEvent};
-use axum::extract::ws::{CloseFrame, Message as AxMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame as TgCloseFrame;
-use tokio_tungstenite::tungstenite::Message as TgMessage;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::state::ProxyState;
+use aisix_gateway::upstream_dial::UpstreamStream;
 use aisix_gateway::BridgeError;
+use socket::{ClientSocket, FrameAligned, Socket, Upgrade};
 
 /// Azure Realtime api-version when the Provider Key sets no `api_version`
 /// (see the jobs surface twin constant).
@@ -171,9 +173,11 @@ fn client_requested_beta_realtime(headers: &HeaderMap) -> bool {
         || header_list_has(headers, "sec-websocket-protocol", SUBPROTOCOL_BETA_ITEM)
 }
 
+type UpstreamSocket = Socket<UpstreamStream>;
+
 type UpstreamDial = Result<
     (
-        tokio_tungstenite::WebSocketStream<HandedBack>,
+        UpstreamSocket,
         tokio_tungstenite::tungstenite::handshake::client::Response,
     ),
     DialFailure,
@@ -183,7 +187,7 @@ type UpstreamDial = Result<
 /// enough to have one to give back.
 struct DialFailure {
     error: tokio_tungstenite::tungstenite::Error,
-    stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
+    stream: Option<FrameAligned<UpstreamStream>>,
     endpoint: String,
 }
 
@@ -191,14 +195,12 @@ struct DialFailure {
 /// only the bytes that came with a refused upgrade's response head and drops the
 /// stream, so the rest of the body can only be read from here.
 struct HandedBack {
-    stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
-    back: Option<tokio::sync::oneshot::Sender<aisix_gateway::upstream_dial::UpstreamStream>>,
+    stream: Option<FrameAligned<UpstreamStream>>,
+    back: Option<tokio::sync::oneshot::Sender<FrameAligned<UpstreamStream>>>,
 }
 
 impl HandedBack {
-    fn io(
-        self: std::pin::Pin<&mut Self>,
-    ) -> std::pin::Pin<&mut aisix_gateway::upstream_dial::UpstreamStream> {
+    fn io(self: std::pin::Pin<&mut Self>) -> std::pin::Pin<&mut FrameAligned<UpstreamStream>> {
         std::pin::Pin::new(
             self.get_mut()
                 .stream
@@ -356,7 +358,7 @@ fn connect_failure_frame(err: &ProxyError) -> String {
 /// asks for no encoding and nothing here decodes one.
 async fn read_refused_body(
     response: &tokio_tungstenite::tungstenite::handshake::client::Response,
-    stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
+    stream: Option<FrameAligned<UpstreamStream>>,
     budget: Option<Duration>,
     client_gone: impl std::future::Future<Output = ()>,
 ) -> aisix_gateway::UpstreamErrorBody {
@@ -415,7 +417,7 @@ async fn read_body_framing(
     raw: &mut Vec<u8>,
     chunked: bool,
     declared: Option<usize>,
-    mut stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
+    mut stream: Option<FrameAligned<UpstreamStream>>,
 ) -> Result<(), String> {
     use tokio::io::AsyncReadExt as _;
     const LIMIT: usize = aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES;
@@ -533,10 +535,16 @@ async fn connect_upstream_within(
             stream = aisix_gateway::upstream_dial::connect_tls(stream, host).await?;
         }
         let stream = HandedBack {
-            stream: Some(stream),
+            stream: Some(FrameAligned::before_response(stream)),
             back: Some(back),
         };
-        tokio_tungstenite::client_async_with_config(request, stream, None).await
+        let (mut ws, response) = tokio_tungstenite::client_async(request, stream).await?;
+        let stream = ws
+            .get_mut()
+            .stream
+            .take()
+            .expect("the stream leaves only on drop");
+        Ok((Socket::new(stream, Role::Client), response))
     };
     // The error type is the WebSocket library's own.
     #[allow(clippy::result_large_err)]
@@ -566,7 +574,7 @@ pub(crate) async fn realtime(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
     mut client: ClientContext,
-    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    ws: Result<Upgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     let request_id = client.request_id.clone();
     let started = Instant::now();
@@ -630,7 +638,7 @@ pub(crate) async fn realtime(
             let in_flight = crate::DrainGuard::new(state.livez.clone());
             let resource_tags = state.resource_tags.for_snapshot(&snapshot);
             let downstream_tls = crate::attribution::downstream_tls();
-            ws.protocols(["realtime"]).on_upgrade(move |socket| {
+            ws.accept(Some("realtime"), move |socket| {
                 use tracing::Instrument as _;
                 async move {
                     crate::usage_attr::with_detached_resource_tags(
@@ -1222,7 +1230,7 @@ impl SessionUsage {
 async fn run_session(
     state: ProxyState,
     prep: Prepared,
-    client_ws: WebSocket,
+    client_ws: ClientSocket,
     client: ClientContext,
     request_id: String,
     started: Instant,
@@ -1286,7 +1294,7 @@ async fn run_session(
         Err(failure) => {
             let client_gone = async {
                 while let Some(Ok(message)) = client_rx.next().await {
-                    if matches!(message, AxMessage::Close(_)) {
+                    if matches!(message, Message::Close(_)) {
                         break;
                     }
                 }
@@ -1321,8 +1329,8 @@ async fn run_session(
             let client_error_frame =
                 send_client_error_frame(&mut client_tx, connect_failure_frame(&connect_err)).await;
             let _ = client_tx
-                .send(AxMessage::Close(Some(CloseFrame {
-                    code: 1011,
+                .send(Message::Close(Some(CloseFrame {
+                    code: 1011.into(),
                     reason: "upstream connect failed".into(),
                 })))
                 .await;
@@ -1479,8 +1487,8 @@ async fn run_session(
                 Ok(r) => r,
                 Err(_) => {
                     let _ = client_tx
-                        .send(AxMessage::Close(Some(CloseFrame {
-                            code: 1001,
+                        .send(Message::Close(Some(CloseFrame {
+                            code: 1001.into(),
                             reason: "idle timeout".into(),
                         })))
                         .await;
@@ -1497,7 +1505,7 @@ async fn run_session(
 
         let outbound = match event {
             Dir::FromClient(m) => match m {
-                Some(Ok(AxMessage::Text(text))) => {
+                Some(Ok(Message::Text(text))) => {
                     if !chain.is_empty() {
                         if let Some(resp) = guardrail_block_event(
                             &chain,
@@ -1511,8 +1519,8 @@ async fn run_session(
                             client_error_frame =
                                 send_client_error_frame(&mut client_tx, resp).await;
                             let _ = client_tx
-                                .send(AxMessage::Close(Some(CloseFrame {
-                                    code: 1011,
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1011.into(),
                                     reason: "content policy".into(),
                                 })))
                                 .await;
@@ -1529,7 +1537,7 @@ async fn run_session(
                                 .ok()
                                 .and_then(|v| v.get("event_id")?.as_str().map(str::to_owned));
                             let frame = token_limit_frame(&err, event_id.as_deref());
-                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
+                            if client_tx.send(Message::Text(frame)).await.is_err() {
                                 break;
                             }
                             continue;
@@ -1540,10 +1548,10 @@ async fn run_session(
                     if transcription {
                         text = force_transcription_model(text, &upstream_model);
                     }
-                    TgMessage::Text(text)
+                    Message::Text(text)
                 }
-                Some(Ok(AxMessage::Binary(b))) => TgMessage::Binary(b),
-                Some(Ok(AxMessage::Close(frame))) => {
+                Some(Ok(Message::Binary(b))) => Message::Binary(b),
+                Some(Ok(Message::Close(frame))) => {
                     // The transport has already queued its reply (the
                     // client's code, or the library's 1002 for one that may
                     // not be sent); it goes out on the flush, and without
@@ -1553,16 +1561,13 @@ async fn run_session(
                     // library's substitute; the upstream gets 1011, not a
                     // 1002 the client never sent.
                     let frame = frame.map(|f| {
-                        if (f.code, f.reason.as_ref()) == LIBRARY_REJECTED_CLOSE {
-                            TgCloseFrame {
+                        if (u16::from(f.code), f.reason.as_ref()) == LIBRARY_REJECTED_CLOSE {
+                            CloseFrame {
                                 code: 1011.into(),
                                 reason: "".into(),
                             }
                         } else {
-                            TgCloseFrame {
-                                code: f.code.into(),
-                                reason: f.reason.to_string().into(),
-                            }
+                            f
                         }
                     });
                     close_upstream(&mut up_tx, &mut up_rx, frame, |text| {
@@ -1583,7 +1588,7 @@ async fn run_session(
                 }
             },
             Dir::FromUpstream(m) => match m {
-                Some(Ok(TgMessage::Text(text))) => {
+                Some(Ok(Message::Text(text))) => {
                     usage.absorb(&text);
                     opening.observe(Some(&text));
                     let uncharged = usage.total_tokens() - charged_tokens;
@@ -1599,9 +1604,9 @@ async fn run_session(
                             crate::quota::check_session_tokens(&state, &reservation).await
                         {
                             // A write failure here also ends the next read.
-                            let _ = up_tx.send(TgMessage::Text(cancelled.cancel(id))).await;
+                            let _ = up_tx.send(Message::Text(cancelled.cancel(id))).await;
                             let frame = token_limit_frame(&err, None);
-                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
+                            if client_tx.send(Message::Text(frame)).await.is_err() {
                                 break;
                             }
                             continue;
@@ -1627,8 +1632,8 @@ async fn run_session(
                             client_error_frame =
                                 send_client_error_frame(&mut client_tx, resp).await;
                             let _ = client_tx
-                                .send(AxMessage::Close(Some(CloseFrame {
-                                    code: 1011,
+                                .send(Message::Close(Some(CloseFrame {
+                                    code: 1011.into(),
                                     reason: "content policy".into(),
                                 })))
                                 .await;
@@ -1647,14 +1652,14 @@ async fn run_session(
                             )
                         });
                     }
-                    if client_tx.send(AxMessage::Text(text)).await.is_err() {
+                    if client_tx.send(Message::Text(text)).await.is_err() {
                         break;
                     }
                     continue;
                 }
-                Some(Ok(TgMessage::Binary(b))) => {
+                Some(Ok(Message::Binary(b))) => {
                     opening.observe(None);
-                    if client_tx.send(AxMessage::Binary(b)).await.is_err() {
+                    if client_tx.send(Message::Binary(b)).await.is_err() {
                         break;
                     }
                     continue;
@@ -1662,10 +1667,10 @@ async fn run_session(
                 result => {
                     let transport_error;
                     let end = match &result {
-                        Some(Ok(TgMessage::Close(Some(frame)))) => {
+                        Some(Ok(Message::Close(Some(frame)))) => {
                             UpstreamEnd::Close(frame.code.into(), &frame.reason)
                         }
-                        Some(Ok(TgMessage::Close(None))) => UpstreamEnd::NoStatus,
+                        Some(Ok(Message::Close(None))) => UpstreamEnd::NoStatus,
                         Some(Ok(_)) => continue, // ping/pong/raw frames
                         Some(Err(err)) => {
                             transport_error = aisix_gateway::bridge::upstream_endpoint_diagnostic(
@@ -1940,10 +1945,10 @@ fn failure_response_content(
 
 async fn send_client_error_frame<S>(client_tx: &mut S, frame: String) -> Option<String>
 where
-    S: futures::Sink<AxMessage> + Unpin,
+    S: futures::Sink<Message> + Unpin,
 {
     client_tx
-        .send(AxMessage::Text(frame.clone()))
+        .send(Message::Text(frame.clone()))
         .await
         .is_ok()
         .then_some(frame)
@@ -2027,20 +2032,20 @@ const UPSTREAM_CLOSE_ACK: Duration = Duration::from_secs(2);
 async fn close_upstream<T, R>(
     up_tx: &mut T,
     up_rx: &mut R,
-    frame: Option<TgCloseFrame<'static>>,
+    frame: Option<CloseFrame<'static>>,
     mut on_text: impl FnMut(&str),
 ) where
-    T: futures::Sink<TgMessage> + Unpin,
-    R: futures::Stream<Item = Result<TgMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    T: futures::Sink<Message> + Unpin,
+    R: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    if up_tx.send(TgMessage::Close(frame)).await.is_err() {
+    if up_tx.send(Message::Close(frame)).await.is_err() {
         return;
     }
     let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
         while let Some(Ok(m)) = up_rx.next().await {
             match m {
-                TgMessage::Text(text) => on_text(&text),
-                TgMessage::Close(_) => break,
+                Message::Text(text) => on_text(&text),
+                Message::Close(_) => break,
                 _ => {}
             }
         }
@@ -2107,7 +2112,7 @@ async fn close_client_after_upstream<S>(
     refused: bool,
 ) -> Option<(ProxyError, Option<String>)>
 where
-    S: futures::Sink<AxMessage> + Unpin,
+    S: futures::Sink<Message> + Unpin,
 {
     let (code, reason, message) = match end {
         UpstreamEnd::Close(1000, reason) => (1000, reason, None),
@@ -2149,8 +2154,8 @@ where
         cut -= 1;
     }
     let _ = client_tx
-        .send(AxMessage::Close(Some(CloseFrame {
-            code,
+        .send(Message::Close(Some(CloseFrame {
+            code: code.into(),
             reason: reason[..cut].to_string().into(),
         })))
         .await;
@@ -2263,8 +2268,8 @@ impl CancelledResponses {
 }
 
 enum Dir {
-    FromClient(Option<Result<AxMessage, axum::Error>>),
-    FromUpstream(Option<Result<TgMessage, tokio_tungstenite::tungstenite::Error>>),
+    FromClient(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    FromUpstream(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
 }
 
 /// Whether `path` is an id the Realtime protocol names an event, response, item
@@ -2556,11 +2561,11 @@ mod tests {
             frame["error"]["message"],
             "upstream websocket communication failed"
         );
-        assert!(matches!(rx.next().await, Some(AxMessage::Text(_))));
-        let Some(AxMessage::Close(Some(close))) = rx.next().await else {
+        assert!(matches!(rx.next().await, Some(Message::Text(_))));
+        let Some(Message::Close(Some(close))) = rx.next().await else {
             panic!("expected close after the generated error");
         };
-        assert_eq!(close.code, 1011);
+        assert_eq!(u16::from(close.code), 1011);
         assert_eq!(close.reason, "upstream error");
         assert_eq!(
             crate::attempt::gateway_error_message(&error),
@@ -2730,7 +2735,7 @@ mod tests {
             let mut ws =
                 tokio_tungstenite::WebSocketStream::from_raw_socket(local, role, None).await;
             remote.write_all(frame).await.unwrap();
-            let Some(Ok(TgMessage::Close(Some(close)))) = ws.next().await else {
+            let Some(Ok(Message::Close(Some(close)))) = ws.next().await else {
                 panic!("expected a Close frame ({role:?})");
             };
             assert_eq!(
@@ -2992,9 +2997,9 @@ mod tests {
             .unwrap();
             let (mut tx, mut rx) = ws.split();
             while let Some(Ok(msg)) = rx.next().await {
-                if let TgMessage::Text(t) = msg {
+                if let Message::Text(t) = msg {
                     frames.lock().unwrap().push(t.clone());
-                    tx.send(TgMessage::Text(
+                    tx.send(Message::Text(
                         serde_json::json!({
                             "type": "response.done",
                             "response": {"usage": {
@@ -3007,7 +3012,7 @@ mod tests {
                     ))
                     .await
                     .unwrap();
-                    tx.send(TgMessage::Close(None)).await.ok();
+                    tx.send(Message::Close(None)).await.ok();
                     break;
                 }
             }
@@ -3055,7 +3060,7 @@ mod tests {
         req.headers_mut()
             .insert("authorization", "Bearer sk-caller".parse().unwrap());
         let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws.send(TgMessage::Text(
+        ws.send(Message::Text(
             serde_json::json!({
                 "header": { "action": "run-task", "task_id": uuid::Uuid::new_v4() },
                 "payload": {
@@ -3066,7 +3071,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        ws.send(TgMessage::Binary(vec![0; 4])).await.unwrap();
+        ws.send(Message::Binary(vec![0; 4])).await.unwrap();
 
         let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -3090,14 +3095,14 @@ mod tests {
             let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let (mut tx, mut rx) = ws.split();
             while let Some(Ok(msg)) = rx.next().await {
-                if let TgMessage::Text(_) = msg {
+                if let Message::Text(_) = msg {
                     // Finish the response after the client has hung up.
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     let done = serde_json::json!({
                         "type": "response.done",
                         "response": {"usage": {"input_tokens": 5, "output_tokens": 2}}
                     });
-                    let _ = tx.send(TgMessage::Text(done.to_string())).await;
+                    let _ = tx.send(Message::Text(done.to_string())).await;
                 }
             }
         });
@@ -3112,12 +3117,12 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text(r#"{"type":"response.create"}"#.into()))
+        tx.send(Message::Text(r#"{"type":"response.create"}"#.into()))
             .await
             .unwrap();
-        tx.send(TgMessage::Close(None)).await.unwrap();
+        tx.send(Message::Close(None)).await.unwrap();
         while let Some(Ok(msg)) = client_rx.next().await {
-            if matches!(msg, TgMessage::Close(_)) {
+            if matches!(msg, Message::Close(_)) {
                 break;
             }
         }
@@ -3144,7 +3149,7 @@ mod tests {
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
 
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update", "session": {"instructions": "hi"}})
                 .to_string(),
         ))
@@ -3155,10 +3160,10 @@ mod tests {
         let mut got_done = false;
         while let Some(Ok(msg)) = client_rx.next().await {
             match msg {
-                TgMessage::Text(t) if t.contains("response.done") => {
+                Message::Text(t) if t.contains("response.done") => {
                     got_done = true;
                 }
-                TgMessage::Close(_) => break,
+                Message::Close(_) => break,
                 _ => {}
             }
         }
@@ -3232,7 +3237,7 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text("{\"type\":\"session.update\"}".into()))
+        tx.send(Message::Text("{\"type\":\"session.update\"}".into()))
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), client_rx.next()).await;
@@ -3337,7 +3342,7 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text("{\"type\":\"session.update\"}".into()))
+        tx.send(Message::Text("{\"type\":\"session.update\"}".into()))
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), client_rx.next()).await;
@@ -3378,7 +3383,7 @@ mod tests {
             .await
             .expect("subprotocol auth must be accepted");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text("{\"type\":\"session.update\"}".into()))
+        tx.send(Message::Text("{\"type\":\"session.update\"}".into()))
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), client_rx.next()).await;
@@ -3447,7 +3452,7 @@ mod tests {
             .await
             .expect("a credential in a later subprotocol field must authenticate");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update"}).to_string(),
         ))
         .await
@@ -3541,7 +3546,7 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update"}).to_string(),
         ))
         .await
@@ -3822,7 +3827,7 @@ mod tests {
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
 
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update", "session": {"instructions": "please BLOCKME"}})
                 .to_string(),
         ))
@@ -3831,7 +3836,7 @@ mod tests {
         // Drain until the gateway closes the socket, so the session's
         // terminal emit has run.
         while let Some(Ok(msg)) = client_rx.next().await {
-            if matches!(msg, TgMessage::Close(_)) {
+            if matches!(msg, Message::Close(_)) {
                 break;
             }
         }

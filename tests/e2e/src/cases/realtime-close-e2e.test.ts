@@ -26,8 +26,8 @@ interface CloseUpstream {
 }
 
 /** Mock Realtime upstream: greets with `session.created`, then obeys
- * `test.close` / `test.close-empty` / `test.close-raw` / `test.drop`
- * control events. */
+ * `test.close` / `test.close-empty` / `test.close-raw` / `test.drop` /
+ * `test.echo` control events. */
 async function startUpstream(): Promise<CloseUpstream> {
   const closesSeen: number[] = [];
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
@@ -40,6 +40,7 @@ async function startUpstream(): Promise<CloseUpstream> {
       // A Close frame with no status code: reads as 1005, which is reserved.
       if (ev.type === "test.close-empty") socket.close();
       if (ev.type === "test.drop") socket.terminate();
+      if (ev.type === "test.echo") socket.send(data.toString());
       // A Close frame written byte by byte, for what `ws` refuses to send:
       // a code that may not be sent, or a control frame over 125 bytes.
       if (ev.type === "test.close-raw") {
@@ -206,6 +207,21 @@ describe("/v1/realtime close handshake", () => {
     expect((await s.closed).code).not.toBe(1006);
     await expect.poll(() => upstream!.closesSeen.length).toBe(before + 1);
     expect(upstream!.closesSeen[before]).toBe(1011);
+  });
+
+  // One `input_audio_buffer.append` may carry 15 MiB of audio, 20 MiB encoded.
+  test("a 20 MiB frame passes both ways, and the session goes on", async (ctx) => {
+    if (!ready(ctx)) return;
+    const s = await openSession(app!);
+    const audio = "A".repeat(20 * 1024 * 1024);
+    for (const sent of [audio, "small", audio]) {
+      const before = s.events.length;
+      s.ws.send(JSON.stringify({ type: "test.echo", audio: sent }));
+      await expect.poll(() => s.events.length, { timeout: 30_000 }).toBe(before + 1);
+      expect((s.events[before] as { audio?: string }).audio === sent).toBe(true);
+    }
+    s.ws.close(1000, "client done");
+    expect(await s.closed).toEqual({ code: 1000, reason: "client done" });
   });
 
   test("a normal upstream close reaches the client as is, with no error event", async (ctx) => {

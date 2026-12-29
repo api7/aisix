@@ -3,14 +3,13 @@
 
 use super::{
     connect_failure, connect_upstream, guardrail_block_event, to_ws_scheme, upstream_close_message,
-    upstream_transport_error as upstream_error, HandedBack, REALTIME_HANDSHAKE_SLOTS,
-    UPSTREAM_CONNECTION_ENDED,
+    upstream_transport_error as upstream_error, ClientSocket, Upgrade, UpstreamSocket,
+    REALTIME_HANDSHAKE_SLOTS, UPSTREAM_CONNECTION_ENDED,
 };
 use crate::{
     auth::AuthenticatedKey, client_ip::ClientContext, error::ProxyError, state::ProxyState,
 };
 use aisix_gateway::BridgeError;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
@@ -19,9 +18,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest, Error as UpError, Message as UpMessage,
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as UpError, Message};
 use tracing::Instrument;
 
 const PATH: &str = "/api-ws/v1/inference";
@@ -31,7 +28,7 @@ pub(crate) async fn inference(
     method: axum::http::Method,
     auth: AuthenticatedKey,
     client: ClientContext,
-    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    upgrade: Result<Upgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     let ws = match upgrade {
         Ok(ws) => ws,
@@ -54,7 +51,7 @@ pub(crate) async fn inference(
     let drain = crate::DrainGuard::new(state.livez.clone());
     let span = tracing::Span::current();
     let downstream_tls = crate::attribution::downstream_tls();
-    ws.on_upgrade(move |mut ws| {
+    ws.accept(None, move |mut ws| {
         async move {
             serve(&state, auth, client, &mut ws, downstream_tls).await;
             drop(drain);
@@ -73,7 +70,7 @@ fn failure_frame(id: &str, err: &ProxyError) -> String {
         "error_code": error.code.unwrap_or(error.kind), "error_message": error.message}, "payload": {}}).to_string()
 }
 
-async fn fail(ws: &mut WebSocket, id: &str, err: &ProxyError) {
+async fn fail(ws: &mut ClientSocket, id: &str, err: &ProxyError) {
     let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, async {
         ws.send(Message::Text(failure_frame(id, err))).await?;
         ws.send(Message::Close(None)).await
@@ -106,12 +103,12 @@ async fn serve(
     state: &ProxyState,
     mut auth: AuthenticatedKey,
     mut client: ClientContext,
-    ws: &mut WebSocket,
+    ws: &mut ClientSocket,
     downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     let mut handshake_span = Some(tracing::Span::current());
     loop {
-        let Ok(Some(Ok(frame))) = bounded(state.default_timeouts.stream, None, ws.recv()).await
+        let Ok(Some(Ok(frame))) = bounded(state.default_timeouts.stream, None, ws.next()).await
         else {
             return;
         };
@@ -266,7 +263,7 @@ impl Task {
         state: &ProxyState,
         auth: &mut AuthenticatedKey,
         client: &mut ClientContext,
-        ws: &mut WebSocket,
+        ws: &mut ClientSocket,
         run: &mut Value,
     ) -> Result<End, ProxyError> {
         // A reused socket can outlive its caller's key or model grants.
@@ -382,7 +379,7 @@ impl Task {
         let connected = loop {
             tokio::select! {
                 result = &mut dial => break result,
-                frame = ws.recv() => match frame {
+                frame = ws.next() => match frame {
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     None | Some(Err(_) | Ok(Message::Close(_))) => return Ok(End::Disconnected),
                     _ => return Err(invalid("expected task-started before audio or finish-task")),
@@ -392,11 +389,15 @@ impl Task {
         let result = match connected {
             Ok((mut upstream, response)) => {
                 aisix_gateway::note_upstream_response(response.headers());
-                bounded(idle, None, upstream.send(UpMessage::Text(start)))
+                bounded(idle, None, upstream.send(Message::Text(start)))
                     .await?
                     .map_err(|err| self.upstream_io_error("write", err))?;
                 let result = self.relay(ws, &mut upstream, idle, &chain).await;
-                let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, upstream.close(None)).await;
+                let _ = tokio::time::timeout(
+                    super::UPSTREAM_CLOSE_ACK,
+                    upstream.send(Message::Close(None)),
+                )
+                .await;
                 result
             }
             Err(failure) => {
@@ -406,7 +407,7 @@ impl Task {
                     idle,
                     &client.request_id,
                     async {
-                        while let Some(Ok(frame)) = ws.recv().await {
+                        while let Some(Ok(frame)) = ws.next().await {
                             if matches!(frame, Message::Close(_)) {
                                 break;
                             }
@@ -453,8 +454,8 @@ impl Task {
 
     async fn relay(
         &mut self,
-        ws: &mut WebSocket,
-        upstream: &mut tokio_tungstenite::WebSocketStream<HandedBack>,
+        ws: &mut ClientSocket,
+        upstream: &mut UpstreamSocket,
         idle: Option<Duration>,
         chain: &aisix_guardrails::GuardrailChain,
     ) -> Result<End, ProxyError> {
@@ -463,7 +464,7 @@ impl Task {
         loop {
             let next = bounded(idle, finish_sent, async {
                 tokio::select! {
-                    frame = ws.recv() => super::Dir::FromClient(frame),
+                    frame = ws.next() => super::Dir::FromClient(frame),
                     frame = upstream.next() => super::Dir::FromUpstream(frame),
                 }
             })
@@ -479,7 +480,7 @@ impl Task {
                 super::Dir::FromClient(Some(Ok(frame))) => {
                     let outgoing = match frame {
                         Message::Binary(audio) if started && finish_sent.is_none() => {
-                            UpMessage::Binary(audio)
+                            Message::Binary(audio)
                         }
                         Message::Text(text) => {
                             let command: Value = serde_json::from_str(&text)
@@ -493,7 +494,7 @@ impl Task {
                                 return Err(invalid("expected finish-task for the active task"));
                             }
                             self.scan(chain, &text, None, true).await?;
-                            UpMessage::Text(text)
+                            Message::Text(text)
                         }
                         Message::Ping(_) | Message::Pong(_) => continue,
                         Message::Close(_) => return Ok(End::Disconnected),
@@ -503,7 +504,7 @@ impl Task {
                             ))
                         }
                     };
-                    let is_finish = matches!(outgoing, UpMessage::Text(_));
+                    let is_finish = matches!(outgoing, Message::Text(_));
                     bounded(idle, None, upstream.send(outgoing))
                         .await?
                         .map_err(|err| self.upstream_io_error("write", err))?;
@@ -512,7 +513,7 @@ impl Task {
                     }
                 }
                 super::Dir::FromClient(_) => return Ok(End::Disconnected),
-                super::Dir::FromUpstream(Some(Ok(UpMessage::Text(text)))) => {
+                super::Dir::FromUpstream(Some(Ok(Message::Text(text)))) => {
                     let event: Value = serde_json::from_str(&text)
                         .map_err(|_| upstream_error("invalid DashScope event"))?;
                     if event.pointer("/header/task_id").and_then(Value::as_str) != Some(&self.id) {
@@ -584,13 +585,11 @@ impl Task {
                         return Ok(end);
                     }
                 }
-                super::Dir::FromUpstream(Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_)))) => {
-                    continue
-                }
+                super::Dir::FromUpstream(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
                 super::Dir::FromUpstream(frame) => {
                     self.transport_detail = match frame {
                         Some(Err(err)) => return Err(self.upstream_io_error("read", err)),
-                        Some(Ok(UpMessage::Close(frame))) => Some(upstream_close_message(
+                        Some(Ok(Message::Close(frame))) => Some(upstream_close_message(
                             frame.as_ref().map(|f| (f.code.into(), f.reason.as_ref())),
                             /* include_reason */ false,
                         )),

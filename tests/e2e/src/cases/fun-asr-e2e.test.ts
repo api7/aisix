@@ -459,6 +459,20 @@ describe("DashScope Fun-ASR native tasks", () => {
     }
   });
 
+  test("relays 20 MiB of audio sent as one frame", async ctx => {
+    if (!app) return ctx.skip();
+    const client = await openFunAsr(app.proxyUrl, caller);
+    try {
+      const id = randomUUID();
+      client.ws.send(JSON.stringify(runTask(id, "cn")));
+      expect((await client.frame()).header.event).toBe("task-started");
+      const audio = Buffer.alloc(20 * 1024 * 1024, 7);
+      client.ws.send(audio);
+      expect((await client.frame()).header.event).toBe("result-generated");
+      expect(vendor.calls.find(call => call.id === id)!.audio.map(sent => sent.equals(audio))).toEqual([true]);
+    } finally { client.ws.close(); }
+  });
+
   test("records partial duration when the client closes an active task", async ctx => {
     if (!app) return ctx.skip();
     const client = await openFunAsr(app.proxyUrl, caller);
