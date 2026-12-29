@@ -23,6 +23,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use aisix_core::ProviderKey;
+use aisix_gateway::shared_fetch::SharedFetch;
 use aisix_gateway::BridgeError;
 use serde::Deserialize;
 
@@ -35,15 +36,20 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// model), so both are bounded: past the first a new ARN is served
 /// unresolved; failed lookups older than [`RETRY_AFTER`] are dropped first.
 const MAX_PROFILES: usize = 1024;
-/// Bound on one lookup, credentials included; it delays only the first
-/// request that names the profile.
+/// Bound on one lookup, credentials included; it delays only the requests
+/// that arrive before the first lookup of the profile ends.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolved profiles, shared by every provider key: an ARN names one profile.
 static RESOLVED: LazyLock<RwLock<HashMap<String, Arc<str>>>> = LazyLock::new(Default::default);
 /// Failed lookups, per ARN and provider key — another key may be allowed to
 /// look the profile up — with when each failed.
-static FAILED: LazyLock<Mutex<HashMap<(String, u64), Instant>>> = LazyLock::new(Default::default);
+static FAILED: LazyLock<Mutex<HashMap<FailureKey, Instant>>> = LazyLock::new(Default::default);
+/// Lookups in progress: the requests that need one wait for it together.
+static RUNNING: LazyLock<Mutex<HashMap<FailureKey, Arc<SharedFetch<()>>>>> =
+    LazyLock::new(Default::default);
+
+type FailureKey = (String, u64);
 
 pub(crate) fn is_application_profile(model_id: &str) -> bool {
     model_id.starts_with("arn:")
@@ -86,10 +92,53 @@ pub(crate) async fn resolve(http: &reqwest::Client, provider_key: &ProviderKey, 
             return;
         }
     }
-    let failure_key = (model_id.to_string(), key_fingerprint(provider_key));
+    let failure_key: FailureKey = (model_id.to_string(), key_fingerprint(provider_key));
+    let warned = match FAILED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&failure_key)
+    {
+        Some(at) if at.elapsed() < RETRY_AFTER => return,
+        failed => failed.is_some(),
+    };
+    let fetch = {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        if !running.contains_key(&failure_key) && running.len() >= MAX_PROFILES {
+            return;
+        }
+        Arc::clone(running.entry(failure_key.clone()).or_default())
+    };
+    let (http, provider_key) = (http.clone(), provider_key.clone());
+    let lookup = async move {
+        fetch
+            .join(|| async move {
+                look_up_once(&http, &provider_key, &failure_key).await;
+                RUNNING
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&failure_key);
+            })
+            .await;
+    };
+    // A profile that could not be resolved a minute ago is served unresolved
+    // while it is asked for again.
+    if warned {
+        tokio::spawn(lookup);
+    } else {
+        lookup.await;
+    }
+}
+
+/// One lookup, its outcome recorded.
+async fn look_up_once(
+    http: &reqwest::Client,
+    provider_key: &ProviderKey,
+    failure_key: &FailureKey,
+) {
+    let model_id = failure_key.0.as_str();
     let warned = {
         let mut failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
-        match failed.get(&failure_key) {
+        match failed.get(failure_key) {
             Some(at) if at.elapsed() < RETRY_AFTER => return,
             Some(_) => true,
             None => {
@@ -101,23 +150,27 @@ pub(crate) async fn resolve(http: &reqwest::Client, provider_key: &ProviderKey, 
             }
         }
     };
-    let failure =
-        match tokio::time::timeout(LOOKUP_TIMEOUT, lookup(http, provider_key, model_id)).await {
-            Ok(Ok(id)) => {
-                let mut resolved = RESOLVED.write().unwrap_or_else(PoisonError::into_inner);
-                if resolved.len() < MAX_PROFILES {
-                    resolved.insert(model_id.to_string(), id.into());
-                }
-                drop(resolved);
-                FAILED
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&failure_key);
-                return;
+    if resolved(model_id).is_some() {
+        return;
+    }
+    let answer = tokio::time::timeout(LOOKUP_TIMEOUT, lookup(http, provider_key, model_id)).await;
+    let failure = match answer {
+        Ok(Ok(id)) => {
+            let mut resolved = RESOLVED.write().unwrap_or_else(PoisonError::into_inner);
+            if resolved.len() < MAX_PROFILES {
+                resolved.insert(model_id.to_string(), id.into());
             }
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => format!("no answer within {}s", LOOKUP_TIMEOUT.as_secs()),
-        };
+            drop(resolved);
+            FAILED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(failure_key);
+            None
+        }
+        Ok(Err(error)) => Some(error.to_string()),
+        Err(_) => Some(format!("no answer within {}s", LOOKUP_TIMEOUT.as_secs())),
+    };
+    let Some(failure) = failure else { return };
     if !warned {
         tracing::warn!(
             profile = model_id,
@@ -130,7 +183,7 @@ pub(crate) async fn resolve(http: &reqwest::Client, provider_key: &ProviderKey, 
     FAILED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(failure_key, Instant::now());
+        .insert(failure_key.clone(), Instant::now());
 }
 
 #[derive(Deserialize)]
@@ -170,12 +223,13 @@ async fn lookup(
         http,
         provider_key.upstream_connection().as_ref(),
     );
+    let started = Instant::now();
     let resp = client
         .get(&url)
         .headers(headers)
         .send()
         .await
-        .map_err(aisix_gateway::send_error)?;
+        .map_err(aisix_gateway::send_error(started))?;
     let status = resp.status();
     let body = resp
         .bytes()
@@ -205,7 +259,7 @@ fn control_plane_base(api_base: Option<&str>, region: &str) -> String {
     let Some(base) = api_base.map(str::trim).filter(|b| !b.is_empty()) else {
         return format!("https://bedrock.{region}.amazonaws.com");
     };
-    let base = base.trim_end_matches('/');
+    let base = crate::openai_compat::runtime_root(base);
     if let Some((scheme, rest)) = base.split_once("://") {
         for (runtime, control) in [
             ("bedrock-runtime-fips.", "bedrock-fips."),
@@ -295,5 +349,42 @@ mod tests {
             control_plane_base(Some("http://127.0.0.1:9000"), "x"),
             "http://127.0.0.1:9000"
         );
+    }
+
+    #[tokio::test]
+    async fn requests_that_need_one_profile_share_a_lookup() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_millis(200)))
+            .mount(&server)
+            .await;
+        let key: ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "x",
+            "api_key": r#"{"access_key_id":"AKIA-test","secret_access_key":"sk-shared","region":"us-east-1"}"#,
+            "api_base": server.uri(),
+        }))
+        .unwrap();
+        let arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/shared";
+        let failure_key = (arn.to_string(), key_fingerprint(&key));
+        let http = reqwest::Client::new();
+        futures::future::join_all((0..8).map(|_| resolve(&http, &key, arn))).await;
+        // The other test here may have filled the resolved cache first.
+        if RESOLVED.read().unwrap().len() >= MAX_PROFILES {
+            return;
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(RUNNING.lock().unwrap().is_empty());
+
+        // Due again, it is asked for without holding the request.
+        FAILED
+            .lock()
+            .unwrap()
+            .insert(failure_key, Instant::now() - RETRY_AFTER);
+        let started = Instant::now();
+        resolve(&http, &key, arn).await;
+        assert!(started.elapsed() < Duration::from_millis(150));
     }
 }

@@ -12,7 +12,7 @@ use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
 use super::tools::{
     function_call_parts, function_response_part, gemini_tool_config, gemini_tools,
-    restrict_allowed_function_calls,
+    restrict_allowed_function_calls, CalledFunctions,
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
@@ -340,15 +340,40 @@ fn replayed_state_parts(m: &ChatMessage) -> Option<Vec<GeminiPart>> {
     })
 }
 
+/// An `https://` URL Google resolves itself without being told the media
+/// type: a YouTube video, or a file uploaded to the Gemini Files API.
+/// Downloading the first yields a web page, the second needs Google's
+/// credentials.
+enum GoogleUrl {
+    YouTube,
+    File,
+}
+
+fn google_url(uri: &str) -> Option<GoogleUrl> {
+    let url = reqwest::Url::parse(uri).ok()?;
+    match url.host_str()? {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be" => {
+            Some(GoogleUrl::YouTube)
+        }
+        "generativelanguage.googleapis.com" => {
+            let mut segments = url.path_segments()?;
+            segments.next()?;
+            (segments.next() == Some("files")).then_some(GoogleUrl::File)
+        }
+        _ => None,
+    }
+}
+
 /// Gemini reads `gs://` and `https://` URLs itself, but only with a media
 /// type; an `http://` URL, or an `https://` one whose type neither the
-/// caller nor the extension gives, is downloaded by the gateway.
+/// caller nor the extension gives, is downloaded by the gateway, unless it
+/// is one of Google's own ([`google_url`]).
 pub fn needs_media_fetch(media: &Media<'_>) -> bool {
     match &media.source {
         MediaSource::Inline { .. } => false,
-        MediaSource::Uri { mime_type, .. } => match media.source.scheme().as_deref() {
+        MediaSource::Uri { uri, mime_type, .. } => match media.source.scheme().as_deref() {
             Some("http") => true,
-            Some("https") => mime_type.is_none(),
+            Some("https") => mime_type.is_none() && google_url(uri).is_none(),
             _ => false,
         },
     }
@@ -387,7 +412,14 @@ fn gemini_media_part(
                     ));
                 }
             }
-            let mime_type = mime_type.as_deref().ok_or_else(|| {
+            let mime_type = match (mime_type.as_deref(), google_url(uri)) {
+                (None, Some(GoogleUrl::File)) => {
+                    return Ok(serde_json::json!({"fileData": {"fileUri": uri}}));
+                }
+                (None, Some(GoogleUrl::YouTube)) => Some("video/mp4"),
+                (given, _) => given,
+            };
+            let mime_type = mime_type.ok_or_else(|| {
                 format!(
                     "the media type of {} cannot be told from its extension; \
                      set it in image_url.format (or file.format), for example \"image/png\"",
@@ -404,6 +436,18 @@ fn gemini_media_part(
 #[cfg(test)]
 fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest, BridgeError> {
     build_gemini_request_with(req, &FetchedMedia::default(), "pk")
+}
+
+/// Take Vertex AI's `streamFunctionCallArguments` back out of a translated
+/// request, where the provider key's body fields may have put it: a Chat
+/// tool call goes to the client whole.
+pub fn without_partial_arguments(body: &mut serde_json::Value) {
+    if let Some(config) = body
+        .pointer_mut("/toolConfig/functionCallingConfig")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        config.remove("streamFunctionCallArguments");
+    }
 }
 
 /// Translate the gateway's [`ChatFormat`] into Gemini's
@@ -453,7 +497,7 @@ fn build_gemini_request_with(
     let mut contents: Vec<GeminiContent> = Vec::new();
     let mut tool_responses: Vec<GeminiPart> = Vec::new();
     let mut previous_role: Option<Role> = None;
-    let mut prior_tool_calls: Vec<&serde_json::Value> = Vec::new();
+    let mut called = CalledFunctions::default();
     let conversation = conversation.iter().enumerate().filter(|(_, m)| {
         // Generated images have a wire slot of their own.
         !m.is_silent_turn()
@@ -508,7 +552,8 @@ fn build_gemini_request_with(
             Role::Tool | Role::Function => {
                 tool_responses.push(GeminiPart::Raw(function_response_part(
                     m,
-                    &prior_tool_calls,
+                    req.failed_tool_results.binary_search(&index).is_ok(),
+                    &called,
                     gemini_tool_result_media(m, index, fetched)?,
                 )?))
             }
@@ -538,7 +583,7 @@ fn build_gemini_request_with(
                         .chain(replayed_images)
                         .collect(),
                     Some(calls) => {
-                        prior_tool_calls.extend(calls);
+                        called.record(calls);
                         // A pure tool-call turn has `content: null` and
                         // no text part.
                         state
@@ -553,10 +598,16 @@ fn build_gemini_request_with(
                             .collect()
                     }
                 };
-                contents.push(GeminiContent {
-                    role: "model",
-                    parts,
-                });
+                // Gemini takes a function call only right after a user turn
+                // or a function response, so consecutive assistant messages
+                // are one turn.
+                match contents.last_mut().filter(|turn| turn.role == "model") {
+                    Some(turn) => turn.parts.extend(parts),
+                    None => contents.push(GeminiContent {
+                        role: "model",
+                        parts,
+                    }),
+                }
             }
         }
         previous_role = Some(m.role);
@@ -681,6 +732,56 @@ mod tests {
     }
 
     // ─── Gemini request body translation ───────────────────────────────
+
+    #[test]
+    fn consecutive_assistant_messages_are_one_model_turn() {
+        let req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "let me look"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "w", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "a", "content": "sunny"},
+            ]
+        }))
+        .unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3, "{body}");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "let me look");
+        assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "w");
+    }
+
+    /// Google reads these itself; downloading one gives a web page or a 403.
+    #[test]
+    fn googles_own_urls_are_never_downloaded() {
+        let file = "https://generativelanguage.googleapis.com/v1beta/files/abc";
+        for (url, want) in [
+            (
+                "https://www.youtube.com/watch?v=x",
+                Some(
+                    serde_json::json!({"mimeType": "video/mp4", "fileUri": "https://www.youtube.com/watch?v=x"}),
+                ),
+            ),
+            (file, Some(serde_json::json!({"fileUri": file}))),
+            ("https://example.com/watch?v=x", None),
+        ] {
+            let part = serde_json::json!({"type": "file", "file": {"file_id": url}});
+            let crate::content_part::ContentPart::Media(media) =
+                crate::content_part::parse_part(&part).unwrap()
+            else {
+                panic!("not media: {url}");
+            };
+            assert_eq!(needs_media_fetch(&media), want.is_none(), "{url}");
+            if let Some(want) = want {
+                let sent = gemini_media_part(&media, &FetchedMedia::default()).unwrap();
+                assert_eq!(sent["fileData"], want);
+            }
+        }
+    }
 
     #[test]
     fn tool_result_media_rides_function_response_parts() {
@@ -1175,5 +1276,16 @@ mod tests {
             .insert("tool_choice".into(), serde_json::json!("required"));
         let body = build_gemini_request(&req).unwrap();
         assert!(body.tool_config.is_none() && body.tools.is_none());
+    }
+
+    #[test]
+    fn partial_arguments_are_taken_out_of_a_translated_body() {
+        let mut body = serde_json::json!({"toolConfig": {"functionCallingConfig": {
+            "mode": "AUTO", "streamFunctionCallArguments": true}}});
+        without_partial_arguments(&mut body);
+        assert_eq!(
+            body,
+            serde_json::json!({"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}})
+        );
     }
 }

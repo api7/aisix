@@ -139,6 +139,19 @@ fn is_object_schema(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     }
 }
 
+/// Keywords that take an object's members from elsewhere: closing the object
+/// beside one of them would forbid those members.
+const COMPOSED: &[&str] = &["$ref", "anyOf", "oneOf", "allOf"];
+
+/// Append `note` to a schema node's `description`.
+fn add_note(obj: &mut serde_json::Map<String, serde_json::Value>, note: &str) {
+    let merged = match obj.get("description").and_then(|d| d.as_str()) {
+        Some(existing) if !existing.is_empty() => format!("{existing} ({note})"),
+        _ => note.to_string(),
+    };
+    obj.insert("description".to_string(), merged.into());
+}
+
 fn walk_object_schemas(schema: &mut serde_json::Value, require_every_property: bool) {
     let Some(obj) = schema.as_object_mut() else {
         return;
@@ -150,6 +163,14 @@ fn walk_object_schemas(schema: &mut serde_json::Value, require_every_property: b
             obj.insert("additionalProperties".to_string(), false.into());
             if require_every_property {
                 obj.insert("required".to_string(), required.into());
+            }
+        } else if !COMPOSED.iter().any(|key| obj.contains_key(*key)) {
+            // An object of free-form members. The providers that require
+            // sealing take only a closed object here too, so what a map's
+            // values looked like is left to its description.
+            let values = obj.insert("additionalProperties".to_string(), false.into());
+            if let Some(values) = values.filter(serde_json::Value::is_object) {
+                add_note(obj, &format!("additionalProperties: {values}"));
             }
         }
     }
@@ -242,12 +263,7 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
         }
     }
     if !notes.is_empty() {
-        let note = notes.join(", ");
-        let merged = match obj.get("description").and_then(|d| d.as_str()) {
-            Some(existing) if !existing.is_empty() => format!("{existing} ({note})"),
-            _ => note,
-        };
-        obj.insert("description".to_string(), merged.into());
+        add_note(obj, &notes.join(", "));
     }
 
     for key in limits.dropped_keywords {
@@ -330,6 +346,34 @@ mod tests {
         assert_eq!(schema["items"]["additionalProperties"], false);
         assert_eq!(schema["anyOf"][0]["additionalProperties"], false);
         assert_eq!(schema["$defs"]["d"]["additionalProperties"], false);
+    }
+
+    /// A free-form object and a map have no `properties`, and must be closed
+    /// all the same; the map's value type moves to the description. One that
+    /// takes its members from a composition is left to its branches.
+    #[test]
+    fn sealing_closes_an_object_that_declares_no_properties() {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "free": {"type": "object"},
+                "map": {"type": "object", "additionalProperties": {"type": "string"}},
+                "composed": {"type": "object", "allOf": [{"$ref": "#/$defs/d"}]},
+            },
+        });
+        seal_object_schemas(&mut schema);
+        assert_eq!(
+            schema["properties"],
+            serde_json::json!({
+                "free": {"type": "object", "additionalProperties": false},
+                "map": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "additionalProperties: {\"type\":\"string\"}",
+                },
+                "composed": {"type": "object", "allOf": [{"$ref": "#/$defs/d"}]},
+            })
+        );
     }
 
     #[test]
