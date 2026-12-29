@@ -51,10 +51,11 @@ impl AnswerFinish {
     }
 
     /// Record the finish reason `choice` ended on. `error` names a failed
-    /// answer, and an empty string no reason at all.
+    /// answer. An empty string is no reason at all, and neither is the text
+    /// `null`, which some servers send on every chunk before the last.
     pub(crate) fn finished_with(&mut self, choice: u32, reason: &str) {
         *self.choices.entry(choice).or_default() |=
-            !reason.is_empty() && !reason.eq_ignore_ascii_case("error");
+            !matches!(reason, "" | "null") && !reason.eq_ignore_ascii_case("error");
     }
 
     fn observe(&mut self, chunk: &ChatChunk) {

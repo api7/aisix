@@ -1416,21 +1416,24 @@ async fn dispatch(
         let media_text = (protocol != PassthroughProtocol::Raw)
             .then(|| media_answer_text(&resp_body))
             .flatten();
+        // The error itself is the provider's failure, not an answer: only what
+        // stands beside it is scanned.
+        let beside_error = || {
+            decoded_json_string_values_except_root_keys(&resp_body, &["error"], &mut None)
+                .filter(|text| !text.is_empty())
+        };
         let text = match media_text {
-            // An error body that names no answer is the provider's failure.
             _ if in_band.is_some()
                 && matches!(detect_buffered_response_protocol(&resp_body), Ok(None)) =>
             {
-                Ok(None)
+                Ok(beside_error())
             }
             Some(text) => Ok(Some(text).filter(|text| !text.is_empty())),
             None => try_buffered_response_guardrail_text(protocol, &resp_body).map(Some),
         };
         let text = match text {
             Ok(text) => text,
-            // Nor is one whose answer cannot be read: the text beside an
-            // error is scanned only where there is some.
-            Err(_) if in_band.is_some() => None,
+            Err(_) if in_band.is_some() => beside_error(),
             Err(err)
                 if !aisix_guardrails::Guardrail::refuses_unevaluable_output(&resolved_chain) =>
             {
@@ -1778,7 +1781,11 @@ fn decode_request_body(
         (Some("zstd"), None) => read_zstd_within(body, &mut content, cap),
         _ => return decode_byte_order_mark(body).map(Ok),
     };
-    Some(decoded.map(|()| decode_byte_order_mark(&content).unwrap_or(Bytes::from(content))))
+    Some(decoded.and_then(|()| {
+        let text = decode_byte_order_mark(&content).unwrap_or(Bytes::from(content));
+        // UTF-16 text can be longer as UTF-8.
+        (text.len() <= cap).then_some(text).ok_or(())
+    }))
 }
 
 /// Append everything `reader` yields to `out`, unless it fails or takes `out`
@@ -1794,6 +1801,13 @@ fn read_zstd_within(mut body: &[u8], out: &mut Vec<u8>, cap: usize) -> Result<()
     // The content is one or more frames; the decoder reads one. It yields
     // nothing until a whole window is decoded, so the window is bounded too.
     while !body.is_empty() {
+        // A skippable frame carries no content: a magic number, its length and
+        // that many bytes.
+        if let [0x50..=0x5F, 0x2A, 0x4D, 0x18, a, b, c, d, rest @ ..] = body {
+            let length = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+            body = rest.get(length..).ok_or(())?;
+            continue;
+        }
         let frame = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
             &mut body,
             MAX_DECODED_BODY_BYTES as u64,
@@ -1954,14 +1968,22 @@ fn resolve_buffered_response_protocol(
 
     // Every generation response is a JSON object. Anything else (audio, a
     // transcript, a JSON list) is an ordinary body.
-    let start = body.trim_ascii_start();
-    if !start.starts_with(b"{") {
+    let start = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    let start = start.trim_ascii_start();
+    if !start.starts_with(b"{") || start.len() < body.trim_ascii_start().len() {
         // An event stream sent under another content type is a generation
-        // response whose events cannot be told apart from here.
-        if [b"data:".as_slice(), b"event:"]
+        // response whose events cannot be told apart from here. JSON behind a
+        // byte-order mark is one its reader does not decode.
+        let event_stream = [b"data:".as_slice(), b"event:"]
             .iter()
             .any(|field| start.starts_with(field))
-        {
+            || ([b":".as_slice(), b"id:", b"retry:"]
+                .iter()
+                .any(|field| start.starts_with(field))
+                && start
+                    .split(|b| matches!(b, b'\n' | b'\r'))
+                    .any(|line| line.starts_with(b"data:")));
+        if event_stream || decode_byte_order_mark(body).is_some() {
             return Err(crate::json_splice::SpliceError::unevaluable());
         }
         return Ok(PassthroughProtocol::Raw);
@@ -3048,7 +3070,7 @@ fn append_chat_request_content_strings(
                             in_tool_result: in_tool_result || is_tool_result,
                         }));
                     }
-                    Some("tool_use") => {
+                    Some("tool_use" | "mcp_tool_use") => {
                         append_raw_top_level_strings(out, block_body, "name")?;
                         let Some(inputs) = raw_top_level_values(block_body, "input") else {
                             mark_unevaluable(scan_error);
@@ -4460,11 +4482,24 @@ impl StreamRecord {
             ended: false,
             finish: crate::answer_finish::AnswerFinish::for_choices(
                 model,
-                raw_top_level_last(request, ["n"])
-                    .and_then(|[n]| serde_json::from_str(n?.get()).ok())
-                    .unwrap_or(1),
+                Self::answers_asked_for(metering, request),
             ),
         })
+    }
+
+    /// `n`, for each prompt a completions request holds.
+    fn answers_asked_for(metering: Metering, request: &Bytes) -> u32 {
+        let Some([n, prompt]) = raw_top_level_last(request, ["n", "prompt"]) else {
+            return 1;
+        };
+        let n: Option<u32> = n.and_then(|n| serde_json::from_str(n.get()).ok());
+        // An array of token ids is one prompt.
+        let prompts = prompt
+            .filter(|_| metering == Metering::Completions)
+            .and_then(|prompt| raw_array_items(&prompt))
+            .filter(|items| items.iter().all(|i| i.get().starts_with(['"', '['])))
+            .map_or(1, |items| u32::try_from(items.len()).unwrap_or(u32::MAX));
+        n.unwrap_or(1).saturating_mul(prompts.max(1))
     }
 
     fn reader(
@@ -6227,7 +6262,9 @@ fn stream_source_continuations(
 
 /// The key prefixes of the carriers a frame ends: a Responses output item, an
 /// Anthropic content block, or a Chat choice. Their text is complete, so once
-/// it has been scanned and released a window need not keep it.
+/// it has been scanned and released a window need not keep it. A Chat choice
+/// ends only on a chunk that adds nothing to it, because some servers put a
+/// finish reason on every chunk.
 fn closed_continuation_prefixes(
     protocol: PassthroughProtocol,
     payload: &[u8],
@@ -6262,9 +6299,16 @@ fn closed_chat_prefixes(payload: &[u8]) -> Option<Vec<String>> {
     let mut closed = Vec::new();
     for choice in raw_array_items(&choices)? {
         let choice = choice.get().as_bytes();
-        if raw_top_level_unique_string(choice, "finish_reason")
-            .ok()?
-            .is_some_and(|reason| !reason.is_empty())
+        let mut adds = false;
+        if let Some(delta) = raw_top_level_unique_object(choice, "delta").ok()? {
+            raw_object_members(delta.get().as_bytes(), |name, value| {
+                adds |= name != "role" && !matches!(value.get(), "null" | "\"\"" | "[]" | "{}");
+            })?;
+        }
+        if !adds
+            && raw_top_level_unique_string(choice, "finish_reason")
+                .ok()?
+                .is_some_and(|reason| !matches!(&*reason, "" | "null"))
         {
             let index = raw_top_level_unique_index(choice, "index").ok()??;
             closed.push(format!("chat:{index}:"));
@@ -7567,6 +7611,7 @@ fn stream_response(
         let mut rest = splitter.take_rest();
         let mut aborted = None;
         if let Some((err, cause)) = broken.filter(|_| !blocked) {
+            let complete = telemetry.record.as_ref().is_some_and(StreamRecord::complete);
             // An event the upstream never finished is neither scanned nor
             // sent on: a client discards it too. It can still name its usage.
             if !live {
@@ -7581,7 +7626,7 @@ fn stream_response(
                     merge_usage(&mut telemetry.usage, u);
                 }
             }
-            if telemetry.record.as_ref().is_some_and(StreamRecord::complete) {
+            if complete {
                 tracing::warn!(
                     route = %route_name,
                     error = %err,
@@ -8988,6 +9033,98 @@ mod tests {
                 assert_eq!(decoded(encode(cap), limit), Ok(cap));
                 assert_eq!(decoded(encode(cap + 1), limit), Err(()));
             }
+        }
+    }
+
+    /// A skippable frame between frames of content is passed over, and one
+    /// cut short leaves the body unreadable.
+    #[test]
+    fn a_zstd_request_body_may_hold_skippable_frames() {
+        let frame = [
+            &[0x28, 0xB5, 0x2F, 0xFD, 0x20, 2][..],
+            &((2u32 << 3 | 1).to_le_bytes()[..3]),
+            b"hi",
+        ]
+        .concat();
+        let skipped = [0x5E, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+        let read = |body: Vec<u8>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+            decode_request_body(&headers, &Bytes::from(body), 0).expect("a coded body")
+        };
+        let body = [&skipped[..], &frame, &skipped, &frame].concat();
+        assert_eq!(read(body).as_deref(), Ok(&b"hihi"[..]));
+        assert_eq!(read([&frame[..], &skipped[..9]].concat()), Err(()));
+    }
+
+    /// An answer sent as an event stream, or behind a byte-order mark, under
+    /// another content type is not read as ordinary text.
+    #[test]
+    fn a_mislabelled_answer_cannot_be_read() {
+        let chat = PassthroughProtocol::OpenaiChat;
+        for body in [
+            &b": PROCESSING\n\ndata: {}\n\n"[..],
+            b"id: 1\r\ndata: {}\r\n\r\n",
+            b"\xEF\xBB\xBFdata: {}\n\n",
+            b"\xEF\xBB\xBF{\"choices\":[]}",
+        ] {
+            assert!(resolve_buffered_response_protocol(chat, body).is_err());
+        }
+        for body in [
+            &b"id: 7, name: x"[..],
+            b"\xEF\xBB\xBFplain transcript",
+            b"[1]",
+        ] {
+            let read = resolve_buffered_response_protocol(chat, body);
+            assert_eq!(read.ok(), Some(PassthroughProtocol::Raw));
+        }
+    }
+
+    /// A Chat choice ends on a finish reason that comes with nothing more.
+    #[test]
+    fn a_finish_reason_beside_text_does_not_end_a_choice() {
+        let closed = |choice: &str| {
+            let frame = format!(r#"{{"choices":[{{"index":0,{choice}}}]}}"#);
+            closed_chat_prefixes(frame.as_bytes()).unwrap()
+        };
+        for choice in [
+            r#""delta":{"content":"x"},"finish_reason":"stop""#,
+            r#""delta":{"tool_calls":[{"index":0}]},"finish_reason":"stop""#,
+            r#""delta":{},"finish_reason":"null""#,
+            r#""delta":{},"finish_reason":null"#,
+        ] {
+            assert!(closed(choice).is_empty(), "{choice}");
+        }
+        for choice in [
+            r#""delta":{},"finish_reason":"stop""#,
+            r#""delta":{"role":"assistant","content":""},"finish_reason":"length""#,
+        ] {
+            assert_eq!(closed(choice), ["chat:0:"], "{choice}");
+        }
+    }
+
+    /// Every prompt of a completions request is owed its own answers.
+    #[test]
+    fn a_completions_stream_is_complete_once_every_prompt_is_answered() {
+        let complete = |request: &str, answered: &[u32]| {
+            let request = Bytes::from(request.to_owned());
+            let mut record = StreamRecord::new(Metering::Completions, "m", &request).unwrap();
+            for index in answered {
+                record.observe(&serde_json::json!({
+                    "choices": [{"index": index, "text": "x", "finish_reason": "stop"}]
+                }));
+            }
+            record.complete()
+        };
+        assert!(!complete(r#"{"prompt":["a","b"]}"#, &[0]));
+        assert!(complete(r#"{"prompt":["a","b"]}"#, &[0, 1]));
+        assert!(!complete(r#"{"prompt":[[1],[2]],"n":2}"#, &[0, 1, 2]));
+        for one in [
+            r#"{"prompt":"a"}"#,
+            r#"{"prompt":[1,2]}"#,
+            r#"{"prompt":["a"]}"#,
+        ] {
+            assert!(complete(one, &[0]), "{one}");
         }
     }
 

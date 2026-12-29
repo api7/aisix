@@ -34,6 +34,7 @@ type Ending = "break" | "stall" | "end";
 const STREAMS: Record<string, [string, Ending]> = {
   "breaks-between-events": [chat("one ") + chat("two"), "break"],
   "breaks-inside-an-event": [chat("one ") + chat("two") + chat("three").slice(0, 40), "break"],
+  "breaks-inside-its-last-event": [chat("one ") + chat("two") + "data: [DONE]", "break"],
   "stalls-inside-an-event": [chat("one ") + chat("two") + chat("three").slice(0, 40), "stall"],
   "breaks-after-its-finish-reason": [chat("one ") + chat("two", "stop"), "break"],
   "breaks-after-its-stop-reason": [
@@ -178,6 +179,7 @@ describe("passthrough upstream exchanges", () => {
   test.for([
     ["breaks-between-events", false, "502"],
     ["breaks-inside-an-event", false, "502"],
+    ["breaks-inside-its-last-event", false, "502"],
     ["stalls-inside-an-event", false, "504"],
     ["breaks-after-its-finish-reason", true, "200"],
     ["breaks-after-its-stop-reason", true, "200"],

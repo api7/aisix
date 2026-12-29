@@ -303,6 +303,8 @@ const REQUESTS: Record<string, (word: string) => string> = {
       tool_use_id: "t",
       content: [{ type: "search_result", source: "https://e.test", title: word, content: passage("x") }],
     }),
+  "a replayed MCP tool call": (word) =>
+    claudeTurn("assistant", { type: "mcp_tool_use", id: "t", name: "f", server_name: "s", input: { q: word } }),
   "an MCP tool's result": (word) =>
     claudeTurn("assistant", { type: "mcp_tool_result", tool_use_id: "t", content: passage(word) }),
   "a replayed tool call's name": (word) => claudeTurn("assistant", { type: "tool_use", id: "t", name: word, input: {} }),
