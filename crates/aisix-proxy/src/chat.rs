@@ -7873,8 +7873,10 @@ where
                     Some(w) => gemini::native::drop_grounding_text(raw, |key| w.rewrote(key)),
                     None => raw,
                 };
-                let text = gemini::native::frames_text(&raw);
-                push_capture(&mut guard.comp().response_text, content_cap, &text);
+                if content_cap.is_some() {
+                    let text = gemini::native::frames_text(&raw);
+                    push_capture(&mut guard.comp().response_text, content_cap, &text);
+                }
                 if finished {
                     guard.count_ahead(true).await;
                 }
@@ -7953,7 +7955,9 @@ where
                         if comp.bypass_reason.is_empty() {
                             comp.bypass_reason = crate::error::TAG_OUTPUT_BUFFER_EXCEEDED.to_owned();
                         }
-                        push_capture(&mut comp.response_text, content_cap, &gemini::native::frames_text(&held));
+                        if content_cap.is_some() {
+                            push_capture(&mut comp.response_text, content_cap, &gemini::native::frames_text(&held));
+                        }
                         holding = false;
                         released = true;
                         held_bytes.clear();
@@ -8142,8 +8146,10 @@ where
                             held = rewritten;
                             crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
                         }
-                        let text = gemini::native::frames_text(&held);
-                        push_capture(&mut guard.comp().response_text, content_cap, &text);
+                        if content_cap.is_some() {
+                            let text = gemini::native::frames_text(&held);
+                            push_capture(&mut guard.comp().response_text, content_cap, &text);
+                        }
                         held_bytes.clear();
                         guard.count_ahead(true).await;
                         guard.comp().reached_end = true;
