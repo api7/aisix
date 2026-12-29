@@ -107,7 +107,7 @@ impl DiscoveryCache {
         let mut found = self.discovered(server, DISCOVERY_TTL).await?;
         // `issuer` may be the newer of the two: another gateway may have
         // discovered it after this one last looked.
-        if moved(&found) {
+        if moved(&found) && !found.provisional {
             found = self.discovered(server, RECHECK_TTL).await?;
         }
         if moved(&found) {
@@ -302,16 +302,16 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
             Fetched::Unknown => uncertain = true,
         }
     }
-    // The document that names the authorization server may well exist. Taking
-    // the MCP server for its own authorization server instead would send users
-    // and their credentials to the wrong one.
-    if resource_metadata.is_none() && uncertain {
+    // The document that names the authorization server may well exist, so what
+    // is found without it stands in for now and has to name its issuer. Some
+    // servers that are their own authorization server never answer for it.
+    let unread = resource_metadata.is_none() && uncertain;
+    if unread {
         tracing::warn!(
             target: "aisix::mcp_oauth",
             server = %server.name,
             "could not read an MCP server's protected-resource metadata",
         );
-        return Err(UserOAuthFailure::Unavailable);
     }
 
     let (resource, mut issuers, mut scopes) = match resource_metadata {
@@ -336,7 +336,7 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
     // Whether an earlier authorization server is passed over without knowing
     // that it publishes nothing.
     let mut provisional = uncertain;
-    let mut uncertain = false;
+    let mut uncertain = unread;
     for issuer in &issuers {
         provisional |= uncertain;
         let Ok(parsed) = Url::parse(issuer) else {
@@ -354,9 +354,9 @@ async fn discover(server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailur
         }
         urls.push(format!("{origin}/.well-known/oauth-authorization-server"));
         urls.push(format!("{origin}/.well-known/openid-configuration"));
-        // Past a location that could not be read, a document counts only if it
-        // says it is this authorization server's: the one at the root of its
-        // host may belong to another.
+        // Past a document that could not be read, one counts only if it says it
+        // is this authorization server's: the one at the root of its host may
+        // belong to another.
         for candidate in &urls {
             match fetch_json::<ServerMetadata>(server, candidate).await? {
                 Fetched::Document(document)

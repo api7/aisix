@@ -114,25 +114,71 @@ fn manager(store: &Arc<MemoryStore>) -> Arc<UserOAuthManager> {
 }
 
 #[tokio::test]
-async fn unreadable_resource_metadata_does_not_make_the_server_its_own_authorization_server() {
+async fn a_server_whose_resource_metadata_always_fails_can_be_its_own_authorization_server() {
     let upstream = Upstream::start().await;
-    let manager = manager(&Arc::default());
-    upstream.set(ROOT, 200, upstream.metadata("own"));
+    let store = Arc::new(MemoryStore::default());
+    let mut own = upstream.metadata("own");
+    own["issuer"] = json!(upstream.origin);
+    upstream.set(ROOT, 200, own);
     for status in [408, 429, 503] {
         upstream.set(RESOURCE, status, json!({}));
+        sign_in(&upstream, &store).await;
         assert_eq!(
-            upstream.discover(&manager).await,
-            Err(UserOAuthFailure::Unavailable),
+            manager(&store)
+                .refresh_rejected(&upstream.server(), &UserSubject::member("u"), "new")
+                .await
+                .as_deref(),
+            Ok("new"),
             "HTTP {status}"
         );
     }
+    assert_eq!(upstream.token_requests(), ["/own/token"; 6]);
+}
 
-    // Nothing of the failure is remembered.
-    upstream.name(&["as1"]);
+#[tokio::test]
+async fn past_unreadable_resource_metadata_only_a_document_of_the_server_itself_counts() {
+    let upstream = Upstream::start().await;
+    let manager = manager(&Arc::default());
+    upstream.set(RESOURCE, 503, json!({}));
     assert_eq!(
         upstream.discover(&manager).await,
-        Ok(Some(upstream.issuer("as1")))
+        Err(UserOAuthFailure::Unavailable)
     );
+    upstream.set(ROOT, 200, upstream.metadata("as2"));
+    assert_eq!(
+        upstream.discover(&manager).await,
+        Err(UserOAuthFailure::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn a_failing_resource_metadata_neither_ends_a_sign_in_nor_sends_its_tokens_elsewhere() {
+    let upstream = Upstream::start().await;
+    let store = Arc::new(MemoryStore::default());
+    sign_in(&upstream, &store).await;
+    let mut own = upstream.metadata("own");
+    own["issuer"] = json!(upstream.origin);
+    upstream.set(ROOT, 200, own);
+    upstream.set(RESOURCE, 503, json!({}));
+
+    let manager = manager(&store);
+    let (server, subject) = (upstream.server(), UserSubject::member("u"));
+    assert_eq!(
+        manager.refresh_rejected(&server, &subject, "new").await,
+        Err(UserOAuthFailure::Unavailable)
+    );
+    assert_eq!(upstream.token_requests(), ["/as1/token"]);
+
+    // What stood in meanwhile is not remembered.
+    upstream.name(&["as1"]);
+    assert_eq!(
+        manager
+            .refresh_rejected(&server, &subject, "new")
+            .await
+            .as_deref(),
+        Ok("new")
+    );
+    assert_eq!(upstream.token_requests(), ["/as1/token", "/as1/token"]);
 }
 
 #[tokio::test]
