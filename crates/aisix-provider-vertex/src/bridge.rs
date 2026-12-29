@@ -920,6 +920,9 @@ impl Bridge for VertexBridge {
             if let Some(v) = auto_truncate.or_else(|| req.extra.get("autoTruncate")) {
                 parameters.insert("autoTruncate".into(), v.clone());
             }
+            if req.reject_truncation {
+                parameters.insert("autoTruncate".into(), false.into());
+            }
             if !parameters.is_empty() {
                 // The key's defaults fill whole top-level fields only, so its
                 // `parameters` would otherwise be lost to this object.
@@ -5630,6 +5633,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
         assert_eq!(resp.object, "list");
@@ -5700,6 +5704,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
@@ -5740,10 +5745,26 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: Some(256),
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         bridge.embed(&req, &ctx).await.expect("embed dispatch");
         let received = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
-        assert_eq!(body["parameters"]["outputDimensionality"], 256);
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256})
+        );
+
+        let whole = EmbeddingRequest {
+            reject_truncation: true,
+            ..req
+        };
+        bridge.embed(&whole, &ctx).await.expect("embed dispatch");
+        let received = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256, "autoTruncate": false})
+        );
     }
 }

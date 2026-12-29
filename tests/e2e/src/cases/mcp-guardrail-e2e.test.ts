@@ -4,6 +4,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  awaitWindowHeadroom,
   spawnApp,
   startMcpUpstream,
   waitConfigPropagation,
@@ -24,6 +25,7 @@ import {
 //     that server, the dimension no model scope can express for MCP.
 
 const KEY = "sk-mcp-guardrail-e2e";
+const ONE_CALL_KEY = "sk-mcp-guardrail-e2e-one-call-a-minute";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 /** Distinct patterns so the three guardrails can coexist in one env. */
@@ -72,7 +74,8 @@ describe("mcp guardrails e2e: /mcp", () => {
   };
 
   /** Spec-faithful per-operation handshake (the endpoint is stateless). */
-  const callTool = async (name: string, text: string): Promise<RpcReply> => {
+  const callTool = async (name: string, text: string, key = KEY): Promise<RpcReply> => {
+    const auth = { authorization: `Bearer ${key}` };
     await post({
       jsonrpc: "2.0",
       id: 1,
@@ -82,13 +85,13 @@ describe("mcp guardrails e2e: /mcp", () => {
         capabilities: {},
         clientInfo: { name: "mcp-guardrail-e2e", version: "0.1" },
       },
-    });
+    }, auth);
     return post({
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
       params: { name, arguments: { text } },
-    });
+    }, auth);
   };
 
   beforeAll(async () => {
@@ -152,6 +155,12 @@ describe("mcp guardrails e2e: /mcp", () => {
     // order). The gate deliberately touches neither `/mcp` nor a guardrail:
     // a broken assertion must fail as an assertion, not as a gate timeout.
     await seed.createApiKey({
+      key_hash: sha256(ONE_CALL_KEY),
+      allowed_models: [],
+      mcp_access: { allow: ["beta__*"] },
+      rate_limit: { rpm: 1 },
+    });
+    await seed.createApiKey({
       key_hash: sha256(KEY),
       allowed_models: [],
       mcp_access: { allow: ["*"] },
@@ -201,6 +210,20 @@ describe("mcp guardrails e2e: /mcp", () => {
     expect(blocked.json?.result?.isError).toBe(true);
     expect(blocked.json?.result?.content?.[0]?.text).toContain("tool result");
     expect(blocked.json?.result?.structuredContent).toBeUndefined();
+  });
+
+  test("a call refused before it reaches its server takes nothing off the key's limit", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    await awaitWindowHeadroom();
+    for (let i = 0; i < 2; i++) {
+      const refused = await callTool("beta__echo", EVERYWHERE_PATTERN, ONE_CALL_KEY);
+      expect(refused.status).toBe(200);
+      expect(refused.json?.result?.isError).toBe(true);
+    }
+    const denied = await callTool("alpha__echo", "hello", ONE_CALL_KEY);
+    expect(denied.json?.error).toBeDefined();
+    expect((await callTool("beta__echo", "hello", ONE_CALL_KEY)).status).toBe(200);
+    expect((await callTool("beta__echo", "hello", ONE_CALL_KEY)).status).toBe(429);
   });
 
   test("a call that can be read in two ways is refused", async (ctx) => {

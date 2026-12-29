@@ -86,6 +86,9 @@ pub struct CacheKey {
     /// `None` under `scope: env`. Part of BOTH fingerprints, so scoped
     /// entries are invisible across callers.
     pub scope_api_key: Option<String>,
+    /// Whether the request asked for the model's thoughts, which a stored
+    /// answer to one that did not has none of.
+    thoughts_requested: bool,
     context_compression: Option<String>,
 }
 
@@ -108,6 +111,7 @@ impl CacheKey {
             policy_id: String::new(),
             purge_generation: 0,
             scope_api_key: None,
+            thoughts_requested: req.thoughts_requested,
             context_compression: None,
         }
     }
@@ -168,6 +172,9 @@ impl CacheKey {
         self.policy_id.hash(state);
         self.purge_generation.hash(state);
         self.scope_api_key.hash(state);
+        if self.thoughts_requested {
+            "thoughts_requested".hash(state);
+        }
         if let Some(policy) = &self.context_compression {
             "context_compression".hash(state);
             policy.hash(state);
@@ -421,6 +428,19 @@ mod tests {
             CacheKey::from_request(&a).fingerprint(),
             CacheKey::from_request(&b).fingerprint(),
         );
+    }
+
+    #[test]
+    fn asking_for_thoughts_changes_both_fingerprints() {
+        let plain = req("m", vec![ChatMessage::user("hi")], None);
+        let mut asking = plain.clone();
+        asking.thoughts_requested = true;
+        let (plain, asking) = (
+            CacheKey::from_request(&plain),
+            CacheKey::from_request(&asking),
+        );
+        assert_ne!(plain.fingerprint(), asking.fingerprint());
+        assert_ne!(plain.scope_fingerprint(), asking.scope_fingerprint());
     }
 
     #[test]

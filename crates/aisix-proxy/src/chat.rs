@@ -105,7 +105,7 @@ fn record_unusable_target(
         target_model: if is_routing_request { name } else { "" },
         model_id: &attempt.id,
     };
-    let (index, kind) = routing.begin_attempt(target);
+    let (index, kind) = routing.begin_attempt(&state.runtime_status, target);
     routing.record(
         state,
         AttemptRecord {
@@ -120,6 +120,7 @@ fn record_unusable_target(
             error_message: attempt_error_message(err),
             latency_ms: 0,
             dispatched: false,
+            request_error: false,
         },
     );
     crate::routing::log_attempt_failure(request_id, name, 1, err, true, fallback_statuses);
@@ -1151,7 +1152,6 @@ async fn cache_semantic_embed(
     request_id: &str,
 ) -> Option<Vec<f32>> {
     let started = Instant::now();
-    let texts = [sem.text.clone()];
     // Same deadline chain as the semantic router's embed call: the
     // policy knob wins, then the embedding model's own `timeout`, then
     // the deployment default — a hung embedding upstream must not stall
@@ -1167,7 +1167,7 @@ async fn cache_semantic_embed(
         embed_deadline,
         request_id,
         aisix_obs::InternalCallPurpose::SemanticCacheEmbedding,
-        &texts,
+        vec![sem.text.clone()],
     )
     .await
     {
@@ -2287,7 +2287,8 @@ async fn dispatch(
                     target_model: &target_model,
                     model_id: &attempt.id,
                 };
-                let (idx, kind) = stream_routing.begin_attempt(attempt_target);
+                let (idx, kind) =
+                    stream_routing.begin_attempt(&state.runtime_status, attempt_target);
                 // Check budget and rate limits before contacting this target.
                 let member_reservation = match target_gate
                     .reserve(
@@ -2327,7 +2328,8 @@ async fn dispatch(
                                 crate::quota::retry_after_of(&e).map(Duration::from_secs),
                             ));
                         }
-                        last_reserve_reject = Some(e);
+                        last_reserve_reject =
+                            Some(crate::quota::sooner_refusal(last_reserve_reject, e));
                         continue 'targets;
                     }
                 };
@@ -2398,6 +2400,7 @@ async fn dispatch(
                                 error_message: String::new(),
                                 latency_ms,
                                 dispatched: true,
+                                request_error: false,
                             },
                         );
                         won = Some(StreamWin {
@@ -2429,6 +2432,7 @@ async fn dispatch(
                                 error_message: attempt_error_message(&err),
                                 latency_ms,
                                 dispatched: err.reached_upstream(),
+                                request_error: crate::attempt::names_a_request_error(&err),
                             },
                         );
                         let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
@@ -2441,7 +2445,7 @@ async fn dispatch(
                             moves_on,
                             fallback_statuses,
                         );
-                        if retryable {
+                        if retryable && !crate::attempt::names_a_request_error(&err) {
                             state.health.record_failure(&model.display_name);
                         }
                         if let Some((ttl, reason)) =
@@ -2637,6 +2641,13 @@ async fn dispatch(
             // Rate-limit accounting (TPM cap) for all layers.
             for key in &post_stream_keys {
                 limiter.add_tokens_post_stream(key, comp.token_charge());
+            }
+            if let Some(failure) = &comp.failure {
+                failure.count_against(
+                    &state_for_telem,
+                    &model_id_for_telem,
+                    winner_attempt_started,
+                );
             }
             // A stream can outlive several config generations, so the
             // terminal emits read a FRESH snapshot rather than the one
@@ -2952,12 +2963,17 @@ async fn dispatch(
         .entries()
         .iter()
         .find(|entry| {
+            let applies_to = entry.value.parsed_applies_to(snapshot);
             !bypass_chat_cache
                 && entry.value.enabled
-                && entry
-                    .value
-                    .parsed_applies_to(snapshot)
-                    .matches(&req.model, &auth.entry.id)
+                && (applies_to.matches(&req.model, &auth.entry.id)
+                    // A wildcard row is addressed by the names it serves.
+                    || matches!(
+                        &applies_to,
+                        aisix_core::models::AppliesTo::Model(name)
+                            if snapshot.models.get_by_name(name)
+                                .is_some_and(|row| row.id == virtual_entry.id)
+                    ))
         })
         .cloned();
 
@@ -3527,7 +3543,8 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &attempt.id,
             };
-            let (attempt_index, kind) = routing.begin_attempt(attempt_target);
+            let (attempt_index, kind) =
+                routing.begin_attempt(&state.runtime_status, attempt_target);
 
             // Check budget and rate limits before contacting this target.
             let member_reservation = match target_gate
@@ -3568,7 +3585,8 @@ async fn dispatch(
                             crate::quota::retry_after_of(&e).map(Duration::from_secs),
                         ));
                     }
-                    last_reserve_reject = Some(e);
+                    last_reserve_reject =
+                        Some(crate::quota::sooner_refusal(last_reserve_reject, e));
                     continue 'targets;
                 }
             };
@@ -3629,6 +3647,7 @@ async fn dispatch(
                             error_message: String::new(),
                             latency_ms: attempt_latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
                     won_member_reservation = member_reservation;
@@ -3651,6 +3670,7 @@ async fn dispatch(
                             error_message: attempt_error_message(&err),
                             latency_ms: attempt_latency_ms,
                             dispatched: err.reached_upstream(),
+                            request_error: crate::attempt::names_a_request_error(&err),
                         },
                     );
                     let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
@@ -3663,7 +3683,7 @@ async fn dispatch(
                         moves_on,
                         fallback_statuses,
                     );
-                    if retryable {
+                    if retryable && !crate::attempt::names_a_request_error(&err) {
                         state.health.record_failure(&model.display_name);
                     }
                     // Cooldown decision is independent of retry — a
@@ -6028,6 +6048,7 @@ fn emit_failed_subcall(
             error_message: failure.error_message.clone(),
             latency_ms: failure.latency_ms,
             dispatched: failure.dispatched,
+            request_error: false,
         }],
         /* terminal_last */ false,
         &ctx.audit,

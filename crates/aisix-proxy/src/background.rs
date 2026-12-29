@@ -25,6 +25,11 @@ use crate::health::ModelRuntimeStatusTracker;
 /// accounts) is dampened.
 const MAX_CONCURRENT_BACKGROUND_CHECKS: usize = 4;
 
+/// Whether the chat probe can say anything about this model.
+fn is_probeable(model: &Model) -> bool {
+    !model.is_routing() && !model.is_embedding() && upstream_template_is_probeable(model)
+}
+
 /// Whether a direct model's upstream id is a concrete string the prober
 /// can send. A wildcard alias row whose `model_name` template is itself a
 /// glob (`openai/*` → `"*"`) or absent has no concrete id — probing would
@@ -45,21 +50,21 @@ pub async fn run_background_model_check_once(
     request_id: &str,
 ) {
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BACKGROUND_CHECKS));
-    let mut tasks = Vec::new();
+    // Dropping the set aborts what is still running, so a caller that stops
+    // waiting for the round stops its probes too.
+    let mut tasks = tokio::task::JoinSet::new();
     for entry in snapshot.models.entries() {
         let model = &entry.value;
-        if model.is_routing() {
-            continue;
-        }
-        if !upstream_template_is_probeable(model) {
-            continue;
-        }
-        let Some(cfg) = model.background_model_check.as_ref() else {
+        let Some(cfg) = model
+            .background_model_check
+            .as_ref()
+            .filter(|cfg| cfg.enabled && is_probeable(model))
+        else {
+            // Nothing checks this model any more, so what an earlier check
+            // found no longer applies.
+            tracker.forget_failed_check(&entry.id);
             continue;
         };
-        if !cfg.enabled {
-            continue;
-        }
         let id = entry.id.clone();
         let model = model.clone();
         let cfg = cfg.clone();
@@ -68,7 +73,7 @@ pub async fn run_background_model_check_once(
         let tracker = Arc::clone(&tracker);
         let request_id = request_id.to_string();
         let permits = Arc::clone(&semaphore);
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             // Acquire concurrency permit. If the semaphore is closed
             // (only happens during shutdown), the check is skipped
             // and the tracker stays at last-known state — fine.
@@ -77,11 +82,9 @@ pub async fn run_background_model_check_once(
                 Err(_) => return,
             };
             run_one(snapshot, hub, tracker, &id, &model, &cfg, &request_id).await;
-        }));
+        });
     }
-    for task in tasks {
-        let _ = task.await;
-    }
+    while tasks.join_next().await.is_some() {}
 }
 
 async fn run_one(
@@ -95,18 +98,26 @@ async fn run_one(
 ) {
     let outcome = check_direct_model(&snapshot, &hub, id, model, cfg, request_id).await;
     match outcome {
-        Ok(()) => tracker.clear_unhealthy(id),
+        Ok(true) => tracker.record_passed_check(id),
+        Ok(false) => tracker.clear_unhealthy(id),
         Err(err) => {
             let status = background_status_code(&err);
             if let Some(ignored) = status.filter(|s| cfg.ignore_statuses.contains(s)) {
                 tracker.record_ignored_check(id, ignored, crate::health::IGNORED_TRANSIENT_ERROR);
-            } else {
-                tracker.mark_unhealthy(id, status, "background_check_failed");
+            } else if tracker.mark_unhealthy(id, status, crate::health::BACKGROUND_CHECK_FAILED) {
+                tracing::warn!(
+                    model = %model.display_name,
+                    status,
+                    error = %crate::attempt::attempt_error_message(&err),
+                    "background check failed; model marked unhealthy",
+                );
             }
         }
     }
 }
 
+/// Whether the model was probed: `false` when its key serves no Chat API to
+/// probe.
 async fn check_direct_model(
     snapshot: &AisixSnapshot,
     hub: &Hub,
@@ -114,7 +125,7 @@ async fn check_direct_model(
     model: &Model,
     cfg: &BackgroundModelCheck,
     request_id: &str,
-) -> Result<(), BridgeError> {
+) -> Result<bool, BridgeError> {
     let _provider =
         dispatch::require_provider(model).map_err(|e| BridgeError::Config(e.to_string()))?;
     let pk_entry = dispatch::resolve_provider_key(snapshot, model)
@@ -122,7 +133,7 @@ async fn check_direct_model(
     // A Chat probe cannot determine the health of a key serving only other APIs.
     let upstream = dispatch::chat_upstream(&pk_entry.value);
     if upstream == dispatch::ChatUpstream::Unavailable {
-        return Ok(());
+        return Ok(false);
     }
     // The Responses API refuses a `max_output_tokens` below 16, which would
     // fail every probe on the default cap.
@@ -155,7 +166,7 @@ async fn check_direct_model(
     .with_deadline(timeout(cfg));
 
     let _ = bridge.chat(&req, &ctx).await?;
-    Ok(())
+    Ok(true)
 }
 
 fn timeout(cfg: &BackgroundModelCheck) -> Duration {

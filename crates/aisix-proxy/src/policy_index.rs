@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use aisix_core::{
     models::{
         ConditionInput, ConditionLogic, ConditionNode, ConditionOperator, ConditionValue,
-        PolicyDimension, PolicyScope, RateLimitPolicy,
+        PolicyDimension, PolicyScope, PolicyWindow, RateLimitPolicy,
     },
     resource::ResourceEntry,
     snapshot::ResourceTable,
@@ -31,6 +31,7 @@ impl PolicyIndex {
         };
         for (position, entry) in index.entries.iter().enumerate() {
             index.has_resource_policy |= entry.value.references_resource_tags();
+            warn_inert_max_tokens(&entry.value);
             if let Some((dimension, values)) = selector(&entry.value) {
                 let by_value = index.by_value.entry(dimension).or_default();
                 for value in values {
@@ -68,6 +69,23 @@ impl PolicyIndex {
         positions
             .into_iter()
             .map(|position| &self.entries[position])
+    }
+}
+
+/// Tell the operator, once per change to the policies, about a `max_tokens` on
+/// a window that counts no tokens.
+fn warn_inert_max_tokens(policy: &RateLimitPolicy) {
+    let window = match policy.window {
+        Some(PolicyWindow::Second) => "second",
+        Some(PolicyWindow::Hour) => "hour",
+        _ => return,
+    };
+    if policy.max_tokens.is_some() {
+        tracing::warn!(
+            policy_name = %policy.name,
+            window,
+            "max_tokens ignored: only the minute and day windows count tokens",
+        );
     }
 }
 
