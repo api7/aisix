@@ -363,6 +363,37 @@ describe("DashScope Fun-ASR native tasks", () => {
     }
   });
 
+  test.for(["deleted", "disabled", "forbidden"])("ends a running task when its key is %s", async (change, ctx) => {
+    if (!app) return ctx.skip();
+    const key = "sk-asr-" + change;
+    const doc = { key_hash: keyHash(key), allowed_models: ["cn"] };
+    const { id: keyId } = await seed.createApiKey(doc);
+    const probe = new ProxyClient(app.proxyUrl, key);
+    await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+    const client = await openFunAsr(app.proxyUrl, key);
+    try {
+      const closed = new Promise(resolve =>
+        client.ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() })));
+      const id = randomUUID();
+      client.ws.send(JSON.stringify(runTask(id, "cn")));
+      expect((await client.frame()).header.event).toBe("task-started");
+      client.ws.send(Buffer.from([0, 128]));
+      expect((await client.frame()).header.event).toBe("result-generated");
+      const failure = client.frame();
+      if (change === "deleted") await seed.delete("api_keys", keyId);
+      else await seed.update("api_keys", keyId, change === "disabled"
+        ? { ...doc, disabled: true } : { ...doc, allowed_models: ["intl"] });
+      const reason = { deleted: "invalid API key", disabled: "API key has been disabled",
+        forbidden: 'API key is not allowed to use model "cn"' }[change];
+      expect((await failure).header).toMatchObject({ task_id: id, event: "task-failed", error_message: reason });
+      expect(await closed).toEqual({ code: 1008, reason });
+      expect((await usage(id)).attributes).toMatchObject({
+        "http.response.status_code": change === "forbidden" ? 403 : 401, "aisix.audio.duration_seconds": 2,
+        "aisix.error_message": reason,
+      });
+    } finally { client.ws.close(); }
+  });
+
   test("checks the newly selected provider key budget on the second task", async ctx => {
     if (!app) return ctx.skip();
     const client = await openFunAsr(app.proxyUrl, caller);

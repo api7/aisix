@@ -3,7 +3,7 @@
 
 use super::{
     connect_failure, connect_upstream, guardrail_block_event, to_ws_scheme, upstream_close_message,
-    upstream_transport_error as upstream_error, ClientSocket, Upgrade, UpstreamSocket,
+    upstream_transport_error as upstream_error, ClientSocket, SessionKey, Upgrade, UpstreamSocket,
     REALTIME_HANDSHAKE_SLOTS, UPSTREAM_CONNECTION_ENDED,
 };
 use crate::{
@@ -18,7 +18,9 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as UpError, Message};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, protocol::CloseFrame, Error as UpError, Message,
+};
 use tracing::Instrument;
 
 const PATH: &str = "/api-ws/v1/inference";
@@ -71,9 +73,18 @@ fn failure_frame(id: &str, err: &ProxyError) -> String {
 }
 
 async fn fail(ws: &mut ClientSocket, id: &str, err: &ProxyError) {
+    fail_with(ws, id, err, None).await
+}
+
+async fn fail_with(
+    ws: &mut ClientSocket,
+    id: &str,
+    err: &ProxyError,
+    close: Option<CloseFrame<'static>>,
+) {
     let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, async {
         ws.send(Message::Text(failure_frame(id, err))).await?;
-        ws.send(Message::Close(None)).await
+        ws.send(Message::Close(close)).await
     })
     .await;
 }
@@ -203,6 +214,7 @@ async fn serve(
                 .map(|cap| cap as usize)
                 .map(|cap| (aisix_obs::CapturedContent::new(&text, "", cap), cap)),
             audit: Default::default(),
+            key_revoked: false,
         };
         let result = crate::attribution::scope(attribution, async {
             let result = task.run(state, &mut auth, &mut client, ws, &mut run).await;
@@ -221,7 +233,8 @@ async fn serve(
                 return;
             }
             Err(err) => {
-                fail(ws, &task.id, &err).await;
+                let close = task.key_revoked.then(|| super::revoked_close(&err));
+                fail_with(ws, &task.id, &err, close).await;
                 return;
             }
         }
@@ -255,6 +268,7 @@ struct Task {
     transport_detail: Option<String>,
     capture: Option<(aisix_obs::CapturedContent, usize)>,
     audit: crate::usage_attr::GuardrailAudit,
+    key_revoked: bool,
 }
 
 impl Task {
@@ -392,7 +406,9 @@ impl Task {
                 bounded(idle, None, upstream.send(Message::Text(start)))
                     .await?
                     .map_err(|err| self.upstream_io_error("write", err))?;
-                let result = self.relay(ws, &mut upstream, idle, &chain).await;
+                let model = self.model.clone();
+                let key = SessionKey::new(state, auth, &entry, &model);
+                let result = self.relay(ws, &mut upstream, idle, &chain, key).await;
                 let _ = tokio::time::timeout(
                     super::UPSTREAM_CLOSE_ACK,
                     upstream.send(Message::Close(None)),
@@ -458,6 +474,7 @@ impl Task {
         upstream: &mut UpstreamSocket,
         idle: Option<Duration>,
         chain: &aisix_guardrails::GuardrailChain,
+        mut key: SessionKey<'_>,
     ) -> Result<End, ProxyError> {
         let mut started = false;
         let mut finish_sent = None;
@@ -466,6 +483,7 @@ impl Task {
                 tokio::select! {
                     frame = ws.next() => super::Dir::FromClient(frame),
                     frame = upstream.next() => super::Dir::FromUpstream(frame),
+                    err = key.revoked() => super::Dir::Revoked(err),
                 }
             })
             .await
@@ -477,6 +495,10 @@ impl Task {
                 }
             })?;
             match next {
+                super::Dir::Revoked(err) => {
+                    self.key_revoked = true;
+                    return Err(err);
+                }
                 super::Dir::FromClient(Some(Ok(frame))) => {
                     let outgoing = match frame {
                         Message::Binary(audio) if started && finish_sent.is_none() => {

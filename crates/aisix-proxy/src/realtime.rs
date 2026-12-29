@@ -1464,6 +1464,7 @@ async fn run_session(
     let mut charged_tokens = 0;
     let mut cancelled = CancelledResponses::default();
     let mut open = OpenResponses::default();
+    let mut key = SessionKey::new(&state, &auth, &model_entry, &requested_model);
     let mut captured = crate::usage_attr::content_cap(&state.snapshot.load())
         .filter(|_| {
             use aisix_guardrails::Guardrail;
@@ -1483,6 +1484,7 @@ async fn run_session(
             tokio::select! {
                 m = client_rx.next() => Dir::FromClient(m),
                 m = up_rx.next() => Dir::FromUpstream(m),
+                err = key.revoked() => Dir::Revoked(err),
             }
         };
         let event = match idle_cap {
@@ -1578,6 +1580,21 @@ async fn run_session(
                 Some(Ok(_)) => continue, // ping/pong handled by the transports
                 Some(Err(_)) | None => break Some(None),
             },
+            Dir::Revoked(err) => {
+                let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
+                    let event =
+                        serde_json::json!({ "type": "error", "error": err.envelope().error });
+                    client_error_frame =
+                        send_client_error_frame(&mut client_tx, event.to_string()).await;
+                    client_tx
+                        .send(Message::Close(Some(revoked_close(&err))))
+                        .await
+                })
+                .await;
+                close_status = err.status().as_u16();
+                session_error = Some(err);
+                break Some(None);
+            }
             Dir::FromUpstream(m) => match m {
                 Some(Ok(Message::Text(text))) => {
                     usage.absorb(&text);
@@ -2102,6 +2119,73 @@ fn close_frame(code: u16, reason: &str) -> CloseFrame<'static> {
     }
 }
 
+/// The Close of a session whose key was revoked: 1008, a policy violation.
+fn revoked_close(err: &ProxyError) -> CloseFrame<'static> {
+    close_frame(1008, &err.to_string())
+}
+
+/// The key a session runs under. A session outlives the request that
+/// authenticated it, so the key is looked at again on every configuration
+/// change, and on nothing else: a key that only reaches its expiry keeps the
+/// session it opened.
+struct SessionKey<'a> {
+    state: &'a ProxyState,
+    key_id: &'a str,
+    model: &'a aisix_core::ResourceEntry<aisix_core::Model>,
+    requested_model: &'a str,
+    config: tokio::sync::watch::Receiver<u64>,
+}
+
+impl<'a> SessionKey<'a> {
+    fn new(
+        state: &'a ProxyState,
+        auth: &'a AuthenticatedKey,
+        model: &'a aisix_core::ResourceEntry<aisix_core::Model>,
+        requested_model: &'a str,
+    ) -> Self {
+        let mut config = state.snapshot.subscribe();
+        // A change since the key was authenticated is one to look at too.
+        config.mark_changed();
+        Self {
+            state,
+            key_id: &auth.entry.id,
+            model,
+            requested_model,
+            config,
+        }
+    }
+
+    /// Wait until the key no longer allows the session. Cancel-safe.
+    async fn revoked(&mut self) -> ProxyError {
+        loop {
+            if self.config.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            if let Some(err) = self.refusal() {
+                return err;
+            }
+        }
+    }
+
+    fn refusal(&self) -> Option<ProxyError> {
+        let snap = self.state.snapshot.load();
+        let Some(key) = snap.apikeys.get_by_id(self.key_id) else {
+            return Some(ProxyError::InvalidApiKey);
+        };
+        if key.value.disabled {
+            return Some(ProxyError::ApiKeyDisabled);
+        }
+        // A key granted the model by id still has it after a rename.
+        let renamed = snap
+            .models
+            .get_by_id(&self.model.id)
+            .filter(|now| now.value.display_name != self.model.value.display_name);
+        let allowed = key.value.can_access(&snap, self.requested_model)
+            || renamed.is_some_and(|now| key.value.can_access(&snap, &now.value.display_name));
+        (!allowed).then(|| ProxyError::ModelForbidden(self.requested_model.to_owned()))
+    }
+}
+
 /// How the upstream's half of a session ended.
 enum UpstreamEnd<'a> {
     /// A Close frame with a status code and reason.
@@ -2344,6 +2428,7 @@ impl CancelledResponses {
 enum Dir {
     FromClient(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
     FromUpstream(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    Revoked(ProxyError),
 }
 
 /// Whether `path` is an id the Realtime protocol names an event, response, item

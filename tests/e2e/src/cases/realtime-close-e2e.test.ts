@@ -17,7 +17,8 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // normal, and with 1011 where the upstream's code may not be sent on.
 //
 // A session that ends while a response is being produced first cancels it, for
-// the usage that only its `response.done` reports.
+// the usage that only its `response.done` reports. One whose API key is
+// deleted, disabled or loses the model ends with an error event and 1008.
 
 const CALLER = "sk-realtime-close-e2e";
 const keyHash = (key: string) => createHash("sha256").update(key).digest("hex");
@@ -255,6 +256,13 @@ describe("/v1/realtime close handshake", () => {
     expect(upstream!.closesSeen[before]).toBe(1011);
   });
 
+  const closeCleanly = async (s: Session) => {
+    const before = upstream!.closesSeen.length;
+    s.ws.close(1000, "client done");
+    expect(await s.closed).toEqual({ code: 1000, reason: "client done" });
+    await expect.poll(() => upstream!.closesSeen.length).toBe(before + 1);
+  };
+
   // One `input_audio_buffer.append` may carry 15 MiB of audio, 20 MiB encoded.
   test("a 20 MiB frame passes both ways, and the session goes on", async (ctx) => {
     if (!ready(ctx)) return;
@@ -266,8 +274,7 @@ describe("/v1/realtime close handshake", () => {
       await expect.poll(() => s.events.length, { timeout: 30_000 }).toBe(before + 1);
       expect((s.events[before] as { audio?: string }).audio === sent).toBe(true);
     }
-    s.ws.close(1000, "client done");
-    expect(await s.closed).toEqual({ code: 1000, reason: "client done" });
+    await closeCleanly(s);
   });
 
   /** Open a session and start a response in it. */
@@ -329,6 +336,96 @@ describe("/v1/realtime close handshake", () => {
     expect(row["http.response.status_code"]).toBe(200);
     expect(row["gen_ai.usage.input_tokens"] ?? 0).toBe(0);
     await expect.poll(() => received).toEqual(["response.create", "response.cancel", "close"]);
+  });
+
+  /** A key of its own that may use the model, and a wait for what it answers. */
+  async function newKey(name: string) {
+    const key = `sk-realtime-close-${name}`;
+    const doc = { key_hash: keyHash(key), allowed_models: ["rt-close-model"] };
+    const { id } = await seed.createApiKey(doc);
+    const models = async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${key}` } });
+      const body = (await res.json()) as { data?: { id: string }[] };
+      return res.status === 200 ? (body.data ?? []).map((m) => m.id) : res.status;
+    };
+    await waitConfigPropagation(async () => (await models()) !== 401);
+    return { key, id, doc, models };
+  }
+
+  const echoes = async (s: Session) => {
+    const before = s.events.length;
+    s.ws.send(JSON.stringify({ type: "test.echo" }));
+    await expect.poll(() => s.events.length).toBe(before + 1);
+    expect(s.events[before].type).toBe("test.echo");
+  };
+
+  test.for([
+    { change: "deleted", status: 401, code: undefined, reason: "invalid API key" },
+    { change: "disabled", status: 401, code: "api_key_disabled", reason: "API key has been disabled" },
+    {
+      change: "no longer allowed the model",
+      status: 403,
+      code: undefined,
+      reason: 'API key is not allowed to use model "rt-close-model"',
+    },
+  ])("a session ends when its key is $change", async ({ change, status, code, reason }, ctx) => {
+    if (!ready(ctx)) return;
+    const { key, id, doc } = await newKey(change.replaceAll(" ", "-"));
+    const { s, received } = await responding({}, key);
+    await delta(s);
+    if (change === "deleted") await seed.delete("api_keys", id);
+    else if (change === "disabled") await seed.update("api_keys", id, { ...doc, disabled: true });
+    else await seed.update("api_keys", id, { ...doc, allowed_models: ["another-model"] });
+
+    expect(await s.closed).toEqual({ code: 1008, reason });
+    const last = s.events.at(-1)!;
+    expect(last).toMatchObject({ type: "error", error: { message: reason } });
+    if (code) expect(last.error?.code).toBe(code);
+    expect(await usage(s.requestId)).toMatchObject({
+      "http.response.status_code": status,
+      "aisix.error_message": reason,
+      "gen_ai.usage.input_tokens": 9,
+      "gen_ai.usage.output_tokens": 4,
+    });
+    await expect.poll(() => received).toEqual(["response.create", "response.cancel", "close"]);
+  });
+
+  test("a key that expires, or a guardrail that changes, leaves a session open", async (ctx) => {
+    if (!ready(ctx)) return;
+    const { key, id, doc, models } = await newKey("expiring");
+    const s = await openSession(app!, key);
+    await seed.update("api_keys", id, { ...doc, expires_at: new Date(Date.now() - 1000).toISOString() });
+    await waitConfigPropagation(async () => (await models()) === 401);
+    await echoes(s);
+    await seed.createGuardrail({
+      name: "rt-close-later",
+      kind: "keyword",
+      enabled: true,
+      hook_point: "both",
+      patterns: [{ kind: "literal", value: "later-marker" }],
+    });
+    const probe = await newKey("after-guardrail");
+    expect(await probe.models()).toEqual(["rt-close-model"]);
+    await echoes(s);
+    await closeCleanly(s);
+  });
+
+  test("a model that is renamed leaves the session of a key granted it by id open", async (ctx) => {
+    if (!ready(ctx)) return;
+    const model = { provider: "openai", model_name: "gpt-realtime-mock", provider_key_id: pkId };
+    const { id } = await seed.createModel({ ...model, display_name: "rt-close-old-name" });
+    const key = "sk-realtime-close-by-id";
+    await seed.createApiKey({ key_hash: keyHash(key), allowed_models: [], allowed_model_ids: [id] });
+    const named = async (name: string) => {
+      const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${key}` } });
+      return (await res.text()).includes(name);
+    };
+    await waitConfigPropagation(() => named("rt-close-old-name"));
+    const s = await openSession(app!, key, "rt-close-old-name");
+    await seed.update("models", id, { ...model, display_name: "rt-close-new-name" });
+    await waitConfigPropagation(() => named("rt-close-new-name"));
+    await echoes(s);
+    await closeCleanly(s);
   });
 
   test("a normal upstream close reaches the client as is, with no error event", async (ctx) => {
