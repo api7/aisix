@@ -239,11 +239,6 @@ aws-smithy-async = { version = "1", features = ["rt-tokio"] }
 aws-smithy-json = "0.62.7"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
-# Lets the Bedrock clients be built on an HTTP stack that carries
-# `upstream.tls.ca_file`, instead of the SDK's own default trust store
-# (api7/aisix#860). aws-lc matches the process-wide rustls provider
-# installed in main().
-aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-aws-lc"] }
 
 # Test-only
 wiremock = "0.6"

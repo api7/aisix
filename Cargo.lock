@@ -180,7 +180,6 @@ dependencies = [
  "aws-lc-rs",
  "aws-sdk-sts",
  "aws-sigv4",
- "aws-smithy-http-client",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "base64 0.22.1",

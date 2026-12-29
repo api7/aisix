@@ -42,6 +42,7 @@ const CALLER_KEY_HASH = createHash("sha256")
   .digest("hex");
 
 const MODEL_TRUSTED = "pk-tls-trusted";
+const MODEL_MIXED_BUNDLE = "pk-tls-mixed-bundle";
 const MODEL_WRONG_CA = "pk-tls-wrong-ca";
 const MODEL_NO_VERIFY = "pk-tls-no-verify";
 const MODEL_CA_AS_LEAF = "pk-tls-ca-as-leaf";
@@ -147,6 +148,12 @@ describe("provider_key.tls (#860)", () => {
 
     const cases: Array<[string, Record<string, unknown>]> = [
       [MODEL_TRUSTED, { ca_cert: caA.certPem }],
+      [
+        MODEL_MIXED_BUNDLE,
+        {
+          ca_cert: `-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n${caA.certPem}`,
+        },
+      ],
       [MODEL_WRONG_CA, { ca_cert: caB.certPem }],
       [MODEL_NO_VERIFY, { verify: false }],
     ];
@@ -168,7 +175,7 @@ describe("provider_key.tls (#860)", () => {
     }
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: [MODEL_TRUSTED, MODEL_WRONG_CA, MODEL_NO_VERIFY, MODEL_CA_AS_LEAF],
+      allowed_models: [MODEL_TRUSTED, MODEL_MIXED_BUNDLE, MODEL_WRONG_CA, MODEL_NO_VERIFY, MODEL_CA_AS_LEAF],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -206,6 +213,15 @@ describe("provider_key.tls (#860)", () => {
     const { status, body } = await chat(MODEL_TRUSTED);
     expect(status).toBe(200);
     expect(JSON.parse(body).choices[0].message.content).toBe("trusted");
+  });
+
+  test("a key's bundle still works when one of its certificates cannot be parsed", async (ctx) => {
+    if (!etcdReachable || !haveOpenssl) {
+      ctx.skip();
+      return;
+    }
+    const { status, body } = await chat(MODEL_MIXED_BUNDLE);
+    expect(status, body).toBe(200);
   });
 
   test("a key carrying a different CA is still rejected", async (ctx) => {
