@@ -41,6 +41,23 @@ pub fn seal_object_schemas(schema: &mut serde_json::Value) {
     walk_object_schemas(schema, false);
 }
 
+/// Recursively add `additionalProperties: false` to every object schema that
+/// says nothing about `additionalProperties`, changing nothing else: for an
+/// upstream that requires a closed object and whose schema subset is not
+/// known, so what the caller wrote goes out as written.
+pub fn close_unstated_object_schemas(schema: &mut serde_json::Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    let composed =
+        !obj.contains_key("properties") && COMPOSED.iter().any(|key| obj.contains_key(*key));
+    if is_object_schema(obj) && !composed {
+        obj.entry("additionalProperties")
+            .or_insert(serde_json::Value::Bool(false));
+    }
+    for_each_subschema(obj, &mut close_unstated_object_schemas);
+}
+
 /// Recursively make every object schema satisfy OpenAI **strict** mode:
 /// `additionalProperties: false`, and every declared property listed in
 /// `required`. Strict mode defines optionality through a nullable type

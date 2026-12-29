@@ -1114,6 +1114,16 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     ["tools that are not an array", { tools: { type: "function" } }, "tools must be an array"],
     ["a numeric tool_choice", { tools: [NOW], tool_choice: 1 }, "tool_choice must be"],
     ["a boolean tool_choice without tools", { tool_choice: true }, "tool_choice must be"],
+    [
+      "an allowed_tools choice without a mode",
+      { tools: [NOW], tool_choice: { type: "allowed_tools", allowed_tools: { tools: [NOW] } } },
+      "tool_choice.allowed_tools.mode",
+    ],
+    [
+      "an allowed_tools choice in an unknown mode",
+      { tools: [NOW], tool_choice: { type: "allowed_tools", allowed_tools: { mode: "any", tools: [NOW] } } },
+      "tool_choice.allowed_tools.mode",
+    ],
     ["a string response_format", { response_format: "json" }, "response_format must be an object"],
     ["an unknown response_format type", { response_format: { type: "yaml" } }, "response_format.type must be"],
   ])("%s is refused naming the field", async ([, extra, message], ctx) => {

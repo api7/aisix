@@ -895,7 +895,7 @@ pub fn build_request<'a>(
     if let Some(top_k) = req.top_k {
         extras.entry("top_k").or_insert(top_k.into());
     }
-    if let Some((tools, choice)) = aisix_gateway::tool_calls::allowed_tools_only(&extras) {
+    if let Some((tools, choice)) = aisix_gateway::tool_calls::allowed_tools_only(&extras)? {
         extras.insert("tools".into(), tools);
         extras.insert("tool_choice".into(), choice);
     }
@@ -903,9 +903,10 @@ pub fn build_request<'a>(
     let max_tokens = max_tokens
         .or(budget_max_tokens)
         .or_else(|| native_budget_max_tokens(&extras));
-    let tools = extras
-        .remove("tools")
-        .and_then(translate_openai_tools_to_anthropic);
+    let tools = match extras.remove("tools") {
+        Some(tools) => translate_openai_tools_to_anthropic(tools)?,
+        None => None,
+    };
     let requested_tool_choice = extras.remove("tool_choice");
     if tools.is_none() && requested_tool_choice.is_some() {
         tracing::debug!("dropping tool_choice: no tool survived translation to Anthropic");
@@ -1150,12 +1151,17 @@ pub fn structured_output_schema(req: &ChatFormat) -> Option<serde_json::Value> {
 /// emits declares `strict: true`.
 fn response_format_schema(response_format: &serde_json::Value) -> Option<serde_json::Value> {
     let mut schema = json_schema_from_response_format(response_format)?;
-    seal_object_schemas(&mut schema);
-    // Anthropic compiles the schema into a decoding grammar and 400s on
-    // any keyword outside its documented subset, so the constraints it
-    // cannot take are moved into the descriptions the model reads.
-    apply_schema_limits(&mut schema, &ANTHROPIC_SCHEMA_LIMITS);
+    claude_strict_schema(&mut schema);
     Some(schema)
+}
+
+/// Bring `schema` within what Claude compiles into a decoding grammar, for
+/// structured output and for a strict tool's `input_schema` alike: every
+/// object closed, and the constraints Claude refuses moved into the
+/// descriptions the model reads.
+pub fn claude_strict_schema(schema: &mut serde_json::Value) {
+    seal_object_schemas(schema);
+    apply_schema_limits(schema, &ANTHROPIC_SCHEMA_LIMITS);
 }
 
 /// Rewrite an OpenAI-shape `reasoning_effort` into Anthropic's thinking
@@ -1420,24 +1426,36 @@ fn block_has_cache_control(block: &serde_json::Value) -> bool {
 /// Only `type: "function"` tools translate today; OpenAI's other
 /// tool kinds (`code_interpreter`, `file_search`, …) have no
 /// Anthropic equivalent and are dropped silently. Returns `None`
-/// when the input isn't an array or when no entries translated —
-/// keeping the field absent from the upstream wire shape so
-/// Anthropic doesn't reject for empty-tools.
+/// when no entries translated — keeping the field absent from the
+/// upstream wire shape so Anthropic doesn't reject for empty-tools.
+/// A function tool OpenAI's contract does not allow is refused,
+/// naming the field.
 pub fn translate_openai_tools_to_anthropic(
     tools: serde_json::Value,
-) -> Option<Vec<serde_json::Value>> {
-    let arr = tools.as_array()?;
-    let translated: Vec<serde_json::Value> = arr
+) -> Result<Option<Vec<serde_json::Value>>, BridgeError> {
+    let arr = match &tools {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Array(arr) => arr,
+        _ => return Err(BridgeError::InvalidRequest("tools must be an array".into())),
+    };
+    let translated = arr
         .iter()
-        .filter_map(|t| {
-            // OpenAI: `{type: "function", function: {name, description,
-            // parameters}}`. Skip entries that don't fit this shape
-            // (defensive — non-function tools have no Anthropic mapping).
-            if t.get("type").and_then(|v| v.as_str()) != Some("function") {
-                return None;
-            }
-            let function = t.get("function")?.as_object()?;
-            let name = function.get("name")?.as_str()?;
+        .enumerate()
+        .filter(|(_, t)| {
+            t.get("type")
+                .and_then(|v| v.as_str())
+                .is_none_or(|kind| kind == "function")
+        })
+        .map(|(i, t)| {
+            let invalid = |what: &str| BridgeError::InvalidRequest(format!("tools[{i}].{what}"));
+            let function = t
+                .get("function")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| invalid("function is required"))?;
+            let name = function
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid("function.name is required"))?;
             let mut anthropic_tool = serde_json::Map::new();
             anthropic_tool.insert("name".into(), name.into());
             if let Some(desc) = function.get("description") {
@@ -1450,17 +1468,24 @@ pub fn translate_openai_tools_to_anthropic(
             // are JSON Schema. Anthropic requires the field, with
             // `type: "object"`; OpenAI lets a function without parameters
             // leave either out.
-            let schema = match function.get("parameters") {
+            let mut schema = match function.get("parameters") {
                 None | Some(serde_json::Value::Null) => {
                     serde_json::json!({"type": "object", "properties": {}})
                 }
-                Some(serde_json::Value::Object(params)) if !params.contains_key("type") => {
+                Some(serde_json::Value::Object(params)) => {
                     let mut params = params.clone();
-                    params.insert("type".into(), "object".into());
+                    params
+                        .entry("type")
+                        .or_insert_with(|| serde_json::json!("object"));
                     serde_json::Value::Object(params)
                 }
-                Some(params) => params.clone(),
+                Some(_) => return Err(invalid("function.parameters must be an object")),
             };
+            // Claude compiles a strict tool's schema the way it compiles
+            // `output_config.format`, and refuses the same keywords in it.
+            if function.get("strict").and_then(serde_json::Value::as_bool) == Some(true) {
+                claude_strict_schema(&mut schema);
+            }
             anthropic_tool.insert("input_schema".into(), schema);
             // Anthropic tools accept a `cache_control` prompt-cache
             // marker on the tool entry
@@ -1476,14 +1501,10 @@ pub fn translate_openai_tools_to_anthropic(
             {
                 anthropic_tool.insert("cache_control".into(), cc.clone());
             }
-            Some(serde_json::Value::Object(anthropic_tool))
+            Ok(serde_json::Value::Object(anthropic_tool))
         })
-        .collect();
-    if translated.is_empty() {
-        None
-    } else {
-        Some(translated)
-    }
+        .collect::<Result<Vec<_>, BridgeError>>()?;
+    Ok((!translated.is_empty()).then_some(translated))
 }
 
 /// Translate the caller's OpenAI-shape `tool_choice` to Anthropic's.
@@ -6468,7 +6489,7 @@ mod tests {
              "function": {"name": "b", "cache_control": {"type": "ephemeral", "ttl": "1h"}}},
             {"type": "function", "function": {"name": "c"}},
         ]);
-        let translated = translate_openai_tools_to_anthropic(tools).unwrap();
+        let translated = translate_openai_tools_to_anthropic(tools).unwrap().unwrap();
         assert_eq!(
             translated[0]["cache_control"],
             serde_json::json!({"type": "ephemeral"})
@@ -7308,6 +7329,7 @@ mod tests {
             "type": "function",
             "function": {"name": "f", "strict": true, "parameters": {"type": "object"}},
         }]))
+        .unwrap()
         .unwrap();
         assert_eq!(tools[0]["strict"], true);
     }

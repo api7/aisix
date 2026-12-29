@@ -268,14 +268,64 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
     }
   });
 
-  test("a non-Claude model gets the caller's JSON schema as sent in outputConfig.textFormat", async (ctx) => {
+  test("a non-Claude model gets the caller's JSON schema in outputConfig.textFormat, its unstated objects closed", async (ctx) => {
     if (skip(ctx)) return;
-    const schema = { type: "object", properties: { name: { type: "string", maxLength: 20 } } };
+    const schema = {
+      type: "object",
+      properties: {
+        name: { type: "string", maxLength: 20 },
+        tags: { type: "array", items: { type: "object", properties: { t: { type: "string" } } } },
+        labels: { type: "object", additionalProperties: { type: "string" } },
+        owner: { $ref: "#/$defs/owner" },
+      },
+      required: ["name"],
+      $defs: { owner: { type: "object", properties: { id: { type: "integer", minimum: 1 } } } },
+    };
     const { sent } = await capture(() =>
       chat({ model: "pb-kimi", messages: HI, response_format: { type: "json_schema", json_schema: { name: "p", schema } } }),
     );
-    expect(JSON.parse(sent[0].body.outputConfig.textFormat.structure.jsonSchema.schema)).toEqual(schema);
+    expect(JSON.parse(sent[0].body.outputConfig.textFormat.structure.jsonSchema.schema)).toEqual({
+      ...schema,
+      additionalProperties: false,
+      properties: {
+        ...schema.properties,
+        tags: { type: "array", items: { ...schema.properties.tags.items, additionalProperties: false } },
+      },
+      $defs: { owner: { ...schema.$defs.owner, additionalProperties: false } },
+    });
     expect(sent[0].body.toolConfig).toBeUndefined();
+  });
+
+  test("a strict tool reaches Claude on Converse with a schema Claude compiles", async (ctx) => {
+    if (skip(ctx)) return;
+    const tool = {
+      name: "book",
+      strict: true,
+      parameters: { type: "object", properties: { seats: { type: "integer", minimum: 1, maximum: 9 } }, required: ["seats"] },
+    };
+    // The field paths put Claude on Converse.
+    const request = {
+      messages: HI,
+      tools: [{ type: "function", function: tool }],
+      additionalModelResponseFieldPaths: ["/stop_sequence"],
+    };
+    const claude = await capture(() => chat({ model: "pb-claude", ...request }));
+    expect(claude.result.status, claude.result.text).toBe(200);
+    expect(claude.sent[0].path).toMatch(/\/converse$/);
+    expect(claude.sent[0].body.toolConfig.tools[0].toolSpec).toMatchObject({
+      strict: true,
+      inputSchema: {
+        json: {
+          type: "object",
+          additionalProperties: false,
+          properties: { seats: { type: "integer", description: "minimum: 1, maximum: 9" } },
+          required: ["seats"],
+        },
+      },
+    });
+    const kimi = await capture(() => chat({ model: "pb-kimi", ...request }));
+    expect(kimi.result.status, kimi.result.text).toBe(200);
+    expect(kimi.sent[0].body.toolConfig.tools[0].toolSpec.inputSchema.json).toEqual(tool.parameters);
   });
 
   test("a function's strict reaches Converse toolSpec.strict, and a strict json_schema's strict stays off Nova's synthetic tool", async (ctx) => {
@@ -388,6 +438,8 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
       ["tool_choice", { tools: [TOOL], tool_choice: "sometimes" }],
       ["tool_choice", { tools: [TOOL], tool_choice: { function: { name: "f" } } }],
       ["tool_choice", { tools: [TOOL], tool_choice: { type: "function", function: {} } }],
+      ["tool_choice.allowed_tools.mode", { tools: [TOOL], tool_choice: { type: "allowed_tools", allowed_tools: { tools: [TOOL] } } }],
+      ["tool_choice.allowed_tools.tools", { tools: [TOOL], tool_choice: { type: "allowed_tools", allowed_tools: { mode: "auto" } } }],
       ["tools[0].function", { tools: [{ type: "function" }] }],
       ["tools[0].function.name", { tools: [{ type: "function", function: { parameters: {} } }] }],
       ["tools[0].function.parameters", { tools: [{ type: "function", function: { name: "f", parameters: 1 } }] }],

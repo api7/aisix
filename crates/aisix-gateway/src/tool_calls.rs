@@ -495,19 +495,51 @@ pub fn signed_id(id: &str, signature: &str, provider_key: &str) -> String {
     out
 }
 
+/// Refuse a Chat `allowed_tools` choice that lacks the `mode` or the `tools`
+/// list OpenAI's contract requires: no translation of it would restrict
+/// anything. Any other choice passes.
+pub fn check_allowed_tools(choice: &Value) -> Result<(), BridgeError> {
+    if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return Ok(());
+    }
+    let allowed = &choice["allowed_tools"];
+    if !matches!(allowed["mode"].as_str(), Some("auto" | "required")) {
+        return Err(BridgeError::InvalidRequest(
+            "tool_choice.allowed_tools.mode must be \"auto\" or \"required\"".into(),
+        ));
+    }
+    if !allowed["tools"].is_array() {
+        return Err(BridgeError::InvalidRequest(
+            "tool_choice.allowed_tools.tools must name declared function tools".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The `tools` and `tool_choice` that say the same as a Chat `allowed_tools`
 /// choice, for an upstream that has no way to offer a subset of its tools:
 /// the allowed ones alone, with the mode as the plain choice. `None` for any
-/// other choice, and for one that allows no declared function.
-pub fn allowed_tools_only(extra: &serde_json::Map<String, Value>) -> Option<(Value, Value)> {
-    let choice = extra.get("tool_choice")?;
+/// other choice, and for one that allows no declared function; an error for
+/// one [`check_allowed_tools`] refuses.
+pub fn allowed_tools_only(
+    extra: &serde_json::Map<String, Value>,
+) -> Result<Option<(Value, Value)>, BridgeError> {
+    let Some(choice) = extra.get("tool_choice") else {
+        return Ok(None);
+    };
+    check_allowed_tools(choice)?;
+    Ok(allowed_subset(extra, choice))
+}
+
+fn allowed_subset(
+    extra: &serde_json::Map<String, Value>,
+    choice: &Value,
+) -> Option<(Value, Value)> {
     if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
         return None;
     }
     let allowed = choice.get("allowed_tools")?;
-    let mode = allowed
-        .get("mode")
-        .filter(|mode| matches!(mode.as_str(), Some("auto" | "required")))?;
+    let mode = allowed.get("mode")?;
     let name = |tool: &Value| {
         tool.pointer("/function/name")
             .and_then(Value::as_str)

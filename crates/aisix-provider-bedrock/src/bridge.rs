@@ -67,10 +67,10 @@ use crate::json_tool::{
 use crate::response_fields::ResponseFields;
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, auto_prompt_caching_ttl, build_request,
-    claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response_from,
-    retain_cache_control_fields, split_system_with, structured_output_schema,
-    tool_message_cache_control, translate_reasoning_effort_to_anthropic, write_thinking_budget,
-    AnthropicResponse, MediaUrls,
+    claude_media_kind, claude_strict_schema, keeps_mid_system, message_cache_control,
+    response_into_chat_response_from, retain_cache_control_fields, split_system_with,
+    structured_output_schema, tool_message_cache_control, translate_reasoning_effort_to_anthropic,
+    write_thinking_budget, AnthropicResponse, MediaUrls,
 };
 
 // Per-`ProviderKey` request override pipeline (#302 §5 / #340). The JSON-body
@@ -4028,8 +4028,9 @@ enum StructuredOutput {
 /// only offered to Meta's, which take none. Every other publisher gets
 /// `outputConfig.textFormat`. Claude, and an ARN naming no publisher, get
 /// the Anthropic crate's schema — sealed and within Claude's subset; a
-/// model of another publisher gets the caller's schema as sent, since
-/// Claude's subset is not its contract.
+/// model of another publisher gets the caller's schema with only the
+/// `additionalProperties: false` Bedrock requires on every object added
+/// where the caller left it out, since Claude's subset is not its contract.
 fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> Option<StructuredOutput> {
     if matches!(
         BedrockPublisher::from_model_id(upstream_id),
@@ -4057,7 +4058,10 @@ fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> Option<Stru
             schema,
             forced: false,
         },
-        _ => StructuredOutput::Native(schema),
+        _ => {
+            aisix_gateway::structured_output::close_unstated_object_schemas(&mut schema);
+            StructuredOutput::Native(schema)
+        }
     })
 }
 
@@ -4137,7 +4141,7 @@ fn build_tool_config(
     //
     // Beside a `response_format` that rides the synthetic tool, the schema
     // wins: only that tool is sent, and it is not forced.
-    let allowed = aisix_gateway::tool_calls::allowed_tools_only(&req.extra);
+    let allowed = aisix_gateway::tool_calls::allowed_tools_only(&req.extra)?;
     let (declared_tools, tool_choice) = match &allowed {
         Some((tools, choice)) => (Some(tools), Some(choice)),
         None => (req.extra.get("tools"), req.extra.get("tool_choice")),
@@ -4183,7 +4187,7 @@ fn build_tool_config(
         }
         // OpenAI `parameters` is a JSON Schema object, an empty object
         // schema when omitted.
-        let parameters = match function.get("parameters") {
+        let mut parameters = match function.get("parameters") {
             Some(serde_json::Value::Object(p)) if !p.is_empty() => {
                 let mut p = p.clone();
                 if p.contains_key("properties") {
@@ -4196,6 +4200,13 @@ fn build_tool_config(
             }
             Some(_) => return Err(invalid("function.parameters must be an object")),
         };
+        // Claude refuses in a strict tool what it refuses in a structured
+        // output's schema; as there, an ARN naming no publisher counts.
+        if matches!(publisher, None | Some(BedrockPublisher::Anthropic))
+            && function.get("strict").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            claude_strict_schema(&mut parameters);
+        }
         spec = spec.input_schema(ToolInputSchema::Json(json_to_document(&parameters)));
         if let Ok(spec) = spec.build() {
             tools.push(Tool::ToolSpec(spec));
@@ -6470,8 +6481,10 @@ mod tests {
     #[test]
     fn every_model_gets_a_structured_output_schema() {
         // Claude, and an ARN naming no publisher, get the Claude-safe
-        // sealed schema; every other publisher the caller's schema as sent.
+        // sealed schema; every other publisher the caller's schema, closed.
         let req = structured_request(person_schema());
+        let mut closed = person_schema();
+        closed["additionalProperties"] = false.into();
         for id in [
             "anthropic.claude-sonnet-4-5-20250929-v1:0",
             "us.anthropic.claude-3-5-sonnet-20240620-v1:0",
@@ -6490,7 +6503,7 @@ mod tests {
         ] {
             assert_eq!(
                 bedrock_structured_output(&req, id),
-                Some(StructuredOutput::Native(person_schema())),
+                Some(StructuredOutput::Native(closed.clone())),
                 "{id}"
             );
         }
@@ -6651,11 +6664,13 @@ mod tests {
             )
             .await;
             let definition = &body["outputConfig"]["textFormat"]["structure"]["jsonSchema"];
-            // Another publisher gets the caller's schema as sent, not
-            // Claude's sealed subset.
+            // Another publisher gets the caller's schema closed, not
+            // Claude's subset.
             let schema: serde_json::Value =
                 serde_json::from_str(definition["schema"].as_str().unwrap()).unwrap();
-            assert_eq!(schema, person_schema(), "{model}");
+            let mut closed = person_schema();
+            closed["additionalProperties"] = false.into();
+            assert_eq!(schema, closed, "{model}");
             assert!(body.get("toolConfig").is_none(), "{model}: {body}");
         }
     }

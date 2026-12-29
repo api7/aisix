@@ -683,6 +683,25 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
     });
   }
 
+  test("an allowed_tools choice without a legal mode or a tools list is refused naming the field", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const [allowed_tools, field] of [
+      [{ tools: [WEATHER_TOOL] }, "tool_choice.allowed_tools.mode"],
+      [{ mode: "any", tools: [WEATHER_TOOL] }, "tool_choice.allowed_tools.mode"],
+      [{ mode: "auto" }, "tool_choice.allowed_tools.tools"],
+    ] as const) {
+      const refused = await sent(() => post("/v1/chat/completions", {
+        model: "oa-responses",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [WEATHER_TOOL],
+        tool_choice: { type: "allowed_tools", allowed_tools },
+      }));
+      expect(refused.response.status, field).toBe(400);
+      expect(JSON.parse(refused.text).error.message).toContain(field);
+      expect(refused.sent).toEqual([]);
+    }
+  });
+
   test("keeps Chat Completions for a key that declares no APIs, and refuses a chat-off key without Responses", async (ctx) => {
     if (!app) return ctx.skip();
     const plain = await sent(() => post("/v1/chat/completions", { model: "oa-plain", messages: [{ role: "user", content: "hi" }] }));

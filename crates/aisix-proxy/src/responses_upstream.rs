@@ -131,6 +131,9 @@ impl ResponsesChatBridge {
     ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
         let pk = &ctx.provider_key;
         let model = upstream_model(ctx)?;
+        if let Some(choice) = req.extra.get("tool_choice") {
+            aisix_gateway::tool_calls::check_allowed_tools(choice)?;
+        }
         let (req, legacy) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
@@ -791,9 +794,7 @@ fn tool_choice(choice: &Value) -> Value {
             named(kind, choice).unwrap_or_else(|| choice.clone())
         }
         Some("allowed_tools") => {
-            let Some(allowed) = choice.get("allowed_tools") else {
-                return choice.clone();
-            };
+            let allowed = &choice["allowed_tools"];
             let tools: Vec<Value> = allowed
                 .get("tools")
                 .and_then(Value::as_array)
@@ -808,7 +809,7 @@ fn tool_choice(choice: &Value) -> Value {
                 .collect();
             json!({
                 "type": "allowed_tools",
-                "mode": allowed.get("mode").cloned().unwrap_or("auto".into()),
+                "mode": allowed["mode"],
                 "tools": tools,
             })
         }
