@@ -156,6 +156,11 @@ async fn spawn_echo_server_requiring_header(required: RequiredHeader) -> SocketA
 /// with a long `expires_in`. Returns its URL and the hit counter, so tests can
 /// assert exactly how many times a token was (re-)minted.
 async fn spawn_token_endpoint() -> (String, Arc<AtomicUsize>) {
+    spawn_token_endpoint_until(usize::MAX).await
+}
+
+/// The same, answering `503` after `last` tokens.
+async fn spawn_token_endpoint_until(last: usize) -> (String, Arc<AtomicUsize>) {
     use axum::response::IntoResponse;
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
@@ -165,6 +170,9 @@ async fn spawn_token_endpoint() -> (String, Arc<AtomicUsize>) {
             let counter = counter.clone();
             async move {
                 let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n > last {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 axum::Json(serde_json::json!({
                     "access_token": format!("tok-{n}"),
                     "token_type": "Bearer",
@@ -486,7 +494,10 @@ async fn a_token_rejected_while_listing_is_replaced_within_the_operation() {
                         "cacheScope": "private",
                     } }),
                 ),
-                "tools/list" if !fresh && (modern || paged) => {
+                "tools/list"
+                    if !fresh
+                        && (modern || paged || headers["authorization"] == "Bearer tok-4") =>
+                {
                     return (StatusCode::UNAUTHORIZED, "token rejected").into_response()
                 }
                 "tools/list" => {
@@ -529,6 +540,17 @@ async fn a_token_rejected_while_listing_is_replaced_within_the_operation() {
     // A credential that cannot be replaced leaves what was listed.
     let fixed = McpUpstream::new(format!("http://{addr}/mcp")).with_bearer("fixed");
     let tools = EphemeralBridge::new(fixed).list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+
+    // So does a new token that is refused from the first page on (`tok-4`),
+    // and one that cannot be had.
+    let (token_url, mints) = spawn_token_endpoint().await;
+    mints.store(2, Ordering::SeqCst);
+    let tools = oauth2_bridge(addr, token_url).list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(mints.load(Ordering::SeqCst), 4);
+    let (token_url, _) = spawn_token_endpoint_until(1).await;
+    let tools = oauth2_bridge(addr, token_url).list_tools().await.unwrap();
     assert_eq!(tools.len(), 1);
 
     let (token_url, mints) = spawn_token_endpoint().await;

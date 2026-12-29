@@ -1611,7 +1611,9 @@ impl McpBridge for EphemeralBridge {
                 async move {
                     match bridge.list_pages(deadline).await {
                         (tools, Some(error @ McpError::Unauthorized(_))) => {
-                            *refused.lock().unwrap_or_else(|p| p.into_inner()) = tools;
+                            if !tools.is_empty() {
+                                *refused.lock().unwrap_or_else(|p| p.into_inner()) = tools;
+                            }
                             Err(error)
                         }
                         listed => keep_listed(listed),
@@ -1621,11 +1623,17 @@ impl McpBridge for EphemeralBridge {
             })
             .await;
         match listed {
-            Err(error @ McpError::Unauthorized(_)) => {
+            // The user has to learn that a new sign-in is needed.
+            Err(McpError::UserOAuth(error))
+                if error.failure == crate::error::UserOAuthFailure::AuthorizationRequired =>
+            {
+                Err(McpError::UserOAuth(error))
+            }
+            Err(error) => {
                 let tools = std::mem::take(&mut *refused.lock().unwrap_or_else(|p| p.into_inner()));
                 keep_listed((tools, Some(error)))
             }
-            other => other,
+            Ok(tools) => Ok(tools),
         }
     }
 
