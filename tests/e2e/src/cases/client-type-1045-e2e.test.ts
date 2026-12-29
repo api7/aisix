@@ -46,6 +46,8 @@ const BUILTIN_CASES: Array<{ ua: string; clientType: string }> = [
     ua: "opencode/1.18.3 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14",
     clientType: "opencode",
   },
+  // Node's built-in fetch.
+  { ua: "node", clientType: "node" },
 ];
 
 const CUSTOM_RULES = [

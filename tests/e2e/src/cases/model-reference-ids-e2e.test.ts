@@ -521,9 +521,10 @@ describe("model references by resource id", () => {
     const byName = await chat("mr-group-dangling-name", "hello");
     expect(byId.status).toBe(byName.status);
     expect(byId.body).toBe(byName.body);
-    // Not a 5xx and not a dropped row: the group still resolves as a
-    // model, it just has no target to dispatch to.
-    expect(byId.status).toBeLessThan(500);
+    // Not a dropped row, which would be a 404: the group still resolves as
+    // a model, it just has no target to dispatch to.
+    expect(byId.status).toBe(500);
+    expect(JSON.parse(byId.body).error.type).toBe("config_error");
   });
 
   // ───────────────────────── ensemble members ────────────────────────

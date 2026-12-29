@@ -244,7 +244,7 @@ pub async fn a2a_endpoint(
     let a2a_upstream = crate::request_metrics::Upstream {
         provider: "a2a",
         model: A2A_MODEL_LABEL,
-        stream: streamed,
+        stream: crate::attribution::current().is_some_and(|r| r.stream_requested),
         ..Default::default()
     };
     if streamed {
@@ -379,6 +379,7 @@ async fn dispatch(
                 Some(&A2aFailure {
                     class,
                     message: crate::attempt::sanitize_error_message(reason),
+                    unsent: false,
                 }),
             )
             .await;
@@ -436,6 +437,9 @@ async fn dispatch(
     // by — the completed row carries both, so this one must too.
     crate::attribution::note_a2a_call(agent, &method, operation);
     call.operation = operation;
+    if is_streaming_operation(operation) {
+        crate::attribution::note_stream_requested();
+    }
     call.method = method;
     call.protocol_version = upstream.protocol_version.as_wire_str();
     if meters_content(operation) {
@@ -1220,6 +1224,8 @@ fn a2a_error_status(err: &A2aError) -> StatusCode {
 struct A2aFailure {
     class: &'static str,
     message: String,
+    /// No connection was made, so the agent received none of the call.
+    unsent: bool,
 }
 
 impl A2aFailure {
@@ -1231,6 +1237,7 @@ impl A2aFailure {
         Some(Self {
             class: "upstream_in_band",
             message: format!("upstream agent returned JSON-RPC error {code}"),
+            unsent: false,
         })
     }
 
@@ -1242,6 +1249,7 @@ impl A2aFailure {
                 A2aError::Request(_) => "upstream_decode",
             },
             message: crate::attempt::sanitize_error_message(&err.diagnostic_message()),
+            unsent: err.never_connected(),
         }
     }
 }
@@ -1361,7 +1369,11 @@ async fn emit_a2a_usage(
     refusal: Option<&crate::error::ProxyError>,
     failure: Option<&A2aFailure>,
 ) {
-    let counted = count_a2a_call(call).await;
+    let counted = if failure.is_some_and(|f| f.unsent) {
+        A2aCounted::default()
+    } else {
+        count_a2a_call(call).await
+    };
     emit_a2a_usage_counted(
         state,
         snap,
@@ -1381,6 +1393,7 @@ async fn emit_a2a_usage(
 
 /// The gateway's count of the words on one A2A call, with the agent's
 /// joined text it was taken from (content capture reads it too).
+#[derive(Default)]
 struct A2aCounted {
     response_text: String,
     prompt_tokens: u32,

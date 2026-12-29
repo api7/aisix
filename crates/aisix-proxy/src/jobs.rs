@@ -226,6 +226,7 @@ pub(crate) fn resolve_target(
                 )
             })?,
     };
+    crate::attribution::note_requested_model(&model_entry.value.display_name, &model_entry.id);
 
     let model = &model_entry.value;
     crate::dispatch::check_ip_access(model, &client_ctx.source_ip)?;
@@ -1041,6 +1042,8 @@ fn finish(
     let elapsed = started.elapsed();
     // `path` carries the real job/file id — bounded route template only.
     let endpoint = crate::normalize_endpoint_label(&path);
+    let attributed = crate::attribution::current().unwrap_or_default();
+    let last_target = crate::request_metrics::LastTarget::new(snapshot, &attributed);
     match result {
         Ok((mut resp, target)) => {
             let status = resp.status().as_u16();
@@ -1063,22 +1066,27 @@ fn finish(
                         state,
                         endpoint,
                         crate::request_metrics::Caller::new(auth),
-                        crate::request_metrics::Upstream {
-                            provider: target.provider_label(),
-                            model: target.display_name(),
-                            ..Default::default()
-                        },
+                        last_target.upstream(target.display_name(), false, false),
                         started,
                     ),
                 );
                 let (state, auth, client) = (state.clone(), auth.clone(), client.clone());
                 let record: OnRelayEnd = Box::new(move |reached_end, failure| {
+                    if let Some(cause) = failure.as_ref().and_then(|f| f.cause.as_deref()) {
+                        crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            &target.model_entry.id,
+                            target.model_entry.value.cooldown.as_ref(),
+                            cause.clone(),
+                        );
+                    }
                     let ended = crate::attempt::stream_status(reached_end, failure.as_ref());
                     let failure = failure.or_else(|| {
                         (!reached_end).then(|| crate::attempt::StreamFailure {
                             status: ended,
                             error_class: crate::CLIENT_DISCONNECTED_KIND,
                             error_message: crate::cancel::CANCELLED_MID_STREAM.to_string(),
+                            cause: None,
                         })
                     });
                     emit_job_usage_event(
@@ -1119,11 +1127,7 @@ fn finish(
                 state,
                 endpoint,
                 crate::request_metrics::Caller::new(auth),
-                crate::request_metrics::Upstream {
-                    provider: target.provider_label(),
-                    model: target.display_name(),
-                    ..Default::default()
-                },
+                last_target.upstream(target.display_name(), false, false),
                 status,
                 crate::attempt::relayed_error_source(status),
                 elapsed,
@@ -1164,11 +1168,11 @@ fn finish(
                 state,
                 endpoint,
                 crate::request_metrics::Caller::new(auth),
-                crate::request_metrics::Upstream {
-                    provider: "",
-                    model: surface.handler,
-                    ..Default::default()
-                },
+                last_target.upstream(
+                    &crate::request_metrics::LastTarget::requested_model(snapshot, &attributed),
+                    false,
+                    false,
+                ),
                 status,
                 crate::attempt::error_source(&err),
                 elapsed,
@@ -1405,7 +1409,7 @@ pub(crate) async fn create_file(
             snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                wanted.as_deref().unwrap_or(target.display_name()),
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -1617,7 +1621,7 @@ async fn check_input_models(
     };
     let status = resp.status().as_u16();
     let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
-    let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
+    let chunks = crate::stream_timeout::with_read_timeout_bytes(
         aisix_gateway::upstream_body_stream(resp),
         budget,
         stalled.clone(),
@@ -1881,6 +1885,23 @@ pub(crate) async fn get_batch(
             &request_id,
         )
         .await?;
+        // Batch cost attribution (#720): first observation of a completed
+        // batch downloads the output JSONL and emits real token usage,
+        // billed to the batch's creator. Ahead of the guardrail: the
+        // upstream has billed a batch whose object it refuses too.
+        if response.0 == StatusCode::OK {
+            if let Ok(v) = serde_json::from_slice::<Value>(&response.2) {
+                maybe_attribute_batch(
+                    &state,
+                    &snapshot,
+                    &batch.owner,
+                    &client,
+                    BillingTarget::of(&target),
+                    &batch.raw,
+                    &v,
+                );
+            }
+        }
         scan_output_blob(
             &output_chain,
             &target,
@@ -1893,23 +1914,6 @@ pub(crate) async fn get_batch(
         )
         .await?;
         let (status, resp_headers, bytes) = response;
-
-        // Batch cost attribution (#720): first observation of a completed
-        // batch downloads the output JSONL and emits real token usage,
-        // billed to the batch's creator.
-        if status == StatusCode::OK {
-            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                maybe_attribute_batch(
-                    &state,
-                    &snapshot,
-                    &batch.owner,
-                    &client,
-                    BillingTarget::of(&target),
-                    &batch.raw,
-                    &v,
-                );
-            }
-        }
 
         let rewrite = Rewrite {
             model: target.display_name(),
@@ -2295,12 +2299,8 @@ async fn list_owned(
 
     let result = async {
         let signer = IdSigner::resolve(&state, &snapshot)?;
-        let target = resolve_target(
-            &snapshot,
-            &auth,
-            explicit_model(&params, &headers).as_deref(),
-            &client,
-        )?;
+        let wanted = explicit_model(&params, &headers);
+        let target = resolve_target(&snapshot, &auth, wanted.as_deref(), &client)?;
         if !carries_owner_metadata(&target, surface) {
             return Err(ProxyError::JobListForbidden(
                 "listing is not supported for this model's provider: it keeps no metadata on \
@@ -2344,7 +2344,7 @@ async fn list_owned(
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                wanted.as_deref().unwrap_or(target.display_name()),
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -2485,6 +2485,11 @@ async fn list_owned(
             resp_headers,
             Bytes::from(serde_json::to_vec(&page).unwrap_or_default()),
         );
+        for (model, owner, raw, entry) in &settle {
+            if let Some(billing) = BillingTarget::resolve(&snapshot, model) {
+                maybe_attribute_batch(&state, &snapshot, owner, &client, billing, raw, entry);
+            }
+        }
         // What the caller receives is screened, not the whole account.
         scan_output_blob(
             &output_chain,
@@ -2497,11 +2502,6 @@ async fn list_owned(
             &mut applied,
         )
         .await?;
-        for (model, owner, raw, entry) in &settle {
-            if let Some(billing) = BillingTarget::resolve(&snapshot, model) {
-                maybe_attribute_batch(&state, &snapshot, owner, &client, billing, raw, entry);
-            }
-        }
         let (status, resp_headers, bytes) = response;
         Ok((json_response(status, &resp_headers, bytes, None), target))
     }
@@ -2575,7 +2575,7 @@ async fn relay_file(
         let length = upstream.headers().get(header::CONTENT_LENGTH).cloned();
         let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
         let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
-        let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let chunks = crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream),
             budget,
             stalled.clone(),
@@ -2594,9 +2594,7 @@ async fn relay_file(
             .as_ref()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        // A stall always breaks the body: a short file must not pass for a
-        // complete one.
-        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, true, move |outcome| {
+        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, move |outcome| {
             let on_end = ended.0.lock().ok().and_then(|mut slot| slot.take());
             if let Some(f) = on_end {
                 f(outcome.reached_end, outcome.failure);
@@ -3752,6 +3750,58 @@ mod tests {
             batch_event,
             "the attribution download must reach the same base as the retrieve"
         );
+    }
+
+    /// The upstream billed the batch whether or not the guardrail lets its
+    /// object through.
+    #[tokio::test]
+    async fn a_refused_batch_object_still_bills_the_batch() {
+        let batch = serde_json::json!({
+            "id": "batch_1",
+            "object": "batch",
+            "status": "completed",
+            "output_file_id": "file-out",
+            "metadata": {"note": "forbidden-term"}
+        });
+        let upstream = MockServer::builder().start().await;
+        Mock::given(wm_method("GET"))
+            .and(path("/v1/batches/batch_1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(batch))
+            .mount(&upstream)
+            .await;
+        let line = serde_json::json!({"custom_id": "r1", "response": {"status_code": 200,
+            "body": {"model": "gpt-4o", "usage": {"prompt_tokens": 10, "completion_tokens": 5}}}});
+        Mock::given(wm_method("GET"))
+            .and(path("/v1/files/file-out/content"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(format!("{line}\n"), "application/jsonl"),
+            )
+            .mount(&upstream)
+            .await;
+        let snap = AisixSnapshot::new();
+        snap.provider_keys.insert(openai_pk(PK_A, &upstream.uri()));
+        snap.models.insert(model("m-a", "jobs-a", PK_A));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        seed_blocking_output_guardrail(&snap);
+        let (app, mut rx) = build_app_with_sink(snap);
+
+        let req = Request::builder()
+            .uri(format!("/v1/batches/{}", signed("batch_1", "jobs-a")))
+            .header("authorization", "Bearer sk-caller")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let billed = loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("the batch's usage event")
+                .expect("sink closed");
+            if event.inbound_protocol == "batch" {
+                break event;
+            }
+        };
+        assert_eq!((billed.prompt_tokens, billed.completion_tokens), (10, 5));
     }
 
     #[tokio::test]

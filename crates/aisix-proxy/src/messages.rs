@@ -170,6 +170,7 @@ pub async fn messages(
             captured_content,
             output_redactions,
             output_monitor_hits,
+            output_block,
         }) => {
             // #932: fold the non-streaming response-side mask counts into
             // the per-request total before the terminal emit below.
@@ -177,6 +178,9 @@ pub async fn messages(
             monitor_hits.extend(output_monitor_hits);
             let elapsed = started.elapsed();
             let status = response.status().as_u16();
+            if let Some(err) = &output_block {
+                crate::usage_attr::note_client_error_body(&snapshot, || err.anthropic_body());
+            }
             // ONE ProviderKey lookup for both the metric emit and the
             // winner's usage event below (#941).
             let target_id = routing
@@ -231,7 +235,7 @@ pub async fn messages(
                     &request_id,
                     Some(metrics.provider_request_id.as_str()),
                     &routing,
-                    None,
+                    output_block.as_ref(),
                 );
                 crate::request_metrics::record(
                     &state,
@@ -239,7 +243,7 @@ pub async fn messages(
                     crate::request_metrics::Caller::new(&auth),
                     request_upstream,
                     status,
-                    crate::attempt::answered_error_source(false, &routing),
+                    crate::attempt::answered_error_source(output_block.is_some(), &routing),
                     elapsed,
                 );
             }
@@ -278,7 +282,13 @@ pub async fn messages(
                 let event_model_id = winner
                     .map(|w| w.target_model_id.as_str())
                     .unwrap_or(&model_id);
-                let attempt = winner.map(AttemptInfo::from_record).unwrap_or_default();
+                let mut attempt = winner.map(AttemptInfo::from_record).unwrap_or_default();
+                // An output guardrail's refusal names itself like an input
+                // refusal does.
+                if let Some(err) = &output_block {
+                    attempt.error_class = crate::attempt::GUARDRAIL_BLOCK_CLASS.to_string();
+                    attempt.error_message = crate::attempt::gateway_error_message(err);
+                }
                 // `latency_ms` is scoped to the winning attempt: the failed
                 // attempts before it emitted their own events above, so
                 // `elapsed` (whole request) would double-count them. The
@@ -309,9 +319,7 @@ pub async fn messages(
                     metrics,
                     &client,
                     attempt,
-                    // The winner served the caller — nothing refused it.
-                    /* guardrail_blocked */
-                    false,
+                    output_block.is_some(),
                     applied_guardrails.clone(),
                     redaction_counts.clone(),
                     monitor_hits.clone(),
@@ -757,7 +765,7 @@ async fn dispatch(
         },
     )
     .await;
-    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation).await?;
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await?;
     // The winning streaming attempt takes the reservation into its
@@ -831,7 +839,7 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &target.id,
             };
-            let (idx, kind) = routing.begin_attempt(attempt_target);
+            let (idx, kind) = routing.begin_attempt(&state.runtime_status, attempt_target);
             // Reserve THIS target's own model rate-limit layers before
             // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
             // 429 attempt and move on to the remaining targets in strategy
@@ -859,7 +867,7 @@ async fn dispatch(
                         &pk_id,
                         &e,
                     );
-                    last_err = Some(e);
+                    last_err = Some(crate::quota::sooner_refusal(last_err, e));
                     continue 'targets;
                 }
             };
@@ -925,6 +933,7 @@ async fn dispatch(
                             error_message: String::new(),
                             latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
                     outcome.routing = routing;
@@ -956,6 +965,9 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    if retryable && !crate::attempt::is_request_error(&e) {
+                        state.health.record_failure(&target.model.display_name);
+                    }
                     let moves_on =
                         retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
@@ -981,6 +993,7 @@ async fn dispatch(
                             error_message,
                             latency_ms: ms_since(attempt_started),
                             dispatched: attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     // See `RetryBudget::covers`: a default budget skips
@@ -1450,10 +1463,7 @@ async fn anthropic_passthrough_dispatch(
 
     // Update health trackers on success — both the display-name-keyed
     // observational signal AND the id-keyed runtime status that
-    // routing filters consult. Without `mark_healthy` here, a target
-    // that recovered via the Anthropic passthrough would stay in
-    // `cooldown` on /admin/v1/models/status until its TTL naturally
-    // expired (round-2 audit MEDIUM on PR #268).
+    // routing filters consult.
     state.health.record_success(&model.display_name);
     state.runtime_status.mark_healthy(model_id);
 
@@ -1496,7 +1506,7 @@ async fn anthropic_passthrough_dispatch(
         let stream_budget = timeouts.stream;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
         let wrapped: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>> =
-            Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+            Box::pin(crate::stream_timeout::with_read_timeout_bytes(
                 upstream_bytes,
                 stream_budget,
                 read_timeout.clone(),
@@ -1515,11 +1525,12 @@ async fn anthropic_passthrough_dispatch(
                         }
                         return Err(ProxyError::Bridge(err));
                     }
-                    // Read timeout before the first byte (or an upstream that
-                    // closed immediately): retryable stream-abort so the
-                    // caller fails over.
+                    // Read timeout before the first byte, or an upstream that
+                    // closed immediately: either way the caller fails over.
                     None => {
-                        let err = aisix_gateway::BridgeError::StreamAborted;
+                        let err = read_timeout
+                            .fired()
+                            .unwrap_or(aisix_gateway::BridgeError::StreamAborted);
                         if let Some((ttl, reason)) =
                             crate::cooldown::decide_cooldown(&err, model.cooldown.as_ref())
                         {
@@ -1655,6 +1666,9 @@ async fn anthropic_passthrough_dispatch(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &usage.failure {
+                    failure.count_against(&state_c, &model_id_c, attempt_started);
+                }
 
                 let metrics = AnthropicUsageMetrics {
                     prompt_tokens: usage.prompt_tokens,
@@ -1802,6 +1816,7 @@ async fn anthropic_passthrough_dispatch(
             // Streaming: the end-of-stream closure owns the counts.
             output_redactions: crate::redact::RedactionCounts::new(),
             output_monitor_hits: Vec::new(),
+            output_block: None,
         })
     } else {
         // Non-streaming: deserialise and re-serialise as JSON. Decode
@@ -1923,11 +1938,33 @@ async fn anthropic_passthrough_dispatch(
                         reason = %reason,
                         "guardrail blocked /v1/messages passthrough response",
                     );
-                    return Err(crate::error::guardrail_block_error(
+                    let block = crate::error::guardrail_block_error(
                         "response",
                         guardrail_name.as_deref(),
                         unavailable.as_deref(),
-                    ));
+                    );
+                    return Ok(DispatchOutcome {
+                        response: block.anthropic_response(),
+                        provider_label,
+                        upstream_protocol: wire_protocol,
+                        provider_key_id: pk_id.to_string(),
+                        upstream_model,
+                        metrics,
+                        usage_handled_by_stream: false,
+                        routing: RoutingTelemetry::default(),
+                        // The prompt alone: the refused answer stays out of
+                        // the exported record.
+                        captured_content: crate::usage_attr::content_cap(snapshot).map(|cap| {
+                            CapturedContent::new(
+                                &crate::util::outbound_text(&body_bytes),
+                                "",
+                                cap as usize,
+                            )
+                        }),
+                        output_redactions: output_seg_counts,
+                        output_monitor_hits,
+                        output_block: Some(block),
+                    });
                 }
             }
         }
@@ -1992,6 +2029,7 @@ async fn anthropic_passthrough_dispatch(
             captured_content,
             output_redactions,
             output_monitor_hits,
+            output_block: None,
         })
     }
 }
@@ -2658,6 +2696,13 @@ async fn cross_provider_dispatch(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &comp.failure {
+                    failure.count_against(
+                        &state_for_telem,
+                        &model_id_for_telem,
+                        attempt_started_for_telem,
+                    );
+                }
 
                 let metrics = AnthropicUsageMetrics {
                     prompt_tokens: comp.prompt_tokens,
@@ -2779,6 +2824,7 @@ async fn cross_provider_dispatch(
             // Streaming: the end-of-stream closure owns the counts.
             output_redactions: crate::redact::RedactionCounts::new(),
             output_monitor_hits: Vec::new(),
+            output_block: None,
         });
     }
 
@@ -2889,11 +2935,33 @@ async fn cross_provider_dispatch(
                 reason = %reason,
                 "guardrail blocked /v1/messages response",
             );
-            return Err(crate::error::guardrail_block_error(
+            let block = crate::error::guardrail_block_error(
                 "response",
                 guardrail_name.as_deref(),
                 unavailable.as_deref(),
-            ));
+            );
+            return Ok(DispatchOutcome {
+                response: block.anthropic_response(),
+                provider_label,
+                upstream_protocol: bridge.wire_protocol(),
+                provider_key_id: provider_key_id.to_string(),
+                upstream_model,
+                metrics,
+                usage_handled_by_stream: false,
+                routing: RoutingTelemetry::default(),
+                // The prompt alone: the refused answer stays out of the
+                // exported record.
+                captured_content: crate::usage_attr::content_cap(snapshot).map(|cap| {
+                    CapturedContent::new(
+                        &serde_json::to_string(body).unwrap_or_default(),
+                        "",
+                        cap as usize,
+                    )
+                }),
+                output_redactions: output_seg_counts,
+                output_monitor_hits,
+                output_block: Some(block),
+            });
         }
     }
 
@@ -2945,6 +3013,7 @@ async fn cross_provider_dispatch(
         captured_content,
         output_redactions,
         output_monitor_hits,
+        output_block: None,
     })
 }
 
@@ -3796,6 +3865,10 @@ struct DispatchOutcome {
     /// Monitor-mode guardrail observations on the response side
     /// (AISIX-Cloud#562), same lifecycle as `output_redactions`.
     output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
+    /// The refusal `response` carries when an output guardrail blocked a
+    /// buffered answer. The upstream has billed it, so its usage is recorded
+    /// like a delivered one's.
+    output_block: Option<ProxyError>,
 }
 
 /// Dispatch error carrying the per-attempt telemetry accumulated before
@@ -5028,7 +5101,7 @@ fn build_anthropic_passthrough_stream<S, F>(
     // data reach the client sealed for this provider key.
     sealer: Option<ReasoningSealer>,
     on_complete: F,
-) -> AnthropicDeliveryCounter<reqwest::Result<Bytes>>
+) -> AnthropicDeliveryCounter<Result<Bytes, axum::BoxError>>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     F: FnOnce(AnthropicStreamUsage) + Send + 'static,
@@ -5274,6 +5347,9 @@ where
                         }
                         if message_stop_seen {
                             guard.count_ahead(true).await;
+                            // Some clients close the connection right here.
+                            guard.usage().reached_end = refusal.is_none()
+                                && window.as_ref().is_none_or(|w| !w.holds_frames());
                         }
                         yield Ok(Bytes::from(out));
                     }
@@ -5327,6 +5403,8 @@ where
                 keep_live_copy(&mut live_copy, &forward);
                 if message_stop_seen {
                     guard.count_ahead(true).await;
+                    // Some clients close the connection right here.
+                    guard.usage().reached_end = true;
                 }
                 yield Ok(Bytes::from(forward));
                 continue;
@@ -5349,16 +5427,20 @@ where
                 capture_text(guard.usage(), content_cap, &held);
             }
             mask_held_capture!();
-            yield item;
+            yield item.map_err(Into::into);
             if hold.is_some() {
                 return;
             }
         }
+        // An answer the upstream stopped part-way through ends as a transport
+        // failure does, once what it did send has gone out.
+        let mut cut_short: Option<axum::BoxError> = None;
         if let Some(e) = read_timeout.fired() {
             if finish.completes_despite(&e) {
                 late_failure = true;
             } else {
                 crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
+                cut_short = Some(e.into());
             }
         }
         // An `error` event the upstream did not terminate is one all the same.
@@ -5543,6 +5625,9 @@ where
             }
             guard.count_ahead(false).await;
             guard.complete();
+            if let Some(err) = cut_short {
+                yield Err(crate::passthrough_route::abort_relay(err).await);
+            }
             return;
         }
         // A non-conformant upstream can end without terminating its last
@@ -5897,6 +5982,9 @@ where
         // disconnect leaves it to the guard's Drop.
         guard.count_ahead(false).await;
         guard.complete();
+        if let Some(err) = cut_short {
+            yield Err(crate::passthrough_route::abort_relay(err).await);
+        }
     };
     AnthropicDeliveryCounter {
         // Re-attach the request span: the body is polled after the

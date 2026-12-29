@@ -8,18 +8,15 @@
 //! lz4-block compressed, signed with SLS signature v1 (HMAC-SHA1), and POSTed
 //! to `/logstores/<logstore>/shards/lb` over the crate's shared rustls client.
 //!
-//! Wire details are taken from the official Aliyun SLS sub-crates
-//! (`aliyun-log-sdk-protobuf`, `aliyun-log-sdk-sign`) rather than re-derived.
-//! In particular the signer sets `Date` / `Content-MD5` / `Content-Length` /
-//! `x-log-apiversion` / `x-log-signaturemethod` / `Authorization` itself and
-//! signs over *every* `x-log-*` header, so `Content-Type` plus
-//! `x-log-bodyrawsize` and `x-log-compresstype` are populated before the call.
+//! The protobuf comes from the official `aliyun-log-sdk-protobuf`; the
+//! signature is computed here, so its HMAC runs in the gateway's own
+//! cryptographic module like every other keyed operation.
 
 use aliyun_log_sdk_protobuf::{Log, LogGroup};
-use aliyun_log_sdk_sign::{sign_v1, QueryParams};
 use async_trait::async_trait;
-use http::header::CONTENT_TYPE;
-use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use base64::Engine as _;
+use http::header::{InvalidHeaderValue, AUTHORIZATION, CONTENT_TYPE, DATE};
+use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 
 use super::{
@@ -33,6 +30,9 @@ const X_LOG_BODYRAWSIZE: HeaderName = HeaderName::from_static("x-log-bodyrawsize
 /// `x-log-compresstype`: the body compression. This sink always lz4-block-
 /// compresses, so the value is constant.
 const X_LOG_COMPRESSTYPE: HeaderName = HeaderName::from_static("x-log-compresstype");
+const X_LOG_APIVERSION: HeaderName = HeaderName::from_static("x-log-apiversion");
+const X_LOG_SIGNATUREMETHOD: HeaderName = HeaderName::from_static("x-log-signaturemethod");
+const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 
 /// Cap on a masked error-detail string surfaced to logs / health.
 const DETAIL_MAX_CHARS: usize = 200;
@@ -100,6 +100,50 @@ impl AliyunSlsSink {
     }
 }
 
+impl AliyunSlsSink {
+    /// The headers of one PutLogs request, signed with SLS signature v1:
+    /// HMAC-SHA1 over the method, `Content-MD5`, `Content-Type`, `Date`,
+    /// every `x-log-*` header in name order, and the path.
+    fn signed_headers(
+        &self,
+        body: &[u8],
+        raw_size: usize,
+        date: &str,
+    ) -> Result<HeaderMap, InvalidHeaderValue> {
+        const PROTOBUF: &str = "application/x-protobuf";
+        let raw_size = raw_size.to_string();
+        let log_headers = [
+            (X_LOG_APIVERSION, "0.6.0"),
+            (X_LOG_BODYRAWSIZE, raw_size.as_str()),
+            (X_LOG_COMPRESSTYPE, "lz4"),
+            (X_LOG_SIGNATUREMETHOD, "hmac-sha1"),
+        ];
+        let md5 = format!("{:X}", md5::compute(body));
+        let mut message = format!("POST\n{md5}\n{PROTOBUF}\n{date}\n");
+        let mut headers = HeaderMap::new();
+        for (name, value) in log_headers {
+            message.push_str(&format!("{name}:{value}\n"));
+            headers.insert(name, HeaderValue::from_str(value)?);
+        }
+        message.push_str(&self.path);
+
+        let key = aws_lc_rs::hmac::Key::new(
+            aws_lc_rs::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+            self.access_key_secret.as_bytes(),
+        );
+        let signature = base64::engine::general_purpose::STANDARD
+            .encode(aws_lc_rs::hmac::sign(&key, message.as_bytes()));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(PROTOBUF));
+        headers.insert(CONTENT_MD5, HeaderValue::from_str(&md5)?);
+        headers.insert(DATE, HeaderValue::from_str(date)?);
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("LOG {}:{signature}", self.access_key_id))?,
+        );
+        Ok(headers)
+    }
+}
+
 #[async_trait]
 impl ObservabilitySink for AliyunSlsSink {
     fn name(&self) -> &str {
@@ -112,16 +156,9 @@ impl ObservabilitySink for AliyunSlsSink {
             idempotency: IdempotencyScheme::None,
             // Independent posts; SLS does not require cross-record ordering.
             ordering: OrderingScope::None,
-            // Count-bounded today (parity with OtlpSink). SLS does cap the
-            // PutLogs body (low single-digit MB), but byte-aware chunking is
-            // only needed once full prompt/response content rides these
-            // records; on the metadata-only path the pipeline's per-batch
-            // record cap keeps bodies far under the limit. Declaring a byte
-            // ceiling the sink does not yet self-enforce would be a false
-            // promise (and a silent-drop bug under content) — so it stays
-            // `None` until the chunking lands. Tracked in #529.
-            batch_unit: BatchUnit::Records,
-            max_batch_bytes: None,
+            // SLS takes 4096 logs and 5 MB per log group.
+            batch_unit: BatchUnit::Both,
+            max_batch_bytes: Some(super::HTTP_BATCH_MAX_BYTES),
             // PutLogs accepts or rejects the whole LogGroup.
             supports_partial_batch: false,
             supports_streaming_ingest: false,
@@ -146,27 +183,13 @@ impl ObservabilitySink for AliyunSlsSink {
         // 2. lz4 *block* compression (bare block; the size lives in the header).
         let compressed = lz4_flex::block::compress(&raw);
 
-        // 3. Headers SLS signs over. The signer adds Date / Content-MD5 /
-        //    Content-Length / apiversion / signaturemethod / Authorization and
-        //    signs every `x-log-*`, so these three are set beforehand.
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("application/x-protobuf"),
-        );
-        headers.insert(X_LOG_BODYRAWSIZE, HeaderValue::from(raw_size as u64));
-        headers.insert(X_LOG_COMPRESSTYPE, HeaderValue::from_static("lz4"));
-        sign_v1(
-            &self.access_key_id,
-            &self.access_key_secret,
-            None,
-            Method::POST,
-            &self.path,
-            &mut headers,
-            QueryParams::empty(),
-            Some(&compressed),
-        )
-        .map_err(|e| SinkError::Permanent(format!("sls: sign request: {e}")))?;
+        // 3. The signed headers.
+        let date = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let headers = self
+            .signed_headers(&compressed, raw_size, &date)
+            .map_err(|e| SinkError::Permanent(format!("sls: sign request: {e}")))?;
 
         // 4. Deliver. The exact `compressed` bytes were signed (Content-MD5).
         let resp = match self
@@ -299,9 +322,13 @@ fn to_log(record: &SinkRecord) -> Result<Log, SinkError> {
                 log.add_content_kv(key, value);
             }
         }
-        if content.truncated {
+        if enc.truncated {
             log.add_content_kv("content_truncated", "true");
         }
+    }
+
+    if let Some(reason) = record.content_omitted {
+        log.add_content_kv("content_omitted", reason);
     }
 
     if let Some(summary) = &record.sse_summary {
@@ -439,8 +466,8 @@ fn resolve_sls_credential_with(
             }
         })
         .collect();
-    let id = lookup(&format!("SLS_CRED_{slug}_AK_ID"))?;
-    let secret = lookup(&format!("SLS_CRED_{slug}_AK_SECRET"))?;
+    let get = |field| lookup(&format!("SLS_CRED_{slug}_{field}")).map(|v| v.trim().to_string());
+    let (id, secret) = (get("AK_ID")?, get("AK_SECRET")?);
     if id.is_empty() || secret.is_empty() {
         return None;
     }
@@ -557,6 +584,27 @@ mod tests {
         let scores = &contents["guardrail_scores"];
         assert!(scores.contains(r#""score":0.812,"#), "{scores}");
         assert!(scores.contains(r#""threshold":0.9,"#), "{scores}");
+    }
+
+    /// The value the vendor's own SDK computes for the same request.
+    #[test]
+    fn the_signature_is_the_one_the_service_computes() {
+        let sink = AliyunSlsSink::from_base_url(
+            "s",
+            "http://x",
+            "store",
+            "akid",
+            "secret",
+            reqwest::Client::new(),
+        );
+        let headers = sink
+            .signed_headers(b"body", 9, "Tue, 29 Dec 2026 15:00:31 GMT")
+            .unwrap();
+        assert_eq!(
+            headers["authorization"],
+            "LOG akid:3CwVPkWbygE/8h00vor9yLOix2U="
+        );
+        assert_eq!(headers["content-md5"], "841A2D689AD86BD1611447453C22C6FC");
     }
 
     #[tokio::test]
@@ -734,7 +782,7 @@ mod tests {
             prompt_truncated: false,
             response_truncated: false,
             max_bytes: None,
-            output: Some(output),
+            output: Some(Arc::new(output)),
         });
         sink.append_batch(&batch_of(vec![record]), &IdempotencyMarker::None)
             .await
@@ -997,6 +1045,11 @@ mod tests {
     #[test]
     fn resolve_credential_is_none_when_unset_or_blank() {
         // Neither half present.
+        // A value read from a file keeps the line break the file ends in.
+        assert_eq!(
+            resolve_sls_credential_with("x", |_| Some("value\n".into())),
+            Some(("value".into(), "value".into()))
+        );
         assert_eq!(resolve_sls_credential_with("missing", |_| None), None);
         // Id present, secret missing → still None (never sign half-credentialed).
         let id_only = |key: &str| (key == "SLS_CRED_X_AK_ID").then(|| "id".to_string());

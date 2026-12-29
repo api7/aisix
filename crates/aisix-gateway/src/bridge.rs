@@ -2009,6 +2009,7 @@ mod tests {
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         let cases: Vec<(BridgeError, BridgeCapability, &str)> = vec![

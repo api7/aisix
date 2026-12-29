@@ -88,7 +88,7 @@ use aisix_provider_openai::wire::{
 use aisix_gateway::{apply_request_headers, UpstreamHeaderContext};
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
-    apply_param_constraints, apply_param_renames_tracking,
+    apply_gemini_param_constraints, apply_param_constraints, apply_param_renames_tracking,
 };
 use aisix_provider_openai::unrewritten_chat_body;
 
@@ -920,6 +920,9 @@ impl Bridge for VertexBridge {
             if let Some(v) = auto_truncate.or_else(|| req.extra.get("autoTruncate")) {
                 parameters.insert("autoTruncate".into(), v.clone());
             }
+            if req.reject_truncation {
+                parameters.insert("autoTruncate".into(), false.into());
+            }
             if !parameters.is_empty() {
                 // The key's defaults fill whole top-level fields only, so its
                 // `parameters` would otherwise be lost to this object.
@@ -1109,7 +1112,7 @@ impl VertexBridge {
         let body = {
             let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
             gemini_chat::add_vertex_labels(&mut body, &req);
-            apply_body_overrides(&mut body, ctx);
+            apply_gemini_body_overrides(&mut body, ctx);
             gemini_chat::without_partial_arguments(&mut body);
             outbound_bytes(&body)?
         };
@@ -2001,7 +2004,7 @@ impl VertexBridge {
         let shared_request_type = gemini_shared_request_type(&req)?;
         let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
         gemini_chat::add_vertex_labels(&mut body, &req);
-        apply_body_overrides(&mut body, ctx);
+        apply_gemini_body_overrides(&mut body, ctx);
         gemini_chat::without_partial_arguments(&mut body);
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -2238,11 +2241,24 @@ fn apply_body_overrides<'a>(
     body: &mut serde_json::Value,
     ctx: &'a BridgeContext,
 ) -> Option<&'a str> {
+    apply_body_overrides_with(body, ctx, apply_param_constraints)
+}
+
+/// [`apply_body_overrides`] for a Gemini `generateContent` body.
+fn apply_gemini_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
+    apply_body_overrides_with(body, ctx, apply_gemini_param_constraints);
+}
+
+fn apply_body_overrides_with<'a>(
+    body: &mut serde_json::Value,
+    ctx: &'a BridgeContext,
+    constrain: fn(&mut serde_json::Value, &aisix_core::ParamConstraints),
+) -> Option<&'a str> {
     let mut messages_field = Some("messages");
     if let Some(r) = ctx.provider_key.request.as_ref() {
         messages_field = apply_param_renames_tracking(body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
-            apply_param_constraints(body, constraints);
+            constrain(body, constraints);
         }
         apply_default_body_fields(body, &r.default_body_fields);
     }
@@ -5617,6 +5633,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
         assert_eq!(resp.object, "list");
@@ -5687,6 +5704,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
@@ -5727,10 +5745,26 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: Some(256),
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         bridge.embed(&req, &ctx).await.expect("embed dispatch");
         let received = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
-        assert_eq!(body["parameters"]["outputDimensionality"], 256);
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256})
+        );
+
+        let whole = EmbeddingRequest {
+            reject_truncation: true,
+            ..req
+        };
+        bridge.embed(&whole, &ctx).await.expect("embed dispatch");
+        let received = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256, "autoTruncate": false})
+        );
     }
 }

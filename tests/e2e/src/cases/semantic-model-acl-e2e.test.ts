@@ -327,6 +327,15 @@ describe("semantic router model ACL", () => {
     expect([decisions.length, chatModels.length]).toEqual(before);
   });
 
+  test("lists a router only for a key that may use one of its routes", async () => {
+    const listed = async (key: string) =>
+      ((await new ProxyClient(app.proxyUrl, key).listModels()).body as { data: { id: string }[] }).data.map((m) => m.id);
+    expect(await listed(CODE_KEY)).toContain(JEV);
+    const withoutRoute = await listed(EMPTY_KEY);
+    expect(withoutRoute).toContain(DEFAULT);
+    expect(withoutRoute).not.toContain(JEV);
+  });
+
   test("refuses an empty candidate pool before charging or enforcing the key's shared RPM", async () => {
     await awaitWindowHeadroom(10);
     for (const [path, body, type] of QUOTA_REQUESTS) {
@@ -439,7 +448,7 @@ describe("semantic router model ACL", () => {
     await waitConfigPropagation(async () => {
       const r = await probe.listModels();
       const listed = JSON.stringify(r.body);
-      return r.status === 200 && listed.includes(JEV)
+      return r.status === 200 && listed.includes(JEV) === (targetIds.length > 0)
         && listed.includes(PREMIUM) === targetIds.includes(ids[PREMIUM])
         && listed.includes(CODE) === targetIds.includes(ids[CODE]);
     });
