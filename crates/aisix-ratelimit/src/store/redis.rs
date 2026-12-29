@@ -775,7 +775,9 @@ impl RedisStore {
         }
     }
 
-    /// Mark Redis healthy again after a successful op (re-arms the warn).
+    /// Mark Redis healthy again after a successful acquire (re-arms the
+    /// warn). Only an acquire says so: a Redis out of memory refuses those
+    /// while the calls that free or read a bucket still go through.
     fn mark_ok(&self) {
         self.degraded_logged.store(false, Ordering::Relaxed);
     }
@@ -1080,7 +1082,6 @@ impl RateStore for RedisStore {
             .await;
         match res {
             Ok(_) => {
-                self.mark_ok();
                 // Symmetric with `release`, and for the same reason: a
                 // reservation whose `acquire` fell back to the local
                 // store still holds a local concurrency slot, and this
@@ -1153,7 +1154,7 @@ impl RateStore for RedisStore {
             }
         };
         match invocation.invoke_async::<i64>(&mut conn).await {
-            Ok(_) => self.mark_ok(),
+            Ok(_) => {}
             Err(e) => {
                 self.note_failure("refund", &e);
                 if may_hold_remote_slot {
@@ -1265,7 +1266,6 @@ impl RateStore for RedisStore {
             .await;
         match res {
             Ok(1) => {
-                self.mark_ok();
                 if matches!(ownership, LeaseOwnership::Unknown) {
                     self.lease_members.insert(
                         (key.to_string(), member.to_string()),
@@ -1276,9 +1276,8 @@ impl RateStore for RedisStore {
             }
             Ok(0) => {
                 // Redis did answer: the member itself is gone. This is not a
-                // backend outage, so clear any prior degradation marker while
-                // returning the definitive loss to the stream hold.
-                self.mark_ok();
+                // backend outage, so return the definitive loss to the stream
+                // hold.
                 if matches!(ownership, LeaseOwnership::ConfirmedRedis) {
                     StreamLeaseRefresh::Missing
                 } else {
@@ -1316,19 +1315,16 @@ impl RateStore for RedisStore {
             .invoke_async(&mut conn)
             .await;
         match reply {
-            Ok(v) => {
-                self.mark_ok();
-                Some(RateLimitStatus {
-                    rpm_limit: limits.rpm,
-                    rpm_used: v.first().copied().unwrap_or(0).max(0) as u64,
-                    rpm_reset_secs: v.get(3).copied().unwrap_or(0).max(0) as u64,
-                    tpm_limit: limits.tpm,
-                    tpm_used: v.get(1).copied().unwrap_or(0).max(0) as u64,
-                    tpm_reset_secs: v.get(4).copied().unwrap_or(0).max(0) as u64,
-                    concurrency_limit: limits.concurrency,
-                    in_flight: v.get(2).copied().unwrap_or(0).max(0) as u32,
-                })
-            }
+            Ok(v) => Some(RateLimitStatus {
+                rpm_limit: limits.rpm,
+                rpm_used: v.first().copied().unwrap_or(0).max(0) as u64,
+                rpm_reset_secs: v.get(3).copied().unwrap_or(0).max(0) as u64,
+                tpm_limit: limits.tpm,
+                tpm_used: v.get(1).copied().unwrap_or(0).max(0) as u64,
+                tpm_reset_secs: v.get(4).copied().unwrap_or(0).max(0) as u64,
+                concurrency_limit: limits.concurrency,
+                in_flight: v.get(2).copied().unwrap_or(0).max(0) as u32,
+            }),
             Err(e) => {
                 self.note_failure("peek", &e);
                 self.local.peek(key, limits).await
