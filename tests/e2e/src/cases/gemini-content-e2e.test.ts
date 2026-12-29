@@ -12,6 +12,8 @@ const execution = (label: string) => [
   { code_execution_result: { outcome: "OUTCOME_OK", output: `Result: ${label}` } },
   { executable_code: { language: "PYTHON", code: `# ${label}` } },
   { codeExecutionResult: { outcome: "OUTCOME_OK", output: label } },
+  { toolCall: { toolType: "GOOGLE_SEARCH_WEB", args: { queries: [`query ${label}`] }, id: "s1" }, thoughtSignature: "c2ln" },
+  { toolResponse: { toolType: "GOOGLE_SEARCH_WEB", response: { snippet: `found ${label}` }, id: "s1" } },
 ];
 const native = { candidates: [{ content: { role: "model", parts: execution("June report") }, finishReason: "STOP" }] };
 const images = [
@@ -93,10 +95,8 @@ describe("Gemini generation content", () => {
 
   test.for(["native", "nativesse"])("masks ordered code and results in %s responses", async (alias, ctx) => {
     if (!app) return ctx.skip();
-    const [code, ...rest] = execution("[REPORT_REDACTED]");
-    expect(await parts(await post(alias))).toEqual([
-      { ...code, thoughtSignature: taggedThoughtSignature(code.thoughtSignature!, keyIds[alias]) }, ...rest,
-    ]);
+    expect(await parts(await post(alias))).toEqual(execution("[REPORT_REDACTED]").map((part) =>
+      part.thoughtSignature ? { ...part, thoughtSignature: taggedThoughtSignature(part.thoughtSignature, keyIds[alias]) } : part));
   });
 
   test("projects and rewrites native code and results on input", async ctx => {
@@ -107,6 +107,8 @@ describe("Gemini generation content", () => {
     const input = JSON.parse(moderation!.receivedRequests.at(-1)!.body).input;
     expect(input).toContain('print("June report")');
     expect(input).toContain("Result: June report");
+    expect(input).toContain("query June report");
+    expect(input).toContain("found June report");
   });
 
   test.for(["native", "chat"])("masks joined text in the %s outbound request", async (alias, ctx) => {
@@ -122,8 +124,6 @@ describe("Gemini generation content", () => {
     }
   });
 
-  test("constrains quoted temperatures without changing in-range values", async ctx => {
-    if (!app) return ctx.skip();
   test("sends inline audio and files to a Chat upstream in the parts Chat defines", async ctx => {
     if (!app) return ctx.skip();
     const inline = (mimeType: string) => ({ inlineData: { mimeType, data: "UklG" } });
@@ -139,6 +139,8 @@ describe("Gemini generation content", () => {
     ]);
   });
 
+  test("constrains quoted temperatures without changing in-range values", async ctx => {
+    if (!app) return ctx.skip();
     for (const [config, temperature, expected] of [
       ["generationConfig", "0.85", 0.5], ["generation_config", "0.25", "0.25"],
     ] as const) {

@@ -175,6 +175,9 @@ fn content(blocks: Vec<Value>) -> Value {
     }
 }
 
+/// What a server-side tool ran and what it returned: code execution, and the
+/// calls Google's other built-in tools make (`toolCall`) with their results
+/// (`toolResponse`), which a client echoes back.
 pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str)> {
     execution_slots(part).next()
 }
@@ -185,6 +188,10 @@ fn execution_slots(part: &Value) -> impl Iterator<Item = (&'static str, &'static
         ("executable_code", "code"),
         ("codeExecutionResult", "output"),
         ("code_execution_result", "output"),
+        ("toolCall", "args"),
+        ("tool_call", "args"),
+        ("toolResponse", "response"),
+        ("tool_response", "response"),
     ]
     .into_iter()
     .filter(|&(key, child)| part.get(key).and_then(|v| present(v, child)).is_some())
@@ -345,9 +352,10 @@ impl History<'_> {
                 }
             } else if execution_slot(part).is_some() {
                 for (key, child) in execution_slots(part).filter(|_| policy_view) {
-                    if let Some(text) = part[key][child].as_str() {
-                        execution_text.push('\n');
-                        execution_text.push_str(text);
+                    execution_text.push('\n');
+                    match &part[key][child] {
+                        Value::String(text) => execution_text.push_str(text),
+                        other => execution_text.push_str(&other.to_string()),
                     }
                 }
             } else if let Some(block) = media(part)? {
