@@ -6,6 +6,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -20,6 +21,9 @@ import { startMockOtlp, type CapturedSpan, type MockOtlp } from "../harness/otlp
 //   fallback that served — carries the GROUP's id, while `aisix.model_id`
 //   names that attempt's own target. Covered non-streamed and streamed.
 // - A direct-model request: both attributes carry the model's own id.
+// - Text a caller may write at any length (the name a wildcard entry matches,
+//   the stop sequences) reaches the upstream whole, and is cut on the span and
+//   in the access log.
 
 const CALLER = "sk-otlp-requested-model-id-caller";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -30,6 +34,7 @@ const SECONDARY = "rmid-secondary";
 const STREAM_GROUP = "rmid-stream-group";
 const STREAM_TARGET = "rmid-stream-target";
 const DIRECT = "rmid-direct";
+const WILDCARD = "rmid-wild/*";
 
 const KIND_SERVER = 2;
 
@@ -83,6 +88,7 @@ describe("OTLP spans carry the addressed model entry's id", () => {
   let etcdReachable = false;
   let app: SpawnedApp | undefined;
   let otlp: MockOtlp | undefined;
+  let wild: OpenAiUpstream | undefined;
   const upstreams: OpenAiUpstream[] = [];
   const ids: Record<string, string> = {};
 
@@ -100,7 +106,7 @@ describe("OTLP spans carry the addressed model entry's id", () => {
     upstreams.push(failing, ok, streaming);
     otlp = await startMockOtlp();
 
-    app = await spawnApp();
+    app = await spawnApp({ logLevel: "info" });
     const seed = new SeedClient(etcd, app.etcdPrefix);
     await seed.createObservabilityExporter({
       name: "rmid-otlp",
@@ -109,7 +115,7 @@ describe("OTLP spans carry the addressed model entry's id", () => {
       endpoint: otlp.url,
     });
 
-    const direct = async (name: string, upstream: OpenAiUpstream) => {
+    const direct = async (name: string, upstream: OpenAiUpstream, model_name = "gpt-4o-mini") => {
       const pk = await seed.createProviderKey({
         display_name: `${name}-pk`,
         provider: "openai",
@@ -119,7 +125,7 @@ describe("OTLP spans carry the addressed model entry's id", () => {
       const model = await seed.createModel({
         display_name: name,
         provider: "openai",
-        model_name: "gpt-4o-mini",
+        model_name,
         provider_key_id: pk.id,
         cooldown: { enabled: false },
       });
@@ -129,6 +135,9 @@ describe("OTLP spans carry the addressed model entry's id", () => {
     await direct(SECONDARY, ok);
     await direct(STREAM_TARGET, streaming);
     await direct(DIRECT, ok);
+    wild = await startOpenAiUpstream({ nonStreamBody: OK_BODY });
+    upstreams.push(wild);
+    await direct(WILDCARD, wild, "*");
     const group = await seed.createModel({
       display_name: GROUP,
       routing: {
@@ -162,11 +171,11 @@ describe("OTLP spans carry the addressed model entry's id", () => {
     await Promise.all(upstreams.map((u) => u.close()));
   });
 
-  async function chat(model: string, stream = false): Promise<string> {
+  async function chat(model: string, stream = false, extra: object = {}): Promise<string> {
     const res = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, stream, messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model, stream, messages: [{ role: "user", content: "hi" }], ...extra }),
     });
     const text = await res.text();
     expect(res.status, text).toBe(200);
@@ -207,5 +216,30 @@ describe("OTLP spans carry the addressed model entry's id", () => {
 
     expect(span.attributes["aisix.model_id"]).toBe(ids[DIRECT]);
     expect(span.attributes["aisix.requested_model_id"]).toBe(ids[DIRECT]);
+  });
+
+  test("a long model name and stop list are sent whole and recorded short", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const suffix = "x".repeat(2_000);
+    const model = `rmid-wild/${suffix}`;
+    const stop = Array.from({ length: 300 }, (_, i) => `stop-${i}`);
+    const requestId = await chat(model, false, { stop });
+
+    const sent = JSON.parse(wild!.receivedRequests.at(-1)!.body) as { model: string; stop: string[] };
+    expect(sent.model).toBe(suffix);
+    expect(sent.stop).toEqual(stop);
+
+    const [span] = await attemptSpans(otlp!, requestId, 1);
+    expect(span.attributes["aisix.requested_model"]).toBe(model.slice(0, 256));
+    expect(span.attributes["gen_ai.request.model"]).toBe(suffix.slice(0, 256));
+    expect(span.attributes["gen_ai.request.stop_sequences"]).toBe(stop.slice(0, 128).join(","));
+
+    const line = await waitForLogLine(
+      app,
+      (l) => l.includes("proxy request completed") && l.includes(`request_id="${requestId}"`),
+      "the request's access-log line",
+    );
+    expect(line).toContain(`requested_model="${model.slice(0, 256)}"`);
+    expect(line).toContain(`upstream_model="${suffix.slice(0, 256)}"`);
   });
 });

@@ -30,6 +30,7 @@ pub enum A2aError {
 pub struct A2aErrorDetail {
     message: String,
     diagnostic: Option<String>,
+    never_connected: bool,
 }
 
 impl A2aErrorDetail {
@@ -37,7 +38,13 @@ impl A2aErrorDetail {
         Self {
             message,
             diagnostic: Some(diagnostic),
+            never_connected: false,
         }
+    }
+
+    pub(crate) fn never_connected(mut self, never_connected: bool) -> Self {
+        self.never_connected = never_connected;
+        self
     }
 }
 
@@ -46,6 +53,7 @@ impl From<String> for A2aErrorDetail {
         Self {
             message,
             diagnostic: None,
+            never_connected: false,
         }
     }
 }
@@ -68,6 +76,11 @@ impl A2aError {
             Self::Connect(detail) | Self::Request(detail) => detail.message.as_str().into(),
             Self::UpstreamStatus(_) => self.to_string().into(),
         }
+    }
+
+    /// No connection to the agent was made, so it received nothing.
+    pub fn never_connected(&self) -> bool {
+        matches!(self, Self::Connect(detail) if detail.never_connected)
     }
 
     pub fn diagnostic_message(&self) -> std::borrow::Cow<'_, str> {

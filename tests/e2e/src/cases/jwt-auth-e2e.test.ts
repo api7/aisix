@@ -10,6 +10,7 @@ import {
   startMockIdp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   type MockIdp,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -344,6 +345,12 @@ describe("jwt auth e2e: OIDC trust providers + jwt_subject key binding", () => {
     const res = await chat(app!, idp!.sign(validClaims({ sub: "agent-disabled" })));
     expect(res.status).toBe(401);
     expect(await errorCode(res)).toBe("api_key_disabled");
+    const line = await waitForLogLine(
+      app!,
+      (l) => l.includes("rejected inbound JWT") && l.includes("key_disabled"),
+      "the denial's log line",
+    );
+    expect(line).toContain("agent-disabled");
   });
 
   test("discovery-resolved provider authenticates (no jwks_uri configured)", async (ctx) => {

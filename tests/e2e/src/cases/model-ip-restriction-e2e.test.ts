@@ -118,7 +118,7 @@ describe("model IP restriction e2e (#557): allowed_cidrs gate before upstream", 
       provider: "openai",
       model_name: "gpt-4o-mini",
       provider_key_id: pk.id,
-      allowed_cidrs: ["10.0.0.0/8"],
+      allowed_cidrs: ["10.0.0.0/8", "172.16.5.5"],
     });
     // Open model: no restriction, same upstream.
     await seed.createModel({
@@ -206,6 +206,14 @@ describe("model IP restriction e2e (#557): allowed_cidrs gate before upstream", 
       const allowed = await chat(app, RESTRICTED_MODEL, "10.255.255.254");
       expect(allowed.status).toBe(200);
       await allowed.text();
+
+      // An address without a prefix length is that one address.
+      const single = await chat(app, RESTRICTED_MODEL, "172.16.5.5");
+      expect(single.status).toBe(200);
+      await single.text();
+      const neighbour = await chat(app, RESTRICTED_MODEL, "172.16.5.6");
+      expect(neighbour.status).toBe(403);
+      await neighbour.text();
 
       const upstreamHitsBeforeBlock = upstream.receivedRequests.length;
 

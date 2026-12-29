@@ -346,12 +346,22 @@ upstream:
 # (the default) never closes an idle client connection, leaving that to
 # the peer — set it only when a node in front pools connections for a
 # known, shorter time, and keep it above that value. A new connection
-# that sends nothing within 60 seconds (or within `idle_timeout_secs` when
-# set and shorter), or stalls its TLS handshake for 60 seconds, is closed
-# regardless.
+# that has not sent a complete first request head within 60 seconds (or
+# within `idle_timeout_secs` when set and shorter), or stalls its TLS
+# handshake for 60 seconds, is closed regardless, and so is an HTTP/2
+# connection whose client stops answering PINGs.
 downstream:
   idle_timeout_secs: 0
   # sse_keepalive_interval_secs: 15
+  # Answer 408 when an upload delivers nothing for this long. A slow upload
+  # that keeps moving is never cut; raise it if clients pause mid-upload for
+  # longer than this. 0 disables it.
+  # request_body_stall_timeout_secs: 60
+  # Close a connection (HTTP/2: a stream) whose client takes none of the
+  # response data waiting for it for this long. A silent upstream does not
+  # count; raise it if clients pause reading for longer than this. 0
+  # disables it.
+  # write_stall_timeout_secs: 300
 
 # Between SIGTERM and exit the gateway keeps accepting for at least
 # `min_drain_secs` while /readyz already reports 503, so the load balancer

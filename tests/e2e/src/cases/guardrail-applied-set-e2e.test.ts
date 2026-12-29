@@ -363,8 +363,6 @@ describe("applied_guardrails on every guardrail-governed surface", () => {
       metadata: { note: FORBIDDEN },
     });
     expect(status).toBe(422);
-    // The refusal row carries no model — the jobs surface fails before it
-    // attributes one — so it is found by its operation instead.
     const log = await rowWhere(
       "batches refusal row",
       (l) => l.get("operation") === "batches" && l.get("status_code") === "422",
@@ -406,7 +404,11 @@ describe("applied_guardrails on every guardrail-governed surface", () => {
       completion_window: "24h",
     });
     expect(status).toBe(200);
-    const log = await rowWhere("batches row", (l) => l.get("requested_model") === "gas-batches");
+    // The refusal above names the same model.
+    const log = await rowWhere(
+      "batches row",
+      (l) => l.get("requested_model") === "gas-batches" && l.get("guardrail_blocked") !== "true",
+    );
     expect(log.get("status_code")).toBe("200");
     expectApplied(log, "/v1/batches");
   });

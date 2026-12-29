@@ -77,7 +77,7 @@ pub use mcp_server::{
     McpTokenExchangeProfile, McpTransport,
 };
 pub use model::{
-    Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort,
+    parse_ip_range, Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort,
     MidConversationSystem, Model, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
 };
 pub use model_ref::resolve_model_ref;

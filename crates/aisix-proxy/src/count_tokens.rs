@@ -789,6 +789,7 @@ async fn dispatch(
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         crate::dispatch::prepare_target_model(&state.hub, snapshot, &target.model).await;
         let pk_id = target.model.provider_key_id.clone().unwrap_or_default();
+        crate::attribution::note_target(&target.model, &pk_id);
         // The routing target's name on the attempt record; empty for a
         // direct model, whose `model_id` already identifies it.
         let target_model = if is_routing_request {
