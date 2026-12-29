@@ -554,11 +554,12 @@ impl<K: Ord + Clone> WindowHold<K> {
         self.observes_segments(i) && !self.members[i].guardrail.moderates_segments()
     }
 
-    /// The text member `i` judged before and reads again as context: a match
-    /// within it is counted already.
-    fn context(&self, i: usize) -> Vec<String> {
+    /// The text member `i` judged before and reads again as context, of the
+    /// channels `read` names: a match within it is counted already.
+    fn context(&self, i: usize, read: impl Fn(&K, &Channel) -> bool) -> Vec<String> {
         let m = &self.members[i];
         (self.channels.iter())
+            .filter(|(k, c)| read(k, c))
             .filter_map(|(k, c)| {
                 let (from, vouched) = (*m.from.get(k)?, *m.vouched.get(k)?);
                 (from < vouched).then(|| c.text[from - c.base..vouched - c.base].to_owned())
@@ -735,9 +736,13 @@ impl<K: Ord + Clone> WindowHold<K> {
             .collect()
     }
 
-    /// Whether text of channel `k` has gone out that member `i` has not judged.
+    /// Whether text of channel `k` has gone out that member `i` has not
+    /// judged, or a local kind has judged only without the held text after it.
     fn is_unread(&self, i: usize, k: &K, c: &Channel) -> bool {
-        c.released > self.members[i].vouched.get(k).copied().unwrap_or(0)
+        let m = &self.members[i];
+        let at = |points: &BTreeMap<K, usize>| points.get(k).copied().unwrap_or(0);
+        c.released > at(&m.vouched)
+            || !m.guardrail.moderates_segments() && c.end() > c.released && c.released > at(&m.from)
     }
 
     /// Whether something has gone out that member `i` has not read.
@@ -784,7 +789,7 @@ impl<K: Ord + Clone> WindowHold<K> {
         let (v, mut h) = check_local_texts(m.guardrail.as_ref(), texts);
         uncount(
             &mut h,
-            &check_local_texts(m.guardrail.as_ref(), self.context(i)).1,
+            &check_local_texts(m.guardrail.as_ref(), self.context(i, |_, _| true)).1,
         );
         hits.append(&mut h);
         let ends = self.ends();
@@ -822,7 +827,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                 let (v, mut h) = check_local_texts(guardrail.as_ref(), texts);
                 // The relay's segment pass counts the text still held.
                 uncount(&mut h, &check_local_texts(guardrail.as_ref(), held).1);
-                let context = self.context(i);
+                let context = self.context(i, |k, c| self.is_unread(i, k, c));
                 uncount(&mut h, &check_local_texts(guardrail.as_ref(), context).1);
                 hits.append(&mut h);
                 verdict = v;
@@ -1700,6 +1705,86 @@ mod tests {
                     !hits.is_empty(),
                     "{size}: missed at {at}/{tail}, {sent} bytes sent"
                 );
+            }
+        }
+    }
+
+    /// Nor does a wider window beside the enforcing one hide a match, or a
+    /// value in one channel take another's off the count.
+    #[tokio::test]
+    async fn a_monitored_match_is_reported_beside_other_windows_and_channels() {
+        let pii = |name: &str, size: usize, overlap: usize| {
+            serde_json::json!({"name": name, "kind": "pii", "hook_point": "output",
+                "detectors": [{"type": "us_ssn", "action": "block"}],
+                "stream_processing_mode": "window",
+                "window_size": size, "window_overlap_size": overlap})
+        };
+        let chain = |rows: [serde_json::Value; 3]| -> Arc<dyn Guardrail> {
+            let table = aisix_core::ResourceTable::new();
+            for (i, row) in rows.into_iter().enumerate() {
+                let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
+                table.insert(aisix_core::ResourceEntry::new(format!("g{i}"), row, 1));
+            }
+            Arc::new(aisix_guardrails::build_chain_from_snapshot(
+                &table,
+                None,
+                &aisix_guardrails::GuardrailEmbedderSlot::none(),
+            ))
+        };
+        let words = chain([
+            pii("narrow", 100, 48),
+            pii("wide", 240, 64),
+            serde_json::json!({"name": "monitored", "kind": "keyword", "hook_point": "output",
+                "enforcement_mode": "monitor",
+                "patterns": [{"kind": "literal", "value": "project falcon"}]}),
+        ]);
+        let emails = chain([
+            pii("narrow", 256, 64),
+            pii("same", 256, 64),
+            serde_json::json!({"name": "monitored", "kind": "pii", "hook_point": "output",
+                "enforcement_mode": "monitor",
+                "detectors": [{"type": "email", "action": "mask"}]}),
+        ]);
+        let text = |at, value, tail| format!("{}{value} {}", "a ".repeat(at), "b ".repeat(tail));
+        let word = (0..250).flat_map(|at| {
+            (0..100)
+                .step_by(7)
+                .map(move |tail| vec![text(at, "project falcon", tail)])
+        });
+        let email = (0..150).flat_map(|at| {
+            let text = move |at, tail| text(at, "ann@example.com", tail);
+            (0..30).map(move |tail| vec![text(at, 3 * tail), text(150, 5 * tail)])
+        });
+        let cases = word.map(|t| (&words, t)).chain(email.map(|t| (&emails, t)));
+        for (chain, texts) in cases {
+            let mut w = hold(Arc::clone(chain));
+            let mut hits = Vec::new();
+            let mut sent = vec![0; texts.len()];
+            for (channel, text) in texts.iter().enumerate() {
+                for part in text.as_bytes().chunks(4) {
+                    w.push(channel as u32, std::str::from_utf8(part).unwrap());
+                    if w.due() {
+                        if let Some((_, h)) = w.scan_due("", 0, synth).await {
+                            hits.extend(h);
+                        }
+                        for (k, out) in w.release(|l| l.clone()).0 {
+                            sent[k as usize] += out.bytes;
+                        }
+                    }
+                }
+            }
+            if let Some((_, h)) = w.scan_rest("", synth).await {
+                hits.extend(h);
+            }
+            let held = texts
+                .iter()
+                .zip(&sent)
+                .map(|(t, sent)| t[*sent..].to_owned());
+            hits.extend(check_local_texts(chain.as_ref(), held.collect()).1);
+            assert!(!hits.is_empty(), "missed, {sent:?} bytes sent: {texts:?}");
+            if texts.len() == 2 {
+                let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
+                assert_eq!(counted, 2, "{sent:?} bytes sent: {texts:?}");
             }
         }
     }

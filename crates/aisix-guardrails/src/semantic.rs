@@ -399,8 +399,11 @@ impl SemanticGuardrail {
         };
         let gave_up = gave_up(&answers);
         for (piece, answer) in rest.iter().zip(answers) {
-            match answer {
-                Ok(vector) => out.vectors.push((vector, piece.chars().count())),
+            let failed = match answer {
+                Ok(vector) => {
+                    out.vectors.push((vector, piece.chars().count()));
+                    None
+                }
                 Err(failure)
                     if failure.failure == EmbedFailure::TooLarge
                         && !gave_up
@@ -409,15 +412,14 @@ impl SemanticGuardrail {
                 {
                     let more = Box::pin(self.embed_in_pieces(piece, failure, open)).await;
                     out.vectors.extend(more.vectors);
-                    // A failure other calls would get too is the one to act on.
-                    if let Some(failure) = more.failed {
-                        if out.failed.is_none() || failure.failure != EmbedFailure::TooLarge {
-                            out.failed = Some(failure);
-                        }
-                    }
+                    more.failed
                 }
-                Err(failure) => {
-                    out.failed.get_or_insert(failure);
+                Err(failure) => Some(failure),
+            };
+            // A failure other calls would get too is the one to act on.
+            if let Some(failure) = failed {
+                if out.failed.is_none() || failure.failure != EmbedFailure::TooLarge {
+                    out.failed = Some(failure);
                 }
             }
         }
@@ -705,8 +707,8 @@ mod tests {
         wrong_length: bool,
         /// Longest text it takes, in characters; none when 0.
         max_chars: usize,
-        /// A text it answers with a failure of its own.
-        fails_on: Option<(&'static str, EmbedFailure)>,
+        /// Texts it answers with a failure of their own.
+        fails_on: Vec<(&'static str, EmbedFailure)>,
         call_count: AtomicUsize,
     }
 
@@ -772,13 +774,15 @@ mod tests {
             }
             let mut out: Vec<Result<Vec<f32>, EmbedError>> = texts
                 .iter()
-                .map(|t| match self.fails_on {
-                    Some((marker, failure)) if t.contains(marker) => Err(failure.into()),
-                    _ if self.max_chars > 0 && t.chars().count() > self.max_chars => {
-                        Err(EmbedFailure::TooLarge.into())
-                    }
-                    _ => Ok(vector_for(t)),
-                })
+                .map(
+                    |t| match self.fails_on.iter().find(|(marker, _)| t.contains(marker)) {
+                        Some((_, failure)) => Err((*failure).into()),
+                        _ if self.max_chars > 0 && t.chars().count() > self.max_chars => {
+                            Err(EmbedFailure::TooLarge.into())
+                        }
+                        _ => Ok(vector_for(t)),
+                    },
+                )
                 .collect();
             if self.wrong_length {
                 out.pop();
@@ -1245,7 +1249,7 @@ mod tests {
         let stub = || {
             Arc::new(StubEmbedder {
                 max_chars: 40,
-                fails_on: Some(("~", EmbedFailure::TooLarge)),
+                fails_on: vec![("~", EmbedFailure::TooLarge), ("#", EmbedFailure::Timeout)],
                 ..Default::default()
             })
         };
@@ -1254,6 +1258,16 @@ mod tests {
         let g = build_with(deny, GuardrailHookPoint::Input, true, stub());
         let v = g.check_input(&req(&[("user", &text)])).await;
         assert!(v.is_block() && v.unavailable_tag().is_none(), "{v:?}");
+
+        // A failure other calls would get too gives the verdict.
+        let text = format!("weather {} sun {}", "~".repeat(75), "#".repeat(75));
+        let v = g.check_input(&req(&[("user", &text)])).await;
+        assert_eq!(
+            v,
+            GuardrailVerdict::Bypass {
+                reason: EmbedFailure::Timeout.as_str().into()
+            }
+        );
 
         let allow = cfg(&[], &["refund policy questions"]);
         let g = build_with(allow, GuardrailHookPoint::Input, false, stub());
@@ -1306,7 +1320,7 @@ mod tests {
                     GuardrailHookPoint::Input,
                     fail_open,
                     Arc::new(StubEmbedder {
-                        fails_on: Some(("x", failure)),
+                        fails_on: vec![("x", failure)],
                         ..Default::default()
                     }),
                 );
