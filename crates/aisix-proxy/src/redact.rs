@@ -4404,6 +4404,11 @@ mod tests {
                 r#"{"content":"ask [EMAIL_REDACTED] now"}"#,
             ),
             (r#"{"content":"ask no one"#, r#"{"content":"ask no one"#),
+            // Broken rather than cut short, so delivered as written.
+            (
+                r#"{"content":"hi \ub@x.com"#,
+                r#"{"content":"hi \[EMAIL_REDACTED]"#,
+            ),
             (
                 r#"{"content":"hi","to":"a@x.com"#,
                 r#"{"content":"hi","to":"[EMAIL_REDACTED]"#,
@@ -5509,6 +5514,37 @@ mod tests {
             !counts.keys().any(|k| k.starts_with("__")),
             "the applier's plumbing marker must never leak into telemetry counts",
         );
+    }
+
+    /// A cut freeform input is offered decoded and as written, rewritten or
+    /// not, so the call after it gets its own mask.
+    #[tokio::test]
+    async fn moderate_body_keeps_its_place_past_a_cut_wrapped_input() {
+        let chain = seg_chain(StubSegments::masker());
+        let mut calls = json!([
+            {"function": {"arguments": r#"{"content":"one"#, WRAPPED_INPUT: true}},
+            {"function": {"arguments": r#"{"content":"two"}"#, WRAPPED_INPUT: true}},
+        ]);
+        moderate_body(
+            &chain,
+            Direction::Output,
+            None,
+            GuardrailVerdict::Allow,
+            &mut RedactionCounts::new(),
+            &mut Vec::new(),
+            |g| {
+                let mut counts = RedactionCounts::new();
+                redact_tool_call_arguments(g, Direction::Output, &mut calls, &mut counts);
+                counts
+            },
+        )
+        .await;
+        let input = |i: usize| {
+            let arguments = calls[i]["function"]["arguments"].as_str().unwrap();
+            crate::responses_bridge::wrapped_custom_tool_input(arguments).unwrap()
+        };
+        assert_eq!(input(0), "<M0:ONE>");
+        assert!(input(1).ends_with(":TWO>"), "{}", input(1));
     }
 
     /// A choice that loses its `raw_output` to a mask leaves the texts after
