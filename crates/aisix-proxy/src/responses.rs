@@ -4432,8 +4432,9 @@ pub(crate) struct VerbatimWindow {
     quiet_chain: aisix_guardrails::GuardrailChain,
     upstream_model: String,
     /// The Response object of the last `response.created` /
-    /// `response.in_progress` that went out.
-    snapshot: Option<Value>,
+    /// `response.in_progress` that went out, as JSON text: it is held to the
+    /// end of the stream and repeats the request's tools.
+    snapshot: Option<String>,
     /// The `sequence_number` after the last one that went out.
     next_seq: u64,
 }
@@ -4481,7 +4482,7 @@ impl VerbatimWindow {
                 v.get("type").and_then(Value::as_str),
                 Some("response.created" | "response.in_progress")
             ) {
-                self.snapshot = v.get("response").cloned();
+                self.snapshot = v.get("response").map(Value::to_string);
             }
             if let Some(c) = capture.as_deref_mut() {
                 c.observe(&v);
@@ -4694,7 +4695,7 @@ impl VerbatimWindow {
             .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
         guard.count_ahead().await;
         refusal_frames(
-            self.snapshot.as_ref(),
+            self.snapshot.as_deref(),
             self.next_seq,
             guardrail_name,
             unavailable,
@@ -4706,8 +4707,9 @@ impl VerbatimWindow {
 /// client such as Codex takes the end for a dropped connection and sends the
 /// request again.
 pub(crate) fn refusal_frames(
-    // The Response object the stream opened with, if one was seen.
-    snapshot: Option<&Value>,
+    // The JSON text of the Response object the stream opened with, if one was
+    // seen.
+    snapshot: Option<&str>,
     next_seq: u64,
     guardrail_name: Option<&str>,
     unavailable: Option<&str>,
@@ -4716,7 +4718,7 @@ pub(crate) fn refusal_frames(
     let mut frames =
         crate::responses_bridge::responses_error_frame(next_seq, "content_filter", &message);
     let mut response = snapshot
-        .cloned()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .unwrap_or_else(|| serde_json::json!({"object": "response"}));
     if let Some(obj) = response.as_object_mut() {
         obj.insert("status".into(), "failed".into());
