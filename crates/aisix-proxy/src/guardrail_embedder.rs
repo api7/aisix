@@ -124,6 +124,13 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
             });
         }
 
+        // The texts go to the call; only the ones to cache are kept here.
+        let miss_count = misses.len();
+        let to_cache = if cacheable {
+            misses.clone()
+        } else {
+            Vec::new()
+        };
         let fetched = crate::semantic::embed_texts(
             &self.hub,
             &snapshot,
@@ -131,25 +138,23 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
             Some(timeout),
             "guardrail-semantic",
             aisix_obs::InternalCallPurpose::GuardrailEmbedding,
-            &misses,
+            misses,
         )
         .await
         .map_err(|e| EmbedError {
             model: Some(entry.value.display_name.clone()),
             ..classify(e)
         })?;
-        if fetched.len() != misses.len() {
+        if fetched.len() != miss_count {
             return Err(EmbedError {
                 model: Some(entry.value.display_name.clone()),
                 ..EmbedFailure::Upstream.into()
             });
         }
 
-        if cacheable {
-            for (text, vector) in misses.iter().zip(fetched.iter()) {
-                self.cache
-                    .insert(&entry.id, dimensions, text, Arc::new(vector.clone()));
-            }
+        for (text, vector) in to_cache.iter().zip(fetched.iter()) {
+            self.cache
+                .insert(&entry.id, dimensions, text, Arc::new(vector.clone()));
         }
 
         // Re-interleave: `fetched` is in `misses` order, which is the
