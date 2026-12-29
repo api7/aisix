@@ -216,7 +216,7 @@ pub async fn embeddings(
     crate::span_facts::note_request(
         &client,
         Some(aisix_obs::GenAiRequestParams {
-            encoding_formats: body.encoding_format.iter().cloned().collect(),
+            encoding_formats: aisix_obs::genai::span_strings(body.encoding_format.as_deref()),
             embedding_dimensions: body.dimensions.map(i64::from),
             ..Default::default()
         }),
@@ -753,19 +753,16 @@ async fn dispatch(
             let provider_label = provider.clone();
             let upstream_total_tokens = embed_resp.usage.upstream_total_tokens;
             // Content capture (#700): the full response JSON, vectors
-            // included (LiteLLM parity); CapturedContent::new truncates to
-            // the cap.
-            let captured_prompt = content_cap.map(|_| captured_embeddings_prompt(&req));
-            let captured_content = match (&captured_prompt, content_cap) {
-                (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                    prompt,
-                    &serde_json::to_string(&embed_resp).unwrap_or_default(),
-                    cap as usize,
-                )),
-                _ => None,
-            };
+            // included (LiteLLM parity), read off the body the client gets;
+            // CapturedContent::new truncates to the cap.
+            let body = serde_json::to_string(&embed_resp).unwrap_or_default();
+            drop(embed_resp);
+            let captured_content = content_cap.map(|cap| {
+                CapturedContent::new(&captured_embeddings_prompt(&req), &body, cap as usize)
+            });
+            let json = axum::http::HeaderValue::from_static("application/json");
             Ok(EmbedDispatchSuccess {
-                response: Json(embed_resp).into_response(),
+                response: ([(axum::http::header::CONTENT_TYPE, json)], body).into_response(),
                 provider: provider_label,
                 model_id: target.id.clone(),
                 provider_key_id: pk_id.clone(),

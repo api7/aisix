@@ -588,6 +588,7 @@ pub(crate) async fn realtime(
                 // auth extractor; do the same here so the session clone
                 // and the error emits below attribute the JWT identity.
                 client.jwt = auth.jwt.clone();
+                client.caller = auth.caller();
                 prepare(&state, &snapshot, &params, &headers, &client, auth.clone())
                     .await
                     .map(|prep| (ws, prep))
@@ -1700,7 +1701,11 @@ async fn run_session(
             ..Default::default()
         },
         close_status,
-        error_source,
+        if idle_after_open {
+            ErrorSource::Aisix
+        } else {
+            error_source
+        },
         elapsed,
     );
     let mut event = UsageEvent {

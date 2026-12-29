@@ -521,6 +521,10 @@ async fn dispatch(
     }
 
     let is_tool_call = peek.as_ref().and_then(|p| p.method.as_deref()) == Some("tools/call");
+    // Only a tool call files usage, so one abandoned midway files none either.
+    if !is_tool_call {
+        crate::attribution::note_unmetered_route();
+    }
     // Recorded from the SAME parse the gates below use, and BEFORE the first
     // of them: one `/mcp` POST carries every operation, so a request the
     // protocol-version gate rejects needs the method on its line just as much

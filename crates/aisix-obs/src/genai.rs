@@ -274,13 +274,26 @@ fn int(v: Option<&Value>) -> Option<i64> {
     v.and_then(Value::as_i64)
 }
 
+/// Most entries of a caller's string list a span carries.
+const MAX_LIST_ENTRIES: usize = 128;
+
+/// Longest entry of a caller's string list a span carries.
+const MAX_LIST_ENTRY_BYTES: usize = 256;
+
+/// A list the caller sent, bounded to what a span carries: the caller chooses
+/// how many entries there are and how long each is.
+pub fn span_strings<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    values
+        .into_iter()
+        .take(MAX_LIST_ENTRIES)
+        .map(|value| capped(value, MAX_LIST_ENTRY_BYTES).to_string())
+        .collect()
+}
+
 fn strings(v: Option<&Value>) -> Vec<String> {
     match v {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|i| i.as_str().map(str::to_string))
-            .collect(),
+        Some(Value::String(s)) => span_strings([s.as_str()]),
+        Some(Value::Array(items)) => span_strings(items.iter().filter_map(Value::as_str)),
         _ => Vec::new(),
     }
 }
@@ -622,12 +635,12 @@ fn openai_tool_definitions<'a>(tools: impl IntoIterator<Item = &'a Value>) -> Ve
                 .get("name")
                 .or_else(|| t.get("name"))
                 .and_then(Value::as_str)?;
-            Some(tool_definition(
-                kind,
-                name,
-                def.get("description"),
-                def.get("parameters"),
-            ))
+            let mut tool =
+                tool_definition(kind, name, def.get("description"), def.get("parameters"));
+            if let Some(members) = def.get("tools").and_then(Value::as_array) {
+                tool["tools"] = Value::Array(openai_tool_definitions(members));
+            }
+            Some(tool)
         })
         .collect()
 }
@@ -657,6 +670,10 @@ fn chat_tool_call_part(call: &Value) -> Value {
 }
 
 fn openai_chat_input(body: &Map<String, Value>) -> Option<Converted> {
+    // The answer the caller predicts is content with no place among messages.
+    if body.get("prediction").is_some_and(|p| !p.is_null()) {
+        return None;
+    }
     let messages = body.get("messages")?.as_array()?;
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
@@ -671,11 +688,20 @@ fn openai_chat_input(body: &Map<String, Value>) -> Option<Converted> {
                 part["id"] = Value::String(id.to_string());
             }
             parts.push(part);
+        } else if role == "function" {
+            // The legacy form answers the call by name; it has no id.
+            parts.push(json!({
+                "type": "tool_call_response",
+                "response": m.get("content").cloned().unwrap_or(Value::Null),
+            }));
         } else {
             if let Some(reasoning) = m.get("reasoning_content").and_then(Value::as_str) {
                 parts.push(json!({"type": "reasoning", "content": reasoning}));
             }
             parts.extend(openai_content_parts(m.get("content"))?);
+            if let Some(refusal) = m.get("refusal").and_then(Value::as_str) {
+                parts.push(json!({"type": "refusal", "refusal": refusal}));
+            }
             if let Some(images @ Value::Array(_)) = m.get("images") {
                 parts.extend(openai_content_parts(Some(images))?);
             }
@@ -687,6 +713,13 @@ fn openai_chat_input(body: &Map<String, Value>) -> Option<Converted> {
             {
                 parts.push(chat_tool_call_part(call));
             }
+            if let Some(call) = m.get("function_call").filter(|call| call.is_object()) {
+                parts.push(json!({
+                    "type": "tool_call",
+                    "name": call_name(call),
+                    "arguments": arguments(call.get("arguments")),
+                }));
+            }
         }
         let mut message = json!({"role": role, "parts": parts});
         if let Some(name) = m.get("name").and_then(Value::as_str) {
@@ -696,7 +729,21 @@ fn openai_chat_input(body: &Map<String, Value>) -> Option<Converted> {
     }
     // Chat carries its system prompt inside the message list, which is
     // where the conventions want history-borne instructions recorded.
-    Some((out, None, openai_tools(body.get("tools"))))
+    let mut tools = openai_tools(body.get("tools"));
+    // The legacy declarations are bare function definitions.
+    if let Some(functions) = body.get("functions").and_then(Value::as_array) {
+        let declared = functions.iter().filter_map(|f| {
+            let name = f.get("name").and_then(Value::as_str)?;
+            Some(tool_definition(
+                "function",
+                name,
+                f.get("description"),
+                f.get("parameters"),
+            ))
+        });
+        tools.get_or_insert_default().extend(declared);
+    }
+    Some((out, None, tools))
 }
 
 fn anthropic_blocks(content: Option<&Value>) -> Option<Vec<Value>> {
@@ -814,6 +861,14 @@ fn tool_response_message(item: &Value, response: Option<&Value>) -> Value {
 }
 
 fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
+    // What a stored prompt is filled in with is content the messages lack.
+    if body
+        .get("prompt")
+        .and_then(|prompt| prompt.get("variables"))
+        .is_some_and(|variables| !variables.is_null())
+    {
+        return None;
+    }
     let messages = match body.get("input")? {
         Value::String(s) => vec![json!({"role": "user", "parts": [text_part(s)]})],
         Value::Array(items) => {
@@ -902,7 +957,25 @@ fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
                     // Tool declarations, not a turn: they are read into the
                     // tool definitions below.
                     Some("additional_tools") => {}
-                    // Reasoning items and server-side tool calls replayed
+                    // The caller's decision on a call the model asked to make.
+                    Some("mcp_approval_response") => {
+                        out.push(json!({"role": "user", "parts": [item.clone()]}));
+                    }
+                    // Readable text only, as an answer's reasoning is recorded:
+                    // `encrypted_content` is opaque.
+                    Some("reasoning") => {
+                        let text: Vec<&str> = ["summary", "content"]
+                            .into_iter()
+                            .filter_map(|key| item.get(key)?.as_array())
+                            .flatten()
+                            .filter_map(|part| part.get("text")?.as_str())
+                            .collect();
+                        out.push(json!({
+                            "role": "assistant",
+                            "parts": [{"type": "reasoning", "content": text.join("\n")}],
+                        }));
+                    }
+                    // Server-side tool calls replayed
                     // from an earlier turn are the model's own output: the
                     // item itself, as a generic part of an assistant turn.
                     Some(_) => out.push(json!({"role": "assistant", "parts": [item.clone()]})),
@@ -938,6 +1011,10 @@ fn responses_input(body: &Map<String, Value>) -> Option<Converted> {
 fn completions_input(body: &Map<String, Value>) -> Option<Converted> {
     // A prompt array is a batch of independent prompts, not one history.
     let prompt = body.get("prompt")?.as_str()?;
+    // The text after the cursor is as much of the request as the text before.
+    if body.get("suffix").is_some_and(|suffix| !suffix.is_null()) {
+        return None;
+    }
     Some((
         vec![json!({"role": "user", "parts": [text_part(prompt)]})],
         None,
@@ -1026,6 +1103,16 @@ mod tests {
             GenAiRequestParams::from_openai_chat(&obj(json!({"n": 1, "service_tier": "auto"})));
         assert_eq!(single.choice_count, None);
         assert_eq!(single.openai_service_tier, None);
+    }
+
+    #[test]
+    fn a_callers_string_list_is_bounded_in_entries_and_length() {
+        let mut stop = vec!["é".repeat(200)];
+        stop.extend((0..500).map(|i| format!("s{i}")));
+        let p = GenAiRequestParams::from_anthropic_messages(&obj(json!({"stop_sequences": stop})));
+        assert_eq!(p.stop_sequences.len(), 128);
+        assert_eq!(p.stop_sequences[0], "é".repeat(128));
+        assert_eq!(p.stop_sequences[1..], stop[1..128]);
     }
 
     #[test]
@@ -1247,6 +1334,100 @@ mod tests {
             c.tool_definitions.as_deref(),
             Some(r#"[{"type":"custom","name":"exec","description":"Run a command"}]"#)
         );
+    }
+
+    #[test]
+    fn chat_legacy_calls_and_refusals_are_exported() {
+        let body = json!({
+            "functions": [{"name": "f", "description": "d", "parameters": {"type": "object"}}],
+            "messages": [
+                {"role": "assistant", "content": null,
+                    "function_call": {"name": "f", "arguments": "{\"a\":1}"}},
+                {"role": "function", "name": "f", "content": "42"},
+                {"role": "assistant", "content": null, "refusal": "no"},
+            ]
+        });
+        let c = structured_content(PromptWire::OpenAiChat, &body.to_string(), "", None, "");
+        let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            input,
+            json!([
+                {"role": "assistant", "parts": [
+                    {"type": "tool_call", "name": "f", "arguments": {"a": 1}}]},
+                {"role": "function", "name": "f", "parts": [
+                    {"type": "tool_call_response", "response": "42"}]},
+                {"role": "assistant", "parts": [{"type": "refusal", "refusal": "no"}]},
+            ])
+        );
+        let tools: Value = serde_json::from_str(c.tool_definitions.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            tools,
+            json!([{"type": "function", "name": "f", "description": "d",
+                "parameters": {"type": "object"}}])
+        );
+    }
+
+    #[test]
+    fn responses_namespace_members_approvals_and_reasoning_are_exported() {
+        let approval = json!({"type": "mcp_approval_response", "approval_request_id": "a",
+            "approve": true});
+        let body = json!({
+            "tools": [{"type": "namespace", "name": "crm", "description": "CRM", "tools": [
+                {"type": "function", "name": "find", "parameters": {"type": "object"}}]}],
+            "input": [
+                {"type": "reasoning", "id": "rs", "encrypted_content": "ENC",
+                    "summary": [{"type": "summary_text", "text": "think"}]},
+                approval,
+            ],
+        });
+        let c = structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
+        let input: Value = serde_json::from_str(c.input_messages.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            input,
+            json!([
+                {"role": "assistant", "parts": [{"type": "reasoning", "content": "think"}]},
+                {"role": "user", "parts": [approval]},
+            ])
+        );
+        let tools: Value = serde_json::from_str(c.tool_definitions.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            tools,
+            json!([{"type": "namespace", "name": "crm", "description": "CRM", "tools": [
+                {"type": "function", "name": "find", "parameters": {"type": "object"}}]}])
+        );
+    }
+
+    /// Content the messages have no place for leaves the request as sent.
+    #[test]
+    fn content_outside_the_messages_is_not_dropped_silently() {
+        let user = json!([{"role": "user", "content": "hi"}]);
+        for (wire, mut body, key, value) in [
+            (
+                PromptWire::OpenAiCompletions,
+                json!({"prompt": "def f("}),
+                "suffix",
+                json!("return x"),
+            ),
+            (
+                PromptWire::OpenAiChat,
+                json!({"messages": user}),
+                "prediction",
+                json!({"type": "content", "content": "x"}),
+            ),
+            (
+                PromptWire::OpenAiResponses,
+                json!({"input": user}),
+                "prompt",
+                json!({"id": "pmpt_1", "variables": {"city": "Oslo"}}),
+            ),
+        ] {
+            let structured = |body: &Value| {
+                structured_content(wire, &body.to_string(), "", None, "").input_messages
+            };
+            assert!(structured(&body).is_some());
+            body[key] = value;
+            assert_eq!(structured(&body), None, "{key}");
+        }
     }
 
     /// One call or content part the converter cannot read is exported as far

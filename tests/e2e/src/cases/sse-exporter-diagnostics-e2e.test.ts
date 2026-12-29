@@ -478,8 +478,8 @@ describe("SSE exporter diagnostics", () => {
       expect(res.status).toBe(200);
       await res.text();
       const { summary } = fields(await slsRow(id));
-      expect(summary.upstream).toMatchObject({ status: 200, has_text: upstreamText, has_tool_call: tool });
-      expect(summary.downstream).toMatchObject({ status: 200, has_text: downstreamText, has_tool_call: tool });
+      expect(summary.upstream).toMatchObject({ status: 200, end: "eof", has_text: upstreamText, has_tool_call: tool });
+      expect(summary.downstream).toMatchObject({ status: 200, end: "eof", has_text: downstreamText, has_tool_call: tool });
       if (model === "responses-native") {
         const received = await spanRow(debug!, id, "sse-debug");
         expect(JSON.parse(String(received.sse_capture))).toMatchObject({ mode: "full" });

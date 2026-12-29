@@ -4,8 +4,11 @@ import {
   EtcdClient,
   SeedClient,
   spawnApp,
+  startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForSlsLog,
+  type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -19,10 +22,13 @@ import {
 
 const CALLER = "sk-msgout-gr-caller";
 const HASH = createHash("sha256").update(CALLER).digest("hex");
+const LOGSTORE = "msgout-gr";
 
 describe("/v1/messages output guardrail (#448)", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let anthropic: OpenAiUpstream | undefined;
+  let sls: MockSls | undefined;
   let seed: SeedClient | undefined;
   let etcdReachable = false;
 
@@ -30,9 +36,55 @@ describe("/v1/messages output guardrail (#448)", () => {
     const etcd = new EtcdClient();
     etcdReachable = await etcd.ping();
     if (!etcdReachable) return;
-    upstream = await startOpenAiUpstream();
-    app = await spawnApp();
+    sls = await startMockSls();
+    upstream = await startOpenAiUpstream({
+      nonStreamBody: {
+        id: "chatcmpl-msgout",
+        object: "chat.completion",
+        created: 1_700_000_000,
+        model: "gpt-4o-mini",
+        choices: [
+          { index: 0, message: { role: "assistant", content: "mock reply" }, finish_reason: "stop" },
+        ],
+        usage: { prompt_tokens: 21, completion_tokens: 9, total_tokens: 30 },
+      },
+    });
+    anthropic = await startOpenAiUpstream({
+      nonStreamBody: {
+        id: "msg_msgout",
+        type: "message",
+        role: "assistant",
+        model: "claude-haiku-4-5",
+        content: [{ type: "text", text: "mock reply" }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 21, output_tokens: 9 },
+      },
+    });
+    app = await spawnApp({
+      extraEnv: { SLS_CRED_MOCK_AK_ID: "mock-ak", SLS_CRED_MOCK_AK_SECRET: "mock-secret" },
+    });
     seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "msgout-gr-sls",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "aisix-e2e-obs",
+      logstore: LOGSTORE,
+      credential_ref: "mock",
+      content_mode: "full",
+    });
+    const nativePk = await seed.createProviderKey({
+      display_name: "msgout-gr-native-pk",
+      api_key: "sk-mock",
+      api_base: anthropic.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "msgout-gr-native",
+      provider: "anthropic",
+      model_name: "claude-haiku-4-5",
+      provider_key_id: nativePk.id,
+    });
     const pk = await seed.createProviderKey({
       display_name: "msgout-gr-pk",
       api_key: "sk-mock",
@@ -46,7 +98,7 @@ describe("/v1/messages output guardrail (#448)", () => {
       model_name: "gpt-4o-mini",
       provider_key_id: pk.id,
     });
-    await seed.createApiKey({ key_hash: HASH, allowed_models: ["msgout-gr"] });
+    await seed.createApiKey({ key_hash: HASH, allowed_models: ["msgout-gr", "msgout-gr-native"] });
     await seed.createGuardrail({
       name: "msgout-gr-output-keyword",
       enabled: true,
@@ -59,14 +111,16 @@ describe("/v1/messages output guardrail (#448)", () => {
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    await anthropic?.close();
+    await sls?.close();
   });
 
-  const messages = (content: string) =>
+  const messages = (content: string, model = "msgout-gr") =>
     fetch(`${app!.proxyUrl}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": CALLER },
       body: JSON.stringify({
-        model: "msgout-gr",
+        model,
         max_tokens: 64,
         messages: [{ role: "user", content }],
       }),
@@ -93,4 +147,33 @@ describe("/v1/messages output guardrail (#448)", () => {
     expect(json.error?.type).toBe("invalid_request_error");
     expect(json.error?.message ?? "").toContain("content policy");
   });
+
+  for (const model of ["msgout-gr", "msgout-gr-native"]) {
+    test(`a blocked ${model} answer is recorded with the tokens the upstream billed`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) {
+        ctx.skip();
+        return;
+      }
+      await waitConfigPropagation(async () => (await messages("ready-probe", model)).status === 422);
+      const marker = `billed-${model}-marker`;
+      const res = await messages(marker, model);
+      expect(res.status).toBe(422);
+
+      const row = await waitForSlsLog(
+        sls,
+        LOGSTORE,
+        (l) => [...l.values()].some((v) => v.includes(marker)),
+        "the blocked request's usage row",
+      );
+      expect(row.get("status_code")).toBe("422");
+      expect(row.get("guardrail_blocked")).toBe("true");
+      expect(row.get("error_class")).toBe("content_filter");
+      expect(row.get("prompt_tokens")).toBe("21");
+      expect(row.get("completion_tokens")).toBe("9");
+      expect(row.get("requested_model")).toBe(model);
+      // The refusal is what the caller received; the refused answer is not.
+      expect(row.get("response")).toContain("content policy");
+      expect([...row.values()].join("\n")).not.toContain("mock reply");
+    });
+  }
 });

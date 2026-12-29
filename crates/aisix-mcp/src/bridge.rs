@@ -130,6 +130,15 @@ pub(crate) fn build_http_client_for(
         return b.build().map_err(|e| aisix_gateway::error_with_causes(&e));
     }
 
+    // This client trusts the platform store only (`SSL_CERT_FILE` replaces
+    // it); the bundled Mozilla set keeps it trusting what the gateway's other
+    // clients trust.
+    for root in webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .filter_map(|der| rmcp_reqwest::Certificate::from_der(der).ok())
+    {
+        b = b.add_root_certificate(root);
+    }
     if let Some(pem) = &cfg.tls.extra_ca_pem {
         // Already validated at boot by `TlsSettings::load`; a
         // failure here would mean rmcp's reqwest disagrees with
@@ -215,11 +224,8 @@ impl rmcp_reqwest::dns::Resolve for CachedResolver {
     fn resolve(&self, name: rmcp_reqwest::dns::Name) -> rmcp_reqwest::dns::Resolving {
         let cache = aisix_gateway::dns_cache::shared();
         Box::pin(async move {
-            let addrs = cache.lookup(name.as_str()).await?;
-            Ok(
-                Box::new(addrs.iter().copied().collect::<Vec<_>>().into_iter())
-                    as rmcp_reqwest::dns::Addrs,
-            )
+            let addrs = cache.addresses(name.as_str()).await?;
+            Ok(Box::new(addrs.into_iter()) as rmcp_reqwest::dns::Addrs)
         })
     }
 }

@@ -30,8 +30,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::secrets::{
-    redact_by_key, redact_headers, redact_string_map, redact_top_level, RedactionCtx,
-    SecretPlaceholder,
+    redact_by_key, redact_headers, redact_string_map, redact_top_level, redact_url_queries,
+    RedactionCtx, SecretPlaceholder,
 };
 
 /// Guardrail credential field names, at any nesting depth, that are
@@ -209,6 +209,17 @@ pub fn build_export_document(
         |pk| pk.display_name.clone(),
         |doc, ctx| {
             redact_top_level(doc, "api_key", ctx);
+            redact_url_queries(
+                doc,
+                &[
+                    "api_base",
+                    "apis.chat_completions.base",
+                    "apis.responses.base",
+                    "apis.messages.base",
+                    "apis.gemini.base",
+                ],
+                ctx,
+            );
             // `request.default_headers` are outbound auth headers to the
             // upstream and `request.default_body_fields` can carry a
             // secondary credential — neither is covered by `api_key`.
@@ -238,6 +249,11 @@ pub fn build_export_document(
             // which would give a `secrets.api_key` a second placeholder.
             let secrets = doc.as_object_mut().and_then(|d| d.shift_remove("secrets"));
             redact_by_key(doc, GUARDRAIL_SECRET_KEYS, ctx);
+            redact_url_queries(
+                doc,
+                &["endpoint", "api_base", "analyzer_url", "anonymizer_url"],
+                ctx,
+            );
             if let (Some(secrets), Some(d)) = (secrets, doc.as_object_mut()) {
                 d.insert("secrets".into(), secrets);
                 redact_string_map(doc, "secrets", "secret", ctx);
@@ -256,7 +272,14 @@ pub fn build_export_document(
         "mcp_servers",
         "MCP_SERVER",
         |s| s.name.clone(),
-        |doc, ctx| { redact_top_level(doc, "secret", ctx) }
+        |doc, ctx| {
+            redact_top_level(doc, "secret", ctx);
+            redact_url_queries(
+                doc,
+                &["url", "token_url", "authorization_url", "registration_url"],
+                ctx,
+            );
+        }
     );
     export!(
         mcp_policies,
@@ -270,7 +293,10 @@ pub fn build_export_document(
         "a2a_agents",
         "A2A_AGENT",
         |a| a.name.clone(),
-        |doc, ctx| { redact_top_level(doc, "secret", ctx) }
+        |doc, ctx| {
+            redact_top_level(doc, "secret", ctx);
+            redact_url_queries(doc, &["url"], ctx);
+        }
     );
     export!(
         cache_policies,
@@ -284,7 +310,10 @@ pub fn build_export_document(
         "observability_exporters",
         "OBSERVABILITY_EXPORTER",
         |e| e.name.clone(),
-        redact_headers
+        |doc, ctx| {
+            redact_headers(doc, ctx);
+            redact_url_queries(doc, &["endpoint"], ctx);
+        }
     );
     export!(
         rate_limit_policies,
@@ -320,7 +349,7 @@ pub fn build_export_document(
         "passthrough_routes",
         "PASSTHROUGH_ROUTE",
         |r| r.name.clone(),
-        |_, _| {}
+        |doc, ctx| redact_url_queries(doc, &["target_url"], ctx)
     );
     export!(
         mcp_auth_settings,

@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
+import { request } from "node:http";
+import { connect } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   ProxyClient,
+  scrapeMetrics,
   SeedClient,
   spawnApp,
   startMockSls,
@@ -36,9 +39,13 @@ const SLS_PROJECT = "aisix-e2e-obs";
 const LOGSTORE = "cancel-events";
 const USER_AGENT = "cancel-client/1.0";
 
+const TEAM = "0c1571aa-0000-4000-8000-000000000001";
 const GROUP = "c1571-group";
 /** A passthrough route onto the same slow upstream: a surface with no model. */
 const ROUTE = "c1571-tunnel";
+/** The same, claimed by host, so its path is one of the gateway's own. */
+const HOST_ROUTE = "c1571-host-tunnel";
+const ROUTE_HOST = "c1571.example.com";
 const TARGET = "c1571-target";
 const UPSTREAM_MODEL = "gpt-4o-mini";
 /** A direct model on a fast upstream, for the success-path line below. */
@@ -182,10 +189,17 @@ describe("client cancel before the response head (AISIX-Cloud#1571)", () => {
       target_url: slow.baseUrl,
       provider_key_id: pk.id,
     });
+    await seed.createPassthroughRoute({
+      name: HOST_ROUTE,
+      hosts: [ROUTE_HOST],
+      target_url: slow.baseUrl,
+      provider_key_id: pk.id,
+    });
     // Seeded last, so it authenticating implies everything above is in the
     // snapshot (tests/e2e/AGENTS.md).
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
+      team_id: TEAM,
       allowed_models: ["*"],
       allowed_routes: ["*"],
     });
@@ -335,6 +349,114 @@ describe("client cancel before the response head (AISIX-Cloud#1571)", () => {
       expect(row.get("model_id") ?? "").toBe("");
       // Attributable all the same: the key is resolved before any of this.
       expect(row.get("api_key_id") ?? "").not.toBe("");
+      expect(row.get("team_id")).toBe(TEAM);
+    },
+    60_000,
+  );
+
+  test(
+    "an abandoned request on a host-matched route is counted and logged as the route's",
+    async (ctx) => {
+      if (!etcdReachable || !app || !slow || !sls) {
+        ctx.skip();
+        return;
+      }
+      const before = slow.receivedRequests.length;
+      const req = request(`${app.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          host: ROUTE_HOST,
+          authorization: `Bearer ${CALLER_PLAINTEXT}`,
+          "content-type": "application/json",
+        },
+      });
+      req.on("error", () => {});
+      req.end(JSON.stringify({ model: "anything", messages: [] }));
+      await expect.poll(() => slow!.receivedRequests.length).toBeGreaterThan(before);
+      const inFlight = (await scrapeMetrics(app.metricsUrl)).filter(
+        (m) => m.name === "aisix_proxy_in_flight_requests" && m.value > 0,
+      );
+      expect(inFlight.map((m) => m.labels.endpoint)).toEqual(["/passthrough_route"]);
+      req.destroy();
+
+      const row = await waitForSlsLog(
+        sls,
+        LOGSTORE,
+        (log) => log.get("passthrough_route_name") === HOST_ROUTE,
+        `a usage row for the cancelled request to ${HOST_ROUTE}`,
+        20_000,
+      );
+      const line = await waitForLogLine(
+        app,
+        (l) => l.includes(`request_id="${row.get("request_id")}"`) && l.includes("status_code=499"),
+        "the 499 access-log line",
+      );
+      expect(line).toContain('provider="openai"');
+      expect(line).toContain(`provider_key_id="${providerKeyId}"`);
+      const cancelled = (await scrapeMetrics(app.metricsUrl)).filter(
+        (m) =>
+          m.name === "aisix_proxy_client_cancelled_requests_total" &&
+          m.labels.endpoint === "/passthrough_route",
+      );
+      expect(cancelled.length).toBeGreaterThan(0);
+      for (const sample of cancelled) {
+        expect(sample.labels.provider_key_id).toBe(providerKeyId);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "a caller that leaves part-way through its upload is recorded as one that left",
+    async (ctx) => {
+      if (!etcdReachable || !app || !sls) {
+        ctx.skip();
+        return;
+      }
+      const { hostname, port } = new URL(app.proxyUrl);
+      const upload = (path: string, framing: string, body: string) =>
+        new Promise<void>((resolve) => {
+          const socket = connect(Number(port), hostname, () => {
+            socket.write(
+              `POST ${path} HTTP/1.1\r\nhost: gw\r\n` +
+                `authorization: Bearer ${CALLER_PLAINTEXT}\r\n` +
+                `content-type: application/json\r\n${framing}\r\n\r\n${body}`,
+            );
+            setTimeout(() => {
+              socket.destroy();
+              resolve();
+            }, 300);
+          });
+          socket.on("error", () => {});
+        });
+      const half = `{"model":"${FAST_MODEL}","messages":[`;
+      await upload("/v1/chat/completions", "content-length: 5000", half);
+      await upload(
+        "/v1/embeddings",
+        "transfer-encoding: chunked",
+        `${half.length.toString(16)}\r\n${half}\r\n`,
+      );
+      for (const [path, operation] of [
+        ["/v1/chat/completions", "chat"],
+        ["/v1/embeddings", "embeddings"],
+      ]) {
+        // Its body never arrived, so nothing on the row names a model.
+        const row = await waitForSlsLog(
+          sls,
+          LOGSTORE,
+          (log) => log.get("operation") === operation && !log.get("requested_model"),
+          `a usage row for the abandoned upload to ${path}`,
+          20_000,
+        );
+        expect(row.get("status_code")).toBe("499");
+        expect(row.get("error_class")).toBe("client_disconnected");
+        const line = await waitForLogLine(
+          app,
+          (l) => l.includes(`request_id="${row.get("request_id")}"`),
+          `the access-log line for ${path}`,
+        );
+        expect(line).toContain("status_code=499");
+      }
     },
     60_000,
   );

@@ -282,7 +282,11 @@ pub async fn transcriptions(
                 &state,
                 "/v1/audio/transcriptions",
                 crate::request_metrics::Caller::new(&auth),
-                last_target.upstream(metric_model.as_ref(), false, routing.fallback_count() > 0),
+                last_target.upstream(
+                    metric_model.as_ref(),
+                    attributed.stream_requested,
+                    routing.fallback_count() > 0,
+                ),
                 status,
                 crate::attempt::error_source(&err),
                 elapsed,
@@ -511,7 +515,11 @@ pub async fn translations(
                 &state,
                 "/v1/audio/translations",
                 crate::request_metrics::Caller::new(&auth),
-                last_target.upstream(metric_model.as_ref(), false, routing.fallback_count() > 0),
+                last_target.upstream(
+                    metric_model.as_ref(),
+                    attributed.stream_requested,
+                    routing.fallback_count() > 0,
+                ),
                 status,
                 crate::attempt::error_source(&err),
                 elapsed,
@@ -2042,6 +2050,9 @@ async fn multipart_dispatch(
     let stream_requested = fields.iter().any(|(name, _, _, data)| {
         name == "stream" && std::str::from_utf8(data).map(str::trim) == Ok("true")
     });
+    if stream_requested {
+        crate::attribution::note_stream_requested();
+    }
 
     let snapshot = &**snapshot_out.insert(state.load_dispatch_snapshot());
     crate::usage_attr::note_failure_request(snapshot, || captured_transcription_fields(&fields));
@@ -3629,10 +3640,7 @@ fn record_audio_metrics(
         model: &success.model_name,
         upstream_model: &success.upstream_model,
         pk: pk.labels(),
-        // True exactly on the live SSE relay (#998) — the flag that
-        // moves the usage emit into the stream is the same condition
-        // that makes this a streamed response.
-        stream: success.usage_handled_by_stream,
+        stream: crate::attribution::current().is_some_and(|r| r.stream_requested),
         is_fallback: routing.fallback_count() > 0,
     };
     match stream_started {

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
 /// Rendered pieces in flight between the renderer and the response.
 ///
@@ -18,10 +18,8 @@ const PIECES_IN_FLIGHT: usize = 2;
 /// A reader can stop reading without closing — a zero window, a wedged
 /// sidecar, a half-open socket — and nothing below this notices: the
 /// listener's only timeout covers the gap BETWEEN requests, not a
-/// response being written. Without a bound the render parks forever
-/// holding the gate below, and every later scrape is answered with a
-/// `200` whose body never arrives. A reader this slow has lost its own
-/// scrape either way; what must not be lost is everyone else's.
+/// response being written. Without a bound the render parks forever, and
+/// its thread and pieces with it.
 #[cfg(not(test))]
 const PIECE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Shortened so a case can drive a reader that stops without waiting one
@@ -32,7 +30,8 @@ const PIECE_TIMEOUT: Duration = Duration::from_secs(30);
 const PIECE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) struct Scrape {
-    /// One render at a time. Walking and formatting every series is the
+    /// One render at a time, not counting the ones waiting for their reader:
+    /// a slow one must not hold up everyone else's scrape. Walking and formatting every series is the
     /// most expensive thing this process does off the request path, and
     /// two scrapers whose requests overlap must not both pay for it at
     /// once. Each still gets its own current exposition rather than a
@@ -77,35 +76,43 @@ impl Scrape {
         // rather than by abandoning a permit.
         tokio::spawn(async move {
             // Nothing closes the semaphore; the error arm is unreachable.
-            let Ok(_permit) = gate.acquire_owned().await else {
+            let Ok(permit) = Arc::clone(&gate).acquire_owned().await else {
                 return;
             };
             // Taken before the render can fill the channel. Saying the
             // exposition is incomplete must not itself have to wait for
-            // a reader — that is the wait this task holds the gate
-            // through, and a reader can stop without closing.
+            // a reader, which can stop without closing.
             let Ok(terminal) = sender.clone().reserve_owned().await else {
                 return;
             };
-            let failed = {
-                let sender = sender.clone();
+            let finished = {
+                let mut handover = Handover {
+                    runtime,
+                    sender: sender.clone(),
+                    gate,
+                    permit: Some(permit),
+                    stalled: false,
+                };
                 tokio::task::spawn_blocking(move || {
                     aisix_core::run_demoted("metrics-render", || {
-                        render(&mut |piece| hand_over(&runtime, &sender, Bytes::from(piece)))
-                    })
+                        render(&mut |piece| handover.give(Bytes::from(piece)))
+                    });
+                    handover.stalled
                 })
                 .await
             };
-            match failed {
-                Ok(()) => drop(terminal),
+            // The headers left long ago, so the only way left to say the
+            // exposition is incomplete is to end the body abnormally.
+            // Ending it cleanly would hand the scraper a truncated
+            // exposition as a successful scrape, and every series past the
+            // end would read as gone rather than unknown.
+            match finished {
+                Ok(false) => drop(terminal),
+                Ok(true) => {
+                    terminal.send(Err(std::io::Error::other("metrics scrape stalled")));
+                }
                 Err(error) => {
                     tracing::error!(%error, "metrics render task failed");
-                    // The headers left long ago, so the only way left to
-                    // say the exposition is incomplete is to end the body
-                    // abnormally. Ending it cleanly would hand the
-                    // scraper a truncated exposition as a successful
-                    // scrape, and every series past the failure would
-                    // read as gone rather than unknown.
                     terminal.send(Err(std::io::Error::other("metrics render failed")));
                 }
             }
@@ -114,36 +121,55 @@ impl Scrape {
     }
 }
 
-/// Give one piece to the response, waiting for it to take an earlier
-/// one. `false` means stop rendering: the response is gone, or it has
-/// stopped taking pieces for longer than any live scrape would.
-///
-/// The wait is a real wait, not a poll. Looking again on a timer costs
-/// every full channel the whole interval even when the response drained
-/// it immediately, and at this exposition's size that is thousands of
-/// intervals — measured at 13.6x the time per byte against a reader
-/// that was never actually behind.
-fn hand_over(
-    runtime: &tokio::runtime::Handle,
-    sender: &mpsc::Sender<Result<Bytes, std::io::Error>>,
-    piece: Bytes,
-) -> bool {
-    // The timeout is built INSIDE the block, where the runtime context
-    // exists: a timer registers when it is created, not when it is
-    // awaited.
-    match runtime
-        .block_on(async { tokio::time::timeout(PIECE_TIMEOUT, sender.send(Ok(piece))).await })
-    {
-        Ok(Ok(())) => true,
-        // The response is gone; there is nothing left to render for.
-        Ok(Err(_)) => false,
-        Err(_) => {
-            tracing::warn!(
-                "a metrics scrape stopped reading; abandoning its render so later \
-                 scrapes are not blocked behind it",
-            );
-            false
+/// The render's side of the response body.
+struct Handover {
+    runtime: tokio::runtime::Handle,
+    sender: mpsc::Sender<Result<Bytes, std::io::Error>>,
+    gate: Arc<Semaphore>,
+    /// Held while rendering, and given up while waiting for the reader.
+    permit: Option<OwnedSemaphorePermit>,
+    /// The reader stopped taking pieces before the exposition's end.
+    stalled: bool,
+}
+
+impl Handover {
+    /// Give one piece to the response, waiting for it to take an earlier
+    /// one. `false` means stop rendering: the response is gone, or it has
+    /// stopped taking pieces for longer than any live scrape would.
+    ///
+    /// The wait is a real wait, not a poll. Looking again on a timer costs
+    /// every full channel the whole interval even when the response drained
+    /// it immediately, and at this exposition's size that is thousands of
+    /// intervals — measured at 13.6x the time per byte against a reader
+    /// that was never actually behind.
+    fn give(&mut self, piece: Bytes) -> bool {
+        let piece = match self.sender.try_send(Ok(piece)) {
+            Ok(()) => return true,
+            // The response is gone; there is nothing left to render for.
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(piece)) => piece,
+        };
+        self.permit = None;
+        // The timeout is built INSIDE the block, where the runtime context
+        // exists: a timer registers when it is created, not when it is
+        // awaited.
+        let sent = self
+            .runtime
+            .block_on(async { tokio::time::timeout(PIECE_TIMEOUT, self.sender.send(piece)).await });
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return false,
+            Err(_) => {
+                tracing::warn!("a metrics scrape stopped reading; abandoning its render");
+                self.stalled = true;
+                return false;
+            }
         }
+        self.permit = self
+            .runtime
+            .block_on(Arc::clone(&self.gate).acquire_owned())
+            .ok();
+        true
     }
 }
 
@@ -200,14 +226,16 @@ mod tests {
         const READER_LATENCY: Duration = Duration::from_millis(1);
 
         let (sender, mut body) = mpsc::channel(PIECES_IN_FLIGHT);
-        let runtime = tokio::runtime::Handle::current();
+        let mut handover = Handover {
+            runtime: tokio::runtime::Handle::current(),
+            sender,
+            gate: Arc::new(Semaphore::new(1)),
+            permit: None,
+            stalled: false,
+        };
         let renderer = std::thread::spawn(move || {
             for _ in 0..PIECES {
-                assert!(hand_over(
-                    &runtime,
-                    &sender,
-                    Bytes::from_static(b"a series line\n")
-                ));
+                assert!(handover.give(Bytes::from_static(b"a series line\n")));
             }
         });
         // The first piece also pays for starting the renderer; what is
@@ -280,13 +308,13 @@ mod tests {
     }
 
     /// A reader that stops reading WITHOUT closing — a zero window, a
-    /// wedged sidecar — used to be indistinguishable from a slow one,
-    /// and the render waits on it while holding the only gate. It must
-    /// give up so the next scrape can run.
+    /// wedged sidecar — cannot be told from a slow one, so the others must
+    /// not wait for it to be given up on. When it is, its body ends with an
+    /// error, in case it reads on: a clean end would pass for the whole.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reader_that_stops_without_closing_does_not_hold_the_gate() {
         let scrape = Scrape::default();
-        let stalled = scrape.stream(|emit| {
+        let mut stalled = scrape.stream(|emit| {
             for _ in 0..64 {
                 if !emit("series 1\n".to_owned()) {
                     return;
@@ -294,15 +322,26 @@ mod tests {
             }
         });
 
-        // Held, never read from: the channel fills and stays full.
+        // Not read from: the channel fills and stays full.
         let second = scrape.stream(|emit| {
             assert!(emit("series 2\n".to_owned()));
         });
-        let body = tokio::time::timeout(Duration::from_secs(10), collect(second))
+        let body = tokio::time::timeout(PIECE_TIMEOUT * 3 / 4, collect(second))
             .await
             .expect("the second scrape must not wait on the first reader");
         assert_eq!(body, "series 2\n");
-        drop(stalled);
+
+        // Read again only once the render has given up.
+        let deadline = tokio::time::Instant::now() + PIECE_TIMEOUT * 30;
+        while !stalled.is_closed() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut last = None;
+        while let Some(piece) = stalled.recv().await {
+            last = Some(piece);
+        }
+        assert!(last.expect("some pieces").is_err());
     }
 
     /// A render that dies has already had its headers sent, so the only

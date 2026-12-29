@@ -65,8 +65,8 @@ pub use trace::{
     SpanRole, TraceEmission, TRACEPARENT_HEADER, TRACESTATE_HEADER,
 };
 pub use usage::{
-    EstimatedCounts, InternalCallPurpose, ResourceTags, UsageAdmission, UsageEvent, UsageRequest,
-    UsageSink,
+    clip_model_name, EstimatedCounts, InternalCallPurpose, ResourceTags, UsageAdmission,
+    UsageEvent, UsageRequest, UsageSink,
 };
 pub use usage_delivery::UsageDeliveryHealth;
 
@@ -136,8 +136,14 @@ fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
     } else {
         cfg.log_level.clone()
     };
-    let filter = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(&level))
+    // Compose and Kubernetes manifests commonly leave it set and empty, which
+    // the filter syntax reads as "log nothing".
+    let from_env = std::env::var(EnvFilter::DEFAULT_ENV)
+        .ok()
+        .filter(|directives| !directives.trim().is_empty())
+        .and_then(|directives| EnvFilter::try_new(directives).ok());
+    let filter = from_env
+        .map_or_else(|| EnvFilter::try_new(&level), Ok)
         .map_err(|source| ObsError::Filter {
             directive: cfg.log_level.clone(),
             source,

@@ -799,6 +799,9 @@ async fn dispatch(
         // (AISIX-Cloud#867). Recorded on the AttemptRecord (success + failure)
         // so both the winner and each failed-attempt event can attribute it.
         let pk_id = target.model.provider_key_id.clone().unwrap_or_default();
+        // Before anything can refuse the target, or the refusal is logged
+        // against the previous one.
+        crate::attribution::note_target(&target.model, &pk_id);
         // Same-target retries before failing over, honoured exactly like
         // chat.rs / messages.rs (#641) and resolved per target so a direct
         // model gets a budget too.
@@ -5001,6 +5004,10 @@ where
                             if let Some(filled) = guard.counted_ahead().await {
                                 out = estimated_usage_into_sse(&out, &filled);
                             }
+                            // Some clients close the connection right here.
+                            let (usage_acc, _) = guard.parts();
+                            usage_acc.get_or_insert_with(Default::default).reached_end =
+                                refusal.is_none();
                         }
                         yield Ok(bytes::Bytes::from(out));
                     }
@@ -5036,6 +5043,9 @@ where
                     if let Some(filled) = guard.counted_ahead().await {
                         forward = estimated_usage_into_sse(&forward, &filled);
                     }
+                    // Some clients close the connection right here.
+                    let (usage_acc, _) = guard.parts();
+                    usage_acc.get_or_insert_with(Default::default).reached_end = true;
                 }
                 crate::messages::keep_live_copy(&mut live_copy, &forward);
                 yield Ok(bytes::Bytes::from(forward));

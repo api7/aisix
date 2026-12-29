@@ -13,7 +13,9 @@
     },
     "downstream": {
       "idle_timeout_secs": 0,
-      "sse_keepalive_interval_secs": 15
+      "request_body_stall_timeout_secs": 60,
+      "sse_keepalive_interval_secs": 15,
+      "write_stall_timeout_secs": 300
     },
     "etcd": {
       "dial_timeout_ms": 5000,

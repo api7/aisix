@@ -77,9 +77,10 @@ where
     heartbeat(upstream, interval, Arc::default(), frame.into())
 }
 
-/// [`with_heartbeat`] for a relay whose chunks can end inside an event: no
-/// heartbeat goes out while `mid_event` says the last one did, since the
-/// comment would land in the middle of the event's data.
+/// [`with_heartbeat`] for a relay that strips bytes off the stream, and so
+/// knows better than its output does whether the last chunk ended inside an
+/// event (`mid_event`). Neither sends a heartbeat inside an event, where the
+/// comment would land in the middle of its data.
 pub(crate) fn with_heartbeat_between_events<S, E>(
     upstream: S,
     interval: Option<Duration>,
@@ -104,6 +105,7 @@ where
 {
     async_stream::stream! {
         let mut upstream = std::pin::pin!(upstream);
+        let mut tail = EventTail::default();
         loop {
             match interval {
                 None => match upstream.next().await {
@@ -111,9 +113,14 @@ where
                     None => break,
                 },
                 Some(d) => match tokio::time::timeout(d, upstream.next()).await {
-                    Ok(Some(item)) => yield item,
+                    Ok(Some(item)) => {
+                        if let Ok(chunk) = &item {
+                            tail.push(chunk);
+                        }
+                        yield item;
+                    }
                     Ok(None) => break,
-                    Err(_) if mid_event.load(Ordering::Relaxed) => {}
+                    Err(_) if tail.is_mid_event() || mid_event.load(Ordering::Relaxed) => {}
                     Err(_) => yield Ok(frame.clone()),
                 },
             }
@@ -121,9 +128,58 @@ where
     }
 }
 
+/// The last bytes sent, enough to tell whether they end an event: a blank line
+/// in any of the three line endings.
+#[derive(Default)]
+struct EventTail {
+    last: [u8; 3],
+    len: usize,
+}
+
+impl EventTail {
+    fn push(&mut self, chunk: &[u8]) {
+        for byte in &chunk[chunk.len().saturating_sub(self.last.len())..] {
+            self.last.rotate_left(1);
+            self.last[2] = *byte;
+            self.len += 1;
+        }
+    }
+
+    fn is_mid_event(&self) -> bool {
+        self.len > 0
+            && !matches!(
+                self.last,
+                [_, b'\n', b'\n'] | [_, b'\r', b'\r'] | [b'\n', b'\r', b'\n']
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relay that passes bytes on as they arrive can stop inside an event;
+    /// a comment there would cut its data in two.
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_inside_an_event_emits_nothing() {
+        for (first, rest) in [
+            ("data: {\"text\": \"he", "llo\"}\n\n"),
+            ("data: 1\n", "\n"),
+            ("data: 1\r\n\r", "\n"),
+        ] {
+            let upstream = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(first.as_bytes()));
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                yield Ok(Bytes::from_static(rest.as_bytes()));
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            };
+            let out: Vec<_> = with_heartbeat(upstream, Some(Duration::from_millis(100)))
+                .map(|r| String::from_utf8(r.unwrap().to_vec()).unwrap())
+                .collect()
+                .await;
+            assert_eq!(out.concat(), format!("{first}{rest}:\n\n"));
+        }
+    }
 
     /// The point of the module: an upstream that says nothing for longer
     /// than the interval still puts bytes on the wire.

@@ -164,7 +164,7 @@ fn settings_row(snapshot: &AisixSnapshot) -> Option<Arc<ResourceEntry<McpAuthSet
 pub(crate) fn anonymous_entry(
     state: &ProxyState,
     snapshot: &AisixSnapshot,
-    parts: &axum::http::request::Parts,
+    parts: &mut axum::http::request::Parts,
     scope: Option<&str>,
 ) -> Option<AnonymousEntry> {
     let settings = settings_row(snapshot)?;
@@ -205,30 +205,28 @@ pub(crate) fn anonymous_entry(
     // list. The address comes from the proxy's real-ip chain, never from
     // a caller-supplied header the gateway does not trust.
     let source_ip = crate::client_ip::source_ip_from_parts(parts, state.real_ip.as_ref());
-    if !crate::client_ip::ip_in_cidrs(&source_ip, &anon.source_cidrs) {
+    let mut deny = |reason| {
         state
             .metrics
-            .record_auth_decision("anonymous", false, "source_not_allowed");
+            .record_auth_decision("anonymous", false, reason);
+        parts.extensions.insert(crate::auth::DenialRecorded);
+    };
+    if !crate::client_ip::ip_in_cidrs(&source_ip, &anon.source_cidrs) {
+        deny("source_not_allowed");
         return None;
     }
     // The bound principal keeps its full lifecycle: a deleted, disabled
     // or expired key closes anonymous access rather than opening it.
     let Some(entry) = snapshot.apikeys.get_by_id(&anon.api_key_id) else {
-        state
-            .metrics
-            .record_auth_decision("anonymous", false, "principal_missing");
+        deny("principal_missing");
         return None;
     };
     if entry.value.disabled {
-        state
-            .metrics
-            .record_auth_decision("anonymous", false, "principal_disabled");
+        deny("principal_disabled");
         return None;
     }
     if entry.value.expires_at.is_some() && entry.value.is_expired_at(chrono::Utc::now()) {
-        state
-            .metrics
-            .record_auth_decision("anonymous", false, "principal_expired");
+        deny("principal_expired");
         return None;
     }
     state.metrics.record_auth_decision("anonymous", true, "");
