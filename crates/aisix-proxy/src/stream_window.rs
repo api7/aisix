@@ -786,11 +786,8 @@ impl<K: Ord + Clone> WindowHold<K> {
             })
             .filter(|t| !t.is_empty())
             .collect();
-        let (v, mut h) = check_local_texts(m.guardrail.as_ref(), texts);
-        uncount(
-            &mut h,
-            &check_local_texts(m.guardrail.as_ref(), self.context(i, |_, _| true)).1,
-        );
+        let context = self.context(i, |_, _| true);
+        let (v, mut h) = check_local_texts(m.guardrail.as_ref(), texts, context);
         hits.append(&mut h);
         let ends = self.ends();
         self.scanned(i, ends, judged);
@@ -809,9 +806,12 @@ impl<K: Ord + Clone> WindowHold<K> {
     ) -> GuardrailVerdict {
         let guardrail = Arc::clone(&self.members[i].guardrail);
         let mut verdict = GuardrailVerdict::Allow;
+        // The relay's segment pass counts the text still held.
         let held = (self.channels.iter())
             .filter(|(k, c)| self.is_unread(i, k, c) && c.end() > c.released)
-            .map(|(_, c)| c.text[c.released - c.base..].to_owned())
+            .map(|(_, c)| c.text[c.released - c.base..].to_owned());
+        let counted: Vec<String> = held
+            .chain(self.context(i, |k, c| self.is_unread(i, k, c)))
             .collect();
         let texts = if last || guardrail.moderates_segments() {
             self.unread(i)
@@ -824,11 +824,7 @@ impl<K: Ord + Clone> WindowHold<K> {
                 hits.append(&mut outcome.monitor_hits);
                 verdict = outcome.verdict;
             } else {
-                let (v, mut h) = check_local_texts(guardrail.as_ref(), texts);
-                // The relay's segment pass counts the text still held.
-                uncount(&mut h, &check_local_texts(guardrail.as_ref(), held).1);
-                let context = self.context(i, |k, c| self.is_unread(i, k, c));
-                uncount(&mut h, &check_local_texts(guardrail.as_ref(), context).1);
+                let (v, mut h) = check_local_texts(guardrail.as_ref(), texts, counted);
                 hits.append(&mut h);
                 verdict = v;
             }
@@ -1156,41 +1152,22 @@ impl<K: Ord + Clone> WindowHold<K> {
     }
 }
 
-/// What a local kind says of response `texts`, each on its own.
+/// Check each of `texts` on its own; what `counted` holds is counted elsewhere.
 fn check_local_texts(
     guardrail: &dyn Guardrail,
     texts: Vec<String>,
+    counted: Vec<String>,
 ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-    let segments: Vec<ScanSegment> = texts
-        .into_iter()
-        .map(|text| ScanSegment {
-            text,
-            role: SegmentRole::Rewritable,
-            in_latest_turn: true,
-        })
-        .collect();
-    guardrail.check_local_segments(&segments, false)
-}
-
-/// Take the counts of `other` off `hits`, and what is left of none.
-fn uncount(hits: &mut Vec<GuardrailMonitorHit>, other: &[GuardrailMonitorHit]) {
-    hits.retain_mut(|hit| {
-        if hit.counts.is_empty() {
-            return true;
-        }
-        for o in other
-            .iter()
-            .filter(|o| o.guardrail_name == hit.guardrail_name && o.action == hit.action)
-        {
-            for (name, n) in &o.counts {
-                if let Some(count) = hit.counts.get_mut(name) {
-                    *count = count.saturating_sub(*n);
-                }
-            }
-        }
-        hit.counts.retain(|_, n| *n > 0);
-        !hit.counts.is_empty()
-    });
+    let segments = |texts: Vec<String>| -> Vec<ScanSegment> {
+        (texts.into_iter())
+            .map(|text| ScanSegment {
+                text,
+                role: SegmentRole::Rewritable,
+                in_latest_turn: true,
+            })
+            .collect()
+    };
+    guardrail.check_local_segments_besides(&segments(texts), &segments(counted), false)
 }
 
 /// Byte offset of the last `chars` chars of `text` (0 when shorter).
@@ -1700,13 +1677,24 @@ mod tests {
                     hits.extend(h);
                 }
                 // What the relay's segment pass reads: the text still held.
-                hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
+                hits.extend(
+                    check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()], Vec::new()).1,
+                );
                 assert!(
                     !hits.is_empty(),
                     "{size}: missed at {at}/{tail}, {sent} bytes sent"
                 );
             }
         }
+    }
+
+    /// `chain` writing to a request's log, which the usage event is built from.
+    fn audited(
+        chain: &aisix_guardrails::GuardrailChain,
+    ) -> (Arc<dyn Guardrail>, Arc<aisix_guardrails::GuardrailAuditLog>) {
+        let log = Arc::new(aisix_guardrails::GuardrailAuditLog::new());
+        let chain = chain.clone().with_audit_log(Some(Arc::clone(&log)));
+        (Arc::new(chain), log)
     }
 
     /// Nor does a wider window beside the enforcing one hide a match, or a
@@ -1719,17 +1707,17 @@ mod tests {
                 "stream_processing_mode": "window",
                 "window_size": size, "window_overlap_size": overlap})
         };
-        let chain = |rows: [serde_json::Value; 3]| -> Arc<dyn Guardrail> {
+        let chain = |rows: [serde_json::Value; 3]| -> aisix_guardrails::GuardrailChain {
             let table = aisix_core::ResourceTable::new();
             for (i, row) in rows.into_iter().enumerate() {
                 let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
                 table.insert(aisix_core::ResourceEntry::new(format!("g{i}"), row, 1));
             }
-            Arc::new(aisix_guardrails::build_chain_from_snapshot(
+            aisix_guardrails::build_chain_from_snapshot(
                 &table,
                 None,
                 &aisix_guardrails::GuardrailEmbedderSlot::none(),
-            ))
+            )
         };
         let words = chain([
             pii("narrow", 100, 48),
@@ -1757,7 +1745,8 @@ mod tests {
         });
         let cases = word.map(|t| (&words, t)).chain(email.map(|t| (&emails, t)));
         for (chain, texts) in cases {
-            let mut w = hold(Arc::clone(chain));
+            let (chain, log) = audited(chain);
+            let mut w = hold(Arc::clone(&chain));
             let mut hits = Vec::new();
             let mut sent = vec![0; texts.len()];
             for (channel, text) in texts.iter().enumerate() {
@@ -1780,7 +1769,8 @@ mod tests {
                 .iter()
                 .zip(&sent)
                 .map(|(t, sent)| t[*sent..].to_owned());
-            hits.extend(check_local_texts(chain.as_ref(), held.collect()).1);
+            hits.extend(check_local_texts(chain.as_ref(), held.collect(), Vec::new()).1);
+            assert_eq!(log.monitor_hit_snapshot(), hits);
             assert!(!hits.is_empty(), "missed, {sent:?} bytes sent: {texts:?}");
             if texts.len() == 2 {
                 let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
@@ -1869,16 +1859,17 @@ mod tests {
                 let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
                 table.insert(aisix_core::ResourceEntry::new(id, row, 1));
             }
-            let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
+            let chain = aisix_guardrails::build_chain_from_snapshot(
                 &table,
                 None,
                 &aisix_guardrails::GuardrailEmbedderSlot::none(),
-            ));
+            );
             for (at, tail, value) in (0..size).flat_map(|at| {
                 [0, 7, 19, size]
                     .map(move |tail| (at, tail, ["ann@example.com", "employee id 123456"][at % 2]))
             }) {
                 let text = format!("{}{value} {}", "a ".repeat(at), "b ".repeat(tail));
+                let (chain, log) = audited(&chain);
                 let mut w = hold(Arc::clone(&chain));
                 let (mut hits, mut sent) = (Vec::new(), 0);
                 for c in text.chars() {
@@ -1894,7 +1885,10 @@ mod tests {
                     hits.extend(h);
                 }
                 // What the relay's segment pass reads: the text still held.
-                hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
+                hits.extend(
+                    check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()], Vec::new()).1,
+                );
+                assert_eq!(log.monitor_hit_snapshot(), hits);
                 let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
                 assert_eq!(
                     counted, 1,

@@ -1092,6 +1092,27 @@ impl SegmentsOutcome {
     }
 }
 
+/// Take the counts of `other` off `hits`, and what is left of none.
+fn uncount(hits: &mut Vec<GuardrailMonitorHit>, other: &[GuardrailMonitorHit]) {
+    hits.retain_mut(|hit| {
+        if hit.counts.is_empty() {
+            return true;
+        }
+        for o in other
+            .iter()
+            .filter(|o| o.guardrail_name == hit.guardrail_name && o.action == hit.action)
+        {
+            for (name, n) in &o.counts {
+                if let Some(count) = hit.counts.get_mut(name) {
+                    *count = count.saturating_sub(*n);
+                }
+            }
+        }
+        hit.counts.retain(|_, n| *n > 0);
+        !hit.counts.is_empty()
+    });
+}
+
 /// Calls one check has open at a provider at a time, for a kind that calls it
 /// once per text: a tool call can carry hundreds of texts, and a self-hosted
 /// service is typically one container.
@@ -1502,6 +1523,21 @@ pub trait Guardrail: Send + Sync + 'static {
         _input: bool,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         (GuardrailVerdict::Allow, Vec::new())
+    }
+
+    /// [`Self::check_local_segments`], with the matches in `counted` left out
+    /// of the hits: parts of `segments` that another check counts.
+    fn check_local_segments_besides(
+        &self,
+        segments: &[ScanSegment],
+        counted: &[ScanSegment],
+        input: bool,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        let (verdict, mut hits) = self.check_local_segments(segments, input);
+        if !counted.is_empty() && !hits.is_empty() {
+            uncount(&mut hits, &self.check_local_segments(counted, input).1);
+        }
+        (verdict, hits)
     }
 
     /// Walker hook: a slot the walker judges but never rewrites — an object

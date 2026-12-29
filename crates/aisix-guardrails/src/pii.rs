@@ -199,8 +199,11 @@ impl PiiGuardrail {
         use aisix_core::models::GuardrailHookPoint as HP;
         // An operator's expression can write the dashes and the spaces of the
         // header in many ways, but not its words.
-        let finds_private_keys =
-            (rules.iter()).any(|r| r.pattern_contains("begin") || r.pattern_contains("private"));
+        let finds_private_keys = (rules.iter()).any(|r| {
+            ["begin", "private", "key"]
+                .iter()
+                .any(|w| r.pattern_contains(w))
+        });
         Self {
             finds_private_keys,
             rules,
@@ -879,6 +882,7 @@ mod tests {
         // An operator's rule for them, whatever its name and spelling.
         for pem in [
             r"(?s)-----BEGIN PRIVATE KEY-----.*?-----END PRIVATE KEY-----",
+            r"-----[A-Z ]+ KEY-----[\s\S]*?-----[A-Z ]+ KEY-----",
             r"(?s)-{5}BEGIN\s+PRIVATE\s+KEY-{5}.*?-{5}END\s+PRIVATE\s+KEY-{5}",
         ] {
             let custom = PiiRule::new("pem", pem, PiiAction::Mask, None).unwrap();

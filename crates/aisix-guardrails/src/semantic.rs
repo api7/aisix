@@ -557,12 +557,12 @@ fn allow_score(candidate: &Pieces, allow_vecs: &[Vec<f32>]) -> Option<(usize, f3
     let mut average = 0.0;
     for (piece, length) in &candidate.vectors {
         let (index, score) = closest(piece, allow_vecs)?;
-        average += score * (*length as f32 / total as f32);
+        average += score * *length as f32;
         if closest_piece.is_none_or(|(_, best)| score > best) {
             closest_piece = Some((index, score));
         }
     }
-    closest_piece.map(|(index, _)| (index, average))
+    closest_piece.map(|(index, _)| (index, average / total as f32))
 }
 
 /// One candidate's scores plus the refusal they produced, if any. The two

@@ -1281,6 +1281,16 @@ impl Guardrail for GuardrailChain {
         segments: &[ScanSegment],
         input: bool,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        self.check_local_segments_besides(segments, &[], input)
+    }
+
+    /// Each member leaves out its own, so what is recorded is what is returned.
+    fn check_local_segments_besides(
+        &self,
+        segments: &[ScanSegment],
+        counted: &[ScanSegment],
+        input: bool,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let phase = if input { "input" } else { "output" };
         let mut bypass: Option<String> = None;
         let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
@@ -1302,7 +1312,8 @@ impl Guardrail for GuardrailChain {
                     segments
                 };
             let started = Instant::now();
-            let (verdict, member_hits) = m.guardrail.check_local_segments(view, input);
+            let (verdict, member_hits) =
+                (m.guardrail).check_local_segments_besides(view, counted, input);
             if !verdict.is_block() {
                 if let Some(counts) = unwritable_mask_counts(m.guardrail.as_ref(), view, input) {
                     record_unplaced(self.recorders(), m, phase, started, &counts);
