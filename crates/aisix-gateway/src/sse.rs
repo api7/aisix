@@ -417,8 +417,8 @@ pub enum SseEvent {
 #[derive(Debug)]
 pub struct SseDecoder {
     frames: SseFrameSplitter,
-    /// A frame outgrew the bound after this feed's complete frames were
-    /// returned; the next feed reports it.
+    /// A frame outgrew the bound: what was buffered of it is released, and
+    /// every later feed reports it.
     overflow: Option<SseFrameTooLarge>,
 }
 
@@ -461,10 +461,14 @@ impl SseDecoder {
             match self.frames.next_frame() {
                 Ok(Some(frame)) => events.extend(decode_event(&frame)),
                 Ok(None) => return Ok(events),
-                Err(err) if events.is_empty() => return Err(err),
                 Err(err) => {
-                    self.overflow = Some(err);
-                    return Ok(events);
+                    self.frames.take_rest();
+                    self.overflow = Some(err.clone());
+                    return if events.is_empty() {
+                        Err(err)
+                    } else {
+                        Ok(events)
+                    };
                 }
             }
         }
@@ -1076,6 +1080,19 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("splitting a large chunk did not finish in linear time");
         assert_eq!(n, count);
+    }
+
+    #[test]
+    fn an_overflowing_frame_is_released_and_ends_the_decoder() {
+        for complete in ["", "data: a\n\n"] {
+            let mut decoder = SseDecoder::with_max_frame_bytes(16);
+            let input = format!("{complete}data: {}", "b".repeat(64));
+            assert_eq!(decoder.feed(input.as_bytes()).is_err(), complete.is_empty());
+            assert!(decoder.frames.at_frame_boundary());
+            let too_large = SseFrameTooLarge { limit: 16 };
+            assert_eq!(decoder.feed(b"bbb\n\n"), Err(too_large.clone()));
+            assert_eq!(decoder.finish(), Err(too_large));
+        }
     }
 
     /// Events completed in the same chunk as an oversized tail are returned
