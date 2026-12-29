@@ -486,6 +486,13 @@ impl ProviderKey {
     /// exactly as it was.
     fn base_hostname(&self) -> Option<String> {
         let base = self.api_base.as_deref()?.trim();
+        // An Azure key may name its resource alone, for the public endpoint.
+        if self.adapter == Some(Adapter::AzureOpenai)
+            && !base.is_empty()
+            && !base.contains(['.', ':', '/'])
+        {
+            return Some(format!("{base}.openai.azure.com"));
+        }
         match url::Url::parse(base).ok()?.host()? {
             url::Host::Domain(domain) => Some(domain.to_string()),
             url::Host::Ipv4(_) | url::Host::Ipv6(_) => None,
@@ -1357,5 +1364,20 @@ mod tests {
             conn.tls.as_ref().and_then(|t| t.post_quantum_key_exchange),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_bare_azure_resource_name_resolves_to_its_host() {
+        let doc = |adapter: &str| {
+            pk(serde_json::json!({
+                "display_name": "az", "api_key": "k", "adapter": adapter,
+                "api_base": "acme-east", "resolve_addresses": ["10.1.2.3"],
+            }))
+        };
+        assert_eq!(
+            doc("azure-openai").upstream_connection().unwrap().resolve[0].0,
+            "acme-east.openai.azure.com"
+        );
+        assert_eq!(doc("openai").upstream_connection(), None);
     }
 }

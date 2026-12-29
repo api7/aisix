@@ -36,6 +36,8 @@
 //! `AZURE_AUTHORITY_HOST` moves the token endpoint of sources 1 and 2 (a
 //! national cloud) and `AZURE_POD_IDENTITY_AUTHORITY_HOST` the instance
 //! metadata endpoint, as in the Azure Identity libraries.
+//! An Azure Government `AZURE_AUTHORITY_HOST` also picks that cloud's token
+//! audience for every source.
 //!
 //! # References
 //!
@@ -59,7 +61,7 @@ use aisix_gateway::token_cache::MINT_TIMEOUT;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use serde::Deserialize;
 
-use crate::aad_token_mint::{AadCredentials, TokenMinter, TokenResponse, AZURE_OPENAI_SCOPE};
+use crate::aad_token_mint::{azure_openai_scope, AadCredentials, TokenMinter, TokenResponse};
 
 /// Reads one environment variable; empty values read as unset.
 pub(crate) type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -70,8 +72,6 @@ pub(crate) fn process_env() -> EnvReader {
 
 const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com";
 const DEFAULT_IMDS: &str = "http://169.254.169.254";
-/// The managed-identity token resource is the scope without `/.default`.
-const AZURE_OPENAI_RESOURCE: &str = "https://cognitiveservices.azure.com";
 /// The only directory an Azure Arc agent's challenge may name.
 pub(crate) const ARC_KEY_DIR: &str = "/var/opt/azcmagent/tokens";
 /// The largest Azure Arc challenge key file read.
@@ -383,6 +383,13 @@ impl TokenMinter {
         }
     }
 
+    /// The managed-identity token resource: the scope of the cloud
+    /// `AZURE_AUTHORITY_HOST` names, without `/.default`.
+    fn managed_identity_resource(&self) -> &'static str {
+        azure_openai_scope((self.env)("AZURE_AUTHORITY_HOST").as_deref())
+            .trim_end_matches("/.default")
+    }
+
     async fn mint_service_fabric_identity(
         &self,
         endpoint: &str,
@@ -411,16 +418,14 @@ impl TokenMinter {
                 tracing::warn!(error = %e, "azure default_chain: Service Fabric client build failed");
                 BridgeError::Transport(format!("{PHASE}: Service Fabric client: {e}"))
             })?;
-        let resp = client
-            .get(endpoint)
-            .header("Secret", secret)
-            .query(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            client.get(endpoint).header("Secret", secret).query(&[
                 ("api-version", "2019-07-01-preview"),
-                ("resource", AZURE_OPENAI_RESOURCE),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+                ("resource", self.managed_identity_resource()),
+            ]),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -441,32 +446,32 @@ impl TokenMinter {
         const PHASE: &str = ISSUER.mint_phase();
         let mut query = vec![
             ("api-version", "2020-06-01"),
-            ("resource", AZURE_OPENAI_RESOURCE),
+            ("resource", self.managed_identity_resource()),
         ];
         if let Some(id) = client_id {
             query.push(("client_id", id));
         }
-        let challenge = self
-            .direct_client
-            .get(endpoint)
-            .header("Metadata", "true")
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let challenge = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(endpoint)
+                .header("Metadata", "true")
+                .query(&query),
+        )
+        .await?;
         if challenge.status() != reqwest::StatusCode::UNAUTHORIZED {
             return Err(BridgeError::token_exchange_rejected(ISSUER, challenge).await);
         }
         let key = self.read_arc_key(challenge.headers()).await?;
-        let resp = self
-            .direct_client
-            .get(endpoint)
-            .header("Metadata", "true")
-            .header("Authorization", format!("Basic {key}"))
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(endpoint)
+                .header("Metadata", "true")
+                .header("Authorization", format!("Basic {key}"))
+                .query(&query),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -538,19 +543,19 @@ impl TokenMinter {
         const PHASE: &str = ISSUER.mint_phase();
         let mut query = vec![
             ("api-version", "2019-08-01"),
-            ("resource", AZURE_OPENAI_RESOURCE),
+            ("resource", self.managed_identity_resource()),
         ];
         if let Some(id) = client_id {
             query.push(("client_id", id));
         }
-        let resp = self
-            .direct_client
-            .get(endpoint)
-            .header("X-IDENTITY-HEADER", secret)
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(endpoint)
+                .header("X-IDENTITY-HEADER", secret)
+                .query(&query),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -588,10 +593,9 @@ impl TokenMinter {
             "{}/{tenant_id}/oauth2/v2.0/token",
             authority.trim().trim_end_matches('/')
         );
-        let resp = self
-            .client
-            .post(&endpoint)
-            .form(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.client.post(&endpoint).form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", client_id),
                 (
@@ -599,11 +603,10 @@ impl TokenMinter {
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 ),
                 ("client_assertion", assertion.trim()),
-                ("scope", AZURE_OPENAI_SCOPE),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+                ("scope", azure_openai_scope(Some(authority))),
+            ]),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -624,19 +627,19 @@ impl TokenMinter {
         );
         let mut query = vec![
             ("api-version", "2018-02-01"),
-            ("resource", AZURE_OPENAI_RESOURCE),
+            ("resource", self.managed_identity_resource()),
         ];
         if let Some(id) = client_id {
             query.push(("client_id", id));
         }
-        let resp = self
-            .direct_client
-            .get(&url)
-            .header("Metadata", "true")
-            .query(&query)
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.direct_client
+                .get(&url)
+                .header("Metadata", "true")
+                .query(&query),
+        )
+        .await?;
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
         }
@@ -651,6 +654,7 @@ impl TokenMinter {
 
 #[cfg(test)]
 mod tests {
+    const AZURE_OPENAI_RESOURCE: &str = "https://cognitiveservices.azure.com";
     use super::*;
     use std::collections::HashMap;
     use wiremock::matchers::{body_string_contains, header, method, path, query_param};
@@ -813,6 +817,36 @@ mod tests {
                 m.get_default_chain_token(Some("uami-1")).await.unwrap(),
                 "mi-token"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_identity_in_azure_government_asks_for_that_clouds_resource() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(query_param(
+                "resource",
+                "https://cognitiveservices.azure.us",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "gov-token",
+                "expires_in": "3599",
+                "expires_on": "4102444800",
+            })))
+            .mount(&server)
+            .await;
+        let (imds, app) = (server.uri(), format!("{}/msi/token", server.uri()));
+        let government = ("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.us/");
+        for vars in [
+            vec![government, ("AZURE_POD_IDENTITY_AUTHORITY_HOST", &imds)],
+            vec![
+                government,
+                ("IDENTITY_ENDPOINT", &app),
+                ("IDENTITY_HEADER", "app-secret"),
+            ],
+        ] {
+            let token = minter(env_of(&vars)).get_default_chain_token(None).await;
+            assert_eq!(token.unwrap(), "gov-token");
         }
     }
 

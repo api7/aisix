@@ -295,6 +295,24 @@ impl Bridge for ChatBridge {
     }
 }
 
+/// OpenAI's `service_tier` as the Gemini API's `serviceTier`, which has no
+/// value for `auto` and `scale`.
+/// <https://ai.google.dev/gemini-api/docs/flex-inference>
+fn service_tier(req: &ChatFormat) -> Result<Option<&'static str>, BridgeError> {
+    match req.extra.get("service_tier") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(tier)) => Ok(match tier.as_str() {
+            "flex" => Some("flex"),
+            "priority" => Some("priority"),
+            "default" | "standard" => Some("standard"),
+            _ => None,
+        }),
+        Some(_) => Err(BridgeError::InvalidRequest(
+            "service_tier must be a string".into(),
+        )),
+    }
+}
+
 async fn send_chat(
     req: Cow<'_, ChatFormat>,
     ctx: &BridgeContext,
@@ -327,7 +345,13 @@ async fn send_chat(
     )
     .await?;
     let charged = fetched.charge(ctx);
-    let body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
+    let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
+    // The Gemini API's own field; a platform names the tier elsewhere.
+    if platform.is_none() && action != GeminiAction::CountTokens {
+        if let Some(tier) = service_tier(&req)? {
+            body["serviceTier"] = tier.into();
+        }
+    }
     drop(fetched);
     drop(req);
     if platform.is_none() {
@@ -1004,10 +1028,14 @@ fn read_frame(
     tier: &Option<ServiceTier>,
 ) -> Result<Frame, BridgeError> {
     let Some(SseEvent::Data(data)) = aisix_gateway::sse::decode_event(&raw) else {
+        // Google reports a failure inside a stream it already answered 200
+        // as a plain JSON body, without `data:`.
+        let error = aisix_gateway::bridge::in_band_error_body(&raw)
+            .and_then(|mut body| in_band_error(&mut body));
         return Ok(Frame {
             raw,
             chunks: Vec::new(),
-            error: None,
+            error,
         });
     };
     let mut value: Value = serde_json::from_str(&data)

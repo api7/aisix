@@ -215,7 +215,7 @@ impl TokenMinter {
         };
         let header = Header::new(Algorithm::RS256);
         let key = EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).map_err(|e| {
-            BridgeError::Config(format!(
+            BridgeError::InvalidUpstreamCredentials(format!(
                 "vertex service_account_json.private_key invalid PEM: {e}"
             ))
         })?;
@@ -223,16 +223,14 @@ impl TokenMinter {
             .map_err(|e| BridgeError::Config(format!("vertex JWT sign failed: {e}")))?;
 
         let endpoint = self.resolve_token_endpoint(sa);
-        let resp = self
-            .client
-            .post(&endpoint)
-            .form(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.client.post(&endpoint).form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", &jwt),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+            ]),
+        )
+        .await?;
 
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);

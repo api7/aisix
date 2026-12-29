@@ -308,6 +308,7 @@ pub(super) struct Frame<'a> {
     pub(super) part: Part<'a>,
     pub(super) delta: Delta<'a>,
     pub(super) text: Filled,
+    pub(super) refusal: Filled,
     pub(super) content_block: Part<'a>,
     pub(super) message: Message<'a>,
 }
@@ -331,6 +332,7 @@ object!(Frame<'de> {
     "part" => part,
     "delta" => delta,
     "text" => text,
+    "refusal" => refusal,
     "content_block" => content_block,
     "message" => message,
 });
@@ -355,6 +357,7 @@ object!(Choice<'de> {
 #[derive(Debug, Default)]
 pub(super) struct ChatMessage<'a> {
     pub(super) content: Content<'a>,
+    pub(super) refusal: Filled,
     pub(super) reasoning_content: Filled,
     pub(super) reasoning: Filled,
     pub(super) tool_calls: NonEmptyList,
@@ -363,6 +366,7 @@ pub(super) struct ChatMessage<'a> {
 
 object!(ChatMessage<'de> {
     "content" => content,
+    "refusal" => refusal,
     "reasoning_content" => reasoning_content,
     "reasoning" => reasoning,
     "tool_calls" => tool_calls,
@@ -485,13 +489,29 @@ object!(Message<'de> {
 pub(super) struct Part<'a> {
     pub(super) kind: Text<'a>,
     pub(super) text: Filled,
+    pub(super) refusal: Filled,
     pub(super) content: List<Part<'a>>,
+    pub(super) execution: Text<'a>,
+    pub(super) environment: Environment<'a>,
 }
 
 object!(Part<'de> {
     "type" => kind,
     "text" => text,
+    "refusal" => refusal,
     "content" => content,
+    "execution" => execution,
+    "environment" => environment,
+});
+
+/// Where a `shell_call` runs.
+#[derive(Debug, Default)]
+pub(super) struct Environment<'a> {
+    pub(super) kind: Text<'a>,
+}
+
+object!(Environment<'de> {
+    "type" => kind,
 });
 
 deserialize_leniently!(
@@ -505,6 +525,7 @@ deserialize_leniently!(
     Incomplete<'de>,
     Delta<'de>,
     Message<'de>,
-    Part<'de>
+    Part<'de>,
+    Environment<'de>
 );
 deserialize_leniently!(CandidateContent, GeminiPart);

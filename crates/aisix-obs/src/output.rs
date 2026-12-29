@@ -622,11 +622,7 @@ impl OutputCollector {
         match event.get("type").and_then(Value::as_str) {
             Some("response.output_item.added") => {
                 if let Some(item) = event.get("item") {
-                    if matches!(
-                        item.get("type").and_then(Value::as_str),
-                        Some("function_call" | "custom_tool_call")
-                    ) || is_client_tool_search_call(item)
-                    {
+                    if runs_by_caller(item) {
                         self.observe_responses_item(output_index, item);
                     }
                 }
@@ -806,28 +802,30 @@ fn is_client_execution(item: &Value) -> bool {
     item.get("execution").and_then(Value::as_str) == Some("client")
 }
 
-fn is_client_tool_search_call(item: &Value) -> bool {
-    item.get("type").and_then(Value::as_str) == Some("tool_search_call")
-        && is_client_execution(item)
+fn runs_by_caller(item: &Value) -> bool {
+    let text = |pointer| {
+        item.pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    aisix_gateway::sse_observe::runs_by_caller(
+        text("/type"),
+        text("/execution"),
+        text("/environment/type"),
+    )
 }
 
 /// The finish reason a Responses result reports, in OpenAI chat's
 /// vocabulary (the one the usage event's `finish_reason` speaks for chat):
 /// a `completed` response is `tool_calls` when its output asks for a tool
-/// (a `function_call` or `custom_tool_call` item, or a `tool_search_call`
-/// the client executes) and `stop` otherwise; an
-/// `incomplete` one is `content_filter` when that is its reason and
+/// the caller has to run ([`aisix_gateway::sse_observe::runs_by_caller`])
+/// and `stop` otherwise; an `incomplete` one is `content_filter` when that is its reason and
 /// `length` otherwise. Any other status (`failed`, `cancelled`, …) names
 /// none.
 pub fn responses_finish_reason(response: &Value) -> Option<&'static str> {
     match response.get("status").and_then(Value::as_str)? {
         "completed" => {
-            let calls_tool = array(response.get("output")).iter().any(|item| {
-                matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("function_call") | Some("custom_tool_call")
-                ) || is_client_tool_search_call(item)
-            });
+            let calls_tool = array(response.get("output")).iter().any(runs_by_caller);
             Some(if calls_tool { "tool_calls" } else { "stop" })
         }
         "incomplete" => {

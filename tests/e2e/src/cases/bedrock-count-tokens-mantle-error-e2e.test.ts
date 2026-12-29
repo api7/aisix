@@ -57,6 +57,7 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
   let sls: MockSls | undefined;
   let etcdReachable = false;
   const received: string[] = [];
+  let mantleBody: Record<string, unknown> = {};
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -71,6 +72,7 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
         received.push(path);
         const raw = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
         const mantle = path === "/anthropic/v1/messages/count_tokens";
+        if (mantle) mantleBody = raw;
         res.setHeader("x-amzn-requestid", mantle ? MANTLE_REQUEST_ID : RUNTIME_REQUEST_ID);
         const refuse = (status: number, type: string, message: string) => {
           res.writeHead(status, { "content-type": "application/json", "x-amzn-errortype": type });
@@ -157,7 +159,7 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
       adapter: "bedrock",
       api_key: credentials,
       api_base: base,
-      request: { default_body_fields: { qa_marker: "x" } },
+      request: { default_body_fields: { qa_marker: "x", max_tokens: 64, temperature: 0.2 } },
     });
     for (const [display_name, pk, model_name] of [
       [COUNTED, plainPk, "us.anthropic.claude-haiku-4-5-20251001-v1:0"],
@@ -271,6 +273,25 @@ describe("Bedrock count_tokens: a failed Mantle fallback reports CountTokens' er
     expect(sent.status, sent.text).toBe(200);
     expect(JSON.parse(sent.text)).toEqual({ input_tokens: 77 });
     expect(await providerRequestId(sent.requestId)).toBe(MANTLE_REQUEST_ID);
+  });
+
+  test("Mantle gets the fields counting reads, shaped as Bedrock takes them", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const schema = { type: "object", properties: {}, additionalProperties: false };
+    const sent = await count({
+      model: WITH_DEFAULT_FIELD,
+      system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", scope: "global" } }],
+      messages: [{ role: "user", content: "hello" }],
+      output_format: { type: "json_schema", schema },
+    });
+    expect(sent.status, sent.text).toBe(200);
+    expect(mantleBody).toEqual({
+      model: "anthropic.claude-haiku-4-5-20251001-v1:0",
+      system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }],
+      messages: [{ role: "user", content: "hello" }],
+      output_config: { format: { type: "json_schema", schema } },
+      qa_marker: "x",
+    });
   });
 
   test("a model CountTokens does not count, with Mantle denied, gets CountTokens' 400", async (ctx) => {
