@@ -494,8 +494,9 @@ describe.each(["full", "metadata_only"] as const)(
       const requests = rejectsToken!.received.length;
       const answer = await callTool("rejectstoken__echo");
       expectJsonRpcFailure(answer, "rejectstoken");
-      expect(tokenRequests.slice(before)).toEqual(["POST"]);
-      expect(rejectsToken!.received.length - requests).toBe(1);
+      // The rejected token is replaced once, and the new one is rejected too.
+      expect(tokenRequests.slice(before)).toEqual(["POST", "POST"]);
+      expect(rejectsToken!.received.length - requests).toBe(2);
       await expectTelemetry(answer, {
         errorClass: "upstream_status",
         errorMessage: "upstream MCP server returned HTTP 401",

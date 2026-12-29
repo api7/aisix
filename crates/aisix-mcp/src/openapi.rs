@@ -286,13 +286,16 @@ impl OpenApiBridge {
         } else {
             None
         };
-        // An exchanged token the REST API rejects is dropped and exchanged
-        // afresh, once.
-        let attempts = if server.auth_type == McpAuthType::OAuth2TokenExchange {
-            2
-        } else {
-            1
-        };
+        // A minted or exchanged token the REST API rejects is dropped and
+        // obtained afresh, once, as `bridge.rs` does for an MCP server.
+        let renewable = matches!(
+            server.auth_type,
+            McpAuthType::OAuth2 | McpAuthType::OAuth2TokenExchange
+        ) && !self
+            .forwarded_client_headers
+            .iter()
+            .any(|(name, _)| name == http::header::AUTHORIZATION);
+        let attempts = if renewable { 2 } else { 1 };
         let mut attempt = 0;
         let response = loop {
             attempt += 1;
@@ -319,12 +322,9 @@ impl OpenApiBridge {
             .await
             .map_err(|_| openapi_timed_out("upstream OpenAPI request"))?
             .map_err(|e| transport_error("upstream OpenAPI request", e))?;
-            if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            if !renewable || response.status() != reqwest::StatusCode::UNAUTHORIZED {
                 break response;
             }
-            // Mirrors the connect-time posture in `bridge.rs`: a 401 against a
-            // minted or exchanged token means it was revoked early — drop the
-            // cache entry so the next call re-mints instead of replaying it.
             match server.auth_type {
                 McpAuthType::OAuth2 => {
                     crate::oauth::invalidate(&OAuthClientConfig::from_mcp_server(server))
