@@ -449,8 +449,8 @@ impl AccessLog<'_> {
 }
 
 /// An owned [`AccessLog`]. The fields the writer completes after the fact
-/// are public; the rest are fixed when the copy is taken, and can be read
-/// through [`AccessLogRecord::as_log`].
+/// are public; the rest change only through the `fill_*` methods, and can be
+/// read through [`AccessLogRecord::as_log`].
 #[derive(Debug, Clone)]
 pub struct AccessLogRecord {
     method: String,
@@ -541,9 +541,10 @@ impl AccessLogRecord {
         }
     }
 
-    /// The line as it stands now, borrowed: what [`AccessLogRecord::emit`]
-    /// writes, apart from [`Self::semantic`] and the TLS fields, which an
-    /// [`AccessLog`] does not have.
+    /// The line as it stands now, borrowed. [`AccessLogRecord::emit`] writes
+    /// these fields, and [`Self::semantic`] and the TLS fields with them. For
+    /// a failed request whose `error` is absent or blank, it writes
+    /// [`request_failed_message`] in its place; here, `error` is as stored.
     pub fn as_log(&self) -> AccessLog<'_> {
         fn borrowed(v: &Option<String>) -> Option<&str> {
             v.as_deref()
