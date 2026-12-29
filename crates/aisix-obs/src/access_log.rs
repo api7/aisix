@@ -449,7 +449,8 @@ impl AccessLog<'_> {
 }
 
 /// An owned [`AccessLog`]. The fields the writer completes after the fact
-/// are public; the rest are fixed when the copy is taken.
+/// are public; the rest are fixed when the copy is taken, and can be read
+/// through [`AccessLogRecord::as_log`].
 #[derive(Debug, Clone)]
 pub struct AccessLogRecord {
     method: String,
@@ -540,7 +541,10 @@ impl AccessLogRecord {
         }
     }
 
-    pub fn emit(&self) {
+    /// The line as it stands now, borrowed: what [`AccessLogRecord::emit`]
+    /// writes, apart from [`Self::semantic`] and the TLS fields, which an
+    /// [`AccessLog`] does not have.
+    pub fn as_log(&self) -> AccessLog<'_> {
         fn borrowed(v: &Option<String>) -> Option<&str> {
             v.as_deref()
         }
@@ -581,7 +585,11 @@ impl AccessLogRecord {
             request_body_bytes: self.request_body_bytes,
             response_body_bytes: self.response_body_bytes,
         }
-        .emit_with(self.semantic.as_ref(), self.tls_protocol, self.tls_group);
+    }
+
+    pub fn emit(&self) {
+        self.as_log()
+            .emit_with(self.semantic.as_ref(), self.tls_protocol, self.tls_group);
     }
 }
 
@@ -997,6 +1005,67 @@ mod tests {
         let mut cancelled = tokenless(499);
         cancelled.fill_tokens_if_absent(200, 5, 1, 6);
         assert_eq!(cancelled.total_tokens, None, "another outcome's counts");
+    }
+
+    /// Every field survives the owned copy, both read back and written, and
+    /// none is swapped with another: no two of them have the same value.
+    #[test]
+    fn record_reads_and_writes_the_line_it_was_copied_from() {
+        let line = AccessLog {
+            method: "POST",
+            path: "/mcp",
+            status: 502,
+            latency: Duration::from_millis(1),
+            duration: Duration::from_millis(2),
+            provider: Some("openai"),
+            model: Some("my-group"),
+            upstream_model: Some("gpt-4o"),
+            provider_key_id: Some("pk-1"),
+            api_key_id: Some("key-1"),
+            prompt_tokens: Some(3),
+            completion_tokens: Some(4),
+            total_tokens: Some(7),
+            request_id: "req-1",
+            provider_request_id: Some("chatcmpl-1"),
+            served_by_model: Some("my-target"),
+            routing_attempt_count: Some(6),
+            routing_fallback_count: Some(5),
+            error_kind: Some("upstream_error"),
+            error: Some("connection refused"),
+            mcp: Some(McpAccessLog {
+                method: Some("tools/list"),
+                tool: Some("search"),
+                tools_total: Some(9),
+                tools_returned: Some(8),
+            }),
+            cache: Some(CacheAccessLog {
+                status: "hit",
+                hit_layer: Some("exact"),
+            }),
+            request_body_bytes: Some(10),
+            response_body_bytes: Some(11),
+        };
+        let mut record = line.to_record();
+        assert_eq!(format!("{:?}", record.as_log()), format!("{line:?}"));
+
+        let writer = VecWriter::default();
+        let subscriber = fmt()
+            .with_writer(writer.clone())
+            .without_time()
+            .with_env_filter(EnvFilter::new("info"))
+            .finish();
+        with_default(subscriber, || {
+            line.emit();
+            record.emit();
+        });
+        let out = writer.contents();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert_eq!(lines[0], lines[1]);
+
+        // What the writer completes later is read as well.
+        record.request_body_bytes = Some(12);
+        assert_eq!(record.as_log().request_body_bytes, Some(12));
     }
 
     /// The semantic half is completed on the owned record, after the line
