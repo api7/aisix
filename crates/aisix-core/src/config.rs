@@ -403,21 +403,57 @@ impl ManagedConfig {
         self.enabled
     }
 
-    /// True when the operator pre-provisioned a cert/key/CA bundle
-    /// via the api7ee-parity dashboard flow — either inlined as
-    /// PEM env vars (`cp_cert_pem` / `cp_key_pem` / `cp_ca_pem`) or
-    /// referenced by file path (`cp_cert_file` / `cp_key_file` /
-    /// `cp_ca_file`). All three slots in the same triplet must be
-    /// present together; mixing inline-and-file forms within a
-    /// single role is rejected at boot for clarity.
-    pub fn cert_bundle_provided(&self) -> bool {
-        let has_pem = self.cp_cert_pem.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_key_pem.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_ca_pem.as_deref().is_some_and(|s| !s.is_empty());
-        let has_file = self.cp_cert_file.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_key_file.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_ca_file.as_deref().is_some_and(|s| !s.is_empty());
-        has_pem || has_file
+    /// Whether the operator supplied the control-plane certificate bundle:
+    /// inline (`cp_cert_pem` / `cp_key_pem` / `cp_ca_pem`) or by file path
+    /// (`cp_cert_file` / `cp_key_file` / `cp_ca_file`). `Ok(false)` when
+    /// none of the six is set, which leaves the bundle already in
+    /// `mtls_dir`. An empty value counts as unset.
+    ///
+    /// An `Err` says what is wrong with material that is neither: part of a
+    /// bundle, or the two forms mixed. Taking it for "none supplied" would
+    /// go on using the old certificate while the operator believes the new
+    /// one is in place.
+    pub fn cert_bundle_provided(&self) -> Result<bool, String> {
+        let inline = [
+            ("cp_cert_pem", &self.cp_cert_pem),
+            ("cp_key_pem", &self.cp_key_pem),
+            ("cp_ca_pem", &self.cp_ca_pem),
+        ];
+        let file = [
+            ("cp_cert_file", &self.cp_cert_file),
+            ("cp_key_file", &self.cp_key_file),
+            ("cp_ca_file", &self.cp_ca_file),
+        ];
+        let names = |slots: &[(&str, &Option<String>)], set: bool| {
+            slots
+                .iter()
+                .filter(|(_, value)| value.as_deref().is_some_and(|v| !v.is_empty()) == set)
+                .map(|(name, _)| format!("managed.{name} (AISIX_MANAGED__{})", name.to_uppercase()))
+                .collect::<Vec<_>>()
+        };
+        let (has_inline, has_file) = (names(&inline, true), names(&file, true));
+        if !has_inline.is_empty() && !has_file.is_empty() {
+            return Err(format!(
+                "the control-plane certificate bundle mixes inline and file settings: {} with {}; \
+                 give all three parts inline or all three as files",
+                has_inline.join(", "),
+                has_file.join(", "),
+            ));
+        }
+        let missing = if has_file.is_empty() {
+            names(&inline, false)
+        } else {
+            names(&file, false)
+        };
+        match missing.len() {
+            0 => Ok(true),
+            3 => Ok(false),
+            _ => Err(format!(
+                "the control-plane certificate bundle is incomplete: {} not set; give all three \
+                 parts, or none to use the bundle already in managed.mtls_dir",
+                missing.join(", "),
+            )),
+        }
     }
 
     /// Resolve the optional cache only after the operator enables it.
@@ -5460,7 +5496,38 @@ observability:
             cfg.managed.cp_etcd_endpoint.as_deref(),
             Some("etcd.example.com:7943")
         );
-        assert!(cfg.managed.cert_bundle_provided());
+        assert_eq!(cfg.managed.cert_bundle_provided(), Ok(true));
+    }
+
+    #[test]
+    fn a_partial_or_mixed_cert_bundle_names_what_is_wrong() {
+        let set = || Some("x".to_string());
+        let none = ManagedConfig {
+            cp_key_file: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(none.cert_bundle_provided(), Ok(false));
+
+        let partial = ManagedConfig {
+            cp_cert_file: set(),
+            cp_ca_file: set(),
+            ..Default::default()
+        };
+        let err = partial.cert_bundle_provided().unwrap_err();
+        assert!(err.contains("AISIX_MANAGED__CP_KEY_FILE"), "{err}");
+        assert!(!err.contains("cp_cert_file"), "{err}");
+
+        let mixed = ManagedConfig {
+            cp_cert_file: set(),
+            cp_key_pem: set(),
+            cp_ca_file: set(),
+            ..Default::default()
+        };
+        let err = mixed.cert_bundle_provided().unwrap_err();
+        assert!(
+            err.contains("cp_key_pem") && err.contains("cp_cert_file"),
+            "{err}"
+        );
     }
 
     #[test]

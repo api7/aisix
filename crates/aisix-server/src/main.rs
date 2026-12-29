@@ -572,6 +572,10 @@ where
 /// Factored out of `main` so the integration tests can drive the full
 /// startup with a real config struct and still use `#[tokio::test]`.
 async fn run(mut cfg: Config) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    if cfg.resources_file.is_none() {
+        ignore_sighup();
+    }
     // Applied to every listener. `0` (the default) keeps idle client
     // connections open until the peer closes them.
     let downstream_idle_timeout = (cfg.downstream.idle_timeout_secs > 0)
@@ -597,7 +601,10 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // and synthesise heartbeat config from config + dp_id_file.
     let heartbeat_cfg: Option<heartbeat::HeartbeatConfig> = if cfg.managed.is_managed() {
         let bundle_on_disk = managed_bundle::bundle_exists(&cfg.managed.mtls_dir);
-        let bundle_provided = cfg.managed.cert_bundle_provided();
+        let bundle_provided = cfg
+            .managed
+            .cert_bundle_provided()
+            .map_err(|e| anyhow::anyhow!("managed mode: {e}"))?;
         // Log the branch inputs so operators don't have to guess why
         // their DP could not bootstrap.
         tracing::info!(
@@ -724,8 +731,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             match load_heartbeat_config_from_disk(&cfg.managed, extra_ca_pem.clone()) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    tracing::warn!(error = %e,
-                        "managed mode: heartbeat worker disabled (dp_id unreadable)");
+                    tracing::error!(error = %format!("{e:#}"),
+                        "managed mode: this gateway cannot report to the control plane; it \
+                         sends no heartbeat, and the usage of every request it serves is lost");
                     None
                 }
             }
@@ -965,7 +973,14 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             let (sink, handle) = telemetry::spawn(cfg, (*metrics).clone(), usage_stop_rx);
             (sink, Some(handle))
         }
-        None => (aisix_obs::UsageSink::disabled(), None),
+        None => {
+            // Usage that has nowhere to go never reaches the control plane,
+            // which is what a budget in strict mode has to know.
+            if cfg.managed.is_managed() {
+                metrics.usage_delivery().note_waiting();
+            }
+            (aisix_obs::UsageSink::disabled(), None)
+        }
     };
     // Built before the stores below because each Redis-backed store takes
     // the handle: their failures are fail-open by design, so the counter
@@ -2248,13 +2263,9 @@ fn derive_cp_etcd_url(managed: &aisix_core::ManagedConfig) -> anyhow::Result<Str
 }
 
 /// Synthesise a HeartbeatConfig when the mTLS bundle is already on
-/// disk from a previous boot. Reads `managed.dp_id_file` and
-/// combines with `managed.cp_base_url` — the register response is
-/// not available on this code path.
-///
-/// Returns an error (not None) when the user has configured managed
-/// mode AND the bundle exists BUT the dp_id is unreadable — that's
-/// an inconsistent on-disk state an operator should know about.
+/// disk from a previous boot. Reads `managed.dp_id_file`, or the id the
+/// bundle's certificate was issued for when that file is unusable, and
+/// combines it with `managed.cp_base_url`.
 fn load_heartbeat_config_from_disk(
     managed: &aisix_core::ManagedConfig,
     extra_ca_pem: Option<Vec<u8>>,
@@ -2266,13 +2277,19 @@ fn load_heartbeat_config_from_disk(
         .ok_or_else(|| {
             anyhow::anyhow!("managed.cp_base_url must be set for heartbeat on subsequent boots")
         })?;
-    let dp_id = std::fs::read_to_string(&managed.dp_id_file)
-        .map_err(|e| anyhow::anyhow!("read dp_id from {}: {e}", managed.dp_id_file))?
-        .trim()
-        .to_string();
-    if dp_id.is_empty() {
-        anyhow::bail!("dp_id file {} is empty", managed.dp_id_file);
-    }
+    let dp_id = match std::fs::read_to_string(&managed.dp_id_file) {
+        Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
+        read => {
+            let dp_id = cert_bundle::persisted_dp_id(&managed.mtls_dir)?;
+            tracing::warn!(
+                dp_id_file = %managed.dp_id_file,
+                reason = %read.err().map_or("the file is empty".to_string(), |e| e.to_string()),
+                %dp_id,
+                "managed.dp_id_file is unusable; taking the id from the client certificate"
+            );
+            dp_id
+        }
+    };
     let url = heartbeat::heartbeat_url(base);
     Ok(heartbeat::HeartbeatConfig::sanitised(
         url,
@@ -3672,6 +3689,27 @@ const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// that never finishes is visible in the logs rather than looking like a
 /// hung process.
 const DRAIN_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Take SIGHUP where there is no resources file for it to reload. Left to
+/// its default action it ends the process on the spot, with every request in
+/// flight.
+#[cfg(unix)]
+fn ignore_sighup() {
+    use tokio::signal::unix::{signal, SignalKind};
+    match signal(SignalKind::hangup()) {
+        Ok(mut hangups) => {
+            tokio::spawn(async move {
+                while hangups.recv().await.is_some() {
+                    tracing::warn!(
+                        "SIGHUP ignored: configuration comes from etcd and is applied as it \
+                         changes; only a gateway with resources_file reloads on SIGHUP"
+                    );
+                }
+            });
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot install the SIGHUP handler"),
+    }
+}
 
 async fn wait_for_signal(
     cancel_tx: watch::Sender<bool>,

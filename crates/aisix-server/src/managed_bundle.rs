@@ -87,12 +87,8 @@ async fn persist_env_id(mtls_dir: &str, env_id: &str) -> anyhow::Result<()> {
 async fn write_atomic(path: &Path, data: &[u8], mode: u32) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .map(|e| e.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
+    // Unique, because gateways that start together can share the directory.
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     {
         let mut f = tokio::fs::OpenOptions::new()
             .write(true)
