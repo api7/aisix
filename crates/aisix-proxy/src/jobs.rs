@@ -522,40 +522,20 @@ async fn open_upstream(
         ReadBudget::PerChunk => stream_budget(state, target),
     };
     let token_started = Instant::now();
-    let auth_header = match target.adapter {
-        // An Entra ID client-credentials secret is exchanged for a bearer
-        // token, as on every other Azure route; a resource key goes out as
-        // `api-key`.
-        Adapter::AzureOpenai => {
-            let credential =
-                aisix_provider_azure_openai::resolve_credential(&target.secret, deadline)
-                    .await
-                    .map_err(ProxyError::Bridge)?;
-            let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
-                .map_err(ProxyError::Bridge)?;
-            headers.insert(name.clone(), value);
-            name
-        }
-        _ => {
-            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {}", target.secret)) {
-                headers.insert(header::AUTHORIZATION, v);
-            }
-            header::AUTHORIZATION
-        }
-    };
-    let deadline = deadline.map(|d| d.saturating_sub(token_started.elapsed()));
     if let Ok(v) = axum::http::HeaderValue::from_str(request_id) {
         headers.insert(axum::http::HeaderName::from_static("x-aisix-request-id"), v);
     }
-    for (name, value) in &target.extra_headers {
-        if !headers.contains_key(name) {
-            headers.insert(name.clone(), value.clone());
-        }
-    }
-    // Last, and overwriting: an operator who forwards the caller's own
-    // credential into the slot the gateway just filled is choosing it over
-    // the gateway's, and the upstream must receive exactly one.
-    target.forwarded_client.apply(&mut headers);
+    let auth_header = insert_account_headers(
+        &mut headers,
+        target.adapter,
+        &target.secret,
+        &target.extra_headers,
+        &target.forwarded_client,
+        deadline,
+    )
+    .await
+    .map_err(ProxyError::Bridge)?;
+    let deadline = deadline.map(|d| d.saturating_sub(token_started.elapsed()));
 
     builder = builder.headers(headers);
     if let Some(body) = body {
@@ -604,6 +584,47 @@ async fn open_upstream(
             aisix_gateway::tap_upstream_response(resp)
         },
     )
+}
+
+/// Add what identifies the upstream account to `headers`, which already hold
+/// the gateway's own: the credential, then the ProviderKey's configured
+/// headers. Returns the credential's slot.
+async fn insert_account_headers(
+    headers: &mut HeaderMap,
+    adapter: Adapter,
+    secret: &str,
+    extra: &[(header::HeaderName, HeaderValue)],
+    forwarded: &aisix_gateway::ForwardedClientHeaders,
+    deadline: Option<Duration>,
+) -> Result<header::HeaderName, aisix_gateway::BridgeError> {
+    let slot = match adapter {
+        // An Entra ID client-credentials secret is exchanged for a bearer
+        // token, as on every other Azure route; a resource key goes out as
+        // `api-key`.
+        Adapter::AzureOpenai => {
+            let credential =
+                aisix_provider_azure_openai::resolve_credential(secret, deadline).await?;
+            let (name, value) = aisix_provider_azure_openai::auth_header(&credential)?;
+            headers.insert(name.clone(), value);
+            name
+        }
+        _ => {
+            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {secret}")) {
+                headers.insert(header::AUTHORIZATION, v);
+            }
+            header::AUTHORIZATION
+        }
+    };
+    for (name, value) in extra {
+        if !headers.contains_key(name) {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+    // Last, and overwriting: an operator who forwards the caller's own
+    // credential into the slot the gateway just filled is choosing it over
+    // the gateway's, and the upstream must receive exactly one.
+    forwarded.apply(headers);
+    Ok(slot)
 }
 
 fn timed_out(after: Duration) -> aisix_gateway::BridgeError {
@@ -2560,7 +2581,7 @@ async fn list_owned(
         )
         .await?;
         for (model, owner, raw, entry) in &settle {
-            if let Some(billing) = BillingTarget::resolve(&snapshot, model) {
+            if let Some(billing) = BillingTarget::resolve(&snapshot, model, &client) {
                 maybe_attribute_batch(&state, &snapshot, owner, &client, billing, raw, entry);
             }
         }
@@ -2867,6 +2888,8 @@ struct BillingTarget {
     pk_entry: Arc<ResourceEntry<ProviderKey>>,
     secret: String,
     adapter: Adapter,
+    extra_headers: Vec<(header::HeaderName, HeaderValue)>,
+    forwarded_client: aisix_gateway::ForwardedClientHeaders,
 }
 
 impl BillingTarget {
@@ -2877,13 +2900,20 @@ impl BillingTarget {
             pk_entry: target.pk_entry.clone(),
             secret: target.secret.clone(),
             adapter: target.adapter,
+            extra_headers: target.extra_headers.clone(),
+            forwarded_client: target.forwarded_client.clone(),
         }
     }
 
     /// The batch's own Model, named by its owner token. Resolved without
     /// the observer's access check: billing follows the batch, not the
-    /// caller that listed it.
-    fn resolve(snapshot: &aisix_core::AisixSnapshot, model: &JobModel) -> Option<Self> {
+    /// caller that listed it. For the same reason none of that caller's own
+    /// headers are forwarded.
+    fn resolve(
+        snapshot: &aisix_core::AisixSnapshot,
+        model: &JobModel,
+        client: &ClientContext,
+    ) -> Option<Self> {
         let (model_entry, _) =
             crate::model_resolve::find_recorded_model(snapshot, model.id.as_deref(), &model.name)?;
         let m = &model_entry.value;
@@ -2899,12 +2929,22 @@ impl BillingTarget {
         let secret = crate::dispatch::require_api_key(&pk_entry.value, m)
             .ok()?
             .to_string();
+        let extra_headers =
+            aisix_gateway::resolve_default_headers(&crate::dispatch::upstream_header_ctx(
+                &pk_entry.value,
+                &pk_entry.id,
+                m,
+                &model_entry.id,
+                client,
+            ));
         Some(Self {
             model_id: model_entry.id.clone(),
             display_name: m.display_name.clone(),
             pk_entry,
             secret,
             adapter,
+            extra_headers,
+            forwarded_client: Default::default(),
         })
     }
 }
@@ -2992,15 +3032,6 @@ fn maybe_attribute_batch(
     let api_key_id = caller.api_key_id.clone();
     let request_headers = client.request_headers.clone();
     let client_type = client.client_type().to_owned();
-    let BillingTarget {
-        model_id,
-        display_name,
-        pk_entry,
-        secret,
-        adapter,
-    } = billing;
-    let pk_id = pk_entry.id.to_string();
-    let pk_conn = pk_entry.value.upstream_connection();
     let raw_batch_id = raw_batch_id.to_string();
     let usage_request = state
         .usage_sink
@@ -3018,13 +3049,7 @@ fn maybe_attribute_batch(
             &caller,
             &request_headers,
             &client_type,
-            &model_id,
-            &display_name,
-            &pk_id,
-            &secret,
-            adapter,
-            &pk_entry.value,
-            pk_conn.as_ref(),
+            &billing,
             &raw_batch_id,
             &output_file_id,
             usage_request.as_ref(),
@@ -3054,18 +3079,14 @@ async fn attribute_batch_usage(
     caller: &aisix_gateway::CallerIdentity,
     request_headers: &std::collections::BTreeMap<String, String>,
     client_type: &str,
-    model_id: &str,
-    display_name: &str,
-    pk_id: &str,
-    secret: &str,
-    adapter: Adapter,
-    provider_key: &ProviderKey,
-    conn: Option<&aisix_core::models::provider_key::UpstreamConnection>,
+    billing: &BillingTarget,
     raw_batch_id: &str,
     output_file_id: &str,
     usage_request: Option<&Arc<aisix_obs::UsageRequest>>,
 ) -> Result<(), String> {
-    let url = match adapter {
+    let provider_key = &billing.pk_entry.value;
+    let pk_id = &billing.pk_entry.id;
+    let url = match billing.adapter {
         Adapter::AzureOpenai => {
             let base = aisix_provider_azure_openai::AzureUpstreamRef::api_base_url(
                 provider_key.api_base.as_deref(),
@@ -3085,23 +3106,21 @@ async fn attribute_batch_usage(
         }
     };
 
-    let client = crate::http_client::client_for(conn);
-    let mut builder = client.get(&url).timeout(BATCH_ATTRIBUTION_TIMEOUT);
-    builder = match adapter {
-        Adapter::AzureOpenai => {
-            let credential = aisix_provider_azure_openai::resolve_credential(
-                secret,
-                Some(BATCH_ATTRIBUTION_TIMEOUT),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let (name, value) =
-                aisix_provider_azure_openai::auth_header(&credential).map_err(|e| e.to_string())?;
-            builder.header(name, value)
-        }
-        _ => builder.header(header::AUTHORIZATION, format!("Bearer {secret}")),
-    };
-    let resp = builder
+    let mut headers = HeaderMap::new();
+    insert_account_headers(
+        &mut headers,
+        billing.adapter,
+        &billing.secret,
+        &billing.extra_headers,
+        &billing.forwarded_client,
+        Some(BATCH_ATTRIBUTION_TIMEOUT),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let resp = crate::http_client::client_for(provider_key.upstream_connection().as_ref())
+        .get(&url)
+        .timeout(BATCH_ATTRIBUTION_TIMEOUT)
+        .headers(headers)
         .send()
         .await
         .map_err(|e| aisix_gateway::transport_error_message(&e))?;
@@ -3185,14 +3204,14 @@ async fn attribute_batch_usage(
             request_id,
             usage_request: usage_request.cloned(),
             occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
-            model_id: model_id.to_string(),
+            model_id: billing.model_id.clone(),
             api_key_id: api_key_id.to_string(),
-            requested_model: display_name.to_string(),
+            requested_model: billing.display_name.clone(),
             // A batch dispatches to one direct model, which is the entry
             // its caller addressed. Taken from the batch's own record, not
             // looked up by name: the poll runs long after the request, and
             // the model may have been renamed since.
-            requested_model_id: model_id.to_string(),
+            requested_model_id: billing.model_id.clone(),
             prompt_tokens: agg.prompt.min(u32::MAX as u64) as u32,
             completion_tokens: agg.completion.min(u32::MAX as u64) as u32,
             total_tokens: agg.total.recorded(),
