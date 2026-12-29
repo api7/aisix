@@ -457,7 +457,9 @@ fn resolve_datadog_credential_with(
             }
         })
         .collect();
-    let key = lookup(&format!("DD_CRED_{slug}_API_KEY"))?;
+    let key = lookup(&format!("DD_CRED_{slug}_API_KEY"))?
+        .trim()
+        .to_string();
     if key.is_empty() {
         return None;
     }
@@ -993,6 +995,10 @@ mod tests {
     fn resolve_credential_is_none_when_unset_or_blank() {
         // Key absent → None.
         assert_eq!(resolve_datadog_credential_with("missing", |_| None), None);
+        assert_eq!(
+            resolve_datadog_credential_with("x", |_| Some("key\n".into())).as_deref(),
+            Some("key")
+        );
         // Blank value is treated as unset (never POST with an empty key).
         assert_eq!(
             resolve_datadog_credential_with("x", |_| Some(String::new())),

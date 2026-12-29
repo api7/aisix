@@ -338,6 +338,21 @@ fn build_object_store(
     )
 }
 
+/// `endpoint` with the bucket in its host, when it is an Alibaba Cloud OSS
+/// endpoint without one: OSS refuses path-style requests. `None` for any other
+/// endpoint. One that already names the bucket is used as it always was, which
+/// keeps the objects where they are.
+fn oss_bucket_endpoint(endpoint: &str, bucket: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(endpoint).ok()?;
+    let host = url.host_str()?;
+    if !host.ends_with(".aliyuncs.com") || host.starts_with(&format!("{bucket}.")) {
+        return None;
+    }
+    let host = format!("{bucket}.{host}");
+    url.set_host(Some(&host)).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
 fn build_object_store_with_retry(
     provider: ObjectStoreProvider,
     bucket: &str,
@@ -368,10 +383,12 @@ fn build_object_store_with_retry(
                 b = b.with_token(t);
             }
             if let Some(ep) = endpoint {
-                b = b.with_endpoint(ep);
                 // S3-compatible servers (MinIO / emulators) are path-style and
                 // often served over plain http.
-                b = b.with_virtual_hosted_style_request(false);
+                b = match oss_bucket_endpoint(ep, bucket) {
+                    Some(ep) => b.with_endpoint(ep).with_virtual_hosted_style_request(true),
+                    None => b.with_endpoint(ep).with_virtual_hosted_style_request(false),
+                };
                 if ep.starts_with("http://") {
                     b = b.with_allow_http(true);
                 }
@@ -707,7 +724,9 @@ fn resolve_object_store_credential_with(
         })
         .collect();
     let get = |field: &str| -> Option<String> {
-        lookup(&format!("OBJSTORE_CRED_{slug}_{field}")).filter(|v| !v.is_empty())
+        lookup(&format!("OBJSTORE_CRED_{slug}_{field}"))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     };
     match provider {
         ObjectStoreProvider::S3 => Some(ObjectStoreCredentials::S3 {
@@ -1333,7 +1352,11 @@ mod tests {
     async fn receiver_answering(status: u16, body: String) -> wiremock::MockServer {
         let server = wiremock::MockServer::builder().start().await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .insert_header("etag", "\"e\"")
+                    .set_body_string(body),
+            )
             .mount(&server)
             .await;
         server
@@ -1383,6 +1406,30 @@ mod tests {
             .expect("build store against the mock endpoint")
     }
 
+    #[test]
+    fn an_oss_endpoint_takes_the_bucket_into_its_host() {
+        for (endpoint, expected) in [
+            (
+                "https://oss-cn-hangzhou.aliyuncs.com",
+                Some("https://logs.oss-cn-hangzhou.aliyuncs.com"),
+            ),
+            (
+                "https://s3.oss-ap-southeast-1-internal.aliyuncs.com/",
+                Some("https://logs.s3.oss-ap-southeast-1-internal.aliyuncs.com"),
+            ),
+            ("https://logs.oss-cn-hangzhou.aliyuncs.com", None),
+            ("http://minio.internal:9000", None),
+            ("https://account.r2.cloudflarestorage.com", None),
+            ("https://aliyuncs.com.example.com", None),
+        ] {
+            assert_eq!(
+                oss_bucket_endpoint(endpoint, "logs").as_deref(),
+                expected,
+                "{endpoint}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn rejected_put_4xx_is_permanent_for_every_provider() {
         for provider in [
@@ -1410,6 +1457,57 @@ mod tests {
                     "{provider:?} {status} must not be retried: {err}"
                 );
             }
+        }
+    }
+
+    /// Credentials are read without the line break a file ends in, and one that
+    /// still cannot go into a header fails its batches without ending the
+    /// exporter's worker.
+    #[tokio::test]
+    async fn a_credential_with_a_line_break_does_not_stop_the_exporter() {
+        let server = receiver_answering(200, String::new()).await;
+        let cfg = ObjectStoreConfig {
+            provider: ObjectStoreProvider::S3,
+            bucket: "b".into(),
+            prefix: "p".into(),
+            region: None,
+            endpoint: Some(server.uri()),
+            compression: ObjectStoreCompression::None,
+            auth_mode: ObjectStoreAuthMode::CredentialRef,
+            credential_ref: "acme".into(),
+        };
+        for (access_key_id, sent, dropped) in [("akid\n", 2, 0), ("ak\nid", 0, 2)] {
+            let sink =
+                build_object_store_sink_with("line-break".into(), &cfg, false, |key| match key {
+                    "OBJSTORE_CRED_ACME_AWS_ACCESS_KEY_ID" => Some(access_key_id.into()),
+                    "OBJSTORE_CRED_ACME_AWS_SECRET_ACCESS_KEY" => Some("secret\n".into()),
+                    _ => None,
+                });
+            let config = crate::sink::PipelineConfig {
+                max_batch: 1,
+                ..Default::default()
+            };
+            let (handle, worker) = crate::sink::SinkPipeline::new(sink, config);
+            for id in ["r1", "r2"] {
+                assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(event(id)))));
+            }
+            let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+            cancel_tx.send(true).unwrap();
+            tokio::spawn(worker.run(cancel))
+                .await
+                .expect("the worker outlives its deliveries");
+            let stats = handle.stats();
+            assert_eq!(
+                (stats.sent, stats.dropped),
+                (sent, dropped),
+                "{access_key_id:?}"
+            );
+            assert_eq!(
+                stats
+                    .last_error
+                    .is_some_and(|e| e.contains("check the exporter's credentials")),
+                dropped > 0
+            );
         }
     }
 

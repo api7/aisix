@@ -443,8 +443,8 @@ fn resolve_sls_credential_with(
             }
         })
         .collect();
-    let id = lookup(&format!("SLS_CRED_{slug}_AK_ID"))?;
-    let secret = lookup(&format!("SLS_CRED_{slug}_AK_SECRET"))?;
+    let get = |field| lookup(&format!("SLS_CRED_{slug}_{field}")).map(|v| v.trim().to_string());
+    let (id, secret) = (get("AK_ID")?, get("AK_SECRET")?);
     if id.is_empty() || secret.is_empty() {
         return None;
     }
@@ -1001,6 +1001,11 @@ mod tests {
     #[test]
     fn resolve_credential_is_none_when_unset_or_blank() {
         // Neither half present.
+        // A value read from a file keeps the line break the file ends in.
+        assert_eq!(
+            resolve_sls_credential_with("x", |_| Some("value\n".into())),
+            Some(("value".into(), "value".into()))
+        );
         assert_eq!(resolve_sls_credential_with("missing", |_| None), None);
         // Id present, secret missing → still None (never sign half-credentialed).
         let id_only = |key: &str| (key == "SLS_CRED_X_AK_ID").then(|| "id".to_string());

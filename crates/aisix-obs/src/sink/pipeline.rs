@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch, Semaphore};
 // The retry budget is measured on the same clock the backoff sleeps on, so
@@ -23,6 +24,7 @@ use tokio::time::Instant;
 
 use super::{
     ErrorRedactor, EventBatch, IdempotencyMarker, ObservabilitySink, SinkError, SinkRecord,
+    SinkResult,
 };
 use crate::metrics::Metrics;
 
@@ -502,7 +504,7 @@ impl SinkPipeline {
             } else {
                 batch
             };
-            match self.sink.append_batch(batch, &marker).await {
+            match self.append_batch(batch, &marker).await {
                 Ok(ack) => {
                     self.stats.add_sent(ack.accepted as u64);
                     self.stats.record_batch_delivered();
@@ -558,6 +560,29 @@ impl SinkPipeline {
                 }
             }
         }
+    }
+
+    /// One delivery attempt. A panic in it — a client given a credential or an
+    /// endpoint it cannot put in a request — is a permanent failure of this
+    /// batch; it would otherwise end the exporter's worker for good.
+    async fn append_batch(&self, batch: &EventBatch, marker: &IdempotencyMarker) -> SinkResult {
+        let attempt = std::panic::AssertUnwindSafe(self.sink.append_batch(batch, marker));
+        attempt.catch_unwind().await.unwrap_or_else(|panic| {
+            let detail = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            let err = SinkError::Permanent(format!(
+                "delivery panicked; check the exporter's credentials, endpoint and names: {detail}"
+            ));
+            tracing::error!(
+                sink = %self.sink.name(),
+                error = %masked(&err, &self.redactor),
+                "sink delivery panicked",
+            );
+            Err(err)
+        })
     }
 
     /// How long to wait before re-attempting, or `None` when this batch is
