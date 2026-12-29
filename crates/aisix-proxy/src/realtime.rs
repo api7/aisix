@@ -1349,7 +1349,6 @@ async fn run_session(
     let (mut up_tx, mut up_rx) = upstream.split();
 
     let mut usage = SessionUsage::default();
-    let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut close_status: u16 = 200;
     // Paired with `close_status`: every branch that sets a FAILING status
     // also names the failure, so the access log can say why a session
@@ -1418,7 +1417,6 @@ async fn run_session(
                             &model_entry.value.display_name,
                             &realtime_frame_text(&text),
                             true,
-                            &mut monitor_hits,
                         )
                         .await
                         {
@@ -1531,7 +1529,6 @@ async fn run_session(
                             &model_entry.value.display_name,
                             &realtime_frame_text(&text),
                             false,
-                            &mut monitor_hits,
                         )
                         .await
                         {
@@ -1751,7 +1748,7 @@ async fn run_session(
             .as_ref()
             .map(crate::attempt::gateway_error_message)
             .unwrap_or_default(),
-        guardrail_monitor_hits: monitor_hits,
+        guardrail_monitor_hits: crate::usage_attr::monitor_hits(&audit),
         applied_guardrails: crate::usage_attr::applied_guardrails(&audit),
         guardrail_enforced_hits: crate::usage_attr::enforced_hits(&audit),
         guardrail_scores: crate::usage_attr::guardrail_scores(&audit),
@@ -2232,9 +2229,9 @@ async fn guardrail_block_event(
     model_name: &str,
     text: &str,
     input_side: bool,
-    monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
 ) -> Option<(String, ProxyError)> {
-    let (verdict, hits) = if input_side {
+    // The monitor hits are on the chain's audit log.
+    let (verdict, _) = if input_side {
         let chat = aisix_gateway::ChatFormat::new(
             model_name,
             vec![aisix_gateway::ChatMessage::user(text.to_string())],
@@ -2253,7 +2250,6 @@ async fn guardrail_block_event(
         };
         aisix_guardrails::Guardrail::check_output_unmaskable_observed(chain, &synth).await
     };
-    monitor_hits.extend(hits);
     if let aisix_guardrails::GuardrailVerdict::Block {
         reason,
         guardrail_name,

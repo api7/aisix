@@ -206,7 +206,6 @@ async fn serve(
                 .map(|cap| cap as usize)
                 .map(|cap| (aisix_obs::CapturedContent::new(&text, "", cap), cap)),
             audit: Default::default(),
-            hits: Vec::new(),
         };
         let result = crate::attribution::scope(attribution, async {
             let result = task.run(state, &mut auth, &mut client, ws, &mut run).await;
@@ -259,7 +258,6 @@ struct Task {
     transport_detail: Option<String>,
     capture: Option<(aisix_obs::CapturedContent, usize)>,
     audit: crate::usage_attr::GuardrailAudit,
-    hits: Vec<aisix_core::GuardrailMonitorHit>,
 }
 
 impl Task {
@@ -446,9 +444,7 @@ impl Task {
                     &decoded
                 }
             };
-            if let Some((_, err)) =
-                guardrail_block_event(chain, &self.model, text, input, &mut self.hits).await
-            {
+            if let Some((_, err)) = guardrail_block_event(chain, &self.model, text, input).await {
                 return Err(err);
             }
         }
@@ -718,7 +714,7 @@ impl Task {
                 .unwrap_or_default(),
             guardrail_blocked: result.as_ref().is_err_and(|e| e.is_guardrail_block()),
             applied_guardrails: usage::applied_guardrails(&self.audit),
-            guardrail_monitor_hits: self.hits.clone(),
+            guardrail_monitor_hits: usage::monitor_hits(&self.audit),
             guardrail_scores: usage::guardrail_scores(&self.audit),
             guardrail_enforced_hits: usage::enforced_hits(&self.audit),
             guardrail_bypassed_reason: usage::bypass_reason(&self.audit),
