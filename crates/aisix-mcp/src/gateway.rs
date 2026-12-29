@@ -559,11 +559,6 @@ struct ScopedServer {
     /// Disabled servers stay reserved so this scope's callable name surface
     /// does not shift when another server's `enabled` flag is toggled.
     foreign: std::collections::HashSet<String>,
-    /// Whether the caller's ACL can reach this server. One it cannot gets
-    /// no caller credentials, so its token-exchange failure is a missing
-    /// grant, not a sign-in the caller could repeat: it is the ACL that
-    /// answers (an empty list, a refused call), never an auth challenge.
-    reachable: bool,
 }
 
 impl McpGateway {
@@ -651,9 +646,7 @@ impl McpGateway {
     /// caller with the token it has, checked before any MCP message is served
     /// for the same reason as [`McpGateway::preflight_upstream_auth`].
     pub async fn preflight_user_oauth(&self) -> Option<UserOAuthFailure> {
-        if !self.scoped.as_ref()?.reachable {
-            return None;
-        }
+        self.scoped.as_ref()?;
         let upstream = self.upstreams.first()?;
         match upstream.bridge.preflight_auth().await {
             Err(McpError::UserOAuth(error)) => Some(error.failure),
@@ -668,9 +661,7 @@ impl McpGateway {
     /// in from how its first request is answered. Other auth types, and the
     /// aggregated gateway, pass without contacting anything.
     pub async fn preflight_upstream_auth(&self) -> Option<TokenExchangeFailure> {
-        if !self.scoped.as_ref()?.reachable {
-            return None;
-        }
+        self.scoped.as_ref()?;
         let upstream = self.upstreams.first()?;
         match upstream.bridge.preflight_auth().await {
             Err(McpError::TokenExchange(error)) => Some(error.failure),
@@ -679,9 +670,6 @@ impl McpGateway {
     }
 
     fn note_auth_failure(&self, error: &McpError) {
-        if self.scoped.as_ref().is_some_and(|scoped| !scoped.reachable) {
-            return;
-        }
         match error {
             McpError::TokenExchange(error) => {
                 let _ = self.auth_failure.set(error.clone());
@@ -743,7 +731,7 @@ impl McpGateway {
                 // cleartext warning covers both.
                 crate::bridge::warn_cleartext_credential(&entry.value);
                 let name = entry.value.name.clone();
-                let bridge = bridge_for(entry, client_headers, caller, &acl);
+                let bridge = bridge_for(entry, client_headers, caller);
                 (name, bridge)
             })
             .collect::<Vec<_>>();
@@ -769,7 +757,10 @@ impl McpGateway {
     }
 
     /// [`McpGateway::from_snapshot_scoped`], forwarding client headers the
-    /// same way [`McpGateway::from_snapshot_for_request`] does.
+    /// same way [`McpGateway::from_snapshot_for_request`] does. A server that
+    /// `acl` cannot reach is left out here too, so it is the ACL that answers
+    /// (an empty list, a refused call), never the server or a sign-in
+    /// challenge.
     pub fn from_snapshot_scoped_for_request(
         snapshot: &AisixSnapshot,
         server: &str,
@@ -785,7 +776,10 @@ impl McpGateway {
         crate::bridge::warn_cleartext_credential(&entry.value);
         let name = entry.value.name.clone();
         let reachable = acl.may_reach_server(&name, &entry.id);
-        let bridge = bridge_for(entry, client_headers, caller, &acl);
+        let upstream = reachable.then(|| {
+            let bridge = bridge_for(entry, client_headers, caller);
+            (name.clone(), bridge)
+        });
         let foreign = snapshot
             .mcp_servers
             .entries()
@@ -793,12 +787,9 @@ impl McpGateway {
             .filter(|e| e.value.name != name)
             .map(|e| e.value.name.clone())
             .collect();
-        let mut gateway = McpGateway::new([(name.clone(), bridge)]).with_tool_acl(acl);
-        gateway.scoped = Some(Arc::new(ScopedServer {
-            name,
-            foreign,
-            reachable,
-        }));
+        let mut gateway = McpGateway::new(upstream).with_tool_acl(acl);
+        gateway.none_reachable = !reachable;
+        gateway.scoped = Some(Arc::new(ScopedServer { name, foreign }));
         Some(gateway)
     }
 
@@ -1176,7 +1167,6 @@ fn bridge_for(
     entry: Arc<ResourceEntry<aisix_core::McpServer>>,
     client_headers: Option<&http::HeaderMap>,
     caller: &CallerCredentials,
-    acl: &ToolAcl,
 ) -> Arc<dyn McpBridge> {
     let mut forwarded = forwarded_client_headers(&entry.value, client_headers);
     if matches!(
@@ -1190,12 +1180,6 @@ fn bridge_for(
         // gateway credential itself.
         forwarded.retain(|(name, _)| name != http::header::AUTHORIZATION);
     }
-    let no_caller = CallerCredentials::default();
-    let caller = if acl.may_reach_server(&entry.value.name, &entry.id) {
-        caller
-    } else {
-        &no_caller
-    };
     match entry.value.server_type {
         McpServerType::Mcp => {
             let mut upstream = upstream_from_mcp_server(&entry.value)

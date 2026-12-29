@@ -52,8 +52,12 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
   let etcdReachable = false;
   const keyIds: Record<string, string> = {};
 
-  const post = async (token: string, body: unknown): Promise<RpcReply> => {
-    const res = await fetch(`${app!.proxyUrl}/mcp`, {
+  const post = async (
+    token: string,
+    body: unknown,
+    path = "/mcp",
+  ): Promise<RpcReply> => {
+    const res = await fetch(`${app!.proxyUrl}${path}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
@@ -196,6 +200,29 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
       (l) => l.includes(NO_GRANT_WARN) && l.includes(`api_key_id="${keyIds[KEY_NO_MATCH]}"`),
     );
     expect(wrong).toEqual([]);
+  });
+
+  test("the single-server endpoint does not ask a server the key cannot reach", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+
+    const listed = await post(
+      KEY_NO_MATCH,
+      { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} },
+      "/mcp/alpha",
+    );
+    expect(listed.status).toBe(200);
+    expect(listed.json?.result?.tools).toEqual([]);
+
+    const line = await waitForLogLine(
+      app,
+      (l) =>
+        l.includes("proxy request completed") &&
+        l.includes(`api_key_id="${keyIds[KEY_NO_MATCH]}"`) &&
+        l.includes('path="/mcp/{server}"'),
+      "the access-log line of the single-server endpoint",
+    );
+    expect(line).toContain("tools_total=0");
+    expect(line).toContain("tools_returned=0");
   });
 
   test("a granted key logs both counts and warns not at all", async (ctx) => {
