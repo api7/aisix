@@ -39,28 +39,16 @@
 //!   <https://www.rfc-editor.org/rfc/rfc6749#section-4.4>
 
 use aisix_gateway::bridge::TokenIssuer;
+use aisix_gateway::token_cache::{TokenCache, MINT_TIMEOUT};
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 
 /// Default scope for Azure OpenAI Service. Per Microsoft's docs the
 /// `.default` suffix tells AAD to issue a token covering every
 /// permission the app registration is configured for — the standard
 /// pattern for non-interactive service-to-service auth.
 pub(crate) const AZURE_OPENAI_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
-
-/// Refresh cached tokens at least this many seconds before their
-/// reported expiry. Prevents a request from picking up a token that
-/// expires while the request is mid-flight.
-const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
-
-/// Longest one token mint may take. Requests that miss the cache together
-/// wait for one mint, so a stalled one must give up rather than hold them.
-const MINT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// AAD app-registration credentials for the `client_credentials`
 /// grant. Field names match the JSON shape an operator pastes
@@ -203,19 +191,6 @@ pub(crate) struct TokenResponse {
     pub(crate) expires_in: u64,
 }
 
-/// Serialises the mints of one cache key and counts the failed ones.
-#[derive(Default)]
-struct MintSlot {
-    lock: tokio::sync::Mutex<()>,
-    failures: std::sync::atomic::AtomicU64,
-}
-
-#[derive(Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at: Instant,
-}
-
 /// In-process token cache + minter. One instance per
 /// `AzureOpenAiBridge`. Cache is keyed by a fingerprint of the whole
 /// credential, so ProviderKeys backed by the same app registration
@@ -223,6 +198,7 @@ struct CachedToken {
 /// under one app — get their own. Keying by `(tenant_id, client_id)`
 /// alone would pin the pre-rotation token for its full TTL, since
 /// rotation issues a new secret under the same app registration.
+#[derive(Clone)]
 pub(crate) struct TokenMinter {
     pub(crate) client: Client,
     /// Never proxied: the managed-identity endpoint is link-local, so an
@@ -234,11 +210,7 @@ pub(crate) struct TokenMinter {
     /// Where an Azure Arc agent may point at its challenge key file;
     /// replaced in tests, which cannot write to the real directory.
     pub(crate) arc_key_dir: std::path::PathBuf,
-    cache: Arc<RwLock<HashMap<String, CachedToken>>>,
-    /// One slot per cache key, held while minting, so requests that miss
-    /// the cache together wait for one mint instead of each calling the
-    /// token endpoint.
-    mint_slots: Arc<std::sync::Mutex<HashMap<String, Arc<MintSlot>>>>,
+    pub(crate) cache: TokenCache,
     /// Test-only override for the AAD token endpoint. In production
     /// the URL is derived from the tenant id; tests substitute a
     /// wiremock URI here.
@@ -261,8 +233,7 @@ impl TokenMinter {
                 }),
             env: crate::entra_default_chain::process_env(),
             arc_key_dir: crate::entra_default_chain::ARC_KEY_DIR.into(),
-            cache: Arc::new(RwLock::new(HashMap::new())),
-            mint_slots: Arc::default(),
+            cache: TokenCache::default(),
             #[cfg(test)]
             token_endpoint_override: None,
         }
@@ -282,62 +253,12 @@ impl TokenMinter {
     /// when one exists and is unexpired; otherwise mints a fresh one
     /// and caches it.
     pub async fn get_token(&self, creds: &AadCredentials) -> Result<String, BridgeError> {
-        self.cached(creds.cache_key(), self.mint(creds)).await
-    }
-
-    /// The cached token under `key`, or the one `mint` yields — `(token,
-    /// expires_in seconds)` — cached until shortly before it expires.
-    pub(crate) async fn cached(
-        &self,
-        key: String,
-        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
-    ) -> Result<String, BridgeError> {
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.get(&key) {
-                if cached.expires_at > Instant::now() {
-                    return Ok(cached.access_token.clone());
-                }
-            }
-        }
-        let slot = Arc::clone(
-            self.mint_slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(key.clone())
-                .or_default(),
-        );
-        let failures = slot.failures.load(std::sync::atomic::Ordering::Acquire);
-        let minting = slot.lock.lock().await;
-        if let Some(cached) = self.cache.read().await.get(&key) {
-            if cached.expires_at > Instant::now() {
-                return Ok(cached.access_token.clone());
-            }
-        }
-        // The mint this request waited for failed: mint again without
-        // queueing behind the others, which would each wait a full mint.
-        let _minting = (slot.failures.load(std::sync::atomic::Ordering::Acquire) == failures)
-            .then_some(minting);
-        let minted = tokio::time::timeout(MINT_TIMEOUT, mint)
+        self.cache
+            .get(creds.cache_key(), MINT_TIMEOUT, || {
+                let (minter, creds) = (self.clone(), creds.clone());
+                async move { minter.mint(&creds).await }
+            })
             .await
-            .unwrap_or_else(|_| {
-                Err(BridgeError::Transport(format!(
-                    "token mint did not finish within {}s",
-                    MINT_TIMEOUT.as_secs()
-                )))
-            });
-        if minted.is_err() {
-            slot.failures
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
-        let (access_token, expires_in_secs) = minted?;
-        let cached = CachedToken {
-            access_token: access_token.clone(),
-            expires_at: Instant::now()
-                + Duration::from_secs(expires_in_secs).saturating_sub(TOKEN_REFRESH_SAFETY_MARGIN),
-        };
-        self.cache.write().await.insert(key, cached);
-        Ok(access_token)
     }
 
     /// Mint a fresh token by POSTing the client_credentials grant
@@ -400,29 +321,10 @@ impl TokenMinter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stalled_mint_gives_up_and_a_waiting_request_mints_again() {
-        let minter = TokenMinter::new(Client::new());
-        let stalled = minter.cached("k".into(), std::future::pending());
-        let waiting = async {
-            tokio::task::yield_now().await;
-            minter
-                .cached("k".into(), async { Ok(("fresh".to_string(), 3600)) })
-                .await
-        };
-        let (stalled, waiting) =
-            tokio::time::timeout(MINT_TIMEOUT * 2, async { tokio::join!(stalled, waiting) })
-                .await
-                .expect("a stalled mint must not hold the requests waiting for it");
-        assert!(
-            matches!(stalled, Err(BridgeError::Transport(_))),
-            "{stalled:?}"
-        );
-        assert_eq!(waiting.unwrap(), "fresh");
-    }
 
     fn sample_creds() -> AadCredentials {
         AadCredentials {

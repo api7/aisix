@@ -13,29 +13,29 @@
 //! reported expiry. [`invalidate`] drops an entry when the upstream rejects
 //! the token. Concurrent misses on one key share a single exchange.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aisix_core::McpTokenExchangeProfile;
-use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Deserialize;
 
 use crate::error::{McpError, TokenExchangeError, TokenExchangeFailure};
-use crate::token_cache::{token_lifetime, TokenCache};
+use crate::token_cache::{expires_in_secs, token_lifetime, Flights, TokenCache};
 
 /// RFC 7523 JWT bearer grant, which Microsoft Entra ID's On-Behalf-Of flow
 /// is built on.
 const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-/// RFC 6749 §5.2 error codes that blame the gateway's own client
-/// registration or configuration rather than the caller's token, so a
-/// fresh caller sign-in cannot fix them.
+/// Error codes that blame the gateway's own client registration or
+/// configuration rather than the caller's token, so a fresh caller sign-in
+/// cannot fix them. `invalid_resource` is Entra's own, for a scope whose
+/// application the tenant does not have.
 const GATEWAY_FAULT_ERRORS: &[&str] = &[
     "invalid_client",
     "unauthorized_client",
     "unsupported_grant_type",
     "invalid_target",
+    "invalid_resource",
     "invalid_scope",
 ];
 
@@ -68,9 +68,11 @@ pub struct TokenExchangeConfig {
     pub client_secret: String,
     /// Scopes requested for the upstream token, joined with spaces.
     pub scopes: Vec<String>,
-    /// Identifies the upstream server the exchanged token is for, folded
-    /// into the cache key.
+    /// Name of the upstream server the exchanged token is for.
     pub server: String,
+    /// Its URL, which with the name keeps one server's token from another.
+    /// Left out of `Debug`: its query may carry a credential.
+    pub server_url: String,
 }
 
 impl std::fmt::Debug for TokenExchangeConfig {
@@ -91,14 +93,9 @@ fn cache() -> &'static TokenCache {
     CACHE.get_or_init(|| TokenCache::new(Some(MAX_CACHED_TOKENS)))
 }
 
-/// One exchange in progress, awaited by every concurrent miss on its key.
-/// Its outcome — token or failure — goes to all of them; it leaves the map
-/// when it completes, so a failure is never served to a later request.
-type Flight = Shared<BoxFuture<'static, Result<String, TokenExchangeError>>>;
-
-fn inflight() -> &'static Mutex<HashMap<String, Flight>> {
-    static INFLIGHT: OnceLock<Mutex<HashMap<String, Flight>>> = OnceLock::new();
-    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+fn flights() -> &'static Flights<TokenExchangeError> {
+    static FLIGHTS: OnceLock<Flights<TokenExchangeError>> = OnceLock::new();
+    FLIGHTS.get_or_init(Flights::new)
 }
 
 /// SHA-256 over every input that shapes the exchanged token, each
@@ -119,6 +116,7 @@ fn cache_key(cfg: &TokenExchangeConfig, subject: &str) -> String {
         cfg.client_secret.as_str(),
         scopes.as_str(),
         cfg.server.as_str(),
+        cfg.server_url.as_str(),
     ] {
         hasher.update(&(part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
@@ -144,46 +142,16 @@ pub(crate) async fn get_or_exchange(
     {
         return Err(TokenExchangeFailure::Misconfigured.into());
     }
-    let key = cache_key(cfg, subject);
-    if let Some(token) = cache().get(&key) {
-        return Ok(token);
-    }
-    let flight = inflight()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(key.clone())
-        .or_insert_with(|| start_flight(key, cfg.clone(), subject.to_owned()))
-        .clone();
-    flight.await.map_err(McpError::TokenExchange)
-}
-
-/// The exchange behind one [`Flight`], spawned so that it finishes and
-/// leaves the in-flight map even when every waiter goes away (a client
-/// disconnect, an upstream connect timeout) — otherwise the abandoned
-/// flight would stay in the map and be resumed, stale, by a later request.
-fn start_flight(key: String, cfg: TokenExchangeConfig, subject: String) -> Flight {
-    let task = tokio::spawn(async move {
-        // A flight that finished between this caller's cache miss and its
-        // lookup in the in-flight map has already cached the token.
-        let outcome = match cache().get(&key) {
-            Some(token) => Ok(token),
-            None => exchange(&cfg, &subject).await.map(|(token, lifetime)| {
-                cache().insert(key.clone(), &token, lifetime);
-                token
-            }),
-        };
-        inflight()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
-        outcome
-    });
-    async move {
-        task.await
-            .unwrap_or_else(|_| Err(TokenExchangeFailure::Unavailable.into()))
-    }
-    .boxed()
-    .shared()
+    let fetch = || {
+        let (cfg, subject) = (cfg.clone(), subject.to_owned());
+        async move { exchange(&cfg, &subject).await }
+    };
+    flights()
+        .get_or_fetch(cache(), cache_key(cfg, subject), fetch, || {
+            TokenExchangeFailure::Unavailable.into()
+        })
+        .await
+        .map_err(McpError::TokenExchange)
 }
 
 /// Drop the cached token for `(cfg, subject)` so the next call exchanges
@@ -361,16 +329,6 @@ async fn exchange(
     Ok((access_token, lifetime))
 }
 
-/// `expires_in` as seconds. Entra ID returns it as a number; some
-/// endpoints send a numeric string.
-fn expires_in_secs(value: &serde_json::Value) -> Option<u64> {
-    match value {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 /// Shared handle used by the bridges: the config plus the caller's subject.
 #[derive(Clone, Debug)]
 pub struct TokenExchangeAuth {
@@ -457,14 +415,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_exchange_logs_its_cause_and_no_credential() {
-        let cfg = TokenExchangeConfig {
-            profile: Some(McpTokenExchangeProfile::EntraObo),
-            token_url: "http://127.0.0.1:1/token".to_string(),
-            client_id: "cid".into(),
-            client_secret: "obo-secret-LEAK".into(),
-            scopes: vec!["api://x/.default".into()],
-            server: "s".into(),
-        };
+        let row: aisix_core::McpServer = serde_json::from_value(serde_json::json!({
+            "name": "s",
+            "url": "https://upstream.example/mcp?api_key=url-LEAK",
+            "auth_type": "oauth2_token_exchange",
+            "token_exchange_profile": "entra_obo",
+            "token_url": "http://127.0.0.1:1/token",
+            "client_id": "cid",
+            "secret": "obo-secret-LEAK",
+            "scopes": ["api://x/.default"],
+        }))
+        .unwrap();
+        let cfg = crate::bridge::token_exchange_config(&row);
         let (result, logged) = capture_logs(exchange(&cfg, "subject-LEAK")).await;
         let failure = result.expect_err("nothing listens");
         assert_eq!(failure.failure, TokenExchangeFailure::Unavailable);
@@ -476,6 +438,7 @@ mod tests {
             "upstream token exchange request failed: connection refused"
         );
         assert!(logged.to_lowercase().contains("refused"), "{logged}");
+        assert!(logged.contains("server=s "), "{logged}");
         assert!(!logged.contains("LEAK"), "{logged}");
     }
 }

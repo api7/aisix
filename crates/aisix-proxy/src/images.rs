@@ -1251,6 +1251,7 @@ mod tests {
                 _ctx: &BridgeContext,
             ) -> Result<ChatResponse, BridgeError> {
                 Ok(ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: "stub".into(),

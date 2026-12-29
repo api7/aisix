@@ -50,13 +50,14 @@ describe("mcp guardrails e2e: /mcp", () => {
   let etcdReachable = false;
   let seed: SeedClient;
 
-  const post = async (body: unknown): Promise<RpcReply> => {
+  const post = async (body: unknown, headers: Record<string, string> = {}): Promise<RpcReply> => {
     const res = await fetch(`${app!.proxyUrl}/mcp`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${KEY}`,
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
+        ...headers,
       },
       body: JSON.stringify(body),
     });
@@ -96,8 +97,10 @@ describe("mcp guardrails e2e: /mcp", () => {
     if (!etcdReachable) return;
 
     alpha = await startMcpUpstream("alpha", { structuredTool: true });
-    beta = await startMcpUpstream("beta");
-    app = await spawnApp();
+    beta = await startMcpUpstream("beta", {
+      toolFaults: { large: { kind: "large", textBytes: 256 * 1024, framing: "json" } },
+    });
+    app = await spawnApp({ requestBodyLimitBytes: 64 * 1024 });
     seed = new SeedClient(etcd, app.etcdPrefix);
 
     const alphaId = randomUUID();
@@ -198,6 +201,50 @@ describe("mcp guardrails e2e: /mcp", () => {
     expect(blocked.json?.result?.isError).toBe(true);
     expect(blocked.json?.result?.content?.[0]?.text).toContain("tool result");
     expect(blocked.json?.result?.structuredContent).toBeUndefined();
+  });
+
+  test("a call that can be read in two ways is refused", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    // The MCP service would run each of these with the text it finds.
+    const text = JSON.stringify(EVERYWHERE_PATTERN);
+    const key = "$serde_json::private::RawValue";
+    const call = (args: string) =>
+      `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"beta__echo","arguments":${args}}}`;
+    for (const body of [
+      call(`{"text":{"${key}":${JSON.stringify(text)}}}`),
+      call(`{"text":{"${key}":${JSON.stringify(text)}},"${key}":"x"}`),
+      call(`{"${key}":"x","text":${text}}`),
+      call(`{"\\u0024${key.slice(1)}":"x","text":${text}}`),
+    ]) {
+      const res = await fetch(`${app.proxyUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${KEY}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body,
+      });
+      expect(res.status, body).toBe(400);
+      expect(await res.json(), body).toMatchObject({ error: { code: -32600 } });
+    }
+  });
+
+  test("a result larger than the request limit is scanned and returned", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const reply = await callTool("beta__large", "hi");
+    expect(reply.status).toBe(200);
+    expect(reply.json?.result?.content?.[0]?.text).toHaveLength(256 * 1024);
+  });
+
+  test("a call the endpoint refuses keeps its own status and reason", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const reply = await post(
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "beta__echo", arguments: { text: "hi" } } },
+      { accept: "application/json" },
+    );
+    expect(reply.status).toBe(406);
+    expect(reply.json?.result).toBeUndefined();
   });
 
   test("an mcp_server scope governs only its own server", async (ctx) => {

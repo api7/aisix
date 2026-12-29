@@ -150,8 +150,7 @@ pub(crate) fn emit(
         return;
     }
     // `/mcp` and `/a2a` resolve their principal without this extractor, so
-    // they reach here with none — and their own events carry no source IP
-    // or user agent either, which is exactly what the default renders.
+    // they reach here with none; `base_event` reads theirs elsewhere.
     let client = ctx.client.clone().unwrap_or_default();
     let snap = state.snapshot.load();
     // Same reason: this family's own events state their protocol outright,
@@ -409,6 +408,8 @@ fn base_event(
             usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller)
         }
         None => {
+            event.client_source_ip.clone_from(&ctx.origin.source_ip);
+            event.client_user_agent.clone_from(&ctx.origin.user_agent);
             if let Some(auth) = ctx.auth.as_ref() {
                 usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
             }

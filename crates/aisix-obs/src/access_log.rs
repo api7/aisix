@@ -310,8 +310,8 @@ pub struct McpAccessLog<'a> {
     pub method: Option<&'a str>,
     /// `tools/call` only: the tool name as the caller sent it.
     pub tool: Option<&'a str>,
-    /// `tools/list` only: tools the upstreams returned, summed, before the
-    /// caller's ACL filtered them.
+    /// `tools/list` only: tools the upstreams the caller can reach returned,
+    /// summed, before the caller's ACL filtered them.
     pub tools_total: Option<u32>,
     /// `tools/list` only: tools left after ACL filtering — what the caller
     /// actually received.
