@@ -2697,12 +2697,12 @@ async fn responses_cross_provider_to_target(
         let stream_hold = reservation.take().map(|r| r.into_stream_hold());
         let limiter_c = std::sync::Arc::clone(&state.limiter);
         // Token-estimation fallback context (AISIX-Cloud#1074): the request
-        // body is cloned because the stream owns it until an end-of-stream
+        // body is copied because the stream owns it until an end-of-stream
         // Drop. Tokenized only if the bridged upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             model.upstream_model().unwrap_or("unknown"),
             crate::headroom::final_prompt(|| {
-                crate::token_estimate::PromptInput::Responses(body.clone())
+                crate::token_estimate::PromptInput::responses_text(body)
             }),
         );
         let sse_body = crate::responses_bridge::build_responses_bridge_stream(

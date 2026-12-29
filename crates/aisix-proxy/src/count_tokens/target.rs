@@ -533,7 +533,7 @@ impl Attempt<'_> {
                 &self.request.body,
             );
             let body = aisix_provider_anthropic::strip_billing_header_attribution(&body);
-            let body = aisix_provider_anthropic::strip_unsigned_thinking_blocks(&body);
+            let body = aisix_provider_anthropic::claude_history(&body);
             let (body, _) = crate::effort_mapping::anthropic_request(&body, self.model);
             let mut body = body.into_owned();
             if let Some(messages) = body.get_mut("messages") {
@@ -726,7 +726,7 @@ impl Attempt<'_> {
             &self.request.body,
         );
         let body = if crate::dispatch::is_first_party_anthropic(self.snapshot, self.model) {
-            aisix_provider_anthropic::strip_unsigned_thinking_blocks(&body)
+            aisix_provider_anthropic::claude_history(&body)
         } else {
             aisix_provider_anthropic::strip_billing_header_attribution(&body)
         };

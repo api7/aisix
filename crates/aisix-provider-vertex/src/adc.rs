@@ -297,10 +297,7 @@ fn runs_an_executable(credential: &serde_json::Value) -> bool {
 
 /// Send a token request and read `{access_token, expires_in}`.
 pub(crate) async fn token_exchange(req: reqwest::RequestBuilder) -> Minted {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+    let resp = BridgeError::send_token_exchange(PHASE, req).await?;
     if !resp.status().is_success() {
         return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
     }
@@ -327,14 +324,15 @@ pub(crate) async fn impersonate(
     let body = aisix_gateway::json_body(&body).map_err(|e| {
         credential_error(format_args!("cannot encode the impersonation request: {e}"))
     })?;
-    let resp = client
-        .post(endpoint)
-        .bearer_auth(source_token)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+    let resp = BridgeError::send_token_exchange(
+        PHASE,
+        client
+            .post(endpoint)
+            .bearer_auth(source_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body),
+    )
+    .await?;
     if !resp.status().is_success() {
         return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
     }
