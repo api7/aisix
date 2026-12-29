@@ -134,6 +134,9 @@ async function startJobsUpstream(): Promise<JobsUpstream> {
       if (method === "DELETE" && seg[2] === "files" && seg.length === 4) {
         return json(200, { id: seg[3], object: "file", deleted: true });
       }
+      if (method === "POST" && path === "/v1/fine_tuning/jobs") {
+        return json(200, { ...JSON.parse(body), id: `ftjob-${++seq}`, object: "fine_tuning.job" });
+      }
       if (method === "POST" && path === "/v1/batches") {
         const parsed = JSON.parse(body);
         const n = ++seq;
