@@ -1709,8 +1709,7 @@ async fn check_input_models(
     target: &JobTarget,
     raw_file_id: &str,
     query: Option<&str>,
-    source_ip: &str,
-    request_id: &str,
+    client: &ClientContext,
 ) -> Result<Option<(StatusCode, HeaderMap, Bytes)>, ProxyError> {
     use std::ops::ControlFlow;
 
@@ -1725,7 +1724,7 @@ async fn check_input_models(
         Method::GET,
         &url,
         UpstreamBody::Empty,
-        request_id,
+        &client.request_id,
         ReadBudget::PerChunk,
     )
     .await?;
@@ -1749,8 +1748,8 @@ async fn check_input_models(
         match usable.first() {
             None if any_model => None,
             None => Some(ProxyError::BatchLineModelForbidden { model, line }),
-            Some(_) if usable.iter().any(|m| m.value.ip_allowed(source_ip)) => None,
-            Some(entry) => crate::dispatch::check_ip_access(&entry.value, source_ip)
+            Some(_) if usable.iter().any(|m| m.value.ip_allowed(&client.source_ip)) => None,
+            Some(entry) => crate::dispatch::check_ip_access(&entry.value, &client.source_ip)
                 .err()
                 .map(|_| ProxyError::BatchLineModelIpRestricted { model, line }),
         }
@@ -1922,8 +1921,7 @@ pub(crate) async fn create_batch(
                 &target,
                 &file.raw,
                 query.as_deref(),
-                &client.source_ip,
-                &request_id,
+                &client,
             )
             .await?
         };
