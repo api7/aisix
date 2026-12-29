@@ -243,7 +243,7 @@ describe("usage client source e2e (#492): source IP + User-Agent on usage events
     }, 60_000);
   }
 
-  test("MCP and A2A calls carry both too, also when the caller hangs up", async (ctx) => {
+  test.concurrent("MCP and A2A calls carry both too, also when the caller hangs up", async (ctx) => {
     if (!etcdReachable || !otlp) return ctx.skip();
     const mcp = await startMcpUpstream("source");
     const asked: string[] = [];
@@ -275,7 +275,7 @@ describe("usage client source e2e (#492): source IP + User-Agent on usage events
         });
       }
       await seed.createApiKey({
-        key_hash: CALLER_KEY_HASH, allowed_models: [], allowed_agents: ["*"], allowed_tools: ["*"],
+        key_hash: CALLER_KEY_HASH, allowed_models: [], allowed_agents: ["*"], mcp_access: { allow: ["*"] },
       });
       const send = (path: string, method: string, params: unknown, marker: string, signal?: AbortSignal) =>
         fetch(`${app.proxyUrl}${path}`, {
@@ -291,7 +291,7 @@ describe("usage client source e2e (#492): source IP + User-Agent on usage events
           signal,
         });
       await waitConfigPropagation(async () => {
-        const r = await send("/a2a/answers", "message/send", {}, "gate");
+        const r = await fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } });
         await r.text();
         return r.status === 200;
       });
@@ -299,7 +299,7 @@ describe("usage client source e2e (#492): source IP + User-Agent on usage events
       const message = { message: { role: "user", parts: [] } };
       const tool = await send("/mcp", "tools/call", { name: "source__echo", arguments: { text: "hi" } }, "source/mcp");
       expect(tool.status).toBe(200);
-      await tool.text();
+      expect(await tool.text()).toContain("source:hi");
       const reply = await send("/a2a/answers", "message/send", message, "source/a2a");
       expect(reply.status).toBe(200);
       await reply.text();

@@ -221,7 +221,7 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(row.get("error_message")).toMatch(/^failed to read upstream A2A response(?:$|: )/);
   });
 
-  test("a connection cut after the task completed is not a failed call", async (ctx) => {
+  test.concurrent("a connection cut after the task completed is not a failed call", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const res = await request("completed", "message/stream");
     const body = await res.text();
@@ -233,7 +233,7 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(row.get("error_class") ?? "").toBe("");
   });
 
-  test("a caller that leaves with the agent's one Message has not abandoned the stream", async (ctx) => {
+  test.concurrent("a caller that leaves with the agent's one Message has not abandoned the stream", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const res = await request("message", "message/stream");
     const reader = res.body!.getReader();
