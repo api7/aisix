@@ -1377,6 +1377,10 @@ fn namespace_tool_map(
             })
         })
         .collect();
+    let mut declared = HashMap::<&str, usize>::new();
+    for m in &members {
+        *declared.entry(&m.name).or_default() += 1;
+    }
     let mut map = std::collections::BTreeMap::new();
     for m in &members {
         let chat_name = namespace_chat_tool_name(&m.namespace, &m.name);
@@ -1385,7 +1389,7 @@ fn namespace_tool_map(
         }
     }
     for m in &members {
-        let unique = members.iter().filter(|o| o.name == m.name).count() == 1;
+        let unique = declared[m.name.as_str()] == 1;
         if unique && !top_level.contains(m.name.as_str()) {
             map.insert(m.name.clone(), m.clone());
         }
@@ -3444,6 +3448,7 @@ pub fn build_responses_bridge_stream(
                             } else if w.passes(&held_chunks, &chunk) {
                                 release.push(chunk);
                             } else {
+                                held_bytes.add(crate::held_content::chat_chunk_raw(&chunk));
                                 let model = model_label.clone();
                                 let synth = move |text: String| ChatResponse {
                                     logprobs: None,
@@ -3469,10 +3474,12 @@ pub fn build_responses_bridge_stream(
                                 }
                                 match step {
                                     crate::chunk_window::WindowStep::Held => {}
-                                    crate::chunk_window::WindowStep::Released(chunks) => release = chunks,
+                                    crate::chunk_window::WindowStep::Released(chunks) => {
+                                        release = chunks;
+                                        held_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
+                                    }
                                     end => window_end = Some(end),
                                 }
-                                held_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
                             }
                         }
                     }
