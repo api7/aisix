@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -400,6 +402,45 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
       expect((await call()).status).toBe(200);
     } finally {
       release();
+    }
+  });
+
+  test("a video download that stalls part-way is broken off", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    // Without a `Content-Length`, which would show the short read by itself.
+    const upstream = createServer((req, res) => {
+      if (!req.url!.endsWith("/content")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(completed));
+        return;
+      }
+      res.writeHead(200, { "content-type": "video/mp4" });
+      res.write("partial");
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    try {
+      const pk = await seed.createProviderKey({
+        display_name: "sora-stall-pk",
+        provider: "openai",
+        api_key: PROVIDER_SECRET,
+        api_base: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`,
+      });
+      const model = await seed.createModel({
+        display_name: "sora-stall",
+        provider: "openai",
+        model_name: "sora-2-mock",
+        provider_key_id: pk.id,
+        stream_timeout: 500,
+      });
+      await readyAfterWrites();
+      const res = await getVideo(syntheticId(model.id, "sora-stall", "video_attempt"), "/content");
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      expect(Buffer.from((await reader.read()).value!).toString()).toBe("partial");
+      await expect(reader.read()).rejects.toThrow();
+    } finally {
+      upstream.closeAllConnections();
+      upstream.close();
     }
   });
 

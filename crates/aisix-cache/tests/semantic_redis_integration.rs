@@ -589,18 +589,40 @@ async fn probe_fails_on_a_database_that_holds_no_index() {
     };
     let err = store(on(1)).await.probe().await.unwrap_err();
     assert!(err.to_string().contains("db != 0"), "{err}");
-    // Twice: the probe leaves nothing behind that fails the next one.
     let ns = unique("probe-left");
     let zero = store(on(0)).await.with_env_namespace(&ns);
-    zero.probe().await.unwrap();
-    zero.probe().await.unwrap();
     let mut conn = redis::Client::open(url.as_str())
         .unwrap()
         .get_multiplexed_async_connection()
         .await
         .unwrap();
-    let names: Vec<String> = redis::cmd("FT._LIST").query_async(&mut conn).await.unwrap();
-    assert!(!names.iter().any(|n| n.contains(&ns)), "{names:?}");
+    // Twice: the probe leaves nothing behind that fails the next one.
+    for _ in 0..2 {
+        zero.probe().await.unwrap();
+        let names: Vec<String> = redis::cmd("FT._LIST").query_async(&mut conn).await.unwrap();
+        assert!(!names.iter().any(|n| n.contains(&ns)), "{names:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_identical_vector_hits_at_threshold_one() {
+    let Some(url) = vector_url() else { return };
+    let policy = unique("p-identical");
+    let store = connect_ns(&url, &policy).await;
+    // Rounding differs from vector to vector, so one would prove nothing.
+    for i in 0..20u32 {
+        let vector: Vec<f32> = (0..64).map(|d| ((i * 64 + d) as f32 * 0.7).sin()).collect();
+        let scope = format!("fp-{i}");
+        store
+            .store(&policy, 0, &scope, "k", vector.clone(), resp("a"), TTL, 100)
+            .await
+            .unwrap();
+        let hit = store
+            .lookup(&policy, 0, &scope, &vector, 1.0)
+            .await
+            .unwrap();
+        assert!(hit.is_some(), "vector {i}");
+    }
 }
 
 #[tokio::test]

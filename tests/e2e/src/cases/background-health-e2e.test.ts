@@ -373,8 +373,8 @@ test("shutdown does not wait for a background check that is not answered", async
     await exited;
     expect(app.exitCode()).toBe(0);
   } finally {
-    await app?.exit();
     silent.closeAllConnections();
-    await new Promise<void>((resolve) => silent.close(() => resolve()));
+    silent.close();
+    await app?.exit();
   }
 }, 60_000);

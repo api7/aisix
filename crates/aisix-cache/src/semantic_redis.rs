@@ -564,7 +564,7 @@ impl SemanticCacheStore for RedisSemanticCache {
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| CacheError::Backend("redis FT.SEARCH: missing dist".into()))?;
         let similarity = 1.0 - dist;
-        if !(similarity >= threshold && similarity > 0.0) {
+        if !(similarity + crate::semantic::ROUNDING >= threshold && similarity > 0.0) {
             return Ok(None);
         }
         let response: ChatResponse = field(fields, "response")

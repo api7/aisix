@@ -138,7 +138,7 @@ fn normalize(v: &mut [f32]) {
 }
 
 /// How far rounding can leave the similarity of two equal vectors under 1.
-const ROUNDING: f32 = 1e-6;
+pub(crate) const ROUNDING: f32 = 1e-6;
 
 /// Dot product, summed in lanes the compiler can vectorize.
 fn dot(a: &[f32], b: &[f32]) -> f32 {

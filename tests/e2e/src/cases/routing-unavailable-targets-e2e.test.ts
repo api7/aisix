@@ -162,6 +162,13 @@ describe("model group targets that cannot serve", () => {
       });
     for (const target of UNSERVABLE) await router(`router-to-${target}`, target, "good");
     await router("router-to-nothing", "ghost", "keyless");
+    await seed.createModel({
+      display_name: "undecided",
+      semantic: {
+        embedding_model: "ghost", default: "good", match: { threshold: 0.5 }, on_embedding_failure: "fail",
+        routes: [{ name: "only", target: "good", examples: ["hi"] }],
+      },
+    });
     await direct("minute-limited", { rate_limit: { rpm: 1 } });
     await direct("day-limited", { rate_limit: { rpd: 1 } });
     await group("limited", ["minute-limited", "day-limited"]);
@@ -354,6 +361,8 @@ describe("model group targets that cannot serve", () => {
   test("a request whose router asked the deciding model counts, whatever became of it", async (ctx) => {
     if (!app) return ctx.skip();
     await awaitWindowHeadroom();
+    // Refused before any call: its deciding model is not configured.
+    expect((await post("undecided", "messages", {}, ONCE)).status).toBe(503);
     expect((await post("router-to-nothing", "messages", {}, ONCE)).status).toBe(500);
     expect((await post("router-to-nothing", "messages", {}, ONCE)).status).toBe(429);
   });

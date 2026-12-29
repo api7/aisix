@@ -259,7 +259,12 @@ describe("native-provider embeddings e2e (#723)", () => {
       allowed_models: ["*"],
     });
     const proxy = new ProxyClient(app.proxyUrl, caller);
-    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+    await waitConfigPropagation(async () => {
+      const { status } = await proxy.listModels();
+      if (status === 401) return false;
+      expect(status).toBe(200);
+      return true;
+    });
 
     await client.chat.completions.create({
       model: "vertex-cache-chat",

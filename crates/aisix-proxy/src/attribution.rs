@@ -714,6 +714,8 @@ pub(crate) struct HeadroomCallUsage {
 #[derive(Default)]
 struct InternalCallLedger {
     calls: Mutex<Vec<InternalCall>>,
+    /// See [`semantic_decision_called`].
+    decision_called: AtomicBool,
 }
 
 impl InternalCallLedger {
@@ -1398,6 +1400,19 @@ pub(crate) fn headroom_compression_started() -> bool {
 /// the cancel emitter takes the ledger. Outside a request scope nothing is
 /// recorded.
 pub(crate) fn begin_internal_call(call: InternalCall) -> InternalCallGuard {
+    if matches!(
+        call.purpose,
+        Some(
+            aisix_obs::InternalCallPurpose::SemanticRouteEmbedding
+                | aisix_obs::InternalCallPurpose::SemanticRouteDecision
+        )
+    ) {
+        let _ = CURRENT.try_with(|a| {
+            a.internal_calls
+                .decision_called
+                .store(true, Ordering::Relaxed)
+        });
+    }
     InternalCallGuard {
         ledger: CURRENT
             .try_with(|attribution| Arc::clone(&attribution.internal_calls))
@@ -1790,15 +1805,7 @@ pub(crate) fn note_semantic_decision(decision: aisix_obs::SemanticAccessLog) {
 /// Whether a semantic router called the model that decides for this request.
 pub(crate) fn semantic_decision_called() -> bool {
     CURRENT
-        .try_with(|a| {
-            a.lock().semantic.as_ref().is_some_and(|decision| {
-                !decision.pinned
-                    && !matches!(
-                        decision.fallback,
-                        Some(aisix_obs::SemanticFallback::EmptyPrompt)
-                    )
-            })
-        })
+        .try_with(|a| a.internal_calls.decision_called.load(Ordering::Relaxed))
         .unwrap_or(false)
 }
 
