@@ -2462,6 +2462,11 @@ mod tests {
                 InternalCallPurpose::GuardrailEmbedding,
                 "guardrail_embedding",
             ),
+            (InternalCallPurpose::HeadroomRedrive, "headroom_redrive"),
+            (
+                InternalCallPurpose::ImageGenerationTool,
+                "image_generation_tool",
+            ),
         ] {
             assert_eq!(purpose.as_str(), wire);
             let ev = UsageEvent {

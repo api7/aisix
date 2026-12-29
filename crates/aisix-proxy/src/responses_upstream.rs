@@ -102,9 +102,10 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let (resp, legacy) = self.send(req, ctx, false).await?;
+        let (resp, legacy, image_tool) = self.send(req, ctx, false).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
         let body: ResponseBody = aisix_gateway::decode_success_body(resp, self.wire()).await?;
+        image_tool.record(&body.0);
         let response = response_into_chat(body, &ctx.provider_key_id, self.wire())?;
         Ok(legacy.reply(response))
     }
@@ -114,11 +115,11 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let (resp, legacy) = self.send(req, ctx, true).await?;
+        let (resp, legacy, image_tool) = self.send(req, ctx, true).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
         let stream = event_stream(
             aisix_gateway::upstream_sse_stream(resp),
-            ctx.provider_key_id.clone(),
+            image_tool,
             self.wire(),
         );
         Ok(legacy.reply_stream(Box::pin(stream)))
@@ -131,7 +132,7 @@ impl ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
         streaming: bool,
-    ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
+    ) -> Result<(reqwest::Response, LegacyFunctionCalling, ImageToolCall), BridgeError> {
         let pk = &ctx.provider_key;
         let model = upstream_model(ctx)?;
         let (req, legacy) = legacy_functions_as_tools(req)?;
@@ -141,7 +142,11 @@ impl ResponsesChatBridge {
         if let Some(r) = pk.request.as_ref() {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
         }
-        crate::attribution::note_image_tool_request(&body);
+        let image_tool = ImageToolCall {
+            model: crate::hosted_tools::image_tool_model(&body).map(str::to_owned),
+            provider_key_id: ctx.provider_key_id.clone(),
+            provider_key_tags: pk.tags.clone(),
+        };
         let bytes =
             aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;
         drop(body);
@@ -183,13 +188,33 @@ impl ResponsesChatBridge {
             crate::stream_timeout::send_prepared(prepared, connect.and(deadline), Instant::now())
                 .await?;
         if resp.status().is_success() {
-            return Ok((resp, legacy));
+            return Ok((resp, legacy, image_tool));
         }
         let azure = self.azure;
         Err(aisix_gateway::upstream_error_within(connect, resp, |resp| {
             crate::dispatch::held_route_http_error(azure, resp)
         })
         .await)
+    }
+}
+
+/// The upstream call an answer's image tool usage is recorded for.
+#[derive(Default)]
+struct ImageToolCall {
+    /// The image model the request named.
+    model: Option<String>,
+    provider_key_id: String,
+    provider_key_tags: aisix_core::Tags,
+}
+
+impl ImageToolCall {
+    fn record(&self, answer: &Value) {
+        crate::attribution::record_call_image_tool_usage(
+            answer,
+            self.model.as_deref(),
+            &self.provider_key_id,
+            &self.provider_key_tags,
+        );
     }
 }
 
@@ -1209,7 +1234,6 @@ fn response_into_chat(
     }
     message.reasoning_blocks = items;
     let usage = usage(&raw)?.unwrap_or_default();
-    crate::attribution::note_image_tool_usage(&raw);
     Ok(ChatResponse {
         provider_fields: Default::default(),
         id: raw
@@ -1238,7 +1262,7 @@ struct StreamState {
     id: String,
     model: String,
     service_tier: Option<ServiceTier>,
-    provider_key: String,
+    image_tool: ImageToolCall,
     /// Output item id → (tool call index, whether arguments streamed).
     calls: Vec<(String, u32, bool)>,
     reasoning_items: u32,
@@ -1371,7 +1395,7 @@ impl StreamState {
                             let index = self.reasoning_items;
                             self.reasoning_items += 1;
                             let item = ReasoningItem::raw(
-                                origin(&self.provider_key),
+                                origin(&self.image_tool.provider_key_id),
                                 RawWire::Responses,
                                 item,
                             );
@@ -1472,7 +1496,7 @@ impl StreamState {
                 // Only here: `response.created` may name the requested tier.
                 self.service_tier = service_tier(response);
                 self.finished = true;
-                crate::attribution::note_image_tool_usage(response);
+                self.image_tool.record(response);
                 let mut last = self.chunk(ChatDelta::default());
                 last.finish_reason = Some(finish_reason(response, !self.calls.is_empty()));
                 last.usage = usage(response)?;
@@ -1573,14 +1597,14 @@ fn read_event(payload: &str) -> Result<Value, BridgeError> {
 
 fn event_stream<S>(
     byte_stream: S,
-    provider_key: String,
+    image_tool: ImageToolCall,
     wire: UpstreamWire,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
-        let mut state = StreamState { provider_key, ..Default::default() };
+        let mut state = StreamState { image_tool, ..Default::default() };
         let mut decoder = SseDecoder::with_max_frame_bytes(MAX_EVENT_BYTES);
         let mut stream = Box::pin(byte_stream);
         'outer: while let Some(next) = stream.next().await {
@@ -1755,6 +1779,13 @@ pub(crate) fn open_replayed(req: &mut ChatFormat, key: Option<&EnvelopeKey>) {
 mod tests {
     use super::*;
 
+    fn image_tool(provider_key_id: &str) -> ImageToolCall {
+        ImageToolCall {
+            provider_key_id: provider_key_id.to_owned(),
+            ..Default::default()
+        }
+    }
+
     /// An answer as it is read off the wire.
     fn answer(body: Value) -> ResponseBody {
         serde_json::from_str(&body.to_string()).unwrap()
@@ -1792,7 +1823,7 @@ mod tests {
             .map(move |at| Ok(wire.slice(at..wire.len().min(at + 64 * 1024))));
         let chunks: Vec<ChatChunk> = event_stream(
             futures::stream::iter(reads),
-            "pk".into(),
+            image_tool("pk"),
             UpstreamWire::OpenAI,
         )
         .map(|c| c.unwrap())
@@ -1825,7 +1856,7 @@ mod tests {
             .chain(futures::stream::pending());
         let chunks = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            event_stream(upstream, "pk".into(), UpstreamWire::OpenAI).collect::<Vec<_>>(),
+            event_stream(upstream, image_tool("pk"), UpstreamWire::OpenAI).collect::<Vec<_>>(),
         )
         .await
         .expect("the stream did not end at response.completed");
@@ -2162,7 +2193,7 @@ mod tests {
     ) -> Vec<Result<ChatChunk, BridgeError>> {
         let wire_bytes: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
         let reads = futures::stream::iter([Ok(bytes::Bytes::from(wire_bytes))]);
-        futures::executor::block_on(event_stream(reads, "pk".into(), wire).collect())
+        futures::executor::block_on(event_stream(reads, image_tool("pk"), wire).collect())
     }
 
     /// `response.created` may name the requested tier, so a stream that

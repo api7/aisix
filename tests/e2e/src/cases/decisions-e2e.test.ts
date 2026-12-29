@@ -731,7 +731,7 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     expect(row.get("completion_tokens")).toBe("62");
   });
 
-  test("Decisions to OpenRouter: optional fields left out, one refusal, cache hits counted", async (ctx) => {
+  test.concurrent("Decisions to OpenRouter: optional fields left out, one refusal, cache hits counted", async (ctx) => {
     if (!ready(ctx)) return;
     const res = await post("/v1/decisions", decisionsBody("dec-openrouter-sparse"));
 

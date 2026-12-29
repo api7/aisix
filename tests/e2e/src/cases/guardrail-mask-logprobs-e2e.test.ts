@@ -64,6 +64,11 @@ const chatBody = {
   ],
   usage: { prompt_tokens: 5, completion_tokens: 40, total_tokens: 45 },
 };
+// The text the upstream made the answer out of says more than the answer.
+const chatRawBody = {
+  ...chatBody,
+  choices: [{ index: 0, message: { role: "assistant", content: CLEAN }, finish_reason: "stop", raw_output: TEXT, token_ids: [MASKED_TOKEN] }, chatBody.choices[0]],
+};
 const chatChunk = (delta: Ev, logprobs: unknown, finish: string | null = null, extra: Ev = {}) =>
   `data: ${JSON.stringify({ id: "chatcmpl-lp", object: "chat.completion.chunk", model: "gpt-4o-mini", choices: [{ index: 0, delta, finish_reason: finish, logprobs, ...extra }] })}\n\n`;
 // The address shares its chunk with text the first window releases only in
@@ -214,6 +219,12 @@ const SURFACES: Record<string, Surface> = {
     masked: (raw) => [at(json(raw), "choices", 0, "logprobs")],
     empty: null,
     kept: (raw) => [at(json(raw), "choices", 1)],
+  },
+  "chat-raw-output": {
+    upstream: { nonStreamBody: chatRawBody },
+    send: (app, m) => post(app, "/v1/chat/completions", chatReq(m, false)),
+    masked: (raw) => [at(json(raw), "choices", 0, "raw_output"), at(json(raw), "choices", 0, "token_ids")],
+    empty: undefined,
   },
   "chat-stream": {
     upstream: { rawStreamFrames: chatFrames },

@@ -164,9 +164,11 @@ describe("least-busy (least_busy) routing e2e", () => {
       model: "gpt-4o-mini",
       choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
     });
+    let answer!: () => void;
+    const respondAfter = new Promise<void>((resolve) => (answer = resolve));
     const targets = await Promise.all(
       [0, 1].map(() =>
-        startOpenAiUpstream({ streamEvents: [event, "[DONE]"], responseDelayMs: 800 }),
+        startOpenAiUpstream({ streamEvents: [event, "[DONE]"], respondAfter }),
       ),
     );
     upstreams.push(...targets);
@@ -189,9 +191,14 @@ describe("least-busy (least_busy) routing e2e", () => {
       });
       for await (const _ of chunks);
     };
-    const first = stream();
-    while (targets[0]!.receivedRequests.length === 0) await new Promise((r) => setTimeout(r, 10));
-    await Promise.all([first, stream()]);
+    const received = () => targets.reduce((n, u) => n + u.receivedRequests.length, 0);
+    const streams = [];
+    for (const sent of [1, 2]) {
+      streams.push(stream());
+      await waitConfigPropagation(async () => received() === sent);
+    }
+    answer();
+    await Promise.all(streams);
     expect(targets.map((u) => u.receivedRequests.length)).toEqual([1, 1]);
   });
 });

@@ -556,7 +556,11 @@ pub(crate) fn translate(
                     // ProtoJSON writes an integer as `256.0` or "256" too.
                     let n = v
                         .as_i64()
-                        .or_else(|| v.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64))
+                        .or_else(|| {
+                            v.as_f64()
+                                .filter(|n| n.fract() == 0.0 && n.abs() < i64::MAX as f64)
+                                .map(|n| n as i64)
+                        })
                         .or_else(|| v.as_str()?.parse::<i64>().ok())
                         .ok_or_else(|| invalid(format!("expected integer for {camel}")))?;
                     Value::from(n)

@@ -159,6 +159,13 @@ describe("Gemini generation content", () => {
     }
   });
 
+  test("refuses a whole number no 64-bit integer holds", async ctx => {
+    if (!app) return ctx.skip();
+    expect((await post("chat", { ...ask, generationConfig: { seed: 7.0 } })).status).toBe(200);
+    expect((await post("chat", { ...ask, generationConfig: { seed: 2 ** 64 } })).status).toBe(400);
+    expect((await post("chat", { ...ask, generationConfig: { seed: 1e19 } })).status).toBe(400);
+  });
+
   test.for(["functionCall", "function_response"])("applies the input name policy to a replayed %s", async (field, ctx) => {
     if (!app) return ctx.skip();
     const call = field === "functionCall";

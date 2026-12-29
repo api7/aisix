@@ -1804,7 +1804,8 @@ fn drop_text_echoes(choice: &mut serde_json::Map<String, Value>) {
 }
 
 /// Mask the upstream's own fields: a guardrail trace quotes the model's
-/// text. [`TEXT_ECHOES`] go or stay with the text they repeat.
+/// text. [`TEXT_ECHOES`] go or stay with the text they repeat, and go when
+/// the one that is readable says something to mask itself.
 fn redact_provider_fields(
     chain: &dyn Guardrail,
     fields: &mut serde_json::Map<String, Value>,
@@ -1813,6 +1814,13 @@ fn redact_provider_fields(
     for (key, value) in fields.iter_mut() {
         if !TEXT_ECHOES.contains(&key.as_str()) {
             redact_value_strings(chain, Direction::Output, value, counts);
+        }
+    }
+    if let Some(raw) = fields.get("raw_output") {
+        let mut found = RedactionCounts::new();
+        redact_value_strings(chain, Direction::Output, &mut raw.clone(), &mut found);
+        if !found.is_empty() {
+            drop_text_echoes(fields);
         }
     }
 }

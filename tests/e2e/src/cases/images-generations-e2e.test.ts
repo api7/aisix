@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startOpenAiUpstream,
@@ -284,11 +285,8 @@ describe("images generations e2e: /v1/images/generations verbatim forward + mode
         headers: { authorization: `Bearer ${caller}`, "content-type": "application/json" },
         body: JSON.stringify({ model: "img-xai", prompt: "A sunset" }),
       });
-    await waitConfigPropagation(async () => {
-      const res = await generate();
-      await res.arrayBuffer();
-      return res.status !== 401;
-    });
+    const proxy = new ProxyClient(app.proxyUrl, caller);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
     const res = await generate();
     expect(res.status, await res.text()).toBe(200);
     const sent = upstream.receivedRequests.at(-1)!;

@@ -23,8 +23,9 @@ import {
 const CALLER = "sk-image-tool-usage";
 const LOGSTORE = "image-tool-usage";
 const IMAGE_MODEL = "gpt-image-2.6-sunburst";
+const IMAGE_TOOL = { type: "image_generation", model: IMAGE_MODEL };
 
-const answer = (image_gen: object, tools: object[] = [{ type: "image_generation", model: IMAGE_MODEL }]) => ({
+const answer = (image_gen: object, tools: object[] = [IMAGE_TOOL]) => ({
   id: "resp_image_tool",
   object: "response",
   status: "completed",
@@ -41,6 +42,7 @@ const SPENT = {
   output_tokens_details: { image_tokens: 824, text_tokens: 0 },
   total_tokens: 865,
 };
+const TEXT = { type: "message", role: "assistant", content: [{ type: "output_text", text: "a red dot" }] };
 const UNUSED = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
 
 const events = (response: ReturnType<typeof answer>) => [
@@ -59,6 +61,7 @@ const UPSTREAMS: Record<string, OpenAiUpstreamOptions> = {
   // Answers a chat request over the Responses API; the last event is large
   // enough to be read in part.
   "tool-chat-buffered": { nonStreamBody: answer(SPENT, []) },
+  "tool-chat-plain": { nonStreamBody: { ...answer(UNUSED, []), output: [TEXT] } },
   "tool-chat-streamed": {
     streamEvents: events({ ...answer(SPENT), instructions: "x".repeat(20_000) } as ReturnType<typeof answer>),
   },
@@ -97,6 +100,9 @@ describe("the hosted image tool of a Responses answer", () => {
         ...(name.startsWith("tool-chat")
           ? { apis: { chat_completions: { enabled: false }, responses: {} } }
           : {}),
+        ...(name === "tool-chat-buffered"
+          ? { request: { default_body_fields: { tools: [IMAGE_TOOL] } } }
+          : {}),
       });
       keys[name] = pk.id;
       await seed.createModel({
@@ -112,6 +118,15 @@ describe("the hosted image tool of a Responses answer", () => {
         provider_key_id: pk.id,
       });
     }
+    // One member draws; the judge, on another key, does not.
+    await seed.createModel({
+      display_name: "tool-ensemble",
+      ensemble: {
+        panel: [{ model: "tool-chat-buffered" }, { model: "tool-chat-plain" }],
+        judge: { model: "tool-chat-plain" },
+        min_responses: 2,
+      },
+    });
     // Seeded last: the key authenticating implies the whole set is live.
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
@@ -141,7 +156,8 @@ describe("the hosted image tool of a Responses answer", () => {
           ? { messages: [{ role: "user", content: "Draw a red dot." }] }
           : { input: "Draw a red dot." }),
         stream: name.endsWith("streamed"),
-        tools: [{ type: "image_generation", model: IMAGE_MODEL }],
+        // An ensemble takes no tools of its caller's; its member's key adds one.
+        ...(name === "tool-ensemble" ? {} : { tools: [IMAGE_TOOL] }),
       }),
     });
     const text = await res.text();
@@ -153,8 +169,16 @@ describe("the hosted image tool of a Responses answer", () => {
       (l) => l.get("request_id") === requestId && l.get("is_final_attempt") === "true",
       name,
     );
-    // Settle past the request's own row: a child rides the same export.
-    await new Promise((r) => setTimeout(r, 500));
+    // Rows are exported in order: a later request's row follows every one of
+    // this request's.
+    const later = await fetch(`${app!.proxyUrl}/v1/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "tool-none", input: "hi" }),
+    });
+    await later.arrayBuffer();
+    const laterId = later.headers.get("x-aisix-request-id");
+    await waitForSlsLog(sls!, LOGSTORE, (l) => l.get("request_id") === laterId, "the later request");
     const children = slsLogsFor(sls!, LOGSTORE).filter(
       (l) => l.get("request_id") === requestId && l.get("is_final_attempt") !== "true",
     );
@@ -187,6 +211,15 @@ describe("the hosted image tool of a Responses answer", () => {
     expect(child.get("total_tokens")).toBe("865");
     expect(child.get("prompt_image_tokens")).toBe("7");
     expect(child.get("completion_image_tokens")).toBe("824");
+  });
+
+  test("is recorded for the ensemble member that used it, on its key", async (ctx) => {
+    if (!app || !sls) return ctx.skip();
+    const { children } = await rows("/v1/chat/completions", "tool-ensemble");
+    const drawn = children.filter((l) => l.get("internal_call_purpose") === "image_generation_tool");
+    expect(drawn).toHaveLength(1);
+    expect(drawn[0].get("provider_key_id")).toBe(keys["tool-chat-buffered"]);
+    expect(drawn[0].get("completion_tokens")).toBe("824");
   });
 
   test("leaves no row when the tool was not used", async (ctx) => {

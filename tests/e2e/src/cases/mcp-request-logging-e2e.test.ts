@@ -329,8 +329,9 @@ test("a credential in an MCP server's URL stays out of the log when its event st
     res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
   });
   await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-  const app = await spawnApp();
+  let app: SpawnedApp | undefined;
   try {
+    app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const { port } = upstream.address() as AddressInfo;
     await seed.update("mcp_servers", randomUUID(), { name: "hosted", url: `http://127.0.0.1:${port}/mcp?api_key=k-in-url`, enabled: true });
@@ -344,10 +345,10 @@ test("a credential in an MCP server's URL stays out of the log when its event st
     }).then((r) => r.text());
     expect(listed).toContain("hosted__echo");
     await waitConfigPropagation(async () => dropped.length > 0);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await waitForLogLine(app, (l) => l.includes("fail to delete session"), "the failed session cleanup");
     expect(app.output()).not.toContain("k-in-url");
   } finally {
-    await app.exit();
+    await app?.exit();
     upstream.closeAllConnections();
     await new Promise((resolve) => upstream.close(resolve));
   }

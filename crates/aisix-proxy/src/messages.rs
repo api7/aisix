@@ -4942,6 +4942,9 @@ impl<F: FnOnce(AnthropicStreamUsage)> AnthropicStreamGuard<F> {
                 usage.response_text.clear();
             }
             let delivered = self.delivered.load(Ordering::Relaxed);
+            // A refused answer was generated in full, whether or not the
+            // caller stayed for the frame that says so.
+            let delivered = delivered.max(u32::from(usage.guardrail_blocked));
             settle_anthropic_usage(&mut usage, &mut self.estimate, delivered);
             f(usage);
         }
@@ -8172,6 +8175,15 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
         );
         assert_eq!((out.cache_creation_tokens, out.cache_read_tokens), (3, 2));
         assert_eq!(out.chunks_delivered, 0);
+
+        // A refused answer's counts do not depend on whether the caller
+        // stayed for the refusal.
+        let usage = AnthropicStreamUsage {
+            completion_tokens: 17,
+            guardrail_blocked: true,
+            ..Default::default()
+        };
+        assert_eq!(drop_and_capture(usage, 0).completion_tokens, 17);
 
         // delivered>0: counts preserved.
         let usage = AnthropicStreamUsage {

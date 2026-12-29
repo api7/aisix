@@ -341,7 +341,7 @@ describe("the usage event of an answer", () => {
   }
 
   for (const surface of TRANSLATABLE) {
-    test.concurrent(`${surface}: a caller that leaves while the answer is held received no output`, async (ctx) => {
+    test(`${surface}: a caller that leaves while the answer is held received no output`, async (ctx) => {
       if (!reachable) return ctx.skip();
       const c = await setUp(surface, { guard: "silent" });
       const before = asked.length;
@@ -350,7 +350,6 @@ describe("the usage event of an answer", () => {
         .post(requestOf(surface, c.name, true), controller.signal)
         .then((res) => res.text())
         .catch(() => "");
-      // Each case asks once; wait for one more than there were.
       await waitConfigPropagation(async () => asked.length > before);
       await new Promise((resolve) => setTimeout(resolve, 500));
       controller.abort();

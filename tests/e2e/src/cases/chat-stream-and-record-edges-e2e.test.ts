@@ -312,8 +312,8 @@ describe("chat requests that do not end in a plain answer", () => {
     });
     const hits = (samples: typeof afterHit) =>
       metricDelta([], samples, "aisix_cache_requests_total", (l) => Object.values(l).includes("hit_exact"));
-    let refused = await ask("edge-cached");
     let before = await scrapeMetrics(app.metricsUrl);
+    let refused = await ask("edge-cached");
     for (let i = 0; i < 50 && refused.status !== 422; i++) {
       await new Promise((r) => setTimeout(r, 100));
       before = await scrapeMetrics(app.metricsUrl);

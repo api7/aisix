@@ -1396,8 +1396,6 @@ async fn responses_to_target(
     let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?.to_string();
     let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
 
-    crate::attribution::note_image_tool_request(body);
-
     // Only the outbound wire bytes outlive this block: the caller keeps its
     // body for fail-over, and reqwest holds these until the response head,
     // so a `Value` copy alive across the await would be a third copy of the
@@ -1414,6 +1412,7 @@ async fn responses_to_target(
             _ => None,
         };
         if let Some(fields) = only_model_renamed {
+            crate::attribution::note_image_tool_request(&mapped);
             let wire = crate::util::ModelRenamed {
                 fields,
                 model: &upstream_model,
@@ -1443,6 +1442,7 @@ async fn responses_to_target(
             if let Some(r) = pk_entry.value.request.as_ref() {
                 aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
             }
+            crate::attribution::note_image_tool_request(&body);
             let is_stream = body
                 .get("stream")
                 .and_then(|v| v.as_bool())

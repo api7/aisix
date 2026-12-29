@@ -204,7 +204,7 @@ describe("rows that reached no upstream carry no upstream latency", () => {
     expect(unmeasured(blockedRow)).toBe("0");
   });
 
-  test.for([
+  test.concurrent.for([
     ["/v1/chat/completions", chat("nd-failing", "wait")],
     ["/v1/chat/completions", { ...chat("nd-failing", "wait"), stream: true }],
     ["/v1/messages", { ...chat("nd-failing", "wait"), max_tokens: 16 }],
@@ -218,7 +218,7 @@ describe("rows that reached no upstream carry no upstream latency", () => {
     ["/v1/messages", { ...chat("nd-ok", `say ${FORBIDDEN}`), max_tokens: 16 }],
     ["/v1/responses", { model: "nd-ok", input: `say ${FORBIDDEN}` }],
     ["/v1/embeddings", { model: "nd-no-such-model", input: "wait" }],
-  ] as const)("a failed request reports what its caller waited for: %s %j", async ([path, body], ctx) => {
+  ] as const)("a failed request reports a downstream latency not below its upstream latency: %s %j", async ([path, body], ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const failed = await post(path, body);
     expect(failed.status).toBeGreaterThanOrEqual(400);

@@ -734,7 +734,10 @@ mod tests {
             let body = count_tokens_body(std::borrow::Cow::Borrowed(&chat), &ctx, None).await;
             match body {
                 // The address is one the gateway does not download from.
-                Err(e) => assert!(downloaded, "{base}: {e}"),
+                Err(e) => {
+                    assert!(downloaded, "{base}: {e}");
+                    assert!(e.to_string().contains("does not download"), "{e}");
+                }
                 Ok((body, _)) => {
                     assert!(!downloaded, "{base}");
                     assert_eq!(body["messages"][0]["content"][0]["source"]["type"], "url");

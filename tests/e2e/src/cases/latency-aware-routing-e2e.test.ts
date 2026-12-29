@@ -329,14 +329,14 @@ describe("latency-aware (least_latency) routing e2e", () => {
     { type: "message_stop" },
   ].map((e) => JSON.stringify(e));
   const anthropic = { provider: "anthropic", model_name: "claude" };
-  test.concurrent.each([
+  test.concurrent.for([
     ["chat", "/v1/chat/completions", { messages }, [chatEvent, "[DONE]"], {}],
     ["messages", "/v1/messages", { messages, max_tokens: 16 }, messageEvents, anthropic],
     ["converted-messages", "/v1/messages", { messages, max_tokens: 16 }, [chatEvent, "[DONE]"], {}],
     ["responses", "/v1/responses", { input: "hi" }, [responseEvent], {}],
     ["converted-responses", "/v1/responses", { input: "hi" }, messageEvents, anthropic],
-  ] as const)("a %s stream is ranked by its first token, not its headers", async (label, path, body, streamEvents, model) => {
-    if (!etcdReachable) return;
+  ] as const)("a %s stream is ranked by its first token, not its headers", async ([label, path, body, streamEvents, model], ctx) => {
+    if (!etcdReachable) return ctx.skip();
     const name = `lat-ttft-${label}`;
     const [slow, fast] = await createGroup(
       name,

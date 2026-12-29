@@ -1252,9 +1252,12 @@ fn custom_tool_input(arguments: &str, truncated: bool) -> String {
     let opened = || {
         // A cut inside an escape sequence leaves up to eleven characters
         // (`\ud83d\ude0`) that say nothing yet.
-        (0..12)
-            .filter_map(|cut| arguments.get(..arguments.len().checked_sub(cut)?))
-            .find_map(|whole| wrapped_custom_tool_input(&format!("{whole}\"}}")))
+        wrapped_custom_tool_input(&format!("{arguments}}}")).or_else(|| {
+            (0..12)
+                .filter_map(|cut| arguments.split_at_checked(arguments.len().checked_sub(cut)?))
+                .filter(|(_, rest)| rest.is_empty() || rest.starts_with('\\'))
+                .find_map(|(whole, _)| wrapped_custom_tool_input(&format!("{whole}\"}}")))
+        })
     };
     wrapped_custom_tool_input(arguments)
         .or_else(|| truncated.then(opened).flatten())
@@ -4490,6 +4493,18 @@ fn finish_reason_label(reason: &FinishReason) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_custom_tool_input_is_unwrapped_only_from_an_unfinished_string() {
+        for (arguments, input) in [
+            (r#"{"content":"keep"#, "keep"),
+            (r#"{"content":"keep\ud83d\ude0"#, "keep"),
+            (r#"{"content":"keep""#, "keep"),
+            (r#"{"content":"keep","x":"#, r#"{"content":"keep","x":"#),
+        ] {
+            assert_eq!(custom_tool_input(arguments, true), input);
+        }
+    }
 
     #[test]
     fn a_data_url_audio_part_becomes_chat_input_audio() {

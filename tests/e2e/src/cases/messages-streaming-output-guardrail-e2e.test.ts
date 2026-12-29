@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startOpenAiUpstream,
@@ -76,7 +77,6 @@ describe("streaming /v1/messages output guardrail (#448)", () => {
       { attach: false },
     );
     await seed.attachGuardrailToModel(row.id, model.id);
-    await seed.createApiKey({ key_hash: HASH, allowed_models: ["msgstream-gr", "msgstream-refusal"] });
     await seed.createGuardrail({
       name: "msgstream-gr-output-keyword",
       enabled: true,
@@ -84,6 +84,9 @@ describe("streaming /v1/messages output guardrail (#448)", () => {
       kind: "keyword",
       patterns: [{ kind: "literal", value: FORBIDDEN }],
     }, { attach: false }).then((row) => seed!.attachGuardrailToModel(row.id, native.id));
+    await seed.createApiKey({ key_hash: HASH, allowed_models: ["msgstream-gr", "msgstream-refusal"] });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
 
   afterAll(async () => {
@@ -109,12 +112,6 @@ describe("streaming /v1/messages output guardrail (#448)", () => {
       ctx.skip();
       return;
     }
-    await waitConfigPropagation(async () => {
-      const r = await stream();
-      const b = await r.text();
-      return b.includes("event: error");
-    });
-
     const res = await stream();
     expect(res.status).toBe(200); // stream starts 200; the block is in-band
     const body = await res.text();
@@ -144,7 +141,6 @@ describe("streaming /v1/messages output guardrail (#448)", () => {
       ctx.skip();
       return;
     }
-    await waitConfigPropagation(async () => (await stream()).text().then((b) => b.includes("event: error")));
     const body = await (await stream("msgstream-refusal")).text();
     expect(moderation!.receivedRequests.at(-1)?.body).toContain(`I cannot repeat ${FORBIDDEN} here.`);
     expect(body).toContain("event: error");

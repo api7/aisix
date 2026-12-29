@@ -2319,6 +2319,25 @@ pub(crate) fn note_image_tool_usage(answer: &serde_json::Value) {
     });
 }
 
+/// Record what the image tool spent on `answer` as child events now, on the
+/// key that made this one upstream call: an ensemble makes several.
+pub(crate) fn record_call_image_tool_usage(
+    answer: &serde_json::Value,
+    requested: Option<&str>,
+    provider_key_id: &str,
+    provider_key_tags: &aisix_core::Tags,
+) {
+    let _ = CURRENT.try_with(|a| {
+        for usage in crate::hosted_tools::image_tool_usage(answer, requested) {
+            a.internal_calls.record(usage.into_call(
+                provider_key_id,
+                a.used_caller_credential(),
+                provider_key_tags.clone(),
+            ));
+        }
+    });
+}
+
 /// Turn what [`note_image_tool_usage`] noted into child events of the
 /// request, on the provider key that answered it.
 pub(crate) fn record_image_tool_usage(

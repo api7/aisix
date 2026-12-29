@@ -2216,7 +2216,10 @@ pub fn response_into_chat_response_from(
                     prompt: u.input_tokens.is_some(),
                     completion: u.output_tokens.is_some(),
                 },
-                openai_details: cache_read_details(u.cache_read_input_tokens.is_some()),
+                openai_details: usage_details(
+                    u.cache_read_input_tokens.is_some(),
+                    u.output_tokens_details.as_ref(),
+                ),
                 ..UsageStats::with_cache(
                     u.input_tokens.unwrap_or(0),
                     u.output_tokens.unwrap_or(0),
@@ -2245,6 +2248,20 @@ pub fn response_into_chat_response_from(
         finish_reason: map_stop_reason(raw.stop_reason.as_deref()),
         usage,
         service_tier,
+    }
+}
+
+/// [`cache_read_details`], and whether the upstream itemized its thinking
+/// tokens, `0` included.
+fn usage_details(
+    cache_read: bool,
+    output_details: Option<&serde_json::Value>,
+) -> aisix_gateway::OpenAiUsageDetails {
+    aisix_gateway::OpenAiUsageDetails {
+        reasoning_tokens_reported: output_details
+            .and_then(|d| d.get("thinking_tokens"))
+            .is_some_and(serde_json::Value::is_u64),
+        ..cache_read_details(cache_read)
     }
 }
 
@@ -2997,7 +3014,10 @@ impl StreamState {
                         reasoning_tokens: aisix_gateway::chat::anthropic_thinking_tokens(
                             u.output_tokens_details.as_ref(),
                         ),
-                        openai_details: cache_read_details(self.cache_read_reported),
+                        openai_details: usage_details(
+                            self.cache_read_reported,
+                            u.output_tokens_details.as_ref(),
+                        ),
                         ..UsageStats::with_cache(
                             self.input_tokens,
                             u.output_tokens.unwrap_or(0),
@@ -7216,22 +7236,27 @@ mod tests {
             response_into_chat_response(raw).usage
         };
         let reported = usage(serde_json::json!(
-            {"input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": 0}
+            {"input_tokens": 3, "output_tokens": 1, "cache_read_input_tokens": 0,
+             "output_tokens_details": {"thinking_tokens": 0}}
         ));
         assert!(reported.openai_details.cached_tokens_reported);
+        assert!(reported.openai_details.reasoning_tokens_reported);
         let absent = usage(serde_json::json!({"input_tokens": 3, "output_tokens": 1}));
         assert!(!absent.openai_details.cached_tokens_reported);
+        assert!(!absent.openai_details.reasoning_tokens_reported);
 
         let mut state = StreamState::default();
         for event in [
             serde_json::json!({"type": "message_start", "message": {"id": "m", "model": "c",
                 "usage": {"input_tokens": 3, "cache_read_input_tokens": 0}}}),
             serde_json::json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-                "usage": {"output_tokens": 1}}),
+                "usage": {"output_tokens": 1, "output_tokens_details": {"thinking_tokens": 0}}}),
         ] {
+            let done = event["type"] == "message_delta";
             let event: AnthropicStreamEvent = serde_json::from_value(event).unwrap();
             if let Some(usage) = state.next_chunk(&event).and_then(|chunk| chunk.usage) {
                 assert!(usage.openai_details.cached_tokens_reported);
+                assert_eq!(usage.openai_details.reasoning_tokens_reported, done);
             }
         }
 

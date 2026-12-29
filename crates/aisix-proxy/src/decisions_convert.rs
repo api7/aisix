@@ -1700,7 +1700,10 @@ fn systemone_answer(q: &Question, a: &Value) -> Option<Answer> {
         }
         (Kind::Score(levels), "score") => {
             let legend = a.get("legend").and_then(Value::as_object);
-            let probabilities = a.get("probabilities").and_then(Value::as_object);
+            let probabilities = a
+                .get("probabilities")
+                .and_then(Value::as_object)
+                .filter(|p| !p.is_empty());
             Some(Answer::Score {
                 score: f("score")?,
                 confidence: f("confidence"),
@@ -2244,6 +2247,11 @@ mod tests {
             json!([{"value":0,"label":"low","probability":0.0},
                    {"value":1,"label":"mid","probability":0.1},
                    {"value":2,"label":"high","probability":0.9}])
+        );
+        let sparse = json!({"answers":{"sev":{"type":"score","score":1,"probabilities":{}}}});
+        let answers = answers_from_systemone(&sparse, &req, true).unwrap();
+        assert!(
+            matches!(&answers[0], Answer::Score { probabilities, .. } if probabilities.is_empty())
         );
     }
 

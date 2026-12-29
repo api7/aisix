@@ -122,6 +122,12 @@ describe("usage of an answer the gateway refuses to pass on", () => {
       guardrail_blocked: String(status === 422),
       error_class: status === 422 ? "content_filter" : "upstream_decode",
     });
+    // Rows are exported in order: a later request's row follows every one of
+    // this request's.
+    const later = await post("/v1/chat/completions", { model: "no-such-model", messages: [user] });
+    await later.text();
+    const laterId = later.headers.get("x-aisix-request-id");
+    await waitForSlsLog(sls, LOGSTORE, (l) => l.get("request_id") === laterId, `${name} later row`);
     expect(slsLogsFor(sls, LOGSTORE).filter(isRow)).toHaveLength(1);
   });
 });
