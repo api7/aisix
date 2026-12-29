@@ -290,6 +290,17 @@ impl ForwardedClientHeaders {
                 entries.push((name.clone(), value));
             }
         }
+        // A name `default_headers` sets is the operator's even when its value
+        // does not resolve for this caller, except in a credential slot.
+        if let Some(r) = ctx.overrides {
+            entries.retain(|(name, _)| {
+                aisix_core::displaces_a_gateway_header(name.as_str())
+                    || !r
+                        .default_headers
+                        .keys()
+                        .any(|set| set.eq_ignore_ascii_case(name.as_str()))
+            });
+        }
         Self { entries }
     }
 
