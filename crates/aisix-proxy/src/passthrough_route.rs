@@ -1240,10 +1240,10 @@ async fn dispatch(
             telemetry.record = StreamRecord::new(metering, &telemetry.requested_model, &body_bytes);
         }
         let stream_hold = reservation.into_stream_hold();
-        // Non-success replies, and encoded fail-open success replies, are
+        // Non-success replies, and success replies in a content coding, are
         // opaque relay contracts. They must remain byte-for-byte data: no
         // output guardrail, heartbeat, or SSE parsing may rewrite them.
-        if !status.is_success() || bypass_uninspectable_output {
+        if !readable {
             return Ok(stream_opaque_response(
                 upstream_resp,
                 resp_headers,
@@ -1333,7 +1333,7 @@ async fn dispatch(
     telemetry.take_record(observed.record, answered);
     reservation.commit_tokens(charge).await;
 
-    if status.is_success() && !bypass_uninspectable_output && output_guardrail_active {
+    if readable && output_guardrail_active {
         let media_text = (protocol != PassthroughProtocol::Raw)
             .then(|| media_answer_text(&resp_body))
             .flatten();
@@ -1424,7 +1424,7 @@ async fn dispatch(
     if !status.is_success() {
         telemetry.keep_error_detail(&resp_body);
     }
-    if telemetry.content_cap.is_some() && !bypass_uninspectable_output && status.is_success() {
+    if telemetry.content_cap.is_some() && readable {
         telemetry.response_text = response_capture_text(protocol, &resp_body);
     }
 
@@ -6663,9 +6663,9 @@ async fn wait_for_stream_lease_loss(receiver: &mut tokio::sync::watch::Receiver<
 }
 
 /// Relay an opaque upstream SSE representation without parsing or mutating
-/// its frames. This covers non-success error contracts and encoded successful
-/// replies intentionally bypassed by an output fail-open policy. The telemetry
-/// guard still fires from `Drop` when the client disconnects mid-relay.
+/// its frames. This covers non-success error contracts and successful replies
+/// in a content coding. The telemetry guard still fires from `Drop` when the
+/// client disconnects mid-relay.
 #[allow(clippy::too_many_arguments)]
 fn stream_opaque_response(
     upstream_resp: reqwest::Response,
