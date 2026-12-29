@@ -399,21 +399,57 @@ impl ManagedConfig {
         self.enabled
     }
 
-    /// True when the operator pre-provisioned a cert/key/CA bundle
-    /// via the api7ee-parity dashboard flow — either inlined as
-    /// PEM env vars (`cp_cert_pem` / `cp_key_pem` / `cp_ca_pem`) or
-    /// referenced by file path (`cp_cert_file` / `cp_key_file` /
-    /// `cp_ca_file`). All three slots in the same triplet must be
-    /// present together; mixing inline-and-file forms within a
-    /// single role is rejected at boot for clarity.
-    pub fn cert_bundle_provided(&self) -> bool {
-        let has_pem = self.cp_cert_pem.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_key_pem.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_ca_pem.as_deref().is_some_and(|s| !s.is_empty());
-        let has_file = self.cp_cert_file.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_key_file.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_ca_file.as_deref().is_some_and(|s| !s.is_empty());
-        has_pem || has_file
+    /// Whether the operator supplied the control-plane certificate bundle:
+    /// inline (`cp_cert_pem` / `cp_key_pem` / `cp_ca_pem`) or by file path
+    /// (`cp_cert_file` / `cp_key_file` / `cp_ca_file`). `Ok(false)` when
+    /// none of the six is set, which leaves the bundle already in
+    /// `mtls_dir`. An empty value counts as unset.
+    ///
+    /// An `Err` says what is wrong with material that is neither: part of a
+    /// bundle, or the two forms mixed. Taking it for "none supplied" would
+    /// go on using the old certificate while the operator believes the new
+    /// one is in place.
+    pub fn cert_bundle_provided(&self) -> Result<bool, String> {
+        let inline = [
+            ("cp_cert_pem", &self.cp_cert_pem),
+            ("cp_key_pem", &self.cp_key_pem),
+            ("cp_ca_pem", &self.cp_ca_pem),
+        ];
+        let file = [
+            ("cp_cert_file", &self.cp_cert_file),
+            ("cp_key_file", &self.cp_key_file),
+            ("cp_ca_file", &self.cp_ca_file),
+        ];
+        let names = |slots: &[(&str, &Option<String>)], set: bool| {
+            slots
+                .iter()
+                .filter(|(_, value)| value.as_deref().is_some_and(|v| !v.is_empty()) == set)
+                .map(|(name, _)| format!("managed.{name} (AISIX_MANAGED__{})", name.to_uppercase()))
+                .collect::<Vec<_>>()
+        };
+        let (has_inline, has_file) = (names(&inline, true), names(&file, true));
+        if !has_inline.is_empty() && !has_file.is_empty() {
+            return Err(format!(
+                "the control-plane certificate bundle mixes inline and file settings: {} with {}; \
+                 give all three parts inline or all three as files",
+                has_inline.join(", "),
+                has_file.join(", "),
+            ));
+        }
+        let missing = if has_file.is_empty() {
+            names(&inline, false)
+        } else {
+            names(&file, false)
+        };
+        match missing.len() {
+            0 => Ok(true),
+            3 => Ok(false),
+            _ => Err(format!(
+                "the control-plane certificate bundle is incomplete: {} not set; give all three \
+                 parts, or none to use the bundle already in managed.mtls_dir",
+                missing.join(", "),
+            )),
+        }
     }
 
     /// Resolve the optional cache only after the operator enables it.
@@ -1066,11 +1102,7 @@ impl RealIpConfig {
     pub fn parse_trusted(&self) -> Result<Vec<ipnet::IpNet>, String> {
         self.trusted_proxies
             .iter()
-            .map(|s| {
-                s.parse::<ipnet::IpNet>()
-                    .or_else(|_| s.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
-                    .map_err(|_| s.clone())
-            })
+            .map(|s| crate::models::parse_ip_range(s).ok_or_else(|| s.clone()))
             .collect()
     }
 }
@@ -2189,8 +2221,10 @@ pub struct DownstreamConfig {
     /// this **above** the pool idle timeout of whatever sits in front, and
     /// only when idle connections need reclaiming.
     ///
-    /// An in-flight request is never interrupted, however long it runs: the
-    /// timer only arms once the connection is between requests.
+    /// This timeout never interrupts a request in flight, however long it
+    /// runs: it only arms once the connection is between requests. A client
+    /// that stops sending its body or stops taking the response is bounded by
+    /// the two stall timeouts below.
     ///
     /// A newly accepted connection is bounded either way: one that has not
     /// sent its first bytes within 60 seconds (or within this timeout when it
@@ -2204,6 +2238,21 @@ pub struct DownstreamConfig {
     /// model that is slow to its first token as an abandoned connection.
     /// `0` disables the heartbeat.
     pub sse_keepalive_interval_secs: u64,
+    /// How long a request body may go without delivering another byte while
+    /// the gateway is waiting for it, before the request is answered `408`
+    /// and its HTTP/1.1 connection closed.
+    ///
+    /// Measured between two arrivals, never over the whole upload: a slow
+    /// upload that keeps moving is not affected however long it takes.
+    /// `0` waits forever.
+    pub request_body_stall_timeout_secs: u64,
+    /// How long response bytes may wait for a client that takes none of
+    /// them, before its connection (HTTP/2: that one stream) is closed.
+    ///
+    /// Runs only while the gateway holds data the client is not accepting.
+    /// An upstream that is silent, or the pause between two heartbeats, does
+    /// not count. `0` waits forever.
+    pub write_stall_timeout_secs: u64,
 }
 
 impl Default for DownstreamConfig {
@@ -2211,6 +2260,8 @@ impl Default for DownstreamConfig {
         Self {
             idle_timeout_secs: 0,
             sse_keepalive_interval_secs: 15,
+            request_body_stall_timeout_secs: 60,
+            write_stall_timeout_secs: 300,
         }
     }
 }
@@ -5043,6 +5094,8 @@ admin:
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
         assert_eq!(cfg.downstream.idle_timeout_secs, 0);
         assert_eq!(cfg.downstream.sse_keepalive_interval_secs, 15);
+        assert_eq!(cfg.downstream.request_body_stall_timeout_secs, 60);
+        assert_eq!(cfg.downstream.write_stall_timeout_secs, 300);
     }
 
     #[test]
@@ -5474,7 +5527,38 @@ observability:
             cfg.managed.cp_etcd_endpoint.as_deref(),
             Some("etcd.example.com:7943")
         );
-        assert!(cfg.managed.cert_bundle_provided());
+        assert_eq!(cfg.managed.cert_bundle_provided(), Ok(true));
+    }
+
+    #[test]
+    fn a_partial_or_mixed_cert_bundle_names_what_is_wrong() {
+        let set = || Some("x".to_string());
+        let none = ManagedConfig {
+            cp_key_file: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(none.cert_bundle_provided(), Ok(false));
+
+        let partial = ManagedConfig {
+            cp_cert_file: set(),
+            cp_ca_file: set(),
+            ..Default::default()
+        };
+        let err = partial.cert_bundle_provided().unwrap_err();
+        assert!(err.contains("AISIX_MANAGED__CP_KEY_FILE"), "{err}");
+        assert!(!err.contains("cp_cert_file"), "{err}");
+
+        let mixed = ManagedConfig {
+            cp_cert_file: set(),
+            cp_key_pem: set(),
+            cp_ca_file: set(),
+            ..Default::default()
+        };
+        let err = mixed.cert_bundle_provided().unwrap_err();
+        assert!(
+            err.contains("cp_key_pem") && err.contains("cp_cert_file"),
+            "{err}"
+        );
     }
 
     #[test]

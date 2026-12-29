@@ -19,6 +19,32 @@ use crate::ProxyState;
 
 type Deliver = Box<dyn FnOnce(&SseRequest, Option<SseSide>) + Send>;
 
+/// The most cookie and query values one request may register for redaction.
+/// Registering one compares it with all before it, so 40,000 take two seconds;
+/// browsers keep at most 180 cookies per domain.
+/// A request over it exports the stream summary and no raw frames, so a value
+/// that was not registered cannot go out in one.
+const MAX_REQUEST_SECRETS: usize = 256;
+
+fn cookie_values(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|part| part.split_once('='))
+        .map(|(_, token)| token.trim())
+}
+
+/// Whether the values `headers` and `uri` bring fit [`MAX_REQUEST_SECRETS`].
+fn secrets_fit(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+    let query = uri.query().into_iter().flat_map(|query| query.split('&'));
+    cookie_values(headers)
+        .chain(query)
+        .nth(MAX_REQUEST_SECRETS)
+        .is_none()
+}
+
 fn redact_upstream_url(redactor: ErrorRedactor, url: &str) -> ErrorRedactor {
     let redactor = redactor.url_query(url);
     let Ok(url) = url::Url::parse(url) else {
@@ -105,7 +131,8 @@ impl SseRequest {
         }
         let raw_enabled = exporters
             .iter()
-            .any(|e| e.sse_tail.is_some() || e.sse_debug.is_some());
+            .any(|e| e.sse_tail.is_some() || e.sse_debug.is_some())
+            && secrets_fit(headers, uri);
         let mut redactor = ErrorRedactor::default();
         if raw_enabled {
             redactor = redactor.url_query(&uri.to_string());
@@ -120,12 +147,8 @@ impl SseRequest {
                     }
                 }
             }
-            for value in headers.get_all("cookie") {
-                if let Ok(value) = value.to_str() {
-                    for (_, token) in value.split(';').filter_map(|part| part.split_once('=')) {
-                        redactor = redactor.secret(token.trim());
-                    }
-                }
+            for token in cookie_values(headers) {
+                redactor = redactor.cookie_value(token);
             }
         }
         Some(Arc::new(Self {
@@ -152,6 +175,7 @@ impl SseRequest {
         *redactor = match credential {
             SseCredential::Header(value) => updated.header_value(value),
             SseCredential::Secret(value) => updated.secret(value),
+            SseCredential::Cookie(value) => updated.cookie_value(value),
             SseCredential::Url(url) => redact_upstream_url(updated, url),
         };
     }
@@ -326,6 +350,45 @@ impl SseRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Raw frames are captured only while every value the request brings is
+    /// registered for redaction; past the cap the request keeps its summary.
+    #[test]
+    fn raw_capture_needs_every_request_value_registered() {
+        let fits = |cookies: usize, query: usize| {
+            let mut headers = HeaderMap::new();
+            // Split over two header lines, which count together.
+            for line in [cookies / 2, cookies - cookies / 2] {
+                let line: Vec<String> = (0..line).map(|i| format!("c{i}=v{i}")).collect();
+                headers.append("cookie", line.join("; ").parse().unwrap());
+            }
+            let query: Vec<String> = (0..query).map(|i| format!("k{i}=v")).collect();
+            let uri = match query.is_empty() {
+                true => "/v1/chat/completions".to_owned(),
+                false => format!("/v1/chat/completions?{}", query.join("&")),
+            };
+            secrets_fit(&headers, &uri.parse().unwrap())
+        };
+        assert!(fits(0, 0));
+        assert!(fits(MAX_REQUEST_SECRETS, 0));
+        assert!(!fits(MAX_REQUEST_SECRETS + 1, 0));
+        assert!(fits(MAX_REQUEST_SECRETS - 1, 1));
+        assert!(!fits(MAX_REQUEST_SECRETS, 1));
+    }
+
+    #[test]
+    fn cookie_values_reads_every_pair_of_every_line() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "cookie",
+            "sid=session-value; theme = dark ;flag".parse().unwrap(),
+        );
+        headers.append("cookie", "other=second-line".parse().unwrap());
+        assert_eq!(
+            cookie_values(&headers).collect::<Vec<_>>(),
+            ["session-value", "dark", "second-line"]
+        );
+    }
 
     #[test]
     fn every_configured_upstream_base_query_is_redacted() {
