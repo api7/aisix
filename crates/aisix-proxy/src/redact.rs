@@ -26,7 +26,7 @@
 //! cannot be rewritten.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use aisix_gateway::{ChatChunk, ChatFormat, ChatResponse, Role};
@@ -2078,32 +2078,62 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
 
 // ─── Anthropic-native SSE (passthrough) rewrite ──────────────────────────────
 
-/// One parsed SSE frame from a buffered Anthropic-native byte stream.
-struct SseFrame {
-    /// Original frame bytes (no trailing separator). Emitted verbatim
-    /// unless `data` was modified.
-    raw: Vec<u8>,
-    /// Parsed `data:` payload, when the frame carries one.
-    data: Option<Value>,
+/// One SSE frame of a buffered byte stream. Its payload is parsed when it is
+/// read ([`SseFrame::data`]) and never kept: a long answer arrives in
+/// thousands of frames, whose parsed documents take many times their bytes.
+struct SseFrame<'a> {
+    /// The frame's bytes, without its separator.
+    raw: &'a [u8],
     /// The blank line that ended this frame, re-emitted as the upstream
     /// wrote it — a masked CRLF document must not come back LF-framed.
-    term: &'static [u8],
-    dirty: bool,
+    term: &'a [u8],
 }
 
-impl SseFrame {
-    /// Re-render the frame: the values the redactor changed are written into
-    /// its payload, every other byte passes through untouched.
-    fn render(&self) -> Vec<u8> {
-        self.data
-            .as_ref()
-            .filter(|_| self.dirty)
-            .and_then(|data| {
-                crate::model_echo::splice_sse_frame(&self.raw, |payload| {
-                    Some(crate::json_splice::apply_edits(payload, data))
-                })
-            })
-            .unwrap_or_else(|| self.raw.clone())
+impl SseFrame<'_> {
+    /// The parsed `data:` payload, when the frame carries one.
+    fn data(&self) -> Option<Value> {
+        frame_payload(self.raw).and_then(|l| serde_json::from_str(l.trim()).ok())
+    }
+
+    /// The frame with its payload changed to `data`: the values that differ
+    /// are written into it, every other byte passes through untouched.
+    fn render(&self, data: &Value) -> Vec<u8> {
+        crate::model_echo::splice_sse_frame(self.raw, |payload| {
+            Some(crate::json_splice::apply_edits(payload, data))
+        })
+        .unwrap_or_else(|| self.raw.to_vec())
+    }
+}
+
+/// The text one delta channel streamed, and the frames that carried it.
+struct DeltaChannel<S> {
+    text: String,
+    sites: Vec<S>,
+}
+
+impl<S> Default for DeltaChannel<S> {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            sites: Vec::new(),
+        }
+    }
+}
+
+impl<S: Copy> DeltaChannel<S> {
+    fn push(&mut self, site: S, text: &str) {
+        self.text.push_str(text);
+        self.sites.push(site);
+    }
+
+    /// What each site carries once the channel reads `text`: all of it at
+    /// the first, nothing at the rest.
+    fn rewritten(&self, text: String) -> impl Iterator<Item = (S, String)> + '_ {
+        let rest = std::iter::repeat_with(String::new);
+        self.sites
+            .iter()
+            .copied()
+            .zip(std::iter::once(text).chain(rest))
     }
 }
 
@@ -2121,29 +2151,6 @@ impl SseFrame {
 fn frame_terminator(raw: &[u8]) -> Option<(usize, usize)> {
     let (content_end, frame_end) = aisix_gateway::sse::split_frame_end(raw)?;
     Some((content_end, frame_end - content_end))
-}
-
-/// The separator `frame_terminator` found, as a `'static` slice: a frame
-/// keeps the separator its upstream wrote, so a masked CRLF (or CR)
-/// document does not come back LF-framed.
-fn separator(bytes: &[u8]) -> &'static [u8] {
-    const SEPARATORS: [&[u8]; 11] = [
-        b"\n\n",
-        b"\r\n\r\n",
-        b"\r\r",
-        b"\n\r\n",
-        b"\r\n\n",
-        b"\n\r",
-        b"\r\r\n",
-        b"\r\n\r",
-        b"\n",
-        b"\r",
-        b"\r\n",
-    ];
-    SEPARATORS
-        .into_iter()
-        .find(|s| *s == bytes)
-        .unwrap_or(b"\n\n")
 }
 
 /// Byte offset just past the LAST complete frame terminator in `raw`
@@ -2231,22 +2238,17 @@ fn payload_scannable(payload: &str) -> bool {
 /// partial frame with no terminator yet (forwarded verbatim). Call
 /// [`seal_buffered_sse`] first on anything a guardrail will scan, and
 /// `trailing` is empty by construction.
-fn split_sse_frames(raw: &[u8]) -> (Vec<SseFrame>, &[u8]) {
-    let (complete, trailing) = raw.split_at(last_frame_end(raw));
+fn split_sse_frames(raw: &[u8]) -> (Vec<SseFrame<'_>>, &[u8]) {
     let mut frames = Vec::new();
-    let mut rest = complete;
+    let mut rest = raw;
     while let Some((pos, len)) = frame_terminator(rest) {
-        let frame_raw = &rest[..pos];
         frames.push(SseFrame {
-            raw: frame_raw.to_vec(),
-            data: frame_payload(frame_raw)
-                .and_then(|l| serde_json::from_str::<Value>(l.trim()).ok()),
-            term: separator(&rest[pos..pos + len]),
-            dirty: false,
+            raw: &rest[..pos],
+            term: &rest[pos..pos + len],
         });
         rest = &rest[pos + len..];
     }
-    (frames, trailing)
+    (frames, rest)
 }
 
 /// What [`seal_buffered_sse`] did with a buffered body's trailing bytes.
@@ -2475,60 +2477,51 @@ pub fn redact_anthropic_sse(
     if !chain.redacts_output() {
         return None;
     }
-    let (mut frames, trailing) = split_sse_frames(raw);
+    let (frames, trailing) = split_sse_frames(raw);
     let mut counts = RedactionCounts::new();
-
-    // channel key → ordered (frame_idx, kind) sites. Kind distinguishes the
-    // JSON path to rewrite inside the frame payload.
+    // Where in its frame's payload a rewritten value goes.
     #[derive(Clone, Copy)]
     enum Site {
         DeltaText,
         DeltaPartialJson,
         BlockStartText,
+        BlockStartInput,
     }
-    let mut text_channels: BTreeMap<u64, Vec<(usize, Site)>> = BTreeMap::new();
+    let path = |site: Site| match site {
+        Site::DeltaText => ("delta", "text"),
+        Site::DeltaPartialJson => ("delta", "partial_json"),
+        Site::BlockStartText => ("content_block", "text"),
+        Site::BlockStartInput => ("content_block", "input"),
+    };
+    let mut text_channels: BTreeMap<u64, DeltaChannel<(usize, Site)>> = BTreeMap::new();
     let mut whole_inputs: Vec<usize> = Vec::new();
-    let mut json_channels: BTreeMap<u64, Vec<(usize, Site)>> = BTreeMap::new();
+    let mut json_channels: BTreeMap<u64, DeltaChannel<(usize, Site)>> = BTreeMap::new();
 
     for (fi, frame) in frames.iter().enumerate() {
-        let Some(data) = frame.data.as_ref() else {
+        let Some(data) = frame.data() else {
             continue;
         };
         let index = data.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let text_at = |site: Site| {
+            let (outer, inner) = path(site);
+            data.get(outer)
+                .and_then(|o| o.get(inner))
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+        };
         match data.get("type").and_then(Value::as_str) {
             Some("content_block_delta") => {
-                match data
+                let (channels, site) = match data
                     .get("delta")
                     .and_then(|d| d.get("type"))
                     .and_then(Value::as_str)
                 {
-                    Some("text_delta") => {
-                        if data
-                            .get("delta")
-                            .and_then(|d| d.get("text"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| !t.is_empty())
-                        {
-                            text_channels
-                                .entry(index)
-                                .or_default()
-                                .push((fi, Site::DeltaText));
-                        }
-                    }
-                    Some("input_json_delta") => {
-                        if data
-                            .get("delta")
-                            .and_then(|d| d.get("partial_json"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|t| !t.is_empty())
-                        {
-                            json_channels
-                                .entry(index)
-                                .or_default()
-                                .push((fi, Site::DeltaPartialJson));
-                        }
-                    }
-                    _ => {}
+                    Some("text_delta") => (&mut text_channels, Site::DeltaText),
+                    Some("input_json_delta") => (&mut json_channels, Site::DeltaPartialJson),
+                    _ => continue,
+                };
+                if let Some(text) = text_at(site) {
+                    channels.entry(index).or_default().push((fi, site), text);
                 }
             }
             Some("content_block_start") => {
@@ -2540,96 +2533,53 @@ pub fn redact_anthropic_sse(
                 }
                 // A `text` block may open with non-empty initial text; it
                 // belongs at the head of the same channel as its deltas.
-                if data
-                    .get("content_block")
-                    .and_then(|b| b.get("text"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.is_empty())
-                {
+                let site = Site::BlockStartText;
+                if let Some(text) = text_at(site) {
                     text_channels
                         .entry(index)
                         .or_default()
-                        .push((fi, Site::BlockStartText));
+                        .push((fi, site), text);
                 }
             }
             _ => {}
         }
     }
 
-    fn site_text(data: &Value, site: Site) -> &str {
-        let path = match site {
-            Site::DeltaText => data.get("delta").and_then(|d| d.get("text")),
-            Site::DeltaPartialJson => data.get("delta").and_then(|d| d.get("partial_json")),
-            Site::BlockStartText => data.get("content_block").and_then(|b| b.get("text")),
-        };
-        path.and_then(Value::as_str).unwrap_or("")
-    }
-
-    fn site_slot(data: &mut Value, site: Site) -> Option<&mut Value> {
-        match site {
-            Site::DeltaText => data.get_mut("delta").and_then(|d| d.get_mut("text")),
-            Site::DeltaPartialJson => data
-                .get_mut("delta")
-                .and_then(|d| d.get_mut("partial_json")),
-            Site::BlockStartText => data
-                .get_mut("content_block")
-                .and_then(|b| b.get_mut("text")),
-        }
-    }
+    let mut edits: Vec<(usize, Site, Value)> = Vec::new();
 
     // Arguments a block opens with whole, instead of streaming them.
     for fi in whole_inputs {
         let input = frames[fi]
-            .data
-            .as_mut()
-            .and_then(|d| d.get_mut("content_block"))
-            .and_then(|b| b.get_mut("input"));
-        if let Some(input) = input {
+            .data()
+            .and_then(|mut d| Some(d.get_mut("content_block")?.get_mut("input")?.take()));
+        if let Some(mut input) = input {
             let mut local = RedactionCounts::new();
-            redact_value_strings(chain, Direction::Output, input, &mut local);
+            redact_value_strings(chain, Direction::Output, &mut input, &mut local);
             if !local.is_empty() {
-                frames[fi].dirty = true;
+                edits.push((fi, Site::BlockStartInput, input));
                 merge_counts(&mut counts, local);
             }
         }
     }
-
-    let rewrite = |frames: &mut Vec<SseFrame>, sites: &[(usize, Site)], new_text: String| {
-        let mut first = true;
-        for &(fi, site) in sites {
-            let frame = &mut frames[fi];
-            if let Some(slot) = frame.data.as_mut().and_then(|d| site_slot(d, site)) {
-                *slot = Value::String(if first {
-                    first = false;
-                    new_text.clone()
-                } else {
-                    String::new()
-                });
-                frame.dirty = true;
-            }
-        }
+    let mut rewrite = |channel: &DeltaChannel<(usize, Site)>, text: String| {
+        edits.extend(
+            channel
+                .rewritten(text)
+                .map(|((fi, site), text)| (fi, site, Value::String(text))),
+        );
     };
-
-    for sites in text_channels.values() {
-        let joined: String = sites
-            .iter()
-            .map(|&(fi, site)| site_text(frames[fi].data.as_ref().unwrap(), site))
-            .collect();
-        if let Some(r) = chain.redact_output_text(&joined) {
-            rewrite(&mut frames, sites, r.text);
+    for channel in text_channels.values() {
+        if let Some(r) = chain.redact_output_text(&channel.text) {
+            rewrite(channel, r.text);
             merge_counts(&mut counts, r.counts);
         }
     }
-    for sites in json_channels.values() {
-        let joined: String = sites
-            .iter()
-            .map(|&(fi, site)| site_text(frames[fi].data.as_ref().unwrap(), site))
-            .collect();
-        let mut rewritten = joined.clone();
+    for channel in json_channels.values() {
+        let mut rewritten = channel.text.clone();
         let mut local = RedactionCounts::new();
         redact_json_encoded(chain, Direction::Output, &mut rewritten, &mut local);
         if !local.is_empty() {
-            rewrite(&mut frames, sites, rewritten);
+            rewrite(channel, rewritten);
             merge_counts(&mut counts, local);
         }
     }
@@ -2637,9 +2587,27 @@ pub fn redact_anthropic_sse(
     if counts.is_empty() {
         return None;
     }
+    edits.sort_by_key(|(fi, ..)| *fi);
+    let mut edits = edits.into_iter().peekable();
     let mut out = Vec::with_capacity(raw.len());
-    for frame in &frames {
-        out.extend_from_slice(&frame.render());
+    for (fi, frame) in frames.iter().enumerate() {
+        let mut changed = None;
+        while let Some((_, site, value)) = edits.next_if(|(at, ..)| *at == fi) {
+            let (outer, inner) = path(site);
+            if changed.is_none() {
+                changed = frame.data();
+            }
+            let slot = changed
+                .as_mut()
+                .and_then(|d| d.get_mut(outer)?.get_mut(inner));
+            if let Some(slot) = slot {
+                *slot = value;
+            }
+        }
+        match changed {
+            Some(data) => out.extend_from_slice(&frame.render(&data)),
+            None => out.extend_from_slice(frame.raw),
+        }
         out.extend_from_slice(frame.term);
     }
     out.extend_from_slice(trailing);
@@ -2655,7 +2623,7 @@ pub fn anthropic_sse_text(raw: &[u8]) -> String {
     let (frames, _) = split_sse_frames(raw);
     let mut channels: BTreeMap<u64, String> = BTreeMap::new();
     for frame in &frames {
-        let Some(data) = frame.data.as_ref() else {
+        let Some(data) = frame.data() else {
             continue;
         };
         let index = data.get("index").and_then(Value::as_u64).unwrap_or(0);
@@ -2687,7 +2655,7 @@ pub fn responses_sse_text(raw: &[u8]) -> String {
     // read in the order the client saw the channels emitted.
     let mut channels: Vec<(String, String)> = Vec::new();
     for frame in &frames {
-        let Some(data) = frame.data.as_ref() else {
+        let Some(data) = frame.data() else {
             continue;
         };
         let kind = match data.get("type").and_then(Value::as_str) {
@@ -2767,12 +2735,14 @@ fn redact_responses_sse_with(
     if !chain.redacts_output() {
         return None;
     }
-    let (mut frames, trailing) = split_sse_frames(raw);
+    let (frames, trailing) = split_sse_frames(raw);
     let mut counts = RedactionCounts::new();
 
-    // Delta channels: (event-type discriminant, channel key) → frame sites.
-    let mut text_channels: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut args_channels: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    // Delta channels, by event-type discriminant and channel key.
+    let mut text_channels: BTreeMap<String, DeltaChannel<usize>> = BTreeMap::new();
+    let mut args_channels: BTreeMap<String, DeltaChannel<usize>> = BTreeMap::new();
+    // The frames that are not deltas, which may carry a complete text.
+    let mut aggregates: Vec<usize> = Vec::new();
 
     fn channel_key(data: &Value) -> String {
         // item_id is the stable discriminator; fall back to output_index +
@@ -2797,34 +2767,18 @@ fn redact_responses_sse_with(
     }
 
     for (fi, frame) in frames.iter().enumerate() {
-        let Some(data) = frame.data.as_ref() else {
+        let Some(data) = frame.data() else {
             continue;
         };
-        match data.get("type").and_then(Value::as_str) {
-            Some(ty @ ("response.output_text.delta" | "response.refusal.delta")) => {
-                if data
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.is_empty())
-                {
-                    text_channels
-                        .entry(format!("{ty}/{}", channel_key(data)))
-                        .or_default()
-                        .push(fi);
-                }
+        let ty = data.get("type").and_then(Value::as_str).unwrap_or("");
+        let (channels, key) = match ty {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                (&mut text_channels, format!("{ty}/{}", channel_key(&data)))
             }
             // MCP tool calls stream their JSON-encoded arguments on their
             // own event; the scan reads it, so the mask has to (#1027).
-            Some(
-                "response.function_call_arguments.delta" | "response.mcp_call_arguments.delta",
-            ) => {
-                if data
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.is_empty())
-                {
-                    args_channels.entry(channel_key(data)).or_default().push(fi);
-                }
+            "response.function_call_arguments.delta" | "response.mcp_call_arguments.delta" => {
+                (&mut args_channels, channel_key(&data))
             }
             // A custom tool's input is free-form text, not a JSON-encoded
             // argument object, so it masks through the plain text channel
@@ -2833,72 +2787,35 @@ fn redact_responses_sse_with(
             // terminal item: without this the caller is handed the masked
             // text on `output_item.done` and the unmasked text on the
             // delta it assembled the input from.
-            Some("response.custom_tool_call_input.delta") => {
-                if data
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| !t.is_empty())
-                {
-                    text_channels.entry(channel_key(data)).or_default().push(fi);
+            "response.custom_tool_call_input.delta" => (&mut text_channels, channel_key(&data)),
+            _ => {
+                if !ty.ends_with(".delta") {
+                    aggregates.push(fi);
                 }
+                continue;
             }
-            _ => {}
+        };
+        if let Some(text) = data.get("delta").and_then(Value::as_str) {
+            if !text.is_empty() {
+                channels.entry(key).or_default().push(fi, text);
+            }
         }
     }
 
     // Rewrite the delta channels (first frame gets the full masked text).
-    let rewrite_channel = |frames: &mut Vec<SseFrame>, sites: &[usize], new_text: String| {
-        let mut first = true;
-        for &fi in sites {
-            let frame = &mut frames[fi];
-            if let Some(data) = frame.data.as_mut() {
-                if let Some(slot) = data.get_mut("delta") {
-                    *slot = Value::String(if first {
-                        first = false;
-                        new_text.clone()
-                    } else {
-                        String::new()
-                    });
-                    drop_logprobs_beside(data, Value::Array(Vec::new()));
-                    frame.dirty = true;
-                }
-            }
-        }
-    };
-    for sites in text_channels.values() {
-        let joined: String = sites
-            .iter()
-            .map(|&fi| {
-                frames[fi]
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("delta"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            })
-            .collect();
-        if let Some(r) = chain.redact_output_text(&joined) {
-            rewrite_channel(&mut frames, sites, r.text);
+    let mut deltas: Vec<(usize, String)> = Vec::new();
+    for channel in text_channels.values() {
+        if let Some(r) = chain.redact_output_text(&channel.text) {
+            deltas.extend(channel.rewritten(r.text));
             merge_counts(&mut counts, r.counts);
         }
     }
-    for sites in args_channels.values() {
-        let joined: String = sites
-            .iter()
-            .map(|&fi| {
-                frames[fi]
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.get("delta"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-            })
-            .collect();
-        let mut rewritten = joined.clone();
+    for channel in args_channels.values() {
+        let mut rewritten = channel.text.clone();
         let mut local = RedactionCounts::new();
         redact_json_encoded(chain, Direction::Output, &mut rewritten, &mut local);
         if !local.is_empty() {
-            rewrite_channel(&mut frames, sites, rewritten);
+            deltas.extend(channel.rewritten(rewritten));
             merge_counts(&mut counts, local);
         }
     }
@@ -2914,8 +2831,9 @@ fn redact_responses_sse_with(
     } else {
         Direction::OutputEcho
     };
-    for frame in frames.iter_mut() {
-        let Some(data) = frame.data.as_mut() else {
+    let mut rendered: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    for fi in aggregates {
+        let Some(mut data) = frames[fi].data() else {
             continue;
         };
         // A frame that only repeats message texts the relay already holds
@@ -2932,29 +2850,38 @@ fn redact_responses_sse_with(
                 &mut data.clone(),
                 &mut RedactionCounts::new(),
             );
-            if repeats_only_message_text(data)
+            if repeats_only_message_text(&data)
                 && collector.take().iter().all(|s| known.contains(&s.text))
             {
                 continue;
             }
         }
         let mut local = RedactionCounts::new();
-        redact_responses_aggregate(chain, aggregate, data, &mut local);
+        redact_responses_aggregate(chain, aggregate, &mut data, &mut local);
         if !local.is_empty() {
-            frame.dirty = true;
+            rendered.insert(fi, frames[fi].render(&data));
             if counts.is_empty() && !after_deltas {
                 merge_counts(&mut counts, local);
             }
         }
     }
 
-    let any_dirty = frames.iter().any(|f| f.dirty);
-    if !any_dirty {
+    if deltas.is_empty() && rendered.is_empty() {
         return None;
     }
+    let mut deltas: HashMap<usize, String> = deltas.into_iter().collect();
     let mut out = Vec::with_capacity(raw.len());
-    for frame in &frames {
-        out.extend_from_slice(&frame.render());
+    for (fi, frame) in frames.iter().enumerate() {
+        let delta = deltas
+            .remove(&fi)
+            .and_then(|text| Some((text, frame.data()?)));
+        if let Some((text, mut data)) = delta {
+            data["delta"] = Value::String(text);
+            drop_logprobs_beside(&mut data, Value::Array(Vec::new()));
+            out.extend_from_slice(&frame.render(&data));
+        } else {
+            out.extend_from_slice(rendered.get(&fi).map_or(frame.raw, Vec::as_slice));
+        }
         out.extend_from_slice(frame.term);
     }
     out.extend_from_slice(trailing);
