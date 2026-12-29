@@ -626,7 +626,7 @@ fn resolve_parts(parts: &mut [Value], provider_key: &str) -> bool {
                     );
                 }
                 ReplayedSignature::Foreign => {
-                    part.remove(key);
+                    part.shift_remove(key);
                 }
             }
             changed = true;
@@ -906,7 +906,7 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
             for c in rewritten {
                 if let Some(candidate) = frame["candidates"][c].as_object_mut() {
                     for key in LOGPROBS_KEYS {
-                        candidate.remove(*key);
+                        candidate.shift_remove(*key);
                     }
                     let supports = candidate
                         .get_mut("groundingMetadata")
@@ -917,7 +917,7 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
                         .flatten()
                         .filter_map(|s| s.get_mut("segment")?.as_object_mut())
                     {
-                        segment.remove("text");
+                        segment.shift_remove("text");
                     }
                 }
             }
@@ -1124,7 +1124,7 @@ fn chunks(
         let mut chunk = base.clone();
         chunk.choice_index = candidate["index"].as_u64().unwrap_or(position as u64) as u32;
         let mut msg = project(candidate);
-        let calls = msg.extra.remove("tool_calls").and_then(|v| match v {
+        let calls = msg.extra.shift_remove("tool_calls").and_then(|v| match v {
             Value::Array(calls) => Some(calls),
             _ => None,
         });
@@ -1145,10 +1145,12 @@ fn chunks(
         });
         chunk.delta.content = msg.content;
         chunk.delta.reasoning_content =
-            msg.extra.remove("reasoning_content").and_then(|v| match v {
-                Value::String(s) => Some(s),
-                _ => None,
-            });
+            msg.extra
+                .shift_remove("reasoning_content")
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                });
         chunk.delta.tool_calls = calls.map(|mut calls| {
             let (index, _) = next_tool.entry(chunk.choice_index).or_default();
             for call in &mut calls {

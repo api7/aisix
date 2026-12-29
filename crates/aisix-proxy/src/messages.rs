@@ -3200,7 +3200,7 @@ fn build_anthropic_sse_stream(
                         // This protocol discards generated images, so they
                         // are neither held nor counted against the hold.
                         let mut chunk = chunk;
-                        chunk.delta.extra.remove("images");
+                        chunk.delta.extra.shift_remove("images");
                         let raw = crate::held_content::chat_chunk_raw(&chunk);
                         let mut over_cap = None;
                         if let Some(w) = window.as_mut() {

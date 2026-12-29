@@ -180,7 +180,7 @@ impl TryFrom<ChatMessageRaw> for ChatMessage {
         // A replayed `thinking_blocks` is the gateway's to restore, never a
         // field forwarded as sent.
         let reasoning_blocks = extra
-            .remove("thinking_blocks")
+            .shift_remove("thinking_blocks")
             .filter(|_| raw.role == Role::Assistant)
             .map(|v| crate::reasoning_state::from_thinking_blocks(&v))
             .unwrap_or_default();
@@ -1758,7 +1758,11 @@ mod cached_message {
         deserializer: D,
     ) -> Result<ChatMessage, D::Error> {
         let mut value = serde_json::Value::deserialize(deserializer)?;
-        let mut take = |key| value.as_object_mut().and_then(|fields| fields.remove(key));
+        let mut take = |key| {
+            value
+                .as_object_mut()
+                .and_then(|fields| fields.shift_remove(key))
+        };
         let state = take(KEY);
         let blocks = take("content_blocks");
         let mut message: ChatMessage =
@@ -1842,16 +1846,16 @@ fn json_map_heap_bytes(map: &serde_json::Map<String, Value>) -> usize {
     if map.is_empty() {
         return 0;
     }
-    // Without `preserve_order`, `serde_json::Map` is backed by
-    // `std::collections::BTreeMap` (`B = 6`, 11 `(String, Value)` slots per
-    // leaf node, ~8 occupied entries per node across split leaves).
-    const BTREE_LEAF_CAPACITY: usize = 11;
-    const BTREE_AVG_OCCUPANCY: usize = 8;
-    const BTREE_NODE_HEADER_BYTES: usize = 32;
-    let nodes = map.len().div_ceil(BTREE_AVG_OCCUPANCY);
-    let node_bytes = nodes
-        * (BTREE_NODE_HEADER_BYTES + BTREE_LEAF_CAPACITY * std::mem::size_of::<(String, Value)>());
-    node_bytes
+    // With `preserve_order`, `serde_json::Map` is an `IndexMap`: a `Vec` of
+    // `(hash, key, value)` entries plus a hash table of `usize` positions
+    // (one control byte each, at most 7/8 full, a power of two in size). Both
+    // grow by doubling and neither capacity is readable through `Map`.
+    let slots = (map.len() * 8 / 7 + 1).next_power_of_two().max(4);
+    let table_bytes = slots * (std::mem::size_of::<usize>() + 1);
+    let entry_bytes = map.len().next_power_of_two().max(4)
+        * (std::mem::size_of::<(String, Value)>() + std::mem::size_of::<u64>());
+    table_bytes
+        + entry_bytes
         + map
             .iter()
             .map(|(k, val)| k.capacity() + json_value_heap_bytes(val))
@@ -2645,7 +2649,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&m).unwrap(),
-            r#"{"role":"user","content":"a\nb","content_blocks":[{"text":"a","type":"text"},{"image_url":{"url":"u"},"type":"image_url"},{"text":"b","type":"text"}],"name":"n"}"#
+            r#"{"role":"user","content":"a\nb","content_blocks":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"u"}},{"type":"text","text":"b"}],"name":"n"}"#
         );
     }
 

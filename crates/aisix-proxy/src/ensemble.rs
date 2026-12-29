@@ -790,7 +790,7 @@ fn panel_request(req: &ChatFormat, member: &PanelMember) -> ChatFormat {
     out.stream = Some(false);
     // A streaming caller's `stream_options` would reach a non-streaming
     // upstream call, which OpenAI-protocol upstreams refuse.
-    out.extra.remove("stream_options");
+    out.extra.shift_remove("stream_options");
     out
 }
 

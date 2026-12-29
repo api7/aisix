@@ -351,7 +351,7 @@ async fn mantle_count_tokens(
     }
     // A display cannot change the count, and Bedrock refuses some values.
     if let Some(thinking) = count.get_mut("thinking").and_then(Value::as_object_mut) {
-        thinking.remove("display");
+        thinking.shift_remove("display");
     }
     let count = Value::Object(count);
     let betas = platform::count_tokens_betas(&count).join(",");

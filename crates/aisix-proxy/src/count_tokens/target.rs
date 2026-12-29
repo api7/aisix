@@ -585,7 +585,7 @@ impl Attempt<'_> {
             .filter(|_| ctx.provider_key.adapter == Some(Adapter::Bedrock))
             .and_then(|fields| {
                 aisix_provider_anthropic::platform::retain_bedrock_betas(fields);
-                fields.remove("anthropic_beta")
+                fields.shift_remove("anthropic_beta")
             });
         aisix_provider_anthropic::retain_counted_fields(&mut body);
         if let Some(betas) = betas {

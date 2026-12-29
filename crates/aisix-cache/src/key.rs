@@ -525,7 +525,7 @@ mod tests {
         // Touch `extra` (no-op insert + remove leaves it empty but
         // exercises the map machinery).
         b.extra.insert("k".into(), serde_json::json!(1));
-        b.extra.remove("k");
+        b.extra.shift_remove("k");
         assert_eq!(
             CacheKey::from_request(&a).fingerprint(),
             CacheKey::from_request(&b).fingerprint(),
@@ -555,7 +555,7 @@ mod tests {
             serde_json::json!([{"type": "function", "function": {"name": "get_weather"}}]),
         );
         // b has no tools at all — distinct fingerprint required.
-        b.extra.remove("tools");
+        b.extra.shift_remove("tools");
         assert_ne!(
             CacheKey::from_request(&a).fingerprint(),
             CacheKey::from_request(&b).fingerprint(),

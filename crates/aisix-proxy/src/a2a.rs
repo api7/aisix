@@ -1156,7 +1156,7 @@ fn rewrite_card_urls(card: &mut aisix_a2a::AgentCard, gateway_url: &str) {
 /// [`rewrite_card_urls`] over a card's JSON object, for the extended card an
 /// agent answers a call with. A 1.0 one has no top-level `url`.
 fn rewrite_card_fields(card: &mut serde_json::Map<String, serde_json::Value>, gateway_url: &str) {
-    card.remove("signatures");
+    card.shift_remove("signatures");
     if let Some(url) = card.get_mut("url") {
         *url = serde_json::Value::String(gateway_url.to_string());
     }

@@ -758,7 +758,7 @@ fn tool_result_content(
     let mut parts = anthropic_user_blocks(blocks, index, urls, fetched)?;
     for part in &mut parts {
         if let Some(obj) = part.as_object_mut() {
-            obj.remove("cache_control");
+            obj.shift_remove("cache_control");
         }
     }
     Ok(serde_json::Value::Array(parts))
@@ -848,11 +848,11 @@ pub fn build_request<'a>(
     );
     // `stream_options` is read by the gateway, which renders the usage
     // chunk itself; the Messages API has no such parameter and rejects it.
-    extras.remove("stream_options");
+    extras.shift_remove("stream_options");
     // OpenAI's newer name for the output cap; it outranks `max_tokens` when
     // both are sent. A value that is not a token count is left for the
     // upstream to reject.
-    let max_tokens = match extras.remove("max_completion_tokens") {
+    let max_tokens = match extras.shift_remove("max_completion_tokens") {
         None | Some(serde_json::Value::Null) => req.max_tokens,
         Some(v) => Some(
             v.as_u64()
@@ -873,9 +873,9 @@ pub fn build_request<'a>(
     }
     let budget_max_tokens = write_thinking_budget(req, &mut extras);
     let tools = extras
-        .remove("tools")
+        .shift_remove("tools")
         .and_then(translate_openai_tools_to_anthropic);
-    let requested_tool_choice = extras.remove("tool_choice");
+    let requested_tool_choice = extras.shift_remove("tool_choice");
     if tools.is_none() && requested_tool_choice.is_some() {
         tracing::debug!("dropping tool_choice: no tool survived translation to Anthropic");
     }
@@ -884,7 +884,7 @@ pub fn build_request<'a>(
     // consumed here, or it would ride `extra` onto the body and be
     // rejected as an unknown parameter.
     let serial_tool_calls = extras
-        .remove("parallel_tool_calls")
+        .shift_remove("parallel_tool_calls")
         .as_ref()
         .and_then(serde_json::Value::as_bool)
         == Some(false);
@@ -917,7 +917,7 @@ pub fn build_request<'a>(
     // model. It reaches this bridge from a chat caller and from the
     // `/v1/responses` translation of `text.format`.
     let structured_output = structured_output_schema(req);
-    extras.remove("response_format");
+    extras.shift_remove("response_format");
     if let Some(schema) = structured_output {
         let format = serde_json::json!({"type": "json_schema", "schema": schema});
         match extras.get_mut("output_config") {
@@ -969,7 +969,7 @@ pub fn write_thinking_budget(
     if extras.contains_key("thinking") {
         return None;
     }
-    extras.remove("reasoning_effort");
+    extras.shift_remove("reasoning_effort");
     extras.insert(
         "thinking".into(),
         serde_json::json!({"type": "enabled", "budget_tokens": budget}),
@@ -1015,14 +1015,16 @@ const OPENAI_ONLY_FIELDS: &[&str] = &[
 ///   stored-completion tags have nowhere to go.
 fn translate_openai_only_fields(extras: &mut serde_json::Map<String, serde_json::Value>) {
     for key in OPENAI_ONLY_FIELDS {
-        extras.remove(*key);
+        extras.shift_remove(*key);
     }
     let mut user_id = None;
-    if let Some(metadata) = extras.remove("metadata") {
+    if let Some(metadata) = extras.shift_remove("metadata") {
         user_id = metadata.get("user_id").filter(|v| !v.is_null()).cloned();
     }
-    let user = extras.remove("user").filter(|v| !v.is_null());
-    let safety_identifier = extras.remove("safety_identifier").filter(|v| !v.is_null());
+    let user = extras.shift_remove("user").filter(|v| !v.is_null());
+    let safety_identifier = extras
+        .shift_remove("safety_identifier")
+        .filter(|v| !v.is_null());
     let identifier = match safety_identifier {
         Some(serde_json::Value::String(s)) if s.is_empty() => {
             user.or(Some(serde_json::Value::String(s)))
@@ -1042,7 +1044,7 @@ fn translate_openai_only_fields(extras: &mut serde_json::Map<String, serde_json:
 fn translate_stop_to_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), BridgeError> {
-    let sequences = match extras.remove("stop") {
+    let sequences = match extras.shift_remove("stop") {
         None | Some(serde_json::Value::Null) => return Ok(()),
         Some(serde_json::Value::String(s)) => serde_json::Value::Array(vec![s.into()]),
         Some(serde_json::Value::Array(items)) if items.is_empty() => return Ok(()),
@@ -1114,7 +1116,7 @@ fn response_format_schema(response_format: &serde_json::Value) -> Option<serde_j
 pub fn translate_reasoning_effort_to_anthropic(
     extras: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), BridgeError> {
-    let Some(effort) = extras.remove("reasoning_effort") else {
+    let Some(effort) = extras.shift_remove("reasoning_effort") else {
         return Ok(());
     };
     let effort = match &effort {
@@ -1647,7 +1649,7 @@ pub fn translate_extras_to_openai_shape_with(
     // specified"), so a caller-supplied choice is dropped whenever no
     // tool survived translation — an empty list, or one holding only
     // entries this bridge cannot express (AISIX-Cloud#1614).
-    if !extra.contains_key("tools") && extra.remove("tool_choice").is_some() {
+    if !extra.contains_key("tools") && extra.shift_remove("tool_choice").is_some() {
         tracing::debug!("dropping tool_choice: no tool survived translation to OpenAI shape");
     }
 
@@ -3300,7 +3302,7 @@ pub fn strip_billing_header_attribution(body: &serde_json::Value) -> Cow<'_, ser
             obj.insert("system".to_string(), v);
         }
         None => {
-            obj.remove("system");
+            obj.shift_remove("system");
         }
     }
     Cow::Owned(outbound)
@@ -4521,9 +4523,9 @@ fn without_late_answer_state(key: &str, value: &serde_json::Value) -> serde_json
         "annotations" => return serde_json::Value::Null,
         "extra_content" => {
             if let Some(google) = value.get_mut("google").and_then(|g| g.as_object_mut()) {
-                google.remove("thought_signature");
+                google.shift_remove("thought_signature");
                 if google.is_empty() {
-                    value.as_object_mut().map(|v| v.remove("google"));
+                    value.as_object_mut().map(|v| v.shift_remove("google"));
                 }
             }
         }

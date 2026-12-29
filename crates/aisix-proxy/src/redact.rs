@@ -1792,7 +1792,7 @@ const TEXT_ECHOES: [&str; 2] = ["raw_output", "token_ids"];
 /// that text as the model wrote it.
 fn drop_text_echoes(choice: &mut serde_json::Map<String, Value>) {
     for key in TEXT_ECHOES {
-        choice.remove(key);
+        choice.shift_remove(key);
     }
 }
 

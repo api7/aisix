@@ -94,7 +94,7 @@ pub async fn inline_remote_media<'a, 'c>(
         };
         let is_file = block.get("type").and_then(Value::as_str) == Some("file");
         if let Some(format) = input_audio_format(&download.mime_type).filter(|_| is_file) {
-            block.remove("file");
+            block.shift_remove("file");
             block.insert("type".into(), "input_audio".into());
             block.insert(
                 "input_audio".into(),
@@ -114,7 +114,7 @@ pub async fn inline_remote_media<'a, 'c>(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| file_name(&uri));
-            block.remove("image_url");
+            block.shift_remove("image_url");
             block.insert("type".into(), "file".into());
             block.insert(
                 "file".into(),

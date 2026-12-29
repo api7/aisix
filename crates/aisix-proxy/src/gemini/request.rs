@@ -70,7 +70,7 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
         ("minProperties", "min_properties"),
         ("maxProperties", "max_properties"),
     ] {
-        if let Some(v) = obj.remove(name).or_else(|| obj.remove(snake)) {
+        if let Some(v) = obj.shift_remove(name).or_else(|| obj.shift_remove(snake)) {
             let count = v
                 .as_u64()
                 .or_else(|| v.as_str()?.parse::<u64>().ok())
@@ -80,8 +80,8 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
             obj.insert(name.into(), count.into());
         }
     }
-    obj.remove("propertyOrdering");
-    obj.remove("property_ordering");
+    obj.shift_remove("propertyOrdering");
+    obj.shift_remove("property_ordering");
     if let Some(Value::Object(properties)) = obj.get_mut("properties") {
         for prop in properties.values_mut() {
             *prop = json_schema(prop.take())?;
@@ -90,7 +90,10 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
     if let Some(items) = obj.get_mut("items") {
         *items = json_schema(items.take())?;
     }
-    if let Some(mut options) = obj.remove("anyOf").or_else(|| obj.remove("any_of")) {
+    if let Some(mut options) = obj
+        .shift_remove("anyOf")
+        .or_else(|| obj.shift_remove("any_of"))
+    {
         if let Some(options) = options.as_array_mut() {
             for option in options {
                 *option = json_schema(option.take())?;
@@ -98,7 +101,7 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
         }
         obj.insert("anyOf".into(), options);
     }
-    if obj.remove("nullable") == Some(Value::Bool(true)) {
+    if obj.shift_remove("nullable") == Some(Value::Bool(true)) {
         if let Some(ty) = obj.get_mut("type") {
             *ty = json!([ty, "null"]);
         }
@@ -220,7 +223,7 @@ pub(super) fn counted_request(mut body: Value) -> Value {
         Some(mut request) => {
             // The path names the model.
             if let Some(fields) = request.as_object_mut() {
-                fields.remove("model");
+                fields.shift_remove("model");
             }
             request
         }
@@ -483,7 +486,7 @@ pub(crate) fn translate(
             .map(str::to_ascii_lowercase)
             .collect();
         if req["modalities"] == json!([]) {
-            req.as_object_mut().unwrap().remove("modalities");
+            req.as_object_mut().unwrap().shift_remove("modalities");
         }
     }
     let mime = field(cfg, "responseMimeType", "response_mime_type").and_then(Value::as_str);
@@ -706,7 +709,7 @@ pub(crate) fn with_model_effort<'a>(
             changed[generation][thinking]
                 .as_object_mut()
                 .unwrap()
-                .remove(level);
+                .shift_remove(level);
             Cow::Owned(changed)
         }
         EffortAction::Remove => Cow::Borrowed(body),

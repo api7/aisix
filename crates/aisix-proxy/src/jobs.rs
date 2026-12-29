@@ -805,7 +805,7 @@ fn rewrite_response_ids(v: &mut Value, rewrite: Rewrite<'_>) {
     // The owner token is the gateway's bookkeeping, not the caller's
     // metadata.
     if let Some(Value::Object(metadata)) = obj.get_mut("metadata") {
-        metadata.remove(OWNER_METADATA_KEY);
+        metadata.shift_remove(OWNER_METADATA_KEY);
     }
 }
 
@@ -1717,8 +1717,8 @@ pub(crate) async fn create_batch(
         // routing fields.
         if let Some(obj) = req_json.as_object_mut() {
             obj.insert("input_file_id".into(), Value::String(file.raw.clone()));
-            obj.remove("model");
-            obj.remove("provider");
+            obj.shift_remove("model");
+            obj.shift_remove("provider");
         }
         if carries_owner_metadata(&target, crate::operation::BATCHES) {
             stamp_owner(
@@ -2089,7 +2089,7 @@ pub(crate) async fn create_ft_job(
             if let Some(raw_vf) = validation {
                 obj.insert("validation_file".into(), Value::String(raw_vf));
             }
-            obj.remove("provider");
+            obj.shift_remove("provider");
         }
         if carries_owner_metadata(&target, crate::operation::FINE_TUNING) {
             stamp_owner(

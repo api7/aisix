@@ -1632,7 +1632,7 @@ fn check_local_json(
 /// The post-mask content-capture pair for a tool call: `prompt` is the
 /// (rewritten) `params.arguments`, `response` the (rewritten) `result`.
 /// Both re-serialise through `Value` — capture is telemetry, not wire
-/// bytes, so canonical key order is fine here. The result's base64 media
+/// bytes. The result's base64 media
 /// is omitted here because `CapturedContent::new` only does so for a prompt.
 fn tool_call_capture(
     cap: u32,

@@ -997,7 +997,7 @@ impl Bridge for AzureOpenAiBridge {
             if op.sends_body_model(&ctx.provider_key) {
                 obj.insert("model".to_string(), Value::String(deployment.to_string()));
             } else {
-                obj.remove("model");
+                obj.shift_remove("model");
             }
         }
         let (outbound, _) = prepare_outbound_body(

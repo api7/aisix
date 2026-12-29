@@ -147,7 +147,7 @@ fn shape_body(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
-    if let Some(max_tokens) = obj.remove("max_tokens") {
+    if let Some(max_tokens) = obj.shift_remove("max_tokens") {
         obj.entry("max_completion_tokens").or_insert(max_tokens);
     }
 }

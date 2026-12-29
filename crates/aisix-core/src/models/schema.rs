@@ -262,7 +262,7 @@ pub fn open_unknown_fields(schema: &mut Value) {
     match schema {
         Value::Object(obj) => {
             if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
-                obj.remove("additionalProperties");
+                obj.shift_remove("additionalProperties");
             }
             for child in obj.values_mut() {
                 open_unknown_fields(child);
@@ -556,7 +556,7 @@ pub fn validate_model(value: &Value) -> Result<(), SchemaError> {
     match probe.as_object_mut() {
         Some(obj) => {
             for field in &dead {
-                obj.remove(*field);
+                obj.shift_remove(*field);
             }
         }
         None => return Err(err),
@@ -749,7 +749,7 @@ fn remove_path(value: &mut Value, path: &str) {
     while let Some(segment) = segments.next() {
         if segments.peek().is_none() {
             if let Some(fields) = node.as_object_mut() {
-                fields.remove(segment);
+                fields.shift_remove(segment);
             }
             return;
         }
@@ -1215,7 +1215,7 @@ fn split_semantic_modes(node: &mut serde_json::Map<String, Value>) {
     if let Some(list) = node.get_mut("allOf").and_then(Value::as_array_mut) {
         list.retain(|clause| *clause != embedder_clause);
         if list.is_empty() {
-            node.remove("allOf");
+            node.shift_remove("allOf");
         }
     }
     let modes = json!({
@@ -1311,7 +1311,7 @@ fn require_mcp_tool_ref(schema: &mut Value) {
             // would pre-fill a field and then fail to save it. The lenient
             // set keeps the annotation, where it is the truth about what
             // the loader does with an omitted half.
-            property.remove("default");
+            property.shift_remove("default");
         }
     }
 }
@@ -1412,7 +1412,7 @@ fn require_name_or_id(node: &mut serde_json::Map<String, Value>, name: &str, id:
     if let Some(list) = node.get_mut("required").and_then(Value::as_array_mut) {
         list.retain(|v| v.as_str() != Some(name));
         if list.is_empty() {
-            node.remove("required");
+            node.shift_remove("required");
         }
     }
     // Each branch pins its field to a STRING, not merely to being
@@ -2082,7 +2082,7 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
                         for threshold in ["deny_threshold", "allow_threshold"] {
                             if let Some(Value::Object(properties)) = b.get_mut("properties") {
                                 if let Some(Value::Object(field)) = properties.get_mut(threshold) {
-                                    field.remove("default");
+                                    field.shift_remove("default");
                                 }
                             }
                         }
@@ -2121,7 +2121,7 @@ pub fn guardrail_root_schema(strict: bool) -> Value {
                         // reasoning as the thresholds above.
                         if let Some(Value::Object(properties)) = b.get_mut("properties") {
                             if let Some(Value::Object(field)) = properties.get_mut("script") {
-                                field.remove("default");
+                                field.shift_remove("default");
                             }
                         }
                     }
@@ -3531,7 +3531,7 @@ mod tests {
     #[test]
     fn model_semantic_classifier_route_needs_a_description() {
         let mut route = jev_route();
-        route.as_object_mut().unwrap().remove("description");
+        route.as_object_mut().unwrap().shift_remove("description");
         assert_rejected_on_both(&jev_router(json!({}), route), "a route with no description");
     }
 
@@ -3576,14 +3576,14 @@ mod tests {
         validate_model_lenient(&base()).unwrap();
         for field in ["match", "embedding_model"] {
             let mut v = base();
-            v["semantic"].as_object_mut().unwrap().remove(field);
+            v["semantic"].as_object_mut().unwrap().shift_remove(field);
             assert_rejected_on_both(&v, field);
         }
         let mut v = base();
         v["semantic"]["routes"][0]
             .as_object_mut()
             .unwrap()
-            .remove("examples");
+            .shift_remove("examples");
         assert_rejected_on_both(&v, "a route with no examples");
     }
 
@@ -5289,7 +5289,7 @@ mod tests {
                 "logstore": "l",
                 "credential_ref": "r"
             });
-            v.as_object_mut().unwrap().remove(missing);
+            v.as_object_mut().unwrap().shift_remove(missing);
             assert!(
                 validate_observability_exporter(&v).is_err(),
                 "missing `{missing}` must be rejected"
@@ -5440,7 +5440,7 @@ mod tests {
                 "credential_ref": "r",
                 "service": "s"
             });
-            v.as_object_mut().unwrap().remove(missing);
+            v.as_object_mut().unwrap().shift_remove(missing);
             assert!(
                 validate_observability_exporter(&v).is_err(),
                 "missing `{missing}` must be rejected"
@@ -6154,7 +6154,7 @@ mod tests {
                 assert!(validate(&server).is_err(), "{method}");
             }
 
-            server.as_object_mut().unwrap().remove("auth_type");
+            server.as_object_mut().unwrap().shift_remove("auth_type");
             server["token_endpoint_auth_method"] = json!("client_secret_basic");
             assert!(validate(&server).is_err());
             server["auth_type"] = json!("oauth2_authorization_code");

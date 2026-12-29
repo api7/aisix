@@ -229,7 +229,7 @@ fn unwrap_nested(
                             if matches!(path.last(), Some(PathSeg::Index(_))) {
                                 return true;
                             }
-                            map.remove(ENCRYPTED_CONTENT);
+                            map.shift_remove(ENCRYPTED_CONTENT);
                         }
                     }
                 }
@@ -304,7 +304,7 @@ fn remove_part_at(item: &mut Value, path: &[PathSeg]) {
     }
     match (target, cur) {
         (Ok(field), Value::Object(m)) => {
-            m.remove(field);
+            m.shift_remove(field);
         }
         (Err(i), Value::Array(a)) if i < a.len() => {
             a.remove(i);
@@ -735,8 +735,8 @@ pub(crate) fn passthrough_body(
 /// `None` when nothing readable is left to send.
 fn strip_ciphertext(mut item: Value) -> Option<Value> {
     let obj = item.as_object_mut()?;
-    obj.remove("encrypted_content");
-    obj.remove("id");
+    obj.shift_remove("encrypted_content");
+    obj.shift_remove("id");
     let readable = ["summary", "content"].iter().any(|key| {
         obj.get(*key)
             .and_then(Value::as_array)

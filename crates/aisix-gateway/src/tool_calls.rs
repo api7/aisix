@@ -290,7 +290,7 @@ fn callable_names(declared: &[Cow<'_, Value>]) -> std::collections::HashSet<Stri
 fn without_deferral(spec: &Value) -> Value {
     let mut spec = spec.clone();
     if let Some(obj) = spec.as_object_mut() {
-        obj.remove("defer_loading");
+        obj.shift_remove("defer_loading");
     }
     spec
 }
@@ -652,7 +652,7 @@ pub fn resolve_tagged_thought_signatures_in_calls(
                     slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
                 }
                 ReplayedSignature::Foreign => {
-                    slot.remove(key);
+                    slot.shift_remove(key);
                 }
             }
             changed = true;
@@ -779,7 +779,7 @@ pub fn chat_with_google_thought_signatures<'a>(
                 // Another key issued the signature the client sent along.
                 None => {
                     if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
-                        google.remove("thought_signature");
+                        google.shift_remove("thought_signature");
                     }
                 }
             }
@@ -957,12 +957,12 @@ pub fn legacy_functions_as_tools(
             .get("function_call")
             .is_some_and(Value::is_null)
         {
-            message.extra.remove("function_call");
+            message.extra.shift_remove("function_call");
         }
     }
     let legacy_reply = req.extra.contains_key("functions") && !set(req.extra.get("tools"));
 
-    if let Some(functions) = req.extra.remove("functions") {
+    if let Some(functions) = req.extra.shift_remove("functions") {
         let Value::Array(functions) = functions else {
             return Err(BridgeError::InvalidRequest(
                 "`functions` must be an array of function definitions".into(),
@@ -979,7 +979,7 @@ pub fn legacy_functions_as_tools(
             }
         }
     }
-    if let Some(function_call) = req.extra.remove("function_call") {
+    if let Some(function_call) = req.extra.shift_remove("function_call") {
         let choice = match &function_call {
             Value::String(mode) if mode == "none" || mode == "auto" => function_call.clone(),
             Value::Object(o) if o.get("name").is_some_and(Value::is_string) => {
@@ -996,7 +996,7 @@ pub fn legacy_functions_as_tools(
 
     let mut last_call_id: Option<String> = None;
     for (index, message) in req.messages.iter_mut().enumerate() {
-        if let Some(call) = message.extra.remove("function_call") {
+        if let Some(call) = message.extra.shift_remove("function_call") {
             let Some(name) = call.get("name").and_then(Value::as_str) else {
                 return Err(BridgeError::InvalidRequest(format!(
                     "`messages[{index}].function_call.name` must be a string"
@@ -1066,7 +1066,7 @@ fn legacy_finish(finish: &mut FinishReason) {
 }
 
 fn legacy_message(message: &mut ChatMessage, finish: &mut FinishReason) {
-    if let Some(Value::Array(calls)) = message.extra.remove("tool_calls") {
+    if let Some(Value::Array(calls)) = message.extra.shift_remove("tool_calls") {
         if let Some(function) = calls
             .into_iter()
             .next()
@@ -1408,7 +1408,10 @@ mod tests {
         assert_eq!(unsigned["id"], "call_2");
 
         let mut replayed = call.clone();
-        replayed.as_object_mut().unwrap().remove("extra_content");
+        replayed
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("extra_content");
         let req: ChatFormat = serde_json::from_value(json!({
             "model": "m",
             "messages": [
@@ -1546,7 +1549,7 @@ mod tests {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         assert_eq!(split_thought_signature(&id), ("call_1", Some("ab-c_d")));
 
-        call.as_object_mut().unwrap().remove("extra_content");
+        call.as_object_mut().unwrap().shift_remove("extra_content");
         let second = json!({"id": signed_id("call_2", "c2ln", "ai-studio"), "type": "function",
             "function": {"name": "f", "arguments": "{}"}});
         let req: ChatFormat = serde_json::from_value(json!({

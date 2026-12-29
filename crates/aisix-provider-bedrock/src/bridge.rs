@@ -807,7 +807,7 @@ fn fold_betas(obj: &mut serde_json::Map<String, serde_json::Value>, betas: Vec<S
     if betas.is_empty() {
         return;
     }
-    let mut list = match obj.remove("anthropic_beta") {
+    let mut list = match obj.shift_remove("anthropic_beta") {
         Some(serde_json::Value::Array(list)) => list,
         Some(serde_json::Value::String(one)) => vec![serde_json::Value::String(one)],
         _ => Vec::new(),
@@ -1731,7 +1731,7 @@ fn shape_invoke_body(
         "outputConfig",
         "additionalModelRequestFields",
     ] {
-        obj.remove(key);
+        obj.shift_remove(key);
     }
     if let Some(serde_json::Value::Object(fields)) = req.extra.get("additionalModelRequestFields") {
         let mut fields = fields.clone();
@@ -1803,8 +1803,8 @@ impl BedrockBridge {
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
                 shape_invoke_body(obj, &req, header_betas(ctx));
-                obj.remove("model");
-                obj.remove("stream");
+                obj.shift_remove("model");
+                obj.shift_remove("stream");
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(BEDROCK_ANTHROPIC_VERSION.to_string()),
@@ -3799,7 +3799,7 @@ fn build_converse_additional_model_request_fields(
         thinking_max_tokens = write_thinking_budget(req, &mut extras);
         translate_reasoning_effort_to_anthropic(&mut extras)?;
         for name in ["thinking", "output_config", "anthropic_beta"] {
-            let Some(value) = extras.remove(name) else {
+            let Some(value) = extras.shift_remove(name) else {
                 continue;
             };
             // A caller's native `output_config` is the more specific

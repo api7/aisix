@@ -2556,17 +2556,15 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            // Alphabetical: the JSON object is read back through a sorted
-            // map, so this pins the field SET, which is the point.
             vec![
-                "direction",
-                "embedding_model",
                 "guardrail_name",
                 "hook",
-                "matched",
+                "direction",
                 "score",
                 "threshold",
+                "matched",
                 "top_example_index",
+                "embedding_model",
             ],
             "the entry has no field that could hold a text",
         );

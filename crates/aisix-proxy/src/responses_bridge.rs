@@ -670,7 +670,7 @@ fn attach_replayed_reasoning(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
                 // in parts across its reasoning items, fold back into one.
                 let mut carried = Map::new();
                 for mut r in pending.drain(..) {
-                    if let Some(Value::String(text)) = r.extra.remove(REASONING_CONTENT) {
+                    if let Some(Value::String(text)) = r.extra.shift_remove(REASONING_CONTENT) {
                         texts.push(text);
                     }
                     blocks.append(&mut r.reasoning_blocks);

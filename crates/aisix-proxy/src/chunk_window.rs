@@ -748,7 +748,7 @@ fn call_segments(chunks: &[ChatChunk]) -> Vec<aisix_guardrails::ScanSegment> {
         .collect();
     for c in &mut calls {
         c.delta.content = None;
-        c.delta.extra.remove("refusal");
+        c.delta.extra.shift_remove("refusal");
     }
     crate::redact::collect_segments(|g| {
         crate::redact::redact_chat_chunks(g, &mut calls);

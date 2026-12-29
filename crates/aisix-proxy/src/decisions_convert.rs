@@ -2266,8 +2266,8 @@ mod tests {
             ("answers.sev.score", "", "score"),
         ] {
             let (mut c, mut sc) = (choice.clone(), score.clone());
-            c.as_object_mut().unwrap().remove(team);
-            sc.as_object_mut().unwrap().remove(sev);
+            c.as_object_mut().unwrap().shift_remove(team);
+            sc.as_object_mut().unwrap().shift_remove(sev);
             let err = with(&c, &sc)
                 .err()
                 .unwrap_or_else(|| panic!("{field} accepted"));
@@ -2324,8 +2324,8 @@ mod tests {
             ("answers[2].score", "", "score"),
         ] {
             let (mut c, mut sc) = (dchoice.clone(), dscore.clone());
-            c.as_object_mut().unwrap().remove(team);
-            sc.as_object_mut().unwrap().remove(sev);
+            c.as_object_mut().unwrap().shift_remove(team);
+            sc.as_object_mut().unwrap().shift_remove(sev);
             let err = dwith(&c, &sc)
                 .err()
                 .unwrap_or_else(|| panic!("{field} accepted"));
@@ -2335,7 +2335,7 @@ mod tests {
         no_label["probabilities"][1]
             .as_object_mut()
             .unwrap()
-            .remove("label");
+            .shift_remove("label");
         let err = dwith(&dchoice, &no_label).err().unwrap();
         assert!(err.contains("answers[2].probabilities[1].label"), "{err}");
 
@@ -2385,7 +2385,7 @@ mod tests {
             } else {
                 &mut body[path]
             };
-            target.as_object_mut().unwrap().remove(field);
+            target.as_object_mut().unwrap().shift_remove(field);
             let err = answers_from_decisions(&body, &dreq).err().unwrap();
             assert!(
                 err.contains(&format!("`{field}`")) || err.contains(&format!(".{field}`")),

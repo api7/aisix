@@ -5431,7 +5431,7 @@ pub(crate) fn captured_request_json(req: &ChatFormat) -> String {
         .flatten()
         .filter_map(serde_json::Value::as_object_mut)
     {
-        if let Some(blocks) = message.remove("content_blocks") {
+        if let Some(blocks) = message.shift_remove("content_blocks") {
             message.insert("content".into(), blocks);
         }
     }

@@ -336,7 +336,7 @@ pub fn drop_replayed_reasoning(messages: &mut Vec<OpenAiMessage<'_>>) {
         if message.role != "assistant" || !message.extra.contains_key("reasoning_content") {
             return true;
         }
-        message.extra.to_mut().remove("reasoning_content");
+        message.extra.to_mut().shift_remove("reasoning_content");
         let has_content = match &message.content {
             None => false,
             Some(OpenAiContent::Text(text)) => !text.is_empty(),

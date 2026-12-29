@@ -40,7 +40,7 @@ pub fn apply_param_renames_tracking<'a>(
         if from == to {
             continue;
         }
-        let Some(value) = obj.remove(from) else {
+        let Some(value) = obj.shift_remove(from) else {
             continue;
         };
         if field == Some(from.as_str()) {
@@ -132,7 +132,7 @@ pub fn apply_drop_params(body: &mut Value, paths: &[String]) {
             last = key;
         }
         if let Some(obj) = node.and_then(Value::as_object_mut) {
-            obj.remove(last);
+            obj.shift_remove(last);
         }
     }
 }

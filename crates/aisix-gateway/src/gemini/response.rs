@@ -503,7 +503,7 @@ pub fn without_answer_text(part: &serde_json::Value) -> serde_json::Value {
     let mut part = part.clone();
     if answer_signature(&part).is_some() {
         if let Some(fields) = part.as_object_mut() {
-            fields.remove("text");
+            fields.shift_remove("text");
         }
     }
     part

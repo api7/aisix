@@ -298,9 +298,10 @@ impl CountApi {
         // A summary is output, and asking for one is refused on accounts
         // that may still count.
         if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
-            reasoning.remove("summary");
+            reasoning.shift_remove("summary");
             if reasoning.is_empty() {
-                body.as_object_mut().and_then(|b| b.remove("reasoning"));
+                body.as_object_mut()
+                    .and_then(|b| b.shift_remove("reasoning"));
             }
         }
         Self::apply_overrides(&mut body, ctx);
@@ -461,7 +462,7 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
                 .get_mut("user_location")
                 .and_then(Value::as_object_mut)
             {
-                if let Some(Value::Object(approximate)) = location.remove("approximate") {
+                if let Some(Value::Object(approximate)) = location.shift_remove("approximate") {
                     location.extend(approximate);
                 }
             }
@@ -917,7 +918,7 @@ fn chat_annotation(annotation: &Value) -> Option<Value> {
         return None;
     }
     let mut citation = annotation.as_object()?.clone();
-    citation.remove("type");
+    citation.shift_remove("type");
     Some(json!({"type": "url_citation", "url_citation": citation}))
 }
 
@@ -1273,8 +1274,8 @@ impl StreamState {
                                 if let Some(mut call) = chat_tool_call(item) {
                                     call["index"] = index.into();
                                     if let Some(c) = call.as_object_mut() {
-                                        c.remove("id");
-                                        c.remove("type");
+                                        c.shift_remove("id");
+                                        c.shift_remove("type");
                                     }
                                     for slot in ["/function/name", "/custom/name"] {
                                         if let Some(name) = call.pointer_mut(slot) {
@@ -1352,8 +1353,8 @@ impl StreamState {
             "error" => {
                 let mut error = event.clone();
                 if let Some(e) = error.as_object_mut() {
-                    e.remove("type");
-                    e.remove("sequence_number");
+                    e.shift_remove("type");
+                    e.shift_remove("sequence_number");
                 }
                 return Err(reported_error(Some(&error), wire));
             }

@@ -1224,8 +1224,8 @@ impl VertexBridge {
             // `model` into the `:rawPredict` body.
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("model");
-                obj.remove("stream");
+                obj.shift_remove("model");
+                obj.shift_remove("stream");
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(VERTEX_ANTHROPIC_VERSION.to_string()),
@@ -1350,7 +1350,7 @@ impl VertexBridge {
             // `stream` is intentionally KEPT in the body.
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("model");
+                obj.shift_remove("model");
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(VERTEX_ANTHROPIC_VERSION.to_string()),
