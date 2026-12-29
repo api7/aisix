@@ -741,6 +741,56 @@ describe("realtime e2e: /v1/realtime WebSocket relay (#721)", () => {
       .toEqual({ legacy: 1, proxy: 1 });
   });
 
+  test("the upstream credential stays out of the log at trace level", async (ctx) => {
+    if (!etcdReachable || !upstream) {
+      ctx.skip();
+      return;
+    }
+    // A span directive enables everything inside a request, whatever the
+    // level set for a target.
+    const traced = await spawnApp({ logLevel: "trace,[request]=trace" });
+    try {
+      const tracedSeed = new SeedClient(new EtcdClient(), traced.etcdPrefix);
+      const pk = await tracedSeed.createProviderKey({
+        display_name: "realtime-e2e-trace-pk",
+        api_key: "sk-upstream-trace-marker",
+        api_base: `http://127.0.0.1:${upstream.port}/v1`,
+      });
+      await tracedSeed.createModel({
+        display_name: "realtime-e2e-trace-model",
+        provider: "openai",
+        model_name: "gpt-realtime-mock",
+        provider_key_id: pk.id,
+      });
+      await tracedSeed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] });
+      await waitConfigPropagation(async () => {
+        const res = await fetch(`${traced.proxyUrl}/v1/models`, {
+          headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
+        });
+        await res.text();
+        return res.status === 200;
+      });
+      const before = upstream.handshakes.length;
+      const ws = new WsClient(
+        `${traced.proxyUrl.replace("http", "ws")}/v1/realtime?model=realtime-e2e-trace-model`,
+        { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } },
+      );
+      await new Promise<void>((resolve, reject) => {
+        ws.on("open", () => ws.send(JSON.stringify({ type: "response.create" })));
+        ws.on("message", () => resolve());
+        ws.on("error", reject);
+      });
+      ws.close();
+      expect(upstream.handshakes[before]!.authorization).toBe("Bearer sk-upstream-trace-marker");
+      // The frame relayed after the upgrade request is in the log.
+      await waitForLogLine(traced, (line) => line.includes("received frame"), "a relayed frame");
+      const exposed = traced.output().split("\n").filter((l) => l.includes("sk-upstream-trace-marker"));
+      expect(exposed).toEqual([]);
+    } finally {
+      await traced.exit();
+    }
+  }, 60_000);
+
   test("bad credentials reject the upgrade handshake", async (ctx) => {
     if (!etcdReachable || !app) {
       ctx.skip();

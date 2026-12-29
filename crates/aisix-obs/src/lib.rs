@@ -150,6 +150,16 @@ fn apply_fixed_directives(mut filter: EnvFilter, cfg: &ObservabilityConfig) -> E
     filter
 }
 
+/// Drops the TRACE lines of `tungstenite::handshake::client`: one of them is
+/// the whole upgrade request, the upstream credential in its headers included.
+/// A layer of its own, since any directive in [`EnvFilter`] can be outranked by
+/// one the operator sets.
+fn no_upgrade_request<S: tracing::Subscriber>() -> impl tracing_subscriber::Layer<S> {
+    tracing_subscriber::filter::filter_fn(|meta| {
+        *meta.level() != tracing::Level::TRACE || meta.target() != "tungstenite::handshake::client"
+    })
+}
+
 /// Install a process-wide tracing subscriber.
 pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
     let filter = build_filter(cfg)?;
@@ -173,6 +183,7 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
 
     if tracing_subscriber::registry()
         .with(filter)
+        .with(no_upgrade_request())
         .with(fmt_layer)
         .try_init()
         .is_err()
