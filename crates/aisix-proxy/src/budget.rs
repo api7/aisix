@@ -720,7 +720,12 @@ impl BudgetGate {
             message: match &doc.message_prefix {
                 Some(prefix) => format!(
                     "{prefix} Resets {} {}.",
-                    resets_at.format("%Y-%m-%d %H:%M"),
+                    // Only a calendar period always ends on a whole minute.
+                    resets_at.format(if budget.window().is_some() {
+                        "%Y-%m-%d %H:%M:%S"
+                    } else {
+                        "%Y-%m-%d %H:%M"
+                    }),
                     self.tz
                 ),
                 None => doc
@@ -1095,7 +1100,7 @@ mod tests {
             r.period_resets_at.as_deref(),
             Some("2026-10-30T11:17:43+08:00")
         );
-        assert_eq!(r.message, "Out. Resets 2026-10-30 11:17 Asia/Shanghai.");
+        assert_eq!(r.message, "Out. Resets 2026-10-30 11:17:43 Asia/Shanghai.");
         assert_eq!(r.retry_after_seconds, Some(47 * 60 + 43));
 
         for (now, resets_at) in [
