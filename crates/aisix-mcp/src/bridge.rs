@@ -33,6 +33,7 @@ use rmcp::{ClientLifecycleMode, ClientServiceExt};
 
 use crate::error::{McpError, ToolCallFailure};
 use crate::token_exchange::{SubjectToken, TokenExchangeAuth, TokenExchangeConfig};
+use crate::upstream_client::{SessionGuard, SessionHttpClient};
 use crate::user_oauth::{UserOAuthManager, UserOAuthServer, UserSubject};
 
 /// Default deadline for a single upstream operation (connect / list / call).
@@ -583,6 +584,8 @@ pub struct RmcpBridge {
     running: RunningService<RoleClient, ClientConfig>,
     timeout: Duration,
     redactor: ErrorRedactor,
+    /// After `running`, so the session is closed before its requests are ended.
+    _requests: SessionGuard,
 }
 
 /// Base transport configuration for one upstream connection.
@@ -753,8 +756,11 @@ impl RmcpBridge {
             custom.insert(name.clone(), value.clone());
         }
         let redactor = transport_error_redactor(&upstream.url, auth_header.as_deref(), &custom);
+        // Dropped on every way out of here but success, which ends whatever the
+        // transport still has in flight.
+        let (client, requests) = SessionHttpClient::new(shared_http_client());
         let establish = async {
-            // Through `with_client(shared_http_client(), ..)` so the
+            // Through `with_client(client, ..)` so the
             // transport inherits the deployment's `upstream.*` connection
             // settings — `from_uri`/`from_config` would build rmcp's own
             // default client with none of them — and through
@@ -766,8 +772,7 @@ impl RmcpBridge {
             if !custom.is_empty() {
                 config = config.custom_headers(custom);
             }
-            let transport =
-                StreamableHttpClientTransport::with_client(shared_http_client(), config);
+            let transport = StreamableHttpClientTransport::with_client(client, config);
             // Lifecycle follows the configured protocol revision; the same
             // handler serves both paths. Its version is pinned, not the
             // SDK default: that is the newest revision rmcp knows, which has
@@ -815,6 +820,7 @@ impl RmcpBridge {
             running,
             timeout: upstream.timeout,
             redactor,
+            _requests: requests,
         })
     }
 }
@@ -1402,7 +1408,8 @@ pub(crate) fn token_exchange_config(server: &McpServer) -> TokenExchangeConfig {
         client_id: server.client_id.clone().unwrap_or_default(),
         client_secret: server.secret.clone().unwrap_or_default(),
         scopes: server.scopes.clone().unwrap_or_default(),
-        server: format!("{}\x1f{}", server.name, server.url),
+        server: server.name.clone(),
+        server_url: server.url.clone(),
     }
 }
 
@@ -1637,6 +1644,7 @@ mod tests {
                 client_secret: "obo-secret-LEAK".into(),
                 scopes: vec!["api://x/.default".into()],
                 server: "s".into(),
+                server_url: "https://upstream.example/mcp?api_key=url-LEAK".into(),
             },
             subject: Some(SubjectToken("subject-LEAK".into())),
         });

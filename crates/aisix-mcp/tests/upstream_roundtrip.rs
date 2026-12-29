@@ -439,6 +439,43 @@ async fn misconfigured_oauth2_upstream_fails_cleanly_without_leaking() {
     );
 }
 
+/// The stream for messages a server starts on its own has no reader here.
+#[tokio::test]
+async fn a_session_opens_no_standalone_stream() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let service = StreamableHttpService::new(
+        || Ok(EchoServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let app = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn({
+            let gets = gets.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                if request.method() == axum::http::Method::GET {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(request)
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let bridge = RmcpBridge::connect(&McpUpstream::new(format!("http://{addr}/mcp")))
+        .await
+        .expect("connect");
+    // Long enough for the transport's own task to have opened one.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let result = bridge
+        .call_tool("echo", serde_json::json!({ "text": "hi" }))
+        .await
+        .expect("call");
+    assert_eq!(result.content[0]["text"], "hi");
+    assert_eq!(gets.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn upstream_call_times_out_instead_of_hanging() {
     let addr = spawn_echo_server(None).await;

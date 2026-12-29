@@ -68,9 +68,11 @@ pub struct TokenExchangeConfig {
     pub client_secret: String,
     /// Scopes requested for the upstream token, joined with spaces.
     pub scopes: Vec<String>,
-    /// Identifies the upstream server the exchanged token is for, folded
-    /// into the cache key.
+    /// Name of the upstream server the exchanged token is for.
     pub server: String,
+    /// Its URL, which with the name keeps one server's token from another.
+    /// Left out of `Debug`: its query may carry a credential.
+    pub server_url: String,
 }
 
 impl std::fmt::Debug for TokenExchangeConfig {
@@ -119,6 +121,7 @@ fn cache_key(cfg: &TokenExchangeConfig, subject: &str) -> String {
         cfg.client_secret.as_str(),
         scopes.as_str(),
         cfg.server.as_str(),
+        cfg.server_url.as_str(),
     ] {
         hasher.update(&(part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());
@@ -447,14 +450,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_exchange_logs_its_cause_and_no_credential() {
-        let cfg = TokenExchangeConfig {
-            profile: Some(McpTokenExchangeProfile::EntraObo),
-            token_url: "http://127.0.0.1:1/token".to_string(),
-            client_id: "cid".into(),
-            client_secret: "obo-secret-LEAK".into(),
-            scopes: vec!["api://x/.default".into()],
-            server: "s".into(),
-        };
+        let row: aisix_core::McpServer = serde_json::from_value(serde_json::json!({
+            "name": "s",
+            "url": "https://upstream.example/mcp?api_key=url-LEAK",
+            "auth_type": "oauth2_token_exchange",
+            "token_exchange_profile": "entra_obo",
+            "token_url": "http://127.0.0.1:1/token",
+            "client_id": "cid",
+            "secret": "obo-secret-LEAK",
+            "scopes": ["api://x/.default"],
+        }))
+        .unwrap();
+        let cfg = crate::bridge::token_exchange_config(&row);
         let (result, logged) = capture_logs(exchange(&cfg, "subject-LEAK")).await;
         let failure = result.expect_err("nothing listens");
         assert_eq!(failure.failure, TokenExchangeFailure::Unavailable);
@@ -466,6 +473,7 @@ mod tests {
             "upstream token exchange request failed: connection refused"
         );
         assert!(logged.to_lowercase().contains("refused"), "{logged}");
+        assert!(logged.contains("server=s "), "{logged}");
         assert!(!logged.contains("LEAK"), "{logged}");
     }
 }

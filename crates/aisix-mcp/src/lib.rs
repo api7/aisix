@@ -21,6 +21,7 @@ pub mod openapi;
 pub mod shared_store;
 mod token_cache;
 pub mod token_exchange;
+mod upstream_client;
 pub mod user_oauth;
 
 pub use bridge::{

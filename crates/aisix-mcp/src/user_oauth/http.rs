@@ -73,7 +73,7 @@ fn blocked(server: &str, url: &Url) -> HttpFailure {
     tracing::warn!(
         target: "aisix::mcp_oauth",
         server,
-        url = %url,
+        url = %aisix_gateway::redact_url(url),
         hint = %Refusal::blocked_hint(Some(url)),
         "outbound.ssrf_protection refused an OAuth endpoint of an MCP server",
     );
