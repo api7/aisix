@@ -2167,11 +2167,38 @@ enum Dir {
     FromUpstream(Option<Result<TgMessage, tokio_tungstenite::tungstenite::Error>>),
 }
 
+/// Whether `path` is an id the Realtime protocol names an event, response, item
+/// or call by, at the place it defines for one: on the event itself, or on the
+/// session, response or item it carries.
+fn is_protocol_id(path: &[crate::json_splice::PathSeg]) -> bool {
+    use crate::json_splice::PathSeg;
+    let key = |seg: &PathSeg, names: &[&str]| names.iter().any(|name| seg.is_key(name));
+    match path {
+        [id] => key(
+            id,
+            &[
+                "event_id",
+                "response_id",
+                "item_id",
+                "previous_item_id",
+                "call_id",
+            ],
+        ),
+        [object, id] => key(object, &["session", "response", "item"]) && key(id, &["id", "call_id"]),
+        [response, items, PathSeg::Index(_), id] => {
+            response.is_key("response")
+                && key(items, &["input", "output"])
+                && key(id, &["id", "call_id"])
+        }
+        _ => false,
+    }
+}
+
 /// The text a guardrail reads on one Realtime event: its string values in
 /// order, one per line, never its JSON keys, syntax or escape sequences.
-/// Left out: a `type` discriminator (outside caller `metadata`), and base64
-/// audio — a string `audio` field, and the `delta` of an audio `.delta`
-/// event. A delta's text split across frames is read whole on the event that
+/// Left out, outside caller `metadata`: a `type` discriminator, the protocol's
+/// own ids ([`is_protocol_id`]), and base64 audio — a string `audio` field, and
+/// the `delta` of an audio `.delta` event. A delta's text split across frames is read whole on the event that
 /// closes it (`response.output_text.done`,
 /// `response.output_audio_transcript.done`,
 /// `response.function_call_arguments.done`, `response.done`), which every
@@ -2197,6 +2224,7 @@ fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
         let include = match p.split_last() {
             _ if metadata => true,
             Some((last, _)) if key(last, "type") => false,
+            Some(_) if is_protocol_id(p) => false,
             Some((last, [])) if key(last, "delta") => !audio_delta,
             Some((last, _)) => !key(last, "audio"),
             None => true,
