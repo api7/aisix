@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { EtcdClient, SeedClient, spawnApp, waitConfigPropagation, type SpawnedApp } from "../harness/index.js";
+import { EtcdClient, eventStream, SeedClient, spawnApp, waitConfigPropagation, type SpawnedApp } from "../harness/index.js";
 
 // Amazon Bedrock handles each request field by the target model's contract.
 // OpenAI parameters with no Converse field reach the models whose Bedrock
@@ -112,7 +112,7 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
         received.push(r);
         const reply = respond(r);
         res.writeHead(reply.status ?? 200, { "content-type": "application/json", ...(reply.headers ?? {}) });
-        res.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
+        res.end(typeof reply.body === "string" || Buffer.isBuffer(reply.body) ? reply.body : JSON.stringify(reply.body));
       });
     });
     upstream.keepAliveTimeout = 120_000;
@@ -447,6 +447,103 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
       expect(sent[0].body.metadata, JSON.stringify(extra)).toEqual({ user_id: want });
       expect(sent[0].body.user).toBeUndefined();
       expect(sent[0].body.safety_identifier).toBeUndefined();
+    }
+  });
+
+  // Converse refuses a tool name over 64 characters wherever it stands, and
+  // the callers' own protocols allow 128.
+  test("a tool name too long for Converse goes under one short name throughout, and comes back as the caller's", async (ctx) => {
+    if (skip(ctx)) return;
+    const LONG = `mcp__knowledge_base__${"search_documents_".repeat(4)}now`;
+    const SHORT = `${LONG.slice(0, 55)}_${createHash("sha256").update(LONG).digest("hex").slice(0, 8)}`;
+    const PLAIN = "t".repeat(64);
+    const schema = { type: "object", properties: {} };
+    const fn = (name: string) => ({ type: "function", function: { name, parameters: schema } });
+    const bodies = (names: string[]): Array<[string, Record<string, unknown>]> => [
+      [
+        "/v1/chat/completions",
+        {
+          messages: [
+            ...HI,
+            { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: LONG, arguments: "{}" } }] },
+            { role: "tool", tool_call_id: "c1", content: "ok" },
+          ],
+          tools: names.map(fn),
+          tool_choice: { type: "function", function: { name: LONG } },
+        },
+      ],
+      [
+        "/v1/messages",
+        {
+          max_tokens: 64,
+          messages: [
+            ...HI,
+            { role: "assistant", content: [{ type: "tool_use", id: "c1", name: LONG, input: {} }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "ok" }] },
+          ],
+          tools: names.map((name) => ({ name, input_schema: schema })),
+          tool_choice: { type: "tool", name: LONG },
+        },
+      ],
+      [
+        "/v1/responses",
+        {
+          input: [
+            ...HI,
+            { type: "function_call", call_id: "c1", name: LONG, arguments: "{}" },
+            { type: "function_call_output", call_id: "c1", output: "ok" },
+          ],
+          tools: names.map((name) => ({ type: "function", name, parameters: schema })),
+          tool_choice: { type: "function", name: LONG },
+        },
+      ],
+    ];
+    // The model calls the forced tool by the name it was offered under.
+    respond = (r) => {
+      const toolUse = { toolUseId: "c2", name: r.body.toolConfig.toolChoice.tool.name };
+      if (!r.path.endsWith("-stream")) {
+        return {
+          body: {
+            ...CONVERSE_TEXT,
+            output: { message: { role: "assistant", content: [{ toolUse: { ...toolUse, input: {} } }] } },
+            stopReason: "tool_use",
+          },
+        };
+      }
+      return {
+        headers: { "content-type": "application/vnd.amazon.eventstream" },
+        body: eventStream([
+          ["messageStart", { role: "assistant" }],
+          ["contentBlockStart", { contentBlockIndex: 0, start: { toolUse } }],
+          ["contentBlockDelta", { contentBlockIndex: 0, delta: { toolUse: { input: "{}" } } }],
+          ["contentBlockStop", { contentBlockIndex: 0 }],
+          ["messageStop", { stopReason: "tool_use" }],
+          ["metadata", { usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 }, metrics: { latencyMs: 5 } }],
+        ]),
+      };
+    };
+    for (const names of [[LONG, PLAIN], [LONG, SHORT]]) {
+      for (const [path, body] of bodies(names)) {
+        for (const stream of [false, true]) {
+          const what = `${path} stream=${stream} ${names[1]}`;
+          const { result, sent } = await capture(() => post(path, { model: "pb-nova", stream, ...body }));
+          expect(result.status, `${what}: ${result.text}`).toBe(200);
+          const { toolConfig, messages } = sent[0].body;
+          const declared = toolConfig.tools.map((t: any) => t.toolSpec.name);
+          const used = declared[0];
+          expect(declared[1], what).toBe(names[1]);
+          if (names[1] === SHORT) {
+            expect(used, what).toMatch(new RegExp(`^${LONG.slice(0, 55)}_[0-9a-f]{8}$`));
+            expect(used, what).not.toBe(SHORT);
+          } else {
+            expect(used, what).toBe(SHORT);
+          }
+          expect(toolConfig.toolChoice, what).toEqual({ tool: { name: used } });
+          expect(messages[1].content[0].toolUse.name, what).toBe(used);
+          expect(result.text, what).toContain(`"name":"${LONG}"`);
+          expect(result.text, what).not.toContain(used);
+        }
+      }
     }
   });
 

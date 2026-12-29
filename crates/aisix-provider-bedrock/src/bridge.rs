@@ -1314,6 +1314,7 @@ impl Bridge for BedrockBridge {
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         let publisher = resolve_publisher(upstream_id)?;
         let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
+        let (req, _) = crate::tool_names::shorten(req);
         let fetched =
             fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
         let charged = fetched.charge(ctx);
@@ -2051,6 +2052,7 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
+        let (req, short_names) = crate::tool_names::shorten(req);
         let fetched =
             fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
         let charged = fetched.charge(ctx);
@@ -2139,7 +2141,7 @@ impl BedrockBridge {
         if answers_through_tool {
             unwrap_json_tool_call(&mut chat);
         }
-        Ok(chat)
+        Ok(short_names.reply(chat))
     }
 
     /// Dispatch Bedrock chat via the unified Converse stream API.
@@ -2157,6 +2159,7 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatChunkStream, BridgeError> {
+        let (req, short_names) = crate::tool_names::shorten(req);
         let fetched =
             fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
         let charged = fetched.charge(ctx);
@@ -2283,7 +2286,7 @@ impl BedrockBridge {
                 }
             }
         };
-        Ok(Box::pin(stream))
+        Ok(short_names.reply_stream(Box::pin(stream)))
     }
 }
 

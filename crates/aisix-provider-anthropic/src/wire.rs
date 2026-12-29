@@ -3838,17 +3838,6 @@ fn parse_inbound(
     Ok(chat)
 }
 
-/// OpenAI function-name length cap; LiteLLM truncates the same way
-/// (`truncate_tool_name`).
-const OPENAI_TOOL_NAME_MAX: usize = 64;
-
-fn truncate_tool_name(name: &str) -> &str {
-    match name.char_indices().nth(OPENAI_TOOL_NAME_MAX) {
-        Some((byte_idx, _)) => &name[..byte_idx],
-        None => name,
-    }
-}
-
 /// Preserve instruction blocks on the targets that read cache markers.
 fn system_block_message(system: &serde_json::Value, markers: CacheMarkers) -> Option<ChatMessage> {
     let blocks = system.as_array()?;
@@ -4050,7 +4039,7 @@ fn scanned_apart(block: &serde_json::Value, purpose: InboundUse) -> bool {
 
 /// Translate one Anthropic assistant `tool_use` block into an OpenAI
 /// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input). The scan
-/// reads a block no upstream could be sent, and a name in full.
+/// reads a block no upstream could be sent.
 fn tool_call_from_tool_use(
     block: &serde_json::Value,
     purpose: InboundUse,
@@ -4063,7 +4052,6 @@ fn tool_call_from_tool_use(
     };
     let id = field("id")?;
     let name = field("name")?;
-    let name = if scan { name } else { truncate_tool_name(name) };
     let input = block
         .get("input")
         .cloned()
@@ -10753,17 +10741,20 @@ mod tests {
     }
 
     #[test]
-    fn inbound_tool_name_truncates_to_openai_64_char_cap() {
+    fn a_long_tool_name_reads_the_same_in_history_and_definition() {
         let long = "x".repeat(80);
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{"role": "assistant", "content": [
                 {"type": "tool_use", "id": "t1", "name": long, "input": {}},
             ]}],
+            "tools": [{"name": long, "input_schema": {"type": "object"}}],
         });
-        let chat = parse_inbound_request(&body).unwrap();
+        let mut chat = parse_inbound_request(&body).unwrap();
+        translate_extras_to_openai_shape(&mut chat.extra, MappedEffort::AsWritten);
         let calls = chat.messages[0].extra["tool_calls"].as_array().unwrap();
-        assert_eq!(calls[0]["function"]["name"].as_str().unwrap().len(), 64);
+        assert_eq!(calls[0]["function"]["name"], long);
+        assert_eq!(chat.extra["tools"][0]["function"]["name"], long);
     }
 
     #[test]
