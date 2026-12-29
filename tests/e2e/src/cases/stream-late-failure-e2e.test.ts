@@ -45,6 +45,7 @@ const SCENARIOS: Record<string, Scenario> = {
   "held-block": { usage: true, guard: "held", text: `write to ${EMAIL} now` },
   cut: { finish: "cut" },
   "cut-stall": { finish: "cut", then: "stall" },
+  "window-block-stall": { finish: "cut", guard: "window", then: "stall", text: `write to ${EMAIL} now` },
   "cut-window-stall": { finish: "cut", guard: "window", then: "stall" },
   "cut-sized-stall": { finish: "cut", then: "stall", sized: true },
   sized: { usage: true, sized: true },
@@ -536,7 +537,7 @@ describe("an upstream failure after the finished answer", () => {
     expect(text).toBe(script(wire, model, SCENARIOS[name]!).answer + (wire === "chunks" ? "data: [DONE]\n\n" : ""));
     expect(row.get("status_code")).toBe("200");
     expect(row.get("error_class") ?? "").toBe("");
-    if (wire === "transcript") expect(row.get("completion_tokens")).toBe("7");
+    if (wire !== "chunks") expect(row.get("completion_tokens")).toBe("7");
   });
 
   const audioCuts = audio.flatMap((wire) =>
@@ -552,12 +553,15 @@ describe("an upstream failure after the finished answer", () => {
     }
   });
 
-  test("audio: a guardrail block still wins", async (ctx) => {
+  test.for(["held-block", "window-block-stall"])("audio: a guardrail block still wins: %s", async (name, ctx) => {
     if (!app) return ctx.skip();
-    const { text, row } = await sendAudio("transcript", "transcript__held-block");
+    const { text, row } = await sendAudio("transcript", `transcript__${name}`);
     expect(text).not.toContain(EMAIL);
     expect(text).toContain("blocked by content policy");
     expect(row.get("guardrail_blocked")).toBe("true");
+    expect(row.get("status_code")).toBe("422");
+    expect(row.get("error_class")).toBe("content_filter");
+    expect(row.get("error_message")).toContain("blocked by content policy");
   });
 
   test("a whole held transcript is not retried, and one that stalls before its end is", async (ctx) => {

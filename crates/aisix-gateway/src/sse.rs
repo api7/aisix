@@ -440,7 +440,8 @@ impl SseDecoder {
         }
     }
 
-    pub(crate) fn at_frame_boundary(&self) -> bool {
+    /// Whether nothing of a frame is buffered.
+    pub fn at_frame_boundary(&self) -> bool {
         self.overflow.is_none() && self.frames.at_frame_boundary()
     }
 

@@ -26,6 +26,7 @@ use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::answer_finish::AnswerFinish;
@@ -669,16 +670,18 @@ pub async fn speech(
                 false,
                 &audit,
             );
-            // Issue #406: /v1/audio/speech (TTS) returns binary audio
-            // with no usage block — emit a zero-token UsageEvent so the
-            // request is visible in /logs and attributed to the api_key.
-            // (TTS is billed per input character; that cost basis is the
-            // same cross-repo follow-up as audio duration.) Emitted when
+            // Issue #406: binary audio carries no usage block — emit a
+            // zero-token UsageEvent so the request is visible in /logs and
+            // attributed to the api_key. (It is billed per input character;
+            // that cost basis is the same cross-repo follow-up as audio
+            // duration.) An event stream reports its tokens. Emitted when
             // the audio ends, so it records how it ended: a caller that
             // left is a 499, an upstream failure its own status.
             let SpeechDispatchSuccess {
                 mut response,
                 body,
+                events,
+                token_keys,
                 length_withheld,
                 read_timeout,
                 provider,
@@ -704,12 +707,22 @@ pub async fn speech(
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
+            let mid_event = events.then(Arc::<std::sync::atomic::AtomicBool>::default);
             let relayed = relay_bytes(
                 body,
                 read_timeout,
                 expected_len,
                 length_withheld,
+                mid_event.clone(),
                 move |outcome| {
+                    let usage = outcome.usage.unwrap_or_default();
+                    let total = u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens);
+                    for key in &token_keys {
+                        state_c.limiter.add_tokens_post_stream(
+                            key,
+                            aisix_ratelimit::TokenCharge::reported(total),
+                        );
+                    }
                     // A stream can outlive several config generations, so the
                     // emit reads a FRESH snapshot (#941).
                     let snap = state_c.snapshot.load();
@@ -736,7 +749,7 @@ pub async fn speech(
                             outcome.failure.as_ref(),
                         ),
                         started.elapsed(),
-                        &UsageStats::default(),
+                        &usage,
                         // TTS is billed per input character, not by the length
                         // of the audio it produced — no duration cost basis here.
                         0.0,
@@ -746,12 +759,21 @@ pub async fn speech(
                         /* guardrail_blocked */ false,
                         captured_content.as_ref(),
                         &audit,
-                        outcome.failure.as_ref(),
+                        crate::attempt::stream_error_fields(None, outcome.failure.as_ref()),
                         winner.as_ref(),
                     );
                 },
             );
-            *response.body_mut() = axum::body::Body::from_stream(relayed);
+            *response.body_mut() = match mid_event {
+                Some(mid_event) => axum::body::Body::from_stream(
+                    crate::sse_keepalive::with_heartbeat_between_events(
+                        Box::pin(relayed),
+                        crate::sse_keepalive::interval(),
+                        mid_event,
+                    ),
+                ),
+                None => axum::body::Body::from_stream(relayed),
+            };
             response
         }
         Err(err) => {
@@ -1244,6 +1266,9 @@ pub(crate) fn relay_bytes<S, F>(
     // The upstream sent a `Content-Length` that is not relayed: a stall has to
     // break the body, which no short length does for it.
     length_withheld: bool,
+    // Set for an event stream, whose usage and error events are read off a
+    // copy: says whether what went out so far ends inside an event.
+    mid_event: Option<Arc<std::sync::atomic::AtomicBool>>,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
@@ -1260,6 +1285,9 @@ where
         let mut guard = TranscriptGuard {
             slot: Some((on_complete, StreamedTranscript::default())),
         };
+        let mut decoder = mid_event.as_ref().map(|_| {
+            aisix_gateway::SseDecoder::with_max_frame_bytes(crate::messages::MAX_SSE_FRAME_BUF_BYTES)
+        });
         futures::pin_mut!(upstream);
         let mut relayed: u64 = 0;
         while let Some(item) = upstream.next().await {
@@ -1269,6 +1297,12 @@ where
                     if expected_len.is_some_and(|len| relayed >= len) {
                         guard.observed().reached_end = true;
                     }
+                    if let (Some(d), Some(mid_event)) = (&mut decoder, &mid_event) {
+                        if let Ok(events) = d.feed(bytes.as_ref()) {
+                            observe_transcript_events(guard.observed(), &events, 0);
+                        }
+                        mid_event.store(!d.at_frame_boundary(), std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 Err(e) => crate::attempt::StreamFailure::record(
                     &mut guard.observed().failure,
@@ -1276,6 +1310,9 @@ where
                 ),
             }
             yield item.map_err(Into::into);
+        }
+        if let Some(Ok(Some(event))) = decoder.map(|mut d| d.finish()) {
+            observe_transcript_events(guard.observed(), &[event], 0);
         }
         let stalled = read_timeout.fired();
         if let Some(e) = &stalled {
@@ -1517,6 +1554,11 @@ where
 /// An OpenAI-compatible server may stream the transcript as chat-style
 /// chunks instead (`transcription.chunk` / `translation.chunk`, each
 /// choice's text in `delta.content`): each choice is a channel of its own.
+///
+/// Mistral names its events `transcription.*`: a delta's piece is its `text`,
+/// a segment has no id to match it to its deltas, and `transcription.done`
+/// repeats the segments beside the whole text.
+/// <https://docs.mistral.ai/api/endpoint/audio/transcriptions>
 fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
     use crate::json_splice::PathSeg;
     use crate::sse_window::{FrameClass, Logprobs, TextSlot};
@@ -1574,8 +1616,38 @@ fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         (Some("transcript.text.done"), _, Some(text)) => {
             FrameClass::summary("done".to_owned(), text.to_owned(), &["text"])
         }
+        (Some("transcription.text.delta"), _, Some(text)) => {
+            FrameClass::text("transcript".to_owned(), text.to_owned(), &["text"])
+        }
+        (Some("transcription.segment"), _, Some(text)) => {
+            FrameClass::summary(mistral_segment_key(v), text.to_owned(), &["text"])
+        }
+        (Some("transcription.done"), _, Some(text)) => {
+            let text_key = || PathSeg::Key("text".into());
+            let mut slots = vec![("done".to_owned(), text.to_owned(), vec![text_key()])];
+            let segments = v.get("segments").and_then(Value::as_array);
+            for (i, segment) in segments.into_iter().flatten().enumerate() {
+                if let Some(text) = segment.get("text").and_then(Value::as_str) {
+                    slots.push((
+                        mistral_segment_key(segment),
+                        text.to_owned(),
+                        vec![
+                            PathSeg::Key("segments".into()),
+                            PathSeg::Index(i),
+                            text_key(),
+                        ],
+                    ));
+                }
+            }
+            FrameClass::summaries(slots)
+        }
         _ => FrameClass::Other,
     }
+}
+
+/// A Mistral segment, told from the others by when it was said.
+fn mistral_segment_key(segment: &Value) -> String {
+    format!("segment/{}/{}", segment["start"], segment["end"])
 }
 
 type Refusal = (Option<String>, Option<String>);
@@ -1778,11 +1850,8 @@ impl TranscriptWindow {
                     reason = %reason,
                     "guardrail blocked streaming audio transcript",
                 );
-                let (_, mut text) = self.hold.finish(&held, &|_| None);
-                if let Some(c) = self.capture_chain.as_ref() {
-                    crate::redact::redact_captured_output(c, &mut text);
-                    obs.push_wire(&text, self.content_cap);
-                }
+                let (_, text) = self.hold.finish(&held, &|_| None);
+                self.capture_unreleased(obs, text);
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) = self.hold.redact_frames(&held, self.chain.as_ref()) {
@@ -1804,10 +1873,21 @@ impl TranscriptWindow {
     /// The held text, masked by the chain's local rules, into the content
     /// capture of a stream that stops on a refusal or an upstream error.
     fn capture_held(&mut self, obs: &mut StreamedTranscript) {
-        let Some(chain) = self.capture_chain.as_ref() else {
+        let text = self.hold.held_text();
+        self.capture_unreleased(obs, text);
+    }
+
+    /// `text` never went out: into the content capture, masked by the chain's
+    /// local rules. Not at all where a member masks by script or by a remote
+    /// call, which did not answer for it.
+    fn capture_unreleased(&self, obs: &mut StreamedTranscript, mut text: String) {
+        let Some(chain) = self
+            .capture_chain
+            .as_ref()
+            .filter(|chain| !aisix_guardrails::Guardrail::rewrites_stream_window(*chain))
+        else {
             return;
         };
-        let mut text = self.hold.held_text();
         crate::redact::redact_captured_output(chain, &mut text);
         obs.push_wire(&text, self.content_cap);
     }
@@ -1820,15 +1900,8 @@ impl TranscriptWindow {
         unavailable: Option<&str>,
     ) -> Bytes {
         self.capture_held(obs);
-        let refusal = obs
-            .refusal
+        obs.refusal
             .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
-        obs.failure
-            .get_or_insert_with(|| crate::attempt::StreamFailure {
-                status: 422,
-                error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
-                error_message: refusal.error_message.clone(),
-            });
         let frame = format!(
             "event: error\ndata: {}\n\n",
             crate::error::guardrail_block_frame_payload(guardrail_name, unavailable)
@@ -1873,7 +1946,11 @@ fn observe_transcript_events(
             continue;
         }
         observed.observe_cost(&value);
-        if value.get("type").and_then(Value::as_str) == Some("transcript.text.segment") {
+        let kind = value.get("type").and_then(Value::as_str);
+        if matches!(
+            kind,
+            Some("transcript.text.segment" | "transcription.segment")
+        ) {
             if let Some(text) = value.get("text").and_then(Value::as_str) {
                 let room = cap.saturating_sub(observed.segments.len());
                 observed
@@ -1892,7 +1969,9 @@ fn observe_transcript_events(
             }
             continue;
         }
-        if let Some(full) = value.get("text").and_then(Value::as_str) {
+        let mistral_delta = kind == Some("transcription.text.delta");
+        let whole = value.get("text").filter(|_| !mistral_delta);
+        if let Some(full) = whole.and_then(Value::as_str) {
             observed.terminal = Some(truncate_on_char_boundary(full, cap).to_string());
             continue;
         }
@@ -1918,7 +1997,8 @@ fn observe_transcript_events(
                     .push_str(truncate_on_char_boundary(content, room));
             }
         }
-        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+        let delta = value.get(if mistral_delta { "text" } else { "delta" });
+        if let Some(delta) = delta.and_then(Value::as_str) {
             let room = cap - observed.deltas.len();
             let delta = truncate_on_char_boundary(delta, room);
             observed.deltas.push_str(delta);
@@ -2040,7 +2120,9 @@ async fn multipart_dispatch(
     // shape — reqwest's request-level timeout bounds the body read too, so
     // it would cut a relayed stream off mid-transcript (#998).
     let stream_requested = fields.iter().any(|(name, _, _, data)| {
-        name == "stream" && std::str::from_utf8(data).map(str::trim) == Ok("true")
+        name == "stream"
+            && std::str::from_utf8(data)
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
     });
 
     let snapshot = &**snapshot_out.insert(state.load_dispatch_snapshot());
@@ -2681,7 +2763,10 @@ async fn multipart_dispatch(
                         guardrail_blocked,
                         captured_content.as_ref(),
                         &audit_c,
-                        outcome.failure.as_ref(),
+                        crate::attempt::stream_error_fields(
+                            outcome.refusal.as_ref(),
+                            outcome.failure.as_ref(),
+                        ),
                         winner.as_ref(),
                     );
                 },
@@ -3016,8 +3101,7 @@ fn speech_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat 
 }
 
 #[allow(clippy::type_complexity)]
-/// `/v1/audio/speech`'s dispatch result. TTS reports no usage block, so
-/// this carries only what the terminal emit needs — a struct rather than
+/// `/v1/audio/speech`'s dispatch result: what the terminal emit needs — a struct rather than
 /// the tuple it used to be, matching `AudioDispatchSuccess` above.
 struct SpeechDispatchSuccess {
     /// Headers only: the handler attaches the body through
@@ -3028,6 +3112,10 @@ struct SpeechDispatchSuccess {
     body: std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>,
     /// The upstream's `Content-Length` is not among the headers.
     length_withheld: bool,
+    /// `body` is an event stream, which reports the tokens it cost.
+    events: bool,
+    /// Where those tokens count once the audio has ended.
+    token_keys: Vec<aisix_ratelimit::BucketKey>,
     /// Set when `body` ended on a read timeout rather than its own end.
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     provider: String,
@@ -3374,12 +3462,13 @@ async fn speech_dispatch(
     state.health.record_success(&target.model.display_name);
     state.runtime_status.mark_healthy(&target.id);
 
-    // #911 [21]: speech synthesis (TTS) reports no token usage — it is billed
-    // per input character — so there are no tokens to add to TPM/TPD. The
-    // reservation instead becomes a hold that spans the relayed body: the
+    // #911 [21]: binary audio reports no token usage — it is billed per input
+    // character — so only an event stream has tokens to add to TPM/TPD, once
+    // it has ended. The reservation becomes a hold that spans the relayed body: the
     // handler returns once the headers are out, so releasing the concurrency
     // slot at handler return would let a key run more simultaneous
     // syntheses than its cap allows (#450).
+    let token_keys = reservation.keys();
     let stream_hold = reservation.into_stream_hold();
 
     let upstream_headers = upstream_resp.headers().clone();
@@ -3424,6 +3513,8 @@ async fn speech_dispatch(
     Ok(SpeechDispatchSuccess {
         response: out,
         body,
+        events,
+        token_keys,
         length_withheld: events && upstream_headers.contains_key(header::CONTENT_LENGTH),
         read_timeout,
         provider: provider_label,
@@ -3748,7 +3839,7 @@ fn emit_audio_usage(
         success.guardrail_blocked,
         success.captured_content.as_ref(),
         audit,
-        success.failure.as_ref(),
+        crate::attempt::stream_error_fields(None, success.failure.as_ref()),
         winner,
     );
 }
@@ -3801,9 +3892,8 @@ fn emit_usage_event(
     // so the held-back relay's end-of-stream emit reports the output-hook
     // mask that ran after the handler frame was already gone.
     audit: &crate::usage_attr::GuardrailAudit,
-    // The upstream failure that ended a streamed transcript after its
-    // `200`; its class and message are the event's error fields.
-    failure: Option<&crate::attempt::StreamFailure>,
+    // The class and message of what ended a streamed answer after its `200`.
+    (error_class, error_message): (String, String),
     // The attempt that answered (#655).
     winner: Option<&crate::attempt::AttemptRecord>,
 ) {
@@ -3835,10 +3925,8 @@ fn emit_usage_event(
         guardrail_enforced_hits: crate::usage_attr::enforced_hits(audit),
         guardrail_scores: crate::usage_attr::guardrail_scores(audit),
         guardrail_bypassed_reason: crate::usage_attr::bypass_reason(audit),
-        error_class: failure
-            .map(|f| f.error_class.to_string())
-            .unwrap_or_default(),
-        error_message: failure.map(|f| f.error_message.clone()).unwrap_or_default(),
+        error_class,
+        error_message,
         ..Default::default()
     };
     // Per-PK telemetry attribution, same lookup as chat / messages /

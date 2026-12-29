@@ -2680,12 +2680,13 @@ async fn relay_file(
             .and_then(|v| v.parse::<u64>().ok());
         // A stall always breaks the body: a short file must not pass for a
         // complete one.
-        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, true, move |outcome| {
-            let on_end = ended.0.lock().ok().and_then(|mut slot| slot.take());
-            if let Some(f) = on_end {
-                f(outcome.reached_end, outcome.failure);
-            }
-        });
+        let body =
+            crate::audio::relay_bytes(chunks, stalled, expected_len, true, None, move |outcome| {
+                let on_end = ended.0.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(f) = on_end {
+                    f(outcome.reached_end, outcome.failure);
+                }
+            });
         let mut resp = Response::new(Body::from_stream(body));
         *resp.status_mut() = status;
         if let Some(length) = length {
