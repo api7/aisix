@@ -52,6 +52,7 @@ mod text_moderation;
 mod too_large;
 
 use aisix_core::models::GuardrailMonitorHit;
+use aisix_gateway::chat::TextJoin;
 use aisix_gateway::{ChatFormat, ChatMessage, ChatResponse, Role};
 use async_trait::async_trait;
 
@@ -131,12 +132,11 @@ pub(crate) async fn read_body_capped(
 ///
 /// Scans every text surface the provider bridges can forward upstream, so
 /// a caller can't hide a payload in one field while a benign value sits in
-/// another. These are independent wire fields and the bridges forward
-/// whichever is present:
-///   * flat `content`, and the `text`-type entries of `content_blocks`. An
-///     array `content` is read once, its blocks joined as the model reads
-///     them; a `content` that says something else than the blocks beside it
-///     is read as well as each block, so neither hides the other;
+/// another:
+///   * the message text, a string `content` or the `text`-type entries of an
+///     array one (#465), joined as `ChatMessage::content_str` joins them; a
+///     `content` that says something else than the blocks beside it is read
+///     as well as each block, so neither hides the other;
 ///   * `extra["tool_calls"]` — history-replay tool calls travel upstream
 ///     verbatim through `extra` (the OpenAI bridge flattens them, the
 ///     Anthropic bridge translates them into `tool_use` blocks). The whole
@@ -170,8 +170,8 @@ pub(crate) fn message_scan_text(m: &ChatMessage) -> String {
 
 /// [`message_scan_text`] for the local rule kinds, which pay nothing for a
 /// second reading: an array `content` of several text blocks is read joined
-/// and block by block, so a rule sees a word split across blocks as well as
-/// one that ends where its block does.
+/// and block by block, so a rule sees what runs across blocks as well as
+/// what starts or ends where its block does.
 pub(crate) fn message_rule_text(m: &ChatMessage) -> String {
     scan_text(m, true)
 }
@@ -186,7 +186,10 @@ fn scan_text(m: &ChatMessage, each_block: bool) -> String {
         .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
         .filter(|text| !text.is_empty())
         .collect();
-    let joined = blocks.concat();
+    let mut joined = String::new();
+    for text in &blocks {
+        TextJoin::of(m.role).push(&mut joined, text);
+    }
     let own_content = m.content.as_deref().filter(|content| *content != joined);
     let content = own_content.unwrap_or(&joined);
     if !content.is_empty() {
@@ -1740,33 +1743,30 @@ mod tests {
     }
 
     #[test]
-    fn message_scan_text_falls_back_to_content_blocks() {
+    fn message_scan_text_reads_an_array_content() {
         // Flat content present → used verbatim.
         let flat: ChatMessage =
             serde_json::from_value(serde_json::json!({"role": "user", "content": "hello"}))
                 .unwrap();
         assert_eq!(message_scan_text(&flat), "hello");
 
-        // The #465 bypass shape: empty top-level content with the text
-        // in an explicit content_blocks array (round-trip form). Must
-        // be scanned, not skipped.
+        // #465: text held only by content parts must be scanned, not skipped.
         let blocks_only: ChatMessage = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": "",
-            "content_blocks": [
+            "content": [
                 {"type": "text", "text": "first"},
                 {"type": "image_url", "image_url": {"url": "http://x"}},
                 {"type": "text", "text": "second"}
             ]
         }))
         .unwrap();
-        assert_eq!(message_scan_text(&blocks_only), "first\nsecond");
+        let scanned = message_scan_text(&blocks_only);
+        assert_eq!(scanned, "first\nsecond");
 
-        // Empty content, only a non-text block → nothing to scan.
+        // Only a non-text block → nothing to scan.
         let image_only: ChatMessage = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": "",
-            "content_blocks": [{"type": "image_url", "image_url": {"url": "http://x"}}]
+            "content": [{"type": "image_url", "image_url": {"url": "http://x"}}]
         }))
         .unwrap();
         assert_eq!(message_scan_text(&image_only), "");
@@ -1778,30 +1778,10 @@ mod tests {
     }
 
     #[test]
-    fn message_scan_text_scans_content_blocks_even_when_flat_content_is_nonempty() {
-        // Guardrail bypass: `content` and `content_blocks` are independent
-        // wire fields, and the provider bridges forward `content_blocks`
-        // when present. A caller that puts benign text in `content` and a
-        // payload in `content_blocks` would slip the payload past a scan
-        // that only reads `content`. The scanned text must be the UNION so
-        // it is a superset of everything a bridge can forward upstream.
-        let split: ChatMessage = serde_json::from_value(serde_json::json!({
-            "role": "user",
-            "content": "benign cover text",
-            "content_blocks": [{"type": "text", "text": "hidden payload"}]
-        }))
-        .unwrap();
-        let scanned = message_scan_text(&split);
-        assert!(
-            scanned.contains("benign cover text") && scanned.contains("hidden payload"),
-            "scan must cover both content and content_blocks, got {scanned:?}"
-        );
-    }
-
-    #[test]
     fn array_content_is_scanned_once_and_read_both_ways_by_local_rules() {
         let message = |content: serde_json::Value| -> ChatMessage {
-            serde_json::from_value(serde_json::json!({"role": "user", "content": content})).unwrap()
+            serde_json::from_value(serde_json::json!({"role": "assistant", "content": content}))
+                .unwrap()
         };
         let image = serde_json::json!({"type": "image_url", "image_url": {"url": "http://x"}});
         let one = message(serde_json::json!([{"type": "text", "text": "hello"}, image]));
@@ -1815,6 +1795,13 @@ mod tests {
         ]));
         assert_eq!(message_scan_text(&two), "forbidden");
         assert_eq!(message_rule_text(&two), "forbidden\nfor\nbidden");
+
+        // Separate passages in every other role, as the model reads them.
+        let user = ChatMessage {
+            role: Role::User,
+            ..two
+        };
+        assert_eq!(message_scan_text(&user), "for\nbidden");
     }
 
     /// Same bypass class again, via `extra["reasoning_content"]`: an

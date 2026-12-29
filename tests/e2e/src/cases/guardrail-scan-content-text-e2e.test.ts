@@ -207,8 +207,8 @@ describe("guardrails scan content text, not wire framing", () => {
       return moderated[0];
     };
     expect(await ask([{ type: "text", text: "What is in this picture?" }, image])).toBe("What is in this picture?");
-    expect(await ask([{ type: "text", text: "Compare these: " }, image, { type: "text", text: "and explain." }])).toBe(
-      "Compare these: and explain.",
+    expect(await ask([{ type: "text", text: "Compare these:" }, image, { type: "text", text: "and explain." }])).toBe(
+      "Compare these:\nand explain.",
     );
   });
 

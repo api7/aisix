@@ -162,6 +162,7 @@ async fn send(
     let streaming = action == GeminiAction::Stream;
     let pk = &ctx.provider_key;
     let model = upstream_model(ctx)?;
+    let token_started = Instant::now();
     let (url, mut headers) = match platform {
         Some(platform) => {
             let (url, mut headers) = platform.gemini_generate_content_route(ctx, action).await?;
@@ -177,6 +178,10 @@ async fn send(
             )
         }
     };
+    // A platform's route includes its access token.
+    let deadline = ctx
+        .deadline
+        .map(|d| d.saturating_sub(token_started.elapsed()));
     if let Some(overrides) = pk.request.as_ref().filter(|r| r.rewrites_body()) {
         let body = body.to_mut();
         apply_param_renames(body, &overrides.param_renames);
@@ -215,13 +220,15 @@ async fn send(
     };
     let mut request = url.post_on(&client).headers(headers).body(bytes);
     if !streaming {
-        if let Some(deadline) = ctx.deadline {
+        if let Some(deadline) = deadline {
             request = request.timeout(deadline);
         }
     }
     let prepared = headroom::prepare(request, Wire::Gemini, model).await?;
     let connect = if streaming { ctx.deadline } else { None };
-    let mut resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
+    let mut resp =
+        crate::stream_timeout::send_prepared(prepared, connect.and(deadline), Instant::now())
+            .await?;
     if resp.status().is_success() {
         if let Some(framing) = framing {
             resp.extensions_mut().insert(framing);
@@ -715,6 +722,7 @@ fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
                 )
             });
     Ok(ChatResponse {
+        provider_fields: Default::default(),
         id: raw["responseId"].as_str().unwrap_or_default().to_owned(),
         model: raw["modelVersion"].as_str().unwrap_or_default().to_owned(),
         message,
@@ -1039,6 +1047,7 @@ fn chunks(
 ) -> Result<Vec<ChatChunk>, BridgeError> {
     let (usage, tier) = usage(frame)?;
     let base = ChatChunk {
+        provider_fields: Default::default(),
         id: frame["responseId"].as_str().unwrap_or_default().to_owned(),
         model: frame["modelVersion"]
             .as_str()

@@ -1638,6 +1638,7 @@ mod tests {
     async fn empty_output_still_reaches_the_script() {
         let cfg = config("export function checkOutput() { return { action: 'block' }; }");
         let resp = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),

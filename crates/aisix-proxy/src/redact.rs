@@ -1723,7 +1723,20 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
         }
         merge_counts(&mut counts, local);
     }
+    redact_provider_fields(chain, &mut resp.provider_fields, &mut counts);
     counts
+}
+
+/// Mask the upstream's own top-level fields: a guardrail trace quotes the
+/// model's text.
+fn redact_provider_fields(
+    chain: &dyn Guardrail,
+    fields: &mut serde_json::Map<String, Value>,
+    counts: &mut RedactionCounts,
+) {
+    for value in fields.values_mut() {
+        redact_value_strings(chain, Direction::Output, value, counts);
+    }
 }
 
 // ─── Response side (streamed, buffered) ──────────────────────────────────────
@@ -1760,6 +1773,10 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
     let mut counts = RedactionCounts::new();
     if !chain.redacts_output() {
         return counts;
+    }
+
+    for chunk in chunks.iter_mut() {
+        redact_provider_fields(chain, &mut chunk.provider_fields, &mut counts);
     }
 
     // Content channels: each choice streams one assistant message.
@@ -3087,14 +3104,21 @@ mod tests {
         let sent = body.to_string();
         assert_eq!(sent.matches("@corp.example").count(), 1, "{sent}");
         assert!(sent.contains("left@corp.example"));
-        // What a conversion drops stays dropped.
+        // A conversion forwards the text of documents and search results,
+        // and drops a replayed MCP call.
         let dispatched = serde_json::to_string(
             &aisix_provider_anthropic::parse_inbound_request(&document_request()).unwrap(),
         )
         .unwrap();
-        for n in [1, 5, 7, 8] {
-            assert!(!dispatched.contains(&format!("data{n}@")), "{dispatched}");
+        for n in [1, 2, 3, 6, 7, 8] {
+            for field in ["title", "data"] {
+                assert!(
+                    dispatched.contains(&format!("{field}{n}@")),
+                    "{field}{n}: {dispatched}"
+                );
+            }
         }
+        assert!(!dispatched.contains("data5@"), "{dispatched}");
     }
 
     #[test]
@@ -3767,7 +3791,7 @@ mod tests {
         let mut req: ChatFormat = serde_json::from_value(json!({
             "model": "m",
             "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "mail a@x.com "},
+                {"type": "text", "text": "mail a@x.com"},
                 {"type": "text", "text": "call 138001"},
                 {"type": "text", "text": "38000"}
             ]}]
@@ -3778,7 +3802,7 @@ mod tests {
         assert_eq!(counts.get("china_mobile"), None);
         assert_eq!(
             req.messages[0].content_str(),
-            "mail [EMAIL_REDACTED] call 13800138000"
+            "mail [EMAIL_REDACTED]\ncall 138001\n38000"
         );
     }
 
@@ -3789,7 +3813,7 @@ mod tests {
             "model": "m",
             "messages": [
                 {"role": "user", "content": "mail a@x.com"},
-                {"role": "user", "content": "", "content_blocks": [
+                {"role": "user", "content": [
                     {"type": "text", "text": "call 13800138000"},
                     {"type": "image_url", "image_url": {"url": "http://x"}}
                 ]},
@@ -3821,6 +3845,7 @@ mod tests {
     fn input_only_chain_skips_output_and_vice_versa() {
         let input_only = mask_chain(aisix_core::models::GuardrailHookPoint::Input);
         let mut resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),
@@ -3857,6 +3882,7 @@ mod tests {
             }]),
         );
         let mut resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),
@@ -3961,6 +3987,7 @@ mod tests {
 
     fn content_chunk(text: &str) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -4005,6 +4032,7 @@ mod tests {
         let chain = both();
         let mut chunks = vec![
             ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -4022,6 +4050,7 @@ mod tests {
                 accounting_usage: None,
             },
             ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -5303,7 +5332,7 @@ mod tests {
             "model": "m",
             "messages": [
                 {"role": "user", "content": "first slot"},
-                {"role": "user", "content": "", "content_blocks": [
+                {"role": "user", "content": [
                     {"type": "text", "text": "second slot"}
                 ]},
                 {"role": "assistant", "content": null, "tool_calls": [

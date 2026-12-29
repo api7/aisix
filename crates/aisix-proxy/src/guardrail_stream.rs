@@ -24,6 +24,7 @@ use aisix_gateway::{ChatMessage, ChatResponse, FinishReason, UsageStats};
 /// placeholders and never reach the client.
 pub(crate) fn synth_chat_response(model: &str, text: String) -> ChatResponse {
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),

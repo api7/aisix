@@ -9,7 +9,7 @@
 //! what it fetched until shortly before it expires.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use aws_config::default_provider::credentials::DefaultCredentialsChain;
@@ -20,7 +20,8 @@ use aws_credential_types::provider::{
     error::CredentialsError, future, ProvideCredentials, SharedCredentialsProvider,
 };
 use aws_credential_types::Credentials;
-use tracing::Instrument as _;
+
+use crate::shared_fetch::SharedFetch;
 
 /// Credentials are refreshed this long before they expire, so a request
 /// never signs with credentials that die while it is in flight.
@@ -32,8 +33,8 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const UNEXPIRING_REFRESH: Duration = Duration::from_secs(300);
 
 /// The longest one credential fetch (default chain, STS) may take. Requests
-/// on the same configuration wait for a fetch in progress, so it is bounded
-/// on its own rather than by any one request's deadline.
+/// on the same configuration share a fetch in progress, so it is bounded on
+/// its own rather than by any one request's deadline.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Distinct fetched-credential configurations kept at once. Rotating a
@@ -98,6 +99,49 @@ impl AwsAuthSpec {
     }
 }
 
+impl AwsAuthSpec {
+    /// The configured credential field a request cannot carry in its
+    /// headers, if any. The SDK signer does not check: it panics on one.
+    pub fn unsendable_credential(&self) -> Option<&'static str> {
+        match &self.mode {
+            AwsAuthMode::AccessKey {
+                access_key_id,
+                session_token,
+                ..
+            } => unsendable_key_field(access_key_id, session_token.as_deref()),
+            AwsAuthMode::ApiKey(key) => (!fits_header(key)).then_some("api_key"),
+            AwsAuthMode::DefaultChain => None,
+        }
+    }
+}
+
+fn fits_header(value: &str) -> bool {
+    http::HeaderValue::from_str(value).is_ok()
+}
+
+/// The parts of an access key that travel in headers. The secret key only
+/// keys the signature.
+fn unsendable_key_field(access_key_id: &str, session_token: Option<&str>) -> Option<&'static str> {
+    if !fits_header(access_key_id) {
+        return Some("access_key_id");
+    }
+    session_token
+        .is_some_and(|t| !fits_header(t))
+        .then_some("session_token")
+}
+
+/// Why the SDK could not send to `endpoint`, if it could not. Its own error
+/// for one quotes the whole request, body included.
+pub fn unusable_endpoint(endpoint: &str) -> Option<&'static str> {
+    let Ok(uri) = endpoint.parse::<http::Uri>() else {
+        return Some("is not a valid URL");
+    };
+    match uri.scheme_str() {
+        Some("http" | "https") if uri.host().is_some_and(|h| !h.is_empty()) => None,
+        _ => Some("must start with https:// (or http://)"),
+    }
+}
+
 /// What a request carries to authenticate.
 #[derive(Clone)]
 pub enum AwsAuth {
@@ -153,12 +197,14 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
             if providers.len() >= MAX_PROVIDERS {
                 providers.clear();
             }
-            let provider =
-                SharedCredentialsProvider::new(RefreshingCredentials(Arc::new(Refresher {
+            let provider = SharedCredentialsProvider::new(RefreshingCredentials {
+                source: Arc::new(CredentialSource {
                     spec: spec.clone(),
-                    cached: Arc::default(),
-                    sdk_config: tokio::sync::OnceCell::new(),
-                })));
+                    cached: Mutex::new(None),
+                    sdk_config: Mutex::new(None),
+                }),
+                fetching: SharedFetch::default(),
+            });
             providers.insert(spec.clone(), provider.clone());
             AwsAuth::SigV4(provider)
         }
@@ -167,21 +213,28 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
 
 /// Fetches credentials for the default chain and for AssumeRole, and keeps
 /// them until [`EXPIRY_MARGIN`] before they expire.
-struct RefreshingCredentials(Arc<Refresher>);
+struct RefreshingCredentials {
+    source: Arc<CredentialSource>,
+    /// Requests that need a fetch at the same time share one, and its
+    /// failure: trying again one after another would hold each of them for
+    /// every fetch before its own.
+    fetching: SharedFetch<Result<Credentials, Arc<CredentialsError>>>,
+}
 
-/// The last credentials fetched, and when.
-type Cached = Option<(Credentials, SystemTime)>;
-
-struct Refresher {
+struct CredentialSource {
     spec: AwsAuthSpec,
-    cached: Arc<tokio::sync::Mutex<Cached>>,
-    sdk_config: tokio::sync::OnceCell<SdkConfig>,
+    /// The last credentials fetched, and when.
+    cached: Mutex<Option<(Credentials, SystemTime)>>,
+    /// Kept between fetches while the default chain hands out credentials
+    /// that expire. The chain reads a credentials file once and answers from
+    /// that, so a file's keys, or a failure to find any, need a new one.
+    sdk_config: Mutex<Option<SdkConfig>>,
 }
 
 impl std::fmt::Debug for RefreshingCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RefreshingCredentials")
-            .field("spec", &self.0.spec)
+            .field("spec", &self.source.spec)
             .finish()
     }
 }
@@ -191,46 +244,79 @@ impl ProvideCredentials for RefreshingCredentials {
     where
         Self: 'a,
     {
-        future::ProvideCredentials::new(self.0.credentials())
+        future::ProvideCredentials::new(self.credentials())
     }
 }
 
-impl Refresher {
-    async fn credentials(self: &Arc<Self>) -> Result<Credentials, CredentialsError> {
-        let cached = Arc::clone(&self.cached).lock_owned().await;
-        let now = SystemTime::now();
-        if let Some((c, fetched_at)) = cached.as_ref() {
-            let fresh = match c.expiry() {
-                Some(exp) => exp > now + EXPIRY_MARGIN,
-                None => now < *fetched_at + UNEXPIRING_REFRESH,
-            };
-            if fresh {
-                return Ok(c.clone());
-            }
+impl RefreshingCredentials {
+    async fn credentials(&self) -> Result<Credentials, CredentialsError> {
+        if let Some(c) = self.source.fresh() {
+            return Ok(c);
         }
-        // On a task of its own, holding the lock: a caller whose deadline is
-        // shorter than the fetch stops waiting for it, and the fetch still
-        // completes and fills the cache for the next one.
-        let this = Arc::clone(self);
-        tokio::spawn(async move { this.refresh(cached).await }.in_current_span())
+        let source = Arc::clone(&self.source);
+        self.fetching
+            .join(|| async move { source.refresh().await.map_err(Arc::new) })
             .await
-            .unwrap_or_else(|e| Err(CredentialsError::unhandled(e)))
+            .result
+            .unwrap_or_else(|| {
+                Err(Arc::new(CredentialsError::unhandled(
+                    "the credential fetch ended without a result",
+                )))
+            })
+            .map_err(|e| same_failure(&e))
+    }
+}
+
+/// `err` for one more of the requests that waited for it: the same kind,
+/// carrying its text.
+fn same_failure(err: &CredentialsError) -> CredentialsError {
+    let cause = aws_smithy_types::error::display::DisplayErrorContext(err).to_string();
+    match err {
+        CredentialsError::CredentialsNotLoaded(_) => CredentialsError::not_loaded(cause),
+        CredentialsError::ProviderTimedOut(_) => {
+            CredentialsError::provider_timed_out(FETCH_TIMEOUT)
+        }
+        CredentialsError::InvalidConfiguration(_) => CredentialsError::invalid_configuration(cause),
+        CredentialsError::ProviderError(_) => CredentialsError::provider_error(cause),
+        _ => CredentialsError::unhandled(cause),
+    }
+}
+
+impl CredentialSource {
+    fn last(&self) -> Option<(Credentials, SystemTime)> {
+        self.cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    async fn refresh(
-        &self,
-        mut cached: tokio::sync::OwnedMutexGuard<Cached>,
-    ) -> Result<Credentials, CredentialsError> {
+    /// The credentials held, while they need no refresh.
+    fn fresh(&self) -> Option<Credentials> {
+        let now = SystemTime::now();
+        let (c, fetched_at) = self.last()?;
+        let fresh = match c.expiry() {
+            Some(exp) => exp > now + EXPIRY_MARGIN,
+            None => now < fetched_at + UNEXPIRING_REFRESH,
+        };
+        fresh.then_some(c)
+    }
+
+    async fn refresh(&self) -> Result<Credentials, CredentialsError> {
+        if let Some(c) = self.fresh() {
+            return Ok(c);
+        }
         let now = SystemTime::now();
         let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.fetch())
             .await
             .unwrap_or_else(|_| Err(CredentialsError::provider_timed_out(FETCH_TIMEOUT)));
         match fetched {
             Ok(c) => {
-                *cached = Some((c.clone(), now));
+                *self.cached.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((c.clone(), now));
                 Ok(c)
             }
             Err(e) => {
+                *self.held_sdk_config() = None;
                 tracing::warn!(
                     auth_type = self.spec.mode_name(),
                     role_arn = self.spec.assume_role.as_ref().map(|r| r.role_arn.as_str()),
@@ -240,8 +326,8 @@ impl Refresher {
                 );
                 // A refresh that fails inside the margin keeps serving the
                 // credentials it was meant to replace until they expire.
-                match cached.as_ref() {
-                    Some((c, _)) if c.expiry().is_none_or(|exp| exp > now) => Ok(c.clone()),
+                match self.last() {
+                    Some((c, _)) if c.expiry().is_none_or(|exp| exp > now) => Ok(c),
                     _ => Err(e),
                 }
             }
@@ -251,63 +337,72 @@ impl Refresher {
     /// The SDK configuration the gateway's AWS environment describes:
     /// the default credential chain, and the STS endpoint
     /// (`AWS_ENDPOINT_URL_STS` / `AWS_ENDPOINT_URL` when set).
-    async fn sdk_config(&self) -> &SdkConfig {
+    async fn sdk_config(&self) -> SdkConfig {
+        let held = self.held_sdk_config().clone();
+        if let Some(config) = held {
+            return config;
+        }
+        let mut timeouts = aws_smithy_types::timeout::TimeoutConfig::builder();
+        match crate::upstream_http::config().connect_timeout {
+            Some(d) => timeouts = timeouts.connect_timeout(d),
+            None => timeouts = timeouts.disable_connect_timeout(),
+        }
+        let region = Region::new(self.spec.region.clone());
+        // The chain reaches its own credential endpoints directly
+        // and everything else — its STS calls included — through
+        // the proxy environment; its instance-metadata client is
+        // never proxied, wherever aws-config resolves the endpoint
+        // (the default, the IPv6 endpoint mode, or a configured
+        // one). Building the chain here, rather than letting the
+        // loader do it, is what lets it take that client, so the
+        // FIPS / dual-stack settings the loader would have read for
+        // it are read here the same way.
+        let imds = aws_config::imds::Client::builder()
+            .configure(
+                &ProviderConfig::default()
+                    .with_http_client(crate::upstream_tls::aws_credential_endpoint_http_client()),
+            )
+            .build();
+        let conf = ProviderConfig::default()
+            .with_http_client(crate::upstream_tls::aws_credential_chain_http_client());
+        let use_fips = use_fips::use_fips_provider(&conf).await;
+        let use_dual_stack = use_dual_stack::use_dual_stack_provider(&conf).await;
+        let conf = conf
+            .with_use_fips(use_fips)
+            .with_use_dual_stack(use_dual_stack);
+        // A profile's `credential_source = Ec2InstanceMetadata`
+        // builds an instance-metadata provider of its own; this
+        // one replaces it so that call is direct too.
+        let profile_imds = aws_config::imds::credentials::ImdsCredentialsProvider::builder()
+            .imds_client(imds.clone())
+            .configure(&conf)
+            .build();
+        let chain = DefaultCredentialsChain::builder()
+            .configure(conf)
+            .region(region.clone())
+            .imds_client(imds)
+            .with_custom_credential_source("Ec2InstanceMetadata", profile_imds)
+            .build()
+            .await;
+        let config = aws_config::defaults(BehaviorVersion::latest())
+            .region(region)
+            .http_client(crate::upstream_tls::aws_http_client())
+            .credentials_provider(chain)
+            .timeout_config(timeouts.build())
+            .load()
+            .await;
+        *self.held_sdk_config() = Some(config.clone());
+        config
+    }
+
+    fn held_sdk_config(&self) -> std::sync::MutexGuard<'_, Option<SdkConfig>> {
         self.sdk_config
-            .get_or_init(|| async {
-                let mut timeouts = aws_smithy_types::timeout::TimeoutConfig::builder();
-                match crate::upstream_http::config().connect_timeout {
-                    Some(d) => timeouts = timeouts.connect_timeout(d),
-                    None => timeouts = timeouts.disable_connect_timeout(),
-                }
-                let region = Region::new(self.spec.region.clone());
-                // The chain reaches its own credential endpoints directly
-                // and everything else — its STS calls included — through
-                // the proxy environment; its instance-metadata client is
-                // never proxied, wherever aws-config resolves the endpoint
-                // (the default, the IPv6 endpoint mode, or a configured
-                // one). Building the chain here, rather than letting the
-                // loader do it, is what lets it take that client, so the
-                // FIPS / dual-stack settings the loader would have read for
-                // it are read here the same way.
-                let imds = aws_config::imds::Client::builder()
-                    .configure(&ProviderConfig::default().with_http_client(
-                        crate::upstream_tls::aws_credential_endpoint_http_client(),
-                    ))
-                    .build();
-                let conf = ProviderConfig::default()
-                    .with_http_client(crate::upstream_tls::aws_credential_chain_http_client());
-                let use_fips = use_fips::use_fips_provider(&conf).await;
-                let use_dual_stack = use_dual_stack::use_dual_stack_provider(&conf).await;
-                let conf = conf
-                    .with_use_fips(use_fips)
-                    .with_use_dual_stack(use_dual_stack);
-                // A profile's `credential_source = Ec2InstanceMetadata`
-                // builds an instance-metadata provider of its own; this
-                // one replaces it so that call is direct too.
-                let profile_imds =
-                    aws_config::imds::credentials::ImdsCredentialsProvider::builder()
-                        .imds_client(imds.clone())
-                        .configure(&conf)
-                        .build();
-                let chain = DefaultCredentialsChain::builder()
-                    .configure(conf)
-                    .region(region.clone())
-                    .imds_client(imds)
-                    .with_custom_credential_source("Ec2InstanceMetadata", profile_imds)
-                    .build()
-                    .await;
-                aws_config::defaults(BehaviorVersion::latest())
-                    .region(region)
-                    .http_client(crate::upstream_tls::aws_http_client())
-                    .credentials_provider(chain)
-                    .timeout_config(timeouts.build())
-                    .load()
-                    .await
-            })
-            .await
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn fetch(&self) -> Result<Credentials, CredentialsError> {
+        let sdk_config = self.sdk_config().await;
         let base = match &self.spec.mode {
             AwsAuthMode::AccessKey {
                 access_key_id,
@@ -321,16 +416,14 @@ impl Refresher {
                 PROVIDER_NAME,
             ),
             AwsAuthMode::DefaultChain => {
-                let chain = self
-                    .sdk_config()
-                    .await
-                    .credentials_provider()
-                    .ok_or_else(|| {
-                        CredentialsError::not_loaded(
-                            "the default AWS credential chain is unavailable",
-                        )
-                    })?;
-                chain.provide_credentials().await?
+                let chain = sdk_config.credentials_provider().ok_or_else(|| {
+                    CredentialsError::not_loaded("the default AWS credential chain is unavailable")
+                })?;
+                let base = chain.provide_credentials().await?;
+                if base.expiry().is_none() {
+                    *self.held_sdk_config() = None;
+                }
+                base
             }
             AwsAuthMode::ApiKey(_) => {
                 return Err(CredentialsError::invalid_configuration(
@@ -338,10 +431,15 @@ impl Refresher {
                 ))
             }
         };
+        if let Some(field) = unsendable_key_field(base.access_key_id(), base.session_token()) {
+            return Err(CredentialsError::invalid_configuration(format!(
+                "`{field}` contains characters an HTTP header cannot carry"
+            )));
+        }
         let Some(role) = &self.spec.assume_role else {
             return Ok(base);
         };
-        let sts_conf = aws_sdk_sts::config::Builder::from(self.sdk_config().await)
+        let sts_conf = aws_sdk_sts::config::Builder::from(&sdk_config)
             .credentials_provider(SharedCredentialsProvider::new(base.clone()))
             .build();
         let sts = aws_sdk_sts::Client::from_conf(sts_conf);

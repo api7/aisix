@@ -669,6 +669,7 @@ async fn dispatch(
                         .collect(),
                 );
                 let synth = ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices,
                     id: String::new(),

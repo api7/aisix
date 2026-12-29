@@ -1997,10 +1997,15 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     const res = await send(env.app, `overcap-${r}`, RELAYS[r]!);
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
-    const early = await sse.until((s) => s.raw.includes(T), 5_000);
+    // A converted Messages stream writes the text once the call's block has
+    // ended, which only the upstream's finish tells.
+    const due = (s: Reader) => (r === "msg-tr" ? deliveredArguments(s.events()) === LONG.join("") : s.raw.includes(T));
+    const early = await sse.until(due, 5_000);
     env.gates[`overcap-${r}`]!.open();
     expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
     await sse.rest();
+    expect(sse.raw).toContain(T);
+    expect(deliveredArguments(sse.events())).toBe([...LONG, '"}'].join(""));
   });
 });
 
@@ -2169,9 +2174,11 @@ describe("window mode: what a call whose arguments never parse holds back counts
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
     // What windows scanned goes out before the upstream ends.
-    // So does the rest of the call, though no text follows it.
+    // So does the rest of the call, though no text follows it. A converted
+    // Messages stream writes the text once the call's block has ended.
+    const ahead = r === "msg-tr" ? [] : T.slice(0, 4);
     const early = await sse.until(
-      (s) => T.slice(0, 4).every((t) => s.raw.includes(t)) && s.raw.includes("LATEARGSMARK3"),
+      (s) => ahead.every((t) => s.raw.includes(t)) && s.raw.includes("LATEARGSMARK3"),
       5_000,
     );
     env.gates[alias]!.open();

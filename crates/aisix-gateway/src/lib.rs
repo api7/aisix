@@ -43,6 +43,7 @@ pub mod media_fetch;
 pub mod reasoning_envelope;
 pub mod reasoning_state;
 pub mod response_tap;
+pub mod shared_fetch;
 #[cfg(feature = "sigv4")]
 pub mod sigv4;
 pub mod sse;
@@ -50,6 +51,7 @@ pub mod sse_observe;
 pub mod ssrf;
 pub mod structured_output;
 pub mod tls_policy;
+pub mod token_cache;
 pub mod tool_calls;
 pub mod upstream_dial;
 pub mod upstream_headers;
