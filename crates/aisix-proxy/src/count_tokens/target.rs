@@ -600,6 +600,7 @@ impl Attempt<'_> {
     async fn count_anthropic(&self, pk_id: &str, key: &ProviderKey) -> Result<Answer, ProxyError> {
         let api_key = crate::dispatch::require_api_key(key, self.model)?;
         let messages = matches!(self.request.payload, Payload::Messages);
+        let mut beta = None;
         let body = if messages {
             self.native_messages_body(key)?
         } else {
@@ -610,7 +611,11 @@ impl Attempt<'_> {
                 ApiSurface::Messages,
             )?);
             let ctx = self.ctx(pk_id, addressed);
-            crate::util::outbound_json(&self.converted_messages_body(&ctx, None).await?)?
+            let converted = self.converted_messages_body(&ctx, None).await?;
+            beta = converted
+                .as_object()
+                .and_then(aisix_provider_anthropic::platform::thinking_binding_beta);
+            crate::util::outbound_json(&converted)?
         };
 
         // `build_anthropic_url` tolerates an api_base with or without `/v1`
@@ -668,6 +673,9 @@ impl Attempt<'_> {
         );
         if messages {
             crate::messages::forward_client_anthropic_beta(&mut headers, self.client);
+        }
+        if let Some(beta) = beta {
+            aisix_provider_anthropic::platform::add_header_beta(&mut headers, beta);
         }
 
         let client = crate::http_client::client_for(key.upstream_connection().as_ref());

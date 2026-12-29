@@ -1252,6 +1252,10 @@ impl VertexBridge {
             if let Some(obj) = body_value.as_object_mut() {
                 obj.remove("model");
                 body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
+                body_betas.extend(
+                    aisix_provider_anthropic::platform::thinking_binding_beta(obj)
+                        .map(str::to_string),
+                );
                 obj.remove("stream");
                 obj.insert(
                     "anthropic_version".to_string(),
@@ -1392,6 +1396,10 @@ impl VertexBridge {
             if let Some(obj) = body_value.as_object_mut() {
                 obj.remove("model");
                 body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
+                body_betas.extend(
+                    aisix_provider_anthropic::platform::thinking_binding_beta(obj)
+                        .map(str::to_string),
+                );
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(VERTEX_ANTHROPIC_VERSION.to_string()),
@@ -2060,7 +2068,7 @@ impl VertexBridge {
 /// request's headers — the provider key's `default_headers` or a forwarded
 /// client header — under Vertex AI's names; an unknown one is a 400 there.
 /// `body_betas` are the ones the caller wrote in the body, which Vertex AI
-/// does not read there.
+/// does not read there, and the one a field of the body needs.
 fn retain_vertex_betas(
     headers: &mut http::HeaderMap,
     body_betas: Vec<String>,

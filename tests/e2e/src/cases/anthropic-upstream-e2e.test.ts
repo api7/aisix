@@ -91,6 +91,34 @@ describe("anthropic upstream e2e: OpenAI in, Anthropic out, OpenAI back to calle
     await upstream?.close();
   });
 
+  // Claude answers `block_binding` with a 400 unless this beta is named, and
+  // these callers have no `anthropic-beta` of their own to name it in.
+  test.each([
+    ["/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] }],
+    ["/v1/chat/completions", { messages: [{ role: "user", content: "hi" }], stream: true }],
+    ["/v1/responses", { input: "hi" }],
+    ["/v1/responses/input_tokens", { input: "hi" }],
+  ])("%s with thinking.block_binding names the beta it needs", async (path, body) => {
+    if (!etcdReachable) return;
+    const post = async (extra: object) => {
+      const mark = upstream!.receivedRequests.length;
+      await fetch(`${app!.proxyUrl}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "an-e2e", ...body, ...extra }),
+      }).then((r) => r.arrayBuffer());
+      return upstream!.receivedRequests.slice(mark).at(-1)!;
+    };
+    const proxy = new ProxyClient(app!.proxyUrl, CALLER_PLAINTEXT);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+    const thinking = { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } };
+    const bound = await post({ thinking });
+    expect(JSON.parse(bound.body).thinking).toEqual(thinking);
+    expect(bound.headers["anthropic-beta"]).toBe("thinking-binding-controls-2026-08-01");
+    const plain = await post({ thinking: { type: "adaptive" } });
+    expect(plain.headers["anthropic-beta"]).toBeUndefined();
+  });
+
   test("OpenAI client + Anthropic upstream round-trip translates wire shape both ways", async (ctx) => {
     if (!etcdReachable || !app || !upstream) {
       ctx.skip();
