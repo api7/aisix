@@ -62,9 +62,9 @@
 //!
 //! ## Usage
 //!
-//! The relay harvests `response.done` usage frames (and
-//! `conversation.item.input_audio_transcription.completed` usage, in tokens
-//! or, on a transcription session, in seconds of audio)
+//! The relay harvests `response.done` usage frames (and, on a transcription
+//! session, `conversation.item.input_audio_transcription.completed` usage, in
+//! tokens or in seconds of audio)
 //! from the upstream stream and emits ONE aggregated UsageEvent per
 //! session (`inbound_protocol = "realtime"`).
 //!
@@ -680,6 +680,7 @@ pub(crate) async fn realtime(
                     let known = provider != crate::request_metrics::UNKNOWN;
                     (if known { provider } else { "" }, model)
                 }),
+                None,
                 Some(&err),
                 None,
                 None,
@@ -710,6 +711,11 @@ pub(crate) async fn realtime(
                 crate::attempt::error_source(&err),
                 started.elapsed(),
             );
+            // As on every other route, a refused credential is no usage: the
+            // row would name no key, and a model its sender made up.
+            if auth.is_none() && !matches!(err, ProxyError::WebSocketUpgradeRequired { .. }) {
+                return err.into_response();
+            }
             crate::usage_attr::note_client_error(&snapshot, &err);
             crate::usage_attr::emit_error_usage_event(
                 &state,
@@ -889,6 +895,7 @@ async fn prepare(
     // header the arms above set alone: those select how the exchange
     // works, not who it is from.
     forwarded.apply(upstream_request.headers_mut());
+    set_request_id(&mut upstream_request, &client.request_id);
 
     let caller_credential = forwarded.claims(auth_name.as_str());
     let reservation = crate::quota::enforce_single_attempt(
@@ -920,6 +927,16 @@ async fn prepare(
         transcription,
         provider_label,
     })
+}
+
+/// Carry the caller's request id upstream, as every HTTP route does.
+fn set_request_id(
+    request: &mut tokio_tungstenite::tungstenite::handshake::client::Request,
+    request_id: &str,
+) {
+    if let Ok(value) = request_id.parse() {
+        request.headers_mut().insert("x-aisix-request-id", value);
+    }
 }
 
 /// `endpoint` with the query an OpenAI-compatible upstream reads. OpenAI's own
@@ -997,7 +1014,8 @@ async fn authenticate(
         source_ip: crate::auth::LazySourceIp::Ready(&client.source_ip),
     };
     if let Some(token) = crate::auth::header_credential(headers) {
-        return crate::auth::authenticate_token(state, &token?, ctx).await;
+        let token = token.inspect_err(|_| crate::auth::note_missing_credential(state, &ctx))?;
+        return crate::auth::authenticate_token(state, &token, ctx).await;
     }
     // List-valued and splittable across repeated fields, like the beta
     // opt-in above: reading only the first field 401s a caller whose
@@ -1012,22 +1030,21 @@ async fn authenticate(
             }
         }
     }
+    crate::auth::note_missing_credential(state, &ctx);
     Err(ProxyError::MissingAuth(crate::auth::AUTHORIZATION_LABEL))
 }
 
 fn to_ws_scheme(url: &str) -> Result<String, ProxyError> {
-    if let Some(rest) = url.strip_prefix("https://") {
-        Ok(format!("wss://{rest}"))
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        Ok(format!("ws://{rest}"))
-    } else if url.starts_with("ws://") || url.starts_with("wss://") {
-        Ok(url.to_string())
-    } else {
-        Err(realtime_url_error(
+    // The scheme is case-insensitive (RFC 3986 §3.1).
+    let (scheme, rest) = url.split_once("://").unwrap_or_default();
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => Ok(format!("wss://{rest}")),
+        "http" | "ws" => Ok(format!("ws://{rest}")),
+        _ => Err(realtime_url_error(
             "api_base must use an HTTP or WebSocket scheme",
             url,
             None,
-        ))
+        )),
     }
 }
 
@@ -1172,6 +1189,10 @@ struct SessionUsage {
     upstream_total: crate::usage_attr::ReportedTotalSum,
     /// Audio length of the transcriptions reported by length, not tokens.
     transcribed_seconds: f64,
+    /// A transcription session: opened as one, or reported as one by the
+    /// upstream. In any other a second model transcribes, whose usage is not
+    /// this model's.
+    transcription: bool,
 }
 
 impl SessionUsage {
@@ -1180,9 +1201,12 @@ impl SessionUsage {
     }
 
     fn absorb(&mut self, text: &str) {
-        // Fast path: only parse frames that can carry usage.
+        // Fast path: only parse frames that can carry usage or the session's
+        // type.
         if !text.contains("\"response.done\"")
             && !text.contains("\"conversation.item.input_audio_transcription.completed\"")
+            && !text.contains("session.created\"")
+            && !text.contains("session.updated\"")
         {
             return;
         }
@@ -1208,9 +1232,13 @@ impl SessionUsage {
                 );
                 self.responses += 1;
             }
-            Some("conversation.item.input_audio_transcription.completed") => {
-                // Transcription-intent sessions bill via this frame
-                // (LiteLLM `_capture_transcription_usage`).
+            Some("transcription_session.created" | "transcription_session.updated") => {
+                self.transcription = true;
+            }
+            Some("session.created" | "session.updated") => {
+                self.transcription |= v["session"]["type"] == "transcription";
+            }
+            Some("conversation.item.input_audio_transcription.completed") if self.transcription => {
                 let usage = &v["usage"];
                 if usage.get("type").and_then(Value::as_str) == Some("tokens") {
                     let input = usage["input_tokens"].as_u64().unwrap_or(0);
@@ -1333,14 +1361,12 @@ async fn run_session(
                 model_entry.value.cooldown.as_ref(),
                 connect_err,
             ));
-            let client_error_frame =
-                send_client_error_frame(&mut client_tx, connect_failure_frame(&connect_err)).await;
-            let _ = client_tx
-                .send(Message::Close(Some(CloseFrame {
-                    code: 1011.into(),
-                    reason: "upstream connect failed".into(),
-                })))
-                .await;
+            let client_error_frame = end_client(
+                &mut client_tx,
+                Some(connect_failure_frame(&connect_err)),
+                close_frame(1011, "upstream connect failed"),
+            )
+            .await;
             emit_access_log(
                 "/v1/realtime",
                 &Method::GET,
@@ -1349,6 +1375,10 @@ async fn run_session(
                 &request_id,
                 Some(&auth.entry.id),
                 Some((&provider_label, &requested_model)),
+                Some((
+                    &upstream_model,
+                    (!caller_credential).then_some(pk_id.as_str()),
+                )),
                 Some(&connect_err),
                 None,
                 Some(&provider_request_id)
@@ -1445,12 +1475,16 @@ async fn run_session(
                 /* terminal */ true,
                 /* dispatched */ refused.is_some(),
             );
+            await_client_close(&mut client_rx).await;
             return;
         }
     };
     let (mut up_tx, mut up_rx) = upstream.split();
 
-    let mut usage = SessionUsage::default();
+    let mut usage = SessionUsage {
+        transcription,
+        ..Default::default()
+    };
     let mut close_status: u16 = 200;
     // Paired with `close_status`: every branch that sets a FAILING status
     // also names the failure, so the access log can say why a session
@@ -1466,6 +1500,8 @@ async fn run_session(
     // separately, which needs its own status decision.
     let mut session_error: Option<ProxyError> = None;
     let mut client_error_frame = None;
+    // What a session that ran into the idle deadline was waiting for.
+    let mut stalled: Option<&'static str> = None;
     let mut opening = SessionOpening::default();
     let token_limited = reservation.limits_tokens();
     let mut charged_tokens = 0;
@@ -1498,17 +1534,7 @@ async fn run_session(
             Some(cap) => match tokio::time::timeout(cap, next).await {
                 Ok(r) => r,
                 Err(_) => {
-                    let _ = client_tx
-                        .send(Message::Close(Some(CloseFrame {
-                            code: 1001.into(),
-                            reason: "idle timeout".into(),
-                        })))
-                        .await;
-                    close_status = 504;
-                    session_error = Some(ProxyError::Bridge(BridgeError::Timeout {
-                        elapsed_ms: cap.as_millis() as u64,
-                        cause: "no realtime frame within the stream idle budget".into(),
-                    }));
+                    stalled = Some("no realtime frame within the stream idle budget");
                     break Some(None);
                 }
             },
@@ -1528,14 +1554,12 @@ async fn run_session(
                         .await
                         {
                             let (resp, refusal) = resp;
-                            client_error_frame =
-                                send_client_error_frame(&mut client_tx, resp).await;
-                            let _ = client_tx
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: 1011.into(),
-                                    reason: "content policy".into(),
-                                })))
-                                .await;
+                            client_error_frame = end_client(
+                                &mut client_tx,
+                                Some(resp),
+                                close_frame(1011, "content policy"),
+                            )
+                            .await;
                             close_status = 400;
                             session_error = Some(refusal);
                             break Some(None);
@@ -1549,10 +1573,14 @@ async fn run_session(
                                 .ok()
                                 .and_then(|v| v.get("event_id")?.as_str().map(str::to_owned));
                             let frame = token_limit_frame(&err, event_id.as_deref());
-                            if client_tx.send(Message::Text(frame)).await.is_err() {
-                                break Some(None);
+                            match send_within(idle_cap, &mut client_tx, Message::Text(frame)).await
+                            {
+                                Ok(()) => continue,
+                                Err(end) => {
+                                    stalled = end.stalled(CLIENT_STALLED);
+                                    break Some(None);
+                                }
                             }
-                            continue;
                         }
                     }
                     let mut text =
@@ -1568,7 +1596,7 @@ async fn run_session(
                     // client's code, or the library's 1002 for one that may
                     // not be sent); it goes out on the flush, and without
                     // one the client sees 1006.
-                    let _ = client_tx.close().await;
+                    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, client_tx.close()).await;
                     // A client code that may not be sent arrives as the
                     // library's substitute; the upstream gets 1011, not a
                     // 1002 the client never sent.
@@ -1588,16 +1616,9 @@ async fn run_session(
                 Some(Err(_)) | None => break Some(None),
             },
             Dir::Revoked(err) => {
-                let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
-                    let event =
-                        serde_json::json!({ "type": "error", "error": err.envelope().error });
-                    client_error_frame =
-                        send_client_error_frame(&mut client_tx, event.to_string()).await;
-                    client_tx
-                        .send(Message::Close(Some(revoked_close(&err))))
-                        .await
-                })
-                .await;
+                let event = serde_json::json!({ "type": "error", "error": err.envelope().error });
+                client_error_frame =
+                    end_client(&mut client_tx, Some(event.to_string()), revoked_close(&err)).await;
                 close_status = err.status().as_u16();
                 session_error = Some(err);
                 break Some(None);
@@ -1621,12 +1642,17 @@ async fn run_session(
                         {
                             open.cancelled(&id);
                             // A write failure here also ends the next read.
-                            let _ = up_tx.send(Message::Text(cancelled.cancel(id))).await;
+                            let cancel = Message::Text(cancelled.cancel(id));
+                            let _ = send_within(idle_cap, &mut up_tx, cancel).await;
                             let frame = token_limit_frame(&err, None);
-                            if client_tx.send(Message::Text(frame)).await.is_err() {
-                                break Some(None);
+                            match send_within(idle_cap, &mut client_tx, Message::Text(frame)).await
+                            {
+                                Ok(()) => continue,
+                                Err(end) => {
+                                    stalled = end.stalled(CLIENT_STALLED);
+                                    break Some(None);
+                                }
                             }
-                            continue;
                         }
                     }
                     if let Some((content, cap)) = captured
@@ -1646,14 +1672,12 @@ async fn run_session(
                         .await
                         {
                             let (resp, refusal) = resp;
-                            client_error_frame =
-                                send_client_error_frame(&mut client_tx, resp).await;
-                            let _ = client_tx
-                                .send(Message::Close(Some(CloseFrame {
-                                    code: 1011.into(),
-                                    reason: "content policy".into(),
-                                })))
-                                .await;
+                            client_error_frame = end_client(
+                                &mut client_tx,
+                                Some(resp),
+                                close_frame(1011, "content policy"),
+                            )
+                            .await;
                             close_status = 400;
                             session_error = Some(refusal);
                             break Some(None);
@@ -1669,17 +1693,23 @@ async fn run_session(
                             )
                         });
                     }
-                    if client_tx.send(Message::Text(text)).await.is_err() {
-                        break Some(None);
+                    match send_within(idle_cap, &mut client_tx, Message::Text(text)).await {
+                        Ok(()) => continue,
+                        Err(end) => {
+                            stalled = end.stalled(CLIENT_STALLED);
+                            break Some(None);
+                        }
                     }
-                    continue;
                 }
                 Some(Ok(Message::Binary(b))) => {
                     opening.observe(None);
-                    if client_tx.send(Message::Binary(b)).await.is_err() {
-                        break Some(None);
+                    match send_within(idle_cap, &mut client_tx, Message::Binary(b)).await {
+                        Ok(()) => continue,
+                        Err(end) => {
+                            stalled = end.stalled(CLIENT_STALLED);
+                            break Some(None);
+                        }
                     }
-                    continue;
                 }
                 result => {
                     let transport_error;
@@ -1711,20 +1741,39 @@ async fn run_session(
                 }
             },
         };
-        if let Err(err) = up_tx.send(outbound).await {
-            if !opening.refused() {
-                close_status = 502;
-                session_error = Some(upstream_transport_error(
-                    aisix_gateway::bridge::upstream_endpoint_diagnostic(
-                        "upstream websocket write failed",
-                        &upstream_endpoint,
-                        Some(&aisix_gateway::error_with_causes(&err)),
-                    ),
-                ));
+        match send_within(idle_cap, &mut up_tx, outbound).await {
+            Ok(()) => {}
+            Err(SendEnd::Stalled) => {
+                stalled = Some("the upstream read nothing within the stream idle budget");
+                break Some(None);
             }
-            break None;
+            Err(SendEnd::Failed(err)) => {
+                let detail = aisix_gateway::bridge::upstream_endpoint_diagnostic(
+                    "upstream websocket write failed",
+                    &upstream_endpoint,
+                    Some(&aisix_gateway::error_with_causes(&err)),
+                );
+                let end = UpstreamEnd::Failed(&detail);
+                if let Some((error, frame)) =
+                    close_client_after_upstream(&mut client_tx, end, opening.refused()).await
+                {
+                    close_status = 502;
+                    session_error = Some(error);
+                    client_error_frame = frame;
+                }
+                break None;
+            }
         }
     };
+
+    if let (Some(cause), Some(cap)) = (stalled, idle_cap) {
+        end_client(&mut client_tx, None, close_frame(1001, "idle timeout")).await;
+        close_status = 504;
+        session_error = Some(ProxyError::Bridge(BridgeError::Timeout {
+            elapsed_ms: cap.as_millis() as u64,
+            cause: cause.into(),
+        }));
+    }
 
     if let Some(frame) = close {
         close_upstream(&mut up_tx, &mut up_rx, frame, &mut open, |text| {
@@ -1792,6 +1841,10 @@ async fn run_session(
         &request_id,
         Some(&auth.entry.id),
         Some((&provider_label, &requested_model)),
+        Some((
+            &upstream_model,
+            (!caller_credential).then_some(pk_id.as_str()),
+        )),
         session_error.as_ref(),
         Some((usage.input_tokens, usage.output_tokens)),
         Some(provider_request_id.as_str()).filter(|id| !id.is_empty()),
@@ -1839,12 +1892,10 @@ async fn run_session(
         prompt_tokens: usage.input_tokens.min(u32::MAX as u64) as u32,
         completion_tokens: usage.output_tokens.min(u32::MAX as u64) as u32,
         total_tokens: usage.upstream_total.recorded(),
-        // In any other session a second model, not this one, transcribes.
-        audio_duration_seconds: if transcription {
-            crate::audio::storable_duration(usage.transcribed_seconds, "upstream")
-        } else {
-            0.0
-        },
+        audio_duration_seconds: crate::audio::storable_duration(
+            usage.transcribed_seconds,
+            "upstream",
+        ),
         cached_prompt_tokens: usage.cached_tokens.min(u32::MAX as u64) as u32,
         modality_tokens: usage.modality,
         status_code: close_status,
@@ -1954,6 +2005,83 @@ async fn run_session(
             client_type: client.client_type(),
         },
     );
+    drop((up_tx, up_rx));
+    await_client_close(&mut client_rx).await;
+}
+
+const CLIENT_STALLED: &str = "the client read nothing within the stream idle budget";
+
+/// Why a frame did not go out.
+enum SendEnd {
+    Failed(tokio_tungstenite::tungstenite::Error),
+    /// The peer read nothing for the whole idle deadline.
+    Stalled,
+}
+
+impl SendEnd {
+    fn stalled(&self, cause: &'static str) -> Option<&'static str> {
+        matches!(self, Self::Stalled).then_some(cause)
+    }
+}
+
+/// Write one frame under the session's idle deadline, which a peer that stops
+/// reading runs into like one that sends nothing.
+#[allow(clippy::result_large_err)] // The error type is the library's own.
+async fn send_within<S>(
+    idle_cap: Option<Duration>,
+    sink: &mut S,
+    message: Message,
+) -> Result<(), SendEnd>
+where
+    S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let send = sink.send(message);
+    match idle_cap {
+        Some(cap) => tokio::time::timeout(cap, send)
+            .await
+            .map_err(|_| SendEnd::Stalled)?,
+        None => send.await,
+    }
+    .map_err(SendEnd::Failed)
+}
+
+/// End the client's half of a session with an `error` event, if any, and a
+/// Close, without waiting long for a client that stopped reading. Returns the
+/// event where it was delivered.
+async fn end_client<S>(
+    client_tx: &mut S,
+    event: Option<String>,
+    close: CloseFrame<'static>,
+) -> Option<String>
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let mut delivered = None;
+    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
+        if let Some(event) = event {
+            delivered = send_client_error_frame(client_tx, event).await;
+        }
+        client_tx.send(Message::Close(Some(close))).await
+    })
+    .await;
+    delivered
+}
+
+/// Read what the client still sends until its own Close. Closing the
+/// connection over unread frames resets it, and the client then loses what it
+/// had not read yet: the reason its session ended.
+async fn await_client_close<R>(client_rx: &mut R)
+where
+    R: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
+        while let Some(Ok(message)) = client_rx.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// The response column of a failure row, under a full-content export only.
@@ -2276,18 +2404,14 @@ where
         UpstreamEnd::Dropped => (1011, "", Some(UPSTREAM_CONNECTION_ENDED.to_owned())),
     };
     let message = message.filter(|_| !refused);
-    let frame = if let Some(message) = &message {
-        let event = serde_json::json!({
+    let event = message.as_ref().map(|message| {
+        serde_json::json!({
             "type": "error",
             "error": { "type": "server_error", "message": message }
-        });
-        send_client_error_frame(client_tx, event.to_string()).await
-    } else {
-        None
-    };
-    let _ = client_tx
-        .send(Message::Close(Some(close_frame(code, reason))))
-        .await;
+        })
+        .to_string()
+    });
+    let frame = end_client(client_tx, event, close_frame(code, reason)).await;
     message.map(|message| {
         let error = match end {
             UpstreamEnd::Failed(error) => upstream_transport_error(error),
@@ -2580,7 +2704,8 @@ async fn guardrail_block_event(
             "type": "error",
             "error": {
                 "type": "invalid_request_error",
-                "code": "content_filtered",
+                // A check that could not run is told apart from a verdict.
+                "code": refusal.envelope().error.code.unwrap_or_else(|| "content_filtered".into()),
                 "message": refusal.to_string(),
             }
         })
@@ -2599,6 +2724,10 @@ fn emit_access_log(
     request_id: &str,
     api_key_id: Option<&str>,
     target: Option<(&str, &str)>,
+    // The upstream model and the provider key spent on it. A `/v1/realtime`
+    // session runs outside the request's attribution scope, where they are
+    // otherwise read.
+    upstream: Option<(&str, Option<&str>)>,
     error: Option<&ProxyError>,
     // The session's `(input, output)` totals, the same figures its usage
     // event records. `None` before a session ran.
@@ -2626,8 +2755,14 @@ fn emit_access_log(
             duration: elapsed,
             provider: target.map(|(p, _)| p).filter(|p| !p.is_empty()),
             model: target.map(|(_, m)| m),
-            upstream_model: log_target.upstream_model(),
-            provider_key_id: log_target.provider_key_id(),
+            upstream_model: match upstream {
+                Some((model, _)) => Some(model),
+                None => log_target.upstream_model(),
+            },
+            provider_key_id: match upstream {
+                Some((_, key)) => key,
+                None => log_target.provider_key_id(),
+            },
             api_key_id,
             prompt_tokens: tokens.map(|(input, _)| input),
             completion_tokens: tokens.map(|(_, output)| output),
@@ -2652,6 +2787,44 @@ fn emit_access_log(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_api_base_scheme_is_read_in_any_case() {
+        for (base, dialed) in [
+            ("HTTPS://up.example/v1", "wss://up.example/v1"),
+            ("Http://up.example/v1", "ws://up.example/v1"),
+            ("WSS://up.example/v1", "wss://up.example/v1"),
+        ] {
+            assert_eq!(to_ws_scheme(base).unwrap(), dialed);
+        }
+        for base in ["ftp://up.example", "up.example/v1", ""] {
+            assert!(to_ws_scheme(base).is_err());
+        }
+    }
+
+    #[test]
+    fn a_transcription_counts_only_in_a_transcription_session() {
+        let done = r#"{"type":"conversation.item.input_audio_transcription.completed","usage":{"type":"tokens","input_tokens":7,"output_tokens":3,"total_tokens":10}}"#;
+        for (session, tokens) in [
+            (
+                r#"{"type":"session.created","session":{"type":"realtime"}}"#,
+                0,
+            ),
+            (
+                r#"{"type":"session.updated","session":{"type":"transcription"}}"#,
+                10,
+            ),
+            (
+                r#"{"type":"transcription_session.created","session":{}}"#,
+                10,
+            ),
+        ] {
+            let mut usage = SessionUsage::default();
+            usage.absorb(session);
+            usage.absorb(done);
+            assert_eq!(usage.total_tokens(), tokens, "{session}");
+        }
+    }
+
     /// Every value of a duplicated key is read; a nested `audio` object's
     /// text is read while a base64 `audio` string is not; `type` is read only
     /// inside caller metadata.
@@ -3741,7 +3914,7 @@ mod tests {
     #[tokio::test]
     async fn missing_auth_rejects_the_handshake() {
         let snap = snapshot("http://127.0.0.1:9/v1", "openai", "openai");
-        let (addr, _state, _rx) = serve(snap).await;
+        let (addr, state, mut rx) = serve(snap).await;
 
         let req = format!("ws://{addr}/v1/realtime?model=rt-model")
             .into_client_request()
@@ -3751,6 +3924,16 @@ mod tests {
             .expect_err("handshake must fail without credentials");
         let msg = err.to_string();
         assert!(msg.contains("401"), "expected 401 rejection, got: {msg}");
+        assert!(rx.try_recv().is_err(), "a refused credential is no usage");
+        let scrape = state.metrics.render();
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("aisix_auth_decisions_total")
+                    && line.contains(r#"reason="missing_credentials""#)
+                    && line.ends_with(" 1")
+            }),
+            "{scrape}"
+        );
     }
 
     #[tokio::test]
@@ -4006,6 +4189,12 @@ mod tests {
         ))
         .await
         .unwrap();
+        // What is still on its way when the session ends is read off, rather
+        // than left to reset the connection under the reason it ended for.
+        let audio = Message::Text("A".repeat(1 << 20));
+        for _ in 0..16 {
+            tx.send(audio.clone()).await.unwrap();
+        }
         // Drain until the gateway closes the socket, so the session's
         // terminal emit has run.
         while let Some(Ok(msg)) = client_rx.next().await {
@@ -4024,5 +4213,49 @@ mod tests {
         assert_eq!(ev.guardrail_enforced_hits[0].action, "blocked");
         let wire = serde_json::to_string(&ev).unwrap();
         assert!(!wire.contains("BLOCKME"), "{wire}");
+    }
+
+    /// A check that could not run is not a verdict on the content, and the
+    /// client's `error` event says which it was.
+    #[tokio::test]
+    async fn an_unavailable_check_is_named_as_one() {
+        for (guardrail, code) in [
+            (
+                r#"{"name":"g","enabled":true,"hook_point":"input","fail_open":false,"kind":"keyword","patterns":[{"kind":"literal","value":"hi"}]}"#,
+                "content_filtered",
+            ),
+            (
+                r#"{"name":"g","enabled":true,"hook_point":"input","fail_open":false,"kind":"azure_content_safety_text_moderation","endpoint":"http://127.0.0.1:9","api_key":"k"}"#,
+                "guardrail_unavailable",
+            ),
+        ] {
+            let (up_addr, _handshake, _frames) = spawn_upstream().await;
+            let snap = snapshot(&format!("http://{up_addr}/v1"), "openai", "openai");
+            crate::seed_env_scoped_guardrail(
+                &snap,
+                aisix_core::resource::ResourceEntry::new(
+                    "g-1",
+                    serde_json::from_str::<aisix_core::Guardrail>(guardrail).unwrap(),
+                    1,
+                ),
+            );
+            let (addr, _state, _rx) = serve(snap).await;
+            let mut req = format!("ws://{addr}/v1/realtime?model=rt-model")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert("authorization", "Bearer sk-caller".parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"session.update","session":{"instructions":"hi"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let Some(Ok(Message::Text(event))) = ws.next().await else {
+                panic!("an error event")
+            };
+            let event: Value = serde_json::from_str(&event).unwrap();
+            assert_eq!(event["error"]["code"], code, "{event}");
+        }
     }
 }

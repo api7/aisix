@@ -34,7 +34,7 @@ interface CloseUpstream {
 
 /** Mock Realtime upstream: greets with `session.created`, then obeys
  * `test.close` / `test.close-empty` / `test.close-raw` / `test.drop` /
- * `test.echo` control events. A `response.create` starts a response that says
+ * `test.echo` / `test.flood` control events. A `response.create` starts a response that says
  * the joined `say` and ends only when cancelled, or never if `endless`. */
 async function startUpstream(): Promise<CloseUpstream> {
   const closesSeen: number[] = [];
@@ -77,6 +77,10 @@ async function startUpstream(): Promise<CloseUpstream> {
       if (ev.type === "test.close-empty") socket.close();
       if (ev.type === "test.drop") socket.terminate();
       if (ev.type === "test.echo") socket.send(data.toString());
+      // More than the sockets on the way to the client can buffer.
+      if (ev.type === "test.flood") {
+        for (let i = 0; i < 32; i += 1) socket.send(JSON.stringify({ type: "test.flood", pad: "x".repeat(1 << 20) }));
+      }
       // A Close frame written byte by byte, for what `ws` refuses to send:
       // a code that may not be sent, or a control frame over 125 bytes.
       if (ev.type === "test.close-raw") {
@@ -170,6 +174,13 @@ describe("/v1/realtime close handshake", () => {
       provider: "openai",
       model_name: "gpt-realtime-mock",
       provider_key_id: pk.id,
+    });
+    await seed.createModel({
+      display_name: "rt-close-impatient",
+      provider: "openai",
+      model_name: "gpt-realtime-mock",
+      provider_key_id: pk.id,
+      stream_timeout: 1_000,
     });
     await seed.createGuardrail({
       name: "rt-close-guardrail",
@@ -426,6 +437,20 @@ describe("/v1/realtime close handshake", () => {
     await waitConfigPropagation(() => named("rt-close-new-name"));
     await echoes(s);
     await closeCleanly(s);
+  });
+
+  test("a client that stops reading runs into the session's idle deadline", async (ctx) => {
+    if (!ready(ctx)) return;
+    const s = await openSession(app!, CALLER, "rt-close-impatient");
+    const received = upstream!.sessions.at(-1)!;
+    s.ws.pause();
+    s.ws.send(JSON.stringify({ type: "test.flood" }));
+    expect(await usage(s.requestId)).toMatchObject({
+      "http.response.status_code": 504,
+      "aisix.error_message": expect.stringContaining("the client read nothing"),
+    });
+    await expect.poll(() => received, { timeout: 5_000 }).toEqual(["test.flood", "close"]);
+    s.ws.terminate();
   });
 
   test("a normal upstream close reaches the client as is, with no error event", async (ctx) => {
