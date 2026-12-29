@@ -88,13 +88,13 @@ enum Asked {
     /// All, at a call site with no channel to write a mask back: what a mask
     /// is asked for is recorded as `mask_unsupported`.
     Unmaskable,
-    /// Those that do not moderate by the segment pass.
+    /// Those that do not answer by a segment pass.
     BesideSegments,
 }
 
 impl Asked {
     fn asks(self, m: &ChainMember) -> bool {
-        self != Self::BesideSegments || !m.guardrail.moderates_segments()
+        self != Self::BesideSegments || !m.guardrail.judged_by_segments()
     }
 }
 
@@ -516,8 +516,9 @@ impl GuardrailChain {
     }
 
     /// [`Guardrail::check_input_observed`] over the members that do not
-    /// moderate by the segment pass, for a call site that runs that pass
-    /// beside it ([`Guardrail::moderate_joined_segments`]).
+    /// answer by a segment pass, for a call site that runs both passes
+    /// beside it ([`Guardrail::check_local_segments`],
+    /// [`Guardrail::moderate_joined_segments`]).
     pub async fn check_input_beside_segments(
         &self,
         req: &ChatFormat,

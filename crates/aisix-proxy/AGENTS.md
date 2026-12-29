@@ -81,8 +81,9 @@ A mask is not part of a check's verdict, so a call site that only reads the
 verdict releases the content with no trace. Pick one:
 
 - The content can be rewritten: `redact::moderate_body` for a conversation,
-  `redact::screen_body` for any other body. `screen_body` checks all texts in
-  one go, for endpoints that take thousands of them.
+  `redact::screen_body` for any other body. `screen_body` hands all
+  texts over in one go, for endpoints that take thousands of them, except to
+  the built-in rules, which read each text on its own.
 - It cannot (a relayed body, a job, a realtime frame):
   `check_{input,output}_unmaskable_observed`, which records the mask as
   `mask_unsupported`.

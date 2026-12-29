@@ -468,13 +468,13 @@ enum LocalSegments {
     Walk(Vec<aisix_guardrails::ScanSegment>),
     /// These alone, for both passes.
     Given(Vec<aisix_guardrails::ScanSegment>),
-    /// The collect walk, for the remote pass alone and joined
+    /// The collect walk, with the remote pass reading it joined
     /// ([`Guardrail::moderate_joined_segments`]): see [`screen_body`].
     Joined,
 }
 
 /// The texts of a body whose endpoint is no conversation, as the members
-/// that do not rewrite through the remote pass read them.
+/// that answer by no segment pass read them.
 pub(crate) enum ScreenedText<'a> {
     Request(&'a ChatFormat),
     Response(&'a ChatResponse),
@@ -538,7 +538,7 @@ async fn moderate_body_inner(
     use aisix_guardrails::{ScanSegment, SegmentMark, SegmentRole};
 
     let joined = matches!(local, LocalSegments::Joined);
-    let has_local = !joined && chain.checks_local_segments();
+    let has_local = chain.checks_local_segments();
     let remote = chain.moderates_segments();
     if non_segment_verdict.is_block() || !(has_local || remote) {
         return non_segment_verdict;
