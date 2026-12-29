@@ -1102,11 +1102,7 @@ impl RealIpConfig {
     pub fn parse_trusted(&self) -> Result<Vec<ipnet::IpNet>, String> {
         self.trusted_proxies
             .iter()
-            .map(|s| {
-                s.parse::<ipnet::IpNet>()
-                    .or_else(|_| s.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
-                    .map_err(|_| s.clone())
-            })
+            .map(|s| crate::models::parse_ip_range(s).ok_or_else(|| s.clone()))
             .collect()
     }
 }
