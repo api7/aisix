@@ -85,7 +85,7 @@ pub async fn rerank(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(mut body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.

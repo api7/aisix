@@ -1663,7 +1663,7 @@ pub async fn create_video(
     client: ClientContext,
     body: Result<Json<VideoCreateBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let telemetry = Telemetry {
         state: &state,
         method: "POST",
@@ -2161,7 +2161,7 @@ pub async fn get_video(
         endpoint: "/v1/videos/:id",
         auth: &auth,
         request_id: client.request_id.clone(),
-        started: Instant::now(),
+        started: crate::attribution::request_started(),
         duration_spans_body: false,
     };
     // One snapshot for the whole request (#941) — see `embeddings`.
@@ -2230,7 +2230,7 @@ pub async fn video_content(
         endpoint: "/v1/videos/:id",
         auth: &auth,
         request_id: client.request_id.clone(),
-        started: Instant::now(),
+        started: crate::attribution::request_started(),
         // Set below for the proxied delivery only: a redirect or an error
         // envelope is not a relay, and a slow reader must not stretch its
         // duration.

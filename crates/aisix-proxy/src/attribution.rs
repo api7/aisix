@@ -837,6 +837,7 @@ pub(crate) struct RequestAttribution {
     internal_calls: Arc<InternalCallLedger>,
     user_agent: Option<Arc<crate::client_ip::InboundUserAgent>>,
     downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+    arrived: Option<Instant>,
     /// The upstream response data the exporters asked for.
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
@@ -881,6 +882,7 @@ impl RequestAttribution {
             internal_calls: Arc::clone(&self.internal_calls),
             user_agent: self.user_agent.clone(),
             downstream_tls: self.downstream_tls,
+            arrived: self.arrived,
             response_tap: Arc::default(),
             sse: None,
         }
@@ -894,6 +896,7 @@ impl RequestAttribution {
     ) -> Self {
         Self {
             user_agent: Some(user_agent),
+            arrived: Some(Instant::now()),
             response_tap: Arc::new(aisix_gateway::ResponseHeaderTap::new(
                 names,
                 content_cap,
@@ -2096,6 +2099,17 @@ pub(crate) fn note_upstream_wait_end(success: bool) {
 /// stamps `upstream_ttft_ms` calls this at the same point.
 pub(crate) fn note_upstream_first_frame() {
     let _ = CURRENT.try_with(|a| a.lock().upstream_clock.first_frame(Instant::now()));
+}
+
+/// When the request arrived: the clock of every duration the gateway reports
+/// for it. A handler's own first line is too late, since it runs after its
+/// extractors have received the whole body.
+pub(crate) fn request_started() -> Instant {
+    CURRENT
+        .try_with(|a| a.arrived)
+        .ok()
+        .flatten()
+        .unwrap_or_else(Instant::now)
 }
 
 /// The time this request has spent waiting on upstreams so far, or `None`

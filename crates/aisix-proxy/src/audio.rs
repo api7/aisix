@@ -107,7 +107,7 @@ pub async fn transcriptions(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -349,7 +349,7 @@ pub async fn translations(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -583,7 +583,7 @@ pub async fn speech(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -2006,9 +2006,8 @@ async fn multipart_dispatch(
 ) -> Result<AudioDispatchSuccess, ProxyError> {
     // The request clock for the streamed relay's end-of-stream emit
     // (#998): the handler has long returned by the time it fires, so it
-    // can't read `started` there. Taken before the upload is drained, so
-    // it measures the same span the handler's own clock does.
-    let dispatch_started = Instant::now();
+    // can't read `started` there.
+    let dispatch_started = crate::attribution::request_started();
 
     // Collect all fields first so we can find `model` before building the
     // outgoing reqwest multipart.

@@ -78,7 +78,7 @@ pub async fn messages(
     client: ClientContext,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(mut body) = match body {
         Ok(j) => j,
         Err(rej) => {

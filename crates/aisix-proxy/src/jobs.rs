@@ -901,6 +901,8 @@ fn emit_job_usage_event(
     status_code: u16,
     // What cut a relayed body short after its head went out.
     relay_failure: Option<crate::attempt::StreamFailure>,
+    // Since the handler had the request's body, and since the request arrived.
+    upstream_elapsed: Duration,
     elapsed: Duration,
     client: &ClientContext,
     guardrail_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -934,9 +936,8 @@ fn emit_job_usage_event(
         // `requested_model` names here, including the auto-selected one.
         requested_model_id: target.model_entry.id.clone(),
         status_code,
-        // Single-attempt endpoint: the attempt spans the whole request, so
-        // the upstream figure and what the caller waited for coincide.
-        upstream_latency_ms: crate::attempt::measured_ms(elapsed),
+        // Single-attempt endpoint: the attempt spans the handler's whole run.
+        upstream_latency_ms: crate::attempt::measured_ms(upstream_elapsed),
         downstream_latency_ms: crate::attempt::measured_ms(elapsed),
         inbound_protocol: "openai".to_string(),
         client_source_ip: client.source_ip.clone(),
@@ -1030,7 +1031,8 @@ fn finish(
     path: String,
     auth: &AuthenticatedKey,
     client: &ClientContext,
-    started: Instant,
+    // When the handler had the request's body.
+    dispatch_started: Instant,
     request_id: String,
     result: Result<(Response, JobTarget), ProxyError>,
     monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -1039,6 +1041,7 @@ fn finish(
     bypass: String,
     applied: Vec<aisix_core::AppliedGuardrail>,
 ) -> Response {
+    let started = crate::attribution::request_started();
     let elapsed = started.elapsed();
     // `path` carries the real job/file id — bounded route template only.
     let endpoint = crate::normalize_endpoint_label(&path);
@@ -1090,6 +1093,7 @@ fn finish(
                         &target,
                         if ended == 200 { status } else { ended },
                         failure,
+                        dispatch_started.elapsed(),
                         started.elapsed(),
                         &client,
                         monitor_hits,
@@ -1132,6 +1136,7 @@ fn finish(
                 &target,
                 status,
                 None,
+                dispatch_started.elapsed(),
                 elapsed,
                 client,
                 monitor_hits,

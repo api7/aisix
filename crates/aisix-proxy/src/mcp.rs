@@ -333,7 +333,7 @@ async fn serve(state: ProxyState, request: Request, scope: Option<String>) -> Re
     // handler — pre-fix the endpoint was invisible in both. One wrapper
     // around `dispatch` covers every early-return path (quota, guardrail
     // blocks, gateway errors) with the actual response status.
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = request
         .extensions()
         .get::<crate::request_id::RequestId>()

@@ -210,7 +210,7 @@ async fn handle(
     client: ClientContext,
     body: Result<Bytes, ProxyError>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let reject = |err: ProxyError| {
         crate::reject::reject_before_dispatch(
             &state,

@@ -336,7 +336,7 @@ pub async fn chat_completions(
     // messages.rs (#336) which already handles this for /v1/messages.
     body: Result<Json<ChatFormat>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let method = "POST";
     let path = "/v1/chat/completions";
     let mut req = match body {
@@ -4687,7 +4687,7 @@ async fn dispatch_ensemble(
             complete_chunks(judge_stream, AnswerFinish::single(&req.model)),
             created_ts,
             stream_guardrail,
-            started,
+            crate::attribution::request_started(),
             judge_started,
             // Re-stamp the client-facing ensemble model name (e.g. "council")
             // onto every chunk — never the judge's upstream model id.

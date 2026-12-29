@@ -189,7 +189,7 @@ pub async fn embeddings(
     // discriminate-then-map pattern chat.rs uses for #324.
     body: Result<Json<EmbeddingRequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
     let body = match body {

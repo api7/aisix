@@ -387,7 +387,7 @@ pub async fn entry(
     mut client: crate::client_ip::ClientContext,
     req: Request,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let snapshot = state.load_dispatch_snapshot();
     let host = inbound_host(&req);
     let path = req.uri().path().to_string();

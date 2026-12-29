@@ -126,8 +126,9 @@ pub const M_LLM_TTFT: &str = "aisix_llm_time_to_first_token_seconds";
 /// client_type × model × token_type — per-key/team/user dimensions belong to
 /// the `aisix_llm_*_tokens_total` families (or UsageEvent/logs), never here.
 pub const M_LLM_TOKENS_BY_CLIENT_TOTAL: &str = "aisix_llm_tokens_by_client_total";
-/// Requests currently inside a handler, by `endpoint` and
-/// `inbound_protocol`.
+/// Requests in progress, by `endpoint` and `inbound_protocol`, from arrival
+/// until the response body is sent in full or the caller disconnects.
+/// `/v1/realtime` counts the handshake, not the session behind it.
 ///
 /// Deliberately carries NO `upstream_protocol` (AISIX-Cloud#1403). This
 /// gauge is a matched pair of edges — `InFlightGuard::new` increments on

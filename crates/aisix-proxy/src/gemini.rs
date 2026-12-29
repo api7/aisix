@@ -72,7 +72,7 @@ pub(crate) async fn entry(
 ) -> Response {
     use axum::extract::FromRequest;
     let (mut parts, raw_body) = req.into_parts();
-    let started = std::time::Instant::now();
+    let started = crate::attribution::request_started();
     let route = path(parts.uri.path()).map(|(m, s)| (m.to_owned(), s));
     let Some((model, action)) = route.filter(|_| parts.method == Method::POST) else {
         let client = ClientContext::from_request_parts(&mut parts, &state)
