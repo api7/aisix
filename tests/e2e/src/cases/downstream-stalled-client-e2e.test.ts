@@ -4,6 +4,7 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import { connect as connectHttp2 } from "node:http2";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
+import { WebSocket, WebSocketServer } from "ws";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { spawnApp, waitConfigPropagation, waitForLogLine, type SpawnedApp } from "../harness/index.js";
 
@@ -14,7 +15,8 @@ import { spawnApp, waitConfigPropagation, waitForLogLine, type SpawnedApp } from
 //     slowly is served however long it takes.
 //   - A response nobody reads is given up after
 //     `downstream.write_stall_timeout_secs`, which ends the upstream call;
-//     a slow reader and a silent upstream are not.
+//     a slow reader and a silent upstream are not, on a Realtime session
+//     as well.
 //   - A request answered before its body was read says `Connection: close`,
 //     and the rest of the upload is still taken; a body that had already
 //     arrived keeps its connection.
@@ -81,6 +83,13 @@ describe("downstream: a client that stops taking part", () => {
         void answer(body.messages[0].content, res).catch(() => {});
       });
     });
+    // A Realtime upstream: speaks, says nothing for twice the stall limit,
+    // and speaks again.
+    new WebSocketServer({ server: upstream }).on("connection", async (ws) => {
+      ws.send(JSON.stringify({ type: "session.created", session: { id: "s" } }));
+      await sleep(STALL_S * 2_000);
+      ws.send(JSON.stringify({ type: "response.output_text.delta", delta: "after" }));
+    });
     upstream.listen(0, "127.0.0.1");
     await once(upstream, "listening");
     const port = (upstream.address() as AddressInfo).port;
@@ -94,6 +103,7 @@ provider_keys:
   - id: 00000000-0000-4000-8000-000000000001
     display_name: pk
     provider: openai
+    adapter: openai
     api_key: sk-mock
     api_base: http://127.0.0.1:${port}/v1
 models:
@@ -268,4 +278,19 @@ api_keys:
     expect(received().toLowerCase()).not.toContain("connection: close");
     socket.destroy();
   });
+
+  test("a Realtime session whose upstream is silent stays connected", async () => {
+    const ws = new WebSocket(`${app.proxyUrl.replace(/^http/, "ws")}/v1/realtime?model=m`, {
+      headers: { authorization: `Bearer ${CALLER}` },
+    });
+    const events: string[] = [];
+    let closed = false;
+    ws.on("message", (data) => events.push((JSON.parse(data.toString()) as { type: string }).type));
+    ws.on("close", () => (closed = true));
+    await expect
+      .poll(() => events, { timeout: STALL_S * 2_000 + 10_000 })
+      .toEqual(["session.created", "response.output_text.delta"]);
+    expect(closed).toBe(false);
+    ws.close();
+  }, 30_000);
 });
