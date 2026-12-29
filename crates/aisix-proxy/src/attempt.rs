@@ -675,6 +675,13 @@ pub(crate) fn guarded_stream_status(
 pub(crate) fn access_log_error(err: &ProxyError) -> (&'static str, String) {
     let message = match err {
         ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: cooling @ 1..,
+            unhealthy_candidates,
+            ..
+        } => format!(
+            "{err}: {cooling} cooling down, {unhealthy_candidates} marked unhealthy by background health checks"
+        ),
+        ProxyError::AllCandidatesUnavailable {
             unhealthy_candidates,
             ..
         } => format!(

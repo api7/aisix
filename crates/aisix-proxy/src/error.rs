@@ -342,11 +342,12 @@ pub enum ProxyError {
         router: String,
         reason: crate::semantic::DecisionFailure,
     },
-    /// Background health checks marked every eligible routing candidate
-    /// unhealthy and the routing model's `when_all_unavailable` policy is
-    /// `fail`. The caller receives 503 with a coarse Retry-After hint.
+    /// Every eligible routing candidate is cooling down or marked unhealthy
+    /// by background health checks, and the routing model's `when_all_unavailable` policy is
+    /// `fail`. The caller receives 503 with a Retry-After hint.
     #[error("all routing candidates are unavailable")]
     AllCandidatesUnavailable {
+        cooling_candidates: usize,
         unhealthy_candidates: usize,
         retry_after_secs: Option<u64>,
     },
@@ -1601,6 +1602,7 @@ mod tests {
     #[test]
     fn all_candidates_unavailable_is_503_with_optional_retry_after() {
         let with_hint = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
@@ -1609,6 +1611,7 @@ mod tests {
         assert_eq!(with_hint.retry_after_secs(), Some(42));
 
         let no_hint = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: None,
         };
@@ -1898,6 +1901,7 @@ mod tests {
     #[tokio::test]
     async fn anthropic_envelope_503_all_candidates_unavailable_maps_to_overloaded_error() {
         let err = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(7),
         };
@@ -1912,6 +1916,7 @@ mod tests {
         // The Anthropic envelope renderer must propagate it the same
         // way the OpenAI envelope renderer does.
         let err = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
