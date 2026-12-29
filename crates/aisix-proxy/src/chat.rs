@@ -5801,11 +5801,10 @@ struct StreamCompletion {
 impl StreamCompletion {
     /// Record what `chunk` says of the answer, and what it generated.
     fn observe_answer(&mut self, chunk: &aisix_gateway::ChatChunk, wire: Wire) {
-        // Both are the same on every chunk of nearly all streams.
-        if !chunk.id.is_empty() && chunk.id != self.provider_request_id {
+        if !chunk.id.is_empty() {
             self.provider_request_id = crate::usage_attr::sanitize_provider_response_id(&chunk.id);
         }
-        if !chunk.model.is_empty() && chunk.model != self.provider_model_version {
+        if !chunk.model.is_empty() {
             self.provider_model_version = chunk.model.clone();
         }
         if let Some(tier) = &chunk.service_tier {

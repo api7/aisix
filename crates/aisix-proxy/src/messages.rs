@@ -3107,12 +3107,11 @@ fn build_anthropic_sse_stream(
                             crate::attribution::note_upstream_first_frame();
                     }
                     let comp = guard.comp();
-                    // Both are the same on every chunk of nearly all streams.
-                    if !chunk.id.is_empty() && chunk.id != comp.provider_request_id {
+                    if !chunk.id.is_empty() {
                         comp.provider_request_id =
                         crate::usage_attr::sanitize_provider_response_id(&chunk.id);
                     }
-                    if !chunk.model.is_empty() && chunk.model != comp.provider_model_version {
+                    if !chunk.model.is_empty() {
                         comp.provider_model_version = chunk.model.clone();
                     }
                     if let Some(tier) = &chunk.service_tier {
