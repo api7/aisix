@@ -33,7 +33,11 @@ const PATCH = 'line one\n"quoted" two';
 /** The wrapper around a custom tool's input, cut inside an escape. */
 const CUT_ARGS = `${JSON.stringify({ content: PATCH }).slice(0, -2)}\\u00`;
 
-const MODERATED = ["window", "buffer_full"] as const;
+/** Guardrail services that judge the answer as one text. */
+const MODERATED = {
+  held: { kind: "openai_moderation" },
+  window: { kind: "azure_content_safety_text_moderation", stream_processing_mode: "window" },
+};
 
 const ANSWERS: Record<string, Answer> = {
   refusal: { message: { content: null, refusal: REFUSAL }, finish: "stop" },
@@ -125,13 +129,15 @@ describe("a chat answer rendered on /v1/responses", () => {
         guardrail_id: guard.id, scope_type: "model", scope_id: id, priority: 1,
       });
     }
-    moderation = await startOpenAiUpstream({ nonStreamBody: { results: [{ flagged: false, categories: {}, category_scores: {} }] } });
-    for (const mode of MODERATED) {
+    moderation = await startOpenAiUpstream({ 
+      nonStreamBody: { results: [{ flagged: false, categories: {}, category_scores: {} }], categoriesAnalysis: [], blocklistsMatch: [] },
+     });
+    for (const [mode, row] of Object.entries(MODERATED)) {
       const model = await seed.createModel({
         display_name: `custom-${mode}`, provider: "openai", model_name: "custom", provider_key_id: pk.id,
       });
       const guard = await seed.createGuardrail(
-        { name: `ap-${mode}`, enabled: true, hook_point: "output", kind: "openai_moderation", api_key: "sk-mod", endpoint: moderation.baseUrl, stream_processing_mode: mode },
+        { name: `ap-${mode}`, enabled: true, hook_point: "output", api_key: "sk-mod", endpoint: moderation.baseUrl, ...row },
         { attach: false },
       );
       await seed.attachGuardrailToModel(guard.id, model.id);
@@ -227,11 +233,11 @@ describe("a chat answer rendered on /v1/responses", () => {
 
     test(`a cut custom tool input is judged as the caller reads it, stream ${stream}`, async (ctx) => {
       if (!app) return ctx.skip();
-      for (const mode of MODERATED) {
+      for (const mode of Object.keys(MODERATED)) {
         const before = moderation!.receivedRequests.length;
         const { response } = await respond(`custom-${mode}`, stream, TOOLS);
         expect(response.output[0].input).toBe(PATCH);
-        const judged = moderation!.receivedRequests.slice(before).map((r) => JSON.stringify((JSON.parse(r.body) as Json).input));
+        const judged = moderation!.receivedRequests.slice(before).map((r) => r.body);
         expect(judged.join("\n"), mode).toContain(JSON.stringify(PATCH).slice(1, -1));
       }
     });

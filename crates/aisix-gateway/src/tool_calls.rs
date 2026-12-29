@@ -1369,7 +1369,7 @@ pub fn arguments_scan_text(raw: &str) -> Cow<'_, str> {
 /// custom tool's freeform input reaches the caller decoded even then. Empty
 /// for arguments that are whole, or that have no escape.
 pub fn cut_arguments_scan_text(raw: &str) -> String {
-    if !raw.contains('\\') || serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() {
+    if !raw.contains('\\') || serde_json::from_str::<Value>(raw).is_ok() {
         return String::new();
     }
     cut_arguments(raw)

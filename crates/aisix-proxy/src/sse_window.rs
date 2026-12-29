@@ -214,6 +214,7 @@ impl ScanText {
             let text = aisix_gateway::tool_calls::arguments_scan_text(raw);
             // The same arguments read twice (a carrier's two branches)
             // add nothing to the scan.
+            let cut = aisix_gateway::tool_calls::cut_arguments_scan_text(raw);
             if text.is_empty()
                 || self.arguments[..i]
                     .iter()
@@ -225,6 +226,10 @@ impl ScanText {
                 out.push('\n');
             }
             out.push_str(&text);
+            if !cut.is_empty() {
+                out.push('\n');
+                out.push_str(&cut);
+            }
         }
         (out, covered)
     }
