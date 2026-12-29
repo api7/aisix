@@ -489,7 +489,7 @@ ratelimit:
 # config rather than per-model or per-provider-key fields.
 #
 # The values below are the defaults; uncomment to override. Every
-# duration accepts 0 to switch that knob off.
+# duration accepts 0 to switch that knob off, except as noted.
 upstream:
   # Deployment-wide default for `Model.timeout`: the end-to-end deadline
   # for non-streaming calls, and the fallback streaming budget (below),
@@ -517,6 +517,8 @@ upstream:
   # between probes, and how many unacknowledged probes end the
   # connection. Keeps a NAT / LB idle timer from reaping a connection
   # while a slow model is still producing its first token.
+  # tcp_keepalive_secs: 0 turns keepalive off; 0 for either of the other
+  # two leaves that value to the operating system.
   # tcp_keepalive_secs: 60
   # tcp_keepalive_interval_secs: 30
   # tcp_keepalive_retries: 5
@@ -728,6 +730,10 @@ shutdown:
   # It is a minimum, not a deadline — after it elapses the gateway still
   # waits for the in-flight count to reach zero, so a balancer slower than
   # configured cannot make it close under live traffic.
+  #
+  # Whatever stops the process has to wait longer than this. `docker stop`
+  # kills after 10 seconds by default: run the container with
+  # `--stop-timeout 45`.
   #
   # 0 drops the window entirely and is only correct when nothing routes
   # here by health check.

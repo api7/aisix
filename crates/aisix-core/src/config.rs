@@ -1832,11 +1832,13 @@ pub struct UpstreamConfig {
     pub connect_timeout_ms: u64,
     /// Idle seconds before the kernel sends its first TCP keepalive probe.
     /// Keeps a long wait for a slow first token from being reaped by a NAT
-    /// or LB idle timer.
+    /// or LB idle timer. `0` turns keepalive off.
     pub tcp_keepalive_secs: u64,
-    /// Seconds between subsequent keepalive probes.
+    /// Seconds between subsequent keepalive probes. `0` leaves it to the
+    /// operating system.
     pub tcp_keepalive_interval_secs: u64,
-    /// Unacknowledged probes before the kernel drops the connection.
+    /// Unacknowledged probes before the kernel drops the connection. `0`
+    /// leaves it to the operating system.
     pub tcp_keepalive_retries: u32,
     /// How long an idle connection may sit in the pool before it is
     /// discarded. **Keep this below the shortest idle timeout on the path

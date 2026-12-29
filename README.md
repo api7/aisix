@@ -6,7 +6,7 @@
 
 **One OpenAI-compatible API in front of every model.** Route, govern, secure, cache, and
 observe all your LLM and AI-agent traffic from a single control point — shipped as one
-static binary with low per-request overhead. Run it in your infrastructure for free,
+binary with low per-request overhead. Run it in your infrastructure for free,
 forever.
 
 *Built by the original creators of [Apache APISIX](https://apisix.apache.org/).*
@@ -36,7 +36,7 @@ Anthropic, Google Gemini, AWS Bedrock, Azure OpenAI, DeepSeek, and any OpenAI-co
 endpoint. It gives platform teams one place to route, govern, secure, and observe LLM
 traffic, with first-class SSE streaming and low gateway overhead.
 
-It runs as a **single static binary** — low cold-start, lock-free config reads, and hot
+It runs as a **single binary** — low cold-start, lock-free config reads, and hot
 configuration reloads with no restarts: declare resources in one `resources.yaml` and
 reload on `SIGHUP`, or point the gateway at etcd for a multi-replica cluster. Run the
 gateway in your infrastructure, or connect it to **AISIX Enterprise** or
@@ -102,7 +102,7 @@ export OPENAI_API_KEY="YOUR_PROVIDER_KEY"
 export CALLER_API_KEY="YOUR_CALLER_KEY"
 export CALLER_API_KEY_SHA256="$(printf %s "$CALLER_API_KEY" | sha256sum | cut -d' ' -f1)"
 
-docker run -d --name aisix \
+docker run -d --name aisix --stop-timeout 45 \
   -v "$(pwd):/etc/aisix:ro" \
   -e OPENAI_API_KEY -e CALLER_API_KEY_SHA256 \
   -p 3000:3000 -p 127.0.0.1:9090:9090 \
@@ -140,7 +140,7 @@ For a multi-replica cluster, point the gateway at etcd instead — `resources_fi
 - **One API, every model.** Speak the OpenAI *or* Anthropic wire format in; the gateway
   translates to whichever provider each model points at. Point an OpenAI or Claude SDK at
   one `base_url` and switch models without changing code.
-- **A real gateway, in Rust.** Single static binary, low cold-start, lock-free config reads
+- **A real gateway, in Rust.** Single binary, low cold-start, lock-free config reads
   on the hot path, native streaming.
 - **Open source, free forever.** Apache-2.0 licensed and built to run in your
   infrastructure. Choose AISIX Enterprise or AISIX Cloud when you want centralized

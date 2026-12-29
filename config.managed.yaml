@@ -189,9 +189,10 @@ proxy:
   # expose_debug_headers: false
 
 admin:
-  # Bind to an unbindable port so even if managed mode somehow
-  # toggled off, the admin surface wouldn't accidentally come up
-  # without an operator-supplied key.
+  # Never bound in managed mode; validation still wants the slots filled.
+  # This file is for managed mode only: with `managed.enabled: false` the
+  # admin listener does come up, on a random loopback port and with the
+  # published key below, so start from `config.example.yaml` instead.
   addr: "127.0.0.1:0"
   admin_keys:
     - "managed-mode-admin-disabled"
