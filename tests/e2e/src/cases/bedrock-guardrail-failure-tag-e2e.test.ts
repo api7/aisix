@@ -27,12 +27,21 @@ const CALLER = "sk-bedrock-failure-tag-e2e";
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
 /** guardrail id → the AWS error ApplyGuardrail answers it with. */
-const FAILURES: Record<string, { status: number; type: string }> = {
-  deniedgr0001: { status: 403, type: "AccessDeniedException" },
-  invalidgr001: { status: 400, type: "ValidationException" },
-  missinggr001: { status: 404, type: "ResourceNotFoundException" },
-  brokengr0001: { status: 500, type: "InternalServerException" },
+const FAILURES: Record<string, { status: number; type: string; message?: string; tag: string }> = {
+  deniedgr0001: { status: 403, type: "AccessDeniedException", tag: "bedrock_config_error" },
+  invalidgr001: { status: 400, type: "ValidationException", tag: "bedrock_config_error" },
+  missinggr001: { status: 404, type: "ResourceNotFoundException", tag: "bedrock_config_error" },
+  brokengr0001: { status: 500, type: "InternalServerException", tag: "bedrock_5xx" },
+  // An exhausted text-unit rate quota is not content that is too large.
+  ratedgr00001: {
+    status: 429,
+    type: "ThrottlingException",
+    message: "Content filter policy text units per second limit exceeded",
+    tag: "bedrock_throttled",
+  },
 };
+
+const TAGS = ["bedrock_config_error", "bedrock_5xx", "bedrock_throttled", "bedrock_too_large"];
 
 /** A guardrail whose role the mock STS refuses to let the gateway assume:
  * the call is never signed, so ApplyGuardrail is never reached. */
@@ -65,12 +74,12 @@ async function startFailingBedrock(): Promise<{ url: string; server: Server }> {
     req.resume();
     req.on("end", () => {
       const id = /\/guardrail\/([^/]+)\//.exec(req.url ?? "")?.[1] ?? "";
-      const failure = FAILURES[id] ?? { status: 500, type: "InternalServerException" };
+      const failure = FAILURES[id] ?? { status: 500, type: "InternalServerException", message: undefined };
       res.writeHead(failure.status, {
         "content-type": "application/json",
         "x-amzn-errortype": failure.type,
       });
-      res.end(JSON.stringify({ message: `refused by the mock (${failure.type})` }));
+      res.end(JSON.stringify({ message: failure.message ?? `refused by the mock (${failure.type})` }));
     });
   });
   server.keepAliveTimeout = 120_000;
@@ -175,21 +184,18 @@ describe("Bedrock guardrail failure tags", () => {
     expect(res.status, await res.text()).toBe(200);
     const after = await scrapeMetrics(app!.metricsUrl);
     const out: Record<string, number> = {};
-    for (const reason of ["bedrock_config_error", "bedrock_5xx"]) {
+    for (const reason of TAGS) {
       out[reason] = metricDelta(before, after, "aisix_guardrail_bypasses_total", { reason });
     }
     return out;
   }
 
-  for (const [id, { status, type }] of Object.entries(FAILURES)) {
-    const expected = status >= 500 ? "bedrock_5xx" : "bedrock_config_error";
-    test(`a ${status} ${type} fails open as ${expected}`, async (ctx) => {
+  const only = (tag: string) => Object.fromEntries(TAGS.map((t) => [t, t === tag ? 1 : 0]));
+
+  for (const [id, { status, type, tag }] of Object.entries(FAILURES)) {
+    test(`a ${status} ${type} fails open as ${tag}`, async (ctx) => {
       if (!etcdReachable || !app) return ctx.skip();
-      const deltas = await bypassReasonOf(id);
-      expect(deltas).toEqual({
-        bedrock_config_error: expected === "bedrock_config_error" ? 1 : 0,
-        bedrock_5xx: expected === "bedrock_5xx" ? 1 : 0,
-      });
+      expect(await bypassReasonOf(id)).toEqual(only(tag));
     });
   }
 
@@ -198,6 +204,6 @@ describe("Bedrock guardrail failure tags", () => {
     const before = sts!.calls();
     const deltas = await bypassReasonOf(DENIED_ROLE_GUARDRAIL);
     expect(sts!.calls()).toBeGreaterThan(before);
-    expect(deltas).toEqual({ bedrock_config_error: 1, bedrock_5xx: 0 });
+    expect(deltas).toEqual(only("bedrock_config_error"));
   });
 });

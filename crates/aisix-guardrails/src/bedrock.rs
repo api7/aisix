@@ -1093,6 +1093,12 @@ impl BedrockFailure {
             // exception code (AccessDeniedException, ValidationException,
             // …) so the failure log is greppable.
             let detail = format!("{:?}", svc.err());
+            // An exhausted per-second quota names text units as a refusal for
+            // size does ("... policy text units per second limit exceeded"),
+            // but smaller pieces would only spend more of it.
+            if detail.to_ascii_lowercase().contains("per second") {
+                return Self::Throttled;
+            }
             // Size first, and by MESSAGE rather than by exception type:
             // AWS's per-request ceiling is a service quota, so the
             // refusal arrives as a ValidationException in the documented
@@ -1970,6 +1976,34 @@ mod tests {
         match v {
             GuardrailVerdict::Bypass { reason } => assert_eq!(reason, "bedrock_too_large"),
             other => panic!("expected a size-tagged bypass, got {other:?}"),
+        }
+    }
+
+    /// An exhausted per-second quota is a throttle, though it names text
+    /// units: sending the content again in pieces spends more of it.
+    #[tokio::test]
+    async fn a_text_unit_rate_refusal_is_a_throttle_and_not_split() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/guardrail/.+/apply$"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "__type": "ThrottlingException",
+                "message": "Content filter policy text units per second limit exceeded"
+            })))
+            .mount(&server)
+            .await;
+        let g = build_with_endpoint(server.uri(), true);
+        let texts = ["first text", "second text"].map(str::to_owned);
+        let out = g
+            .apply_segments(GuardrailContentSource::Input, &texts)
+            .await;
+        assert_eq!(out.verdict.bypass_reason(), Some("bedrock_throttled"));
+        for request in server.received_requests().await.unwrap() {
+            let body = String::from_utf8(request.body).unwrap();
+            assert!(
+                body.contains("first text") && body.contains("second text"),
+                "split: {body}"
+            );
         }
     }
 
