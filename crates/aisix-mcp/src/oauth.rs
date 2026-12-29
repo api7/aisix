@@ -23,16 +23,20 @@ use url::form_urlencoded;
 
 use crate::bridge::{OAuthClientConfig, DEFAULT_UPSTREAM_TIMEOUT};
 use crate::error::{McpError, ToolCallFailure};
-use crate::token_cache::{expires_in_secs, token_lifetime, TokenCache};
+use crate::token_cache::{expires_in_secs, token_lifetime, Flights, TokenCache};
 
-/// Process-global token cache. Concurrent misses for the same key may fetch
-/// in parallel (each minted token is valid — last insert wins). Entries are
-/// evicted only by 401-invalidation or key rotation, so tokens for deleted
-/// servers linger until restart — the map is bounded by the set of distinct
-/// configs ever seen (~100 bytes each), which is acceptable.
+/// Process-global token cache. Entries are evicted only by 401-invalidation or
+/// key rotation, so tokens for deleted servers linger until restart — the map
+/// is bounded by the set of distinct configs ever seen (~100 bytes each), which
+/// is acceptable.
 fn cache() -> &'static TokenCache {
     static CACHE: OnceLock<TokenCache> = OnceLock::new();
     CACHE.get_or_init(|| TokenCache::new(None))
+}
+
+fn flights() -> &'static Flights<McpError> {
+    static FLIGHTS: OnceLock<Flights<McpError>> = OnceLock::new();
+    FLIGHTS.get_or_init(Flights::new)
 }
 
 /// Shared HTTP client for token fetches, bounded per request by the same
@@ -113,14 +117,15 @@ async fn get_or_fetch(cfg: &OAuthClientConfig) -> Result<String, McpError> {
         )));
     }
 
-    let key = cache_key(cfg);
-    if let Some(token) = cache().get(&key) {
-        return Ok(token);
-    }
-
-    let (access_token, lifetime) = fetch_token(cfg).await?;
-    cache().insert(key, &access_token, lifetime);
-    Ok(access_token)
+    let fetch = || {
+        let cfg = cfg.clone();
+        async move { fetch_token(&cfg).await }
+    };
+    flights()
+        .get_or_fetch(cache(), cache_key(cfg), fetch, || {
+            McpError::credential_failure("the upstream OAuth token request was interrupted")
+        })
+        .await
 }
 
 /// Drop the cached token for `cfg`, forcing the next [`get_or_fetch`] to

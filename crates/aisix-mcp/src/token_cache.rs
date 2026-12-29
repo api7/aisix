@@ -5,8 +5,10 @@
 //! and decides when one is still fit to reuse.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
+
+use futures::future::{BoxFuture, FutureExt, Shared};
 
 /// Stop reusing a cached token this long before its reported expiry, so an
 /// upstream operation never starts with a token about to lapse mid-flight.
@@ -57,6 +59,74 @@ pub(crate) struct TokenCache {
     /// `None` leaves the map unbounded. Past `Some(n)` entries, an insert
     /// first purges the expired ones and then the ones closest to expiry.
     capacity: Option<usize>,
+}
+
+/// One token request in progress, awaited by every concurrent miss on its key.
+/// Its outcome — token or failure — goes to all of them; it leaves the map
+/// when it completes, so a failure is never served to a later request.
+type Flight<E> = Shared<BoxFuture<'static, Result<String, E>>>;
+
+/// The token requests one grant has in progress, by the key their token is
+/// cached under.
+pub(crate) struct Flights<E>(Mutex<HashMap<String, Flight<E>>>);
+
+impl<E: Clone + Send + Sync + 'static> Flights<E> {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+
+    /// The token under `key`, from `cache` or the one `fetch` in progress for
+    /// it. `lost` is the outcome of a fetch that panicked.
+    ///
+    /// The fetch is spawned so that it finishes, caches its token and leaves
+    /// the map even when every waiter goes away (a client disconnect, a
+    /// server's `timeout_ms`). Otherwise an endpoint slower than its waiters
+    /// would never get a token into the cache, and an abandoned flight would be
+    /// resumed, stale, by a later request.
+    pub(crate) async fn get_or_fetch<F>(
+        &'static self,
+        cache: &'static TokenCache,
+        key: String,
+        fetch: impl FnOnce() -> F,
+        lost: fn() -> E,
+    ) -> Result<String, E>
+    where
+        F: std::future::Future<Output = Result<(String, Duration), E>> + Send + 'static,
+    {
+        if let Some(token) = cache.get(&key) {
+            return Ok(token);
+        }
+        let flight = self
+            .lock()
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let fetch = fetch();
+                let task = tokio::spawn(async move {
+                    // A flight that finished between this caller's cache miss
+                    // and its lookup in the map has already cached the token.
+                    let outcome = match cache.get(&key) {
+                        Some(token) => Ok(token),
+                        None => fetch.await.map(|(token, lifetime)| {
+                            cache.insert(key.clone(), &token, lifetime);
+                            token
+                        }),
+                    };
+                    self.lock().remove(&key);
+                    outcome
+                });
+                async move { task.await.unwrap_or_else(|_| Err(lost())) }
+                    .boxed()
+                    .shared()
+            })
+            .clone();
+        flight.await
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Flight<E>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 impl TokenCache {

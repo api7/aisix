@@ -13,29 +13,29 @@
 //! reported expiry. [`invalidate`] drops an entry when the upstream rejects
 //! the token. Concurrent misses on one key share a single exchange.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aisix_core::McpTokenExchangeProfile;
-use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Deserialize;
 
 use crate::error::{McpError, TokenExchangeError, TokenExchangeFailure};
-use crate::token_cache::{expires_in_secs, token_lifetime, TokenCache};
+use crate::token_cache::{expires_in_secs, token_lifetime, Flights, TokenCache};
 
 /// RFC 7523 JWT bearer grant, which Microsoft Entra ID's On-Behalf-Of flow
 /// is built on.
 const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-/// RFC 6749 §5.2 error codes that blame the gateway's own client
-/// registration or configuration rather than the caller's token, so a
-/// fresh caller sign-in cannot fix them.
+/// Error codes that blame the gateway's own client registration or
+/// configuration rather than the caller's token, so a fresh caller sign-in
+/// cannot fix them. `invalid_resource` is Entra's own, for a scope whose
+/// application the tenant does not have.
 const GATEWAY_FAULT_ERRORS: &[&str] = &[
     "invalid_client",
     "unauthorized_client",
     "unsupported_grant_type",
     "invalid_target",
+    "invalid_resource",
     "invalid_scope",
 ];
 
@@ -93,14 +93,9 @@ fn cache() -> &'static TokenCache {
     CACHE.get_or_init(|| TokenCache::new(Some(MAX_CACHED_TOKENS)))
 }
 
-/// One exchange in progress, awaited by every concurrent miss on its key.
-/// Its outcome — token or failure — goes to all of them; it leaves the map
-/// when it completes, so a failure is never served to a later request.
-type Flight = Shared<BoxFuture<'static, Result<String, TokenExchangeError>>>;
-
-fn inflight() -> &'static Mutex<HashMap<String, Flight>> {
-    static INFLIGHT: OnceLock<Mutex<HashMap<String, Flight>>> = OnceLock::new();
-    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+fn flights() -> &'static Flights<TokenExchangeError> {
+    static FLIGHTS: OnceLock<Flights<TokenExchangeError>> = OnceLock::new();
+    FLIGHTS.get_or_init(Flights::new)
 }
 
 /// SHA-256 over every input that shapes the exchanged token, each
@@ -147,46 +142,16 @@ pub(crate) async fn get_or_exchange(
     {
         return Err(TokenExchangeFailure::Misconfigured.into());
     }
-    let key = cache_key(cfg, subject);
-    if let Some(token) = cache().get(&key) {
-        return Ok(token);
-    }
-    let flight = inflight()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(key.clone())
-        .or_insert_with(|| start_flight(key, cfg.clone(), subject.to_owned()))
-        .clone();
-    flight.await.map_err(McpError::TokenExchange)
-}
-
-/// The exchange behind one [`Flight`], spawned so that it finishes and
-/// leaves the in-flight map even when every waiter goes away (a client
-/// disconnect, an upstream connect timeout) — otherwise the abandoned
-/// flight would stay in the map and be resumed, stale, by a later request.
-fn start_flight(key: String, cfg: TokenExchangeConfig, subject: String) -> Flight {
-    let task = tokio::spawn(async move {
-        // A flight that finished between this caller's cache miss and its
-        // lookup in the in-flight map has already cached the token.
-        let outcome = match cache().get(&key) {
-            Some(token) => Ok(token),
-            None => exchange(&cfg, &subject).await.map(|(token, lifetime)| {
-                cache().insert(key.clone(), &token, lifetime);
-                token
-            }),
-        };
-        inflight()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
-        outcome
-    });
-    async move {
-        task.await
-            .unwrap_or_else(|_| Err(TokenExchangeFailure::Unavailable.into()))
-    }
-    .boxed()
-    .shared()
+    let fetch = || {
+        let (cfg, subject) = (cfg.clone(), subject.to_owned());
+        async move { exchange(&cfg, &subject).await }
+    };
+    flights()
+        .get_or_fetch(cache(), cache_key(cfg, subject), fetch, || {
+            TokenExchangeFailure::Unavailable.into()
+        })
+        .await
+        .map_err(McpError::TokenExchange)
 }
 
 /// Drop the cached token for `(cfg, subject)` so the next call exchanges
