@@ -2,11 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  scrapeMetrics,
   SeedClient,
   spawnApp,
   startMcpUpstream,
+  sumMetric,
   waitConfigPropagation,
   type McpUpstream,
+  type MetricSample,
   type SpawnedApp,
 } from "../harness/index.js";
 
@@ -59,6 +62,7 @@ describe("mcp anonymous access e2e", () => {
   let etcdReachable = false;
   let seed: SeedClient;
   const settingsId = randomUUID();
+  let principalId = "";
 
   /**
    * POST a JSON-RPC body. A string `token` rides `Authorization: Bearer`, an
@@ -181,6 +185,7 @@ describe("mcp anonymous access e2e", () => {
       allowed_models: [],
       mcp_access: { allow: ["*"] },
     });
+    principalId = principal.id;
     await seed.createApiKey({
       key_hash: sha256(KEY_WILD),
       allowed_models: [],
@@ -354,6 +359,27 @@ describe("mcp anonymous access e2e", () => {
 
     const called = await callTool("/mcp/kb", KEY_WILD, "echo", "hello");
     expect(called.ok).toBe(true);
+  });
+
+  test("a refused anonymous request is counted as one denial", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    await seed.update("mcp_auth_settings", settingsId, {
+      anonymous: {
+        api_key_id: principalId,
+        source_cidrs: ["192.0.2.0/24"],
+        servers: ["docs"],
+        aggregate_entry: true,
+      },
+    });
+    await waitConfigPropagation(
+      async () => (await initialize("/mcp/docs", undefined)) === 401,
+    );
+    const before = await scrapeMetrics(app.metricsUrl);
+    expect(await initialize("/mcp/docs", undefined)).toBe(401);
+    const after = await scrapeMetrics(app.metricsUrl);
+    const denials = (samples: MetricSample[]) =>
+      sumMetric(samples, "aisix_auth_decisions_total", { result: "denied" });
+    expect(denials(after) - denials(before)).toBe(1);
   });
 
   test("clearing the settings row closes anonymous access", async (ctx) => {

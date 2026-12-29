@@ -1181,6 +1181,12 @@ impl RateStore for RedisStore {
         }
     }
 
+    /// The `ZREM` reaches Redis after the acquire it undoes: both travel on
+    /// the same multiplexed connection, and the acquire was queued first.
+    fn release_unanswered(&self, key: &str, member: &str) {
+        self.spawn_shared_release(key, member);
+    }
+
     fn add_tokens(&self, key: &str, tokens: u64, window_type: RateLimitWindowType) {
         if tokens == 0 {
             return;

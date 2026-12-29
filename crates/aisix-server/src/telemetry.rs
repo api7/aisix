@@ -4,8 +4,9 @@
 //!
 //! - Proxy handlers call [`UsageSink::try_emit`] (defined in aisix-obs)
 //!   to push one event per chat completion onto an mpsc channel.
-//! - This worker drains the channel, batches up to [`MAX_BATCH`]
-//!   events or every [`FLUSH_INTERVAL`] (whichever fires first),
+//! - This worker drains the channel, flushing at [`FLUSH_AT`] events or
+//!   every [`FLUSH_INTERVAL`] (whichever fires first) and taking up to
+//!   [`MAX_BATCH`] of what is queued each time,
 //!   checks admission for the logical requests in the batch, splits a
 //!   batch whose body would pass [`MAX_BODY_BYTES`],
 //!   POSTs the batch as `{ events: [...] }` to the CP's
@@ -48,25 +49,24 @@ mod clip;
 
 const TELEMETRY_LOG_TARGET: &str = module_path!();
 
-/// Maximum number of events accumulated per outbound POST. Pinned in
-/// code rather than config — at >100 events/batch the request body
-/// approaches gin's default `MaxMultipartMemory` plumbing on the
-/// receiving side, and we'd rather flush more often than tune that.
-const MAX_BATCH: usize = 100;
+/// Buffered events that trigger a flush ahead of [`FLUSH_INTERVAL`].
+const FLUSH_AT: usize = 100;
+
+/// Most events one flush takes, [`FLUSH_AT`] plus what is already queued
+/// behind them. One POST is in flight at a time, so this over the control
+/// plane's response time is the rate a backlog drains at. Bounded so the
+/// control plane can store a batch inside the request timeout.
+const MAX_BATCH: usize = 500;
+
+/// Events whose `occurred_at` lie further apart than this go out in separate
+/// batches: a batch is given up on when its oldest event runs out of
+/// [`RETRY_BUDGET`], and the rest of it would go with that event.
+const MAX_BATCH_AGE_SPREAD: Duration = Duration::from_secs(5 * 60);
 
 /// Ceiling on one POST's body. A batch whose events serialize larger is sent
 /// as several batches, so a few large events cannot take a whole flush past
 /// what the control plane reads.
 const MAX_BODY_BYTES: usize = 4 << 20;
-
-/// What the control plane stores of `requested_model`, in characters
-/// (`MaxRequestedModelLen` on its side).
-const REQUESTED_MODEL_MAX_CHARS: usize = 256;
-
-/// Ceiling, in UTF-8 bytes, on each string of an event sent to the control
-/// plane. The control plane keeps at most 8 KiB of each string's JSON-escaped
-/// form, so an escape-heavy string may be clipped further there.
-const FREE_TEXT_MAX_BYTES: usize = 8 << 10;
 
 /// Cadence at which the worker flushes whatever it has buffered, even
 /// if the buffer hasn't filled. Keeps fresh requests visible on
@@ -119,8 +119,8 @@ const RETRY_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// Ceiling on the wait between re-sends.
 const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// How long a batch may be re-sent, measured from its OLDEST event's
-/// `occurred_at` — NOT from its first attempt.
+/// How long an event may be sent, measured from its `occurred_at` — NOT from
+/// its first attempt. A batch is re-sent until its OLDEST event runs out.
 ///
 /// Bounded by billing, not by patience: cp-api's `usagepush` seals each
 /// UTC hour's billing counters at `hour start + settleDelay + 1h`
@@ -134,7 +134,7 @@ const RETRY_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// batch at the head of the queue: this sender is single in-flight, so a
 /// batch waiting behind one that burned the whole budget is already half an
 /// hour old before its own first attempt, and its own budget would carry it
-/// past the seal. A batch that is already past the budget when it reaches
+/// past the seal. An event that is already past the budget when it reaches
 /// the head is therefore dropped WITHOUT an attempt. Change either side
 /// only together with the other's comment — the control-plane half is in
 /// `internal/cpapi/usagepush` and prd-09 §9.6.6.
@@ -161,6 +161,9 @@ const MAX_ANSWERED_FAILURES: usize = 8;
 /// [`USAGE_BATCH_DEDUP_HEADER`] (so re-sending could double-count), the
 /// failure was not retryable, or the gateway is shutting down.
 const DROP_SEND_FAILED: &str = "send_failed";
+
+/// How many requests in a row the final flush lets go unanswered.
+const MAX_UNANSWERED: u32 = 2;
 
 /// `aisix_usage_event_drops_total{reason}` for a batch that ran out of room
 /// to keep trying: its events aged past [`RETRY_BUDGET`] (with or without
@@ -267,7 +270,7 @@ async fn run(
     let mut ticker = tokio::time::interval(cfg.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let mut buffer: Vec<UsageEvent> = Vec::with_capacity(MAX_BATCH);
+    let mut buffer: Vec<UsageEvent> = Vec::with_capacity(FLUSH_AT);
     let mut state = SenderState::default();
 
     tracing::info!(
@@ -292,7 +295,8 @@ async fn run(
                     Some(event) => {
                         metrics.usage_delivery().note_waiting();
                         buffer.push(event);
-                        if buffer.len() >= MAX_BATCH {
+                        if buffer.len() >= FLUSH_AT {
+                            fill_ready_batch(&mut buffer, &mut rx);
                             flush(&client, &cfg, &metrics, &mut state, &mut buffer, Retry::Allowed, cancel).await;
                         }
                     }
@@ -320,9 +324,7 @@ async fn run(
         // the shutdown and the drain would never run.
         if *cancel.borrow() {
             // Final drain — post whatever is still queued, in
-            // batches of at most MAX_BATCH. This is the one path
-            // that can meet a FULL queue (every other flush
-            // happens at or below the ceiling), and one POST of
+            // batches of at most MAX_BATCH. One POST of
             // everything queued is exactly what the ceiling
             // exists to prevent: cp-api rejects an oversized body
             // and the whole backlog is gone, unretried.
@@ -330,11 +332,20 @@ async fn run(
             // `Retry::Disabled`: every batch here gets one attempt. Waiting
             // out a backoff would hold the whole shutdown open for a
             // control plane that is already failing.
+            // A control plane that accepts the connection and never answers
+            // costs each request its whole timeout, so two of those in a row
+            // end it.
+            state.unanswered = 0;
             loop {
                 fill_ready_batch(&mut buffer, &mut rx);
                 if buffer.is_empty() {
                     break;
                 }
+                if state.unanswered >= MAX_UNANSWERED {
+                    abandon_queue(&metrics, &mut buffer, &mut rx);
+                    break;
+                }
+                state.admission.unanswered = false;
                 flush(
                     &client,
                     &cfg,
@@ -345,6 +356,9 @@ async fn run(
                     cancel,
                 )
                 .await;
+                if state.admission.unanswered {
+                    state.unanswered += 1;
+                }
             }
             tracing::info!("telemetry sender shutting down");
             return;
@@ -367,6 +381,8 @@ struct SenderState {
     /// proves otherwise, this sender behaves exactly as it did before
     /// re-sending existed.
     dedup_seen: bool,
+    /// Requests in a row the final flush sent that got no response.
+    unanswered: u32,
     admission: admission::ClientState,
 }
 
@@ -419,6 +435,31 @@ fn fill_ready_batch(
     }
 }
 
+/// Drop and count what is still queued when the shutdown drain gives up.
+fn abandon_queue(
+    metrics: &Metrics,
+    buffer: &mut Vec<UsageEvent>,
+    rx: &mut tokio::sync::mpsc::Receiver<UsageEvent>,
+) {
+    let mut count = 0usize;
+    for event in buffer
+        .drain(..)
+        .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+    {
+        if !drop_if_suppressed(metrics, &event) {
+            note_event_drop(metrics, DROP_SEND_FAILED, &event);
+            count += 1;
+        }
+    }
+    tracing::warn!(
+        count,
+        attempts = 0,
+        reason = DROP_SEND_FAILED,
+        error = "the control plane is not answering; not attempted before exiting",
+        "telemetry batch failed (events dropped)",
+    );
+}
+
 /// POST one batch and clear the buffer, re-sending it while that is safe.
 /// Errors are logged, not propagated — telemetry losses must not stall the
 /// worker.
@@ -438,7 +479,7 @@ async fn flush(
     // unconditionally so a hung CP doesn't grow the buffer
     // indefinitely (worst case we drop the batch on error).
     let events: Vec<UsageEvent> = std::mem::take(buffer);
-    buffer.reserve(MAX_BATCH);
+    buffer.reserve(FLUSH_AT);
 
     // Deliver decided rows before waiting on admission for other requests.
     let (pending, decided): (Vec<_>, Vec<_>) =
@@ -468,14 +509,30 @@ async fn flush_group(
     retry: Retry,
     cancel: &mut watch::Receiver<bool>,
 ) -> FlushOutcome {
-    let mut kept = Vec::with_capacity(events.len());
-    let mut wire = Vec::with_capacity(events.len());
-    for &event in events {
-        if drop_if_suppressed(metrics, event) {
-            continue;
-        }
+    let (expired, live): (Vec<_>, Vec<_>) = events
+        .iter()
+        .copied()
+        .filter(|event| !drop_if_suppressed(metrics, event))
+        .partition(|event| remaining_budget(event).is_zero());
+    drop_expired(metrics, &expired);
+    // The oldest group goes first; within one, the queue's order stands.
+    let now = chrono::Utc::now();
+    let oldest = live.iter().map(|event| event_age(event, now)).max();
+    let mut live: Vec<_> = live
+        .into_iter()
+        .map(|event| {
+            let younger_by = oldest.unwrap_or_default() - event_age(event, now);
+            (younger_by.as_secs() / MAX_BATCH_AGE_SPREAD.as_secs(), event)
+        })
+        .collect();
+    live.sort_by_key(|(age_group, _)| *age_group);
+    let mut age_groups = Vec::with_capacity(live.len());
+    let mut kept = Vec::with_capacity(live.len());
+    let mut wire = Vec::with_capacity(live.len());
+    for (age_group, event) in live {
         match wire_event(event, false) {
             Ok(bytes) => {
+                age_groups.push(age_group);
                 kept.push(event);
                 wire.push(bytes);
             }
@@ -486,52 +543,40 @@ async fn flush_group(
             ),
         }
     }
-    let mut parts = split_by_body_size(&wire, cfg.max_body_bytes);
-    let mut eligible = Vec::with_capacity(kept.len());
-    // One admission covers all live parts. Raw delivery checks each part's
-    // own deadline again after admission succeeds.
-    let mut budget = Duration::ZERO;
-    parts.retain(|part| {
-        let events = &kept[part.clone()];
-        let remaining = remaining_budget(events);
-        if remaining.is_zero() {
-            drop_batch(
-                metrics,
-                DROP_RETRY_BUDGET_EXHAUSTED,
-                events,
-                Uuid::new_v4(),
-                0,
-                None,
-            );
-            false
-        } else {
-            budget = budget.max(remaining);
-            eligible.extend_from_slice(events);
-            true
-        }
-    });
-    if eligible.is_empty() {
-        return FlushOutcome::NoDelivery;
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for group in age_groups.chunk_by(|a, b| a == b) {
+        let end = start + group.len();
+        parts.extend(
+            split_by_body_size(&wire[start..end], cfg.max_body_bytes)
+                .into_iter()
+                .map(|part| start + part.start..start + part.end),
+        );
+        start = end;
     }
+    // One admission covers all parts. Raw delivery checks each event's own
+    // deadline again after admission succeeds.
+    let Some(budget) = kept.iter().map(|event| remaining_budget(event)).max() else {
+        return FlushOutcome::NoDelivery;
+    };
     let retry = if *cancel.borrow() {
         Retry::Disabled
     } else {
         retry
     };
     metrics.usage_delivery().note_waiting();
-    let Ok(fresh_admission) = admission::check(
+    let fresh_admission = admission::check(
         client,
         cfg,
         metrics,
         &mut state.admission,
-        &eligible,
+        &kept,
         RetrySchedule::new(budget, retry),
         cancel,
     )
-    .await
-    else {
-        return FlushOutcome::NoDelivery;
-    };
+    .await;
+    // What a failed admission left undecided was dropped and counted there.
+    let admission_failed = fresh_admission.is_err();
 
     let mut suppressed = 0;
     let mut outcome = FlushOutcome::NoDelivery;
@@ -545,7 +590,9 @@ async fn flush_group(
                 continue;
             }
             if needs_admission(event) {
-                note_event_drop(metrics, DROP_SEND_FAILED, event);
+                if !admission_failed {
+                    note_event_drop(metrics, DROP_SEND_FAILED, event);
+                }
                 continue;
             }
             let bytes = if event_admission(event) == Some(UsageAdmission::Granted) {
@@ -573,12 +620,32 @@ async fn flush_group(
             } else {
                 retry
             };
+            if retry == Retry::Disabled && state.unanswered >= MAX_UNANSWERED {
+                for i in part {
+                    note_event_drop(metrics, DROP_SEND_FAILED, outbound_events[i]);
+                }
+                outcome = FlushOutcome::RawFailed;
+                continue;
+            }
             // An earlier part that landed cleared the waiting mark; this one's
             // events are still waiting.
             metrics.usage_delivery().note_waiting();
+            // Events that ran out of budget while earlier parts were re-sent
+            // are left out rather than taking this part's others with them.
+            let (expired, sent): (Vec<_>, Vec<_>) = part
+                .map(|i| (outbound_events[i], &outbound_wire[i]))
+                .partition(|(event, _)| remaining_budget(event).is_zero());
+            drop_expired(
+                metrics,
+                &expired.iter().map(|(event, _)| *event).collect::<Vec<_>>(),
+            );
+            if sent.is_empty() {
+                outcome = FlushOutcome::RawFailed;
+                continue;
+            }
             let batch = Batch {
-                body: telemetry_body(&outbound_wire[part.clone()]),
-                events: &outbound_events[part],
+                body: telemetry_body(sent.iter().map(|(_, bytes)| *bytes)),
+                events: sent.iter().map(|(event, _)| *event).collect(),
             };
             outcome = if deliver(client, cfg, metrics, state, &batch, retry, cancel).await {
                 FlushOutcome::RawReached
@@ -587,7 +654,7 @@ async fn flush_group(
             };
         }
     }
-    if fresh_admission && suppressed == eligible.len() {
+    if fresh_admission == Ok(true) && suppressed == kept.len() {
         FlushOutcome::Suppressed
     } else {
         outcome
@@ -619,30 +686,17 @@ fn drop_if_suppressed(metrics: &Metrics, event: &UsageEvent) -> bool {
 /// would cost every row the batch carries.
 ///
 /// Every string is clipped, not a list of fields, so a field added later is
-/// bounded too; the ones already bounded tighter are left as they are. Only
+/// bounded too; the ones already bounded tighter, as `UsageSink::try_emit`
+/// bounds the long ones before they queue, are left as they are. Only
 /// the control-plane copy is clipped: the exporters are handed their records
 /// separately and keep the full values.
 ///
 /// The event is serialized directly, never through `serde_json::Value`, which
 /// would widen each `f32` (`0.9` would read `0.8999999761581421`).
 fn wire_event(event: &UsageEvent, include_usage_request: bool) -> serde_json::Result<Vec<u8>> {
-    let clipped_model;
-    let event = match event
-        .requested_model
-        .char_indices()
-        .nth(REQUESTED_MODEL_MAX_CHARS)
-    {
-        Some((end, _)) => {
-            let mut copy = event.clone();
-            copy.requested_model.truncate(end);
-            clipped_model = copy;
-            &clipped_model
-        }
-        None => event,
-    };
     let event = clip::Clipped {
         value: event,
-        max_bytes: FREE_TEXT_MAX_BYTES,
+        max_bytes: aisix_obs::usage::FREE_TEXT_MAX_BYTES,
     };
     if let Some(request) = event
         .value
@@ -666,11 +720,9 @@ fn wire_event(event: &UsageEvent, include_usage_request: bool) -> serde_json::Re
 }
 
 /// `{"events":[...]}` around already-serialized events.
-fn telemetry_body(events: &[Vec<u8>]) -> Vec<u8> {
-    let len = events.iter().map(|e| e.len() + 1).sum::<usize>();
-    let mut body = Vec::with_capacity(BODY_ENVELOPE.len() + len);
-    body.extend_from_slice(b"{\"events\":[");
-    for (i, event) in events.iter().enumerate() {
+fn telemetry_body<'a>(events: impl IntoIterator<Item = &'a Vec<u8>>) -> Vec<u8> {
+    let mut body = b"{\"events\":[".to_vec();
+    for (i, event) in events.into_iter().enumerate() {
         if i > 0 {
             body.push(b',');
         }
@@ -712,7 +764,7 @@ fn split_by_body_size(events: &[Vec<u8>], max_bytes: usize) -> Vec<std::ops::Ran
 
 /// One batch: its events, and the body that carries them on every attempt.
 struct Batch<'a> {
-    events: &'a [&'a UsageEvent],
+    events: Vec<&'a UsageEvent>,
     body: Vec<u8>,
 }
 
@@ -729,24 +781,14 @@ async fn deliver(
     retry: Retry,
     cancel: &mut watch::Receiver<bool>,
 ) -> bool {
-    let events = batch.events;
+    let events = batch.events.as_slice();
     let batch_id = Uuid::new_v4();
     let count = events.len();
-    let budget = remaining_budget(events);
-    if budget.is_zero() {
-        // Already past the billing window the budget protects — see
-        // `RETRY_BUDGET`. Sending it would land rows in an hour that has been
-        // billed without them, so it is given up on unattempted.
-        drop_batch(
-            metrics,
-            DROP_RETRY_BUDGET_EXHAUSTED,
-            events,
-            batch_id,
-            0,
-            None,
-        );
-        return false;
-    }
+    let budget = events
+        .iter()
+        .map(|event| remaining_budget(event))
+        .min()
+        .unwrap_or(RETRY_BUDGET);
     let mut schedule = RetrySchedule::new(budget, retry);
     let mut attempts = 0usize;
     let mut resending = false;
@@ -780,6 +822,7 @@ async fn deliver(
                 } else {
                     tracing::debug!(count, "telemetry batch flushed");
                 }
+                state.unanswered = 0;
                 return true;
             }
             Attempt::Failed(failure) => failure,
@@ -796,6 +839,12 @@ async fn deliver(
         let wait = match schedule.next_delay(&failure, may_resend) {
             Ok(wait) => wait,
             Err(reason) => {
+                state.unanswered = match failure {
+                    SendFailure::NoResponse { .. } if retry == Retry::Disabled => {
+                        state.unanswered + 1
+                    }
+                    _ => 0,
+                };
                 drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
                 return reached;
             }
@@ -849,6 +898,12 @@ impl RetrySchedule {
         Ok(self.backoff.min(self.deadline - now))
     }
 
+    /// An exchange succeeded: the next one starts from the first backoff.
+    fn note_answered(&mut self) {
+        self.backoff = RETRY_INITIAL_BACKOFF;
+        self.answered_failures = 0;
+    }
+
     async fn wait(&mut self, delay: Duration, cancel: &mut watch::Receiver<bool>) {
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
@@ -869,30 +924,39 @@ impl RetrySchedule {
     }
 }
 
-/// What is left of [`RETRY_BUDGET`] for this batch, measured from its OLDEST
-/// event rather than from now: the sender is single in-flight, so a batch
+/// How long before `now` the event happened. An event whose `occurred_at` does not
+/// parse, or lies in the future, counts as new: what to do with a malformed
+/// timestamp is the control plane's call, by its own rules.
+fn event_age(event: &UsageEvent, now: chrono::DateTime<chrono::Utc>) -> Duration {
+    chrono::DateTime::parse_from_rfc3339(&event.occurred_at)
+        .ok()
+        .and_then(|at| (now - at.with_timezone(&chrono::Utc)).to_std().ok())
+        .unwrap_or_default()
+}
+
+/// What is left of [`RETRY_BUDGET`] for this event, measured from when it
+/// happened rather than from now: the sender is single in-flight, so an event
 /// that waited behind a long re-send is already old when it first goes out,
-/// and the budget exists to keep its rows inside the control plane's billing
+/// and the budget exists to keep its row inside the control plane's billing
 /// window rather than to cap how long this worker tries. `Duration::ZERO`
-/// means the batch is already past it.
-///
-/// An event whose `occurred_at` does not parse cannot be aged, so it does not
-/// shorten anything — what to do with a malformed timestamp is the control
-/// plane's call, by its own rules.
-fn remaining_budget(events: &[&UsageEvent]) -> Duration {
-    let now = chrono::Utc::now();
-    let Some(oldest) = events
-        .iter()
-        .filter_map(|event| chrono::DateTime::parse_from_rfc3339(&event.occurred_at).ok())
-        .map(|at| at.with_timezone(&chrono::Utc))
-        .min()
-    else {
-        return RETRY_BUDGET;
-    };
-    // `to_std` fails on a negative span — an event stamped in the future,
-    // which ages nothing.
-    let age = (now - oldest).to_std().unwrap_or_default();
-    RETRY_BUDGET.saturating_sub(age)
+/// means the event is already past it.
+fn remaining_budget(event: &UsageEvent) -> Duration {
+    RETRY_BUDGET.saturating_sub(event_age(event, chrono::Utc::now()))
+}
+
+/// Give up on events past [`RETRY_BUDGET`] unattempted: sending one would
+/// land its row in an hour that has been billed without it.
+fn drop_expired(metrics: &Metrics, expired: &[&UsageEvent]) {
+    if !expired.is_empty() {
+        drop_batch(
+            metrics,
+            DROP_RETRY_BUDGET_EXHAUSTED,
+            expired,
+            Uuid::new_v4(),
+            0,
+            None,
+        );
+    }
 }
 
 /// Give up on a batch: count every event it carried against the existing
@@ -1022,6 +1086,8 @@ async fn send(
     batch_id: Uuid,
     body: &[u8],
 ) -> Attempt {
+    #[cfg(test)]
+    let _on_the_wire = tests::OnTheWire::enter();
     let resp = client
         .post(&cfg.url)
         // Same as /dp/heartbeat — no Authorization header; cp-api
@@ -1112,6 +1178,7 @@ mod tests {
     use super::*;
     use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256};
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1521,6 +1588,7 @@ mod tests {
         let server = MockServer::builder().start().await;
         let posts: RecordedPosts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = Arc::clone(&posts);
+        let stalled = STALLED.with(Arc::clone);
         Mock::given(method("POST"))
             .and(path("/dp/telemetry"))
             .respond_with(move |request: &wiremock::Request| {
@@ -1549,6 +1617,7 @@ mod tests {
                     None => response,
                 };
                 if answer.stalled {
+                    stalled.store(true, Ordering::Release);
                     response.set_delay(BEYOND_THE_REQUEST_TIMEOUT)
                 } else {
                     response
@@ -1746,7 +1815,6 @@ mod tests {
         server: &MockServer,
         answers: Vec<serde_json::Value>,
     ) -> Arc<std::sync::atomic::AtomicUsize> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let recorded_calls = Arc::clone(&calls);
         Mock::given(method("POST"))
@@ -2006,8 +2074,6 @@ mod tests {
 
     #[tokio::test]
     async fn decided_requests_deliver_while_pending_admission_fails() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let (server, posts) = scripted_server(vec![dedups(200), dedups(200), no_dedup(503)]).await;
         let admission_available = Arc::new(AtomicBool::new(false));
         let available = Arc::clone(&admission_available);
@@ -2074,8 +2140,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "admission retries did not finish"
             );
-            tokio::time::advance(STEP_WHILE_SERVING).await;
-            tokio::task::yield_now().await;
+            step_virtual_time(STEP_WHILE_SERVING).await;
         }
         drop(mixed);
         tokio::time::resume();
@@ -2176,11 +2241,33 @@ mod tests {
             .sum()
     }
 
-    /// Virtual-time step for a phase whose control plane is UP: real HTTP is
-    /// on the wire, and the client's own 10s timeout is measured on the same
-    /// paused clock this advances. Small enough that an exchange in flight
-    /// gets ~1000 polls before that timeout could fire, large enough that a
-    /// one-second backoff is crossed in a hundred.
+    thread_local! {
+        static ON_THE_WIRE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Raised by [`scripted_server`] when it received a request it will
+        /// not answer in time.
+        static STALLED: Arc<AtomicBool> = Arc::default();
+    }
+
+    /// Held by the sender while a request of its is waiting for its answer.
+    pub(super) struct OnTheWire;
+
+    impl OnTheWire {
+        pub(super) fn enter() -> Self {
+            ON_THE_WIRE.set(ON_THE_WIRE.get() + 1);
+            STALLED.with(|stalled| stalled.store(false, Ordering::Release));
+            Self
+        }
+    }
+
+    impl Drop for OnTheWire {
+        fn drop(&mut self) {
+            ON_THE_WIRE.set(ON_THE_WIRE.get() - 1);
+        }
+    }
+
+    /// Virtual-time step for a phase whose control plane is UP. Large enough
+    /// that a one-second backoff is crossed in a hundred, and time stands
+    /// still while a request is on the wire (see [`step_virtual_time`]).
     const STEP_WHILE_SERVING: Duration = Duration::from_millis(10);
 
     /// Virtual-time step for a phase whose control plane never answers in
@@ -2191,12 +2278,28 @@ mod tests {
     ///
     /// It does NOT give an attempt time to be DELIVERED. Ten steps cross
     /// the 10s timeout, so the request gets ten polls to reach a real
-    /// socket and a real wiremock thread, against a thousand at
-    /// [`STEP_WHILE_SERVING`] — and those ten pass in microseconds of
-    /// wall clock. A phase that needs the server to have RECEIVED an
+    /// socket and a real wiremock thread — microseconds of wall clock. A
+    /// phase that needs the server to have RECEIVED an
     /// attempt (anything that then reads `posts`) must reach that point
     /// on the small step and only then switch to this one.
     const STEP_WHILE_UNREACHABLE: Duration = Duration::from_secs(1);
+
+    /// Move virtual time forward by `step`.
+    ///
+    /// The client's own 10s timeout runs on this clock while its request
+    /// crosses a real socket to wiremock's threads in real time. On the
+    /// small step the clock therefore stops until the server has answered,
+    /// or has the request and is not going to: a request has no number of
+    /// polls to make it in.
+    async fn step_virtual_time(step: Duration) {
+        if step == STEP_WHILE_UNREACHABLE
+            || ON_THE_WIRE.get() == 0
+            || STALLED.with(|stalled| stalled.load(Ordering::Acquire))
+        {
+            tokio::time::advance(step).await;
+        }
+        tokio::task::yield_now().await;
+    }
 
     /// Poll the worker while virtual time moves forward in `step`s, until
     /// `done` holds.
@@ -2204,32 +2307,8 @@ mod tests {
     /// Time is paused, so a backoff only elapses when this advances it —
     /// which is what keeps a 30-minute retry budget a sub-second test. The
     /// step is the caller's because it is a trade: it has to cross a backoff
-    /// in a reasonable number of iterations without racing the request
-    /// timeout of an exchange that is on the wire right now.
-    ///
-    /// **The step also decides whether an attempt gets DELIVERED.**
-    /// `posts` is pushed by the wiremock responder, on wiremock's own
-    /// runtime, in real time; the client's 10s request timeout runs on
-    /// the clock this advances, in instant steps. At one second a step an
-    /// attempt gets ten polls to cross a real socket — microseconds of
-    /// wall clock — before its own timeout cancels it, and a cancelled
-    /// request is never recorded at all. At ten milliseconds it gets a
-    /// thousand. So a phase that has to end with the server having
-    /// RECEIVED an attempt belongs on the small step, whatever the
-    /// condition is written in terms of; reaching it on the big step and
-    /// then reading `posts` is the shape that flakes.
-    ///
-    /// An attempt the server ANSWERS carries no such race in either
-    /// direction: the response cannot exist unless the responder ran, and
-    /// the responder records the post before it replies.
-    ///
-    /// The small step is MARGIN, not a guarantee. One delivery measured
-    /// 14 to 21 iterations of this loop against a budget of ten at the
-    /// big step and a thousand at the small one — two orders of
-    /// magnitude, which is why one is reliable and the other is a coin
-    /// flip, but neither is an invariant. Making it one would mean
-    /// synchronising on a server-side event rather than on a poll
-    /// budget; nothing here needs that yet.
+    /// in a reasonable number of iterations, and an attempt the server never
+    /// answers only ends when the big step crosses the request timeout.
     async fn drive_until<F: std::future::Future<Output = ()> + ?Sized>(
         mut sender: std::pin::Pin<&mut F>,
         step: Duration,
@@ -2243,8 +2322,7 @@ mod tests {
                 "sender exited before {what}"
             );
             assert!(std::time::Instant::now() < wall_clock_deadline, "{what}");
-            tokio::time::advance(step).await;
-            tokio::task::yield_now().await;
+            step_virtual_time(step).await;
         }
     }
 
@@ -2360,7 +2438,7 @@ mod tests {
         drop(tx);
         finish_sender(sender.as_mut()).await;
         let sizes = assert_recorded_events(&batches, &expected);
-        assert_eq!(sizes, [vec![MAX_BATCH; 10], vec![26]].concat());
+        assert_eq!(sizes, [MAX_BATCH, MAX_BATCH, 26]);
     }
 
     #[tokio::test]
@@ -2520,6 +2598,115 @@ mod tests {
             sizes.iter().all(|n| *n <= MAX_BATCH),
             "no POST may carry more than the batch ceiling: {sizes:?}"
         );
+    }
+
+    /// Each unanswered batch waits out the request timeout, so a full queue
+    /// would hold the exit for minutes. What is given up is counted.
+    #[tokio::test]
+    async fn shutdown_gives_up_on_a_control_plane_that_does_not_answer() {
+        const QUEUED: usize = MAX_BATCH * 6 + 7;
+        let (server, posts) =
+            scripted_server(vec![stalls(), dedups(200), stalls(), stalls(), dedups(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (tx, rx) = tokio::sync::mpsc::channel(QUEUED);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::pause();
+        let mut sender = Box::pin(run(cfg, metrics.clone(), rx, &mut cancel_rx));
+        assert!(poll_sender(sender.as_mut()).await.is_pending());
+        for event in ordered_events(QUEUED) {
+            tx.try_send(event).unwrap();
+        }
+        cancel_tx.send(true).unwrap();
+        // The unanswered ones end once the server has them and time passes.
+        let wall_clock_deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for received in [1, 3, 4] {
+            while posts.lock().unwrap().len() < received {
+                assert!(poll_sender(sender.as_mut()).await.is_pending());
+                assert!(std::time::Instant::now() < wall_clock_deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(11)).await;
+        }
+        finish_sender(sender.as_mut()).await;
+
+        assert_eq!(posts.lock().unwrap().len(), 4, "the fifth is not tried");
+        assert_eq!(
+            drops_with_reason(&metrics, DROP_SEND_FAILED) as usize,
+            QUEUED - MAX_BATCH,
+        );
+    }
+
+    /// What went unanswered while the gateway ran says nothing about the
+    /// control plane at shutdown.
+    #[tokio::test]
+    async fn a_closed_queue_is_flushed_after_unanswered_batches() {
+        let (server, posts) = scripted_server(vec![stalls(), stalls(), dedups(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (tx, rx) = tokio::sync::mpsc::channel(MAX_BATCH * 3);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::pause();
+        let mut sender = Box::pin(run(cfg, metrics.clone(), rx, &mut cancel_rx));
+        let wall_clock_deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for received in [1, 2] {
+            for event in ordered_events(MAX_BATCH) {
+                tx.try_send(event).unwrap();
+            }
+            while posts.lock().unwrap().len() < received {
+                assert!(poll_sender(sender.as_mut()).await.is_pending());
+                assert!(std::time::Instant::now() < wall_clock_deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(11)).await;
+            assert!(poll_sender(sender.as_mut()).await.is_pending());
+        }
+        tx.try_send(ordered_events(1).remove(0)).unwrap();
+        drop(tx);
+        finish_sender(sender.as_mut()).await;
+        assert_eq!(posts.lock().unwrap().len(), 3);
+        assert_eq!(
+            drops_with_reason(&metrics, DROP_SEND_FAILED) as usize,
+            2 * MAX_BATCH
+        );
+    }
+
+    /// Events far apart in age are sent apart, each a request of its own to
+    /// wait for.
+    #[tokio::test]
+    async fn shutdown_counts_unanswered_requests_within_one_batch() {
+        let (server, posts) = scripted_server(vec![stalls(), stalls(), dedups(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::pause();
+        let mut sender = Box::pin(run(cfg, metrics.clone(), rx, &mut cancel_rx));
+        assert!(poll_sender(sender.as_mut()).await.is_pending());
+        for (event, minutes) in ordered_events(4).into_iter().zip([18, 12, 6, 0]) {
+            let occurred_at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            tx.try_send(UsageEvent {
+                occurred_at: occurred_at.to_rfc3339(),
+                ..event
+            })
+            .unwrap();
+        }
+        cancel_tx.send(true).unwrap();
+        let wall_clock_deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for received in [1, 2] {
+            while posts.lock().unwrap().len() < received {
+                assert!(poll_sender(sender.as_mut()).await.is_pending());
+                assert!(std::time::Instant::now() < wall_clock_deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(11)).await;
+        }
+        finish_sender(sender.as_mut()).await;
+        assert_eq!(posts.lock().unwrap().len(), 2);
+        assert_eq!(drops_with_reason(&metrics, DROP_SEND_FAILED), 4);
     }
 
     /// A batch this worker gives up on is gone — there is no retry — so the
@@ -3341,6 +3528,127 @@ mod tests {
         assert_eq!(drops_with_reason(&metrics, DROP_SEND_FAILED), 0);
     }
 
+    /// Only the events past the budget are given up on: one that waited out a
+    /// long request takes nothing else with it.
+    #[tokio::test]
+    async fn an_expired_event_does_not_take_its_batch_with_it() {
+        let (server, posts) = scripted_server(vec![dedups(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut buffer = aged_events(1, RETRY_BUDGET + Duration::from_secs(60));
+        buffer.extend(ordered_events(3));
+        flush(
+            &plain_client(),
+            &cfg,
+            &metrics,
+            &mut SenderState::default(),
+            &mut buffer,
+            Retry::Allowed,
+            &mut cancel_rx,
+        )
+        .await;
+
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0].1["events"],
+            serde_json::to_value(ordered_events(3)).unwrap()
+        );
+        assert_eq!(drops_with_reason(&metrics, DROP_RETRY_BUDGET_EXHAUSTED), 1);
+    }
+
+    /// During an outage a batch is re-sent until its oldest event runs out.
+    /// Events much younger than that one are kept out of its batch, so they
+    /// are still there to deliver when the control plane is back.
+    #[tokio::test]
+    async fn a_nearly_expired_event_does_not_shorten_the_others_budget() {
+        let (server, posts) = scripted_server(vec![dedups(200), dedups(503)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut buffer = ordered_events(2);
+        buffer.extend(aged_events(1, RETRY_BUDGET - Duration::from_secs(60)));
+        let expected = [buffer[2].clone(), buffer[0].clone(), buffer[1].clone()];
+        flush(
+            &plain_client(),
+            &cfg,
+            &metrics,
+            &mut SenderState::default(),
+            &mut buffer,
+            Retry::Disabled,
+            &mut cancel_rx,
+        )
+        .await;
+
+        let posts = posts.lock().unwrap();
+        let sent: Vec<_> = posts
+            .iter()
+            .map(|(_, body)| body["events"].clone())
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                serde_json::to_value(&expected[..1]).unwrap(),
+                serde_json::to_value(&expected[1..]).unwrap(),
+            ]
+        );
+    }
+
+    /// The control plane decides at most 100 requests per admission call.
+    #[tokio::test]
+    async fn a_large_flush_asks_for_admission_in_chunks() {
+        let (server, posts) = scripted_server(vec![dedups(200)]).await;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/dp/telemetry/admission"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let ids: Vec<_> = body["requests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r["usage_request_id"].clone())
+                    .collect();
+                let mut calls = recorded.lock().unwrap();
+                calls.push(ids.len());
+                // The third call and everything after it fail for good.
+                if calls.len() > 2 {
+                    return ResponseTemplate::new(400);
+                }
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"limited": true, "admitted": ids}))
+            })
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut buffer = queue_usage(ordered_events(250));
+        flush(
+            &plain_client(),
+            &cfg,
+            &metrics,
+            &mut SenderState::default(),
+            &mut buffer,
+            Retry::Allowed,
+            &mut cancel_rx,
+        )
+        .await;
+
+        assert_eq!(*calls.lock().unwrap(), [100, 100, 50]);
+        // What was admitted before the failure is still delivered; the rest is
+        // counted once.
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].1["events"].as_array().unwrap().len(), 200);
+        assert_eq!(drops_with_reason(&metrics, DROP_SEND_FAILED), 50);
+    }
+
     /// Shutdown gets one last attempt at the batch in hand and then stops —
     /// it never waits out a backoff. The proof is that the worker exits
     /// without this test advancing the clock: every remaining backoff is
@@ -3579,7 +3887,11 @@ mod tests {
         }];
         event.tags = [("k".repeat(9_000), "v".repeat(9_000))].into();
 
-        let wire = on_the_wire(&event);
+        let queued = queue_usage([event]).remove(0);
+        // Cut before it waits in the queue, not only on its way out.
+        assert_eq!(queued.error_message.capacity(), 8_192);
+        assert_eq!(queued.a2a_context_id.capacity(), 8_192);
+        let wire = on_the_wire(&queued);
         assert_eq!(wire["requested_model"], "é".repeat(256));
         assert_eq!(wire["error_message"], "é".repeat(4_096));
         assert_eq!(wire["service_tier"], "x".repeat(8_192));
@@ -3596,9 +3908,6 @@ mod tests {
         );
         assert_eq!(wire["tags"]["k".repeat(9_000)], "v".repeat(8_192));
         assert_eq!(wire["request_id"], "r");
-        // The event itself — what anything else reads — is untouched.
-        assert_eq!(event.requested_model, "é".repeat(300));
-        assert_eq!(event.error_message.chars().count(), 5_000);
     }
 
     #[test]

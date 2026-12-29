@@ -20,9 +20,10 @@
 //!
 //! `_FILE` variants take the same content but load from disk; useful
 //! for systemd hosts where pasting multi-line PEMs into env vars is
-//! awkward. Inline and file variants are mutually exclusive per
-//! triplet; mixing gets a hard error at boot rather than a silent
-//! pick-one.
+//! awkward. The three come in one form, all inline or all files; a part
+//! that is missing or in the other form is a hard error at boot
+//! (`ManagedConfig::cert_bundle_provided`), and so is content that cannot
+//! work, before anything on disk is replaced.
 //!
 //! The cert's URI SAN encodes `x-aisix://env/<env_id>` per cp-api's
 //! `internal/dpmgr/certmgr/issue.go`. We parse it out and plant it
@@ -64,6 +65,9 @@ pub struct Provisioned {
 /// (env_id, dp_id), and returns paths the caller plumbs into
 /// `cfg.etcd.tls`.
 ///
+/// Everything is checked before the first write, so material that cannot
+/// work leaves the bundle already in `mtls_dir` as it was.
+///
 /// Idempotent: re-running with the same inputs over an existing
 /// `mtls_dir` is safe; the atomic-write helper truncates+rewrites
 /// the targets.
@@ -85,6 +89,8 @@ pub async fn provision(cfg: &ManagedConfig) -> anyhow::Result<Provisioned> {
     if dp_id.is_empty() {
         bail!("leaf cert is missing the `x-aisix://dp/<uuid>` SAN URI");
     }
+
+    check_usable(&cert_pem, &key_pem, &ca_pem)?;
 
     let mtls_dir = Path::new(&cfg.mtls_dir);
     if !mtls_dir.exists() {
@@ -140,6 +146,44 @@ async fn load_pem(
     }
 }
 
+/// Fail when no mTLS connection could be built from the bundle: a part that
+/// does not parse, or a private key that is not the certificate's.
+fn check_usable(cert_pem: &str, key_pem: &str, ca_pem: &str) -> anyhow::Result<()> {
+    let certs = |role: &str, pem: &str| {
+        let certs = rustls_pemfile::certs(&mut pem.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .with_context(|| format!("the {role} is not valid PEM"))?;
+        if certs.is_empty() {
+            bail!("the {role} holds no certificate");
+        }
+        Ok(certs)
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    for ca in certs("CA certificate", ca_pem)? {
+        roots
+            .add(ca)
+            .context("the CA certificate cannot be used as a trust anchor")?;
+    }
+    let chain = certs("client certificate", cert_pem)?;
+    let key = rustls_pemfile::private_key(&mut key_pem.as_bytes())
+        .context("the private key is not valid PEM")?
+        .ok_or_else(|| anyhow!("the private key PEM holds no private key"))?;
+    rustls::sign::CertifiedKey::from_der(chain, key, &aisix_gateway::tls_policy::base_provider())
+        .context("the private key and the client certificate cannot be used together")?;
+    Ok(())
+}
+
+/// The dp_id a bundle already on disk was issued for.
+pub fn persisted_dp_id(mtls_dir: impl AsRef<Path>) -> anyhow::Result<String> {
+    let path = client_cert_path(mtls_dir);
+    let pem = std::fs::read_to_string(&path).with_context(|| format!("read {path:?}"))?;
+    let (_, dp_id) = parse_san_uris(&pem)?;
+    if dp_id.is_empty() {
+        bail!("{path:?} is missing the `x-aisix://dp/<uuid>` SAN URI");
+    }
+    Ok(dp_id)
+}
+
 /// Parse a leaf cert's URI SANs and return `(env_id, dp_id)`. The
 /// cert manager (`internal/dpmgr/certmgr/issue.go`) encodes them
 /// as:
@@ -188,7 +232,7 @@ async fn write_atomic(path: &Path, data: &[u8], mode: u32) -> anyhow::Result<()>
     let tmp = parent.join(format!(
         ".aisix-tmp-{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("blob"),
-        std::process::id()
+        uuid::Uuid::new_v4().simple()
     ));
     {
         let mut f = tokio::fs::OpenOptions::new()
@@ -340,36 +384,41 @@ mod tests {
         assert_eq!(p.dp_id, "dp-2");
     }
 
-    #[test]
-    fn cert_bundle_provided_inline_only() {
-        let cfg = ManagedConfig {
-            cp_cert_pem: Some("cert".into()),
-            cp_key_pem: Some("key".into()),
-            cp_ca_pem: Some("ca".into()),
+    /// Material that cannot work is refused with the bundle already on
+    /// disk, and nothing left beside it, exactly as before.
+    #[tokio::test]
+    async fn unusable_material_leaves_the_bundle_on_disk_alone() {
+        let tmp = TempDir::new().unwrap();
+        let with = |cert: &str, key: &str, ca: &str| ManagedConfig {
+            mtls_dir: tmp.path().to_string_lossy().into_owned(),
+            cp_cert_pem: Some(cert.to_string()),
+            cp_key_pem: Some(key.to_string()),
+            cp_ca_pem: Some(ca.to_string()),
             ..ManagedConfig::default()
         };
-        assert!(cfg.cert_bundle_provided());
-    }
+        let files = || {
+            let mut files: Vec<_> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let (cert, key) = synth_leaf("env-1", "dp-1");
+        provision(&with(&cert, &key, &cert)).await.unwrap();
+        let before = files();
+        assert_eq!(before.len(), 3);
+        assert_eq!(persisted_dp_id(tmp.path()).unwrap(), "dp-1");
 
-    #[test]
-    fn cert_bundle_provided_file_only() {
-        let cfg = ManagedConfig {
-            cp_cert_file: Some("/x/cert".into()),
-            cp_key_file: Some("/x/key".into()),
-            cp_ca_file: Some("/x/ca".into()),
-            ..ManagedConfig::default()
-        };
-        assert!(cfg.cert_bundle_provided());
-    }
-
-    #[test]
-    fn cert_bundle_provided_partial_inline_is_false() {
-        let cfg = ManagedConfig {
-            cp_cert_pem: Some("cert".into()),
-            cp_key_pem: Some("key".into()),
-            // missing ca
-            ..ManagedConfig::default()
-        };
-        assert!(!cfg.cert_bundle_provided());
+        let (new_cert, new_key) = synth_leaf("env-2", "dp-2");
+        for (case, cfg) in [
+            ("another key", with(&new_cert, &key, &new_cert)),
+            ("no key", with(&new_cert, &new_cert, &new_cert)),
+            ("no CA", with(&new_cert, &new_key, "not a certificate")),
+        ] {
+            assert!(provision(&cfg).await.is_err(), "{case}");
+            assert_eq!(files(), before, "{case}");
+        }
     }
 }

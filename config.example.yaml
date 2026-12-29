@@ -386,10 +386,8 @@ cache:
   #   # library always offers the default key-exchange groups (post-quantum
   #   # hybrid included), so `false` is accepted, changes nothing, and is
   #   # logged once at startup.
-  #   # NOTE: in sentinel mode the client library accepts no custom trust
-  #   # roots for the master it discovers, so ca_file does not apply there
-  #   # (it is logged at startup). Use SSL_CERT_FILE or the system trust
-  #   # store for that one case; `verify` does apply.
+  #   # In sentinel mode these settings apply to the sentinels and to the
+  #   # master they name.
   #   #
   #   # Seconds one Redis round trip, or the startup connection, may take
   #   # before it is abandoned and the request proceeds without the cache.
@@ -580,9 +578,9 @@ upstream:
   #   # test environment where the alternative is not running at all;
   #   # prefer ca_file everywhere else.
   #   #
-  #   # Two paths cannot honour it and log so at startup: Bedrock (the AWS
-  #   # SDK's HTTP stack cannot disable verification, and cannot present a
-  #   # client certificate either), and Redis in sentinel mode.
+  #   # Bedrock cannot honour it and logs so at startup: the AWS SDK's
+  #   # HTTP stack cannot disable verification, and cannot present a client
+  #   # certificate either.
   #   # verify: true
   #
   #   # Handshake policy for EVERY TLS connection the gateway opens — the
@@ -679,8 +677,10 @@ upstream:
 downstream:
   # How long an accepted connection may sit idle — response written, no
   # next request started — before the gateway closes it. HTTP/1.1 only.
-  # An in-flight request or SSE stream is never interrupted, however long
-  # it runs; the timer only arms between requests.
+  # This timer only arms between requests, so it never interrupts a request
+  # or an SSE stream in flight, however long that runs. A client that stops
+  # sending or stops reading mid-request is covered by the two stall
+  # timeouts below.
   #
   # 0 (the default) never closes an idle connection and leaves that to
   # the peer. Whatever sits in front pools its own connections, and
@@ -689,9 +689,11 @@ downstream:
   # pool_idle_timeout_secs low. If you set this, keep it ABOVE the pool
   # idle timeout of the node in front.
   #
-  # Independently of this, a newly accepted connection that sends nothing
-  # within 60 seconds (or within this timeout when set and shorter), or does
-  # not complete its TLS handshake within 60 seconds, is closed.
+  # Independently of this, a newly accepted connection that has not sent a
+  # complete first request head (or HTTP/2 preface) within 60 seconds, or
+  # within this timeout when set and shorter, is closed; so is one that does
+  # not complete its TLS handshake within 60 seconds, and an HTTP/2
+  # connection whose client stops answering PINGs.
   idle_timeout_secs: 0
 
   # Interval between SSE heartbeat comments (":\n\n") sent while a
@@ -699,6 +701,25 @@ downstream:
   # treating a model that is slow to its first token as an abandoned
   # connection. 0 disables the heartbeat.
   # sse_keepalive_interval_secs: 15
+
+  # How long an upload may pause. When the gateway is waiting for the rest
+  # of a request body and nothing has arrived for this long, it answers
+  # 408 Request Timeout and closes the connection (on HTTP/2, only that
+  # stream). The time between two arrivals counts, not the whole upload: a
+  # slow upload that keeps moving is never cut. Raise it if clients
+  # legitimately pause in the middle of an upload for more than a minute,
+  # for example because they produce the body as they send it. 0 disables
+  # the timeout.
+  # request_body_stall_timeout_secs: 60
+
+  # How long a client may stop reading. When the gateway holds response
+  # data and the client has taken none of it for this long, the connection
+  # (on HTTP/2, only that stream) is closed. It does not run while there is
+  # nothing to send: a slow model, or the pause between two heartbeats, never
+  # counts, and neither does a client that reads slowly but keeps reading.
+  # Raise it if clients deliberately pause a download or a stream for more
+  # than five minutes. 0 disables the timeout.
+  # write_stall_timeout_secs: 300
 
 # ---------------------------------------------------------------------------
 # Shutdown

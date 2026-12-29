@@ -629,7 +629,12 @@ describe("OTLP output messages keep reasoning, text and tool calls apart", () =>
         description: "Look up the current weather",
         parameters: CHAT_TOOLS[0].function.parameters,
       },
-      { type: "namespace", name: "functions", description: "Tools available to the agent." },
+      {
+        type: "namespace",
+        name: "functions",
+        description: "Tools available to the agent.",
+        tools: [{ type: "custom", name: "exec", description: "Run a shell command." }],
+      },
     ]);
     await expectSinksMatchSpan(requestId, span);
   });

@@ -92,16 +92,22 @@ fn model_list(state: &ProxyState, auth: &AuthenticatedKey) -> Json<ModelList> {
 
     // Collect every model name a caller can request. Wildcard aliases
     // (`provider/*`) are patterns rather than concrete ids, so they're the one
-    // exclusion. Then filter to what the authenticated key may access.
+    // exclusion. Then filter to what the authenticated key may access, which
+    // for a semantic router includes at least one of its routes: without one,
+    // every request naming it is refused.
+    let api_key = auth.key();
     let all_names: Vec<String> = snapshot
         .models
         .entries()
         .into_iter()
         .filter(|e| !e.value.display_name.contains('*'))
+        .filter(|e| {
+            crate::semantic::authorize_routes(&snapshot, &e.value, &e.value.display_name, api_key)
+                .is_ok()
+        })
         .map(|e| e.value.display_name.clone())
         .collect();
 
-    let api_key = auth.key();
     let permitted: Vec<&str> =
         api_key.accessible_models(&snapshot, all_names.iter().map(|s: &String| s.as_str()));
 
