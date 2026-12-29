@@ -592,6 +592,10 @@ async fn moderate_body_inner(
     let mut marks: Vec<SegmentMark> = Vec::with_capacity(collected.len());
     let mut unwritable = Vec::new();
     let mut offered = std::collections::HashSet::new();
+    // Which of `texts` each writable slot is judged as. An echo of a text
+    // already there is judged once and takes that text's rewrite.
+    let mut slots: Vec<usize> = Vec::with_capacity(collected.len());
+    let mut sent: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for s in collected {
         // Nothing is written back, so a text the stream restates (its deltas,
         // then each event repeating them whole) is read once.
@@ -603,6 +607,16 @@ async fn moderate_body_inner(
         }
         match s.role {
             SegmentRole::Rewritable | SegmentRole::Echo => {
+                if writes_back && !dir.is_input() {
+                    if s.role == SegmentRole::Echo {
+                        if let Some(&at) = sent.get(&s.text) {
+                            slots.push(at);
+                            continue;
+                        }
+                    }
+                    sent.entry(s.text.clone()).or_insert(texts.len());
+                }
+                slots.push(texts.len());
                 texts.push(s.text);
                 marks.push(mark(s.role, s.in_latest_turn));
             }
@@ -610,8 +624,8 @@ async fn moderate_body_inner(
         }
     }
     // Everything past here is judged but unwritable, and follows the
-    // writable slots so none of them moves; the apply walk only ever offers
-    // the first `writable` slots back.
+    // writable texts so none of them moves; the apply walk only ever offers
+    // the first `writable` texts back.
     let writable = texts.len();
     for (text, in_turn) in scan_only {
         texts.push(text);
@@ -643,7 +657,7 @@ async fn moderate_body_inner(
     if !outcome.verdict.is_block() {
         if let Some(mut masked) = outcome.masked {
             // Drop the scan-only tail. The applier is positional and the
-            // walk offers only the first `writable` slots, so slots 0..n
+            // walk offers only the writable slots, so slots 0..n
             // land correctly either way — this is not what keeps the signed
             // block unwritten (the walk never offering it is). What it
             // buys: without it `warn_if_misaligned` fires on every request
@@ -651,6 +665,10 @@ async fn moderate_body_inner(
             // happen and training operators to ignore a real one.
             masked.truncate(writable);
             if writes_back {
+                let masked = slots
+                    .iter()
+                    .map_while(|&at| masked.get(at).cloned())
+                    .collect();
                 let applier = SegmentApplier::new(masked);
                 // Marker counts are plumbing (see SEGMENT_APPLY_MARKER) —
                 // discard them; the provider counts below are the real ones.

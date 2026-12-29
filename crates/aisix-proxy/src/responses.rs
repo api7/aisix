@@ -39,6 +39,7 @@ use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::guardrail_stream::{synth_chat_response, EosOutputScan};
+use crate::sse_window::ToolPiece;
 use crate::state::ProxyState;
 use crate::usage_attr::{total_tokens_with_cache, ResolvedPk};
 
@@ -1892,7 +1893,7 @@ async fn responses_to_target(
                 let filled = crate::token_estimate::fill_missing_recorded(
                     est,
                     usage.usage_stats(),
-                    Some(responses_sse_output_text(&buf)),
+                    Some(responses_sse_estimate_text(&buf)),
                     || {
                         crate::token_estimate::RateCommit::new(
                             &state.limiter,
@@ -3429,7 +3430,7 @@ async fn read_response_answer(
         let filled = crate::token_estimate::fill_missing_recorded(
             est,
             u.usage_stats(),
-            Some(responses_output_text(answer)),
+            Some(responses_estimate_text(answer)),
             rate,
             attempt_started,
         )
@@ -3525,7 +3526,7 @@ impl crate::token_estimate::StreamReader for ResponsesStreamReader {
         self.estimate
             .count_ahead(responses_estimate_inputs(
                 self.usage.as_ref(),
-                self.capture.text(),
+                &self.capture.estimate_text(),
                 self.capture.revision,
             ))
             .await;
@@ -3542,7 +3543,7 @@ impl crate::token_estimate::StreamReader for ResponsesStreamReader {
         let mut usage = self.usage.unwrap_or_default();
         let filled = self.estimate.fill(responses_estimate_inputs(
             Some(&usage),
-            self.capture.text(),
+            &self.capture.estimate_text(),
             self.capture.revision,
         ));
         if let Some(filled) = filled.filter(|filled| filled.estimated) {
@@ -3888,15 +3889,15 @@ pub(crate) struct SseTextCapture {
     cap: usize,
     deltas: crate::sse_window::ScanText,
     terminal: Option<String>,
-    /// `deltas` and `terminal` as a guardrail reads them, for
-    /// [`Self::scan_text`].
+    /// Reasoning, which only [`Self::estimate_text`] reads.
+    reasoning: String,
+    /// The same events as a guardrail reads them, for [`Self::scan_text`].
     scan_deltas: crate::sse_window::ScanText,
-    terminal_scan: Option<String>,
     /// What the events that are not deltas carry, each text once in its
     /// role, for [`Self::offer`]; `None` when no monitor will read it.
     event_segments: Option<EventSegments>,
-    /// Bumped each time a terminal snapshot replaces the text [`Self::text`]
-    /// returns, which can leave its length unchanged.
+    /// Bumped each time a terminal snapshot replaces the text
+    /// [`Self::estimate_text`] returns, which can leave its length unchanged.
     revision: u32,
 }
 
@@ -3906,8 +3907,8 @@ impl SseTextCapture {
             cap,
             deltas: crate::sse_window::ScanText::default(),
             terminal: None,
+            reasoning: String::new(),
             scan_deltas: crate::sse_window::ScanText::default(),
-            terminal_scan: None,
             event_segments: None,
             revision: 0,
         }
@@ -3951,16 +3952,24 @@ impl SseTextCapture {
                     let full = responses_output_text(resp);
                     if !full.is_empty() {
                         self.terminal = Some(full);
-                        self.terminal_scan = Some(responses_output_scan_text(resp));
+                        self.revision += 1;
+                    }
+                    let reasoning = responses_reasoning_text(resp);
+                    if !reasoning.is_empty() {
+                        self.reasoning = reasoning;
                         self.revision += 1;
                     }
                 }
+                push_responses_scan_text(&mut self.scan_deltas, json);
+            }
+            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+                if let Some(delta) = json.get("delta").and_then(Value::as_str) {
+                    crate::token_estimate::push_capped(&mut self.reasoning, delta);
+                }
             }
             _ => {
-                let text = responses_stream_event_text(json);
-                if !text.is_empty() && self.deltas.len() < self.cap {
-                    self.deltas
-                        .push(responses_delta_key(json).as_deref(), &text);
+                if self.deltas.len() < self.cap {
+                    push_responses_text(&mut self.deltas, json);
                     push_responses_scan_text(&mut self.scan_deltas, json);
                 }
             }
@@ -3982,9 +3991,15 @@ impl SseTextCapture {
             .unwrap_or_else(|| self.deltas.plain().to_owned())
     }
 
-    /// What [`Self::into_text`] will return, without consuming the capture.
-    fn text(&self) -> &str {
-        self.terminal.as_deref().unwrap_or(self.deltas.plain())
+    /// What the model generated, for the token estimate: the reasoning, then
+    /// what [`Self::into_text`] returns.
+    fn estimate_text(&self) -> Cow<'_, str> {
+        let text = self.terminal.as_deref().unwrap_or(self.deltas.plain());
+        if self.reasoning.is_empty() {
+            text.into()
+        } else {
+            format!("{}\n{text}", self.reasoning).into()
+        }
     }
 
     /// All authoritative output carriers for the end-of-stream monitor.
@@ -3992,14 +4007,7 @@ impl SseTextCapture {
     /// visible standalone `.done`/item/part event even if the terminal
     /// snapshot later disagrees with it.
     fn scan_text(&self) -> String {
-        let mut text = self.scan_deltas.text().into_owned();
-        if let Some(terminal) = &self.terminal_scan {
-            if !text.is_empty() && !terminal.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(terminal);
-        }
-        text
+        self.scan_deltas.text().into_owned()
     }
 }
 
@@ -4086,7 +4094,8 @@ impl<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)> ResponsesUsageGuard<
     /// [`Self::complete`] will count.
     async fn count_ahead(&mut self) {
         if let Some((_, usage, capture)) = &self.slot {
-            let text = capture.as_ref().map_or("", SseTextCapture::text);
+            let text = capture.as_ref().map(SseTextCapture::estimate_text);
+            let text = text.as_deref().unwrap_or_default();
             let revision = capture.as_ref().map_or(0, |c| c.revision);
             self.estimate
                 .count_ahead(responses_estimate_inputs(usage.as_ref(), text, revision))
@@ -4098,7 +4107,8 @@ impl<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)> ResponsesUsageGuard<
     /// [`Self::complete`]; `None` when nothing was estimated.
     async fn counted_ahead(&mut self) -> Option<crate::token_estimate::Filled> {
         let (_, usage, capture) = self.slot.as_ref()?;
-        let text = capture.as_ref().map_or("", SseTextCapture::text);
+        let text = capture.as_ref().map(SseTextCapture::estimate_text);
+        let text = text.as_deref().unwrap_or_default();
         let revision = capture.as_ref().map_or(0, |c| c.revision);
         self.estimate
             .counted_ahead(responses_estimate_inputs(usage.as_ref(), text, revision))
@@ -4115,10 +4125,14 @@ impl<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)> ResponsesUsageGuard<
         let outcome = std::mem::take(&mut self.outcome);
         let mut usage = usage.unwrap_or_default();
         let revision = capture.as_ref().map_or(0, |c| c.revision);
+        let generated = capture.as_ref().map(SseTextCapture::estimate_text);
+        let filled = self.estimate.fill(responses_estimate_inputs(
+            Some(&usage),
+            generated.as_deref().unwrap_or_default(),
+            revision,
+        ));
+        drop(generated);
         let out_text = capture.map(SseTextCapture::into_text).unwrap_or_default();
-        let filled =
-            self.estimate
-                .fill(responses_estimate_inputs(Some(&usage), &out_text, revision));
         if let Some(filled) = filled.filter(|filled| filled.estimated) {
             usage.apply_estimate(&filled);
         }
@@ -4164,7 +4178,7 @@ fn sse_has_terminal_event(raw: &[u8]) -> bool {
 /// window.
 fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
     use crate::json_splice::PathSeg::{Index, Key};
-    use crate::sse_window::{FrameClass, ToolPiece};
+    use crate::sse_window::FrameClass;
     let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
     // The tool call a piece belongs to: its arguments join across deltas,
     // apart from its name and from every other call.
@@ -4264,13 +4278,40 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             message_texts(v.get("item"), &[Key("item".into())], &mut slots);
             FrameClass::summaries(slots)
         }
-        "response.output_item.added" => match v.get("item").and_then(|i| i.get("name")) {
-            Some(Value::String(name)) => FrameClass::Tool(vec![ToolPiece::name(
-                call_key().map(|i| format!("{i}/name")),
-                name.clone(),
-            )]),
-            _ => FrameClass::Other,
-        },
+        "response.output_item.added" => {
+            let item = v.get("item");
+            let name = match item.and_then(|i| i.get("name")) {
+                Some(Value::String(name)) => Some(ToolPiece::name(
+                    call_key().map(|i| format!("{i}/name")),
+                    name.clone(),
+                )),
+                _ => None,
+            };
+            let pieces: Vec<_> = name.into_iter().chain(item.and_then(whole_call)).collect();
+            if pieces.is_empty() {
+                FrameClass::Other
+            } else {
+                FrameClass::Tool(pieces)
+            }
+        }
+        // A call's whole arguments, which its deltas, if any, already
+        // carried.
+        "response.output_item.done" => FrameClass::summaries_and_calls(
+            Vec::new(),
+            v.get("item").and_then(whole_call).into_iter().collect(),
+        ),
+        "response.function_call_arguments.done" => FrameClass::summaries_and_calls(
+            Vec::new(),
+            whole_arguments(v.get("arguments").and_then(Value::as_str))
+                .into_iter()
+                .collect(),
+        ),
+        "response.custom_tool_call_input.done" => FrameClass::summaries_and_calls(
+            Vec::new(),
+            whole_input(v.get("input").and_then(Value::as_str))
+                .into_iter()
+                .collect(),
+        ),
         _ => match v
             .get("response")
             .and_then(|r| r.get("output"))
@@ -4286,11 +4327,33 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
                         message_texts(Some(item), &at, &mut slots);
                     }
                 }
-                FrameClass::summaries(slots)
+                let calls = output.iter().filter_map(whole_call).collect();
+                FrameClass::summaries_and_calls(slots, calls)
             }
             None => FrameClass::Other,
         },
     }
+}
+
+/// The whole arguments (or custom tool input) a tool call item carries.
+fn whole_call(item: &Value) -> Option<ToolPiece> {
+    match item.get("type").and_then(Value::as_str)? {
+        "function_call" | "tool_search_call" => whole_arguments(item_arguments(item).as_deref()),
+        "custom_tool_call" => whole_input(item.get("input").and_then(Value::as_str)),
+        _ => None,
+    }
+}
+
+fn whole_arguments(arguments: Option<&str>) -> Option<ToolPiece> {
+    arguments
+        .filter(|a| !a.is_empty())
+        .map(|a| ToolPiece::arguments(None, a.to_owned()))
+}
+
+fn whole_input(input: Option<&str>) -> Option<ToolPiece> {
+    input
+        .filter(|i| !i.is_empty())
+        .map(|i| ToolPiece::of(None, i.to_owned()))
 }
 
 /// The channel an aggregate's text is scanned on when it repeats no text
@@ -5113,6 +5176,45 @@ pub(crate) fn responses_output_text(resp: &Value) -> String {
     responses_output_text_as(resp, false)
 }
 
+/// The text of a Response object's reasoning items, which are billed as
+/// output but are no part of the answer.
+fn responses_reasoning_text(resp: &Value) -> String {
+    resp.get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+        .flat_map(|item| [item.get("summary"), item.get("content")])
+        .flatten()
+        .map(responses_value_text)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the model generated in a buffered Response object, for the token
+/// estimate.
+fn responses_estimate_text(resp: &Value) -> String {
+    format!(
+        "{}\n{}",
+        responses_reasoning_text(resp),
+        responses_output_text(resp)
+    )
+    .trim_start_matches('\n')
+    .to_owned()
+}
+
+/// [`responses_estimate_text`] of a buffered SSE body.
+fn responses_sse_estimate_text(bytes: &[u8]) -> String {
+    let mut capture = SseTextCapture::new(crate::token_estimate::OUTPUT_ACCUMULATION_CAP);
+    for payload in crate::redact::sse_frame_payloads(bytes) {
+        if let Ok(event) = serde_json::from_str::<Value>(payload.trim()) {
+            capture.observe(&event);
+        }
+    }
+    capture.estimate_text().into_owned()
+}
+
 /// [`responses_output_text`] as a guardrail reads it: a tool call's
 /// `arguments` by `aisix_gateway::tool_calls::arguments_scan_text`.
 pub(crate) fn responses_output_scan_text(resp: &Value) -> String {
@@ -5120,50 +5222,50 @@ pub(crate) fn responses_output_scan_text(resp: &Value) -> String {
 }
 
 fn responses_output_text_as(resp: &Value, scan: bool) -> String {
-    let Some(items) = resp.get("output").and_then(|v| v.as_array()) else {
-        return String::new();
-    };
-    items
-        .iter()
-        .map(|item| responses_output_item_text(item, scan))
+    responses_output_texts(resp)
+        .into_iter()
+        .map(|piece| {
+            if scan && piece.arguments {
+                aisix_gateway::tool_calls::arguments_scan_text(&piece.text).into_owned()
+            } else {
+                piece.text
+            }
+        })
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// The client-visible text on one Responses output item. This is shared by
+/// Each client-visible text of a Response object's output, in order.
+fn responses_output_texts(resp: &Value) -> Vec<ToolPiece> {
+    resp.get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(responses_output_item_texts)
+        .collect()
+}
+
+/// The client-visible texts on one Responses output item. This is shared by
 /// terminal `response.*` snapshots and standalone `response.output_item.*`
 /// stream events so either wire form receives the same output protection.
-/// `scan`: a call's `arguments` as a guardrail reads them.
-fn responses_output_item_text(item: &Value, scan: bool) -> String {
+fn responses_output_item_texts(item: &Value) -> Vec<ToolPiece> {
     if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
-        return String::new();
+        return Vec::new();
     }
-    let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
-    if let Some(content) = item.get("content").and_then(|c| c.as_array()) {
-        parts.extend(
-            content
-                .iter()
-                .filter_map(responses_visible_part_text)
-                .map(Into::into),
-        );
-    }
+    let content = item.get("content").and_then(Value::as_array);
     // Tool-call items carry caller-visible model output under top-level
     // `name`/`arguments` (function_call) or `name`/`input` (custom tool).
-    for key in ["name", "arguments", "input"] {
-        if let Some(s) = item.get(key).and_then(|v| v.as_str()) {
-            parts.push(if scan && key == "arguments" {
-                aisix_gateway::tool_calls::arguments_scan_text(s)
-            } else {
-                s.into()
-            });
-        }
-    }
-    parts
+    let text = |key| item.get(key).and_then(Value::as_str);
+    content
         .into_iter()
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+        .flatten()
+        .filter_map(responses_visible_part_text)
+        .chain(text("name"))
+        .map(|t| ToolPiece::of(None, t.to_owned()))
+        .chain(item_arguments(item).map(|a| ToolPiece::arguments(None, a.into_owned())))
+        .chain(text("input").map(|t| ToolPiece::of(None, t.to_owned())))
+        .collect()
 }
 
 /// One client-visible Responses message part. A refusal has its own field,
@@ -5176,64 +5278,37 @@ fn responses_visible_part_text(part: &Value) -> Option<&str> {
     }
 }
 
-/// Client-visible text from one official Responses streaming event. A
-/// standalone aggregate is authoritative: providers may omit deltas and end
-/// after this frame, so it cannot rely on a later terminal snapshot for
-/// output enforcement.
-fn responses_stream_event_text(event: &Value) -> String {
-    responses_stream_event_text_as(event, false)
-}
-
-/// [`responses_stream_event_text`] as a guardrail reads it: a tool call's
-/// `arguments` by `aisix_gateway::tool_calls::arguments_scan_text`.
-fn responses_stream_event_scan_text(event: &Value) -> String {
-    responses_stream_event_text_as(event, true)
-}
-
-fn responses_stream_event_text_as(event: &Value, scan: bool) -> String {
-    let fields = |fields: &[&str]| {
-        fields
-            .iter()
-            .filter_map(|field| {
-                let text = event.get(*field).and_then(Value::as_str)?;
-                Some(if scan && *field == "arguments" {
-                    aisix_gateway::tool_calls::arguments_scan_text(text)
-                } else {
-                    text.into()
-                })
-            })
-            .filter(|text| !text.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+/// The client-visible texts of one official Responses streaming event that
+/// is not a delta. A standalone aggregate is authoritative: providers may
+/// omit deltas and end after this frame, so it cannot rely on a later
+/// terminal snapshot for output enforcement.
+fn responses_whole_texts(event: &Value) -> Vec<ToolPiece> {
+    let field = |key| event.get(key).and_then(Value::as_str);
+    let text = |key| field(key).map(|t| ToolPiece::of(None, t.to_owned()));
+    let pieces = |pieces: Vec<Option<ToolPiece>>| pieces.into_iter().flatten().collect();
     match event.get("type").and_then(Value::as_str) {
-        Some(
-            "response.output_text.delta"
-            | "response.refusal.delta"
-            | "response.function_call_arguments.delta"
-            | "response.mcp_call_arguments.delta"
-            | "response.custom_tool_call_input.delta",
-        ) => fields(&["delta"]),
-        Some("response.output_text.done") => fields(&["text"]),
-        Some("response.refusal.done") => fields(&["refusal"]),
+        Some("response.output_text.done") => pieces(vec![text("text")]),
+        Some("response.refusal.done") => pieces(vec![text("refusal")]),
         Some("response.function_call_arguments.done" | "response.mcp_call_arguments.done") => {
-            fields(&["name", "arguments"])
+            pieces(vec![
+                text("name"),
+                field("arguments").map(|a| ToolPiece::arguments(None, a.to_owned())),
+            ])
         }
-        Some("response.custom_tool_call_input.done") => fields(&["name", "input"]),
-        Some("response.content_part.added" | "response.content_part.done") => event
+        Some("response.custom_tool_call_input.done") => pieces(vec![text("name"), text("input")]),
+        Some("response.content_part.added" | "response.content_part.done") => pieces(vec![event
             .get("part")
             .and_then(responses_visible_part_text)
-            .unwrap_or_default()
-            .to_owned(),
+            .map(|t| ToolPiece::of(None, t.to_owned()))]),
         Some("response.output_item.added" | "response.output_item.done") => event
             .get("item")
-            .map(|item| responses_output_item_text(item, scan))
+            .map(responses_output_item_texts)
             .unwrap_or_default(),
         Some("response.completed" | "response.incomplete" | "response.failed") => event
             .get("response")
-            .map(|resp| responses_output_text_as(resp, scan))
+            .map(responses_output_texts)
             .unwrap_or_default(),
-        _ => String::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -5304,10 +5379,10 @@ fn responses_sse_output_text(bytes: &[u8]) -> String {
 }
 
 /// The text the buffered output guardrail evaluates. Unlike content capture
-/// and token estimation, it deliberately retains every authoritative stream
-/// carrier: a clean delta followed by a malicious `.done`, item, part, or
-/// terminal snapshot must still block rather than being hidden by terminal
-/// precedence.
+/// and token estimation, it reads every authoritative stream carrier: a clean
+/// delta followed by a different `.done`, item, part, or terminal snapshot
+/// must still block rather than being hidden by terminal precedence. A text
+/// repeated exactly is read once.
 fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
     let mut text = crate::sse_window::ScanText::default();
     for payload in crate::redact::sse_frame_payloads(bytes) {
@@ -5325,18 +5400,45 @@ fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
 
 /// Add what a guardrail reads of one Responses stream event to `text`: a
 /// call's argument deltas join per call and are read whole
-/// ([`ScanText::push_arguments`](crate::sse_window::ScanText::push_arguments)).
+/// ([`ScanText::push_arguments`](crate::sse_window::ScanText::push_arguments)),
+/// and an event that is not a delta adds each text the stream has not
+/// carried yet.
 fn push_responses_scan_text(text: &mut crate::sse_window::ScanText, event: &Value) {
-    let key = responses_delta_key(event);
+    let Some(key) = responses_delta_key(event) else {
+        for piece in responses_whole_texts(event) {
+            if !text.carries(&piece) {
+                piece.push_to(text);
+            }
+        }
+        return;
+    };
+    let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
     if matches!(
         event.get("type").and_then(Value::as_str),
         Some("response.function_call_arguments.delta" | "response.mcp_call_arguments.delta")
     ) {
-        let delta = event.get("delta").and_then(Value::as_str).unwrap_or("");
-        text.push_arguments(key.as_deref(), delta);
+        text.push_arguments(Some(&key), delta);
     } else {
-        text.push(key.as_deref(), &responses_stream_event_scan_text(event));
+        text.push(Some(&key), delta);
     }
+}
+
+/// [`push_responses_scan_text`] with a call's arguments as the client reads
+/// them, for the content capture and the token estimate.
+fn push_responses_text(text: &mut crate::sse_window::ScanText, event: &Value) {
+    let Some(key) = responses_delta_key(event) else {
+        for piece in responses_whole_texts(event) {
+            let piece = ToolPiece::of(None, piece.text);
+            if !text.carries(&piece) {
+                piece.push_to(text);
+            }
+        }
+        return;
+    };
+    text.push(
+        Some(&key),
+        event.get("delta").and_then(Value::as_str).unwrap_or(""),
+    );
 }
 
 /// The text a Responses `*.delta` event is a piece of: its item's part.
@@ -8935,6 +9037,8 @@ data: [DONE]\n\n";
             assert!(text.contains("SPLITVALUE"), "{text:?}");
             assert!(!text.contains("do_foobar_x"), "{text:?}");
             assert!(!text.contains("bar_xsay"), "{text:?}");
+            // The `.done` repeats the deltas, and is read once.
+            assert_eq!(text.matches("SPLITVALUE").count(), 1, "{text:?}");
         }
     }
 
@@ -8956,7 +9060,7 @@ data: [DONE]\n\n";
     }
 
     #[test]
-    fn responses_stream_event_text_reads_every_authoritative_output_carrier() {
+    fn stream_text_reads_every_authoritative_output_carrier() {
         let cases = [
             (
                 serde_json::json!({"type":"response.output_text.done","text":"OUTPUT_DONE"}),
@@ -8992,10 +9096,11 @@ data: [DONE]\n\n";
             ),
         ];
         for (event, expected) in cases {
-            assert!(
-                super::responses_stream_event_text(&event).contains(expected),
-                "{event}",
-            );
+            for push in [super::push_responses_text, super::push_responses_scan_text] {
+                let mut text = crate::sse_window::ScanText::default();
+                push(&mut text, &event);
+                assert!(text.text().contains(expected), "{event}");
+            }
         }
     }
 
