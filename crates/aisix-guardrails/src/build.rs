@@ -4279,7 +4279,7 @@ mod tests {
         ) -> Result<crate::Embedded, crate::EmbedError> {
             Ok(crate::Embedded {
                 model: "stub-embedder".to_owned(),
-                vectors: texts.iter().map(|_| vec![1.0, 0.0]).collect(),
+                vectors: texts.iter().map(|_| Ok(vec![1.0, 0.0])).collect(),
             })
         }
     }

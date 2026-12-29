@@ -1107,10 +1107,11 @@ async fn host_embed(
     // The script names the model by alias — `aisix.embed(name, texts)` is
     // the whole surface — so there is no id spelling to pass here.
     let started = Instant::now();
-    match embedder.embed(&model, None, &texts, false, budget).await {
-        Ok(embedded) => serde_json::to_string(&EmbedResult {
+    let embedded = embedder.embed(&model, None, &texts, false, budget).await;
+    match embedded.and_then(|e| e.vectors.into_iter().collect::<Result<Vec<_>, _>>()) {
+        Ok(vectors) => serde_json::to_string(&EmbedResult {
             error: None,
-            vectors: embedded.vectors,
+            vectors,
         })
         .unwrap_or_else(|e| embed_error(e.to_string())),
         Err(EmbedError {
@@ -2205,9 +2206,9 @@ mod tests {
                     .iter()
                     .map(|t| {
                         if t.contains("jailbreak") {
-                            vec![1.0, 0.0]
+                            Ok(vec![1.0, 0.0])
                         } else {
-                            vec![0.0, 1.0]
+                            Ok(vec![0.0, 1.0])
                         }
                     })
                     .collect();

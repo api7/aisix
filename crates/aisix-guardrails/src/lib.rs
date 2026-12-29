@@ -323,6 +323,8 @@ pub enum EmbedFailure {
     /// The embedding call reached the provider and failed there, or
     /// answered with an unusable vector.
     Upstream,
+    /// The provider refuses this text, sent on its own, for its length.
+    TooLarge,
 }
 
 /// A failed guardrail embedding call: the bounded [`EmbedFailure`] plus,
@@ -363,6 +365,7 @@ impl EmbedFailure {
             EmbedFailure::Unresolved => "semantic_embed_unresolved",
             EmbedFailure::Timeout => "semantic_embed_timeout",
             EmbedFailure::Upstream => "semantic_embed_upstream",
+            EmbedFailure::TooLarge => "semantic_input_too_large",
         }
     }
 }
@@ -380,7 +383,13 @@ impl EmbedFailure {
 #[async_trait]
 pub trait GuardrailEmbedder: Send + Sync + 'static {
     /// Embed `texts` with the `embedding`-kind Model the row names,
-    /// returning one vector per input, in input order.
+    /// returning one answer per input, in input order.
+    ///
+    /// A batch the provider refuses is sent again in smaller ones, so an
+    /// answer is an error only when its own text failed, or a call for
+    /// another reason than size, after which no further call is made. `Err`
+    /// for the whole is a model that does not resolve. `timeout` applies per
+    /// call.
     ///
     /// The model is named by alias, by resource id, or by both. `model_id`
     /// decides whenever it is `Some` and `model_alias` is then ignored, so
@@ -416,8 +425,8 @@ pub struct Embedded {
     /// reference it is ignored, may be stale after a rename, and may be
     /// absent entirely.
     pub model: String,
-    /// One vector per input, in input order.
-    pub vectors: Vec<Vec<f32>>,
+    /// One answer per input, in input order.
+    pub vectors: Vec<Result<Vec<f32>, EmbedError>>,
 }
 
 /// The process-wide guardrail embedder, passed to the chain builders.
@@ -484,6 +493,7 @@ pub use rewrite::{align_rewrite, align_tokens, RewriteSpan};
 pub use semantic::SemanticGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use text_moderation::TextModerationGuardrail;
+pub use too_large::says_input_too_long;
 
 /// The HTTP client a guardrail calls its service with. Same connection-layer
 /// settings as every provider call: a bound connect phase, TCP keepalive on,

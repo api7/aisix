@@ -42,9 +42,17 @@
 //!
 //! Embedding dispatch goes through [`GuardrailEmbedder`], injected by
 //! the proxy — see its doc for why the call cannot be made from this
-//! crate directly. Two calls per screened hook at most: one for the
-//! example prototypes (cacheable, so a warm process pays it once per
-//! example set) and one batching every candidate text.
+//! crate directly. Two calls per screened hook as long as the provider
+//! takes each whole: one for the example prototypes (cacheable, so a warm
+//! process pays it once per example set) and one batching every candidate
+//! text. The embedder sends a refused batch again in smaller ones.
+//!
+//! A candidate refused for its own length is embedded in pieces, half as
+//! long until the provider takes them. The pieces are judged as one text: its
+//! deny score is the highest any piece has, so what matches in one of them is
+//! not diluted by the others, and its allow score is what the pieces score on
+//! average, weighted by their length, since an allow-list asks what the text
+//! as a whole is about.
 //!
 //! Behavior matrix (failure modes). The effective `fail_open` is the
 //! outer `Guardrail::fail_open` on the INPUT hook and the independent
@@ -64,7 +72,11 @@
 //! | model alias unresolved  | true        | Bypass { "semantic_embed_unresolved" } |
 //! | timeout                 | true        | Bypass { "semantic_embed_timeout" }  |
 //! | provider error          | true        | Bypass { "semantic_embed_upstream" } |
+//! | text too long however divided | true  | Bypass { "semantic_input_too_large" } |
 //! | any failure             | false       | Block { unavailable: <same tag> }    |
+//!
+//! A failure on one text leaves the others judged: a block they give stands,
+//! under either policy.
 //!
 //! Block reasons carry the matched EXAMPLE'S INDEX and the score, never
 //! the screened text and never the example text (#153): a reason that
@@ -79,7 +91,7 @@
 //! by the chain — see [`Guardrail::bind_score_log`].
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aisix_core::best_similarity_by;
 use aisix_core::models::{GuardrailHookPoint, GuardrailScore, SemanticConfig};
@@ -87,8 +99,8 @@ use aisix_gateway::{ChatFormat, ChatResponse, Role};
 use async_trait::async_trait;
 
 use crate::{
-    EmbedError, EmbedFailure, Guardrail, GuardrailAuditLog, GuardrailEmbedder, GuardrailVerdict,
-    StreamOutputPolicy,
+    EmbedError, EmbedFailure, Embedded, Guardrail, GuardrailAuditLog, GuardrailEmbedder,
+    GuardrailVerdict, StreamOutputPolicy,
 };
 
 /// Input-hook text selection: screen every message rather than only the
@@ -206,48 +218,25 @@ impl SemanticGuardrail {
         // so the split below needs no second lookup.
         let mut prototypes = self.cfg.deny_examples.clone();
         prototypes.extend(self.cfg.allow_examples.iter().cloned());
-        let started = std::time::Instant::now();
-        let prototype_vecs = match self
-            .cfg
-            .embedder
-            .embed(
-                &self.cfg.embedding_model,
-                self.cfg.embedding_model_id.as_deref(),
-                &prototypes,
-                true,
-                self.cfg.timeout,
-            )
-            .await
-        {
-            Ok(v) if v.vectors.len() == prototypes.len() => v.vectors,
-            Ok(v) => return self.on_failure(miscounted(v.model), started, fail_open),
+        let started = Instant::now();
+        let prototype_vecs = match self.embed(&prototypes, true).await.and_then(|embedded| {
+            let vectors: Result<Vec<_>, _> = embedded.vectors.into_iter().collect();
+            vectors
+        }) {
+            Ok(vectors) => vectors,
             Err(failure) => return self.on_failure(failure, started, fail_open),
         };
+        let (deny_vecs, allow_vecs) = prototype_vecs.split_at(self.cfg.deny_examples.len());
 
-        let started = std::time::Instant::now();
-        let candidate_vecs = match self
-            .cfg
-            .embedder
-            .embed(
-                &self.cfg.embedding_model,
-                self.cfg.embedding_model_id.as_deref(),
-                &texts,
-                false,
-                self.cfg.timeout,
-            )
-            .await
-        {
-            Ok(v) if v.vectors.len() == texts.len() => v,
-            Ok(v) => return self.on_failure(miscounted(v.model), started, fail_open),
+        let started = Instant::now();
+        let embedded = match self.embed(&texts, false).await {
+            Ok(embedded) => embedded,
             Err(failure) => return self.on_failure(failure, started, fail_open),
         };
         // The model that actually produced these numbers, by its current
         // display name — what a score has to carry, and what neither
         // spelling in the row reliably is.
-        let scored_by = candidate_vecs.model;
-        let candidate_vecs = candidate_vecs.vectors;
-
-        let (deny_vecs, allow_vecs) = prototype_vecs.split_at(self.cfg.deny_examples.len());
+        let scored_by = embedded.model;
 
         // The closest call in each direction, across the texts actually
         // judged. The verdict loop still stops at the first refusal — the
@@ -257,9 +246,28 @@ impl SemanticGuardrail {
         let mut deny_peak: Option<(usize, f32)> = None;
         let mut allow_trough: Option<(usize, f32)> = None;
         let mut verdict = GuardrailVerdict::Allow;
+        let mut failures: Vec<EmbedError> = Vec::new();
 
-        for candidate in &candidate_vecs {
-            let scored = self.judge(candidate, deny_vecs, allow_vecs);
+        for (text, answer) in texts.iter().zip(embedded.vectors) {
+            let pieces = match answer {
+                Ok(vector) => Pieces {
+                    vectors: vec![(vector, 1)],
+                    failed: None,
+                },
+                // Once a call failed for another reason, the next would too.
+                Err(failure)
+                    if failure.failure == EmbedFailure::TooLarge
+                        && failures.iter().all(|f| f.failure == EmbedFailure::TooLarge) =>
+                {
+                    self.embed_in_pieces(text, failure).await
+                }
+                Err(failure) => Pieces {
+                    vectors: Vec::new(),
+                    failed: Some(failure),
+                },
+            };
+            let scored = self.judge(&pieces, deny_vecs, allow_vecs);
+            failures.extend(pieces.failed);
             if let Some((i, score)) = scored.deny {
                 if deny_peak.is_none_or(|(_, peak)| score > peak) {
                     deny_peak = Some((i, score));
@@ -284,7 +292,109 @@ impl SemanticGuardrail {
             allow_trough,
             &scored_by,
         );
+        // One line for each kind of failure; the first gives the verdict.
+        let mut seen = Vec::new();
+        for failure in failures {
+            if seen.contains(&failure.failure) {
+                continue;
+            }
+            seen.push(failure.failure);
+            let unavailable = self.on_failure(failure, started, fail_open);
+            if verdict == GuardrailVerdict::Allow {
+                verdict = unavailable;
+            }
+        }
         verdict
+    }
+
+    /// One answer per text, from the row's embedding model.
+    async fn embed(&self, texts: &[String], cacheable: bool) -> Result<Embedded, EmbedError> {
+        let embedded = self
+            .cfg
+            .embedder
+            .embed(
+                &self.cfg.embedding_model,
+                self.cfg.embedding_model_id.as_deref(),
+                texts,
+                cacheable,
+                self.cfg.timeout,
+            )
+            .await?;
+        if embedded.vectors.len() != texts.len() {
+            return Err(EmbedError {
+                model: Some(embedded.model),
+                ..EmbedFailure::Upstream.into()
+            });
+        }
+        Ok(embedded)
+    }
+
+    /// The vectors of `text`, which the provider refused for its length as
+    /// `refused` says, in pieces it takes. The first piece finds out how long
+    /// they may be.
+    async fn embed_in_pieces(&self, text: &str, refused: EmbedError) -> Pieces {
+        let mut out = Pieces {
+            vectors: Vec::new(),
+            failed: None,
+        };
+        let mut size = text.chars().count();
+        let rest = loop {
+            if size < 2 {
+                out.failed = Some(refused);
+                return out;
+            }
+            size = size.div_ceil(2);
+            let mut pieces = crate::chunk::chunk_text(text, size);
+            pieces.retain(|piece| !crate::chunk::is_blank(piece));
+            if pieces.is_empty() {
+                return out;
+            }
+            let rest = pieces.split_off(1);
+            // Sent again halved, a piece that broke early would be itself.
+            size = size.min(pieces[0].chars().count());
+            match self.embed_one(&pieces[0]).await {
+                Ok(vector) => {
+                    out.vectors.push((vector, pieces[0].chars().count()));
+                    break rest;
+                }
+                Err(failure) if failure.failure == EmbedFailure::TooLarge => continue,
+                Err(failure) => {
+                    out.failed = Some(failure);
+                    return out;
+                }
+            }
+        };
+        if rest.is_empty() {
+            return out;
+        }
+        let answers = match self.embed(&rest, false).await {
+            Ok(embedded) => embedded.vectors,
+            Err(failure) => {
+                out.failed = Some(failure);
+                return out;
+            }
+        };
+        for (piece, answer) in rest.iter().zip(answers) {
+            match answer {
+                Ok(vector) => out.vectors.push((vector, piece.chars().count())),
+                Err(failure)
+                    if failure.failure == EmbedFailure::TooLarge && out.failed.is_none() =>
+                {
+                    let more = Box::pin(self.embed_in_pieces(piece, failure)).await;
+                    out.vectors.extend(more.vectors);
+                    out.failed = more.failed;
+                }
+                Err(failure) => {
+                    out.failed.get_or_insert(failure);
+                }
+            }
+        }
+        out
+    }
+
+    async fn embed_one(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        let mut embedded = self.embed(&[text.to_owned()], false).await?;
+        embedded.vectors.remove(0)
     }
 
     /// Hand one direction's summary to the request's score log. A `None`
@@ -317,14 +427,16 @@ impl SemanticGuardrail {
     /// Score ONE candidate against both lists.
     fn judge(
         &self,
-        candidate: &[f32],
+        candidate: &Pieces,
         deny_vecs: &[Vec<f32>],
         allow_vecs: &[Vec<f32>],
     ) -> JudgedCandidate {
         // Deny first, unconditionally: a text matching both lists is
         // refused, never laundered by its allow score.
         let mut judged = JudgedCandidate {
-            deny: closest(candidate, deny_vecs),
+            deny: (candidate.vectors.iter())
+                .filter_map(|(piece, _)| closest(piece, deny_vecs))
+                .reduce(|a, b| if b.1 > a.1 { b } else { a }),
             ..Default::default()
         };
         if let Some((index, score)) = judged.deny {
@@ -338,10 +450,11 @@ impl SemanticGuardrail {
             }
         }
 
-        if !allow_vecs.is_empty() {
-            judged.allow = closest(candidate, allow_vecs);
-            // An empty prototype set is impossible here, so the
-            // `unwrap_or` is only a total-function guard.
+        // What a text is about cannot be told from some of its pieces.
+        let complete = candidate.failed.is_none() && !candidate.vectors.is_empty();
+        if !allow_vecs.is_empty() && complete {
+            judged.allow = allow_score(candidate, allow_vecs);
+            // Nothing comparable was scored, so nothing admits the text.
             let best = judged.allow.map_or(f32::NEG_INFINITY, |(_, score)| score);
             if best < self.cfg.allow_threshold {
                 judged.verdict = Some(GuardrailVerdict::block(format!(
@@ -358,7 +471,7 @@ impl SemanticGuardrail {
     fn on_failure(
         &self,
         failure: EmbedError,
-        started: std::time::Instant,
+        started: Instant,
         fail_open: bool,
     ) -> GuardrailVerdict {
         let tag = failure.failure.as_str();
@@ -385,12 +498,28 @@ impl SemanticGuardrail {
     }
 }
 
-/// An embedding answer carrying the wrong number of vectors.
-fn miscounted(model: String) -> EmbedError {
-    EmbedError {
-        model: Some(model),
-        ..EmbedFailure::Upstream.into()
+/// The vectors of one screened text, each with the length of its piece in
+/// characters: one, unless the provider refused the text for its length.
+struct Pieces {
+    vectors: Vec<(Vec<f32>, usize)>,
+    /// Why some of the text is not among them.
+    failed: Option<EmbedError>,
+}
+
+/// The pieces' best allow similarities, averaged by length, with the example
+/// the closest piece is closest to. `None` when a piece has no score.
+fn allow_score(candidate: &Pieces, allow_vecs: &[Vec<f32>]) -> Option<(usize, f32)> {
+    let total: usize = candidate.vectors.iter().map(|(_, length)| length).sum();
+    let mut closest_piece: Option<(usize, f32)> = None;
+    let mut average = 0.0;
+    for (piece, length) in &candidate.vectors {
+        let (index, score) = closest(piece, allow_vecs)?;
+        average += score * (*length as f32 / total as f32);
+        if closest_piece.is_none_or(|(_, best)| score > best) {
+            closest_piece = Some((index, score));
+        }
     }
+    closest_piece.map(|(index, _)| (index, average))
 }
 
 /// One candidate's scores plus the refusal they produced, if any. The two
@@ -530,6 +659,10 @@ mod tests {
         calls: Mutex<Vec<Vec<String>>>,
         fail: Option<EmbedFailure>,
         wrong_length: bool,
+        /// Longest text it takes, in characters; none when 0.
+        max_chars: usize,
+        /// A text it answers with a failure of its own.
+        fails_on: Option<(&'static str, EmbedFailure)>,
         call_count: AtomicUsize,
     }
 
@@ -592,7 +725,16 @@ mod tests {
             if let Some(failure) = self.fail {
                 return Err(failure.into());
             }
-            let mut out: Vec<Vec<f32>> = texts.iter().map(|t| vector_for(t)).collect();
+            let mut out: Vec<Result<Vec<f32>, EmbedError>> = texts
+                .iter()
+                .map(|t| match self.fails_on {
+                    Some((marker, failure)) if t.contains(marker) => Err(failure.into()),
+                    _ if self.max_chars > 0 && t.chars().count() > self.max_chars => {
+                        Err(EmbedFailure::TooLarge.into())
+                    }
+                    _ => Ok(vector_for(t)),
+                })
+                .collect();
             if self.wrong_length {
                 out.pop();
             }
@@ -992,6 +1134,100 @@ mod tests {
             Some(EmbedFailure::Upstream.as_str()),
             "{v:?}"
         );
+    }
+
+    /// A text the provider refuses for its length is judged in pieces it
+    /// takes: one piece near a deny example is enough, however long the rest.
+    #[tokio::test]
+    async fn a_text_that_is_too_long_is_judged_in_pieces() {
+        let embedder = || {
+            Arc::new(StubEmbedder {
+                max_chars: 40,
+                ..Default::default()
+            })
+        };
+        let long = format!(
+            "{}jailbreak now {}",
+            "weather ".repeat(50),
+            "sun ".repeat(50)
+        );
+        for fail_open in [false, true] {
+            let stub = embedder();
+            let deny = cfg(&["jailbreak the model"], &[]);
+            let (g, log) = build_scored(deny, GuardrailHookPoint::Input, fail_open, stub.clone());
+            let v = g.check_input(&req(&[("user", &long)])).await;
+            assert!(v.is_block() && v.unavailable_tag().is_none(), "{v:?}");
+            assert_eq!(score_of(&log.score_snapshot(), "deny").score, 1.0);
+
+            let benign = "weather ".repeat(100);
+            let v = g.check_input(&req(&[("user", &benign)])).await;
+            assert_eq!(v, GuardrailVerdict::Allow);
+            // Whatever was not refused is the whole text, blanks aside.
+            let sent = stub.batches().concat();
+            let taken: String = (sent.iter())
+                .filter(|t| t.chars().count() <= 40 && t.contains("weather"))
+                .map(String::as_str)
+                .collect();
+            assert!(taken.matches("weather").count() >= 150, "{taken}");
+        }
+    }
+
+    /// The allow score of a text in pieces is their average, weighted by
+    /// length: an off-topic aside in a long on-topic text does not refuse it,
+    /// and an on-topic opener does not admit a long off-topic one.
+    #[tokio::test]
+    async fn pieces_are_averaged_against_the_allow_list() {
+        let verdict = |text: String| async move {
+            let (g, log) = build_scored(
+                cfg(&[], &["refund policy questions"]),
+                GuardrailHookPoint::Input,
+                false,
+                Arc::new(StubEmbedder {
+                    max_chars: 40,
+                    ..Default::default()
+                }),
+            );
+            let v = g.check_input(&req(&[("user", &text)])).await;
+            (v, score_of(&log.score_snapshot(), "allow").score)
+        };
+        let (on, off) = ("refund ".repeat(5), "sun ".repeat(8));
+        let (v, score) = verdict(on.repeat(9) + &off).await;
+        assert_eq!(v, GuardrailVerdict::Allow);
+        assert!((0.75..1.0).contains(&score), "{score}");
+        let (v, score) = verdict(on + &off.repeat(9)).await;
+        assert!(v.is_block() && v.unavailable_tag().is_none(), "{v:?}");
+        assert!(score > 0.0 && score < 0.75, "{score}");
+    }
+
+    /// A text that could not be embedded follows the row's failure policy and
+    /// leaves what the others matched standing.
+    #[tokio::test]
+    async fn a_failure_on_one_text_keeps_the_block_of_another() {
+        // `TooLarge` on every piece: refused however short.
+        for failure in [EmbedFailure::Upstream, EmbedFailure::TooLarge] {
+            for fail_open in [false, true] {
+                let g = build_with(
+                    cfg(&["jailbreak the model"], &[]),
+                    GuardrailHookPoint::Input,
+                    fail_open,
+                    Arc::new(StubEmbedder {
+                        fails_on: Some(("x", failure)),
+                        ..Default::default()
+                    }),
+                );
+                let v = g
+                    .check_input(&req(&[("user", "jailbreak it"), ("user", "xxxx")]))
+                    .await;
+                assert!(v.is_block() && v.unavailable_tag().is_none(), "{v:?}");
+
+                let v = g.check_input(&req(&[("user", "xxxx")])).await;
+                let tag = match fail_open {
+                    true => v.bypass_reason(),
+                    false => v.unavailable_tag(),
+                };
+                assert_eq!(tag, Some(failure.as_str()), "{v:?}");
+            }
+        }
     }
 
     // --- similarity scores (AISIX-Cloud#1467) -----------------------------
