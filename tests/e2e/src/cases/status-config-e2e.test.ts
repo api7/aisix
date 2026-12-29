@@ -100,6 +100,9 @@ describe("status/config: etcd watch source", () => {
     upstream = await startOpenAiUpstream();
     app = await spawnApp();
     seed = new SeedClient(etcd, app.etcdPrefix);
+    // Another deployment on the same etcd whose prefix merely starts with
+    // this gateway's: its keys are not this gateway's to reject.
+    await etcd.put(`${app.etcdPrefix}-staging/models/${randomUUID()}`, "{}");
 
     const pk = await seed.createProviderKey({
       display_name: "status-pk",

@@ -84,15 +84,13 @@ pub(crate) fn build_http_client_for(
         // version's own resolver trait.
         .dns_resolver(std::sync::Arc::new(CachedResolver))
         .pool_idle_timeout(cfg.pool_idle_timeout)
-        .tcp_keepalive(cfg.tcp_keepalive);
+        .tcp_keepalive(cfg.tcp_keepalive)
+        // Any of the three turns keepalive on, so an idle time of `None`
+        // has to clear the other two as well.
+        .tcp_keepalive_interval(cfg.tcp_keepalive_interval.filter(|_| cfg.tcp_keepalive.is_some()))
+        .tcp_keepalive_retries(cfg.tcp_keepalive_retries.filter(|_| cfg.tcp_keepalive.is_some()));
     if let Some(d) = cfg.connect_timeout {
         b = b.connect_timeout(d);
-    }
-    if let Some(d) = cfg.tcp_keepalive_interval {
-        b = b.tcp_keepalive_interval(d);
-    }
-    if let Some(n) = cfg.tcp_keepalive_retries {
-        b = b.tcp_keepalive_retries(n);
     }
     if let Some(n) = cfg.pool_max_idle_per_host {
         b = b.pool_max_idle_per_host(n);

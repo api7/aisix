@@ -56,16 +56,9 @@ struct Inner {
     /// Hands out [`WriteTicket`]s in the order snapshots are captured.
     next_ticket: AtomicU64,
     /// Serialise concurrent writes so the tmp-file rename dance can't
-    /// race with itself, and carry the ticket of the last committed write
-    /// so they also commit in capture order. Reads are unguarded — they
-    /// go through OS caches and the rename is atomic.
-    ///
-    /// Applies spawn independent tasks, so a later capture may acquire
-    /// the lock first. Never let a late earlier capture replace it — not
-    /// even at the same revision: a delete flushes at the current
-    /// revision floor, so two captures can share a revision and differ
-    /// in content. Zero until the first write; tickets start at one.
-    write_lock: Mutex<u64>,
+    /// race with itself. Reads are unguarded — they go through OS caches
+    /// and the rename is atomic.
+    write_lock: Mutex<()>,
 }
 
 /// The position of one captured snapshot in apply order. Taken where the
@@ -126,7 +119,7 @@ impl SnapshotCache {
             inner: Arc::new(Inner {
                 path: Some(path.into()),
                 next_ticket: AtomicU64::new(0),
-                write_lock: Mutex::new(0),
+                write_lock: Mutex::new(()),
             }),
         }
     }
@@ -139,7 +132,7 @@ impl SnapshotCache {
             inner: Arc::new(Inner {
                 path: None,
                 next_ticket: AtomicU64::new(0),
-                write_lock: Mutex::new(0),
+                write_lock: Mutex::new(()),
             }),
         }
     }
@@ -248,19 +241,16 @@ impl SnapshotCache {
         let Some(path) = self.inner.path.as_ref() else {
             return;
         };
-        let mut committed = self.inner.write_lock.lock().await;
-        // A write that lost the serialisation race to a LATER capture has
-        // nothing to add: committing it would roll the cache back to a
-        // snapshot the gateway has already moved past, and the next
-        // restart would then serve it.
-        if ticket.0 <= *committed {
+        let _writing = self.inner.write_lock.lock().await;
+        // Only the newest capture is worth writing. An older one would roll
+        // the cache back when it runs late, and on a disk slower than the
+        // applies it would keep a growing queue of them writing.
+        if ticket.0 < self.inner.next_ticket.load(Ordering::Relaxed) {
             return;
         }
         if let Err(e) = atomic_write(path, entries, revision, stale).await {
             tracing::warn!(error = %e, path = %path.display(), "snapshot cache write failed");
-            return;
         }
-        *committed = ticket.0;
     }
 }
 
@@ -299,8 +289,23 @@ async fn atomic_write(
         }
     }
     let tmp = path.with_extension("tmp");
+    let written = write_and_rename(&tmp, path, entries, revision, stale).await;
+    if written.is_err() {
+        // A write that ran out of space would otherwise keep holding it.
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    written
+}
+
+async fn write_and_rename(
+    tmp: &Path,
+    path: &Path,
+    entries: &[Arc<[u8]>],
+    revision: i64,
+    stale: &[Arc<[u8]>],
+) -> std::io::Result<()> {
     {
-        let mut writer = BufWriter::with_capacity(64 * 1024, tokio::fs::File::create(&tmp).await?);
+        let mut writer = BufWriter::with_capacity(64 * 1024, create_owner_only(tmp).await?);
         writer
             .write_all(
                 format!(r#"{{"version":{FORMAT_VERSION},"revision":{revision},"entries":["#)
@@ -314,7 +319,28 @@ async fn atomic_write(
         writer.flush().await?;
         writer.get_ref().sync_all().await?;
     }
-    tokio::fs::rename(&tmp, path).await
+    tokio::fs::rename(tmp, path).await
+}
+
+/// The cache holds upstream credentials, so its file is the owner's alone.
+async fn create_owner_only(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path).await?;
+    // A file left behind by an interrupted write keeps the mode it had.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+        {
+            tracing::warn!(error = %e, path = %path.display(), "cannot restrict the snapshot cache to its owner");
+        }
+    }
+    Ok(file)
 }
 
 async fn write_records(
@@ -357,6 +383,46 @@ mod tests {
         assert_eq!(cached.revision, 42);
         assert_eq!(cached.entries, entries);
         assert!(cached.stale.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_write_with_a_newer_one_waiting_is_left_to_it() {
+        let dir = tempdir().unwrap();
+        let cache = SnapshotCache::new(dir.path().join("snap.json"));
+        let older = cache.ticket();
+        let newer = cache.ticket();
+        cache.store_encoded(older, &[], 8, &[]).await;
+        assert!(cache.load().is_none());
+        cache.store_encoded(newer, &[], 9, &[]).await;
+        assert_eq!(cache.load().unwrap().revision, 9);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cache_file_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("snap.json");
+        // What a write interrupted under an earlier release leaves.
+        let tmp = dir.path().join("snap.tmp");
+        std::fs::write(&tmp, b"partial").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for _ in 0..2 {
+            SnapshotCache::new(&path).store(&[], 1, &[]).await;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempdir().unwrap();
+        // The rename onto a directory fails after the file is written.
+        let path = dir.path().join("snap.json");
+        std::fs::create_dir(&path).unwrap();
+        let written = atomic_write(&path, &[encode_entry(&entry("/k", b"v", 1))], 1, &[]).await;
+        assert!(written.is_err());
+        assert!(!dir.path().join("snap.tmp").exists());
     }
 
     #[tokio::test]

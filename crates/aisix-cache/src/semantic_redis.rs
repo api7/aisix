@@ -298,7 +298,6 @@ impl RedisSemanticCache {
                     .contains("already exists") => {}
             Err(e) => {
                 self.note_failure("semantic_index");
-                self.conn.note_error().await;
                 return Err(CacheError::Backend(format!("redis FT.CREATE: {e}")));
             }
         }
@@ -513,7 +512,6 @@ impl SemanticCacheStore for RedisSemanticCache {
             Ok(v) => v,
             Err(e) => {
                 self.note_failure("semantic_lookup");
-                self.conn.note_error().await;
                 let err = CacheError::Backend(format!("redis FT.SEARCH: {e}"));
                 self.forget_missing_index(policy_id, &err);
                 return Err(err);
@@ -552,7 +550,6 @@ impl SemanticCacheStore for RedisSemanticCache {
             Ok(v) => v,
             Err(e) => {
                 self.note_failure("semantic_lookup");
-                self.conn.note_error().await;
                 return Err(CacheError::Backend(format!("redis PTTL: {e}")));
             }
         };
@@ -608,7 +605,6 @@ impl SemanticCacheStore for RedisSemanticCache {
             .ignore();
         if let Err(e) = pipe.query_async::<()>(&mut conn).await {
             self.note_failure("semantic_store");
-            self.conn.note_error().await;
             let err = CacheError::Backend(format!("redis HSET: {e}"));
             self.forget_missing_index(policy_id, &err);
             return Err(err);
@@ -636,7 +632,6 @@ impl SemanticCacheStore for RedisSemanticCache {
             Ok(v) => v,
             Err(e) => {
                 self.note_failure("semantic_store");
-                self.conn.note_error().await;
                 return Err(CacheError::Backend(format!("redis FT._LIST: {e}")));
             }
         };
@@ -668,7 +663,6 @@ impl SemanticCacheStore for RedisSemanticCache {
                 .await
             {
                 self.note_failure("semantic_store");
-                self.conn.note_error().await;
                 return Err(CacheError::Backend(format!("redis DEL: {e}")));
             }
         }

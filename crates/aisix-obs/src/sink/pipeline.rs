@@ -124,6 +124,20 @@ pub struct SinkStatsSnapshot {
     pub last_failure_unix: Option<i64>,
 }
 
+impl SinkStatsSnapshot {
+    /// Fold in the counters of another exporter reported under the same name.
+    pub(super) fn add(&mut self, other: Self) {
+        self.sent += other.sent;
+        self.dropped += other.dropped;
+        self.retries += other.retries;
+        self.delivered_batches += other.delivered_batches;
+        self.failed_batches += other.failed_batches;
+        self.last_error = self.last_error.take().or(other.last_error);
+        self.last_success_unix = self.last_success_unix.max(other.last_success_unix);
+        self.last_failure_unix = self.last_failure_unix.max(other.last_failure_unix);
+    }
+}
+
 fn now_unix_secs() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()

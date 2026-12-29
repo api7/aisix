@@ -166,7 +166,7 @@ impl EtcdConfigStore {
             None => return Ok(None),
         };
         let value: T = serde_json::from_slice(kv.value())
-            .map_err(|e| StoreError::Backend(format!("decode {key}: {e}")))?;
+            .map_err(|e| StoreError::Backend(format!("decode {key}: {}", decode_failure(&e))))?;
         Ok(Some((value, kv.mod_revision())))
     }
 
@@ -198,7 +198,11 @@ impl EtcdConfigStore {
             let value: T = match serde_json::from_slice(kv.value()) {
                 Ok(v) => v,
                 Err(err) => {
-                    tracing::warn!(key = %key_str, error = %err, "skipping malformed etcd value");
+                    tracing::warn!(
+                        key = %key_str,
+                        error = %decode_failure(&err),
+                        "skipping malformed etcd value"
+                    );
                     continue;
                 }
             };
@@ -206,6 +210,16 @@ impl EtcdConfigStore {
         }
         Ok(out)
     }
+}
+
+/// Where a stored value failed to decode, without serde's own message: that
+/// quotes the value, which may be a credential.
+fn decode_failure(e: &serde_json::Error) -> String {
+    format!(
+        "unexpected value at line {} column {}; GET /status/config names the field",
+        e.line(),
+        e.column()
+    )
 }
 
 #[async_trait::async_trait]

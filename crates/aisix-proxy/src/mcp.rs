@@ -3509,9 +3509,8 @@ mod tests {
         }))
         .expect("valid mcp server");
         handle.rcu(|snap| {
-            let new = snap.clone();
-            new.mcp_servers
-                .insert(ResourceEntry::new(id, server.clone(), 1));
+            let mut new = snap.clone();
+            Arc::make_mut(&mut new.mcp_servers).insert(ResourceEntry::new(id, server.clone(), 1));
             new
         });
     }
@@ -3525,11 +3524,17 @@ mod tests {
         let guardrail: Guardrail = serde_json::from_str(guardrail_json).unwrap();
         let attachment: GuardrailAttachment = serde_json::from_str(attachment_json).unwrap();
         handle.rcu(|snap| {
-            let new = snap.clone();
-            new.guardrails
-                .insert(ResourceEntry::new("g1", guardrail.clone(), 1));
-            new.guardrail_attachments
-                .insert(ResourceEntry::new("att-g1", attachment.clone(), 1));
+            let mut new = snap.clone();
+            Arc::make_mut(&mut new.guardrails).insert(ResourceEntry::new(
+                "g1",
+                guardrail.clone(),
+                1,
+            ));
+            Arc::make_mut(&mut new.guardrail_attachments).insert(ResourceEntry::new(
+                "att-g1",
+                attachment.clone(),
+                1,
+            ));
             new
         });
     }

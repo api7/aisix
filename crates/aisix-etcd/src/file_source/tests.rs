@@ -183,6 +183,32 @@ fn unparseable_or_empty_files_fail() {
 }
 
 #[test]
+fn a_byte_order_mark_is_not_part_of_the_first_key() {
+    let contents = format!("\u{feff}_format_version: \"2\"\nmodels:\n  - id: {MODEL}\n");
+    assert_eq!(read(&contents).unwrap().len(), 1);
+}
+
+#[test]
+fn an_integer_beyond_i64_stays_the_integer_it_is() {
+    let entries = read(&format!(
+        "_format_version: \"2\"\nmodels:\n  - id: {MODEL}\n    tpm: 18446744073709551615\n    half: 0.5\n"
+    ))
+    .unwrap();
+    let value: Value = serde_json::from_slice(&entries[0].value).unwrap();
+    assert_eq!(value["tpm"].as_u64(), Some(u64::MAX));
+    assert_eq!(value["half"].as_f64(), Some(0.5));
+}
+
+#[test]
+fn a_value_json_cannot_hold_is_reported_without_the_value() {
+    let messages = messages(&format!(
+        "_format_version: \"2\"\nprovider_keys:\n  - id: {PK}\n    api_key: 314159265e95028\n"
+    ));
+    assert!(messages[0].contains("api_key"), "{messages:?}");
+    assert!(!messages[0].contains("314159265"), "{messages:?}");
+}
+
+#[test]
 fn an_unreadable_file_fails() {
     let err = read_file(Path::new("/nonexistent/resources.yaml"), 1).unwrap_err();
     assert!(
@@ -275,6 +301,19 @@ async fn a_file_runs_through_the_supervisor_like_etcd() {
     );
     let view = supervisor.config_status().view();
     assert_eq!(view.state, ConfigState::Synced);
+
+    // The watch loop starts from the read that was just applied: it opens
+    // its watch without applying the same rows again.
+    let supervisor = Arc::new(supervisor);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(Arc::clone(&supervisor).run(stopped));
+    while supervisor.watch_status().prefix_revisions().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(status.metrics().reloads_total, 1);
+    stop.send(true).unwrap();
+    running.await.unwrap();
+
     assert_eq!(
         serde_json::to_value(&view).unwrap()["source"]["type"],
         "file"
@@ -338,6 +377,13 @@ async fn a_reload_that_cannot_be_read_is_reported_out_of_sync() {
     assert_eq!(status.view().state, ConfigState::OutOfSync);
     assert_eq!(view["rejected"][0]["resource_kind"], "models");
     assert_eq!(view["rejected"][0]["last_error_kind"], "bad_key");
+    // A file that cannot be read at all is no parse error.
+    std::fs::remove_file(&path).unwrap();
+    provider.report_failure(&provider.read().unwrap_err());
+    let view = serde_json::to_value(status.view()).unwrap();
+    assert_eq!(view["rejected"][0]["last_error_kind"], "fetch");
+    assert_eq!(status.metrics().reload_failures.get("fetch"), Some(&1));
+
     // The configuration that was serving still serves.
     assert!(supervisor
         .handle()

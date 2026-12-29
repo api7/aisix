@@ -4,7 +4,7 @@
 //! [`aisix_redis::RedisConn`], so the operator's `cache.redis.mode`
 //! (`single` / `cluster` / `sentinel`) is honored transparently — `GET`
 //! and `SET` route by their key on cluster, and sentinel failovers are
-//! recovered via [`aisix_redis::RedisConn::note_error`].
+//! recovered by the connection layer.
 //!
 //! Storage shape: each entry is JSON-encoded `ChatResponse` stored under
 //! key `<prefix>:<fingerprint>` with a TTL set on insert (`SET ... EX ttl`).
@@ -155,7 +155,6 @@ impl Cache for RedisCache {
             Ok(v) => v,
             Err(e) => {
                 self.note_failure("cache_get");
-                self.conn.note_error().await;
                 return Err(CacheError::Backend(format!("redis GET: {e}")));
             }
         };
@@ -197,7 +196,6 @@ impl Cache for RedisCache {
         let secs = ttl.as_secs().max(1);
         if let Err(e) = conn.set_ex::<_, _, ()>(&full, json, secs).await {
             self.note_failure("cache_put");
-            self.conn.note_error().await;
             return Err(CacheError::Backend(format!("redis SET EX: {e}")));
         }
         Ok(())
@@ -214,7 +212,6 @@ impl Cache for RedisCache {
         let full = self.full_key(key);
         if let Err(e) = conn.del::<_, ()>(&full).await {
             self.note_failure("cache_put");
-            self.conn.note_error().await;
             return Err(CacheError::Backend(format!("redis DEL: {e}")));
         }
         Ok(())

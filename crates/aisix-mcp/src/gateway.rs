@@ -711,10 +711,9 @@ impl McpGateway {
     /// snapshot: a `type: mcp` server is reached through an [`EphemeralBridge`]
     /// (connect per request), a `type: openapi` server through an
     /// [`OpenApiBridge`] that serves tools generated from its spec. Disabled
-    /// servers are skipped. Servers are ordered by name, so that every gateway
-    /// lists the same tools in the same order: clients key prompt caches on it.
-    /// Duplicate names are deduped (first wins) by [`McpGateway::new`], though
-    /// the Admin API already enforces uniqueness.
+    /// servers are skipped, and so is a row whose name currently resolves to
+    /// another row. Servers are ordered by name, so that every gateway lists
+    /// the same tools in the same order: clients key prompt caches on it.
     pub fn from_snapshot(snapshot: &AisixSnapshot) -> Self {
         Self::from_snapshot_for_request(
             snapshot,
@@ -749,7 +748,15 @@ impl McpGateway {
         servers.sort_by(|a, b| (&a.value.name, &a.id).cmp(&(&b.value.name, &b.id)));
         let upstreams = servers
             .into_iter()
-            .filter(|entry| entry.value.enabled)
+            .filter(|entry| {
+                // Access, limits and guardrails resolve a name to one row, so
+                // a second row under the same name is never dispatched to.
+                entry.value.enabled
+                    && snapshot
+                        .mcp_servers
+                        .get_by_name(&entry.value.name)
+                        .is_some_and(|current| current.id == entry.id)
+            })
             .inspect(|_| any_enabled = true)
             .filter(|entry| acl.may_reach_server(&entry.value.name, &entry.id))
             .map(|entry| {

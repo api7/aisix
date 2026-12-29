@@ -1,3 +1,4 @@
+import { connect } from "node:net";
 import { EtcdClient, etcdEndpoint, etcdEndpointForPool, onCI } from "./etcd.js";
 import { configuredEtcdEndpoints, forkBudget } from "./forks.js";
 
@@ -21,6 +22,40 @@ async function reachableWithRetry(endpoint: string): Promise<boolean> {
   return false;
 }
 
+/** Whether a Redis answers PING at `url`. */
+async function redisAnswers(url: string): Promise<boolean> {
+  const { hostname, port } = new URL(url);
+  return new Promise((resolve) => {
+    const sock = connect({ host: hostname, port: Number(port || 6379) }, () => sock.write("PING\r\n"));
+    const done = (ok: boolean) => {
+      sock.destroy();
+      resolve(ok);
+    };
+    // A server that wants a password answers -NOAUTH, which is an answer.
+    sock.once("data", () => done(true));
+    sock.once("error", () => done(false));
+    sock.setTimeout(2000, () => done(false));
+  });
+}
+
+/**
+ * Fail the run when a Redis it was told to use does not answer. The cases
+ * that need one skip without it, so the run would pass having tested none
+ * of them. With neither variable set they keep the quiet skip.
+ */
+async function requireNamedRedis(): Promise<void> {
+  for (const name of ["AISIX_E2E_REDIS", "AISIX_E2E_REDIS_PLAIN"]) {
+    const url = process.env[name];
+    if (!url) continue;
+    let up = await redisAnswers(url);
+    for (let attempt = 1; !up && attempt < 5; attempt++) {
+      await new Promise((r) => setTimeout(r, 500 * attempt));
+      up = await redisAnswers(url);
+    }
+    if (!up) throw new Error(`Redis not reachable at ${name}=${url}; its cases would skip silently.`);
+  }
+}
+
 /**
  * Fail the run when a configured etcd cluster is not answering.
  *
@@ -42,6 +77,8 @@ async function reachableWithRetry(endpoint: string): Promise<boolean> {
  *     with no etcd at all, or one, keeps the quiet skip.
  */
 export async function setup(): Promise<void> {
+  await requireNamedRedis();
+
   // Only the endpoints this run will actually USE. forkBudget is capped
   // by the core count too, so a 4-entry list on a 2-core runner drives
   // two forks, and failing there over clusters the run never touches
