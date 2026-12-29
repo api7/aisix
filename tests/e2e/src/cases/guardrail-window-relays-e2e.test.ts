@@ -126,6 +126,40 @@ const responsesFrames = (parts: string[], reasoning: string[] = []) => {
   ];
 };
 
+/** Two message items: the second one's text begins with a word the first
+ * one's finished events carry as their status. */
+const twoItemFrames = (first: string, second: string[]): string[] => {
+  let seq = 0;
+  const ev = (type: string, body: Record<string, unknown>) =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
+  const message = (id: string, status: string, text?: string) => ({
+    id,
+    type: "message",
+    role: "assistant",
+    status,
+    content: text === undefined ? [] : [{ type: "output_text", text, annotations: [] }],
+  });
+  const response = (status: string, output: unknown[]) => ({ id: "resp_two", object: "response", created_at: 1, status, model: "gpt-4o-mini", output });
+  const item = (index: number, deltas: string[]) => {
+    const id = `msg_${index}`;
+    const at = { item_id: id, output_index: index, content_index: 0 };
+    return [
+      ev("response.output_item.added", { output_index: index, item: message(id, "in_progress") }),
+      ...deltas.map((delta) => ev("response.output_text.delta", { ...at, delta })),
+      ev("response.output_text.done", { ...at, text: deltas.join("") }),
+      ev("response.output_item.done", { output_index: index, item: message(id, "completed", deltas.join("")) }),
+    ];
+  };
+  return [
+    ev("response.created", { response: response("in_progress", []) }),
+    ...item(0, [first]),
+    ...item(1, second),
+    ev("response.completed", {
+      response: response("completed", [message("msg_0", "completed", first), message("msg_1", "completed", second.join(""))]),
+    }),
+  ];
+};
+
 const geminiFrames = (parts: string[]) =>
   parts.map(
     (text, i) =>
@@ -562,6 +596,8 @@ describe("window mode on every streaming relay", () => {
     rows: [pii],
     gated: true,
   };
+  const TWO_ITEMS = twoItemFrames("The report is ready. ", ["completed", " by the finance team. ", FILLER]);
+  cases["resp-nat-two"] = { relay: "resp-nat", frames: TWO_ITEMS, rows: [(u) => azure(u, 24)] };
   // (g) a passthrough route: an Azure row on its own 1,000-char window and a
   // monitor-mode Azure row on a 10,000-char one.
   const LONG = FILLER.repeat(40).slice(0, 3_000);
@@ -739,6 +775,18 @@ describe("window mode on every streaming relay", () => {
     expect(audio(sse)).toBe("AAAABBBBCCCC");
     expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
     expect(relay.done(sse.events())).toBe(true);
+  });
+
+  test("resp-nat: text not yet sent changes nothing in an earlier item's finished events", async (ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, "resp-nat-two", RELAYS["resp-nat"]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    const finished = (all: Ev[]) => all.filter((e) => (e.type as string).endsWith(".done"));
+    const sent = parse(TWO_ITEMS.map((f) => f.split("data: ")[1]!.trim()));
+    expect(finished(sent)).toHaveLength(4);
+    expect(finished(sse.events())).toEqual(finished(sent));
   });
 
   test("(g) a passthrough route calls each row at its own window cadence", async (ctx) => {
