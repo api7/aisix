@@ -1313,13 +1313,14 @@ impl SpeechSseDecoder {
             self.line_start = true;
             from += at + 1;
             if bytes[from - 1] == b'\r' {
+                // A CR already ends the blank line. Complete the frame before
+                // any optional trailing LF so split and unsplit CRLF frames
+                // share identical cap accounting and record immediately.
+                if blank {
+                    self.frame_ended_in_cr = true;
+                    return Some(from);
+                }
                 if from == bytes.len() {
-                    // A CR already ends the line. Complete a blank-line frame
-                    // now so its usage is recorded before the bytes are relayed.
-                    if blank {
-                        self.frame_ended_in_cr = true;
-                        return Some(from);
-                    }
                     self.trailing_cr = true;
                     return None;
                 }
@@ -5672,6 +5673,45 @@ event: speech.audio.done\ndata: {{\"type\":\"speech.audio.done\",\"usage\":{{\"i
         assert!(decoder.feed(b"data: two\r").is_empty());
         assert!(decoder.feed(b"\n").is_empty());
         assert_eq!(decoder.feed(b"\n"), vec![SseEvent::Data("two".into())]);
+    }
+
+    #[test]
+    fn speech_sse_decoder_frame_cap_consistent_across_crlf_and_cr_boundaries() {
+        use aisix_gateway::SseEvent;
+
+        let crlf_frame = b"data: one\r\n\r\n";
+        let crlf_cap = crlf_frame.len() - 1; // bytes through terminating CR
+
+        // Unsplit CRLF at cap
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap);
+        assert_eq!(decoder.feed(crlf_frame), vec![SseEvent::Data("one".into())]);
+        assert!(decoder.buf.is_empty());
+
+        // Split CRLF at cap (LF in next chunk)
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap);
+        assert_eq!(
+            decoder.feed(&crlf_frame[..crlf_cap]),
+            vec![SseEvent::Data("one".into())]
+        );
+        assert!(decoder.feed(&crlf_frame[crlf_cap..]).is_empty());
+        assert!(decoder.buf.is_empty());
+
+        // Unsplit & split CRLF over cap by 1 byte
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap - 1);
+        assert!(decoder.feed(crlf_frame).is_empty());
+        let mut decoder = super::SpeechSseDecoder::new(crlf_cap - 1);
+        assert!(decoder.feed(&crlf_frame[..crlf_cap]).is_empty());
+        assert!(decoder.feed(&crlf_frame[crlf_cap..]).is_empty());
+
+        // Bare-CR frame at exact cap and over cap by 1 byte
+        let bare_cr_frame = b"data: one\r\r";
+        let mut decoder = super::SpeechSseDecoder::new(bare_cr_frame.len());
+        assert_eq!(
+            decoder.feed(bare_cr_frame),
+            vec![SseEvent::Data("one".into())]
+        );
+        let mut decoder = super::SpeechSseDecoder::new(bare_cr_frame.len() - 1);
+        assert!(decoder.feed(bare_cr_frame).is_empty());
     }
 
     #[tokio::test]
