@@ -7,10 +7,9 @@
 //! inbound HTTP request shape matter only to a trace backend. They ride the
 //! exporter path as [`SpanFacts`] on the sink record instead.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::Arc;
 
+use aisix_gateway::url_cache::{cached_url, EndpointUrl};
 use serde_json::{json, Map, Value};
 
 /// Export-only facts about one usage event's request. Every field is
@@ -192,42 +191,14 @@ impl UpstreamFacts {
     /// The port is the explicit one, else the scheme's default; a URL that
     /// does not parse leaves both unset rather than guessing.
     pub fn with_base_url(mut self, base: &str) -> Self {
-        if let Some((address, port)) = server_of(base) {
-            self.server_address = address;
-            self.server_port = port;
+        if let EndpointUrl::Parsed(url) = cached_url(base.trim()) {
+            if let Some(host) = url.host_str() {
+                self.server_address = host.trim_matches(['[', ']']).to_string();
+                self.server_port = url.port_or_known_default();
+            }
         }
         self
     }
-}
-
-type Server = Option<(String, Option<u16>)>;
-
-/// Far more upstreams than a worker serves at a time. Past it the thread
-/// starts over, so URLs that left the configuration do not pile up.
-const KEPT_SERVERS: usize = 256;
-
-thread_local! {
-    static PARSED: RefCell<HashMap<String, Server>> = RefCell::default();
-}
-
-/// Address and port of a configured upstream base URL. Every request asks for
-/// the same few, so each thread keeps the ones it has parsed.
-fn server_of(base: &str) -> Server {
-    PARSED.with_borrow_mut(|parsed| {
-        if let Some(server) = parsed.get(base) {
-            return server.clone();
-        }
-        let url = reqwest::Url::parse(base.trim()).ok();
-        let server = url.and_then(|url| {
-            let address = url.host_str()?.trim_matches(['[', ']']).to_string();
-            Some((address, url.port_or_known_default()))
-        });
-        if parsed.len() == KEPT_SERVERS {
-            parsed.clear();
-        }
-        parsed.insert(base.to_owned(), server.clone());
-        server
-    })
 }
 
 /// `gen_ai.provider.name` for a dispatched upstream.
@@ -1608,23 +1579,6 @@ mod tests {
         assert_eq!(odd.method, "_OTHER");
         assert_eq!(odd.method_original.as_deref(), Some("BREW"));
         assert_eq!(odd.span_name(), "HTTP");
-    }
-
-    #[test]
-    fn a_thread_keeps_a_bounded_number_of_parsed_base_urls() {
-        for _ in 0..2 {
-            for i in 0..=KEPT_SERVERS {
-                for _ in 0..2 {
-                    let url = format!("http://h{i}:81/v1");
-                    let f = UpstreamFacts::default().with_base_url(&url);
-                    assert_eq!(f.server_address, format!("h{i}"));
-                    assert_eq!(f.server_port, Some(81));
-                    let f = UpstreamFacts::default().with_base_url("not a url");
-                    assert_eq!((f.server_address.as_str(), f.server_port), ("", None));
-                    PARSED.with_borrow(|parsed| assert!(parsed.len() <= KEPT_SERVERS));
-                }
-            }
-        }
     }
 
     #[test]
