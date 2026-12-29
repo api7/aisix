@@ -12,7 +12,7 @@
 //! rmcp's still-moving API contained to this file.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aisix_core::error_redaction::{redact_url_query, ErrorRedactor};
@@ -899,10 +899,9 @@ where
 }
 
 impl RmcpBridge {
-    async fn list_tools_by(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<Vec<McpTool>, McpError> {
+    /// The tools of every page that could be read, and what ended the list
+    /// before its last one.
+    async fn list_pages(&self, deadline: tokio::time::Instant) -> (Vec<McpTool>, Option<McpError>) {
         let mut tools = Vec::new();
         let mut names = HashSet::new();
         let mut asked: HashSet<String> = HashSet::new();
@@ -919,19 +918,7 @@ impl RmcpBridge {
                 });
             let page = match page {
                 Ok(page) => page,
-                // A refused token is replaced and the list asked for again.
-                Err(error) if asked.is_empty() || matches!(error, McpError::Unauthorized(_)) => {
-                    return Err(error)
-                }
-                // The pages before this one hold tools that can be used.
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        listed = tools.len(),
-                        "upstream tools/list stopped before its last page",
-                    );
-                    return Ok(tools);
-                }
+                Err(error) => return (tools, Some(error)),
             };
             // A server that ignores the cursor sends the same page again.
             tools.extend(
@@ -944,9 +931,25 @@ impl RmcpBridge {
                 // A server that hands out a cursor twice would never end, and
                 // some end their list with an empty one.
                 Some(next) if !next.is_empty() && asked.insert(next.clone()) => cursor = Some(next),
-                _ => return Ok(tools),
+                _ => return (tools, None),
             }
         }
+    }
+}
+
+/// The pages before the one that failed hold tools that can be used.
+fn keep_listed((tools, error): (Vec<McpTool>, Option<McpError>)) -> Result<Vec<McpTool>, McpError> {
+    match error {
+        Some(error) if tools.is_empty() => Err(error),
+        Some(error) => {
+            tracing::warn!(
+                error = %error,
+                listed = tools.len(),
+                "upstream tools/list stopped before its last page",
+            );
+            Ok(tools)
+        }
+        None => Ok(tools),
     }
 }
 
@@ -1281,8 +1284,8 @@ fn transport_error_is_unauthorized(error: &rmcp::transport::DynamicTransportErro
 #[async_trait]
 impl McpBridge for RmcpBridge {
     async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
-        self.list_tools_by(tokio::time::Instant::now() + self.timeout)
-            .await
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        keep_listed(self.list_pages(deadline).await)
     }
 
     async fn call_tool(
@@ -1321,12 +1324,14 @@ impl McpBridge for RmcpBridge {
                 (Err(ServiceError::McpError(refused)), Some(params))
                     if refused.code == ErrorCode::HEADER_MISMATCH =>
                 {
-                    match self.list_tools_by(deadline).await {
-                        Ok(_) => self.running.call_tool_once(params).await,
+                    match self.list_pages(deadline).await {
                         // No tool has run, so the call can start over with a
                         // fresh token.
-                        Err(error @ McpError::Unauthorized(_)) => return Err(error),
-                        Err(_) => Err(ServiceError::McpError(refused)),
+                        (_, Some(error @ McpError::Unauthorized(_))) => return Err(error),
+                        (tools, Some(_)) if tools.is_empty() => {
+                            Err(ServiceError::McpError(refused))
+                        }
+                        _ => self.running.call_tool_once(params).await,
                     }
                 }
                 (response, _) => response,
@@ -1597,8 +1602,31 @@ impl McpBridge for EphemeralBridge {
     /// The connect and the listing share one deadline: `tools/list` on the
     /// aggregated endpoint waits for its slowest server.
     async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
-        self.run(|bridge, deadline| async move { bridge.list_tools_by(deadline).await }.boxed())
-            .await
+        // A refused token is replaced and the list asked for again. What was
+        // listed before the refusal is for when that does not help.
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let listed = self
+            .run(|bridge, deadline| {
+                let refused = refused.clone();
+                async move {
+                    match bridge.list_pages(deadline).await {
+                        (tools, Some(error @ McpError::Unauthorized(_))) => {
+                            *refused.lock().unwrap_or_else(|p| p.into_inner()) = tools;
+                            Err(error)
+                        }
+                        listed => keep_listed(listed),
+                    }
+                }
+                .boxed()
+            })
+            .await;
+        match listed {
+            Err(error @ McpError::Unauthorized(_)) => {
+                let tools = std::mem::take(&mut *refused.lock().unwrap_or_else(|p| p.into_inner()));
+                keep_listed((tools, Some(error)))
+            }
+            other => other,
+        }
     }
 
     async fn call_tool(

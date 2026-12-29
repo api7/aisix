@@ -526,6 +526,11 @@ async fn a_token_rejected_while_listing_is_replaced_within_the_operation() {
     assert_eq!(names, ["first", "second"]);
     assert_eq!(mints.load(Ordering::SeqCst), 2);
 
+    // A credential that cannot be replaced leaves what was listed.
+    let fixed = McpUpstream::new(format!("http://{addr}/mcp")).with_bearer("fixed");
+    let tools = EphemeralBridge::new(fixed).list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+
     let (token_url, mints) = spawn_token_endpoint().await;
     let modern = oauth2_upstream(addr, token_url).with_protocol(aisix_mcp::McpProtocol::V20260728);
     EphemeralBridge::new(modern)
