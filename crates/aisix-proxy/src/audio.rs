@@ -711,6 +711,9 @@ pub async fn speech(
                 expected_len,
                 length_withheld,
                 move |outcome| {
+                    if let Some(failure) = &outcome.failure {
+                        failure.count_against(&state_c, &model_id, attempt_started);
+                    }
                     // A stream can outlive several config generations, so the
                     // emit reads a FRESH snapshot (#941).
                     let snap = state_c.snapshot.load();
@@ -1828,6 +1831,7 @@ impl TranscriptWindow {
                 status: 422,
                 error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
                 error_message: refusal.error_message.clone(),
+                cause: None,
             });
         let frame = format!(
             "event: error\ndata: {}\n\n",
@@ -2444,6 +2448,12 @@ async fn multipart_dispatch(
                             )
                             .await
                             .map_err(|be| {
+                                crate::attempt::count_held_stream_cut(
+                                    &be,
+                                    state,
+                                    model_id,
+                                    send_started,
+                                );
                                 crate::cooldown::note_failure(tracker, model_id, cooldown_cfg, be)
                             })?;
                             return Ok((upstream_headers, body));
@@ -2625,6 +2635,9 @@ async fn multipart_dispatch(
                     }
                     drop(stream_hold);
                     drop(in_flight_hold);
+                    if let Some(failure) = &outcome.failure {
+                        failure.count_against(&state_c, &model_id_c, attempt_started);
+                    }
                     // A stream can outlive several config generations, so
                     // the end-of-stream emit reads a FRESH snapshot rather
                     // than the one the request started on (#941).
@@ -2745,6 +2758,9 @@ async fn multipart_dispatch(
     // terminal `transcript.text.done` event. Without the second read the
     // whole streaming surface bills zero and never moves TPM/TPD.
     let observed = observe_buffered_transcript(&upstream_headers, &body_bytes).unwrap_or_default();
+    if let Some(failure) = &observed.failure {
+        failure.count_against(state, &target.id, attempt_started);
+    }
     let usage = serde_json::from_slice::<Value>(&body_bytes)
         .ok()
         .as_ref()
@@ -2896,6 +2912,7 @@ async fn multipart_dispatch(
                 status: block.status().as_u16(),
                 error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
                 error_message: crate::attempt::gateway_error_message(&block),
+                cause: None,
             };
             return Ok(AudioDispatchSuccess {
                 usage_handled_by_stream: false,

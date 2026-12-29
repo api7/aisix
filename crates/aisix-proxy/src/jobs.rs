@@ -1072,12 +1072,21 @@ fn finish(
                 );
                 let (state, auth, client) = (state.clone(), auth.clone(), client.clone());
                 let record: OnRelayEnd = Box::new(move |reached_end, failure| {
+                    if let Some(cause) = failure.as_ref().and_then(|f| f.cause.as_deref()) {
+                        crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            &target.model_entry.id,
+                            target.model_entry.value.cooldown.as_ref(),
+                            cause.clone(),
+                        );
+                    }
                     let ended = crate::attempt::stream_status(reached_end, failure.as_ref());
                     let failure = failure.or_else(|| {
                         (!reached_end).then(|| crate::attempt::StreamFailure {
                             status: ended,
                             error_class: crate::CLIENT_DISCONNECTED_KIND,
                             error_message: crate::cancel::CANCELLED_MID_STREAM.to_string(),
+                            cause: None,
                         })
                     });
                     emit_job_usage_event(

@@ -1650,6 +1650,9 @@ async fn anthropic_passthrough_dispatch(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &usage.failure {
+                    failure.count_against(&state_c, &model_id_c, attempt_started);
+                }
 
                 let metrics = AnthropicUsageMetrics {
                     prompt_tokens: usage.prompt_tokens,
@@ -2653,6 +2656,13 @@ async fn cross_provider_dispatch(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &comp.failure {
+                    failure.count_against(
+                        &state_for_telem,
+                        &model_id_for_telem,
+                        attempt_started_for_telem,
+                    );
+                }
 
                 let metrics = AnthropicUsageMetrics {
                     prompt_tokens: comp.prompt_tokens,

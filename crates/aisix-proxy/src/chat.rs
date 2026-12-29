@@ -2576,6 +2576,13 @@ async fn dispatch(
             for key in &post_stream_keys {
                 limiter.add_tokens_post_stream(key, comp.token_charge());
             }
+            if let Some(failure) = &comp.failure {
+                failure.count_against(
+                    &state_for_telem,
+                    &model_id_for_telem,
+                    winner_attempt_started,
+                );
+            }
             // A stream can outlive several config generations, so the
             // terminal emits read a FRESH snapshot rather than the one
             // the request started on (#941) — one load and one

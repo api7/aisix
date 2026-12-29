@@ -986,6 +986,10 @@ async fn dispatch(
                             dispatched: true,
                         },
                     );
+                    // A live stream counts its own when it ends.
+                    if let Some(failure) = failure {
+                        failure.count_against(state, &target.id, attempt_started);
+                    }
                     success.routing = routing;
                     // #911 [21]: TPM/TPD is enforced for /v1/responses like
                     // chat + embeddings. A buffered attempt that reached its
@@ -1636,6 +1640,12 @@ async fn responses_to_target(
                         break;
                     }
                     Err(err) => {
+                        crate::attempt::count_held_stream_cut(
+                            &err,
+                            state,
+                            model_id,
+                            attempt_started,
+                        );
                         return Err(ProxyError::Bridge(crate::cooldown::note_failure(
                             &state.runtime_status,
                             model_id,
@@ -2177,6 +2187,9 @@ async fn responses_to_target(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &usage.failure {
+                    failure.count_against(&state_c, &model_id_c, attempt_started);
+                }
                 // Content capture (AISIX-Cloud#947): prompt captured up front,
                 // output text assembled by the stream wrapper (empty when no
                 // exporter wants content).
@@ -2765,6 +2778,9 @@ async fn responses_cross_provider_to_target(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &comp.failure {
+                    failure.count_against(&state_c, &model_id_c, attempt_started);
+                }
                 let usage = ResponseUsage {
                     reached_end: comp.reached_end,
                     prompt_tokens: comp.prompt_tokens,

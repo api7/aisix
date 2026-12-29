@@ -161,7 +161,9 @@ impl RoutingTelemetry {
         if rec.dispatched {
             Self::record_deployment(state, &rec.target_model_id, rec.status);
         }
-        if !self.token_count && is_target_failure(&rec.error_class, rec.status) {
+        // A failure inside an answer that was served counts through
+        // `StreamFailure::count_against`.
+        if !self.token_count && !rec.success && is_target_failure(&rec.error_class, rec.status) {
             state
                 .runtime_status
                 .record_target_failure(&rec.target_model_id, rec.latency_ms);
@@ -456,11 +458,14 @@ pub(crate) fn attempt_error_message(err: &BridgeError) -> String {
 /// produced had it arrived before the headers ([`BridgeError::http_status`]),
 /// and the error itself as its `error_class` / `error_message` — not the
 /// `200` the client's response line says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct StreamFailure {
     pub status: u16,
     pub error_class: &'static str,
     pub error_message: String,
+    /// The upstream's error; `None` when the gateway or the caller ended the
+    /// stream.
+    pub cause: Option<Box<BridgeError>>,
 }
 
 impl StreamFailure {
@@ -469,6 +474,44 @@ impl StreamFailure {
             status: err.http_status(),
             error_class: routing_error_class(err),
             error_message: attempt_error_message(err),
+            cause: Some(Box::new(err.clone())),
+        }
+    }
+
+    /// Count this failure against the target that answered, as the same error
+    /// counts before the response head: it starts a cooldown where the
+    /// target's settings say so, and ranks the target last under
+    /// `least_latency`. Call it once, when the answer ends. Not counted: an
+    /// error that names something wrong with the request. A failure after the
+    /// complete answer is never recorded as one ([`crate::answer_finish`]),
+    /// so it does not get here.
+    pub fn count_against(
+        &self,
+        state: &crate::state::ProxyState,
+        model_id: &str,
+        attempt_started: Instant,
+    ) {
+        let Some(cause) = self
+            .cause
+            .as_deref()
+            .filter(|cause| !names_a_request_error(cause))
+        else {
+            return;
+        };
+        // The stream can outlive the configuration it started on.
+        let cooldown = state
+            .snapshot
+            .load()
+            .models
+            .get_by_id(model_id)
+            .and_then(|m| crate::cooldown::decide_cooldown(cause, m.value.cooldown.as_ref()));
+        if let Some((ttl, reason)) = cooldown {
+            state.runtime_status.mark_cooldown(model_id, ttl, reason);
+        }
+        if is_target_failure(self.error_class, self.status) {
+            state
+                .runtime_status
+                .record_target_failure(model_id, ms_since(attempt_started));
         }
     }
 
@@ -485,6 +528,63 @@ impl StreamFailure {
         attempt.error_class = self.error_class.to_string();
         attempt.error_message = self.error_message.clone();
     }
+}
+
+/// Count a stream that broke off while the gateway held it back, as the live
+/// relay counts the same break. The error itself is that of any answer read
+/// whole that could not be read, which counts against no target.
+pub(crate) fn count_held_stream_cut(
+    err: &BridgeError,
+    state: &crate::state::ProxyState,
+    model_id: &str,
+    attempt_started: Instant,
+) {
+    if matches!(err, BridgeError::UpstreamBodyUnread { .. }) {
+        StreamFailure::from_bridge(&BridgeError::StreamAborted).count_against(
+            state,
+            model_id,
+            attempt_started,
+        );
+    }
+}
+
+/// Whether an in-band error without a status names, in OpenAI's vocabulary,
+/// something wrong with the request, which any target would answer the same
+/// way: the Responses API accepts a request first and reports these inside the
+/// stream.
+/// <https://platform.openai.com/docs/api-reference/responses/object>
+fn names_a_request_error(err: &BridgeError) -> bool {
+    let BridgeError::UpstreamInBand {
+        status: None,
+        parsed: Some(view),
+        ..
+    } = err
+    else {
+        return false;
+    };
+    view.kind.as_deref() == Some("invalid_request_error")
+        || matches!(
+            view.code.as_deref(),
+            Some(
+                "context_length_exceeded"
+                    | "invalid_prompt"
+                    | "cyber_policy"
+                    | "invalid_image"
+                    | "invalid_image_format"
+                    | "invalid_base64_image"
+                    | "invalid_image_url"
+                    | "invalid_image_mode"
+                    | "image_too_large"
+                    | "image_too_small"
+                    | "image_parse_error"
+                    | "image_content_policy_violation"
+                    | "image_file_too_large"
+                    | "image_file_not_found"
+                    | "unsupported_image_media_type"
+                    | "empty_image_file"
+                    | "failed_to_download_image"
+            )
+        )
 }
 
 /// A guardrail refusal that ended a stream after its `200` head. The

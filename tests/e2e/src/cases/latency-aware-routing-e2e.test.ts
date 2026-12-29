@@ -280,6 +280,29 @@ describe("latency-aware (least_latency) routing e2e", () => {
     },
   );
 
+  test.concurrent("a target that breaks its streams off stops being tried first", async () => {
+    if (!etcdReachable) return;
+    const chunk = (finish_reason: string | null) =>
+      JSON.stringify({
+        id: "c",
+        object: "chat.completion.chunk",
+        created: 1,
+        model: "gpt-4o-mini",
+        choices: [{ index: 0, delta: { content: "ok" }, finish_reason }],
+      });
+    const [broken, working] = await createGroup("lat-cut", [
+      { streamEvents: [chunk(null), chunk(null)], disconnectAfterEvents: 1 },
+      { streamEvents: [chunk("stop"), "[DONE]"] },
+    ]);
+    const stream = () =>
+      post("/v1/chat/completions", { model: "lat-cut", messages, stream: true });
+
+    expect((await stream()).text).not.toContain("[DONE]");
+    for (let i = 0; i < 3; i++) expect((await stream()).text).toContain("[DONE]");
+    expect(broken.receivedRequests.length).toBe(1);
+    expect(working.receivedRequests.length).toBe(3);
+  });
+
   test.concurrent("a failed target gets one request once its retry is due", async () => {
     if (!etcdReachable) return;
     const [broken, working] = await createGroup("lat-retry", [
