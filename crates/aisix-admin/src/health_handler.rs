@@ -80,16 +80,21 @@ pub struct HealthResponse {
 ///
 /// - `"unhealthy"` — at least one model is Down (health level 2).
 /// - `"degraded"` — at least one model is Degraded (level 1), or the
-///   configuration has not been applied yet. Its age is not an input, for
+///   configuration has not been applied yet or its source does not
+///   answer, so changes are not arriving. Its age is not an input, for
 ///   the reason given at [`aisix_proxy::health::config_readiness_block`].
 /// - `"ok"` — otherwise.
-fn aggregate_status(models: &[ModelHealth], config: Option<&ConfigStatus>) -> &'static str {
+fn aggregate_status(
+    models: &[ModelHealth],
+    config: Option<&ConfigStatus>,
+    source_connected: bool,
+) -> &'static str {
     if models.iter().any(|m| m.health >= 2) {
         return "unhealthy";
     }
     let degraded_model = models.iter().any(|m| m.health == 1);
     let never_applied = config.is_some_and(|c| c.snapshot_age_seconds.is_none());
-    if degraded_model || never_applied {
+    if degraded_model || never_applied || !source_connected {
         return "degraded";
     }
     "ok"
@@ -132,7 +137,14 @@ pub async fn get_health(
         }
     });
 
-    let status = aggregate_status(&models, config.as_ref());
+    let status = aggregate_status(
+        &models,
+        config.as_ref(),
+        state
+            .config_status
+            .as_ref()
+            .is_none_or(|status| status.source_connected()),
+    );
 
     Ok(Json(HealthResponse {
         status,
@@ -253,21 +265,24 @@ mod tests {
     #[test]
     fn aggregate_ok_when_all_healthy_and_fresh() {
         let models = vec![mh(0), mh(0)];
-        assert_eq!(super::aggregate_status(&models, Some(&cfg(Some(5)))), "ok");
+        assert_eq!(
+            super::aggregate_status(&models, Some(&cfg(Some(5))), true),
+            "ok"
+        );
     }
 
     #[test]
     fn aggregate_ok_when_watch_status_unwired() {
         // No supervisor → freshness can't be assessed, base on models only.
         let models = vec![mh(0)];
-        assert_eq!(super::aggregate_status(&models, None), "ok");
+        assert_eq!(super::aggregate_status(&models, None, true), "ok");
     }
 
     #[test]
     fn aggregate_degraded_when_a_model_degraded() {
         let models = vec![mh(0), mh(1)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(Some(5)))),
+            super::aggregate_status(&models, Some(&cfg(Some(5))), true),
             "degraded"
         );
     }
@@ -276,7 +291,7 @@ mod tests {
     fn aggregate_unhealthy_when_a_model_down_even_if_config_stale() {
         let models = vec![mh(0), mh(2)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(Some(9999)))),
+            super::aggregate_status(&models, Some(&cfg(Some(9999))), true),
             "unhealthy"
         );
     }
@@ -285,8 +300,17 @@ mod tests {
     fn aggregate_ok_when_nobody_changed_the_config_for_a_day() {
         let models = vec![mh(0)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(Some(86_400)))),
+            super::aggregate_status(&models, Some(&cfg(Some(86_400))), true),
             "ok"
+        );
+    }
+
+    #[test]
+    fn aggregate_degraded_while_the_config_source_does_not_answer() {
+        let models = vec![mh(0)];
+        assert_eq!(
+            super::aggregate_status(&models, Some(&cfg(Some(5))), false),
+            "degraded"
         );
     }
 
@@ -294,7 +318,7 @@ mod tests {
     fn aggregate_degraded_when_config_never_applied() {
         let models = vec![mh(0)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(None))),
+            super::aggregate_status(&models, Some(&cfg(None)), true),
             "degraded"
         );
     }

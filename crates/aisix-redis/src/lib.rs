@@ -385,6 +385,10 @@ struct Guard {
     /// prober and [`Guard::refresh`] to open again. Weak, so a connection
     /// its subsystem has dropped is not kept alive or tested.
     links: std::sync::Mutex<Vec<Weak<Link>>>,
+    /// The runtime the first connection was opened on, where every later one
+    /// is opened too: a connection is driven by the runtime that opened it,
+    /// and the one a request runs on is a single proxy worker's.
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 /// The failure policy of one Redis **subsystem**: a command budget and a
@@ -430,6 +434,7 @@ impl FailurePolicy {
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             breaker: Breaker::new(BREAKER_WINDOW),
             links: Default::default(),
+            runtime: Default::default(),
         }))
     }
 }
@@ -495,28 +500,43 @@ impl Guard {
         let Some(claim) = guard.breaker.claim_prober() else {
             return;
         };
-        let guard = Arc::clone(guard);
-        tokio::spawn(async move { probe_until_closed(guard, claim).await });
+        guard.spawn(probe_until_closed(Arc::clone(guard), claim));
+    }
+
+    /// Run `task` where the connections are driven. Only called once a
+    /// connection is registered, which is what sets the runtime.
+    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.spawn(task);
+        }
     }
 
     /// Open the subsystem's connections again in the background, at most
-    /// once per window. The breaker stays as it is: Redis answered.
+    /// once per window. The breaker stays as it is: Redis answered. A
+    /// failed attempt does not use the window up, or a failover would last
+    /// that long whenever the old master steps down before the sentinels
+    /// name a new one.
     fn refresh(guard: &Arc<Self>) {
         if !guard.breaker.claim_refresh() {
             return;
         }
-        let guard = Arc::clone(guard);
-        tokio::spawn(async move {
+        let task = Arc::clone(guard);
+        guard.spawn(async move {
+            let guard = task;
             match reopen_all(&guard.links()).await {
                 Ok(()) => tracing::info!(
                     target: "aisix::redis",
                     "redis answered from a node that cannot serve; reconnected"
                 ),
-                Err(e) => tracing::debug!(
-                    target: "aisix::redis",
-                    error = %e,
-                    "redis answered from a node that cannot serve; reconnecting failed"
-                ),
+                Err(e) => {
+                    tracing::debug!(
+                        target: "aisix::redis",
+                        error = %e,
+                        "redis answered from a node that cannot serve; reconnecting failed"
+                    );
+                    tokio::time::sleep(REFRESH_RETRY_WAIT).await;
+                    guard.breaker.lock().refreshed_at = None;
+                }
             }
         });
     }
@@ -527,6 +547,9 @@ impl Guard {
         links.iter().filter_map(Weak::upgrade).collect()
     }
 }
+
+/// How long after a failed [`Guard::refresh`] the next one may run.
+const REFRESH_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// Re-test Redis until the breaker closes, by opening every connection
 /// again. Runs detached, off the request path; exactly one of these exists
@@ -1503,7 +1526,10 @@ async fn connect_single_until(
         }
         tokio::time::sleep(SINGLE_RETRY_WAIT).await;
     }
-    Err(last.unwrap_or_else(|| connect_timed_out_error(budget, budget)))
+    // The driver says only "timed out", which does not name the setting.
+    Err(last
+        .filter(|e| !e.is_timeout())
+        .unwrap_or_else(|| connect_timed_out_error(budget, policy.0.timeout)))
 }
 
 /// How many endpoints a connect may have to pay for before it lands.
@@ -1708,6 +1734,7 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
         dial_budget,
         live: arc_swap::ArcSwap::from_pointee(conn),
     });
+    guard.runtime.get_or_init(tokio::runtime::Handle::current);
     lock(&guard.links).push(Arc::downgrade(&link));
     Ok(RedisConn { link, guard })
 }
@@ -2130,6 +2157,7 @@ mod guard_tests {
             timeout: Duration::from_millis(timeout_ms),
             breaker: Breaker::new(Duration::from_millis(window_ms)),
             links: Default::default(),
+            runtime: Default::default(),
         })
     }
 
@@ -2613,6 +2641,7 @@ mod probe_tests {
             timeout,
             breaker: Breaker::new(window),
             links: Default::default(),
+            runtime: Default::default(),
         }))
     }
 
@@ -2884,6 +2913,53 @@ mod probe_tests {
                 wait_until_served(&conn, Duration::from_secs(5)).await;
             }
         }
+    }
+
+    /// The old master steps down before any sentinel names a reachable new
+    /// one, so the first reconnect finds nothing.
+    #[tokio::test]
+    async fn a_failed_reconnect_after_a_demotion_is_repeated_soon() {
+        let fake = FakeRedis::start().await;
+        fake.set(|s| s.command = "-READONLY You can't write against a read only replica.\r\n");
+        let conn = connect_with(&sentinel_cfg(&[&fake]), &policy(BUDGET, BREAKER_WINDOW))
+            .await
+            .expect("connect");
+        fake.set(|s| (s.command, s.role) = (OK, "slave"));
+        get(&conn).await.expect_err("the old master is read-only");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fake.set(|s| s.role = "master");
+        wait_until_served(&conn, REFRESH_RETRY_WAIT * 4).await;
+    }
+
+    /// A request runs on a proxy worker's own runtime; what its failure
+    /// reopens must not be driven there.
+    #[test]
+    fn connections_are_reopened_on_the_runtime_that_opened_them() {
+        let control = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (fake, conn) = control.block_on(async {
+            let fake = FakeRedis::start().await;
+            fake.set(|s| s.command = "-READONLY You can't write against a read only replica.\r\n");
+            let conn = connected(&fake, &policy(BUDGET, BREAKER_WINDOW)).await;
+            fake.set(|s| s.command = OK);
+            (fake, conn)
+        });
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        worker
+            .block_on(get(&conn))
+            .expect_err("the old master is read-only");
+        // The worker is not polled again, and is gone in the end.
+        drop(worker);
+        control.block_on(async {
+            wait_until_served(&conn, Duration::from_secs(5)).await;
+            assert_eq!(fake.accepted(), 2, "reopened though the worker is gone");
+        });
     }
 
     /// A gateway pointed at a read-only replica on purpose keeps being

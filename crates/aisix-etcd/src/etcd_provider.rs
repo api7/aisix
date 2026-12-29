@@ -600,6 +600,9 @@ mod tests {
 
     #[tokio::test]
     async fn tls_files_that_cannot_be_used_end_the_boot_with_the_reason() {
+        // `main` installs one before it dials; with both providers built in,
+        // rustls cannot pick by itself.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let options = ConnectOptions::new().with_tls(
             etcd_client::TlsOptions::new()
                 .identity(etcd_client::Identity::from_pem("not a cert", "not a key")),

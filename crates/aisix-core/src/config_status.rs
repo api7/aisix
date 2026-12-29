@@ -833,6 +833,11 @@ impl ConfigStatus {
         inner.reload_failures.clear();
     }
 
+    /// Whether the last contact with the source succeeded.
+    pub fn source_connected(&self) -> bool {
+        self.inner.lock().unwrap().connected
+    }
+
     /// Whether a valid configuration has ever been applied. Gates
     /// `GET /status/ready`.
     pub fn is_ready(&self) -> bool {

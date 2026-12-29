@@ -1927,7 +1927,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
               "degraded",
               "unhealthy"
             ],
-            "description": "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, or no configuration applied yet; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail.",
+            "description": "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, no configuration applied yet, or the configuration source not answering; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail.",
             "example": "ok"
           },
           "models": {
@@ -3098,7 +3098,7 @@ mod tests {
 
         assert_eq!(
             schemas["HealthResponse"]["properties"]["status"]["description"],
-            "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, or no configuration applied yet; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail."
+            "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, no configuration applied yet, or the configuration source not answering; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail."
         );
         assert_eq!(
             variant_by_kind(&schemas["ObservabilityExporter"], "otlp_http")["properties"]

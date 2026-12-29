@@ -708,7 +708,10 @@ impl LazyEtcdClient {
                 }
             }
             untried = untried.saturating_sub(1);
-            if !try_next || untried == 0 {
+            // An unbounded call is only made on a connection its caller has
+            // just probed. The next endpoint has not been: it may accept TCP
+            // and never answer, so the caller starts over from its probe.
+            if !try_next || untried == 0 || timeout.is_none() {
                 return Err(err);
             }
         }
@@ -1001,6 +1004,28 @@ mod reauth_tests {
                 kv_client(&c).get("/aisix", None).await.map(|_| ())
             })
             .await
+    }
+
+    #[tokio::test]
+    async fn an_unbounded_call_does_not_move_to_an_endpoint_nobody_probed() {
+        let failing = spawn_scripted_etcd(&[(14, "etcdserver: no leader")]).await;
+        // Accepts TCP and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = LazyEtcdClient::new(
+            vec![
+                failing.endpoint.clone(),
+                format!("http://{}", silent.local_addr().unwrap()),
+            ],
+            None,
+            None,
+        );
+        let call = client.call(None, |c| async move {
+            kv_client(&c).get("/aisix", None).await.map(|_| ())
+        });
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the failure is returned")
+            .expect_err("no leader");
     }
 
     #[tokio::test]

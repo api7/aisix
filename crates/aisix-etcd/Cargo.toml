@@ -31,6 +31,7 @@ http.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+rustls = { workspace = true, features = ["ring"] }
 tempfile.workspace = true
 # A real HTTP/2 server that completes the handshake, accepts the request
 # and then never answers it — the shape of an etcd that is reachable but

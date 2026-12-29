@@ -1469,7 +1469,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // exposes etcd watch staleness — without this, a wedged
             // watch lets the gateway serve stale config indefinitely
             // while reporting healthy. See issue #114.
-            admin_state = admin_state.with_watch_status(supervisor.watch_status());
+            admin_state = admin_state
+                .with_watch_status(supervisor.watch_status())
+                .with_config_status(config_status.clone());
         }
         let admin_router = aisix_admin::build_router(admin_state);
 
