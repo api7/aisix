@@ -1680,7 +1680,7 @@ pub(crate) fn emit_usage(
                     emission.as_ref(),
                     facts.as_ref(),
                     diagnostics.as_ref(),
-                    exporters.iter().map(|e| &e.value),
+                    exporters.iter().map(Arc::as_ref),
                 );
                 for child in children {
                     child.deliver(&fan_out, &exporters);
@@ -1700,7 +1700,7 @@ pub(crate) fn emit_usage(
                 emission.as_ref(),
                 facts.as_ref(),
                 diagnostics.as_ref(),
-                exporters.iter().map(|e| &e.value),
+                exporters.iter().map(Arc::as_ref),
             );
         }
     } else {
@@ -1709,7 +1709,7 @@ pub(crate) fn emit_usage(
             content,
             emission.as_ref(),
             facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(Arc::as_ref),
         );
     }
     // The gateway's own model calls for this request go out after its one
@@ -1774,7 +1774,7 @@ impl InternalCallExport {
             None,
             self.emission.as_ref(),
             self.facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(Arc::as_ref),
         );
     }
 }
@@ -2213,7 +2213,7 @@ mod tests {
         .unwrap();
         table.insert(ResourceEntry::new("m-star", wildcard, 1));
         let snap = AisixSnapshot {
-            models: table,
+            models: table.into(),
             ..Default::default()
         };
         // Exact configured name labels as itself (the wildcard row's own

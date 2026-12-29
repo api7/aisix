@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -45,6 +46,7 @@ const CALLER_KEY_HASH = createHash("sha256")
   .digest("hex");
 
 const VIDEO_MODEL = "pt-rl-video-model";
+const GZIP_MODEL = "pt-rl-gzip-model";
 const REPEATED_KEY_MODEL = "pt-rl-repeated-key-model";
 const SYNTH_PATH = "api/v1/services/aigc/video-generation/video-synthesis";
 
@@ -95,7 +97,7 @@ describe("passthrough e2e: body-model rate limiting on the raw tunnel", () => {
       api_base: upstream.baseUrl,
       provider: "alibaba",
     });
-    for (const name of [VIDEO_MODEL, REPEATED_KEY_MODEL]) {
+    for (const name of [VIDEO_MODEL, GZIP_MODEL, REPEATED_KEY_MODEL]) {
       await seed.createModel({
         display_name: name,
         provider: "alibaba",
@@ -189,6 +191,24 @@ describe("passthrough e2e: body-model rate limiting on the raw tunnel", () => {
       expect(poll.status).toBe(200);
       await poll.text();
     }
+  });
+
+  test("a compressed body names its model like any other", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const call = async () => {
+      const res = await fetch(`${app!.proxyUrl}/passthrough/alibaba/${SYNTH_PATH}`, {
+        method: "POST",
+        headers: { ...headers, "content-encoding": "gzip" },
+        body: gzipSync(synthBody(GZIP_MODEL)),
+      });
+      await res.arrayBuffer();
+      return res.status;
+    };
+    await awaitWindowHeadroom();
+    expect([await call(), await call()]).toEqual([200, 429]);
   });
 
   test("a body that repeats the model key counts against the model named last", async (ctx) => {
