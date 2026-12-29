@@ -2016,13 +2016,15 @@ async fn dispatch(
         );
     }
     // Nothing changes the request from here on, so what a failure row reports
-    // of it is also what the success paths capture.
+    // of it is also what the success paths capture. Boxed, because this future
+    // is just below 32 KB, the largest size that jemalloc's thread cache holds:
+    // a few more bytes make every request slower, with capture or without.
     let req: &ChatFormat = req;
-    let captured_prompt =
-        content_cap.map(|cap| CapturedContent::new(&captured_request_json(req), "", cap as usize));
-    if let Some(prompt) = &captured_prompt {
+    let captured_prompt = content_cap.map(|cap| {
+        let prompt = CapturedContent::new(&captured_request_json(req), "", cap as usize);
         crate::attribution::note_failure_request(prompt.clone());
-    }
+        Box::new(prompt)
+    });
 
     // Key-level budgets, decided from the pushed budget documents.
     crate::budget::enforce_key(state, snapshot, auth).map_err(&with_model)?;
@@ -3359,8 +3361,12 @@ async fn dispatch(
                         envelope_key.as_ref(),
                     );
                 }
-                let (mut response, captured_content) =
-                    wire.unary(now, cached, req, captured_prompt.as_ref().zip(content_cap));
+                let (mut response, captured_content) = wire.unary(
+                    now,
+                    cached,
+                    req,
+                    captured_prompt.as_deref().zip(content_cap),
+                );
                 if state.expose_debug_headers {
                     response
                         .headers_mut()
@@ -4067,7 +4073,7 @@ async fn dispatch(
     if winner_wire == Wire::OpenAi {
         crate::responses_upstream::seal_message(&mut upstream.message, envelope_key.as_ref());
     }
-    let capture = captured_prompt.as_ref().zip(content_cap);
+    let capture = captured_prompt.as_deref().zip(content_cap);
     let (mut response, captured_content) = match native_raw {
         Some(raw) => gemini::native_unary(raw, upstream, capture),
         None => winner_wire.unary(now, upstream, req, capture),
