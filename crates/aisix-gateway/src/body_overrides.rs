@@ -73,6 +73,26 @@ pub fn apply_param_constraints(body: &mut Value, constraints: &ParamConstraints)
     apply_temperature_constraint(temp, current, constraints);
 }
 
+/// [`apply_param_constraints`] for a Gemini `generateContent` body, which
+/// carries the temperature in its generation config, under either spelling and
+/// as a number or a numeric string.
+pub fn apply_gemini_param_constraints(body: &mut Value, constraints: &ParamConstraints) {
+    for name in ["generationConfig", "generation_config"] {
+        let Some(temp) = body
+            .get_mut(name)
+            .and_then(|config| config.get_mut("temperature"))
+        else {
+            continue;
+        };
+        let current = temp
+            .as_f64()
+            .or_else(|| temp.as_str().and_then(|text| text.parse().ok()));
+        if let Some(current) = current {
+            apply_temperature_constraint(temp, current, constraints);
+        }
+    }
+}
+
 /// Clamp a temperature already decoded from the incoming wire. Leave its
 /// original JSON representation intact when it lies within the configured range.
 pub fn apply_temperature_constraint(

@@ -86,7 +86,7 @@ use aisix_provider_openai::wire::{
 use aisix_gateway::{apply_request_headers, UpstreamHeaderContext};
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
-    apply_param_constraints, apply_param_renames_tracking,
+    apply_gemini_param_constraints, apply_param_constraints, apply_param_renames_tracking,
 };
 
 /// `anthropic_version` value Vertex's Claude `:rawPredict` endpoint
@@ -1062,7 +1062,7 @@ impl VertexBridge {
         let shared_request_type = gemini_shared_request_type(&req)?;
         let body = {
             let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
-            apply_body_overrides(&mut body, ctx);
+            apply_gemini_body_overrides(&mut body, ctx);
             outbound_bytes(&body)?
         };
         // The owned request is not needed past its wire bytes.
@@ -1916,7 +1916,7 @@ impl VertexBridge {
         let ctx = &*charged;
         let shared_request_type = gemini_shared_request_type(&req)?;
         let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
-        apply_body_overrides(&mut body, ctx);
+        apply_gemini_body_overrides(&mut body, ctx);
         // The owned request is not needed past its wire bytes.
         drop(req);
         // Resolve bearer (pre-minted OR minted-from-SA) BEFORE
@@ -2111,11 +2111,24 @@ fn apply_body_overrides<'a>(
     body: &mut serde_json::Value,
     ctx: &'a BridgeContext,
 ) -> Option<&'a str> {
+    apply_body_overrides_with(body, ctx, apply_param_constraints)
+}
+
+/// [`apply_body_overrides`] for a Gemini `generateContent` body.
+fn apply_gemini_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
+    apply_body_overrides_with(body, ctx, apply_gemini_param_constraints);
+}
+
+fn apply_body_overrides_with<'a>(
+    body: &mut serde_json::Value,
+    ctx: &'a BridgeContext,
+    constrain: fn(&mut serde_json::Value, &aisix_core::ParamConstraints),
+) -> Option<&'a str> {
     let mut messages_field = Some("messages");
     if let Some(r) = ctx.provider_key.request.as_ref() {
         messages_field = apply_param_renames_tracking(body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
-            apply_param_constraints(body, constraints);
+            constrain(body, constraints);
         }
         apply_default_body_fields(body, &r.default_body_fields);
     }

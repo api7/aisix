@@ -436,6 +436,20 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       api_key: JSON.stringify({ access_token: "ya29.param", project: "proj-param", region: "us-central1" }),
       api_base: `http://127.0.0.1:${addr.port}`,
     });
+    const constrained = await seed.createProviderKey({
+      display_name: "param-vertex-gemini-constrained-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.param", project: "proj-param", region: "us-central1" }),
+      api_base: `http://127.0.0.1:${addr.port}`,
+      request: { param_constraints: { temperature_max: 1 } },
+    });
+    await seed.createModel({
+      display_name: "pg-constrained",
+      provider: "google",
+      model_name: "gemini-2.5-flash",
+      provider_key_id: constrained.id,
+    });
     const models: Array<[string, string]> = [
       ["pg-25-flash", "gemini-2.5-flash"],
       ["pg-25-pro", "gemini-2.5-pro"],
@@ -500,6 +514,19 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       presencePenalty: 0.5,
       frequencyPenalty: -0.25,
     });
+  });
+
+  test("the provider key's temperature range applies to generationConfig", async (ctx) => {
+    if (skip(ctx)) return;
+    for (const stream of [false, true]) {
+      for (const [asked, delivered] of [[1.9, 1], [0.5, 0.5]]) {
+        const { result, sent } = await capture(() =>
+          chat({ model: "pg-constrained", messages: HI, temperature: asked, stream }),
+        );
+        expect(result.status, result.text).toBe(200);
+        expect(sent[0].body.generationConfig).toEqual({ temperature: delivered });
+      }
+    }
   });
 
   test("reasoning_effort becomes thinkingLevel on every Gemini model", async (ctx) => {
