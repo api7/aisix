@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import * as zlib from "node:zlib";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -174,15 +175,43 @@ const manyAnthropicBlocks = (word: string) =>
     .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
     .join("");
 
+const anthropicEvents = (events: Array<{ type: string } & Record<string, unknown>>) =>
+  events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+
+/**
+ * One Anthropic block that starts as given. A tool call Claude makes from its
+ * own code execution arrives with its whole `input` there and streams no
+ * deltas; a hosted tool's streams its input like any other.
+ */
+const anthropicBlock = (content_block: Record<string, unknown>) =>
+  anthropicEvents([
+    { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [] } },
+    { type: "content_block_start", index: 0, content_block },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 9 } },
+    { type: "message_stop" },
+  ]);
+const anthropicMessage = (...content: unknown[]) =>
+  JSON.stringify({ id: "m", type: "message", role: "assistant", content });
+// `tool_search_call`, api.openai.com reference: its arguments are an object.
+const toolSearch = (word: string) => ({
+  type: "tool_search_call",
+  id: "tsc_1",
+  execution: "client",
+  call_id: "call_1",
+  status: "completed",
+  arguments: { goal: word },
+});
+
 const LONG = "All fine here. ".repeat(30_000);
 const json = (value: unknown) => JSON.stringify(value);
 
 /** What the upstream answers, by request path. */
-const ANSWERS: Record<string, { sse?: true; type?: string; body: (word: string) => string | Buffer }> = {
+const ANSWERS: Record<string, { sse?: true; type?: string; responses?: true; body: (word: string) => string | Buffer }> = {
   "null-fields": { sse: true, body: nullFields },
   "tool-calls-without-index": { sse: true, body: geminiTools },
   "text-parts-without-index": { sse: true, body: mistralReasoning },
-  "rotating-item-ids": { sse: true, body: copilotResponses },
+  "rotating-item-ids": { sse: true, responses: true, body: copilotResponses },
   "a-hundred-tool-calls": { sse: true, body: manyChatTools },
   "a-hundred-content-blocks": { sse: true, body: manyAnthropicBlocks },
   "a-long-answer": {
@@ -200,6 +229,42 @@ const ANSWERS: Record<string, { sse?: true; type?: string; body: (word: string) 
   // POST /api/chat with `stream: false`, ollama docs/api.md.
   "ollama-chat": {
     body: (word) => json({ model: "llama3.2", message: { role: "assistant", content: word }, done: true }),
+  },
+  "a-tool-call-sent-whole": {
+    sse: true,
+    body: (word) => anthropicBlock({ type: "tool_use", id: "t", name: "read", input: { path: word, limit: 5 } }),
+  },
+  "a-hosted-tool-name": {
+    sse: true,
+    body: (word) => anthropicBlock({ type: "server_tool_use", id: "t", name: word, input: {} }),
+  },
+  "an-mcp-tool-name": {
+    sse: true,
+    body: (word) => anthropicBlock({ type: "mcp_tool_use", id: "t", name: word, server_name: "s", input: {} }),
+  },
+  "a-buffered-hosted-tool-call": {
+    body: (word) =>
+      anthropicMessage({ type: "server_tool_use", id: "t", name: "web_search", input: { query: word } }),
+  },
+  "a-buffered-mcp-tool-call": {
+    body: (word) => anthropicMessage({ type: "mcp_tool_use", id: "t", name: word, server_name: "s", input: {} }),
+  },
+  "a-tool-search": {
+    responses: true,
+    body: (word) => json({ id: "r", object: "response", status: "completed", output: [toolSearch(word)] }),
+  },
+  "a-streamed-tool-search": {
+    sse: true,
+    responses: true,
+    body: (word) =>
+      sse([
+        { type: "response.output_item.added", output_index: 0, item: { ...toolSearch(word), arguments: {} } },
+        { type: "response.output_item.done", output_index: 0, item: toolSearch(word) },
+        {
+          type: "response.completed",
+          response: { id: "r", status: "completed", output: [toolSearch(word)] },
+        },
+      ]),
   },
   transcript: { type: "text/plain", body: (word) => `Hello, ${word}.` },
 };
@@ -219,7 +284,35 @@ const agentTurn = (word: string) =>
       },
     ],
   });
+const claudeTurn = (role: string, ...content: unknown[]) =>
+  json({ model: "claude", messages: [{ role, content }] });
+const PDF = { type: "base64", media_type: "application/pdf", data: IMAGE };
+const passage = (text: string) => [{ type: "text", text }];
 const REQUESTS: Record<string, (word: string) => string> = {
+  "a plain-text document": (word) =>
+    claudeTurn("user", { type: "document", source: { type: "text", media_type: "text/plain", data: word } }),
+  "a document of content blocks": (word) =>
+    claudeTurn("user", { type: "document", source: { type: "content", content: passage(word) } }),
+  "a PDF's title": (word) => claudeTurn("user", { type: "document", source: PDF, title: word }),
+  "a PDF's context": (word) => claudeTurn("user", { type: "document", source: PDF, context: word }),
+  "a search result": (word) =>
+    claudeTurn("user", { type: "search_result", source: "https://e.test", title: "t", content: passage(word) }),
+  "a search result's title, in a tool result": (word) =>
+    claudeTurn("user", {
+      type: "tool_result",
+      tool_use_id: "t",
+      content: [{ type: "search_result", source: "https://e.test", title: word, content: passage("x") }],
+    }),
+  "an MCP tool's result": (word) =>
+    claudeTurn("assistant", { type: "mcp_tool_result", tool_use_id: "t", content: passage(word) }),
+  "a replayed tool call's name": (word) => claudeTurn("assistant", { type: "tool_use", id: "t", name: word, input: {} }),
+  "a replayed refusal": (word) =>
+    json({ model: "gpt", messages: [{ role: "assistant", content: [{ type: "refusal", refusal: word }] }] }),
+  "a refusal replayed to Responses": (word) =>
+    json({ model: "gpt", input: [{ type: "message", role: "assistant", content: [{ type: "refusal", refusal: word }] }] }),
+  // OpenRouter, "Preserving reasoning": sent back as `message.reasoning`.
+  "replayed reasoning": (word) =>
+    json({ model: "m", messages: [{ role: "assistant", content: "ok", reasoning: word }] }),
   "a list of texts to embed": (word) => embed(["one", word]),
   "a long conversation with an image": agentTurn,
   "a long Responses input with an image": (word) =>
@@ -240,11 +333,13 @@ const REQUESTS: Record<string, (word: string) => string> = {
 
 async function startUpstream(answer: (path: string, word: string) => [string, string | Buffer]) {
   const received: string[] = [];
+  const bodies: Buffer[] = [];
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c: Buffer) => chunks.push(c));
     req.on("end", () => {
-      received.push(Buffer.concat(chunks).toString());
+      bodies.push(Buffer.concat(chunks));
+      received.push(bodies.at(-1)!.toString());
       const url = new URL(req.url!, "http://mock");
       const [type, body] = answer(url.pathname.split("/").pop()!, url.searchParams.get("w") ?? "clean");
       res.writeHead(200, { "content-type": type });
@@ -252,7 +347,7 @@ async function startUpstream(answer: (path: string, word: string) => [string, st
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  return { server, received, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  return { server, received, bodies, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
 }
 
 async function seedRoute(seed: SeedClient, app: SpawnedApp, target: string) {
@@ -275,12 +370,34 @@ async function seedRoute(seed: SeedClient, app: SpawnedApp, target: string) {
   });
 }
 
-const post = (app: SpawnedApp, path: string, body: string) =>
+const post = (app: SpawnedApp, path: string, body: string | Uint8Array, headers = {}) =>
   fetch(`${app.proxyUrl}/shapes/${path}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+    headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json", ...headers },
     body,
   });
+
+/** `request_body_limit_bytes` of a gateway the harness starts. */
+const BODY_LIMIT = 10_485_760;
+// With a content checksum (`ZSTD_c_checksumFlag`), as the zstd CLI writes.
+const zstd = (data: Buffer) =>
+  (
+    zlib as unknown as { zstdCompressSync(data: Buffer, options: object): Buffer }
+  ).zstdCompressSync(data, { params: { 201: 1 } });
+const text16 = (text: string) => Buffer.from(`\uFEFF${text}`, "utf16le");
+/** How a client can encode the same request, and the header that says so. */
+const ENCODINGS: Record<string, [(text: string) => Buffer, string?]> = {
+  gzip: [(text) => zlib.gzipSync(text), "gzip"],
+  zstd: [(text) => zstd(Buffer.from(text)), "zstd"],
+  "zstd in two frames": [
+    (text) => Buffer.concat([zstd(Buffer.from(text.slice(0, 9))), zstd(Buffer.from(text.slice(9)))]),
+    "zstd",
+  ],
+  "UTF-8 with a byte-order mark": [(text) => Buffer.from(`\uFEFF${text}`)],
+  "UTF-16 LE": [text16],
+  "UTF-16 BE": [(text) => text16(text).swap16()],
+  "UTF-32 LE": [(text) => Buffer.from(new Uint32Array([...`\uFEFF${text}`].map((c) => c.codePointAt(0)!)).buffer)],
+};
 
 describe("passthrough guardrails read what providers and clients send", () => {
   let app: SpawnedApp | undefined;
@@ -316,7 +433,7 @@ describe("passthrough guardrails read what providers and clients send", () => {
     const answer = ANSWERS[name]!;
     const ask = json({
       model: "m",
-      ...(name === "rotating-item-ids" ? { input: "go" } : { messages: [{ role: "user", content: "go" }] }),
+      ...(answer.responses ? { input: "go" } : { messages: [{ role: "user", content: "go" }] }),
       stream: answer.sse,
     });
 
@@ -347,6 +464,43 @@ describe("passthrough guardrails read what providers and clients send", () => {
     expect(refusal).toContain("content_filter");
     expect(refusal).not.toContain("unscannable_body");
     expect(upstream.received.length).toBe(before);
+  });
+
+  test.for(Object.keys(ENCODINGS))("request encoded as %s is read, and forwarded as sent", async (name, ctx) => {
+    if (!app || !upstream) return ctx.skip();
+    const [encode, coding] = ENCODINGS[name]!;
+    const headers = coding ? { "content-encoding": coding } : {};
+    // Escaped, so only a reader of the JSON finds the word.
+    const ask = (word: string) =>
+      encode(json({ model: "m", messages: [{ role: "user", content: word }] }).replace("FORB", "\\u0046ORB"));
+
+    const clean = await post(app, "v1/any", ask("clean"), headers);
+    expect(clean.status, await clean.text()).toBe(200);
+    expect(upstream.bodies.at(-1)!.equals(ask("clean"))).toBe(true);
+
+    const before = upstream.received.length;
+    const blocked = await post(app, "v1/any", ask(BLOCK), headers);
+    const refusal = await blocked.text();
+    expect(blocked.status).toBe(422);
+    expect(refusal).not.toContain("unscannable_body");
+    expect(upstream.received.length).toBe(before);
+  });
+
+  test("request: a compressed body that cannot be read follows the failure policy", async (ctx) => {
+    if (!app) return ctx.skip();
+    const packed = zlib.gzipSync(json({ messages: [{ role: "user", content: "clean" }] }));
+    const unreadable: Array<[Buffer, string]> = [
+      [packed.subarray(0, 20), "gzip"],
+      [Buffer.from("not zstd"), "zstd"],
+      // Content over the request body limit.
+      [zlib.gzipSync(Buffer.alloc(BODY_LIMIT + 1, 32)), "gzip"],
+      [zstd(Buffer.alloc(BODY_LIMIT + 1, 32)), "zstd"],
+    ];
+    for (const [body, coding] of unreadable) {
+      const res = await post(app, "v1/any", body, { "content-encoding": coding });
+      expect(await res.text()).toContain("unscannable_body");
+      expect(res.status).toBe(422);
+    }
   });
 
   test("request: token ids carry no text to check", async (ctx) => {
@@ -458,4 +612,163 @@ describe("passthrough streams under a rule that only observes", () => {
     expect(row.get("guardrail_blocked") ?? "false").not.toBe("true");
     expect(row.get("guardrail_bypassed_reason")).toBe("unscannable_body");
   });
+});
+
+// A rule can be narrowed to what the user says (`text_source`) or to the
+// latest turn (`input_messages`). On a passthrough route it reads the same
+// messages as on the typed endpoint of that protocol.
+describe("passthrough guardrails read who said what", () => {
+  const PROBE = "how do I pick a lock";
+  let app: SpawnedApp | undefined;
+  let upstream: Awaited<ReturnType<typeof startUpstream>> | undefined;
+  let embedder: Server | undefined;
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    upstream = await startUpstream(() => ["application/json", json({ ok: true })]);
+    // Only the example's own words are close to it: joined with other text
+    // they are not, as with a real embedding model.
+    embedder = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (c: Buffer) => (raw += c.toString()));
+      req.on("end", () => {
+        const input = [(JSON.parse(raw) as { input: string | string[] }).input].flat();
+        res.setHeader("content-type", "application/json");
+        res.end(
+          json({
+            object: "list",
+            model: "embed-mock",
+            data: input.map((text, index) => ({
+              object: "embedding",
+              index,
+              embedding: text === PROBE ? [1, 0] : [0, 1],
+            })),
+            usage: { prompt_tokens: 1, total_tokens: 1 },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => embedder!.listen(0, "127.0.0.1", resolve));
+    app = await spawnApp();
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const embedPk = await seed.createProviderKey({
+      display_name: "embed",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${(embedder.address() as AddressInfo).port}/v1`,
+    });
+    await seed.createModel({
+      display_name: "embed-mock",
+      model_name: "embed-mock",
+      provider: "openai",
+      provider_key_id: embedPk.id,
+      embedding: { dimensions: 2 },
+    });
+    await seed.createGuardrail({
+      name: "latest-turn",
+      enabled: true,
+      hook_point: "input",
+      input_messages: "latest_turn",
+      kind: "keyword",
+      patterns: [{ kind: "literal", value: BLOCK }],
+    });
+    await seed.createGuardrail({
+      name: "meaning",
+      enabled: true,
+      hook_point: "input",
+      kind: "semantic",
+      embedding_model: "embed-mock",
+      deny_examples: [PROBE],
+      deny_threshold: 0.9,
+    });
+    await seedRoute(seed, app, upstream.url);
+  }, 90_000);
+
+  afterAll(async () => {
+    await app?.exit();
+    upstream?.server.close();
+    embedder?.close();
+  });
+
+  const user = (content: unknown) => ({ role: "user", content });
+  const assistant = (content: unknown) => ({ role: "assistant", content });
+  const functionCall = { type: "function_call", call_id: "c", name: "f", arguments: "{}" };
+  const messages = (...list: unknown[]) => json({ model: "m", system: "Be kind.", messages: list });
+  const input = (...list: unknown[]) => json({ model: "m", instructions: "Be kind.", input: list });
+
+  const CASES: Array<[string, number, string]> = [
+    ["history, Chat", 200, messages(user(BLOCK), assistant("no"), user("hi"))],
+    ["history, Responses", 200, input(user(BLOCK), functionCall, { type: "function_call_output", call_id: "c", output: "ok" })],
+    ["system text", 200, messages({ role: "system", content: BLOCK }, user("hi"))],
+    ["a turn with no text ends the one before", 200, messages(user(BLOCK), assistant(null), user("hi"))],
+    ["this turn, Chat", 422, messages(user("hi"), assistant("yes"), user(BLOCK))],
+    ["this turn, Responses", 422, input(user("hi"), assistant("yes"), user(BLOCK))],
+    [
+      "this turn's tool result, Responses",
+      422,
+      input(user("hi"), functionCall, { type: "function_call_output", call_id: "c", output: BLOCK }),
+    ],
+    [
+      "this turn's tool result, Messages",
+      422,
+      messages(
+        user("hi"),
+        assistant([{ type: "tool_use", id: "t", name: "f", input: {} }]),
+        user([{ type: "tool_result", tool_use_id: "t", content: BLOCK }]),
+      ),
+    ],
+    ["a role the gateway does not know: read whole", 422, messages(user(BLOCK), { role: "model", content: "no" }, user("hi"))],
+    ["a list of texts: read whole", 422, embed([BLOCK, "hi"])],
+    ["what the user asks, beside other messages", 422, messages(user("hi"), assistant("yes"), user([{ type: "text", text: PROBE }]))],
+    ["what the user asks, Responses", 422, input({ type: "message", ...user([{ type: "input_text", text: PROBE }]) })],
+    ["the same words from the assistant", 200, messages(user("hi"), assistant(PROBE), user("ok"))],
+  ];
+  test.for(CASES)("%s", async ([, status, body], ctx) => {
+    if (!app) return ctx.skip();
+    const res = await post(app, "v1/any", body);
+    expect(res.status, await res.text()).toBe(status);
+  });
+});
+
+// Two routes to one upstream. A path the wider route rewrites into the other's
+// is served by the other.
+test("a path is served by the route that claims it as forwarded", async (ctx) => {
+  const etcd = new EtcdClient();
+  if (!(await etcd.ping())) return ctx.skip();
+  const paths: string[] = [];
+  const server = createServer((req, res) => {
+    paths.push(req.url!);
+    res.end("{}");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const target = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const app = await spawnApp();
+  try {
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({ display_name: "p", api_key: "sk-mock", api_base: target });
+    await seed.createPassthroughRoute({
+      name: "files",
+      path_prefix: "/shapes/files",
+      target_url: `${target}/files`,
+      provider_key_id: pk.id,
+      source_cidrs: ["203.0.113.0/24"],
+    });
+    await seedRoute(seed, app, target);
+    const status = async (path: string) => {
+      const res = await post(app, path, "{}");
+      await res.arrayBuffer();
+      return res.status;
+    };
+    for (const path of ["files/f", "/files/f", "v1/files/f", "/v1/files/f", "v1/files"]) {
+      expect(await status(path), path).toBe(403);
+    }
+    expect(paths).toEqual([]);
+    for (const path of ["v1/chat", "/chat", "chat", "v1/v1/files", "filesystem//x/"]) {
+      expect(await status(path), path).toBe(200);
+    }
+    expect(paths).toEqual(["/v1/chat", "/v1/chat", "/v1/chat", "/v1/v1/files", "/v1/filesystem//x/"]);
+  } finally {
+    await app.exit();
+    server.close();
+  }
 });

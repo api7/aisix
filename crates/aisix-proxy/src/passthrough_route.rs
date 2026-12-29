@@ -723,7 +723,13 @@ async fn dispatch(
     // top-level keys; the response and stream frames reuse it. Keep a
     // malformed JSON-like root distinct from an ordinary opaque body: a
     // failed selector must never silently become a whole-body raw scan.
-    let (protocol, probe_error) = match probe_json(&body_bytes) {
+    let decoded_body = decode_request_body(&incoming_headers, &body_bytes, body_limit);
+    let probe = match &decoded_body {
+        None => probe_json(&body_bytes),
+        Some(Ok(decoded)) => probe_json(decoded),
+        Some(Err(())) => JsonProbe::Unevaluable(crate::json_splice::SpliceError::unevaluable()),
+    };
+    let (protocol, probe_error) = match probe {
         JsonProbe::Raw => (PassthroughProtocol::Raw, None),
         JsonProbe::Protocol(protocol) => (protocol, None),
         JsonProbe::Unevaluable(error) => (PassthroughProtocol::Raw, Some(error)),
@@ -842,20 +848,26 @@ async fn dispatch(
             .map_or("", |pk| pk.id.as_str()),
     )
     .map_or(body_bytes, Bytes::from);
+    // What the gateway reads of the request from here on: the body itself, or
+    // its decoded copy. `body_bytes` is what goes upstream.
+    let readable_body = match decoded_body {
+        None => body_bytes.clone(),
+        Some(decoded) => decoded.unwrap_or_default(),
+    };
     crate::usage_attr::note_failure_request(snapshot, || {
-        String::from_utf8_lossy(&body_bytes).into_owned()
+        String::from_utf8_lossy(&readable_body).into_owned()
     });
-    let raw_shape = detect_raw_usage_shape(protocol, &body_bytes);
+    let raw_shape = detect_raw_usage_shape(protocol, &readable_body);
     let metering = metering_protocol(protocol, raw_shape, &path);
 
     // INPUT guardrails on the (envelope-extracted) request text.
     if !resolved_chain.is_empty() {
-        let request_text =
-            probe_error.map_or_else(|| try_request_guardrail_text(protocol, &body_bytes), Err);
-        let text = match request_text {
-            Ok(text) => Some(text),
+        let request_scan =
+            probe_error.map_or_else(|| try_request_scan(protocol, &readable_body), Err);
+        let scan = match request_scan {
+            Ok(scan) => Some(scan),
             Err(err) if !err.is_unevaluable() => {
-                Some(request_guardrail_text(protocol, &body_bytes))
+                Some(request_scan_with_error(protocol, &readable_body, &mut None))
             }
             Err(err)
                 if !aisix_guardrails::Guardrail::refuses_unevaluable_input(&resolved_chain) =>
@@ -886,11 +898,9 @@ async fn dispatch(
                 ));
             }
         };
-        if let Some(text) = text {
-            let chat = aisix_gateway::ChatFormat::new(
-                route.name.clone(),
-                vec![aisix_gateway::ChatMessage::user(text)],
-            );
+        if let Some(scan) = scan {
+            let chat =
+                aisix_gateway::ChatFormat::new(route.name.clone(), scan.into_chat_messages());
             let (verdict, hits) = aisix_guardrails::Guardrail::check_input_unmaskable_observed(
                 &resolved_chain,
                 &chat,
@@ -937,10 +947,10 @@ async fn dispatch(
     // Structure matters to an audit (roles, tool definitions, parameters),
     // and the capture truncator is JSON-aware, so it reduces the body
     // rather than cutting it mid-token.
-    let captured_prompt = content_cap.map(|_| String::from_utf8_lossy(&body_bytes).into_owned());
+    let captured_prompt = content_cap.map(|_| String::from_utf8_lossy(&readable_body).into_owned());
 
     // The alias the caller addressed, for the usage event's attribution.
-    let requested_model = body_model_name(&body_bytes);
+    let requested_model = body_model_name(&readable_body);
 
     // Rate limits AFTER the input guardrail so a content block doesn't burn
     // an RPM slot (matching the typed endpoints). The body's `model` field
@@ -952,7 +962,7 @@ async fn dispatch(
         .as_ref()
         .map(|pk| pk.value.provider.to_ascii_lowercase())
         .filter(|prov| !prov.is_empty())
-        .and_then(|prov| body_model_rate_limit(snapshot, &prov, &body_bytes));
+        .and_then(|prov| body_model_rate_limit(snapshot, &prov, &readable_body));
 
     // ----- outbound request -----
 
@@ -1281,7 +1291,8 @@ async fn dispatch(
         telemetry.streaming = true;
         telemetry.stream_token_buckets = reservation.keys();
         if readable {
-            telemetry.record = StreamRecord::new(metering, &telemetry.requested_model, &body_bytes);
+            telemetry.record =
+                StreamRecord::new(metering, &telemetry.requested_model, &readable_body);
         }
         let stream_hold = reservation.into_stream_hold();
         // Non-success replies, and success replies in a content coding, are
@@ -1356,7 +1367,7 @@ async fn dispatch(
     let requested_model = telemetry.requested_model.clone();
     let call = answered.then_some(crate::token_estimate::RelayedCall {
         model: &requested_model,
-        request: &body_bytes,
+        request: &readable_body,
         limiter: &state.limiter,
         reservation: &reservation,
         attempt_started,
@@ -1693,6 +1704,85 @@ fn replay_messages_envelopes(
         std::borrow::Cow::Owned(replayed) => serde_json::to_vec(&replayed).ok(),
         std::borrow::Cow::Borrowed(_) => None,
     }
+}
+
+/// A readable copy of a request body whose bytes are not UTF-8 text as sent:
+/// one in a gzip or zstd content coding, or JSON behind a Unicode byte-order
+/// mark. `None` when the body reads as it is, `Err` when the coding does not
+/// decode or its content is over the request body limit.
+fn decode_request_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+    limit_bytes: usize,
+) -> Option<Result<Bytes, ()>> {
+    let mut codings = headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|coding| coding.trim().to_ascii_lowercase())
+        .filter(|coding| !coding.is_empty() && coding != "identity");
+    let content = match (codings.next().as_deref(), codings.next()) {
+        _ if body.is_empty() => return None,
+        (Some("gzip" | "x-gzip"), None) => {
+            read_within(flate2::read::MultiGzDecoder::new(&body[..]), limit_bytes)
+        }
+        (Some("zstd"), None) => read_zstd_within(body, limit_bytes),
+        _ => return decode_byte_order_mark(body).map(Ok),
+    };
+    Some(content.map(|content| decode_byte_order_mark(&content).unwrap_or(Bytes::from(content))))
+}
+
+/// Everything `reader` yields, unless it fails or yields more than
+/// `limit_bytes` (`0` = no limit, as for the request body itself).
+fn read_within(reader: impl std::io::Read, limit_bytes: usize) -> Result<Vec<u8>, ()> {
+    use std::io::Read;
+    let cap = crate::error::body_read_cap(limit_bytes);
+    let mut out = Vec::new();
+    reader
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| ())?;
+    (out.len() <= cap).then_some(out).ok_or(())
+}
+
+fn read_zstd_within(mut body: &[u8], limit_bytes: usize) -> Result<Vec<u8>, ()> {
+    let cap = crate::error::body_read_cap(limit_bytes);
+    let mut out = Vec::new();
+    // The content is one or more frames; the decoder reads one.
+    while !body.is_empty() {
+        let frame = ruzstd::decoding::StreamingDecoder::new(&mut body).map_err(|_| ())?;
+        out.extend(read_within(frame, limit_bytes)?);
+        if out.len() > cap {
+            return Err(());
+        }
+    }
+    Ok(out)
+}
+
+/// The UTF-8 text of a JSON body that starts with a byte-order mark. Only
+/// JSON, because other bytes can start with the same values.
+fn decode_byte_order_mark(body: &[u8]) -> Option<Bytes> {
+    fn utf16(rest: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|b| unit([b[0], b[1]])).collect();
+        String::from_utf16_lossy(&units)
+    }
+    fn utf32(rest: &[u8], unit: fn([u8; 4]) -> u32) -> String {
+        rest.chunks_exact(4)
+            .map(|b| char::from_u32(unit([b[0], b[1], b[2], b[3]])))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    }
+    let text = match body {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        // Before UTF-16 LE, whose mark is a prefix of this one.
+        [0xFF, 0xFE, 0, 0, rest @ ..] => utf32(rest, u32::from_le_bytes),
+        [0, 0, 0xFE, 0xFF, rest @ ..] => utf32(rest, u32::from_be_bytes),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => return None,
+    };
+    raw_json_container_like(text.as_bytes()).then(|| Bytes::from(text))
 }
 
 /// The body envelope detected for one exchange. Not configuration:
@@ -2695,24 +2785,38 @@ fn append_raw_text_value(
             append_typed_top_level_strings(out, part_body, "text", scan_error)?;
         } else {
             append_raw_top_level_strings(out, part_body, "text")?;
+            if kind.as_deref() == Some("refusal") {
+                append_raw_top_level_strings(out, part_body, "refusal")?;
+            }
         }
     }
     Some(())
 }
 
-/// Source-preserving request text from Anthropic-compatible content blocks.
-/// It mirrors [`request_content_text`]: `text`, nested `tool_result`, a
-/// `tool_use` input, and plaintext `thinking` are input; image/document and
-/// signed `redacted_thinking` payloads are deliberately opaque. An ambiguous
-/// duplicate `type` is scanned as source rather than becoming a bypass.
+/// Source-preserving request text from Chat content parts and Anthropic
+/// content blocks: `text`, `refusal`, a `tool_use` name and input, plaintext
+/// `thinking`, a `search_result`, and what a `document` holds as text. Images,
+/// files (base64, URL or PDF documents) and signed `redacted_thinking`
+/// payloads are deliberately opaque. An ambiguous duplicate `type` is scanned
+/// as source rather than becoming a bypass. The content of a `tool_result` or
+/// `mcp_tool_result` goes to `tool_results`.
 fn append_chat_request_content_strings(
     out: &mut String,
+    tool_results: &mut String,
     content: &RawJson<'_>,
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
     enum Work<'a> {
-        Content { value: RawJson<'a>, depth: usize },
-        Block { value: RawJson<'a>, depth: usize },
+        Content {
+            value: RawJson<'a>,
+            depth: usize,
+            in_tool_result: bool,
+        },
+        Block {
+            value: RawJson<'a>,
+            depth: usize,
+            in_tool_result: bool,
+        },
     }
 
     // `tool_result.content` can itself contain another `tool_result`. Keep
@@ -2728,10 +2832,17 @@ fn append_chat_request_content_strings(
     let mut work = vec![Work::Content {
         value: *content,
         depth: 0,
+        in_tool_result: false,
     }];
     while let Some(work_item) = work.pop() {
+        let (Work::Content { in_tool_result, .. } | Work::Block { in_tool_result, .. }) = work_item;
+        let out = if in_tool_result {
+            &mut *tool_results
+        } else {
+            &mut *out
+        };
         match work_item {
-            Work::Content { value, depth } => {
+            Work::Content { value, depth, .. } => {
                 let value_text = value.get().trim_start();
                 if value_text.starts_with('"') {
                     append_raw_string_value(out, &value)?;
@@ -2760,11 +2871,13 @@ fn append_chat_request_content_strings(
                 work.extend(blocks.into_iter().rev().map(|block| Work::Block {
                     value: block,
                     depth,
+                    in_tool_result,
                 }));
             }
             Work::Block {
                 value: block,
                 depth,
+                ..
             } => {
                 if !raw_is_object(&block) {
                     mark_unevaluable(scan_error);
@@ -2798,11 +2911,27 @@ fn append_chat_request_content_strings(
                 }
                 match kind.as_deref() {
                     Some("redacted_thinking") => {}
-                    Some("tool_result") => {
-                        let Some(nested) = raw_top_level_values(block_body, "content") else {
+                    Some(
+                        kind @ ("tool_result" | "mcp_tool_result" | "search_result" | "document"),
+                    ) => {
+                        let is_tool_result = matches!(kind, "tool_result" | "mcp_tool_result");
+                        if !is_tool_result {
+                            for key in ["title", "context", "text"] {
+                                append_raw_top_level_strings(out, block_body, key)?;
+                            }
+                        }
+                        let nested = if kind == "document" {
+                            document_source_content(out, block_body)
+                        } else {
+                            raw_top_level_values(block_body, "content")
+                        };
+                        let Some(mut nested) = nested else {
                             mark_unevaluable(scan_error);
                             return None;
                         };
+                        if !is_tool_result {
+                            nested.retain(|value| value.get().starts_with(['"', '[']));
+                        }
                         if nested.is_empty() {
                             continue;
                         }
@@ -2816,14 +2945,14 @@ fn append_chat_request_content_strings(
                             }
                             return None;
                         };
-                        work.extend(
-                            nested
-                                .into_iter()
-                                .rev()
-                                .map(|value| Work::Content { value, depth }),
-                        );
+                        work.extend(nested.into_iter().rev().map(|value| Work::Content {
+                            value,
+                            depth,
+                            in_tool_result: in_tool_result || is_tool_result,
+                        }));
                     }
                     Some("tool_use") => {
+                        append_raw_top_level_strings(out, block_body, "name")?;
                         let Some(inputs) = raw_top_level_values(block_body, "input") else {
                             mark_unevaluable(scan_error);
                             return None;
@@ -2842,12 +2971,35 @@ fn append_chat_request_content_strings(
                     Some("text") => {
                         append_typed_top_level_strings(out, block_body, "text", scan_error)?
                     }
+                    Some("refusal") => {
+                        append_raw_top_level_strings(out, block_body, "refusal")?;
+                        append_raw_top_level_strings(out, block_body, "text")?
+                    }
                     _ => append_raw_top_level_strings(out, block_body, "text")?,
                 }
             }
         }
     }
     Some(())
+}
+
+/// The text a `document` block's `source` holds inline: a `text` source's
+/// `data` is appended, a `content` source's blocks are returned. A base64 or
+/// URL source is a file.
+fn document_source_content<'a>(out: &mut String, block_body: &'a [u8]) -> Option<Vec<RawJson<'a>>> {
+    let mut nested = Vec::new();
+    for source in raw_top_level_values(block_body, "source")? {
+        if !raw_is_object(&source) {
+            continue;
+        }
+        let source_body = source.source.as_bytes();
+        match raw_top_level_unique_type(source_body).ok()?.as_deref() {
+            Some("text") => append_raw_top_level_strings(out, source_body, "data")?,
+            Some("content") => nested.extend(raw_top_level_values(source_body, "content")?),
+            _ => {}
+        }
+    }
+    Some(nested)
 }
 
 /// Request text of a replayed reasoning part's `key`: an Anthropic
@@ -2913,8 +3065,56 @@ fn append_reasoning_entry_strings(
     Some(())
 }
 
+/// The request text a guardrail reads, one entry per message with the role
+/// that said it, so a rule narrowed to the user's messages or to the latest
+/// turn reads what it would on the typed endpoint. What no message carries
+/// (instructions, tool definitions, every other field) is the first, system
+/// one.
+#[derive(Default)]
+struct RequestScan {
+    messages: Vec<(aisix_gateway::Role, String)>,
+    /// The body names no roles, or one that cannot be read: it is checked as
+    /// one user text.
+    whole: bool,
+}
+
+impl RequestScan {
+    fn whole(text: String) -> Self {
+        Self {
+            messages: vec![(aisix_gateway::Role::User, text)],
+            whole: true,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.messages
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A message with no text is kept: it can still be where a turn ends.
+    fn into_chat_messages(self) -> Vec<aisix_gateway::ChatMessage> {
+        use aisix_gateway::{ChatMessage, Role};
+        if self.whole {
+            return vec![ChatMessage::user(self.text())];
+        }
+        self.messages
+            .into_iter()
+            .map(|(role, text)| match role {
+                Role::System | Role::Developer => ChatMessage::system(text),
+                Role::User => ChatMessage::user(text),
+                Role::Assistant => ChatMessage::assistant(text),
+                Role::Tool | Role::Function => ChatMessage::tool(text),
+            })
+            .collect()
+    }
+}
+
 fn append_chat_request_message_strings(
-    out: &mut String,
+    scan: &mut RequestScan,
     message: &RawJson<'_>,
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
@@ -2923,26 +3123,28 @@ fn append_chat_request_message_strings(
         return None;
     }
     let message_body = message.get().as_bytes();
-    append_scan_text(
-        out,
-        &decoded_json_string_values_except_root_keys(
-            message_body,
-            &[
-                "content",
-                "tool_calls",
-                "reasoning_content",
-                "reasoning",
-                "tool_call_id",
-            ],
-            scan_error,
-        )?,
-    )?;
+    let role = raw_top_level_unique_value(message_body, "role")
+        .ok()
+        .flatten()
+        .and_then(|role| serde_json::from_str::<aisix_gateway::Role>(role.get()).ok());
+    let mut excluded = vec![
+        "content",
+        "tool_calls",
+        "reasoning_content",
+        "reasoning",
+        "tool_call_id",
+    ];
+    excluded.extend(role.map(|_| "role"));
+    let mut text =
+        decoded_json_string_values_except_root_keys(message_body, &excluded, scan_error)?;
+    let out = &mut text;
+    let mut tool_results = String::new();
     let Some(contents) = raw_top_level_values(message_body, "content") else {
         mark_unevaluable(scan_error);
         return None;
     };
     for content in contents {
-        append_chat_request_content_strings(out, &content, scan_error)?;
+        append_chat_request_content_strings(out, &mut tool_results, &content, scan_error)?;
     }
     let Some(tool_calls) = raw_top_level_values(message_body, "tool_calls") else {
         mark_unevaluable(scan_error);
@@ -2952,6 +3154,21 @@ fn append_chat_request_message_strings(
         append_chat_request_tool_call_strings(out, &tool_calls, scan_error)?;
     }
     append_raw_top_level_strings(out, message_body, "reasoning_content")?;
+    append_raw_top_level_strings(out, message_body, "reasoning")?;
+    // An Anthropic user message answers a tool call beside what the user says.
+    if role == Some(aisix_gateway::Role::User) && !tool_results.is_empty() {
+        let only_tool_results = text.is_empty();
+        scan.messages
+            .push((aisix_gateway::Role::Tool, tool_results));
+        if only_tool_results {
+            return Some(());
+        }
+    } else {
+        append_scan_text(out, &tool_results)?;
+    }
+    scan.whole |= role.is_none();
+    scan.messages
+        .push((role.unwrap_or(aisix_gateway::Role::User), text));
     Some(())
 }
 
@@ -2987,10 +3204,10 @@ fn append_chat_request_tool_call_strings(
     Some(())
 }
 
-fn decoded_chat_request_string_values(
+fn decoded_chat_request_scan(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
-) -> Option<String> {
+) -> Option<RequestScan> {
     let mut out = decoded_json_string_values_except_root_keys(
         body,
         &["model", "system", "messages"],
@@ -3001,11 +3218,19 @@ fn decoded_chat_request_string_values(
         return None;
     };
     for system in system_values {
-        append_chat_request_content_strings(&mut out, &system, scan_error)?;
+        let mut nested = String::new();
+        append_chat_request_content_strings(&mut out, &mut nested, &system, scan_error)?;
+        append_scan_text(&mut out, &nested)?;
     }
     let Some(message_values) = raw_top_level_values(body, "messages") else {
         mark_unevaluable(scan_error);
         return None;
+    };
+    let mut scan = RequestScan {
+        messages: vec![(aisix_gateway::Role::System, out)],
+        // Which of two `messages` the upstream reads is its own choice, so
+        // neither can decide what the latest turn is.
+        whole: message_values.len() != 1,
     };
     for array in message_values {
         // The selected (last) carrier made this a Chat envelope. Preserve
@@ -3016,10 +3241,10 @@ fn decoded_chat_request_string_values(
             return None;
         };
         for message in messages {
-            append_chat_request_message_strings(&mut out, &message, scan_error)?;
+            append_chat_request_message_strings(&mut scan, &message, scan_error)?;
         }
     }
-    Some(out)
+    Some(scan)
 }
 
 fn append_responses_item_strings(
@@ -3057,6 +3282,12 @@ fn append_responses_item_strings(
     let kind = kind.as_deref().unwrap_or_default();
     let mut excluded = text_keys.to_vec();
     excluded.extend(["call_id", "approval_request_id"]);
+    if matches!(raw_top_level_unique_string(item_body, "role"), Ok(Some(_))) {
+        excluded.push("role");
+    }
+    if kind == "message" {
+        excluded.push("type");
+    }
     if kind.ends_with("_call")
         || kind.ends_with("_call_output")
         || matches!(
@@ -3096,26 +3327,49 @@ fn raw_is_token_ids(raw: &RawJson<'_>) -> bool {
     is_number(raw) || raw_array_items(raw).is_some_and(|items| items.iter().all(is_number))
 }
 
-fn decoded_responses_request_string_values(
+/// The role an `input[]` item replays, as `/v1/responses` reads it.
+fn responses_request_item_role(item: &RawJson<'_>) -> Option<aisix_gateway::Role> {
+    if !raw_is_object(item) {
+        return None;
+    }
+    let member = |key| raw_top_level_unique_string(item.get().as_bytes(), key).ok();
+    Some(crate::responses::responses_item_role(&serde_json::json!({
+        "role": member("role")?,
+        "type": member("type")?,
+    })))
+}
+
+fn decoded_responses_request_scan(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
-) -> Option<String> {
-    let mut out =
-        decoded_json_string_values_except_root_keys(body, &["model", "input"], scan_error)?;
-    for input in raw_top_level_values(body, "input")? {
+) -> Option<RequestScan> {
+    use aisix_gateway::Role;
+    let rest = decoded_json_string_values_except_root_keys(body, &["model", "input"], scan_error)?;
+    let inputs = raw_top_level_values(body, "input")?;
+    let mut scan = RequestScan {
+        messages: vec![(Role::System, rest)],
+        whole: inputs.len() != 1,
+    };
+    for input in inputs {
         let value = input.get().trim_start();
         if value.starts_with('"') {
-            append_raw_string_value(&mut out, &input)?;
+            let mut text = String::new();
+            append_raw_string_value(&mut text, &input)?;
+            scan.messages.push((Role::User, text));
         } else if value.starts_with('[') {
             for item in raw_array_items(&input)? {
-                append_responses_item_strings(&mut out, &item, scan_error)?;
+                let mut text = String::new();
+                append_responses_item_strings(&mut text, &item, scan_error)?;
+                let role = responses_request_item_role(&item);
+                scan.whole |= role.is_none();
+                scan.messages.push((role.unwrap_or(Role::User), text));
             }
         } else {
             mark_unevaluable(scan_error);
             return None;
         }
     }
-    Some(out)
+    Some(scan)
 }
 
 fn decoded_completions_request_string_values(
@@ -3149,63 +3403,59 @@ fn decoded_completions_request_string_values(
 /// duplicate keys and stops at its default nesting limit. Scan decoded source
 /// values while preserving typed opaque boundaries: signed Anthropic
 /// `redacted_thinking`, image, and document payloads are not caller text.
-fn request_guardrail_text_with_scan_error(
+fn request_scan_with_error(
     protocol: PassthroughProtocol,
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
-) -> String {
-    let raw = || String::from_utf8_lossy(body).into_owned();
-    match protocol {
-        PassthroughProtocol::Raw => decoded_json_string_values(body).unwrap_or_else(raw),
+) -> RequestScan {
+    let scan = match protocol {
+        PassthroughProtocol::Raw => {
+            return RequestScan::whole(
+                decoded_json_string_values(body)
+                    .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned()),
+            )
+        }
         PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
-            // A malformed Chat carrier is unevaluable rather than a reason
-            // to send its opaque media source through an input guardrail.
-            match decoded_chat_request_string_values(body, scan_error) {
-                Some(text) => text,
-                None => {
-                    mark_unevaluable(scan_error);
-                    String::new()
-                }
-            }
+            decoded_chat_request_scan(body, scan_error)
         }
         PassthroughProtocol::OpenaiCompletions => {
-            match decoded_completions_request_string_values(body, scan_error) {
-                Some(text) => text,
-                None => {
-                    mark_unevaluable(scan_error);
-                    String::new()
-                }
-            }
+            decoded_completions_request_string_values(body, scan_error).map(RequestScan::whole)
         }
-        PassthroughProtocol::OpenaiResponses => {
-            match decoded_responses_request_string_values(body, scan_error) {
-                Some(text) => text,
-                None => {
-                    mark_unevaluable(scan_error);
-                    String::new()
-                }
-            }
-        }
-    }
+        PassthroughProtocol::OpenaiResponses => decoded_responses_request_scan(body, scan_error),
+    };
+    // A malformed carrier is unevaluable rather than a reason to send its
+    // opaque media source through an input guardrail.
+    scan.unwrap_or_else(|| {
+        mark_unevaluable(scan_error);
+        RequestScan::default()
+    })
 }
 
-fn request_guardrail_text(protocol: PassthroughProtocol, body: &[u8]) -> String {
-    let mut ignored_scan_error = None;
-    request_guardrail_text_with_scan_error(protocol, body, &mut ignored_scan_error)
-}
-
-/// Like [`request_guardrail_text`], but preserves scanner failures from the
+/// Like [`request_scan_with_error`], but preserves scanner failures from the
 /// exact typed source selectors that read a value for input inspection.
+fn try_request_scan(
+    protocol: PassthroughProtocol,
+    body: &[u8],
+) -> Result<RequestScan, crate::json_splice::SpliceError> {
+    if matches!(protocol, PassthroughProtocol::Raw) {
+        return try_raw_json_string_values(body).map(RequestScan::whole);
+    }
+    let mut scan_error = None;
+    let scan = request_scan_with_error(protocol, body, &mut scan_error);
+    scan_error.map_or(Ok(scan), Err)
+}
+
+#[cfg(test)]
+fn request_guardrail_text(protocol: PassthroughProtocol, body: &[u8]) -> String {
+    request_scan_with_error(protocol, body, &mut None).text()
+}
+
+#[cfg(test)]
 fn try_request_guardrail_text(
     protocol: PassthroughProtocol,
     body: &[u8],
 ) -> Result<String, crate::json_splice::SpliceError> {
-    if matches!(protocol, PassthroughProtocol::Raw) {
-        return try_raw_json_string_values(body);
-    }
-    let mut scan_error = None;
-    let text = request_guardrail_text_with_scan_error(protocol, body, &mut scan_error);
-    scan_error.map_or(Ok(text), Err)
+    try_request_scan(protocol, body).map(|scan| scan.text())
 }
 
 /// Return the string field which an explicitly typed Chat content part

@@ -212,9 +212,11 @@ redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "conn
 # 0.13 default-features=false + rustls, so this stays rustls-only — no OpenSSL /
 # native-tls (same posture as the SLS sub-crates above).
 object_store = { version = "0.14", default-features = false, features = ["aws", "gcp", "azure"] }
-# NDJSON gzip for the object-storage sink. flate2's default miniz_oxide backend
-# is pure Rust — no zlib/C, consistent with the no-OpenSSL posture.
+# NDJSON gzip for the object-storage sink, and reading a compressed
+# passthrough request body. flate2's default miniz_oxide backend is pure
+# Rust — no zlib/C, consistent with the no-OpenSSL posture; so is ruzstd.
 flate2 = "1"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 # AWS SDK — kind=bedrock guardrail dispatcher (PRD-09c §6 Phase 2).
 # Pulled into aisix-guardrails only; opt-out via `--no-default-features`
