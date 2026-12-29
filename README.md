@@ -56,6 +56,9 @@ for centralized management with team governance, budgets, audit, and a dashboard
 One container. No control plane, no database, no configuration store — the gateway reads
 every dynamic resource from one declarative `resources.yaml`.
 
+Put both files in a directory of their own, readable by other users (the container runs
+as uid 10001):
+
 ```yaml
 # config.yaml
 resources_file: /etc/aisix/resources.yaml
@@ -100,8 +103,7 @@ export CALLER_API_KEY="YOUR_CALLER_KEY"
 export CALLER_API_KEY_SHA256="$(printf %s "$CALLER_API_KEY" | sha256sum | cut -d' ' -f1)"
 
 docker run -d --name aisix \
-  -v "$(pwd)/config.yaml:/etc/aisix/config.yaml:ro" \
-  -v "$(pwd)/resources.yaml:/etc/aisix/resources.yaml:ro" \
+  -v "$(pwd):/etc/aisix:ro" \
   -e OPENAI_API_KEY -e CALLER_API_KEY_SHA256 \
   -p 3000:3000 -p 127.0.0.1:9090:9090 \
   ghcr.io/api7/aisix:latest        # proxy → :3000, metrics + status → :9090
@@ -119,7 +121,8 @@ curl http://localhost:3000/v1/chat/completions \
 ```
 
 Edit `resources.yaml` and send `SIGHUP` (`docker kill -s HUP aisix`) to apply changes with
-no restart. The file is loaded exactly as etcd is: a resource that does not load is dropped
+no restart. Mount the directory rather than the single file: most editors save by replacing
+the file, which a single-file mount does not follow. The file is loaded exactly as etcd is: a resource that does not load is dropped
 and reported on `/status/config` while the rest serve, and a file that cannot be read at all
 keeps the last configuration serving. Check a file before booting with
 `aisix validate --resources resources.yaml`.

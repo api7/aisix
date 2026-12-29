@@ -208,9 +208,10 @@ proxy:
 # direct etcd writes), not through this listener.
 admin:
   addr: "127.0.0.1:3001"
+  # To keep the keys out of this file, set them in the environment as
+  # AISIX_ADMIN__ADMIN_KEYS (comma-separated); it replaces this list. This
+  # file is not expanded: a "${VAR}" here is used literally as the key.
   admin_keys:
-    # Provide via env to avoid committing secrets.
-    # - "${AISIX_ADMIN_KEY}"
     - "admin-local-only-change-me"
   # tls:
   #   cert_file: "/etc/aisix/tls/admin.crt"

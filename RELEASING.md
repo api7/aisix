@@ -13,7 +13,10 @@ Pushing the tag triggers two workflows:
 
 - **`docker-image.yml`** builds and publishes
   `ghcr.io/api7/aisix:X.Y.Z` (plus `:sha-<short>`, and `:latest` when
-  `X.Y.Z` is the highest stable tag — an older line's patch leaves it; a version
+  `X.Y.Z` is the highest stable tag — an older line's patch leaves it,
+  except on `release/1.10` and earlier: before tagging a patch there, remove
+  the steps in that branch's `docker-image.yml` that move `:latest` and
+  `openapi-latest.json`; a version
   tag is published in full only, with no `:X.Y` or `:X` abbreviation),
   mirrors the release tag to `docker.io/api7/aisix` for private/offline
   deployments, signs the images with cosign, and stamps the version into the
