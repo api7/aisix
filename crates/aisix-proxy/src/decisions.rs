@@ -688,7 +688,11 @@ async fn dispatch(
                                     .to_string()
                             })
                             .and_then(|v| match upstream.format() {
-                                Format::SystemOne => convert::answers_from_systemone(&v, &request),
+                                Format::SystemOne => convert::answers_from_systemone(
+                                    &v,
+                                    &request,
+                                    upstream == Upstream::OpenRouter,
+                                ),
                                 Format::Decisions => convert::answers_from_decisions(&v, &request),
                             });
                         let answers = read.map_err(|msg| {
