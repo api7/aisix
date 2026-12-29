@@ -2075,8 +2075,11 @@ impl BedrockBridge {
         }
         call = call.set_additional_model_response_field_paths(native.response_field_paths);
 
-        // The owned request is not needed past its wire bytes.
+        // Neither the owned request nor its schema is needed past the wire
+        // bytes.
         drop(req);
+        let answers_through_tool = matches!(structured, Some(StructuredOutput::Tool { .. }));
+        drop(structured);
         let mut call = call.customize().interceptor(interceptor);
         if let Some(fields) = &fields {
             call = call.interceptor(fields.clone());
@@ -2094,7 +2097,7 @@ impl BedrockBridge {
         if let Some(fields) = fields {
             chat.provider_fields = fields.take();
         }
-        if matches!(structured, Some(StructuredOutput::Tool { .. })) {
+        if answers_through_tool {
             unwrap_json_tool_call(&mut chat);
         }
         Ok(chat)
@@ -2179,8 +2182,10 @@ impl BedrockBridge {
         }
         call = call.set_additional_model_response_field_paths(native.response_field_paths);
 
-        // The owned request is not needed past its wire bytes.
+        // Neither the owned request nor its schema is needed past the wire
+        // bytes.
         drop(req);
+        drop(structured);
         let mut call = call.customize().interceptor(interceptor);
         if let Some(fields) = &fields {
             call = call.interceptor(fields.clone());

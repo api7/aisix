@@ -87,6 +87,9 @@ pub fn stream_response(
                 if let SseEvent::Data(data) = event {
                     let frame = parse_stream_payload(&data, context)?;
                     end.observe(&data);
+                    // The caller may be slow to read the chunks below; an
+                    // image's text is not held beside them meanwhile.
+                    drop(data);
                     for chunk in gemini_chunk_into_chat_chunks(frame, &upstream_model, &mut state) {
                         yield chunk;
                     }
@@ -234,7 +237,7 @@ fn gemini_chunk_into_chat_chunks(
         return chunks;
     }
     for (index, c) in candidates {
-        let logprobs = gemini_logprobs(c.logprobs_result.as_ref());
+        let logprobs = gemini_logprobs(c.logprobs_result);
         let GeminiMessageParts {
             text,
             reasoning,
@@ -410,44 +413,55 @@ struct GeminiCandidate {
 }
 
 /// Gemini's `logprobsResult` in OpenAI's `logprobs` shape: one `content`
-/// entry per chosen token, carrying that position's top candidates.
-fn gemini_logprobs(result: Option<&serde_json::Value>) -> Option<serde_json::Value> {
-    fn entry(candidate: &serde_json::Value) -> serde_json::Value {
+/// entry per chosen token, carrying that position's top candidates. Each
+/// candidate is released as it is converted: with 20 alternatives per token
+/// the two trees are far larger than the answer.
+fn gemini_logprobs(result: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    use serde_json::{Map, Value};
+    fn entry(candidate: Value) -> Map<String, Value> {
         let token = candidate
             .get("token")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .unwrap_or_default();
-        serde_json::json!({
-            "token": token,
-            // Proto3 JSON omits a zero float: a certain token has no
-            // `logProbability`.
-            "logprob": candidate.get("logProbability").cloned().unwrap_or(0.0.into()),
-            "bytes": token.as_bytes(),
-        })
+        let mut out = Map::new();
+        out.insert("token".into(), token.into());
+        // Proto3 JSON omits a zero float: a certain token has no
+        // `logProbability`.
+        let logprob = candidate.get("logProbability").cloned();
+        out.insert("logprob".into(), logprob.unwrap_or(0.0.into()));
+        out.insert("bytes".into(), token.as_bytes().into());
+        out
     }
-    let result = result?;
-    let chosen = result.get("chosenCandidates")?.as_array()?;
-    let top = result
-        .get("topCandidates")
-        .and_then(serde_json::Value::as_array);
-    let content: Vec<serde_json::Value> = chosen
-        .iter()
-        .enumerate()
-        .map(|(i, candidate)| {
+    fn take_array(value: &mut Value, key: &str) -> Option<Vec<Value>> {
+        match value.get_mut(key)?.take() {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+    let mut result = result?;
+    let chosen = take_array(&mut result, "chosenCandidates")?;
+    let mut top = take_array(&mut result, "topCandidates")
+        .unwrap_or_default()
+        .into_iter();
+    let content: Vec<Value> = chosen
+        .into_iter()
+        .map(|candidate| {
             let mut out = entry(candidate);
-            let top_logprobs: Vec<serde_json::Value> = top
-                .and_then(|top| top.get(i))
-                .and_then(|t| t.get("candidates"))
-                .and_then(serde_json::Value::as_array)
+            let top_logprobs: Vec<Value> = top
+                .next()
+                .and_then(|mut position| take_array(&mut position, "candidates"))
                 .into_iter()
                 .flatten()
-                .map(entry)
+                .map(|candidate| Value::Object(entry(candidate)))
                 .collect();
-            out["top_logprobs"] = top_logprobs.into();
-            out
+            out.insert("top_logprobs".into(), top_logprobs.into());
+            Value::Object(out)
         })
         .collect();
-    Some(serde_json::json!({ "content": content }))
+    Some(Value::Object(Map::from_iter([(
+        "content".to_owned(),
+        Value::Array(content),
+    )])))
 }
 
 #[derive(Debug, Deserialize)]
@@ -649,7 +663,7 @@ fn gemini_candidate_into_choice(
     c: GeminiCandidate,
     origin: &ReasoningOrigin,
 ) -> ChatChoice {
-    let logprobs = gemini_logprobs(c.logprobs_result.as_ref());
+    let logprobs = gemini_logprobs(c.logprobs_result);
     let GeminiMessageParts {
         text,
         reasoning,

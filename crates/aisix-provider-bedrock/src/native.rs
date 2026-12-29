@@ -5,7 +5,7 @@
 //! [`aisix_provider_anthropic::platform::shape_request`] adapts, and the
 //! response comes back in the same wire.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use aisix_gateway::media_fetch::{fetch_urls, Encoding};
@@ -13,6 +13,8 @@ use aisix_gateway::{
     BridgeContext, BridgeError, NativeMessages, UpstreamBodyFormat, UpstreamBodyTap,
 };
 use aisix_provider_anthropic::platform::{self, Platform};
+use aws_sdk_bedrockruntime::config::interceptors::BeforeTransmitInterceptorContextRef;
+use aws_sdk_bedrockruntime::config::{ConfigBag, Intercept, RuntimeComponents};
 use aws_sdk_bedrockruntime::error::SdkError;
 use aws_sdk_bedrockruntime::primitives::Blob;
 use aws_sdk_bedrockruntime::types::error::ResponseStreamError;
@@ -20,6 +22,8 @@ use aws_sdk_bedrockruntime::types::{
     ConverseTokensRequest, CountTokensInput, InvokeModelTokensRequest, Message, ResponseStream,
     SystemContentBlock, ToolConfiguration,
 };
+use aws_smithy_runtime_api::box_error::BoxError;
+use aws_smithy_types::body::SdkBody;
 use serde_json::Value;
 
 use crate::bridge::{
@@ -39,6 +43,35 @@ pub(crate) fn serves_anthropic_messages(upstream_id: &str) -> bool {
             && upstream_id.split('/').skip(1).any(|segment| {
                 BedrockPublisher::from_model_id(segment) == Some(BedrockPublisher::Anthropic)
             })
+}
+
+/// Notes the body the SDK sends as [`BridgeContext::sent_body`], sharing the
+/// SDK's own buffer.
+#[derive(Debug)]
+struct SentBodyInterceptor(Arc<OnceLock<bytes::Bytes>>);
+
+impl Intercept for SentBodyInterceptor {
+    fn name(&self) -> &'static str {
+        "AisixBedrockSentBody"
+    }
+
+    fn read_before_transmit(
+        &self,
+        context: &BeforeTransmitInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        struct Shared(SdkBody);
+        impl AsRef<[u8]> for Shared {
+            fn as_ref(&self) -> &[u8] {
+                self.0.bytes().unwrap_or_default()
+            }
+        }
+        if let Some(body) = context.request().body().try_clone() {
+            let _ = self.0.set(bytes::Bytes::from_owner(Shared(body)));
+        }
+        Ok(())
+    }
 }
 
 impl BedrockBridge {
@@ -72,12 +105,21 @@ impl BedrockBridge {
         let bytes = aisix_gateway::json_body(&body)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         drop(body);
+        let shaped = bytes.clone();
         let bytes = aisix_gateway::headroom::marker_free_body(
             aisix_gateway::headroom::Wire::Messages,
             upstream_id,
             bytes,
         )
         .await?;
+        if bytes.as_ptr() != shaped.as_ptr() {
+            let _ = ctx.sent_body.set(shaped);
+        } else {
+            // Left to the hook: a second handle here would make the SDK copy
+            // the bytes to own them.
+            drop(shaped);
+        }
+        let sent_body = SentBodyInterceptor(Arc::clone(&ctx.sent_body));
 
         let client = self.build_client_from_ctx(ctx).await?;
         let started = Instant::now();
@@ -89,6 +131,8 @@ impl BedrockBridge {
                 .content_type("application/json")
                 .accept("application/json")
                 .body(Blob::new(Vec::from(bytes)))
+                .customize()
+                .interceptor(sent_body)
                 .send()
                 .await
                 .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
@@ -103,6 +147,8 @@ impl BedrockBridge {
             .content_type("application/json")
             .accept("application/json")
             .body(Blob::new(Vec::from(bytes)))
+            .customize()
+            .interceptor(sent_body)
             .send()
             .await
             .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
@@ -184,6 +230,7 @@ impl BedrockBridge {
             aisix_gateway::json_body(&invoke)
                 .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
         );
+        drop(invoke);
         let input = CountTokensInput::InvokeModel(
             InvokeModelTokensRequest::builder()
                 .body(Blob::new(bytes))

@@ -1219,8 +1219,9 @@ async fn anthropic_passthrough_dispatch(
     // are what reqwest holds for the upstream wait, next to the caller's
     // body the handler keeps for fail-over, so an owned `Value` copy alive
     // across the await would be a third copy of the whole request. Later
-    // readers (content capture, token estimation) work from the bytes.
-    let (body_bytes, is_stream, platform_body) = {
+    // readers (content capture, token estimation) work from the bytes; a
+    // platform bridge writes its own, read back once it has answered.
+    let (mut body_bytes, is_stream, platform_body) = {
         let only_model_renamed = match &body {
             std::borrow::Cow::Borrowed(body) if platform.is_none() => {
                 crate::util::model_only_fields(body, pk_value, Some("messages"))
@@ -1268,10 +1269,12 @@ async fn anthropic_passthrough_dispatch(
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let bytes = crate::util::outbound_json(&body)?;
-            // A platform bridge adapts the body itself, so it takes the value
-            // rather than parsing the bytes back.
-            (bytes, is_stream, platform.is_some().then_some(body))
+            // A platform bridge adapts the body itself, so it takes the value.
+            if platform.is_some() {
+                (bytes::Bytes::new(), is_stream, Some(body))
+            } else {
+                (crate::util::outbound_json(&body)?, is_stream, None)
+            }
         }
     };
     let upstream_streams = is_stream;
@@ -1442,6 +1445,7 @@ async fn anthropic_passthrough_dispatch(
                     )
                 })
                 .map_err(ProxyError::Bridge)?;
+            body_bytes = ctx.sent_body.get().cloned().unwrap_or_default();
             Upstream::Native(native)
         }
     };

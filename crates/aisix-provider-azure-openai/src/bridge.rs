@@ -954,8 +954,9 @@ impl Bridge for AzureOpenAiBridge {
                 None,
             )
         };
-        let body = aisix_gateway::json_body(&body)
+        let bytes = aisix_gateway::json_body(&body)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+        drop(body);
         let client = self.client_for(ctx);
         let started = Instant::now();
         with_deadline(ctx.deadline, started, async move {
@@ -969,7 +970,7 @@ impl Bridge for AzureOpenAiBridge {
             let resp = url
                 .post_on(&client)
                 .headers(headers)
-                .body(body)
+                .body(bytes)
                 .send()
                 .await
                 .map_err(aisix_gateway::send_error)?;
@@ -1007,23 +1008,25 @@ impl Bridge for AzureOpenAiBridge {
         let op = AzureOperation::ImageGenerations;
         let url = self.resolve_url(ctx, deployment, op)?;
         let (auth, token_wait) = self.resolve_auth(ctx).await?;
-        let mut outbound = body.clone();
-        if let Some(obj) = outbound.as_object_mut() {
-            if op.sends_body_model(&ctx.provider_key) {
-                obj.insert("model".to_string(), Value::String(deployment.to_string()));
-            } else {
-                obj.remove("model");
+        let outbound = {
+            let mut outbound = body.clone();
+            if let Some(obj) = outbound.as_object_mut() {
+                if op.sends_body_model(&ctx.provider_key) {
+                    obj.insert("model".to_string(), Value::String(deployment.to_string()));
+                } else {
+                    obj.remove("model");
+                }
             }
-        }
-        let (outbound, _) = prepare_outbound_body(
-            &outbound,
-            false,
-            false,
-            ctx.provider_key.request.as_ref(),
-            ctx.provider_key.response.as_ref(),
-        )?;
-        let outbound = aisix_gateway::json_body(&outbound)
-            .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+            let (outbound, _) = prepare_outbound_body(
+                &outbound,
+                false,
+                false,
+                ctx.provider_key.request.as_ref(),
+                ctx.provider_key.response.as_ref(),
+            )?;
+            aisix_gateway::json_body(&outbound)
+                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?
+        };
         let headers = build_request_headers(&auth, &ctx.request_id, false, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
         let started = Instant::now() - token_wait;

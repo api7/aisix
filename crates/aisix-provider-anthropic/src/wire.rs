@@ -461,8 +461,9 @@ fn tool_use_blocks_from_openai<E>(
             "type": "tool_use",
             "id": id,
             "name": name,
-            "input": input(text("/function/arguments").unwrap_or_default())?,
         });
+        // Moved in: `json!` would copy the parsed arguments.
+        block["input"] = input(text("/function/arguments").unwrap_or_default())?;
         if let Some(marker) = tc.get("cache_control") {
             block["cache_control"] = marker.clone();
         }
@@ -4488,7 +4489,10 @@ impl StateCarrier {
         let fields = std::mem::take(&mut self.fields);
         TurnState {
             items,
-            fields: CarriedFields::unrendered(&fields, &[], &self.provider_key),
+            fields: (!fields.is_empty() && !self.provider_key.is_empty()).then(|| CarriedFields {
+                provider_key: self.provider_key.clone(),
+                fields,
+            }),
         }
         .seal(&self.key)
     }

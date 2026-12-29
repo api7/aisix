@@ -160,6 +160,7 @@ impl VertexBridge {
         }
         let bytes = outbound_bytes(&body)?;
         drop(body);
+        let _ = ctx.sent_body.set(bytes.clone());
 
         let client = self.client_for(ctx);
         let mut outbound = aisix_gateway::headroom::prepare(
@@ -205,10 +206,11 @@ impl VertexBridge {
         // (`claude-sonnet-4-6@default`).
         let upstream_id = upstream_model(ctx)?;
         let model = upstream_id.split('@').next().unwrap_or(upstream_id);
-        let mut body =
+        let mut count =
             platform::vertex_count_tokens_body(&body, model, ctx.provider_key.request.as_ref());
+        drop(body);
         if let Some(r) = ctx.provider_key.request.as_ref() {
-            aisix_gateway::body_overrides::apply_drop_params(&mut body, &r.drop_params);
+            aisix_gateway::body_overrides::apply_drop_params(&mut count, &r.drop_params);
         }
         let url =
             self.anthropic_url(ctx, &creds, "count-tokens", "vertex/anthropic-count-tokens")?;
@@ -216,11 +218,12 @@ impl VertexBridge {
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
         // Only the betas the body needs: an unknown one is a 400.
         headers.remove("anthropic-beta");
-        let betas = platform::count_tokens_betas(&body).join(",");
+        let betas = platform::count_tokens_betas(&count).join(",");
         if let (false, Ok(betas)) = (betas.is_empty(), HeaderValue::from_str(&betas)) {
             headers.insert("anthropic-beta", betas);
         }
-        let bytes = outbound_bytes(&body)?;
+        let bytes = outbound_bytes(&count)?;
+        drop(count);
         let client = self.client_for(ctx);
         let started = Instant::now() - token_wait;
         with_deadline(ctx.deadline, started, async {

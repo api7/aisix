@@ -32,6 +32,7 @@
 //! An envelope never reaches an upstream: it is unpacked on a converting
 //! ingress and removed from a body forwarded natively.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
@@ -202,17 +203,35 @@ impl TurnState {
         // A Gemini answer part's text is the answer the client already
         // holds, after any output masking; the envelope keeps its signature
         // only, so it never carries text the client was not shown.
-        let mut state = self.clone();
-        for item in &mut state.items {
-            if let ReasoningBlock::Raw {
-                wire: RawWire::Gemini,
-                block,
-            } = &mut item.block
-            {
-                *block = crate::gemini::response::without_answer_text(block);
-            }
+        #[derive(Serialize)]
+        struct Sealed<'a> {
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            items: Vec<Cow<'a, ReasoningItem>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            fields: &'a Option<CarriedFields>,
         }
-        let mut sealed = serde_json::to_vec(&state).ok()?;
+        let items = self
+            .items
+            .iter()
+            .map(|item| match &item.block {
+                ReasoningBlock::Raw {
+                    wire: RawWire::Gemini,
+                    block,
+                } => Cow::Owned(ReasoningItem {
+                    origin: item.origin.clone(),
+                    block: ReasoningBlock::Raw {
+                        wire: RawWire::Gemini,
+                        block: crate::gemini::response::without_answer_text(block),
+                    },
+                }),
+                _ => Cow::Borrowed(item),
+            })
+            .collect();
+        let mut sealed = serde_json::to_vec(&Sealed {
+            items,
+            fields: &self.fields,
+        })
+        .ok()?;
         let nonce = key
             .key
             .seal_in_place_append_tag(Aad::from(PREFIX.as_bytes()), &mut sealed)
