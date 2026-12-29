@@ -24,6 +24,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use aisix_core::ApiSurface;
+use aisix_gateway::conversation_fields::{is_conversation_field, Wire};
 use aisix_gateway::reasoning_envelope::{is_envelope, EnvelopeKey, TurnState};
 use aisix_gateway::reasoning_state::{
     Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
@@ -538,6 +539,7 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
     for (key, value) in extra {
         if !DROPPED_FIELDS.contains(&key.as_str())
             && !MAPPED_FIELDS.contains(&key.as_str())
+            && !is_conversation_field(Wire::Responses, key)
             && !body.contains_key(key)
         {
             body.insert(key.clone(), value.clone());

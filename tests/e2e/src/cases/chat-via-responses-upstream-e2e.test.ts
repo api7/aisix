@@ -352,6 +352,8 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       metadata: { team: "a" }, parallel_tool_calls: false,
       response_format: { type: "json_schema", json_schema: { name: "greeting", schema: { type: "object" } } },
       stop: ["END"], n: 1, seed: 7, presence_penalty: 0.5, frequency_penalty: 0.5, logprobs: false,
+      // Prompt fields of the Responses API, which a Chat request has none of.
+      instructions: "Answer in French.", prompt: { id: "pmpt_1" }, input: "Say goodbye.",
     }));
     expect(response.status, text).toBe(200);
     expect(rest).toEqual([]);
