@@ -4553,7 +4553,7 @@ impl VerbatimWindow {
     /// Record the refusal and render the frames that end the stream on it:
     /// the flat `error` event, then `response.failed`, as the cross-provider
     /// relay ends a refused stream.
-    fn refuse<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
+    async fn refuse<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
         &mut self,
         guard: &mut ResponsesUsageGuard<F>,
         guardrail_name: Option<&str>,
@@ -4564,6 +4564,7 @@ impl VerbatimWindow {
             .outcome
             .refusal
             .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
+        guard.count_ahead().await;
         refusal_frames(
             self.snapshot.as_ref(),
             self.next_seq,
@@ -4753,7 +4754,7 @@ where
                         let (name, unavailable) = refusal
                             .unwrap_or((None, Some(crate::error::TAG_UNSCANNABLE_BODY.to_owned())));
                         if let Some(win) = window.as_mut() {
-                            yield Ok(win.refuse(&mut guard, name.as_deref(), unavailable.as_deref()));
+                            yield Ok(win.refuse(&mut guard, name.as_deref(), unavailable.as_deref()).await);
                         }
                         return;
                     }
@@ -4787,7 +4788,7 @@ where
                     }
                     if let Some((guardrail_name, unavailable)) = refusal {
                         if let Some(win) = window.as_mut() {
-                            yield Ok(win.refuse(&mut guard, guardrail_name.as_deref(), unavailable.as_deref()));
+                            yield Ok(win.refuse(&mut guard, guardrail_name.as_deref(), unavailable.as_deref()).await);
                         }
                         return;
                     }
@@ -4837,9 +4838,11 @@ where
             }
             if let Some(win) = window.as_mut() {
                 win.capture_held(&mut guard);
+                guard.count_ahead().await;
                 yield item;
                 return;
             }
+            guard.count_ahead().await;
             yield item;
         }
         if let Some(e) = read_timeout.fired() {
@@ -4917,7 +4920,7 @@ where
                 yield Ok(bytes::Bytes::from(out));
             }
             if let Some((guardrail_name, unavailable)) = refusal {
-                yield Ok(win.refuse(&mut guard, guardrail_name.as_deref(), unavailable.as_deref()));
+                yield Ok(win.refuse(&mut guard, guardrail_name.as_deref(), unavailable.as_deref()).await);
                 return;
             }
             guard.count_ahead().await;

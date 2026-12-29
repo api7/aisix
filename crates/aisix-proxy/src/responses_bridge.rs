@@ -3518,6 +3518,7 @@ pub fn build_responses_bridge_stream(
                                 w.held_rewrites(&mut held_chunks);
                                 crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
                             }
+                            guard.count_ahead().await;
                             yield Ok(guardrail_failure_frames(
                                 &mut encoder,
                                 sent_downstream,
@@ -3586,6 +3587,7 @@ pub fn build_responses_bridge_stream(
                         crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
                     }
                     // The loop stops at the terminal event, so none went out.
+                    guard.count_ahead().await;
                     yield Ok(failure_frames(
                         &mut encoder,
                         sent_downstream,
@@ -3658,6 +3660,7 @@ pub fn build_responses_bridge_stream(
                     if let (Some(chain), Some(cap)) = (capture_chain.as_ref(), content_cap) {
                         crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
                     }
+                    guard.count_ahead().await;
                     yield Ok(guardrail_failure_frames(
                         &mut encoder,
                         sent_downstream,
@@ -3716,6 +3719,7 @@ pub fn build_responses_bridge_stream(
                     &aisix_gateway::BridgeError::StreamAborted,
                 )
             });
+            guard.count_ahead().await;
             yield Ok(failure_frames(
                 &mut encoder,
                 sent_downstream,

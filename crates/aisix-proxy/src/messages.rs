@@ -3248,6 +3248,7 @@ fn build_anthropic_sse_stream(
                                     );
                                     guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
                                     capture_held_once!();
+                                    guard.count_ahead().await;
                                     yield Ok(bytes::Bytes::from(guardrail_block_frame(
                                         guardrail_name.as_deref(),
                                         unavailable.as_deref(),
@@ -3334,6 +3335,7 @@ fn build_anthropic_sse_stream(
                     // Hold-back: the held (unscanned) chunks are dropped —
                     // fail closed; only the error frame reaches the client.
                     capture_held_once!();
+                    guard.count_ahead().await;
                     let frame = format!(
                         "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{}\",\"message\":{}}}}}\n\n",
                         e.error_type(),
@@ -3358,6 +3360,7 @@ fn build_anthropic_sse_stream(
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
             capture_held_once!();
+            guard.count_ahead().await;
             yield Ok(bytes::Bytes::from(guardrail_block_frame(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED))));
             return;
         }
@@ -3465,6 +3468,7 @@ fn build_anthropic_sse_stream(
                     // content never reached the wire.
                     guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
                     capture_held_once!();
+                    guard.count_ahead().await;
                     let frame = guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref());
                     yield Ok(bytes::Bytes::from(frame));
                     return;
@@ -5181,6 +5185,7 @@ where
                         // the frame is refused because it never reached the
                         // scan, not because of its size. The hold-back cap
                         // below keeps the size-based tag.
+                        guard.count_ahead(true).await;
                         yield Ok(Bytes::from(guardrail_block_frame(None, Some(crate::error::TAG_UNSCANNABLE_BODY))));
                         return;
                     }
@@ -5261,6 +5266,7 @@ where
                             crate::redact::redact_captured_output(chain, &mut held);
                             capture_text(guard.usage(), content_cap, &held);
                         }
+                        guard.count_ahead(true).await;
                         yield Ok(Bytes::from(guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref())));
                         return;
                     }
@@ -5326,6 +5332,7 @@ where
                 capture_text(guard.usage(), content_cap, &held);
             }
             mask_held_capture!();
+            guard.count_ahead(true).await;
             yield item;
             if hold.is_some() {
                 return;
@@ -5515,6 +5522,7 @@ where
             }
             if let Some((guardrail_name, unavailable)) = refusal {
                 guard.usage().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
+                guard.count_ahead(true).await;
                 yield Ok(Bytes::from(guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref())));
                 return;
             }
@@ -5641,6 +5649,7 @@ where
             if let Some(chain) = output_guardrail.as_ref() {
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
+            guard.count_ahead(true).await;
             yield Ok(Bytes::from(guardrail_block_frame(
                 None,
                 Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
@@ -5677,6 +5686,7 @@ where
             // response, which only the scan below decides.
             if held.is_empty() && seal.cut_anything() {
                 guard.usage().record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
+                guard.count_ahead(true).await;
                 yield Ok(Bytes::from(guardrail_block_frame(
                     None,
                     Some(crate::error::TAG_UNSCANNABLE_BODY),
@@ -5826,6 +5836,7 @@ where
                     guard.usage().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
                     mask_held_capture!();
                     let frame = guardrail_block_frame(guardrail_name.as_deref(), unavailable.as_deref());
+                    guard.count_ahead(true).await;
                     yield Ok(Bytes::from(frame));
                 }
             }
