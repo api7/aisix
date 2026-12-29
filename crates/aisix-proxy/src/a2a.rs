@@ -524,6 +524,8 @@ async fn dispatch(
         }
     };
 
+    let request = value.to_string();
+    drop(value);
     if is_streaming_operation(call.operation) {
         return dispatch_stream(
             auth,
@@ -534,7 +536,7 @@ async fn dispatch(
             trace.clone(),
             upstream,
             forwarded,
-            value,
+            request,
             call,
             rpc_id,
             reservation,
@@ -547,7 +549,7 @@ async fn dispatch(
     let bridge = HttpBridge::new(upstream).with_forwarded_client_headers(forwarded);
     let started = Instant::now();
     crate::attribution::note_upstream_wait_begin();
-    let result = bridge.send(&value).await;
+    let result = bridge.send(request).await;
     crate::attribution::note_upstream_wait_end(result.is_ok());
     let latency = started.elapsed();
 
@@ -790,7 +792,7 @@ async fn dispatch_stream(
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
     upstream: aisix_a2a::A2aUpstream,
     forwarded: Vec<(HeaderName, HeaderValue)>,
-    request: serde_json::Value,
+    request: String,
     call: A2aCall,
     rpc_id: Option<serde_json::Value>,
     reservation: aisix_ratelimit::MultiReservation,
@@ -801,7 +803,7 @@ async fn dispatch_stream(
     // Left open for the whole stream: `/a2a` reports the whole stream as the
     // caller's wait, and the agent is working for all of it.
     crate::attribution::note_upstream_wait_begin();
-    let events = match bridge.send_stream(&request).await {
+    let events = match bridge.send_stream(request).await {
         Ok(events) => events,
         // The upstream refused before any event: the headers have not gone out,
         // so this is still an ordinary error response rather than a stream.
@@ -981,9 +983,10 @@ async fn dispatch_stream(
                     guard.count_ahead().await;
                     guard.call.stream.reached_end = true;
                 }
-                yield Ok::<_, std::convert::Infallible>(
-                    axum::response::sse::Event::default().data(value.to_string()),
-                );
+                // The parsed event is not kept while a slow caller takes it.
+                let event = axum::response::sse::Event::default().data(value.to_string());
+                drop(value);
+                yield Ok::<_, std::convert::Infallible>(event);
             }
             // The agent said it, so it is counted; the capture reads it masked.
             for event in &withheld {

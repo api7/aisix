@@ -344,16 +344,19 @@ pub trait A2aBridge: Send + Sync {
     async fn fetch_agent_card(&self) -> Result<AgentCard, A2aError>;
 
     /// Forward a JSON-RPC 2.0 request (such as `message/send`) to the upstream
-    /// service endpoint and return its JSON-RPC response verbatim.
-    async fn send(&self, request: &serde_json::Value) -> Result<serde_json::Value, A2aError>;
+    /// service endpoint and return its JSON-RPC response verbatim. The request
+    /// is its JSON text: parsed, a large one takes many times the room for as
+    /// long as the agent works on it.
+    async fn send(&self, request: String) -> Result<serde_json::Value, A2aError>;
 
     /// Open a streaming JSON-RPC call (`message/stream`, `tasks/resubscribe`)
-    /// and yield each event the upstream pushes, as it arrives.
+    /// and yield each event the upstream pushes, as it arrives. The request is
+    /// its JSON text, as for [`Self::send`].
     ///
     /// The returned stream resolves only once the upstream has accepted the
     /// call, so a refusal surfaces as an error here rather than as a stream
     /// that opens and immediately dies.
-    async fn send_stream(&self, request: &serde_json::Value) -> Result<A2aEventStream, A2aError>;
+    async fn send_stream(&self, request: String) -> Result<A2aEventStream, A2aError>;
 }
 
 /// The default [`A2aBridge`], built on the workspace HTTP client.
@@ -577,14 +580,15 @@ impl A2aBridge for HttpBridge {
         }))
     }
 
-    async fn send(&self, request: &serde_json::Value) -> Result<serde_json::Value, A2aError> {
+    async fn send(&self, request: String) -> Result<serde_json::Value, A2aError> {
         let resp = self
             .prepare(
                 self.endpoint
                     .clone()
                     .post_on(&self.client)
                     .timeout(self.upstream.timeout)
-                    .json(request),
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(request),
             )
             .send()
             .await
@@ -602,7 +606,7 @@ impl A2aBridge for HttpBridge {
             .map_err(|e| decode_error("malformed JSON-RPC response", e))
     }
 
-    async fn send_stream(&self, request: &serde_json::Value) -> Result<A2aEventStream, A2aError> {
+    async fn send_stream(&self, request: String) -> Result<A2aEventStream, A2aError> {
         // `timeout_ms` bounds OPENING the stream, and nothing after that.
         //
         // The two halves need different treatment. Reading the stream must not
@@ -621,7 +625,8 @@ impl A2aBridge for HttpBridge {
                     .clone()
                     .post_on(&self.client)
                     .header(reqwest::header::ACCEPT, SSE_CONTENT_TYPE)
-                    .json(request),
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(request),
             )
             .send(),
         )
@@ -1036,7 +1041,7 @@ mod tests {
     async fn a_transport_failure_carries_a_safe_cause_and_a_detailed_diagnostic() {
         let bridge = bridge_at("http://127.0.0.1:1/a2a");
         let err = bridge
-            .send(&serde_json::json!({}))
+            .send("{}".to_string())
             .await
             .expect_err("nothing listens");
         assert_eq!(
@@ -1075,7 +1080,7 @@ mod tests {
     async fn a_failed_body_read_carries_a_safe_cause_and_a_detailed_diagnostic() {
         let bridge = bridge_at(&cut_short_url("/a2a").await);
         let err = bridge
-            .send(&serde_json::json!({}))
+            .send("{}".to_string())
             .await
             .expect_err("the body is cut short");
         assert!(
