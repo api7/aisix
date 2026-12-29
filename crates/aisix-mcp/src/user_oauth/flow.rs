@@ -530,7 +530,11 @@ impl UserOAuthManager {
                     "the upstream refused a sign-in's authorization code");
                 return Err(RedeemError::InvalidGrant);
             }
-            TokenOutcome::Transient(_) => return Err(RedeemError::Unavailable),
+            TokenOutcome::Transient(reason) => {
+                tracing::warn!(target: "aisix::mcp_oauth", server = %server.name, %reason,
+                    "could not exchange a sign-in's authorization code upstream");
+                return Err(RedeemError::Unavailable);
+            }
             TokenOutcome::Blocked => return Err(RedeemError::Misconfigured),
         };
         let record = TokenRecord {
@@ -729,6 +733,8 @@ async fn register(
     })?;
     let status = response.status();
     if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        tracing::warn!(target: "aisix::mcp_oauth", server = %server.name, %status,
+            "dynamic client registration failed upstream");
         return Err(UserOAuthFailure::Unavailable);
     }
     if !status.is_success() {
@@ -736,8 +742,9 @@ async fn register(
             "the upstream refused dynamic client registration; configure client_id instead");
         return Err(UserOAuthFailure::Misconfigured);
     }
-    response
-        .json::<RegisteredClient>()
-        .await
-        .map_err(|_| UserOAuthFailure::Unavailable)
+    response.json::<RegisteredClient>().await.map_err(|_| {
+        tracing::warn!(target: "aisix::mcp_oauth", server = %server.name,
+                "the upstream's answer to dynamic client registration could not be read");
+        UserOAuthFailure::Unavailable
+    })
 }
