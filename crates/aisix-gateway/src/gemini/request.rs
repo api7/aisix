@@ -49,6 +49,10 @@ struct GeminiGenerateContentRequest {
     tool_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "generationConfig")]
     generation_config: Option<GeminiGenerationConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "safetySettings")]
+    safety_settings: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "cachedContent")]
+    cached_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -427,8 +431,11 @@ fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest
 ///   `generationConfig` slots (see [`GeminiGenerationConfig`], [`gemini_thinking_config`])
 /// - `response_format` → `generationConfig.responseMimeType` plus
 ///   `responseJsonSchema` — see
-///   [`gemini_json_output`]. Every other `extra` field has no slot in this
-///   body and is dropped.
+///   [`gemini_json_output`]
+/// - Gemini's own `safetySettings` and `cachedContent`, under either
+///   spelling → the same field, as sent. `labels`, which only Vertex AI
+///   takes, is [`add_vertex_labels`]'s. Every other `extra` field has no
+///   slot in this body and is dropped.
 ///
 /// Fails (400) on a value OpenAI's own contract forbids, naming the field,
 /// and on what this translation cannot express: a hosted tool, a tool
@@ -634,7 +641,17 @@ fn build_gemini_request_with(
         tools,
         tool_config,
         generation_config,
+        safety_settings: extra("safetySettings").or_else(|| extra("safety_settings")),
+        cached_content: extra("cachedContent").or_else(|| extra("cached_content")),
     })
+}
+
+/// Add the caller's `labels`, a field of Vertex AI's body that the Gemini
+/// API does not take.
+pub fn add_vertex_labels(body: &mut serde_json::Value, req: &ChatFormat) {
+    if let Some(labels) = req.extra.get("labels").filter(|v| !v.is_null()) {
+        body["labels"] = labels.clone();
+    }
 }
 
 fn gemini_response_modalities(modalities: serde_json::Value) -> serde_json::Value {
