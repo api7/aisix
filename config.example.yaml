@@ -385,10 +385,8 @@ cache:
   #   # library always offers the default key-exchange groups (post-quantum
   #   # hybrid included), so `false` is accepted, changes nothing, and is
   #   # logged once at startup.
-  #   # NOTE: in sentinel mode the client library accepts no custom trust
-  #   # roots for the master it discovers, so ca_file does not apply there
-  #   # (it is logged at startup). Use SSL_CERT_FILE or the system trust
-  #   # store for that one case; `verify` does apply.
+  #   # In sentinel mode these settings apply to the sentinels and to the
+  #   # master they name.
   #   #
   #   # Seconds one Redis round trip, or the startup connection, may take
   #   # before it is abandoned and the request proceeds without the cache.
@@ -579,9 +577,9 @@ upstream:
   #   # test environment where the alternative is not running at all;
   #   # prefer ca_file everywhere else.
   #   #
-  #   # Two paths cannot honour it and log so at startup: Bedrock (the AWS
-  #   # SDK's HTTP stack cannot disable verification, and cannot present a
-  #   # client certificate either), and Redis in sentinel mode.
+  #   # Bedrock cannot honour it and logs so at startup: the AWS SDK's
+  #   # HTTP stack cannot disable verification, and cannot present a client
+  #   # certificate either.
   #   # verify: true
   #
   #   # Handshake policy for EVERY TLS connection the gateway opens — the

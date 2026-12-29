@@ -302,6 +302,13 @@ fn client_options_for(
             ),
         }
     }
+    if tls.client_identity.is_some() {
+        tracing::warn!(
+            "upstream.tls.client_cert_file does not apply to object-store exports: \
+             object_store::ClientOptions takes no client certificate, so a store that \
+             requires one refuses them."
+        );
+    }
     if !tls.verify {
         options = options.with_allow_invalid_certificates(true);
     }

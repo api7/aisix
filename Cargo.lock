@@ -277,6 +277,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -552,8 +553,12 @@ version = "0.0.0"
 dependencies = [
  "aisix-core",
  "arc-swap",
+ "rcgen",
  "redis",
+ "rustls",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

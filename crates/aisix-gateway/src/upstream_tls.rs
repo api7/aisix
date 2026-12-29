@@ -649,6 +649,12 @@ fn client_for_provider_key_override(
     match build(conn) {
         Ok(client) => cache.insert(conn.clone(), client),
         Err(e) => {
+            // Every attempt comes back here, so say it once per setting.
+            static REPORTED: OnceLock<dashmap::DashMap<UpstreamConnection, ()>> = OnceLock::new();
+            let reported = REPORTED
+                .get_or_init(dashmap::DashMap::new)
+                .insert(conn.clone(), ())
+                .is_some();
             // Drop only the broken per-key trust material (`ca_cert`), while
             // preserving `post_quantum_key_exchange` and `resolve_addresses`.
             // Force `verify: true` so a malformed `ca_cert` never weakens
@@ -667,11 +673,13 @@ fn client_for_provider_key_override(
                 resolve: conn.resolve.clone(),
             };
             if fallback_conn.is_noop() {
-                tracing::error!(
-                    error = %e,
-                    "provider_key.tls could not be applied; falling back to the \
-                     deployment's trust settings"
-                );
+                if !reported {
+                    tracing::error!(
+                        error = %e,
+                        "provider_key.tls could not be applied; falling back to the \
+                         deployment's trust settings"
+                    );
+                }
                 return shared.clone();
             }
             // With `resolve_addresses` or `post_quantum_key_exchange`
@@ -683,14 +691,16 @@ fn client_for_provider_key_override(
             // reaches the configured address with the configured key-exchange
             // policy and fails certificate verification if the server's CA is
             // not in the deployment trust store.
-            tracing::error!(
-                error = %e,
-                has_resolve = !fallback_conn.resolve.is_empty(),
-                post_quantum_key_exchange = ?fallback_conn.tls.as_ref().and_then(|t| t.post_quantum_key_exchange),
-                "provider_key.tls trust material could not be applied; falling back \
-                 to the deployment's trust settings while preserving \
-                 post_quantum_key_exchange and resolve_addresses"
-            );
+            if !reported {
+                tracing::error!(
+                    error = %e,
+                    has_resolve = !fallback_conn.resolve.is_empty(),
+                    post_quantum_key_exchange = ?fallback_conn.tls.as_ref().and_then(|t| t.post_quantum_key_exchange),
+                    "provider_key.tls trust material could not be applied; falling back \
+                     to the deployment's trust settings while preserving \
+                     post_quantum_key_exchange and resolve_addresses"
+                );
+            }
             if let Some(existing) = cache.get(&fallback_conn) {
                 return existing;
             }
