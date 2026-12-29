@@ -101,8 +101,10 @@ pub struct PresidioGuardrail {
 /// The anonymizer operator payload for one operator name. Presidio's
 /// `/anonymize` takes `{"anonymizers": {"DEFAULT": { "type": ... }}}`;
 /// unknown names are rejected at build time (`BuildError::InvalidValue`).
+/// `hash` with no `salt` has Presidio make up one per entity, so equal values
+/// get different hashes; with one, they get the same.
 /// Source: <https://presidio.dataprivacystack.org/anonymizer/>
-pub fn operator_config(operator: &str) -> Option<serde_json::Value> {
+pub fn operator_config(operator: &str, salt: Option<&str>) -> Option<serde_json::Value> {
     match operator {
         // Presidio's default: replace the span with `<ENTITY_TYPE>`.
         "replace" => Some(serde_json::json!({ "type": "replace" })),
@@ -113,7 +115,13 @@ pub fn operator_config(operator: &str) -> Option<serde_json::Value> {
             "chars_to_mask": i32::MAX,
             "from_end": false,
         })),
-        "hash" => Some(serde_json::json!({ "type": "hash", "hash_type": "sha256" })),
+        "hash" => {
+            let mut config = serde_json::json!({ "type": "hash", "hash_type": "sha256" });
+            if let Some(salt) = salt {
+                config["salt"] = salt.into();
+            }
+            Some(config)
+        }
         "redact" => Some(serde_json::json!({ "type": "redact" })),
         _ => None,
     }
@@ -780,7 +788,7 @@ mod tests {
             fail_open,
             PiiAction::Mask,
             entity_actions,
-            operator_config("replace").unwrap(),
+            operator_config("replace", None).unwrap(),
         )
         .unwrap()
     }
@@ -1172,7 +1180,7 @@ mod tests {
             false,
             PiiAction::Mask,
             BTreeMap::from([("EMPLOYEE_ID".to_owned(), PiiAction::Block)]),
-            operator_config("replace").unwrap(),
+            operator_config("replace", None).unwrap(),
         )
         .unwrap();
         let verdict = g.check_input(&req("E-1")).await;
@@ -1262,14 +1270,14 @@ mod tests {
     #[test]
     fn operator_configs() {
         assert_eq!(
-            operator_config("replace").unwrap(),
+            operator_config("replace", None).unwrap(),
             json!({ "type": "replace" })
         );
         assert_eq!(
-            operator_config("hash").unwrap(),
+            operator_config("hash", None).unwrap(),
             json!({ "type": "hash", "hash_type": "sha256" })
         );
-        assert!(operator_config("rot13").is_none());
+        assert!(operator_config("rot13", None).is_none());
     }
 
     #[tokio::test]
@@ -1283,7 +1291,7 @@ mod tests {
             false,
             PiiAction::Mask,
             BTreeMap::new(),
-            operator_config("replace").unwrap(),
+            operator_config("replace", None).unwrap(),
         )
         .unwrap();
         assert!(!g.runs_on_output());

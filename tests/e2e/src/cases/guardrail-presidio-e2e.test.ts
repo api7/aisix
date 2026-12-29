@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import OpenAI, { APIError } from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -7,8 +7,11 @@ import {
   SeedClient,
   pickFreePort,
   spawnApp,
+  startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForSlsLog,
+  type MockSls,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -18,7 +21,7 @@ import {
 // ONE mock server implementing both `/analyze` (detects EMAIL occurrences
 // as EMAIL_ADDRESS with offsets, SSN-shaped digits as US_SSN) and
 // `/anonymize` (applies the requested operator: replace → <ENTITY_TYPE>,
-// hash → fixed hex marker). Covered: per-entity block; input redaction
+// hash → sha256 of the value and the salt, a random one when none is sent). Covered: per-entity block; input redaction
 // (upstream sees anonymized text); output redaction non-streaming AND
 // streaming (span split across chunks — only the buffer_full hold-back
 // reassembly catches it); the hash operator; analyzer 5xx fail-open.
@@ -34,7 +37,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const EMAIL = "alice@example.com";
 const SSN = "123-45-6789";
 const ERROR_MARKER = "presidiofivehundredmarker";
-const HASHED = "5d41402abc4b2a76b9719d911017c592"; // fixed mock hash output
+const LOGSTORE = "presidio-e2e";
 
 interface PresidioMock {
   baseUrl: string;
@@ -47,6 +50,7 @@ interface PresidioMock {
   anonymizeRequests: Array<{
     text: string;
     operatorType: string | undefined;
+    salt: string | undefined;
   }>;
   close(): Promise<void>;
 }
@@ -110,10 +114,11 @@ async function startPresidioMock(): Promise<PresidioMock> {
       if (req.url?.startsWith("/anonymize")) {
         const anonymizers = (body.anonymizers ?? {}) as Record<
           string,
-          { type?: string }
+          { type?: string; salt?: string }
         >;
         const operatorType = anonymizers.DEFAULT?.type;
-        anonymizeRequests.push({ text, operatorType });
+        const salt = anonymizers.DEFAULT?.salt;
+        anonymizeRequests.push({ text, operatorType, salt });
         const results = (body.analyzer_results ?? []) as Array<{
           entity_type: string;
           start: number;
@@ -124,7 +129,9 @@ async function startPresidioMock(): Promise<PresidioMock> {
         const items: Array<Record<string, unknown>> = [];
         for (const r of [...results].sort((a, b) => b.start - a.start)) {
           const replacement =
-            operatorType === "hash" ? HASHED : `<${r.entity_type}>`;
+            operatorType === "hash"
+              ? hash(text.slice(r.start, r.end) + (salt ?? randomBytes(16).toString("hex")))
+              : `<${r.entity_type}>`;
           out = out.slice(0, r.start) + replacement + out.slice(r.end);
           items.push({
             operator: operatorType ?? "replace",
@@ -168,6 +175,7 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
   let upstream: OpenAiUpstream | undefined;
   let streamUpstream: OpenAiUpstream | undefined;
   let presidio: PresidioMock | undefined;
+  let sls: MockSls | undefined;
   let seed: SeedClient | undefined;
   let guardrailId: string | undefined;
   let etcdReachable = false;
@@ -182,6 +190,7 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
     anonymizer_url: presidio!.baseUrl,
     entities: [
       { type: "EMAIL_ADDRESS", action: "mask" },
+      { type: "Employee_id", action: "mask" },
       { type: "US_SSN", action: "block" },
     ],
     default_action: "mask",
@@ -232,8 +241,21 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
       eventDelayMs: 20,
     });
 
-    app = await spawnApp();
+    sls = await startMockSls();
+    app = await spawnApp({
+      extraEnv: { SLS_CRED_MOCK_AK_ID: "mock-akid", SLS_CRED_MOCK_AK_SECRET: "mock-secret" },
+    });
     seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: LOGSTORE,
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "presidio",
+      logstore: LOGSTORE,
+      credential_ref: "mock",
+      content_mode: "metadata_only",
+    });
 
     const pk = await seed.createProviderKey({
       display_name: "presidio-e2e-pk",
@@ -271,6 +293,7 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
     await upstream?.close();
     await streamUpstream?.close();
     await presidio?.close();
+    await sls?.close();
   });
 
   const client = () =>
@@ -331,7 +354,13 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
     // and confidence floor.
     const analyzed = presidio.analyzeRequests.at(-1);
     expect(analyzed?.language).toBe("en");
-    expect(analyzed?.entities).toEqual(["EMAIL_ADDRESS", "US_SSN"]);
+    expect(analyzed?.entities).toEqual([
+      "EMAIL_ADDRESS",
+      // The analyzer matches names exactly, and a custom one may be uppercase.
+      "Employee_id",
+      "EMPLOYEE_ID",
+      "US_SSN",
+    ]);
     expect(analyzed?.scoreThreshold).toBe(0.5);
   });
 
@@ -394,6 +423,45 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
     expect(upstream.receivedRequests.length).toBe(before + 1);
   });
 
+  test("fail_open=true skips only the text the analyzer fails on", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !sls) {
+      ctx.skip();
+      return;
+    }
+    await ensureGuardrailLive();
+    const send = (content: string) =>
+      fetch(`${app!.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "presidio-e2e",
+          messages: [
+            { role: "system", content: `be brief ${ERROR_MARKER}` },
+            { role: "user", content },
+          ],
+        }),
+      });
+
+    const blocked = await send(`my ssn is ${SSN} ok`);
+    await blocked.text();
+    expect(blocked.status).toBe(422);
+
+    const masked = await send(`contact me at ${EMAIL} please`);
+    await masked.text();
+    expect(masked.status).toBe(200);
+    const sent = upstream.receivedRequests.at(-1)!.body;
+    expect(sent).toContain("contact me at <EMAIL_ADDRESS> please");
+    expect(sent).toContain(ERROR_MARKER);
+    // The usage event names both the text that went unchecked and the mask.
+    const id = masked.headers.get("x-aisix-request-id");
+    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("request_id") === id, `row ${id}`);
+    expect(row.get("guardrail_bypassed_reason")).toBe("presidio_5xx");
+    const hits = JSON.parse(row.get("guardrail_enforced_hits") ?? "[]") as Array<Record<string, unknown>>;
+    expect(hits).toContainEqual(
+      expect.objectContaining({ guardrail_name: "presidio-e2e-guard", hook: "input", action: "masked" }),
+    );
+  });
+
   test("hash operator: anonymizer is driven with hash config and its output is honored", async (ctx) => {
     if (!etcdReachable || !app || !upstream || !seed || !guardrailId || !presidio) {
       ctx.skip();
@@ -401,29 +469,29 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
     }
     await seed.update("guardrails", guardrailId, guardrailBody("hash"));
 
-    // Propagation probe: the anonymized reply flips from <EMAIL_ADDRESS>
-    // to the mock's fixed hash output.
-    await waitConfigPropagation(async () => {
+    // Propagation probe: the anonymized reply stops naming the entity type.
+    const reply = async () => {
       const r = await client().chat.completions.create({
         model: "presidio-e2e",
-        messages: [{ role: "user", content: "probe" }],
+        messages: [{ role: "user", content: `mail ${EMAIL} now` }],
       });
-      return (r.choices[0]?.message?.content ?? "").includes(HASHED);
-    });
+      return r.choices[0]?.message?.content ?? "";
+    };
+    await waitConfigPropagation(async () => !(await reply()).includes("<EMAIL_ADDRESS>"));
 
-    const res = await client().chat.completions.create({
-      model: "presidio-e2e",
-      messages: [{ role: "user", content: `mail ${EMAIL} now` }],
-    });
-    expect(res.choices[0]?.message?.content ?? "").toContain(HASHED);
-
-    // The anonymizer saw the hash operator (sha256 via the DEFAULT slot).
-    const anonymized = presidio.anonymizeRequests.at(-1);
-    expect(anonymized?.operatorType).toBe("hash");
+    // One value hashes to one pseudonym, request after request and on both
+    // hooks: the salt comes from the environment, not from the anonymizer.
+    const first = await reply();
+    const { operatorType, salt } = presidio.anonymizeRequests.at(-1)!;
+    expect(operatorType).toBe("hash");
+    expect(salt).toMatch(/^[0-9a-f]{64}$/);
+    const pseudonym = hash(EMAIL + salt);
+    expect(first).toBe(`you can reach the customer at ${pseudonym} today`);
+    expect(await reply()).toBe(first);
 
     // And the upstream-bound request was hashed too, value never leaked.
     const lastReq = upstream.receivedRequests.at(-1);
-    expect(lastReq!.body).toContain(HASHED);
+    expect(lastReq!.body).toContain(pseudonym);
     expect(lastReq!.body).not.toContain(EMAIL);
   });
 });

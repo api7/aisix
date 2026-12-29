@@ -1243,6 +1243,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 Some(aisix_hooks::guardrail_metrics_sink!(metrics.clone())),
                 embedder,
                 Some(config_status.clone()),
+                cfg.id_signing_key.clone(),
             )
         },
     );
