@@ -1425,6 +1425,40 @@ describe("keyless sessions follow the configuration on the next request", () => 
     await seed.update("oidc_providers", providerId, providerRow());
   });
 
+  test("a scope required after sign-in is asked of a session too, until it signs in again", async () => {
+    if (!etcdReachable) return;
+    await ownKey("scoped");
+    provider.claims = claimsOf("alice", "scoped");
+    upstream.user = "up-alice";
+    const before = await signInByHand(url());
+    await opened(before.access_token);
+
+    await seed.update("oidc_providers", providerId, { ...providerRow(), required_scopes: ["mcp:tools"] });
+    await refusedSoon(before.access_token);
+    const refresh = (token: string) =>
+      tokenRequest(url(), { grant_type: "refresh_token", refresh_token: token });
+    const refused = await refresh(before.refresh_token);
+    expect(refused.status).toBe(400);
+    expect(await oauthError(refused)).toBe("invalid_grant");
+
+    // Granted by name, or by a response that names no scope at all.
+    for (const granted of [undefined, null]) {
+      provider.grantedScope = granted;
+      const after = await signInByHand(url());
+      await opened(after.access_token);
+      const refreshed = await refresh(after.refresh_token);
+      expect(refreshed.status).toBe(200);
+      await opened(((await refreshed.json()) as { access_token: string }).access_token);
+    }
+    provider.grantedScope = undefined;
+
+    // The refused refresh spent nothing.
+    await seed.update("oidc_providers", providerId, providerRow());
+    await settled();
+    await opened(before.access_token);
+    expect((await refresh(before.refresh_token)).status).toBe(200);
+  });
+
   test("a second provider with login, or login on one that cannot use it, is a 500 at authorize", async () => {
     if (!etcdReachable) return;
     const second = await seed.createOidcProvider({

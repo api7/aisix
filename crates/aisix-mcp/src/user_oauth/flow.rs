@@ -63,6 +63,10 @@ pub enum FlowStage {
         provider: String,
         verifier: String,
         nonce: String,
+        /// The scopes the provider was asked for, which is what it granted if
+        /// its token response does not say.
+        #[serde(default)]
+        scopes: Vec<String>,
     },
     /// The browser is at the upstream authorization server.
     Upstream {
