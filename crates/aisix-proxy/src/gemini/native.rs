@@ -414,8 +414,25 @@ async fn send_chat(
     }
     drop(fetched);
     drop(req);
-    let response = send(&charged, Cow::Owned(body), action, platform).await?;
+    let response = send(&charged, Cow::Owned(body), action, platform)
+        .await
+        .map_err(without_native_body)?;
     Ok((response, legacy))
+}
+
+/// `err` for a caller of another API: Google's own error body is relayed to
+/// a Gemini caller only, and with it an upstream `5xx` as sent.
+fn without_native_body(mut err: BridgeError) -> BridgeError {
+    if let BridgeError::UpstreamStatus {
+        parsed: Some(view), ..
+    }
+    | BridgeError::UpstreamInBand {
+        parsed: Some(view), ..
+    } = &mut err
+    {
+        view.native_body = None;
+    }
+    err
 }
 
 /// The countTokens body asking about the generateContent request `request`.
@@ -467,7 +484,10 @@ pub(crate) async fn count_chat(
     platform: Option<&dyn Bridge>,
 ) -> Result<u64, BridgeError> {
     let (response, _) = send_chat(req, ctx, GeminiAction::CountTokens, platform).await?;
-    counted(response).await.map(|(tokens, _)| tokens)
+    counted(response)
+        .await
+        .map(|(tokens, _)| tokens)
+        .map_err(without_native_body)
 }
 
 async fn counted(response: reqwest::Response) -> Result<(u64, Value), BridgeError> {
@@ -1228,7 +1248,15 @@ fn chunks(
         out.push(chunk);
     }
     if out.is_empty() {
-        out.push(base);
+        // A blocked prompt is answered with no candidate at all.
+        let mut chunk = base;
+        if frame
+            .pointer("/promptFeedback/blockReason")
+            .is_some_and(|reason| !reason.is_null())
+        {
+            chunk.finish_reason = Some(FinishReason::ContentFilter);
+        }
+        out.push(chunk);
     }
     out.last_mut()
         .expect("at least one chunk per Gemini frame")
@@ -1691,6 +1719,19 @@ mod tests {
                 "{api_base}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_prompt_ends_the_chat_stream_as_filtered() {
+        let frame = json!({
+            "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+            "usageMetadata": {"promptTokenCount": 7, "totalTokenCount": 7},
+        });
+        let chunks = chunks(&frame, &mut HashMap::new()).unwrap();
+        assert_eq!(
+            chunks.last().unwrap().finish_reason,
+            Some(aisix_gateway::FinishReason::ContentFilter)
+        );
     }
 
     #[test]
