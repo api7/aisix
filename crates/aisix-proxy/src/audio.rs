@@ -1316,7 +1316,7 @@ fn transcription_relay<S, F>(
     // clean.
     mut window: Option<TranscriptWindow>,
     on_complete: F,
-) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send
+) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     F: FnOnce(StreamedTranscript) + Send + 'static,
@@ -1388,7 +1388,7 @@ where
                     Ok(bytes) => bytes,
                     Err(_) => {
                         win.capture_held(guard.observed());
-                        yield item;
+                        yield item.map_err(Into::into);
                         return;
                     }
                 };
@@ -1438,10 +1438,16 @@ where
                     yield Ok(Bytes::from(win.release_tail(guard.observed(), std::mem::take(&mut partial))));
                 }
             }
-            yield item;
+            yield item.map_err(Into::into);
         }
+        // A transcript the upstream stopped part-way through ends as a
+        // transport failure does, once what it did send has gone out.
+        let mut cut_short: Option<axum::BoxError> = None;
         if let Some(e) = read_timeout.fired() {
             crate::attempt::StreamFailure::record(&mut guard.observed().failure, &e);
+            if guard.observed().terminal.is_none() && guard.observed().usage.is_none() {
+                cut_short = Some(e.into());
+            }
         }
         if let Some(win) = released.as_mut() {
             if !partial.is_empty() {
@@ -1479,6 +1485,9 @@ where
             if let Some((f, observed)) = guard.slot.take() {
                 f(observed);
             }
+            if let Some(err) = cut_short {
+                yield Err(crate::passthrough_route::abort_relay(err).await);
+            }
             return;
         }
         if let Some(mut d) = decoder.take() {
@@ -1505,6 +1514,9 @@ where
         }
         if let Some((f, observed)) = guard.slot.take() {
             f(observed);
+        }
+        if let Some(err) = cut_short {
+            yield Err(crate::passthrough_route::abort_relay(err).await);
         }
     })
 }

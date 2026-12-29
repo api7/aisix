@@ -2263,7 +2263,8 @@ async fn dispatch(
                                 crate::quota::retry_after_of(&e).map(Duration::from_secs),
                             ));
                         }
-                        last_reserve_reject = Some(e);
+                        last_reserve_reject =
+                            Some(crate::quota::sooner_refusal(last_reserve_reject, e));
                         continue 'targets;
                     }
                 };
@@ -2897,12 +2898,17 @@ async fn dispatch(
         .entries()
         .iter()
         .find(|entry| {
+            let applies_to = entry.value.parsed_applies_to(snapshot);
             !bypass_chat_cache
                 && entry.value.enabled
-                && entry
-                    .value
-                    .parsed_applies_to(snapshot)
-                    .matches(&req.model, &auth.entry.id)
+                && (applies_to.matches(&req.model, &auth.entry.id)
+                    // A wildcard row is addressed by the names it serves.
+                    || matches!(
+                        &applies_to,
+                        aisix_core::models::AppliesTo::Model(name)
+                            if snapshot.models.get_by_name(name)
+                                .is_some_and(|row| row.id == virtual_entry.id)
+                    ))
         })
         .cloned();
 
@@ -3524,7 +3530,8 @@ async fn dispatch(
                             crate::quota::retry_after_of(&e).map(Duration::from_secs),
                         ));
                     }
-                    last_reserve_reject = Some(e);
+                    last_reserve_reject =
+                        Some(crate::quota::sooner_refusal(last_reserve_reject, e));
                     continue 'targets;
                 }
             };

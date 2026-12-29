@@ -44,6 +44,7 @@ use aisix_gateway::BridgeError;
 use axum::http::HeaderMap;
 use dashmap::DashMap;
 use rand::Rng;
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
@@ -677,7 +678,7 @@ where
         },
     );
     let attempt_models =
-        crate::quota::refund_budget_refusal(attempt_models, request_reservation).await?;
+        crate::quota::refund_unplanned(attempt_models, request_reservation).await?;
     let routing = entry.value.routing.as_ref();
     let retry_on_429 = routing.is_some_and(|r| r.retry_on_429_or_default());
     let fallback_statuses: &[u16] = routing
@@ -750,7 +751,7 @@ where
                         &pk_id,
                         &e,
                     );
-                    last_err = Some(e);
+                    last_err = Some(crate::quota::sooner_refusal(last_err, e));
                     continue 'targets;
                 }
             };
@@ -825,10 +826,13 @@ where
                         }
                     }
                     let (retryable, budget_covers) = match &e {
-                        ProxyError::Bridge(be) => (
-                            is_retryable(be, retry_on_429, fallback_statuses) && permit(be),
-                            budget.covers(be),
-                        ),
+                        ProxyError::Bridge(be) => {
+                            let retryable = is_retryable(be, retry_on_429, fallback_statuses);
+                            if retryable {
+                                state.health.record_failure(&target.model.display_name);
+                            }
+                            (retryable && permit(be), budget.covers(be))
+                        }
                         _ => (false, true),
                     };
                     let moves_on = retryable || target_unusable(snapshot, &target.model, &e);
@@ -880,12 +884,13 @@ where
 type TierKey = (String, i32);
 
 /// Smooth weighted round-robin state for one (virtual model, tier).
+///
+/// Each target's counter and the weight it was built for, by model name: a
+/// request that may use only some of the targets (tags, client IP, budget)
+/// advances those and leaves the others' turns where they are.
+#[derive(Default)]
 struct WrrState {
-    /// Fingerprint of the (model, weight) list this state was built for. A
-    /// config change — or a different tag/IP-filtered subset — resets the
-    /// rotation rather than letting stale counters index a different list.
-    fingerprint: u64,
-    current: Vec<i64>,
+    current: HashMap<String, (i64, i64)>,
 }
 
 const RING_POINTS_PER_UNIT: usize = 160;
@@ -1046,34 +1051,35 @@ impl RoutingRegistry {
             .map(|t| i64::from(t.weight_or_default().max(1)))
             .collect();
         let total: i64 = weights.iter().sum();
-        let fingerprint = tier_fingerprint(tier);
         let entry = self
             .wrr
             .entry((virtual_name.to_string(), priority))
-            .or_insert_with(|| {
-                Mutex::new(WrrState {
-                    fingerprint,
-                    current: vec![0; weights.len()],
-                })
-            });
+            .or_default();
         let mut state = entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.fingerprint != fingerprint || state.current.len() != weights.len() {
-            *state = WrrState {
-                fingerprint,
-                current: vec![0; weights.len()],
+        let mut best = (0, i64::MIN);
+        for (i, (target, weight)) in tier.iter().zip(&weights).enumerate() {
+            let turn = match state.current.get_mut(&target.model) {
+                Some((turn, built_for)) if built_for == weight => {
+                    *turn += weight;
+                    *turn
+                }
+                _ => {
+                    state
+                        .current
+                        .insert(target.model.clone(), (*weight, *weight));
+                    *weight
+                }
             };
-        }
-        let mut best = 0;
-        for (i, w) in weights.iter().enumerate() {
-            state.current[i] += w;
-            if state.current[i] > state.current[best] {
-                best = i;
+            if turn > best.1 {
+                best = (i, turn);
             }
         }
-        state.current[best] -= total;
-        best
+        if let Some((turn, _)) = state.current.get_mut(&tier[best.0].model) {
+            *turn -= total;
+        }
+        best.0
     }
 
     /// The cached ring for one (virtual model, tier), rebuilt when the
@@ -1239,10 +1245,8 @@ fn resolve_hash_key(routing: &Routing, req: &RoutingRequest<'_>) -> String {
             HashOnType::Header => source.name.as_deref().and_then(|name| {
                 req.headers
                     .and_then(|h| h.get(name))
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
             }),
             HashOnType::Cookie => source
                 .name
@@ -1267,8 +1271,8 @@ fn resolve_hash_key(routing: &Routing, req: &RoutingRequest<'_>) -> String {
 /// verbatim (no unquoting) — the key only needs to be stable, not parsed.
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     for header in headers.get_all(axum::http::header::COOKIE) {
-        let Ok(raw) = header.to_str() else { continue };
-        for pair in raw.split(';') {
+        // Lossy: a neighbouring cookie may hold bytes that are not ASCII.
+        for pair in String::from_utf8_lossy(header.as_bytes()).split(';') {
             let mut it = pair.splitn(2, '=');
             let key = it.next().unwrap_or("").trim();
             if key == name {
@@ -1444,11 +1448,7 @@ pub(crate) fn filter_attempt_models(
     let mut first_recovery: Option<SystemTime> = None;
 
     for attempt in attempts.iter().cloned() {
-        let stale_after = attempt
-            .model
-            .background_model_check
-            .as_ref()
-            .map(|cfg| Duration::from_secs(cfg.stale_after_seconds));
+        let stale_after = crate::health::stale_after(&attempt.model);
         let snapshot = runtime_status.status_with_stale(&attempt.id, stale_after);
         match snapshot.status {
             crate::RuntimeStatus::Unhealthy => unhealthy.push(attempt),
@@ -1842,9 +1842,12 @@ pub(crate) fn resolve_attempt_models(
         String::new()
     };
     // Clients send counts in bursts beside their real requests. Kept apart,
-    // a count neither advances nor resets the rotation those are balanced by.
+    // a count does not advance the rotation those are balanced by, and nor does
+    // a follow-up turn, which goes back to its own target whatever is picked.
     let balancing_key = if req.counting {
         std::borrow::Cow::Owned(format!("{virtual_name}\0count_tokens"))
+    } else if req.context_origin.is_some() {
+        std::borrow::Cow::Owned(format!("{virtual_name}\0follow_up"))
     } else {
         std::borrow::Cow::Borrowed(virtual_name)
     };
@@ -1963,11 +1966,7 @@ fn pin_context_origin(
         .into_iter()
         .partition(|a| boundary.contains(&a.id, a.model.provider_key_id.as_deref()));
     let unavailable = |a: &AttemptModel| {
-        let stale_after = a
-            .model
-            .background_model_check
-            .as_ref()
-            .map(|cfg| Duration::from_secs(cfg.stale_after_seconds));
+        let stale_after = crate::health::stale_after(&a.model);
         matches!(
             runtime_status.status_with_stale(&a.id, stale_after).status,
             crate::RuntimeStatus::Unhealthy | crate::RuntimeStatus::Cooldown

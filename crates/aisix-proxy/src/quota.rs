@@ -389,7 +389,8 @@ fn escape_bucket_segment(value: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Convert a classic row's `window` + `max_*` into the 7-field
-/// [`RateLimit`]. `None` when the row carries no window (formless rows
+/// [`RateLimit`]. A `max_tokens` a window cannot enforce is reported when the
+/// policies load ([`crate::policy_index`]). `None` when the row carries no window (formless rows
 /// are rejected at load; this is the total fallback).
 fn classic_rate_limit(policy: &RateLimitPolicy) -> Option<RateLimit> {
     let mut rl = RateLimit::default();
@@ -406,18 +407,6 @@ fn classic_rate_limit(policy: &RateLimitPolicy) -> Option<RateLimit> {
             // and silently grants freebies on every cross-boundary
             // request. Tracked separately in api7/ai-gateway#396.
             rl.rps = policy.max_requests;
-            // Audit M1 (#399): warn loudly when an operator set
-            // `max_tokens` on a sub-minute window. Without the warn,
-            // the policy looks accepted at cp-api but the token cap
-            // is silently inert until ai-gateway#396 lands.
-            if policy.max_tokens.is_some() {
-                tracing::warn!(
-                    policy_name = %policy.name,
-                    window = "second",
-                    "max_tokens ignored: per-second token-rate counter not yet implemented; \
-                     see api7/ai-gateway#396"
-                );
-            }
         }
         PolicyWindow::Minute => {
             rl.rpm = policy.max_requests;
@@ -433,14 +422,6 @@ fn classic_rate_limit(policy: &RateLimitPolicy) -> Option<RateLimit> {
             //
             // Tokens (`tph`) intentionally NOT wired — see ai-gateway#396.
             rl.rph = policy.max_requests;
-            if policy.max_tokens.is_some() {
-                tracing::warn!(
-                    policy_name = %policy.name,
-                    window = "hour",
-                    "max_tokens ignored: per-hour token-rate counter not yet implemented; \
-                     see api7/ai-gateway#396"
-                );
-            }
         }
         PolicyWindow::Day => {
             // Both counters are native (`token_dims`, `KeyState`, and
@@ -823,17 +804,42 @@ fn check_target_budget(
     )
 }
 
-pub(crate) async fn refund_budget_refusal<T>(
+/// Give the request's reservation back when choosing its targets ended in a
+/// refusal, since no upstream was called for it. A semantic router's failed
+/// decision keeps it: the model that decides was called.
+pub(crate) async fn refund_unplanned<T>(
     result: Result<T, ProxyError>,
     request: &mut MultiReservation,
 ) -> Result<T, ProxyError> {
-    if matches!(
-        result,
-        Err(ProxyError::BudgetExceeded(_) | ProxyError::BudgetUnverified)
-    ) {
+    if result
+        .as_ref()
+        .is_err_and(|err| !matches!(err, ProxyError::SemanticDecisionFailed { .. }))
+    {
         std::mem::take(request).refund().await;
     }
     result
+}
+
+/// The refusal to answer with once every target is over its own limits: the
+/// one that ends first, since any target with room again serves the request.
+/// Any other failure gives way to `refusal`.
+pub(crate) fn sooner_refusal(last: Option<ProxyError>, refusal: ProxyError) -> ProxyError {
+    let reset = |err: &ProxyError| match err {
+        ProxyError::RateLimit(source) | ProxyError::PolicyRateLimit { source, .. } => {
+            Some(source.detail().reset_secs)
+        }
+        _ => None,
+    };
+    match last {
+        Some(last)
+            if reset(&last)
+                .zip(reset(&refusal))
+                .is_some_and(|(a, b)| a <= b) =>
+        {
+            last
+        }
+        _ => refusal,
+    }
 }
 
 /// Reserve caller layers for a model-exempt request that may make several
@@ -893,10 +899,13 @@ pub(crate) async fn enforce_single_attempt(
     crate::budget::enforce_key(state, snapshot, auth)?;
     let budget = crate::budget::gate(state, snapshot);
     let scoped = model_rl.map_or(Ok(()), |model| budget.check_entry_model(&model.tags, &[]));
-    crate::budget::prefer_exhausted(scoped, || {
+    let scoped = crate::budget::prefer_exhausted(scoped, || {
         crate::budget::current_resource_gate(state).map_or(Ok(()), |live| {
             live.check_attempt(auth, None, None, dispatched_model_tags, provider_key, false)
         })
+    });
+    crate::budget::prefer_exhausted(scoped, || {
+        configured_key_id.map_or(Ok(()), |id| budget.check_provider_key(id))
     })?;
     let reserved = reserve_request(
         state,
@@ -909,9 +918,6 @@ pub(crate) async fn enforce_single_attempt(
     .await;
     refresh_remaining(state, snapshot, auth, model_rl);
     let mut reserved = reserved?;
-    if let Some(id) = configured_key_id {
-        budget.check_provider_key(id)?;
-    }
     let input = with_provider_key(condition_input(auth, model_rl, None), provider_key);
     note_sse_condition_input(&input);
     match reserve_target_layers(

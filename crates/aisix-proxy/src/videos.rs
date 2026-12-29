@@ -1282,8 +1282,14 @@ async fn poll_task(
     let state = gate.state;
     let request_reservation =
         crate::quota::enforce_credential_request(state, gate.snapshot, gate.auth).await?;
-    gate.budget.check_provider_key(&target.pk_id)?;
-    crate::jobs::require_safe_upstream_id(task_id)?;
+    if let Err(error) = gate
+        .budget
+        .check_provider_key(&target.pk_id)
+        .and_then(|()| crate::jobs::require_safe_upstream_id(task_id))
+    {
+        request_reservation.refund().await;
+        return Err(error);
+    }
     let url = target.provider.poll_url(&target.base_url, task_id);
     let timeout =
         crate::routing::effective_timeouts(&target.model_entry.value, None, state.default_timeouts)

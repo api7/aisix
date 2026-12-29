@@ -757,7 +757,7 @@ async fn dispatch(
         },
     )
     .await;
-    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation).await?;
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await?;
     // The winning streaming attempt takes the reservation into its
@@ -859,7 +859,7 @@ async fn dispatch(
                         &pk_id,
                         &e,
                     );
-                    last_err = Some(e);
+                    last_err = Some(crate::quota::sooner_refusal(last_err, e));
                     continue 'targets;
                 }
             };
@@ -956,6 +956,9 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    if retryable {
+                        state.health.record_failure(&target.model.display_name);
+                    }
                     let moves_on =
                         retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
@@ -1510,11 +1513,12 @@ async fn anthropic_passthrough_dispatch(
                         }
                         return Err(ProxyError::Bridge(err));
                     }
-                    // Read timeout before the first byte (or an upstream that
-                    // closed immediately): retryable stream-abort so the
-                    // caller fails over.
+                    // Read timeout before the first byte, or an upstream that
+                    // closed immediately: either way the caller fails over.
                     None => {
-                        let err = aisix_gateway::BridgeError::StreamAborted;
+                        let err = read_timeout
+                            .fired()
+                            .unwrap_or(aisix_gateway::BridgeError::StreamAborted);
                         if let Some((ttl, reason)) =
                             crate::cooldown::decide_cooldown(&err, model.cooldown.as_ref())
                         {
@@ -5029,7 +5033,7 @@ fn build_anthropic_passthrough_stream<S, F>(
     // data reach the client sealed for this provider key.
     sealer: Option<ReasoningSealer>,
     on_complete: F,
-) -> AnthropicDeliveryCounter<reqwest::Result<Bytes>>
+) -> AnthropicDeliveryCounter<Result<Bytes, axum::BoxError>>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     F: FnOnce(AnthropicStreamUsage) + Send + 'static,
@@ -5350,16 +5354,20 @@ where
                 capture_text(guard.usage(), content_cap, &held);
             }
             mask_held_capture!();
-            yield item;
+            yield item.map_err(Into::into);
             if hold.is_some() {
                 return;
             }
         }
+        // An answer the upstream stopped part-way through ends as a transport
+        // failure does, once what it did send has gone out.
+        let mut cut_short: Option<axum::BoxError> = None;
         if let Some(e) = read_timeout.fired() {
             if finish.completes_despite(&e) {
                 late_failure = true;
             } else {
                 crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
+                cut_short = Some(e.into());
             }
         }
         // An `error` event the upstream did not terminate is one all the same.
@@ -5544,6 +5552,9 @@ where
             }
             guard.count_ahead(false).await;
             guard.complete();
+            if let Some(err) = cut_short {
+                yield Err(crate::passthrough_route::abort_relay(err).await);
+            }
             return;
         }
         // A non-conformant upstream can end without terminating its last
@@ -5898,6 +5909,9 @@ where
         // disconnect leaves it to the guard's Drop.
         guard.count_ahead(false).await;
         guard.complete();
+        if let Some(err) = cut_short {
+            yield Err(crate::passthrough_route::abort_relay(err).await);
+        }
     };
     AnthropicDeliveryCounter {
         // Re-attach the request span: the body is polled after the

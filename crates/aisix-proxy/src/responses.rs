@@ -762,7 +762,7 @@ async fn dispatch(
         },
     )
     .await;
-    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation).await?;
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await?;
     // The winning streaming attempt takes the reservation into its
@@ -877,7 +877,7 @@ async fn dispatch(
                         &pk_id,
                         &e,
                     );
-                    last_err = Some(e);
+                    last_err = Some(crate::quota::sooner_refusal(last_err, e));
                     continue 'targets;
                 }
             };
@@ -1023,6 +1023,9 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    if retryable {
+                        state.health.record_failure(&target.model.display_name);
+                    }
                     let moves_on =
                         retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
@@ -2075,7 +2078,9 @@ async fn responses_to_target(
                     return Err(ProxyError::Bridge(err));
                 }
                 None => {
-                    let err = aisix_gateway::BridgeError::StreamAborted;
+                    let err = read_timeout
+                        .fired()
+                        .unwrap_or(aisix_gateway::BridgeError::StreamAborted);
                     if let Some((ttl, reason)) =
                         crate::cooldown::decide_cooldown(&err, model.cooldown.as_ref())
                     {
@@ -4674,7 +4679,7 @@ fn build_responses_passthrough_stream<S, F>(
     // clean.
     mut window: Option<VerbatimWindow>,
     on_complete: F,
-) -> impl futures::Stream<Item = reqwest::Result<bytes::Bytes>>
+) -> impl futures::Stream<Item = Result<bytes::Bytes, axum::BoxError>>
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
     F: FnOnce(ResponseUsage, String, StreamOutputOutcome) + Send + 'static,
@@ -4870,11 +4875,14 @@ where
             }
             if let Some(win) = window.as_mut() {
                 win.capture_held(&mut guard);
-                yield item;
+                yield item.map_err(Into::into);
                 return;
             }
-            yield item;
+            yield item.map_err(Into::into);
         }
+        // An answer the upstream stopped part-way through ends as a transport
+        // failure does, once what it did send has gone out.
+        let mut cut_short: Option<axum::BoxError> = None;
         if let Some(e) = read_timeout.fired() {
             if finish.completes_despite(&e) {
                 late_failure = true;
@@ -4884,6 +4892,7 @@ where
                     &mut usage_acc.get_or_insert_with(Default::default).failure,
                     &e,
                 );
+                cut_short = Some(e.into());
             }
         }
         if late_failure {
@@ -4955,6 +4964,9 @@ where
             }
             guard.count_ahead().await;
             guard.complete();
+            if let Some(err) = cut_short {
+                yield Err(crate::passthrough_route::abort_relay(err).await);
+            }
             return;
         }
         if !buf.is_empty() {
@@ -5066,6 +5078,9 @@ where
         guard.outcome.hits.extend(hits);
         guard.count_ahead().await;
         guard.complete();
+        if let Some(err) = cut_short {
+            yield Err(crate::passthrough_route::abort_relay(err).await);
+        }
     })
 }
 

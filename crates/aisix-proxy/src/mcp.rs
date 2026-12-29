@@ -300,6 +300,14 @@ async fn resolve_caller(
     })
 }
 
+/// Give a tool call's reservation back when the call is refused before it
+/// reaches its server.
+async fn refund_call(reservation: Option<std::sync::Arc<aisix_ratelimit::MultiReservation>>) {
+    if let Some(reservation) = reservation.and_then(std::sync::Arc::into_inner) {
+        reservation.refund().await;
+    }
+}
+
 async fn serve(state: ProxyState, request: Request, scope: Option<String>) -> Response {
     // Authentication runs here rather than as an extractor because the
     // decision depends on which entry was addressed: a no-credential
@@ -791,6 +799,7 @@ async fn dispatch(
                 trace,
                 /* dispatched */ false,
             );
+            refund_call(reservation).await;
             return jsonrpc_guardrail_block(
                 rpc_id.as_deref(),
                 "tool call",
@@ -877,6 +886,7 @@ async fn dispatch(
                         trace,
                         /* dispatched */ false,
                     );
+                    refund_call(reservation).await;
                     return jsonrpc_guardrail_block(
                         rpc_id.as_deref(),
                         "tool call",
@@ -951,6 +961,7 @@ async fn dispatch(
                         trace,
                         /* dispatched */ false,
                     );
+                    refund_call(reservation).await;
                     return jsonrpc_guardrail_block(
                         rpc_id.as_deref(),
                         "tool call",

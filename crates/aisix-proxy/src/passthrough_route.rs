@@ -7025,7 +7025,7 @@ async fn wait_for_stream_lease_loss(receiver: &mut tokio::sync::watch::Receiver<
 /// client does not take a cut answer for a complete one. The frames released
 /// before it are written out first: the connection drops what it still buffers
 /// when the body fails.
-async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
+pub(crate) async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
     tokio::task::yield_now().await;
     err
 }
