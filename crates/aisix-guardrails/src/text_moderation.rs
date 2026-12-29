@@ -134,10 +134,10 @@ impl TextModerationGuardrail {
     /// `Allow` when every chunk is clean; the fail-open mapping on error.
     async fn scan(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         for chunk in chunk_text(text, MAX_TEXT_CHARS) {
-            if crate::chunk::is_blank(&chunk) {
+            if crate::chunk::is_blank(chunk) {
                 continue;
             }
-            match self.analyze(&chunk).await {
+            match self.analyze(chunk).await {
                 Ok(resp) => {
                     if let Some(reason) = self.violation_reason(&resp) {
                         return GuardrailVerdict::block(reason);
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn chunk_text_exact_limit_is_not_split() {
         let text: String = "a".repeat(MAX_TEXT_CHARS);
-        assert_eq!(chunk_text(&text, MAX_TEXT_CHARS).len(), 1);
+        assert_eq!(chunk_text(&text, MAX_TEXT_CHARS).count(), 1);
     }
 
     #[test]

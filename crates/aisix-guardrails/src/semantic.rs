@@ -344,18 +344,17 @@ impl SemanticGuardrail {
                 return out;
             }
             size = size.div_ceil(2);
-            let mut pieces = crate::chunk::chunk_text(text, size);
-            pieces.retain(|piece| !crate::chunk::is_blank(piece));
-            if pieces.is_empty() {
+            let mut pieces = crate::chunk::chunk_text(text, size)
+                .filter(|piece| !crate::chunk::is_blank(piece));
+            let Some(first) = pieces.next() else {
                 return out;
-            }
-            let rest = pieces.split_off(1);
+            };
             // Sent again halved, a piece that broke early would be itself.
-            size = size.min(pieces[0].chars().count());
-            match self.embed_one(&pieces[0]).await {
+            size = size.min(first.chars().count());
+            match self.embed_one(first).await {
                 Ok(vector) => {
-                    out.vectors.push((vector, pieces[0].chars().count()));
-                    break rest;
+                    out.vectors.push((vector, first.chars().count()));
+                    break pieces.map(str::to_owned).collect::<Vec<_>>();
                 }
                 Err(failure) if failure.failure == EmbedFailure::TooLarge => continue,
                 Err(failure) => {

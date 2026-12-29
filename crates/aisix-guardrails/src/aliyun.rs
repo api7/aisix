@@ -149,11 +149,11 @@ impl AliyunTextModerationGuardrail {
         fail_open: bool,
     ) -> GuardrailVerdict {
         for content in chunk_text(text, MAX_CONTENT_CHARS) {
-            if crate::chunk::is_blank(&content) {
+            if crate::chunk::is_blank(content) {
                 continue;
             }
             match self
-                .moderate_chunk(service, &content, session_id, fail_open)
+                .moderate_chunk(service, content, session_id, fail_open)
                 .await
             {
                 GuardrailVerdict::Allow => continue,

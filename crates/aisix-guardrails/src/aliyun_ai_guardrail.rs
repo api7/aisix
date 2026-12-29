@@ -181,7 +181,7 @@ impl AliyunAiGuardrail {
         session_id: Option<&str>,
     ) -> SegmentsOutcome {
         let scan = self
-            .scan(&[text], output, session_id, &AtomicBool::new(false))
+            .scan(Arc::new(text), output, session_id, &AtomicBool::new(false))
             .await;
         let asked = scan.chunks.iter().any(ScannedChunk::asks_to_mask);
         SegmentsOutcome {
@@ -190,7 +190,8 @@ impl AliyunAiGuardrail {
         }
     }
 
-    /// Submit `texts`, joined by line breaks, and collect what Aliyun says.
+    /// Submit `joined`, the texts joined by line breaks, and collect what
+    /// Aliyun says.
     ///
     /// `session_id` (when set) is forwarded as both
     /// `ServiceParameters.sessionId` and `.chatId` so Aliyun correlates
@@ -206,7 +207,7 @@ impl AliyunAiGuardrail {
     /// timed out: a service that does not answer costs one timeout.
     async fn scan(
         &self,
-        texts: &[String],
+        joined: Arc<String>,
         output: bool,
         session_id: Option<&str>,
         stalled: &AtomicBool,
@@ -221,12 +222,19 @@ impl AliyunAiGuardrail {
             verdict: GuardrailVerdict::Allow,
             chunks: Vec::new(),
         };
-        for content in chunk_text(&texts.join("\n"), MAX_CONTENT_CHARS) {
-            if is_blank(&content) || stalled.load(Ordering::Relaxed) {
-                scan.chunks.push(ScannedChunk::unchecked(content));
+        let mut end = 0;
+        for content in chunk_text(&joined, MAX_CONTENT_CHARS) {
+            let start = end;
+            end += content.len();
+            let sent = Sent {
+                joined: Arc::clone(&joined),
+                range: start..end,
+            };
+            if is_blank(content) || stalled.load(Ordering::Relaxed) {
+                scan.chunks.push(ScannedChunk::unchecked(sent));
                 continue;
             }
-            let (outcome, diag) = self.call(service, &content, session_id).await;
+            let (outcome, diag) = self.call(service, content, session_id).await;
             let reply = match outcome {
                 Ok(reply) => reply,
                 Err(failure) => {
@@ -242,7 +250,7 @@ impl AliyunAiGuardrail {
                     if scan.verdict == GuardrailVerdict::Allow {
                         scan.verdict = verdict;
                     }
-                    scan.chunks.push(ScannedChunk::unchecked(content));
+                    scan.chunks.push(ScannedChunk::unchecked(sent));
                     continue;
                 }
             };
@@ -289,7 +297,7 @@ impl AliyunAiGuardrail {
                 ),
             }
             scan.chunks.push(ScannedChunk {
-                content,
+                sent,
                 reply,
                 request_id: diag.request_id,
             });
@@ -323,7 +331,12 @@ impl AliyunAiGuardrail {
         session_id: Option<&str>,
     ) -> SegmentsOutcome {
         let scan = self
-            .scan(texts, output, session_id, &AtomicBool::new(false))
+            .scan(
+                Arc::new(texts.join("\n")),
+                output,
+                session_id,
+                &AtomicBool::new(false),
+            )
             .await;
         if scan.verdict.is_block() || !scan.chunks.iter().any(ScannedChunk::asks_to_mask) {
             return SegmentsOutcome::from_verdict(scan.verdict);
@@ -382,10 +395,10 @@ impl AliyunAiGuardrail {
         let stalled = AtomicBool::new(false);
         let mut pending: Vec<std::ops::Range<usize>> = groups(texts.len()).collect();
         while !pending.is_empty() {
-            let calls: Vec<_> = pending
-                .iter()
-                .map(|group| self.scan(&texts[group.clone()], output, session_id, &stalled))
-                .collect();
+            let calls = (0..pending.len()).map(|i| {
+                let joined = Arc::new(texts[pending[i].clone()].join("\n"));
+                self.scan(joined, output, session_id, &stalled)
+            });
             let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
             let mut divide = Vec::new();
             for group in &pending {
@@ -742,29 +755,39 @@ impl Scan {
     }
 }
 
+/// The part of a joined text that one call carried.
+struct Sent {
+    joined: Arc<String>,
+    range: std::ops::Range<usize>,
+}
+
 /// One cap-sized chunk of a joined scan: what was submitted and what came
 /// back. Kept so a mask can be rebuilt from the chunks already scanned
 /// instead of re-calling the provider.
 struct ScannedChunk {
-    content: String,
+    sent: Sent,
     reply: CallReply,
     request_id: String,
 }
 
 impl ScannedChunk {
+    fn content(&self) -> &str {
+        &self.sent.joined[self.sent.range.clone()]
+    }
+
     fn asks_to_mask(&self) -> bool {
         self.reply.suggestion == "mask"
     }
 
     /// Whether it came back with something in it masked.
     fn is_masked(&self) -> bool {
-        self.asks_to_mask() && self.reply.rewrite().is_some_and(|r| r != self.content)
+        self.asks_to_mask() && self.reply.rewrite().is_some_and(|r| r != self.content())
     }
 
     /// A chunk that is blank or that no answer came for: it passes as it is.
-    fn unchecked(content: String) -> Self {
+    fn unchecked(sent: Sent) -> Self {
         Self {
-            content,
+            sent,
             reply: CallReply {
                 suggestion: "pass".to_owned(),
                 desensitization: None,
@@ -797,7 +820,7 @@ fn tally(chunk: &ScannedChunk) -> Vec<Tally<'_>> {
     if !chunk.asks_to_mask() {
         return Vec::new();
     }
-    let content = chunk.content.as_str();
+    let content = chunk.content();
     let rewrite = chunk.reply.rewrite().unwrap_or(content);
     let mut seen = std::collections::HashSet::new();
     let mut tallies: Vec<Tally<'_>> = Vec::new();
@@ -922,12 +945,12 @@ fn map_rewrites(texts: &[String], scanned: &[ScannedChunk]) -> Option<Vec<String
     let mut rewritten = String::new();
     for chunk in scanned {
         if !chunk.asks_to_mask() {
-            rewritten.push_str(&chunk.content);
+            rewritten.push_str(chunk.content());
             continue;
         }
         let rewrite = chunk.reply.rewrite()?;
         if texts.len() > 1
-            && (!chunk.is_masked() || line_breaks(rewrite) != line_breaks(&chunk.content))
+            && (!chunk.is_masked() || line_breaks(rewrite) != line_breaks(chunk.content()))
         {
             return None;
         }
@@ -954,7 +977,7 @@ fn slot_values(texts: &[String], scanned: &[ScannedChunk]) -> Vec<LabelCounts> {
     let mut start = 0;
     for chunk in scanned {
         let from = start;
-        let end = from + chunk.content.len();
+        let end = from + chunk.content().len();
         start = end;
         let Some(rewrite) = chunk.reply.rewrite().filter(|_| chunk.is_masked()) else {
             continue;
@@ -965,11 +988,11 @@ fn slot_values(texts: &[String], scanned: &[ScannedChunk]) -> Vec<LabelCounts> {
             .take_while(|&i| spans[i].0 < end)
             .filter_map(|i| {
                 let (s, e) = (spans[i].0.max(from) - from, spans[i].1.min(end) - from);
-                let part = &chunk.content[s..e];
+                let part = &chunk.content()[s..e];
                 let new = if texts.len() == 1 {
                     rewrite.to_owned()
                 } else {
-                    let line = line_breaks(&chunk.content[..s]);
+                    let line = line_breaks(&chunk.content()[..s]);
                     lines[line..=line + line_breaks(part)].join("\n")
                 };
                 (new != part).then_some((i, part, new))
@@ -1634,7 +1657,10 @@ mod tests {
     fn a_value_is_counted_for_the_text_that_lost_it() {
         let own = |v: &[&str]| -> Vec<String> { v.iter().map(|t| (*t).to_owned()).collect() };
         let chunk = ScannedChunk {
-            content: "7 of a@b.c\nroom 7".to_owned(),
+            sent: Sent {
+                joined: Arc::new("7 of a@b.c\nroom 7".to_owned()),
+                range: 0..17,
+            },
             reply: CallReply {
                 suggestion: "mask".to_owned(),
                 desensitization: Some("7 of [E]\nroom [N]".to_owned()),

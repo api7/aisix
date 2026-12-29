@@ -123,10 +123,10 @@ impl PromptShieldGuardrail {
     /// `attackDetected=true`; returns `Allow` when all chunks pass.
     async fn shield(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
         for chunk in chunk_text(text, MAX_PROMPT_CHARS) {
-            if crate::chunk::is_blank(&chunk) {
+            if crate::chunk::is_blank(chunk) {
                 continue;
             }
-            match self.call_api(&chunk).await {
+            match self.call_api(chunk).await {
                 Ok(true) => {
                     return GuardrailVerdict::block(format!(
                         "azure content safety prompt shield detected attack (row: {})",
@@ -445,6 +445,10 @@ mod tests {
     // -----------------------------------------------------------------------
     // chunk_text
     // -----------------------------------------------------------------------
+
+    fn chunk_text(text: &str, max_chars: usize) -> Vec<&str> {
+        crate::chunk::chunk_text(text, max_chars).collect()
+    }
 
     #[test]
     fn chunk_text_short_input_returns_one_chunk() {
