@@ -42,7 +42,8 @@
 //!
 //! Management calls emit zero-token UsageEvents (parity with
 //! `/passthrough`, #699). When a **batch retrieve or list** first observes
-//! `status == "completed"`, the gateway downloads the output JSONL once
+//! a finished batch (completed, or failed, expired or cancelled with some
+//! lines run), the gateway downloads the output JSONL once
 //! (per-process dedup + a deterministic UUIDv5 `request_id` derived
 //! from the batch identity — the telemetry contract requires a UUID),
 //! aggregates per-line `usage`, and
@@ -84,8 +85,8 @@ use crate::state::ProxyState;
 const AZURE_JOBS_API_VERSION: &str = "2024-10-21";
 
 /// Timeout for the background output-file download of the batch cost
-/// attribution task. Deliberately generous — completed batch output
-/// files can be large, and the task runs detached from any caller.
+/// attribution task. Deliberately generous — a batch's output file can be
+/// large, and the task runs detached from any caller.
 const BATCH_ATTRIBUTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 // ─────────────────────────── id codec ───────────────────────────
@@ -1972,7 +1973,7 @@ pub(crate) async fn get_batch(
         .await?;
         let (status, resp_headers, bytes) = response;
 
-        // Batch cost attribution (#720): first observation of a completed
+        // Batch cost attribution (#720): first observation of a finished
         // batch downloads the output JSONL and emits real token usage,
         // billed to the batch's creator.
         if status == StatusCode::OK {
@@ -2349,7 +2350,7 @@ const LIST_MAX_LIMIT: usize = 100;
 /// each rewritten with ids signed for its own owner. A page is read until
 /// `limit` entries are kept, the upstream runs out, or
 /// [`MAX_LIST_PAGES`] pages have been read; `after` takes the id of the
-/// last entry the caller received. Every completed batch seen on the way
+/// last entry the caller received. Every finished batch seen on the way
 /// is settled for its creator, so a list followed by a download bills the
 /// batch like a retrieve does.
 #[allow(clippy::too_many_arguments)]
@@ -2979,7 +2980,7 @@ fn creator_identity(
     caller
 }
 
-/// First-completed-observation hook: claim the batch in the process-lifetime
+/// Claim a finished batch when it is first observed, in the process-lifetime
 /// billed set (so this process attributes it once), then attribute usage in
 /// a detached task. Re-emission from a restarted process or another replica
 /// is deduplicated by the control plane on the deterministic `request_id`
@@ -2997,7 +2998,12 @@ fn maybe_attribute_batch(
     raw_batch_id: &str,
     batch: &Value,
 ) {
-    if batch.get("status").and_then(Value::as_str) != Some("completed") {
+    // Whatever ended it: the provider charges for the lines it ran, and has
+    // an output file only when there are any.
+    if !matches!(
+        batch.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "expired" | "cancelled")
+    ) {
         return;
     }
     let Some(output_file_id) = batch
@@ -3060,7 +3066,7 @@ fn maybe_attribute_batch(
     });
 }
 
-/// Download the completed batch's output JSONL and emit aggregated
+/// Download the finished batch's output JSONL and emit aggregated
 /// UsageEvents (one per provider-billed model appearing in the lines).
 /// LiteLLM parity: `_handle_completed_batch` → per-line usage/cost.
 #[allow(clippy::too_many_arguments)]
@@ -3179,7 +3185,7 @@ async fn attribute_batch_usage(
     .map_err(|e| aisix_gateway::transport_error_message(&e))?;
 
     if per_model.is_empty() {
-        tracing::info!(batch_id = %raw_batch_id, "completed batch output contained no usage lines");
+        tracing::info!(batch_id = %raw_batch_id, "batch output contained no usage lines");
         return Ok(());
     }
 
@@ -3270,7 +3276,7 @@ async fn attribute_batch_usage(
             prompt_tokens = agg.prompt,
             completion_tokens = agg.completion,
             lines = agg.lines,
-            "attributed completed batch usage",
+            "attributed batch usage",
         );
     }
     Ok(())

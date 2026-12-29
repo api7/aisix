@@ -547,6 +547,22 @@ describe("batch input models, output usage and file downloads", () => {
     await expect.poll(() => billedModels("many-"), { timeout: 15_000 }).toEqual(names);
   });
 
+  test("a batch that ended early is billed for the lines it ran", async (ctx) => {
+    if (!etcdReachable || !otlp) return ctx.skip();
+    try {
+      for (const status of ["in_progress", "cancelling", "expired", "cancelled", "failed"]) {
+        upstream!.status = status;
+        await observe(`/v1/batches/${await createRan("bm-first", `ended-${status}`)}`);
+      }
+    } finally {
+      upstream!.status = "completed";
+    }
+    await expect
+      .poll(() => billedModels("ended-"), { timeout: 15_000 })
+      .toEqual(["ended-cancelled", "ended-expired", "ended-failed"]);
+    expect(upstream!.calls).not.toContain("GET /v1/files/file-out-ended-cancelling/content");
+  });
+
   test("a file download is relayed as it arrives", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     let finish = () => {};
