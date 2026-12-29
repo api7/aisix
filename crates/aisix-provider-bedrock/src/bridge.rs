@@ -1433,16 +1433,18 @@ impl Bridge for BedrockBridge {
                 "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
             ));
         }
-        let mut body = aisix_provider_openai::cohere::native_rerank_body(
-            request,
-            ctx.provider_key.request.as_ref(),
-        );
-        // InvokeModel selects the model in the URL and takes the Cohere
-        // version as a number in the JSON body.
-        // https://docs.opensearch.org/latest/tutorials/reranking/reranking-cohere-bedrock/
-        body["api_version"] = 2.into();
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| BridgeError::Config(format!("serialize Bedrock rerank body: {e}")))?;
+        let body = {
+            let mut body = aisix_provider_openai::cohere::native_rerank_body(
+                request,
+                ctx.provider_key.request.as_ref(),
+            );
+            // InvokeModel selects the model in the URL and takes the Cohere
+            // version as a number in the JSON body.
+            // https://docs.opensearch.org/latest/tutorials/reranking/reranking-cohere-bedrock/
+            body["api_version"] = 2.into();
+            serde_json::to_vec(&body)
+                .map_err(|e| BridgeError::Config(format!("serialize Bedrock rerank body: {e}")))?
+        };
         let client = self.build_client_from_ctx(ctx).await?;
         let started = Instant::now();
         let response = client
