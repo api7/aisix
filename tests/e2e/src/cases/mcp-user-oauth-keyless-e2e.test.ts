@@ -207,7 +207,9 @@ const claimsOf = (sub: string, team = "engineering") => ({
 
 async function awaitInteractive(serverUrl: string): Promise<void> {
   await waitConfigPropagation(async () => {
-    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" });
+    // The proxy only listens once its configuration has loaded.
+    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" }).catch(() => undefined);
+    if (res === undefined) return false;
     const location = res.headers.get("location");
     return res.status === 302 && location !== null && location.includes("/authorize") && location.includes("nonce=");
   });
@@ -647,8 +649,13 @@ describe("keyless sign-in on managed gateways", () => {
     if (stop.kind !== "page") throw new Error("expected the consent page");
     // A reload shows the same page, spending nothing at the provider.
     const exchanges = provider.tokenRequests.length;
+    // Another application's cookie on the same line is none of its business,
+    // whatever bytes it holds.
+    const foreign = { value: Buffer.from("\u5f20\u4e09").toString("latin1"), path: "/" };
+    browser.cookies = new Map([["name", foreign], ...browser.cookies]);
     const reloaded = await browser.request(stop.url);
     expect(reloaded.status).toBe(200);
+    browser.cookies.delete("name");
     expect(await reloaded.text()).toContain("Allow");
     expect(provider.tokenRequests.length).toBe(exchanges);
 

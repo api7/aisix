@@ -153,11 +153,9 @@ pub struct McpAnonymousAccess {
     /// is set: that entry closing on an empty ceiling is a rule only
     /// this release knows, and no `servers` value can carry it back.
     ///
-    /// It cannot express "every server": each entry names one server
-    /// exactly and an id is never a glob, so an enumeration of the
-    /// servers registered today silently fails to cover one registered
-    /// tomorrow. To admit every server, present and future, leave this
-    /// absent and use the name form.
+    /// Neither spelling can express "every server": each entry names one
+    /// server exactly and is never a glob, so a server registered later
+    /// is anonymous only once it is added to the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_ids: Option<Vec<String>>,
 

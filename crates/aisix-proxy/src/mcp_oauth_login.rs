@@ -154,10 +154,11 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
+        // The other cookies on the line are not this gateway's, and may hold
+        // bytes that are not text.
+        .flat_map(|value| value.as_bytes().split(|byte| *byte == b';'))
         .find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
+            let (key, value) = std::str::from_utf8(pair).ok()?.split_once('=')?;
             (key.trim() == name).then(|| value.trim())
         })
 }
