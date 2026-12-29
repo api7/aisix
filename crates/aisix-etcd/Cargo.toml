@@ -28,6 +28,7 @@ hex.workspace = true
 yaml-rust2.workspace = true
 uuid.workspace = true
 http.workspace = true
+rand.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
