@@ -1025,9 +1025,10 @@ pub(crate) fn bound_claims_hold(claims: &serde_json::Value, prov: &OidcProvider)
 }
 
 /// The token's granted scopes: a `scope` claim as the OAuth
-/// space-delimited string, or as an array of strings.
+/// space-delimited string, or as an array of strings. A token without one
+/// is read by its `scp` claim, where Entra ID and Okta put them.
 fn token_scopes(claims: &serde_json::Value) -> Vec<String> {
-    match claims.get("scope") {
+    match claims.get("scope").or_else(|| claims.get("scp")) {
         Some(serde_json::Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
         Some(serde_json::Value::Array(items)) => items
             .iter()
@@ -2025,6 +2026,20 @@ jyxumGxNpoIV8LlzsMsaWQ==
         let mut array_scope = good.clone();
         array_scope["scope"] = serde_json::json!(["ai.access"]);
         assert!(check_provider_claims(&array_scope, &prov).is_ok());
+        for scp in [
+            serde_json::json!("openid ai.access"),
+            serde_json::json!(["ai.access"]),
+        ] {
+            let mut with_scp = good.clone();
+            with_scp.as_object_mut().unwrap().remove("scope");
+            with_scp["scp"] = scp;
+            assert!(check_provider_claims(&with_scp, &prov).is_ok());
+            with_scp["scope"] = serde_json::json!("openid");
+            assert!(
+                check_provider_claims(&with_scp, &prov).is_err(),
+                "a token that states its scope is judged by it"
+            );
+        }
 
         let mut no_scope = good.clone();
         no_scope["scope"] = serde_json::json!("openid");
