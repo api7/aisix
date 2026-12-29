@@ -1378,6 +1378,8 @@ async fn responses_to_target(
     let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?.to_string();
     let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
 
+    crate::attribution::note_image_tool_request(body);
+
     // Only the outbound wire bytes outlive this block: the caller keeps its
     // body for fail-over, and reqwest holds these until the response head,
     // so a `Value` copy alive across the await would be a third copy of the
@@ -3226,7 +3228,10 @@ async fn held_stream_usage(
 /// reported, and `usage_reported` says which ones the upstream left out, for
 /// the caller to estimate (AISIX-Cloud#1074). Spec:
 /// <https://platform.openai.com/docs/api-reference/responses/object>
+///
+/// What the image tool spent is noted on the request as well.
 fn extract_response_usage(body: &Value) -> Option<ResponseUsage> {
+    crate::attribution::note_image_tool_usage(body);
     let usage = body.get("usage").filter(|u| u.is_object())?;
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).map(|n| n as u32);
     let (prompt_tokens, completion_tokens) = (count("input_tokens"), count("output_tokens"));
@@ -3529,12 +3534,27 @@ impl ResponseUsage {
     }
 }
 
+/// [`crate::attribution::note_image_tool_request`] for a relayed `request`,
+/// read only when `answer` used the image tool and leaves its model out.
+fn note_relayed_image_tool(answer: &Value, request: &[u8]) {
+    if answer.pointer("/tool_usage/image_gen").is_some()
+        && crate::hosted_tools::image_tool_model(answer).is_none()
+    {
+        if let Ok(request) = serde_json::from_slice::<Value>(request) {
+            crate::attribution::note_image_tool_request(&request);
+        }
+    }
+}
+
 /// This endpoint's record of a buffered answer a passthrough route relays.
 /// `call` is `None` where a missing count must stay missing.
 pub(crate) async fn read_relayed_answer(
     answer: &Value,
     call: Option<crate::token_estimate::RelayedCall<'_>>,
 ) -> crate::token_estimate::AnswerRecord {
+    if let Some(call) = call {
+        note_relayed_image_tool(answer, call.request);
+    }
     read_response_answer(
         answer,
         call.map_or("", |call| call.model),
@@ -3549,6 +3569,7 @@ pub(crate) async fn read_relayed_answer(
 
 /// This endpoint's reading of a stream a passthrough route relays.
 pub(crate) struct ResponsesStreamReader {
+    request: bytes::Bytes,
     usage: Option<ResponseUsage>,
     capture: SseTextCapture,
     finish: Option<&'static str>,
@@ -3557,8 +3578,9 @@ pub(crate) struct ResponsesStreamReader {
 
 impl ResponsesStreamReader {
     pub(crate) fn new(model: &str, request: bytes::Bytes) -> Self {
-        let prompt = crate::token_estimate::PromptInput::ResponsesWire(request);
+        let prompt = crate::token_estimate::PromptInput::ResponsesWire(request.clone());
         Self {
+            request,
             usage: None,
             capture: SseTextCapture::new(crate::token_estimate::OUTPUT_ACCUMULATION_CAP),
             finish: None,
@@ -3572,6 +3594,12 @@ impl ResponsesStreamReader {
 #[async_trait::async_trait]
 impl crate::token_estimate::StreamReader for ResponsesStreamReader {
     fn observe(&mut self, event: &Value) -> bool {
+        if let Some(answer) = event
+            .get("response")
+            .filter(|_| is_terminal_response_event(event))
+        {
+            note_relayed_image_tool(answer, &self.request);
+        }
         fold_responses_event(&mut self.usage, event);
         self.capture.observe(event);
         if is_terminal_response_event(event) {

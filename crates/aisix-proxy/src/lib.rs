@@ -66,6 +66,7 @@ mod headroom;
 pub mod health;
 mod held_content;
 mod host;
+mod hosted_tools;
 mod http_client;
 mod images;
 mod images_edits;

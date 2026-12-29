@@ -95,6 +95,11 @@ pub enum InternalCallPurpose {
     SemanticCacheEmbedding,
     GuardrailEmbedding,
     HeadroomRedrive,
+    /// The images OpenAI's hosted `image_generation` tool made inside a
+    /// Responses answer. The upstream made this call, not the gateway: the
+    /// event names the image model and its tokens, which the answer's own
+    /// usage leaves out.
+    ImageGenerationTool,
 }
 
 impl InternalCallPurpose {
@@ -105,6 +110,7 @@ impl InternalCallPurpose {
             Self::SemanticCacheEmbedding => "semantic_cache_embedding",
             Self::GuardrailEmbedding => "guardrail_embedding",
             Self::HeadroomRedrive => "headroom_redrive",
+            Self::ImageGenerationTool => "image_generation_tool",
         }
     }
 }

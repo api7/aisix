@@ -1599,6 +1599,11 @@ pub(crate) fn emit_usage(
     // and the row cannot disagree — and only when that attempt reached an
     // upstream at all.
     if terminal && dispatched {
+        crate::attribution::record_image_tool_usage(
+            attribution.provider_key_id,
+            response.caller_credential,
+            &event.resource_tags.provider_key,
+        );
         crate::attribution::note_terminal_upstream(std::time::Duration::from_millis(u64::from(
             event.upstream_latency_ms,
         )));
@@ -1950,6 +1955,7 @@ fn internal_call_event(
         prompt_tokens: call.prompt_tokens,
         completion_tokens: call.completion_tokens,
         total_tokens: call.total_tokens,
+        modality_tokens: call.modality,
         usage_estimated: call.usage_estimated,
         upstream_latency_ms: call.latency_ms,
         status_code: call.status_code,

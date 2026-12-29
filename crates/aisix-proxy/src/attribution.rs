@@ -532,6 +532,10 @@ struct Cell {
     /// or a buffered body ([`note_responses_result`]).
     responses_finish: Option<aisix_obs::ResponsesFinishObserver>,
     responses_finish_value: Option<Option<&'static str>>,
+    /// See [`note_image_tool_request`].
+    requested_image_model: Option<String>,
+    /// See [`note_image_tool_usage`].
+    image_tool_usage: Vec<crate::hosted_tools::ToolUsage>,
     /// Upstreams were called outside attempt windows (an ensemble's
     /// concurrent members), so neither the wait nor the "latest response"
     /// can be attributed: no overhead is reported, and an attempt without
@@ -712,6 +716,7 @@ pub(crate) struct InternalCall {
     pub(crate) completion_tokens: u32,
     /// The upstream's own total, `0` when it reported none.
     pub(crate) total_tokens: u32,
+    pub(crate) modality: aisix_gateway::ModalityTokens,
     /// The token counts were estimated locally: the upstream reported none.
     pub(crate) usage_estimated: bool,
     /// When the call returned (or was abandoned), for its trace span.
@@ -2274,6 +2279,41 @@ pub(crate) fn take_stream_output() -> Option<aisix_obs::OutputCapture> {
         })
         .ok()
         .flatten()
+}
+
+/// Note the model a Responses request asks its image tool for.
+pub(crate) fn note_image_tool_request(body: &serde_json::Value) {
+    if let Some(model) = crate::hosted_tools::image_tool_model(body) {
+        let _ = CURRENT.try_with(|a| a.lock().requested_image_model = Some(model.to_owned()));
+    }
+}
+
+/// Note what the image tool spent on `answer`, a Response object, for the
+/// request's terminal usage event to record beside itself.
+pub(crate) fn note_image_tool_usage(answer: &serde_json::Value) {
+    let _ = CURRENT.try_with(|a| {
+        let mut cell = a.lock();
+        cell.image_tool_usage =
+            crate::hosted_tools::image_tool_usage(answer, cell.requested_image_model.as_deref());
+    });
+}
+
+/// Turn what [`note_image_tool_usage`] noted into child events of the
+/// request, on the provider key that answered it.
+pub(crate) fn record_image_tool_usage(
+    provider_key_id: &str,
+    caller_credential: bool,
+    provider_key_tags: &aisix_core::Tags,
+) {
+    let _ = CURRENT.try_with(|a| {
+        for usage in std::mem::take(&mut a.lock().image_tool_usage) {
+            a.internal_calls.record(usage.into_call(
+                provider_key_id,
+                caller_credential,
+                provider_key_tags.clone(),
+            ));
+        }
+    });
 }
 
 /// Note a buffered `/v1/responses` result as the caller receives it, for
