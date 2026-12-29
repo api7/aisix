@@ -89,6 +89,12 @@ pub trait ConfigProvider: Send + Sync + 'static {
     /// the supervisor starts its watch from `revision + 1`.
     async fn load_all(&self) -> Result<(Vec<RawEntry>, i64), ProviderError>;
 
+    /// Whether a read now would return what the read at `revision` did, so
+    /// a supervisor that applied that one has nothing to apply again.
+    fn unchanged_since(&self, _revision: i64) -> bool {
+        false
+    }
+
     /// Open a watch stream starting from `start_revision`. The stream's
     /// items are individual events; `Resync` is *not* emitted on this
     /// channel — the supervisor is responsible for detecting compaction

@@ -80,7 +80,7 @@ jobs:
         with:
           tool: cargo-deny
       - name: cargo deny check advisories
-        run: cargo deny --locked check -W unmaintained -W unsound -W notice advisories
+        run: cargo deny --locked --all-features check -W unmaintained -W unsound -W notice advisories
 
   license-check-arm64:
     # Cargo resolves [build-dependencies] for the host architecture, and
@@ -535,7 +535,9 @@ jobs:
         working-directory: tests/e2e
         env:
           # Vector-less redis for the semantic-cache degradation suite;
-          # the main 6379 service is redis:8 (vector-capable).
+          # the main 6379 service is redis:8 (vector-capable). Naming a
+          # Redis makes the run fail when it does not answer.
+          AISIX_E2E_REDIS: redis://127.0.0.1:6379
           AISIX_E2E_REDIS_PLAIN: redis://127.0.0.1:6377
           # One entry per etcd service above. vitest derives maxWorkers
           # from this list (see tests/e2e/vitest.config.ts), and
@@ -723,7 +725,7 @@ jobs:
         with: { pattern: coverage-e2e-*, path: cov/e2e, merge-multiple: true }
       - name: merge + threshold
         run: |
-          npm i -g lcov-result-merger @lcov-viewer/cli
+          npm i -g --ignore-scripts lcov-result-merger@6.0.0
           merged=cov/combined.info
           files=(cov/unit/*.info)
           [ -d cov/e2e ] && files+=(cov/e2e/*.info)

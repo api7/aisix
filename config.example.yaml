@@ -12,14 +12,13 @@ etcd:
   # `stream_timeout: 0` is the odd one out: it falls back to the next
   # level of a resolution chain these flat startup settings do not have.)
   #
-  # `dial_timeout_ms` bounds a dial: the TCP connect, the TLS handshake
-  # after it, and the authentication exchange when `user` is set. The
-  # value reaches the connector as its per-TCP-connect bound, and the
-  # whole dial — handshake and authentication included — gets it once per
-  # configured endpoint, `dial_timeout_ms x max(1, endpoints)`. The extra
-  # budget is headroom for a cluster with unreachable members, which is
-  # what a multi-endpoint list is for; the client offers no per-endpoint
-  # bound to set instead. What you plan around is the window in which no
+  # The gateway connects to one endpoint at a time, starting with the
+  # first. When that one stops answering, or answers that it has no
+  # leader, the gateway moves to the next.
+  #
+  # `dial_timeout_ms` bounds connecting to one endpoint: the TCP connect,
+  # the TLS handshake after it, and the authentication exchange when
+  # `user` is set. What you plan around is the window in which no
   # listener is bound, and boot dials two providers one after the other,
   # so against a wholly unreachable cluster that window is
   # `dial_timeout_ms x endpoints x 2`. It defaults to 5000 — the two keys
@@ -38,10 +37,11 @@ etcd:
   # configuration range read at boot and on every reconnect, creating the
   # watch, and the admin API's reads. It deliberately does not apply to
   # the established watch stream, which is long-lived and would be torn
-  # down by any such bound. While it is unset, creating the watch and a
+  # down by any such bound. Each endpoint a call is tried on gets the full
+  # value. While it is unset, creating the watch and a
   # one-key liveness read sent ahead of each unbounded read are still
-  # bounded, by `dial_timeout_ms x endpoints x 4` (at least 30 s; unbounded
-  # when `dial_timeout_ms` is 0), so a connection that cannot answer is
+  # bounded, by `dial_timeout_ms x 4` for each endpoint tried (at least
+  # 30 s; unbounded when `dial_timeout_ms` is 0), so a connection that cannot answer is
   # replaced instead of waited on.
   #
   # Leave `request_timeout_ms` unset unless you specifically want a slow
@@ -54,12 +54,16 @@ etcd:
   # AISIX Enterprise or AISIX Cloud Data Plane Manager (endpoint is https:// and the control plane issues
   # a client cert via IssueAIDataplaneCertificate). Uncomment and
   # point to your mTLS bundle.
+  # The files are read again on every connect, so a certificate renewed in
+  # place needs no restart.
   # tls:
   #   ca_cert_file:     "/etc/aisix/mtls/ca.crt"
   #   client_cert_file: "/etc/aisix/mtls/client.crt"
   #   client_key_file:  "/etc/aisix/mtls/client.key"
   #   # Optional: override the TLS SNI / cert-subject-alt-name.
-  #   # Defaults to the hostname portion of endpoints[0].
+  #   # Unset, each endpoint's certificate is checked against that
+  #   # endpoint's own host name; set it when all members share one
+  #   # certificate that does not list every host name.
   #   # domain_name: "etcd.aisix.cloud"
 
 # Standalone file-based resource source — the alternative to etcd for a
@@ -204,9 +208,10 @@ proxy:
 # direct etcd writes), not through this listener.
 admin:
   addr: "127.0.0.1:3001"
+  # To keep the keys out of this file, set them in the environment as
+  # AISIX_ADMIN__ADMIN_KEYS (comma-separated); it replaces this list. This
+  # file is not expanded: a "${VAR}" here is used literally as the key.
   admin_keys:
-    # Provide via env to avoid committing secrets.
-    # - "${AISIX_ADMIN_KEY}"
     - "admin-local-only-change-me"
   # tls:
   #   cert_file: "/etc/aisix/tls/admin.crt"
@@ -367,7 +372,10 @@ cache:
   #   # Trust settings for a `rediss://` URL, ignored on plaintext
   #   # `redis://`. Separate from `upstream.tls` because an in-cluster
   #   # Redis is normally issued by a different authority than the model
-  #   # endpoints. Same fields and same meanings.
+  #   # endpoints. Same fields and same meanings, except that ca_file
+  #   # REPLACES the built-in public roots here instead of adding to them:
+  #   # a Redis with a publicly issued certificate needs its issuer in the
+  #   # file too.
   #   # tls:
   #   #   ca_file: "/etc/aisix/tls/redis-ca.pem"
   #   #   client_cert_file: "/etc/aisix/tls/redis-client.crt"
@@ -442,7 +450,7 @@ ratelimit:
   #   # nodes: ["redis://10.0.0.1:6379"]        # mode: cluster
   #   # sentinels: ["redis://10.0.0.1:26379"]   # mode: sentinel
   #   # master_name: "mymaster"                  # mode: sentinel
-  #   # tls: { ca_file: "/etc/aisix/tls/redis-ca.pem" }   # for rediss://
+  #   # tls: { ca_file: "/etc/aisix/tls/redis-ca.pem" }   # for rediss://; replaces the built-in roots
   #   # As in cache.redis: post_quantum_key_exchange has no effect on Redis,
   #   # which always offers the default key-exchange groups.
   #   # Data-node credentials, as in cache.redis above: applied in every
@@ -484,7 +492,7 @@ ratelimit:
 # config rather than per-model or per-provider-key fields.
 #
 # The values below are the defaults; uncomment to override. Every
-# duration accepts 0 to switch that knob off.
+# duration accepts 0 to switch that knob off, except as noted.
 upstream:
   # Deployment-wide default for `Model.timeout`: the end-to-end deadline
   # for non-streaming calls, and the fallback streaming budget (below),
@@ -512,6 +520,8 @@ upstream:
   # between probes, and how many unacknowledged probes end the
   # connection. Keeps a NAT / LB idle timer from reaping a connection
   # while a slow model is still producing its first token.
+  # tcp_keepalive_secs: 0 turns keepalive off; 0 for either of the other
+  # two leaves that value to the operating system.
   # tcp_keepalive_secs: 60
   # tcp_keepalive_interval_secs: 30
   # tcp_keepalive_retries: 5
@@ -528,10 +538,14 @@ upstream:
   # Cap on idle connections kept per upstream host. Unset = unbounded.
   # pool_max_idle_per_host: 32
 
-  # Retry attempts after a retryable upstream failure (5xx, timeout,
-  # transport). Applies to every model that does not set its own `retries`,
-  # and to every model group that does not set `routing.retries`. Set to 0
-  # to disable retrying deployment-wide.
+  # Retry attempts after a retryable upstream failure (5xx, transport).
+  # Applies to every model that does not set its own `retries`, and to
+  # every model group that does not set `routing.retries`. Set to 0 to
+  # disable retrying deployment-wide.
+  #
+  # Two things only an explicit `retries` on the model or the group does:
+  # re-send a request that timed out, and retry the same target while the
+  # group still has another one to move on to.
   #
   # Each retry re-sends the full request body and stacks on top of any retry
   # the provider's own edge performs, so raising this multiplies the load a
@@ -746,6 +760,10 @@ shutdown:
   # It is a minimum, not a deadline — after it elapses the gateway still
   # waits for the in-flight count to reach zero, so a balancer slower than
   # configured cannot make it close under live traffic.
+  #
+  # Whatever stops the process has to wait longer than this. `docker stop`
+  # kills after 10 seconds by default: run the container with
+  # `--stop-timeout 45`.
   #
   # 0 drops the window entirely and is only correct when nothing routes
   # here by health check.

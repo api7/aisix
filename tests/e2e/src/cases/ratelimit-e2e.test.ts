@@ -411,7 +411,7 @@ describe("rate limit e2e: expired local keys are reclaimed under traffic while l
     );
     const port = (upstreamServer.address() as AddressInfo).port;
 
-    app = await spawnApp({ threadPerCore: false });
+    app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
 
     const pk = await seed.createProviderKey({
@@ -531,12 +531,14 @@ describe("rate limit e2e: expired local keys are reclaimed under traffic while l
       await r.text();
     }
 
+    // Not all 34: the burst itself drives a few sweep ticks, and when it
+    // straddles a second boundary they already reclaim some of its keys.
     const keysBefore = await pollLocalKeys(
       app,
-      (n) => n >= 34,
-      "ratelimit_local_keys >= 34",
+      (n) => n >= 20,
+      "ratelimit_local_keys >= 20",
     );
-    expect(keysBefore).toBeGreaterThanOrEqual(34);
+    expect(keysBefore).toBeGreaterThanOrEqual(20);
 
     // 4. Wait past the 1-second RPS window so all 32 ephemeral keys expire,
     //    then send parallel traffic past the 64-partition sweep cadence.

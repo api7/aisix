@@ -87,6 +87,9 @@ export class AdminClient {
  * `condition` lets the caller provide a positive readiness probe; if
  * omitted, the helper falls back to the historical fixed-time wait.
  *
+ * A connection the gateway refuses counts as "not yet": a managed gateway
+ * opens its proxy only after applying its first configuration.
+ *
  * Polls every 50ms, so in practice returns in 1-2s. The default
  * deadline is **30s** (raised from 10s) to tolerate slow CI runners
  * where multiple aisix instances share a single etcd and guardrail
@@ -102,10 +105,22 @@ export async function waitConfigPropagation(
   }
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (await condition()) return;
+    try {
+      if (await condition()) return;
+    } catch (err) {
+      if (!isConnectionRefused(err)) throw err;
+    }
     await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error(`waitConfigPropagation: condition not met within ${timeoutMs}ms`);
+}
+
+/** Whether a client could not connect at all, however deep it wrapped that. */
+function isConnectionRefused(err: unknown): boolean {
+  for (let e = err; e instanceof Error; e = e.cause) {
+    if ((e as NodeJS.ErrnoException).code === "ECONNREFUSED") return true;
+  }
+  return false;
 }
 
 /**

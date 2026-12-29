@@ -85,17 +85,27 @@ async fn persist_env_id(mtls_dir: &str, env_id: &str) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn write_atomic(path: &Path, data: &[u8], mode: u32) -> anyhow::Result<()> {
-    use tokio::io::AsyncWriteExt;
-
     // Unique, because gateways that start together can share the directory.
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let written = write_and_rename(&tmp, path, data, mode).await;
+    if written.is_err() {
+        // A write that ran out of space would otherwise keep holding it.
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    written
+}
+
+#[cfg(unix)]
+async fn write_and_rename(tmp: &Path, path: &Path, data: &[u8], mode: u32) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
     {
         let mut f = tokio::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(mode)
-            .open(&tmp)
+            .open(tmp)
             .await
             .with_context(|| format!("open {} for write", tmp.display()))?;
         f.write_all(data)
@@ -105,7 +115,7 @@ async fn write_atomic(path: &Path, data: &[u8], mode: u32) -> anyhow::Result<()>
             .await
             .with_context(|| format!("fsync {}", tmp.display()))?;
     }
-    tokio::fs::rename(&tmp, path)
+    tokio::fs::rename(tmp, path)
         .await
         .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     Ok(())
@@ -149,6 +159,16 @@ mod tests {
             msg.contains("/no/such/path/ca.pem"),
             "error must surface the configured path so operators can fix the mount: {msg}",
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The rename onto a directory fails after the file is written.
+        let path = dir.path().join("client.key");
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_atomic(&path, b"key", 0o600).await.is_err());
+        assert!(!dir.path().join("client.key.tmp").exists());
     }
 
     #[test]

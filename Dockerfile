@@ -9,12 +9,15 @@
 # Build a local image of the current checkout (thin-LTO profile, no PGO):
 #   scripts/build-local-image.sh            # -> aisix:local-<sha7>
 #
+# `docker stop` kills after 10 seconds by default, which is less than the
+# gateway's own drain (`shutdown.min_drain_secs`), hence --stop-timeout.
+#
 # Run, standalone (mount your own config):
-#   docker run --rm -v $(pwd)/config.example.yaml:/etc/aisix/config.yaml \
+#   docker run --rm --stop-timeout 45 -v $(pwd)/config.example.yaml:/etc/aisix/config.yaml \
 #     aisix:local-<sha7>
 #
 # Run, managed (connected to AISIX Enterprise or AISIX Cloud with env-var overrides):
-#   docker run --rm \
+#   docker run --rm --stop-timeout 45 \
 #     -e AISIX_CONFIG_PATH=/etc/aisix/config.managed.yaml \
 #     -e AISIX_MANAGED__CP_BASE_URL \
 #     -e AISIX_MANAGED__CP_ETCD_ENDPOINT \

@@ -1240,23 +1240,21 @@ impl Guardrail for MonitorGuardrail {
         self.inner.runs_on_output()
     }
 
-    /// Forwarded, NOT forced false. A monitor row still participates in
-    /// the proxy-raised `unscannable_body` refusals — that is a settled
-    /// product decision, not an oversight (monitor mode downgrades a
-    /// guardrail's own verdict, and these refusals have none). Forcing
-    /// either hook predicate to `false` here would also disable
-    /// end-of-stream OBSERVATION, which `responses.rs` gates on
-    /// `runs_on_output`; a monitor row exists precisely to observe.
+    /// Forwarded: a monitor row reads its side of the exchange, which is
+    /// also what makes content it could not read count as a bypass.
     fn runs_on_input(&self) -> bool {
         self.inner.runs_on_input()
     }
 
+    /// Never, whatever the row's `fail_open` says: a monitor row refuses
+    /// nothing, content the gateway could not give it included.
     fn fails_closed_on_input(&self) -> bool {
-        self.inner.fails_closed_on_input()
+        false
     }
 
+    /// See [`Self::fails_closed_on_input`].
     fn fails_closed_on_output(&self) -> bool {
-        self.inner.fails_closed_on_output()
+        false
     }
 
     /// Forward the bind and re-wrap. A monitor-mode row is the one an
@@ -2196,6 +2194,40 @@ mod tests {
                 (1000, 100, crate::WindowVouch::Observes),
             ]
         );
+    }
+
+    /// A monitor row refuses nothing, content the gateway could not give it
+    /// included, but it still reads its side: that content is a bypass. An
+    /// enforcing fail-closed row beside it refuses as before.
+    #[test]
+    fn a_monitor_row_does_not_refuse_content_it_could_not_read() {
+        let row = |mode: &str, fail_open: bool| {
+            let row = parse(&format!(
+                r#"{{
+                    "name": "{mode}-{fail_open}",
+                    "kind": "keyword",
+                    "enforcement_mode": "{mode}",
+                    "fail_open": {fail_open},
+                    "patterns": [{{ "kind": "literal", "value": "x" }}]
+                }}"#
+            ));
+            build_one(&row, None, &GuardrailEmbedderSlot::none())
+                .unwrap()
+                .unwrap()
+        };
+        for (rows, refuses) in [
+            (vec![row("monitor", false)], false),
+            (vec![row("monitor", false), row("block", true)], false),
+            (vec![row("monitor", false), row("block", false)], true),
+        ] {
+            let chain = crate::GuardrailChain::new(rows)
+                .with_audit_log(Some(Arc::new(crate::GuardrailAuditLog::new())));
+            assert!(chain.runs_on_input() && chain.runs_on_output());
+            assert_eq!(chain.refuses_unevaluable_input(), refuses);
+            assert_eq!(chain.refuses_unevaluable_output(), refuses);
+            chain.record_unevaluable_input_bypass("unscannable_body");
+            assert_eq!(chain.bypass_reason().is_some(), !refuses);
+        }
     }
 
     fn parse(json: &str) -> DomainGuardrail {
@@ -4197,8 +4229,8 @@ mod tests {
             ),
         ));
         let mut snap = AisixSnapshot::new();
-        snap.guardrails = guardrails;
-        snap.guardrail_attachments = attachments;
+        snap.guardrails = guardrails.into();
+        snap.guardrail_attachments = attachments.into();
         LiveGuardrailIndex::new_with_sink(
             SnapshotHandle::new(snap),
             None,
@@ -4627,8 +4659,8 @@ mod tests {
         handle.prepare_with(&preparer);
 
         let publish = || {
-            let next = handle.load().as_ref().clone();
-            next.guardrails.insert(entry(
+            let mut next = handle.load().as_ref().clone();
+            Arc::make_mut(&mut next.guardrails).insert(entry(
                 "kw",
                 "g-1",
                 parse(r#"{"name":"kw","kind":"keyword","patterns":[]}"#),
@@ -4692,16 +4724,15 @@ mod tests {
         // structural clone shares the guardrail rows, so their table's
         // generation rides along unchanged.
         for _ in 0..5 {
-            let next = handle.load().as_ref().clone();
-            next.apikeys
-                .insert(aisix_core::resource::ResourceEntry::new(
-                    "k-1",
-                    serde_json::from_str::<aisix_core::models::ApiKey>(
-                        r#"{"key_hash":"abc","allowed_models":["m"]}"#,
-                    )
-                    .unwrap(),
-                    1,
-                ));
+            let mut next = handle.load().as_ref().clone();
+            Arc::make_mut(&mut next.apikeys).insert(aisix_core::resource::ResourceEntry::new(
+                "k-1",
+                serde_json::from_str::<aisix_core::models::ApiKey>(
+                    r#"{"key_hash":"abc","allowed_models":["m"]}"#,
+                )
+                .unwrap(),
+                1,
+            ));
             handle.store(next);
         }
 
@@ -4736,8 +4767,8 @@ mod tests {
 
         // A fourth attachment onto an existing guardrail: the index has
         // to change, the three instances behind it must not.
-        let next = handle.load().as_ref().clone();
-        next.guardrail_attachments.insert(attachment_entry(
+        let mut next = handle.load().as_ref().clone();
+        Arc::make_mut(&mut next.guardrail_attachments).insert(attachment_entry(
             "a-4",
             parse_attachment(r#"{"guardrail_id":"g-1","scope_type":"env","priority":1}"#),
         ));
@@ -4756,8 +4787,8 @@ mod tests {
 
         // Now change one row's content: that one — and only that one —
         // is reconstructed.
-        let next = handle.load().as_ref().clone();
-        next.guardrails.insert(entry(
+        let mut next = handle.load().as_ref().clone();
+        Arc::make_mut(&mut next.guardrails).insert(entry(
             "kw-2",
             "g-2",
             parse(r#"{"name":"kw-2","kind":"keyword","patterns":[{"kind":"literal","value":"SECRET"}]}"#),

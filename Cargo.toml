@@ -136,7 +136,7 @@ once_cell = "1.20"
 parking_lot = "0.12"
 
 # etcd
-etcd-client = { version = "0.14", features = ["tls"] }
+etcd-client = { version = "0.15", features = ["tls"] }
 
 # Config
 config = { version = "0.14", default-features = false, features = ["yaml", "toml", "json"] }
@@ -204,7 +204,7 @@ moka = { version = "0.12", features = ["future"] }
 # boot (api7/aisix#860). `webpki-roots` gives the same built-in root set the
 # HTTP clients trust, and `insecure` is what `redis.tls.verify: false`
 # lowers to.
-redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async", "sentinel", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
+redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
 
 # Object-storage observability sink (aisix-obs): ONE crate covering S3 / GCS /
 # Azure Blob (+ S3-compatible MinIO/R2) behind a single `ObjectStore` trait, so
@@ -212,9 +212,11 @@ redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "conn
 # 0.13 default-features=false + rustls, so this stays rustls-only — no OpenSSL /
 # native-tls (same posture as the SLS sub-crates above).
 object_store = { version = "0.14", default-features = false, features = ["aws", "gcp", "azure"] }
-# NDJSON gzip for the object-storage sink. flate2's default miniz_oxide backend
-# is pure Rust — no zlib/C, consistent with the no-OpenSSL posture.
+# NDJSON gzip for the object-storage sink, and reading a compressed
+# passthrough request body. flate2's default miniz_oxide backend is pure
+# Rust — no zlib/C, consistent with the no-OpenSSL posture; so is ruzstd.
 flate2 = "1"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 # AWS SDK — kind=bedrock guardrail dispatcher (PRD-09c §6 Phase 2).
 # Pulled into aisix-guardrails only; opt-out via `--no-default-features`

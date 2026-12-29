@@ -533,7 +533,9 @@ async fn read_capped(
     if let Some(len) = declared {
         held.check(len.saturating_mul(copies as u64))?;
     }
-    let mut body = Vec::with_capacity(declared.unwrap_or(0) as usize);
+    // The length is the server's claim; past the first MiB the buffer grows
+    // with what actually arrives.
+    let mut body = Vec::with_capacity(declared.unwrap_or(0).min(1 << 20) as usize);
     let mut claimed = 0;
     let read = async {
         while let Some(chunk) = resp.chunk().await.map_err(classify)? {
@@ -892,6 +894,26 @@ mod tests {
             Err(Failure::OverRequestLimit { downloaded: 45 })
         );
         assert_eq!(held.used.load(Ordering::Relaxed), 5);
+    }
+
+    /// A declared length is only a claim: under a limit written to mean
+    /// "unlimited" it must not be reserved up front, which would abort the
+    /// process.
+    #[tokio::test]
+    async fn a_huge_declared_length_is_not_reserved_up_front() {
+        let port = serve(
+            b"HTTP/1.1 200 OK\r\ncontent-length: 9000000000000000000\r\nconnection: close\r\n\r\n0123",
+        )
+        .await;
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/a")).unwrap();
+        let settings = MediaFetchSettings::new(
+            &aisix_core::config::MediaFetchConfig {
+                max_bytes: u64::MAX,
+                ..Default::default()
+            },
+            ssrf(true, &["127.0.0.1"]),
+        );
+        assert!(dl(&url, &settings).await.is_err());
     }
 
     /// A one-shot HTTP server on loopback answering every request with

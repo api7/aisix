@@ -182,6 +182,44 @@ describe("status/models: etcd mode — equivalence with the admin endpoint", () 
     expect(stable.status).toBe("healthy");
   });
 
+  // Both endpoints describe the models requests are served with. A stored
+  // row the gateway refused is not one of them.
+  test("a stored model the gateway refused is not reported as healthy", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+
+    const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+    const refused = await seed.createModel({
+      display_name: "",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: "11111111-1111-1111-1111-111111111111",
+    });
+    try {
+      await waitConfigPropagation(async () => {
+        const res = await fetch(`${app!.metricsUrl}/status/config`);
+        return (await res.text()).includes(refused.id);
+      });
+
+      const status = await fetchStatusModels(app);
+      expect(status.rows.map((row) => row.id).sort()).toEqual(
+        [authFailModelID, stableModelID].sort(),
+      );
+      const health = await fetch(`${app.adminUrl}/admin/v1/health`, {
+        headers: { authorization: `Bearer ${app.adminKey}` },
+      });
+      const { models } = (await health.json()) as { models: Array<{ name: string }> };
+      expect(models.map((m) => m.name).sort()).toEqual([
+        "status-models-401",
+        "status-models-stable",
+      ]);
+    } finally {
+      await seed.delete("models", refused.id);
+    }
+  });
+
   test("status listener needs no key while the admin route still requires one", async (ctx) => {
     if (!etcdReachable || !app) {
       ctx.skip();
