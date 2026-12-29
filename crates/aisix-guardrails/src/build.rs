@@ -113,23 +113,20 @@ fn build_chain_from_snapshot_reported(
         if !row.enabled {
             continue;
         }
-        match instances.instance(
+        let built = instances.instance(
             entry,
             bedrock_endpoint_url,
             embedder,
             &mut BuildReuse::default(),
-        ) {
-            Ok(Some(g)) => {
-                chain.push((row.name.clone(), g, row.input_messages));
-                applied.push(applied_for(row));
-            }
-            Ok(None) => {
-                // Rule was technically valid but inert (e.g. empty
-                // keyword list). Skip silently — operators see this
-                // shape when they're staging a rule.
-            }
-            Err(rejection) => rejected.push(rejection),
+        );
+        // Nothing serves for a rule that is valid but inert (e.g. an empty
+        // keyword list), which operators see when they're staging a rule.
+        if let Some((entry, g)) = built.serving {
+            let row = &entry.value;
+            chain.push((row.name.clone(), g, row.input_messages));
+            applied.push(applied_for(row));
         }
+        rejected.extend(built.rejection);
     }
 
     instances.retain_present(table);
@@ -218,7 +215,18 @@ struct MemoSlot {
     row: Arc<aisix_core::resource::ResourceEntry<DomainGuardrail>>,
     /// What the instance was built with besides the row.
     salt: Option<String>,
-    outcome: Result<Option<Arc<dyn Guardrail>>, GuardrailBuildRejection>,
+    outcome: RowBuild,
+}
+
+type GuardrailEntry = Arc<aisix_core::resource::ResourceEntry<DomainGuardrail>>;
+
+/// What a row contributes to a build.
+#[derive(Clone)]
+struct RowBuild {
+    /// The instance in force and the row it was built from: an earlier
+    /// version of the row when `rejection` is set.
+    serving: Option<(GuardrailEntry, Arc<dyn Guardrail>)>,
+    rejection: Option<GuardrailBuildRejection>,
 }
 
 /// The environment's signing secret as the resource ids are signed with it:
@@ -264,7 +272,7 @@ impl GuardrailInstances {
         bedrock_endpoint_url: Option<&str>,
         embedder: &GuardrailEmbedderSlot,
         reuse: &mut BuildReuse,
-    ) -> Result<Option<Arc<dyn Guardrail>>, GuardrailBuildRejection> {
+    ) -> RowBuild {
         let hashes = hashes_pseudonyms(&entry.value);
         let salt = (self.signing_secret.as_ref().filter(|_| hashes))
             .map(|secret| pseudonym_salt(secret, &entry.id));
@@ -291,26 +299,60 @@ impl GuardrailInstances {
             embedder,
             salt.as_deref(),
         );
+        let previous = self.by_id.remove(&entry.id).map(|slot| slot.outcome);
         let outcome = match built {
-            Ok(built) => Ok(built),
-            Err(err) => {
+            Ok(built) => RowBuild {
+                serving: built.map(|g| (Arc::clone(entry), g)),
+                rejection: None,
+            },
+            Err(err) if err.is_transient() => {
                 tracing::warn!(
                     guardrail_id = %entry.id,
                     guardrail_name = %entry.value.name,
                     error = %err,
                     "skipping guardrail with invalid config",
                 );
-                let rejection = GuardrailBuildRejection {
-                    id: entry.id.clone(),
-                    reason: err.status_reason(),
+                // Says nothing about the row, so the next build tries
+                // again rather than remembering it.
+                return RowBuild {
+                    serving: None,
+                    rejection: Some(GuardrailBuildRejection {
+                        id: entry.id.clone(),
+                        reason: err.status_reason(),
+                        serving_stale_since: None,
+                    }),
                 };
-                if err.is_transient() {
-                    // Says nothing about the row, so the next build tries
-                    // again rather than remembering it.
-                    self.by_id.remove(&entry.id);
-                    return Err(rejection);
+            }
+            Err(err) => {
+                let (serving, stale_since) = match previous {
+                    Some(previous) => (
+                        previous.serving,
+                        previous.rejection.and_then(|r| r.serving_stale_since),
+                    ),
+                    None => (None, None),
+                };
+                let serving_stale_since = serving
+                    .is_some()
+                    .then(|| stale_since.unwrap_or_else(chrono::Utc::now));
+                tracing::warn!(
+                    guardrail_id = %entry.id,
+                    guardrail_name = %entry.value.name,
+                    error = %err,
+                    "{}",
+                    if serving.is_some() {
+                        "guardrail has an invalid config; its last good version stays in force"
+                    } else {
+                        "skipping guardrail with invalid config"
+                    },
+                );
+                RowBuild {
+                    serving,
+                    rejection: Some(GuardrailBuildRejection {
+                        id: entry.id.clone(),
+                        reason: err.status_reason(),
+                        serving_stale_since,
+                    }),
                 }
-                Err(rejection)
             }
         };
         self.by_id.insert(
@@ -325,10 +367,11 @@ impl GuardrailInstances {
     }
 
     /// Forget rows the snapshot no longer carries, so create/delete churn
-    /// cannot grow the memo without bound.
+    /// cannot grow the memo without bound, and disabled ones: their last
+    /// good version is one that is not in force.
     fn retain_present(&mut self, guardrails: &ResourceTable<DomainGuardrail>) {
         self.by_id
-            .retain(|id, _| guardrails.get_by_id(id).is_some());
+            .retain(|id, _| guardrails.get_by_id(id).is_some_and(|e| e.value.enabled));
     }
 }
 
@@ -1596,6 +1639,9 @@ pub fn build_index_from_snapshot(
 struct GuardrailBuildRejection {
     id: String,
     reason: String,
+    /// Since when the row's last good version is in force instead; `None`
+    /// when nothing serves for it.
+    serving_stale_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Build the production index and retain one failure per guardrail row.
@@ -1656,42 +1702,49 @@ fn build_index_from_snapshot_reported(
         };
 
         let row = &guardrail_arc.value;
-        // A row rejected once in this build is not tried again for its next
-        // attachment: it is served on all of them or reported.
-        if !row.enabled || rejected.contains_key(gid) {
+        // A row that nothing serves is not tried again for its next
+        // attachment: it is served on all of them or on none.
+        if !row.enabled
+            || rejected
+                .get(gid)
+                .is_some_and(|r| r.serving_stale_since.is_none())
+        {
             continue;
         }
 
         // One instance per ROW, shared by all its attachments: `build_one`
         // reads only the row, and everything the attachment contributes
         // (scope, priority) lands on the index entry below.
-        let runtime_guardrail = match &row.config {
+        let (served, runtime_guardrail) = match &row.config {
             GuardrailKind::Headroom(config)
                 if row.hook_point == GuardrailHookPoint::Input
                     && row.enforcement_mode == "block"
                     && row.input_messages == GuardrailInputMessages::All =>
             {
-                IndexedGuardrail::Headroom(Arc::new(aisix_gateway::headroom::Policy::new(
-                    gid,
-                    guardrail_arc.revision,
-                    &row.name,
-                    row.fail_open,
-                    config,
-                )))
+                let policy =
+                    IndexedGuardrail::Headroom(Arc::new(aisix_gateway::headroom::Policy::new(
+                        gid,
+                        guardrail_arc.revision,
+                        &row.name,
+                        row.fail_open,
+                        config,
+                    )));
+                (Arc::clone(&guardrail_arc), policy)
             }
             GuardrailKind::Headroom(_) => continue,
             _ => {
-                match instances.instance(&guardrail_arc, bedrock_endpoint_url, embedder, &mut reuse)
-                {
-                    Ok(Some(g)) => IndexedGuardrail::Content(g),
-                    Ok(None) => continue, // inert (e.g. empty keyword list)
-                    Err(rejection) => {
-                        rejected.entry(gid.clone()).or_insert(rejection);
-                        continue;
-                    }
+                let built =
+                    instances.instance(&guardrail_arc, bedrock_endpoint_url, embedder, &mut reuse);
+                if let Some(rejection) = built.rejection {
+                    rejected.entry(gid.clone()).or_insert(rejection);
+                }
+                match built.serving {
+                    Some((served, g)) => (served, IndexedGuardrail::Content(g)),
+                    None => continue, // rejected, or inert (e.g. empty keyword list)
                 }
             }
         };
+        let row = &served.value;
 
         let scope_kind = match attachment.scope_type {
             GuardrailScopeType::Env => attachment
@@ -1747,7 +1800,7 @@ fn stage_build_rejections(
                 last_error_kind: "schema_failed".to_string(),
                 last_error: row.reason,
                 seen_at,
-                serving_stale_since: None,
+                serving_stale_since: row.serving_stale_since,
             })
             .collect(),
     );
@@ -2375,6 +2428,7 @@ mod tests {
                     id: "g-remote".into(),
                     reason: "guardrail runtime build failed: runtime_unavailable at config.kind"
                         .into(),
+                    serving_stale_since: None,
                 }],
                 "{config}"
             );
