@@ -417,8 +417,10 @@ impl CustomGuardrail {
             model,
             secrets: &self.secrets,
         };
-        self.screen(func, serde_json::to_string(&ctx), texts, fail_open)
-            .await
+        let json = serde_json::to_string(&ctx);
+        // The script gets the JSON alone, and may wait long on its service.
+        drop((messages, joined));
+        self.screen(func, json, texts, fail_open).await
     }
 
     /// One invocation in a brand-new sandbox. `Ok(None)` means the module
@@ -726,6 +728,7 @@ impl Guardrail for CustomGuardrail {
             secrets: &self.secrets,
         };
         let json = serde_json::to_string(&ctx);
+        drop((messages, text));
         self.screen("checkInput", json, &segments, self.fail_open)
             .await
             .release_mask()
@@ -756,6 +759,7 @@ impl Guardrail for CustomGuardrail {
             secrets: &self.secrets,
         };
         let json = serde_json::to_string(&ctx);
+        drop((messages, text));
         self.screen("checkOutput", json, &segments, self.output_fail_open)
             .await
             .release_mask()
@@ -825,6 +829,7 @@ impl Guardrail for CustomGuardrail {
             secrets: &self.secrets,
         };
         let json = serde_json::to_string(&ctx);
+        drop((messages, text));
         let outcome = self
             .screen("checkOutput", json, segments, self.output_fail_open)
             .await;
@@ -1104,6 +1109,7 @@ async fn host_embed(
         Ok(t) => t,
         Err(e) => return embed_error(format!("invalid texts argument: {e}")),
     };
+    drop(texts_json);
     // The script names the model by alias — `aisix.embed(name, texts)` is
     // the whole surface — so there is no id spelling to pass here.
     let started = Instant::now();
@@ -1162,9 +1168,12 @@ async fn host_fetch(
     init: Option<String>,
     body_cap: usize,
 ) -> String {
-    let init: FetchInit = match init.as_deref() {
-        None | Some("null") => FetchInit::default(),
-        Some(raw) => match serde_json::from_str(raw) {
+    // By value: its text, the request body included, is not kept until the
+    // answer.
+    let init: FetchInit = match init {
+        None => FetchInit::default(),
+        Some(raw) if raw == "null" => FetchInit::default(),
+        Some(raw) => match serde_json::from_str(&raw) {
             Ok(parsed) => parsed,
             Err(e) => return fetch_error(format!("invalid fetch options: {e}")),
         },

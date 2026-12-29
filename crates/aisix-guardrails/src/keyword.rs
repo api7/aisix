@@ -435,7 +435,10 @@ mod tests {
         ]);
         let first = |text: &str| list.first_match(text).map(KeywordRule::description);
         for (text, rule) in [
-            ("1234 bidden, forbidden FRUIT", r#"literal "Forbidden Fruit""#),
+            (
+                "1234 bidden, forbidden FRUIT",
+                r#"literal "Forbidden Fruit""#,
+            ),
             ("forBIDDEN 违禁词 1234", r"regex /\d{4}/"),
             ("违禁词 forBIDDEN", r#"literal "bidden""#),
             ("FRUIT 违禁词", r#"literal "违禁词""#),
