@@ -104,13 +104,17 @@ impl<E: Clone + Send + Sync + 'static> Flights<E> {
                 let task = tokio::spawn(async move {
                     // A flight that finished between this caller's cache miss
                     // and its lookup in the map has already cached the token.
-                    if let Some(token) = cache.get(&key) {
-                        self.lock().remove(&key);
-                        return Ok(token);
+                    // Both here and below, a token is taken or cached and the
+                    // flight removed in one step: once a token can be used, and
+                    // refused, nobody joins the flight that holds it.
+                    {
+                        let mut flights = self.lock();
+                        if let Some(token) = cache.get(&key) {
+                            flights.remove(&key);
+                            return Ok(token);
+                        }
                     }
                     let outcome = fetch.await;
-                    // One step for whoever looks for a flight: once a token can
-                    // be used, and refused, nobody joins the flight that got it.
                     let mut flights = self.lock();
                     let outcome = outcome.map(|(token, lifetime)| {
                         cache.insert(key.clone(), &token, lifetime);
