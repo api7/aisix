@@ -2637,7 +2637,8 @@ async fn cross_provider_dispatch(
                 // concurrency hold now the stream has ended (sync analog of the
                 // reservation's async `commit_tokens`, which this closure can't
                 // await).
-                let streamed_tokens = total_tokens_with_cache(
+                let streamed_tokens = crate::chat::cache_inclusive_total(
+                    u64::from(comp.upstream_total_tokens.unwrap_or(0)),
                     comp.prompt_tokens,
                     comp.completion_tokens,
                     comp.cache_creation_tokens,
@@ -3864,7 +3865,8 @@ struct AnthropicUsageMetrics {
 /// The token cost a non-streamed `/v1/messages` call commits to its
 /// rate-limit layers for `usage`.
 fn messages_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
-    total_tokens_with_cache(
+    crate::chat::cache_inclusive_total(
+        u64::from(usage.upstream_total_tokens),
         usage.prompt_tokens,
         usage.completion_tokens,
         usage.cache_creation_tokens,
@@ -3875,7 +3877,8 @@ fn messages_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
 /// [`messages_committed_tokens`] for an attempt's recorded metrics.
 fn messages_metrics_charge(metrics: &AnthropicUsageMetrics) -> aisix_ratelimit::TokenCharge {
     aisix_ratelimit::TokenCharge::new(
-        total_tokens_with_cache(
+        crate::chat::cache_inclusive_total(
+            u64::from(metrics.upstream_total_tokens),
             metrics.prompt_tokens,
             metrics.completion_tokens,
             metrics.cache_creation_tokens,

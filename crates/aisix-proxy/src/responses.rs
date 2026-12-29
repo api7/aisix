@@ -2739,7 +2739,8 @@ async fn responses_cross_provider_to_target(
                 // concurrency hold now the stream has ended (sync analog of the
                 // reservation's async `commit_tokens`). Tokens count even on an
                 // output-guardrail block — the upstream still billed them.
-                let streamed_tokens = total_tokens_with_cache(
+                let streamed_tokens = crate::chat::cache_inclusive_total(
+                    u64::from(comp.upstream_total_tokens.unwrap_or(0)),
                     comp.prompt_tokens,
                     comp.completion_tokens,
                     comp.cache_creation_tokens,
@@ -3323,7 +3324,8 @@ impl ResponseUsage {
 /// The token cost a non-streamed `/v1/responses` call commits to its
 /// rate-limit layers for `usage`.
 fn responses_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
-    total_tokens_with_cache(
+    crate::chat::cache_inclusive_total(
+        u64::from(usage.upstream_total_tokens),
         usage.prompt_tokens,
         usage.completion_tokens,
         usage.cache_creation_tokens,
@@ -3334,7 +3336,8 @@ fn responses_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
 /// [`responses_committed_tokens`] for an attempt's recorded usage.
 fn response_usage_charge(usage: &ResponseUsage) -> aisix_ratelimit::TokenCharge {
     aisix_ratelimit::TokenCharge::new(
-        total_tokens_with_cache(
+        crate::chat::cache_inclusive_total(
+            u64::from(usage.upstream_total_tokens),
             usage.prompt_tokens,
             usage.completion_tokens,
             usage.cache_creation_tokens,

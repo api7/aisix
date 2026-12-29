@@ -790,12 +790,47 @@ fn chat_reasoning_text(
         })
 }
 
+/// Reasoning tokens an upstream bills as output but leaves out of
+/// `completion_tokens`, so that its own total exceeds the two counts.
+///
+/// xAI names them in `reasoning_tokens`. Gemini's OpenAI-compatible endpoint
+/// names them nowhere, so the excess itself is the count — unless it is the
+/// audio input, which Mistral also counts apart from `prompt_tokens`. An
+/// upstream that reports a reasoning count of `0` has none.
+fn reasoning_beside_completion(u: &OpenAiUsage) -> u32 {
+    let (Some(prompt), Some(completion)) = (u.prompt_tokens, u.completion_tokens) else {
+        return 0;
+    };
+    let excess = u
+        .total_tokens
+        .saturating_sub(prompt.saturating_add(completion));
+    let audio_input = u
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.audio_tokens);
+    let reported = u
+        .completion_tokens_details
+        .as_ref()
+        .and_then(|d| d.reasoning_tokens);
+    match reported {
+        Some(reasoning) if reasoning == excess => excess,
+        None if audio_input != Some(excess) => excess,
+        _ => 0,
+    }
+}
+
+/// `usage` in the gateway's OpenAI accounting, where `completion_tokens`
+/// includes the reasoning ([`reasoning_beside_completion`]). The record
+/// takes the folded part back out
+/// ([`UsageStats::reasoning_folded_into_completion`]).
 pub fn into_usage(u: OpenAiUsage) -> UsageStats {
+    let folded = reasoning_beside_completion(&u);
     let prompt = u.prompt_tokens_details.as_ref();
     let completion = u.completion_tokens_details.as_ref();
+    let reasoning = completion.and_then(|d| d.reasoning_tokens);
     UsageStats {
         prompt_tokens: u.prompt_tokens.unwrap_or(0),
-        completion_tokens: u.completion_tokens.unwrap_or(0),
+        completion_tokens: u.completion_tokens.unwrap_or(0).saturating_add(folded),
         reported: aisix_gateway::ReportedCounts {
             prompt: u.prompt_tokens.is_some(),
             completion: u.completion_tokens.is_some(),
@@ -820,7 +855,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
             .or(u.prompt_cache_hit_tokens)
             .unwrap_or(0),
         cache_write_tokens: prompt.and_then(|d| d.cache_write_tokens),
-        reasoning_tokens: completion.and_then(|d| d.reasoning_tokens).unwrap_or(0),
+        reasoning_tokens: reasoning.unwrap_or(folded),
         // OpenAI doesn't currently expose Anthropic-style cache
         // creation/read counters; leave at 0 (cp-api falls back to
         // prompt rate for unset cache counters).
@@ -843,7 +878,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
         },
         openai_details: aisix_gateway::OpenAiUsageDetails {
             cached_tokens_reported: prompt.is_some_and(|d| d.cached_tokens.is_some()),
-            reasoning_tokens_reported: completion.is_some_and(|d| d.reasoning_tokens.is_some()),
+            reasoning_tokens_reported: reasoning.is_some() || folded > 0,
             prompt_text_tokens: prompt.and_then(|d| d.text_tokens),
             completion_text_tokens: completion.and_then(|d| d.text_tokens),
             accepted_prediction_tokens: completion.and_then(|d| d.accepted_prediction_tokens),
@@ -852,7 +887,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
         // `total_tokens` decodes to 0 when the upstream omits it, which is
         // exactly "not reported".
         upstream_total_tokens: u.total_tokens,
-        reasoning_folded_into_completion: 0,
+        reasoning_folded_into_completion: folded,
     }
 }
 
@@ -1495,6 +1530,73 @@ mod tests {
         assert_eq!(u.openai_details.prompt_text_tokens, Some(0));
         assert_eq!(u.openai_details.rejected_prediction_tokens, Some(0));
         assert_eq!(u.openai_details.accepted_prediction_tokens, None);
+    }
+
+    /// Reasoning an upstream counts beside its completion joins it once;
+    /// reasoning already inside it, and a difference that is not
+    /// reasoning, leave it alone.
+    #[test]
+    fn reasoning_counted_beside_the_completion_joins_it() {
+        for (usage, completion, reasoning, folded) in [
+            // xAI: 32 + 9 + 94 == 135.
+            (
+                serde_json::json!({"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 135,
+                    "completion_tokens_details": {"reasoning_tokens": 94}}),
+                103,
+                94,
+                94,
+            ),
+            // Gemini's OpenAI-compatible endpoint names no reasoning count.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 45}),
+                35,
+                30,
+                30,
+            ),
+            // OpenAI: inside the completion.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 50,
+                    "completion_tokens_details": {"reasoning_tokens": 30}}),
+                40,
+                30,
+                0,
+            ),
+            // A difference the reported reasoning does not explain.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 60,
+                    "completion_tokens_details": {"reasoning_tokens": 0}}),
+                40,
+                0,
+                0,
+            ),
+            // Mistral: audio input counted apart from the prompt.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 90,
+                    "prompt_tokens_details": {"audio_tokens": 75}}),
+                5,
+                0,
+                0,
+            ),
+            // No total: nothing says where the reasoning is.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5,
+                    "completion_tokens_details": {"reasoning_tokens": 30}}),
+                5,
+                30,
+                0,
+            ),
+        ] {
+            let u = into_usage(serde_json::from_value(usage.clone()).unwrap());
+            assert_eq!(
+                (
+                    u.completion_tokens,
+                    u.reasoning_tokens,
+                    u.reasoning_folded_into_completion
+                ),
+                (completion, reasoning, folded),
+                "{usage}"
+            );
+        }
     }
 
     #[test]
