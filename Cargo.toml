@@ -204,7 +204,7 @@ moka = { version = "0.12", features = ["future"] }
 # boot (api7/aisix#860). `webpki-roots` gives the same built-in root set the
 # HTTP clients trust, and `insecure` is what `redis.tls.verify: false`
 # lowers to.
-redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async", "sentinel", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
+redis = { version = "0.27", features = ["tokio-comp", "tokio-rustls-comp", "connection-manager", "cluster-async", "tls-rustls-webpki-roots", "tls-rustls-insecure"] }
 
 # Object-storage observability sink (aisix-obs): ONE crate covering S3 / GCS /
 # Azure Blob (+ S3-compatible MinIO/R2) behind a single `ObjectStore` trait, so
