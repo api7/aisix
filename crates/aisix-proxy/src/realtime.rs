@@ -883,7 +883,7 @@ async fn prepare(
         snapshot,
         &auth,
         Some(&crate::quota::ModelRateLimit::from_model(
-            &model_entry.value.display_name,
+            &requested_model,
             &model_entry.id,
             &model_entry.value,
         )),

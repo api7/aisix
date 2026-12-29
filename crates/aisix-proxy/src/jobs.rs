@@ -474,11 +474,6 @@ async fn open_upstream(
     builder = builder.headers(headers);
 
     builder = match body {
-        // The client sends no length for a request without a body, and some
-        // upstreams answer these methods 411 without one.
-        UpstreamBody::Empty if matches!(method, Method::POST | Method::PUT | Method::PATCH) => {
-            builder.header(header::CONTENT_LENGTH, 0)
-        }
         UpstreamBody::Empty => builder,
         UpstreamBody::Json(bytes) => builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -1395,7 +1390,7 @@ pub(crate) async fn create_file(
             snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                wanted.as_deref().unwrap_or(target.display_name()),
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -2285,12 +2280,8 @@ async fn list_owned(
 
     let result = async {
         let signer = IdSigner::resolve(&state, &snapshot)?;
-        let target = resolve_target(
-            &snapshot,
-            &auth,
-            explicit_model(&params, &headers).as_deref(),
-            &client,
-        )?;
+        let wanted = explicit_model(&params, &headers);
+        let target = resolve_target(&snapshot, &auth, wanted.as_deref(), &client)?;
         if !carries_owner_metadata(&target, surface) {
             return Err(ProxyError::JobListForbidden(
                 "listing is not supported for this model's provider: it keeps no metadata on \
@@ -2334,7 +2325,7 @@ async fn list_owned(
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                wanted.as_deref().unwrap_or(target.display_name()),
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -3174,7 +3165,7 @@ async fn attribute_batch_usage(
             None,
             None,
             Some(&facts),
-            exporters.iter().map(std::sync::Arc::as_ref),
+            exporters.iter().map(|e| &e.value),
         );
         tracing::info!(
             batch_id = %raw_batch_id,
