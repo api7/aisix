@@ -3577,7 +3577,8 @@ fn duration_cost_basis(reported: Option<f64>, probe: impl FnOnce() -> Option<f64
 /// cannot identify yields `None` → a zero cost basis, never an error:
 /// the transcript already succeeded and the upstream already billed.
 pub(crate) fn probe_audio_duration_seconds(audio: &[u8]) -> Option<f64> {
-    use lofty::file::AudioFile;
+    use lofty::config::ParseOptions;
+    use lofty::file::{AudioFile, FileType};
     use lofty::probe::Probe;
 
     // WebM/Matroska first: `lofty` does not read EBML, and WebM is what
@@ -3587,10 +3588,22 @@ pub(crate) fn probe_audio_duration_seconds(audio: &[u8]) -> Option<f64> {
         return crate::ebml::duration_seconds(audio);
     }
 
-    let probed = Probe::new(std::io::Cursor::new(audio))
+    let options = ParseOptions::new().read_tags(false).read_cover_art(false);
+    let probed = Probe::new(MeteredReader::new(audio))
+        .options(options)
         .guess_file_type()
         .ok()
-        .and_then(|p| p.read().ok())
+        .and_then(|p| match p.file_type() {
+            // With tags off, `lofty` looks for AAC frames inside the ID3v2
+            // tag instead of stepping over it.
+            Some(FileType::Aac) => {
+                Probe::with_file_type(MeteredReader::new(skip_id3v2(audio)), FileType::Aac)
+                    .options(options)
+                    .read()
+                    .ok()
+            }
+            _ => p.read().ok(),
+        })
         .map(|f| f.properties().duration().as_secs_f64())
         .filter(|seconds| *seconds > 0.0);
     // A streamed WAV / FLAC leaves its length unset, which `lofty` reads
@@ -3599,6 +3612,61 @@ pub(crate) fn probe_audio_duration_seconds(audio: &[u8]) -> Option<f64> {
     probed
         .or_else(|| crate::unsized_audio::wav_duration_seconds(audio))
         .or_else(|| crate::unsized_audio::flac_duration_seconds(audio))
+}
+
+/// `audio` after the ID3v2 tags it starts with.
+/// <https://id3.org/id3v2.4.0-structure>
+fn skip_id3v2(mut audio: &[u8]) -> &[u8] {
+    while let Some(header) = audio.get(..10).filter(|h| h.starts_with(b"ID3")) {
+        let size = header[6..]
+            .iter()
+            .fold(0, |size, b| (size << 7) | usize::from(b & 0x7F));
+        let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+        audio = audio.get(10 + size + footer..).unwrap_or_default();
+    }
+    audio
+}
+
+/// The upload as `lofty` reads it, failing once the parser has spent more
+/// reads and seeks than four passes over the file take. `lofty` walks an AAC
+/// file frame by frame and never gets past a frame that declares a length of
+/// 0; a well-formed one, down to the smallest frames silence encodes to,
+/// stays below two passes.
+struct MeteredReader<'a> {
+    inner: std::io::Cursor<&'a [u8]>,
+    budget: usize,
+}
+
+impl<'a> MeteredReader<'a> {
+    fn new(audio: &'a [u8]) -> Self {
+        Self {
+            inner: std::io::Cursor::new(audio),
+            budget: audio.len().saturating_mul(4).saturating_add(64 * 1024),
+        }
+    }
+
+    fn spend(&mut self, cost: usize) -> std::io::Result<()> {
+        self.budget = self
+            .budget
+            .checked_sub(cost)
+            .ok_or_else(|| std::io::Error::other("audio header needs too many reads"))?;
+        Ok(())
+    }
+}
+
+impl std::io::Read for MeteredReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.spend(read.max(1))?;
+        Ok(read)
+    }
+}
+
+impl std::io::Seek for MeteredReader<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.spend(1)?;
+        self.inner.seek(pos)
+    }
 }
 
 /// Terminal request-metric emit for the two transcription-shaped routes,
@@ -4726,6 +4794,53 @@ mod tests {
         assert!(
             (probed - 1.0).abs() < 0.05,
             "1s of 8kHz mono PCM should probe as ~1s, got {probed}"
+        );
+    }
+
+    /// `frames` ADTS frames (AAC-LC, 16 kHz, mono) of `len` bytes each, the
+    /// header included, declaring a length of `declared`.
+    fn adts(frames: usize, len: usize, declared: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; len];
+        frame[..7].copy_from_slice(&[
+            0xFF,
+            0xF1,
+            0x60,
+            0x40 | (declared >> 11) as u8,
+            (declared >> 3) as u8,
+            ((declared & 7) << 5) as u8 | 0x1F,
+            0xFC,
+        ]);
+        frame.repeat(frames)
+    }
+
+    /// The length does not change with the ID3v2 tag in front of the audio,
+    /// whose cover art is full of bytes that look like the start of a frame.
+    #[test]
+    fn an_id3v2_tag_does_not_change_the_length_of_an_aac_file() {
+        let audio = adts(1000, 256, 256);
+        let untagged = super::probe_audio_duration_seconds(&audio).unwrap();
+        assert!((untagged - 64.0).abs() < 3.0, "got {untagged}");
+
+        let cover = [0xFF, 0xF1, 0x50, 0x80].repeat(1000);
+        let size = cover.len();
+        let mut tagged = b"ID3\x04\0\0".to_vec();
+        tagged.extend([0, 0, (size >> 7) as u8, (size & 0x7F) as u8]);
+        tagged.extend_from_slice(&cover);
+        tagged.extend_from_slice(&audio);
+        assert_eq!(super::probe_audio_duration_seconds(&tagged), Some(untagged));
+    }
+
+    /// Reading a file whose frames declare a length of 0 ends, with no
+    /// length to report.
+    #[test]
+    fn an_aac_file_of_zero_length_frames_is_not_measured() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send(super::probe_audio_duration_seconds(&adts(100, 7, 0)))
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(None),
         );
     }
 

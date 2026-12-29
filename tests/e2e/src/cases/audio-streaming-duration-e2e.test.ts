@@ -90,6 +90,29 @@ function transcriptSse(usage: Record<string, unknown>): string {
     .concat(FRAME_END);
 }
 
+/** `frames` ADTS frames (AAC-LC, 16 kHz mono, 1024 samples) of `length` bytes. */
+function aacBytes(frames: number, length = 256, declaredLength = length): Uint8Array {
+  const frame = Buffer.alloc(length);
+  frame.set([
+    0xff,
+    0xf1,
+    0x60,
+    0x40 | (declaredLength >> 11),
+    (declaredLength >> 3) & 0xff,
+    ((declaredLength & 7) << 5) | 0x1f,
+    0xfc,
+  ]);
+  return Buffer.concat(Array.from({ length: frames }, () => frame));
+}
+
+/** `audio` behind an ID3v2 tag holding `size` bytes of cover art. */
+function id3Tagged(audio: Uint8Array, size: number): Uint8Array {
+  const header = Buffer.from([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, size >> 7, size & 0x7f]);
+  // Art is compressed data: it holds bytes that look like a frame header.
+  const art = Buffer.alloc(size, Buffer.from([0xff, 0xf1, 0x50, 0x80]));
+  return Buffer.concat([header, art, audio]);
+}
+
 interface OtlpReceiver {
   url: string;
   spanAttrs: Array<Record<string, string>>;
@@ -253,6 +276,7 @@ describe("streamed transcription duration cost basis", () => {
     expect(resp.status).toBe(200);
     expect(await resp.text()).toContain(expectBody);
     const span = await waitSpan(otlp!, resp.headers.get("x-aisix-request-id") ?? "");
+    expect(span["error.type"], "the call succeeded").toBeUndefined();
     return Number(span["aisix.audio.duration_seconds"] ?? 0);
   };
 
@@ -300,5 +324,25 @@ describe("streamed transcription duration cost basis", () => {
       await transcribe("absurd-duration", wavBytes(UPLOADED_SECONDS, true), false, "hello"),
       "an upstream reporting an impossible length",
     ).toBe(0);
+  });
+
+  test("an AAC upload is measured without its ID3v2 tag", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const audio = aacBytes(1000);
+    const bare = await transcribe("stream-tokens", audio, true);
+    // 1000 frames of 1024 samples at 16 kHz.
+    expect(Math.abs(bare - 64)).toBeLessThan(3);
+    expect(await transcribe("stream-tokens", id3Tagged(audio, 12_000), true)).toBe(bare);
+  });
+
+  test("an AAC upload whose frames declare no length is answered, unmeasured", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    expect(await transcribe("stream-tokens", aacBytes(100, 7, 0), true)).toBe(0);
   });
 });
