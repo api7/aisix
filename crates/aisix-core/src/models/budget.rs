@@ -76,8 +76,8 @@ pub struct Budget {
     /// carries the start and end of its own window, so members of a
     /// `team_member` budget can have different windows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1, max = 168))]
-    pub period_hours: Option<u32>,
+    #[schemars(range(min = 1))]
+    pub period_hours: Option<u64>,
 
     /// When present, selects a calendar quarter and supplies the current
     /// exhaustion state in place of the top-level marks. Conditional and
@@ -109,7 +109,10 @@ impl Budget {
     pub fn window(&self) -> Option<TimeDelta> {
         self.period_hours
             .or((self.period == BudgetPeriod::Hour).then_some(1))
-            .map(|hours| TimeDelta::hours(hours.into()))
+            // No upper bound is refused, so a longer window than any control
+            // plane writes today still loads; the cap (over a century) only
+            // keeps the timestamp arithmetic in range.
+            .map(|hours| TimeDelta::hours(hours.min(1_000_000) as i64))
     }
 
     pub fn effective_period(&self) -> BudgetPeriod {
@@ -737,8 +740,8 @@ mod tests {
     }
 
     #[test]
-    fn the_window_length_is_1_to_168_hours() {
-        for hours in [json!(0), json!(169), json!(1.5), json!("5")] {
+    fn the_window_length_is_a_positive_integer_without_an_upper_bound() {
+        for hours in [json!(0), json!(1.5), json!("5")] {
             let doc =
                 json!({"scope": "team", "scope_ref": "t", "period": "day", "period_hours": hours});
             assert!(validate_budget(&doc).is_err(), "strict accepted {doc}");
@@ -746,6 +749,20 @@ mod tests {
                 validate_budget_lenient(&doc).is_err(),
                 "lenient accepted {doc}"
             );
+        }
+        for hours in [169, u64::MAX] {
+            let doc =
+                json!({"scope": "team", "scope_ref": "t", "period": "day", "period_hours": hours});
+            assert!(validate_budget(&doc).is_ok(), "strict rejected {doc}");
+            assert!(
+                validate_budget_lenient(&doc).is_ok(),
+                "lenient rejected {doc}"
+            );
+            let budget: Budget = serde_json::from_value(doc).unwrap();
+            assert_eq!(budget.period_hours, Some(hours));
+            assert!(Utc::now()
+                .checked_add_signed(budget.window().unwrap())
+                .is_some());
         }
     }
 

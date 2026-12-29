@@ -81,7 +81,7 @@ pub struct BudgetReason {
     /// Feeds `aisix_budget_remaining`; not part of the response body.
     pub remaining: Option<String>,
     pub period: Option<String>,
-    pub period_hours: Option<u32>,
+    pub period_hours: Option<u64>,
     pub period_resets_at: Option<String>,
     pub retry_after_seconds: Option<u64>,
 }

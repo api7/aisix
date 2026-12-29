@@ -114,7 +114,7 @@ pub struct BudgetErrorFields {
     pub period: Option<String>,
     /// Window length; present only for `period: "hour"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub period_hours: Option<u32>,
+    pub period_hours: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub period_resets_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

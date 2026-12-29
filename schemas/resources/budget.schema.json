@@ -458,8 +458,7 @@
     },
     "period_hours": {
       "description": "Window length in hours. When present, the budget uses an hour-based window of this length whatever `period` says. Each exhaustion mark carries the start and end of its own window, so members of a `team_member` budget can have different windows.",
-      "format": "uint32",
-      "maximum": 168.0,
+      "format": "uint64",
       "minimum": 1.0,
       "type": "integer"
     },
