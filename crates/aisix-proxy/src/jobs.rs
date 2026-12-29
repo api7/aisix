@@ -438,14 +438,27 @@ async fn open_upstream(
     // is what keeps a colliding operator header from putting two values of
     // e.g. `x-aisix-request-id` on the wire.
     let mut headers = HeaderMap::new();
+    let deadline = match budget {
+        ReadBudget::Whole => {
+            crate::routing::effective_timeouts(
+                &target.model_entry.value,
+                None,
+                state.default_timeouts,
+            )
+            .request
+        }
+        ReadBudget::PerChunk => stream_budget(state, target),
+    };
+    let token_started = Instant::now();
     let auth_header = match target.adapter {
         // An Entra ID client-credentials secret is exchanged for a bearer
         // token, as on every other Azure route; a resource key goes out as
         // `api-key`.
         Adapter::AzureOpenai => {
-            let credential = aisix_provider_azure_openai::resolve_credential(&target.secret)
-                .await
-                .map_err(ProxyError::Bridge)?;
+            let credential =
+                aisix_provider_azure_openai::resolve_credential(&target.secret, deadline)
+                    .await
+                    .map_err(ProxyError::Bridge)?;
             let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
                 .map_err(ProxyError::Bridge)?;
             headers.insert(name.clone(), value);
@@ -458,6 +471,7 @@ async fn open_upstream(
             header::AUTHORIZATION
         }
     };
+    let deadline = deadline.map(|d| d.saturating_sub(token_started.elapsed()));
     if let Ok(v) = axum::http::HeaderValue::from_str(request_id) {
         headers.insert(axum::http::HeaderName::from_static("x-aisix-request-id"), v);
     }
@@ -488,18 +502,12 @@ async fn open_upstream(
 
     let head_deadline = match budget {
         ReadBudget::Whole => {
-            if let Some(d) = crate::routing::effective_timeouts(
-                &target.model_entry.value,
-                None,
-                state.default_timeouts,
-            )
-            .request
-            {
+            if let Some(d) = deadline {
                 builder = builder.timeout(d);
             }
             None
         }
-        ReadBudget::PerChunk => stream_budget(state, target),
+        ReadBudget::PerChunk => deadline,
     };
 
     crate::attribution::note_upstream_wait_begin();
@@ -704,6 +712,7 @@ async fn scan_output_blob(
         *applied = chain.applied().to_vec();
     }
     let synth = aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
@@ -3016,9 +3025,12 @@ async fn attribute_batch_usage(
     let mut builder = client.get(&url).timeout(BATCH_ATTRIBUTION_TIMEOUT);
     builder = match adapter {
         Adapter::AzureOpenai => {
-            let credential = aisix_provider_azure_openai::resolve_credential(secret)
-                .await
-                .map_err(|e| e.to_string())?;
+            let credential = aisix_provider_azure_openai::resolve_credential(
+                secret,
+                Some(BATCH_ATTRIBUTION_TIMEOUT),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             let (name, value) =
                 aisix_provider_azure_openai::auth_header(&credential).map_err(|e| e.to_string())?;
             builder.header(name, value)

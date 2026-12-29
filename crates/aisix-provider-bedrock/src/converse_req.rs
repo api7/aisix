@@ -294,6 +294,14 @@ impl NativeBlocks {
         Ok(blocks)
     }
 
+    /// Whether the request asked for the guardrail's trace.
+    pub(crate) fn traces_guardrail(&self) -> bool {
+        self.guardrail
+            .as_ref()
+            .and_then(|g| string_field(g, "trace"))
+            .is_some_and(|trace| !trace.eq_ignore_ascii_case("disabled"))
+    }
+
     pub(crate) fn converse_guardrail(&self) -> Option<GuardrailConfiguration> {
         let g = self.guardrail.as_ref()?;
         let mut b = GuardrailConfiguration::builder()

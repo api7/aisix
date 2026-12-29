@@ -522,20 +522,16 @@ async fn dispatch(
                         &pk_entry.value,
                         CohereOperation::Rerank,
                     )?;
-                    let credential = aisix_gateway::upstream_http::with_deadline(
-                        timeouts.request,
-                        attempt_started,
-                        resolve_credential(&pk_entry.value.api_key),
-                    )
-                    .await
-                    .map_err(|err| {
-                        ProxyError::Bridge(crate::cooldown::note_failure(
-                            tracker,
-                            model_id,
-                            cooldown_cfg,
-                            err,
-                        ))
-                    })?;
+                    let credential = resolve_credential(&pk_entry.value.api_key, timeouts.request)
+                        .await
+                        .map_err(|err| {
+                            ProxyError::Bridge(crate::cooldown::note_failure(
+                                tracker,
+                                model_id,
+                                cooldown_cfg,
+                                err,
+                            ))
+                        })?;
                     (url, cohere_auth_header(&credential)?)
                 } else {
                     let url = if nvidia {

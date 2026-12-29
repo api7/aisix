@@ -221,6 +221,11 @@ pub fn platform_beta(platform: Platform, beta: &str) -> Option<&'static str> {
 
 const COMPACT_BETA: &str = "compact-2026-01-12";
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+/// The beta each computer-use tool version needs.
+const COMPUTER_USE_BETAS: &[(&str, &str)] = &[
+    ("computer_20250124", "computer-use-2025-01-24"),
+    ("computer_20251124", "computer-use-2025-11-24"),
+];
 const TOOL_SEARCH_BETA: &str = "tool-search-tool-2025-10-19";
 const WEB_SEARCH_BETA: &str = "web-search-2025-03-05";
 const DANGEROUS_TOOL_USE_BETA: &str = "dangerous-tool-use-2026-09-03";
@@ -303,21 +308,7 @@ pub fn shape_request(
             retain_bedrock_thinking_display(obj);
         }
         Platform::Vertex => {
-            if let Some(edits) = obj
-                .get("context_management")
-                .and_then(|c| c.get("edits"))
-                .and_then(Value::as_array)
-            {
-                for edit in edits {
-                    let beta =
-                        if edit.get("type").and_then(Value::as_str) == Some("compact_20260112") {
-                            COMPACT_BETA
-                        } else {
-                            CONTEXT_MANAGEMENT_BETA
-                        };
-                    wanted.insert(beta.to_string());
-                }
-            }
+            wanted.extend(context_edit_betas(obj).map(str::to_string));
             if tools(obj).any(|t| {
                 t.get("type")
                     .and_then(Value::as_str)
@@ -378,6 +369,43 @@ pub fn shape_request(
     sent
 }
 
+/// The beta each `context_management` edit in the body needs.
+fn context_edit_betas(obj: &Map<String, Value>) -> impl Iterator<Item = &'static str> + '_ {
+    obj.get("context_management")
+        .and_then(|c| c.get("edits"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|edit| match edit.get("type").and_then(Value::as_str) {
+            Some("compact_20260112") => COMPACT_BETA,
+            _ => CONTEXT_MANAGEMENT_BETA,
+        })
+}
+
+fn computer_use_betas(obj: &Map<String, Value>) -> impl Iterator<Item = &'static str> + '_ {
+    tools(obj).filter_map(|tool| {
+        let kind = tool.get("type")?.as_str()?;
+        COMPUTER_USE_BETAS
+            .iter()
+            .find(|(version, _)| *version == kind)
+            .map(|(_, beta)| *beta)
+    })
+}
+
+/// The `anthropic-beta` values a token count of `body` needs to be
+/// accepted. The caller's own header is not relayed there: a value the body
+/// does not use would turn a count that works into a 400.
+pub fn count_tokens_betas(body: &Value) -> Vec<&'static str> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
+    };
+    context_edit_betas(obj)
+        .chain(computer_use_betas(obj))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// The token-counting body for Bedrock `CountTokens` with the
 /// `invokeModel` input: the body `/v1/messages` would send to InvokeModel
 /// ([`shape_request`]), carrying the `max_tokens` the `InvokeModel` schema
@@ -404,7 +432,13 @@ pub fn bedrock_count_tokens_invoke_body(
             message["content"] = serde_json::json!([{"type": "text", "text": text}]);
         }
     }
-    shape_request(&mut out, Platform::Bedrock, Vec::new(), overrides);
+    let betas = out
+        .as_object()
+        .into_iter()
+        .flat_map(computer_use_betas)
+        .map(str::to_string)
+        .collect();
+    shape_request(&mut out, Platform::Bedrock, betas, overrides);
     let budget = out
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))

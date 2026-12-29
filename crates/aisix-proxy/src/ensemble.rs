@@ -968,6 +968,7 @@ mod tests {
 
     fn ok(model: &str, content: &str) -> Result<ChatResponse, BridgeError> {
         Ok(ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: format!("id-{model}"),

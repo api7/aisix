@@ -215,6 +215,7 @@ mod tests {
 
     fn sample_response() -> ChatResponse {
         ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-1".into(),
@@ -320,6 +321,7 @@ mod tests {
         let cache = MemoryCache::with_byte_budget(Duration::from_secs(300), BUDGET, MAX_ENTRY);
 
         let make_resp = |i: usize, size: usize| ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: format!("cmpl-{i}"),
@@ -444,6 +446,7 @@ mod tests {
             .put(
                 "too-big-for-cache",
                 ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: "cmpl-99".into(),

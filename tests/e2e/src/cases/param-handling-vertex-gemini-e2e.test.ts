@@ -23,8 +23,9 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // generation's thinking setting, `service_tier` the PayGo tier header, and an
 // `allowed_tools` subset a restricted forced call. Every candidate comes back
 // as a choice with its logprobs, and a blocked prompt finishes as
-// `content_filter`. A `custom` tool has no Gemini declaration and is dropped,
-// while a value OpenAI's own contract forbids is refused naming the field.
+// `content_filter`. Gemini's own top-level fields go as sent. A `custom` tool
+// has no Gemini declaration and is dropped, while a value OpenAI's own contract
+// forbids is refused naming the field.
 //
 // A caller that asks for thinking also gets `includeThoughts`, and `thought`
 // parts reach every client protocol as its own reasoning field, never as answer
@@ -500,6 +501,33 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       presencePenalty: 0.5,
       frequencyPenalty: -0.25,
     });
+  });
+
+  test("Gemini's own safetySettings, cachedContent and labels go upstream as sent", async (ctx) => {
+    if (skip(ctx)) return;
+    const safety = [{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_LOW_AND_ABOVE" }];
+    const cache = "projects/p/locations/us-central1/cachedContents/1";
+    const labels = { team: "search" };
+    const expected = { safetySettings: safety, cachedContent: cache, labels };
+    const native = { safetySettings: safety, cachedContent: cache, labels };
+    const snake = { safety_settings: safety, cached_content: cache, labels };
+    for (const [path, body] of [
+      ["/v1/chat/completions", { messages: HI, ...native }],
+      ["/v1/chat/completions", { messages: HI, stream: true, ...snake }],
+      ["/v1/responses", { input: "hi", ...native }],
+    ] as Array<[string, Record<string, unknown>]>) {
+      const { result, sent } = await capture(async () => {
+        const res = await fetch(`${app!.proxyUrl}${path}`, {
+          method: "POST",
+          headers: HEADERS,
+          body: JSON.stringify({ model: "pg-25-flash", ...body }),
+        });
+        return { status: res.status, text: await res.text() };
+      });
+      expect(result.status, `${path}: ${result.text}`).toBe(200);
+      expect(sent[0].body, path).toMatchObject(expected);
+      expect(Object.keys(sent[0].body), path).not.toContain("safety_settings");
+    }
   });
 
   test("reasoning_effort becomes thinkingLevel on every Gemini model", async (ctx) => {

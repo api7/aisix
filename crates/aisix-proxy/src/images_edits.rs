@@ -44,7 +44,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use reqwest::multipart;
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
@@ -544,11 +544,12 @@ async fn dispatch(
                 let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
                 let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
 
-                let (url, auth) = if azure {
+                let (url, auth, token_wait) = if azure {
                     crate::dispatch::azure_upstream(
                         &pk_entry,
                         &upstream_model,
                         aisix_provider_azure_openai::AzureOperation::ImageEdits,
+                        timeouts.request,
                     )
                     .await
                     .map_err(|e| {
@@ -584,7 +585,7 @@ async fn dispatch(
                                 "api key contains invalid header chars: {e}"
                             )))
                         })?;
-                    (url, (header::AUTHORIZATION, auth_hv))
+                    (url, (header::AUTHORIZATION, auth_hv), Duration::ZERO)
                 };
                 // Azure's deployment route names the deployment in the URL and
                 // takes no `model` field; everywhere else it is the upstream id.
@@ -672,7 +673,7 @@ async fn dispatch(
                         .headers(headers.clone())
                         .multipart(build_form());
                     if let Some(d) = request_budget {
-                        req = req.timeout(d);
+                        req = req.timeout(d.saturating_sub(token_wait));
                     }
                     async move {
                         // `reqwest_error_to_bridge`: an elapsed `timeout` must surface
