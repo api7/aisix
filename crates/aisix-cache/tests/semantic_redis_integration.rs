@@ -617,11 +617,8 @@ async fn an_identical_vector_hits_at_threshold_one() {
             .store(&policy, 0, &scope, "k", vector.clone(), resp("a"), TTL, 100)
             .await
             .unwrap();
-        let hit = store
-            .lookup(&policy, 0, &scope, &vector, 1.0)
-            .await
-            .unwrap();
-        assert!(hit.is_some(), "vector {i}");
+        let what = format!("identical vector {i}");
+        lookup_hit(&store, &policy, 0, &scope, &vector, 1.0, &what).await;
     }
 }
 
