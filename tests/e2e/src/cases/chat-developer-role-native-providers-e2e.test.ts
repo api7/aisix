@@ -46,7 +46,7 @@ const FIRST_ROLE_ERROR = "The system role is only allowed in the first message."
 const UNRELATED_ERROR = "The requested maximum token count is out of range.";
 const MESSAGES_HISTORY = [
   { role: "user", content: "Question" },
-  { role: "system", content: [textBlock("Reminder A"), textBlock("\nReminder B")] },
+  { role: "system", content: [textBlock("Reminder A"), textBlock("Reminder B")] },
 ];
 const CONVERSE_REPLY = {
   output: { message: { role: "assistant", content: [{ text: "ok" }] } },
@@ -766,12 +766,12 @@ describe("system and developer instruction placement across protocols", () => {
       instructions: "stable context",
       input: [
         { role: "developer", content: [
-          { type: "input_text", text: "stable " },
+          { type: "input_text", text: "stable" },
           { type: "input_text", text: "instruction" },
         ] },
         { role: "user", content: "Question" },
         { role: "developer", content: [
-          { type: "input_text", text: "Reminder " },
+          { type: "input_text", text: "Reminder" },
           { type: "input_text", text: "A" },
         ] },
         { role: "system", content: "Reminder B" },
@@ -780,9 +780,9 @@ describe("system and developer instruction placement across protocols", () => {
     }, "/v1/responses");
     expect(body.messages).toEqual([
       { role: "system", content: "stable context" },
-      { role: "system", content: "stable instruction" },
+      { role: "system", content: "stable\ninstruction" },
       { role: "user", content: "Question" },
-      { role, content: role === "user" ? annotated("Reminder A") : "Reminder A" },
+      { role, content: role === "user" ? annotated("Reminder\nA") : "Reminder\nA" },
       { role, content: role === "user" ? annotated("Reminder B") : "Reminder B" },
       { role, content: [
         ...(role === "user" ? [textBlock(note)] : []),

@@ -677,6 +677,7 @@ mod tests {
 
     fn resp(text: &str) -> ChatResponse {
         ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-1".into(),
@@ -984,6 +985,7 @@ mod tests {
         let store = MemorySemanticCache::with_budgets(MAX_ENTRY, MAX_POLICY, MAX_TOTAL);
 
         let big = |n: usize| ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl".into(),
@@ -1166,6 +1168,7 @@ mod tests {
                         &format!("w{worker}-s{step}"),
                         vec![1.0; 256],
                         ChatResponse {
+                            provider_fields: Default::default(),
                             logprobs: None,
                             more_choices: Vec::new(),
                             id: "cmpl".into(),
@@ -1206,6 +1209,7 @@ mod tests {
         const MAX_TOTAL: usize = 2 * 1024 * 1024; // 2 MiB global
 
         let big = |n: usize| ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl".into(),
@@ -1385,6 +1389,7 @@ mod tests {
             let b = std::sync::Arc::clone(&start_barrier);
             let rt = tokio::runtime::Handle::current();
             let payload = ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: "cmpl".into(),

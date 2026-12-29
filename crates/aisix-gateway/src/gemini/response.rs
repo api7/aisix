@@ -201,6 +201,7 @@ fn gemini_chunk_into_chat_chunks(
         .map(GeminiUsageMetadata::into_usage_stats);
 
     let chunk = |choice_index: u32, delta: ChatDelta, state: &GeminiStreamState| ChatChunk {
+        provider_fields: Default::default(),
         choice_index,
         logprobs: None,
         id: state.response_id.clone().unwrap_or_default(),
@@ -631,6 +632,7 @@ fn gemini_response_into_chat_response(
         .map(GeminiUsageMetadata::into_usage_stats)
         .unwrap_or_default();
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: first.logprobs,
         more_choices,
         id: raw.response_id.unwrap_or_default(),

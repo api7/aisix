@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -6,6 +6,7 @@ import {
   SeedClient,
   pickFreePort,
   spawnApp,
+  startMcpUpstream,
   startOpenAiUpstream,
   waitConfigPropagation,
   type OpenAiUpstream,
@@ -241,6 +242,83 @@ describe("usage client source e2e (#492): source IP + User-Agent on usage events
       }
     }, 60_000);
   }
+
+  test.concurrent("MCP and A2A calls carry both too, also when the caller hangs up", async (ctx) => {
+    if (!etcdReachable || !otlp) return ctx.skip();
+    const mcp = await startMcpUpstream("source");
+    const asked: string[] = [];
+    // Answers one path and leaves the other waiting.
+    const agent = createServer((req, res) => {
+      req.resume();
+      asked.push(req.url ?? "");
+      if (req.url === "/hangs") return;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { id: "t", status: { state: "completed" } } }));
+    });
+    agent.keepAliveTimeout = 120_000;
+    agent.headersTimeout = 125_000;
+    await new Promise<void>((resolve) => agent.listen(0, "127.0.0.1", resolve));
+    const agentUrl = `http://127.0.0.1:${(agent.address() as { port: number }).port}`;
+    try {
+      const app = await spawnApp({ realIp: { trusted_proxies: ["127.0.0.1/32"], recursive: true } });
+      apps.push(app);
+      const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+      await seed.createObservabilityExporter({
+        name: "mock-otlp-mcp-a2a", enabled: true, kind: "otlp_http", endpoint: otlp.url,
+      });
+      await seed.update("mcp_servers", randomUUID(), {
+        name: "source", url: mcp.url, enabled: true,
+      });
+      for (const name of ["answers", "hangs"]) {
+        await seed.update("a2a_agents", randomUUID(), {
+          name, url: `${agentUrl}/${name}`, auth_type: "none", enabled: true,
+        });
+      }
+      await seed.createApiKey({
+        key_hash: CALLER_KEY_HASH, allowed_models: [], allowed_agents: ["*"], mcp_access: { allow: ["*"] },
+      });
+      const send = (path: string, method: string, params: unknown, marker: string, signal?: AbortSignal) =>
+        fetch(`${app.proxyUrl}${path}`, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${CALLER_PLAINTEXT}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            "x-forwarded-for": "203.0.113.7",
+            "user-agent": marker,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+          signal,
+        });
+      await waitConfigPropagation(async () => {
+        const r = await fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } });
+        await r.text();
+        return r.status === 200;
+      });
+
+      const message = { message: { role: "user", parts: [] } };
+      const tool = await send("/mcp", "tools/call", { name: "source__echo", arguments: { text: "hi" } }, "source/mcp");
+      expect(tool.status).toBe(200);
+      expect(await tool.text()).toContain("source:hi");
+      const reply = await send("/a2a/answers", "message/send", message, "source/a2a");
+      expect(reply.status).toBe(200);
+      await reply.text();
+      const gone = new AbortController();
+      const left = send("/a2a/hangs", "message/send", message, "source/gone", gone.signal);
+      await expect.poll(() => asked.includes("/hangs"), { timeout: 10_000 }).toBe(true);
+      gone.abort();
+      await expect(left).rejects.toThrow();
+
+      for (const marker of ["source/mcp", "source/a2a", "source/gone"]) {
+        const span = await waitForSpan(otlp, (a) => a["user_agent.original"] === marker);
+        expect(span["client.address"], marker).toBe("203.0.113.7");
+      }
+    } finally {
+      await mcp.close();
+      agent.closeAllConnections();
+      await new Promise<void>((resolve) => agent.close(() => resolve()));
+    }
+  }, 60_000);
 
   test(
     "without trusted proxies, XFF is ignored and the TCP peer is logged",

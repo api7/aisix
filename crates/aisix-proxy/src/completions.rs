@@ -666,6 +666,7 @@ async fn dispatch(
             }
             if !resolved_chain.is_empty() {
                 let synth = ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: String::new(),

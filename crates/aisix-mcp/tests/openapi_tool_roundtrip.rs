@@ -462,6 +462,48 @@ async fn a_forwarded_header_replaces_the_gateway_credential_in_the_same_slot() {
 }
 
 #[tokio::test]
+async fn a_rejected_minted_token_is_replaced_within_the_call() {
+    let mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let api = serve(
+        axum::Router::new()
+            .route(
+                "/token",
+                post(move || {
+                    let n = 1 + mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        Json(json!({ "access_token": format!("tok-{n}"), "expires_in": 3600 }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/whoami",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("authorization").unwrap() != "Bearer tok-2" {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    Json(json!({ "accepted": true })).into_response()
+                }),
+            ),
+    )
+    .await;
+    let seen = whoami_via_gateway(
+        json!({
+            "name": "claims",
+            "type": "openapi",
+            "url": format!("http://{api}/v1"),
+            "spec": whoami_spec(),
+            "auth_type": "oauth2",
+            "client_id": "cid",
+            "secret": "cs",
+            "token_url": format!("http://{api}/token"),
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(seen["accepted"], true);
+}
+
+#[tokio::test]
 async fn a_caller_that_sent_nothing_keeps_the_gateway_credential() {
     let api = spawn_claims_api().await;
     let seen = whoami_via_gateway(

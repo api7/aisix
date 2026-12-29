@@ -366,7 +366,7 @@ impl std::fmt::Display for BridgeCapability {
 /// Error surfaced by any Bridge. Each variant maps to a stable
 /// client-visible HTTP status and OpenAI-style error code so the proxy
 /// layer can translate without further inspection.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BridgeError {
     /// An upstream call exceeded a time budget.
     ///
@@ -1925,6 +1925,7 @@ mod tests {
             _ctx: &BridgeContext,
         ) -> Result<ChatResponse, BridgeError> {
             Ok(ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),

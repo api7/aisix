@@ -1074,6 +1074,7 @@ mod tests {
             // existing control-plane/exporter identities are separate.
             if [
                 "aisix-gateway/src/upstream_http.rs",
+                "aisix-mcp/src/bridge.rs",
                 "aisix-server/src/telemetry.rs",
                 "aisix-server/src/heartbeat.rs",
                 "aisix-obs/src/otlp_http_sink.rs",

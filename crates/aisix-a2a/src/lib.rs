@@ -31,6 +31,6 @@ pub use bridge::{
 pub use content::{request_content, result_content, ArtifactChunk, Content, ResultContent};
 pub use error::A2aError;
 pub use telemetry::{
-    canonical_operation, is_stream_end, is_streaming_operation, request_text, A2aCallFacts,
-    ResultText,
+    canonical_operation, is_message, is_stream_end, is_streaming_operation, request_text,
+    A2aCallFacts, ResultText,
 };

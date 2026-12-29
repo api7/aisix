@@ -1020,12 +1020,14 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    let moves_on =
+                        retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &target.model.display_name,
                         attempt_idx + 1,
                         &e,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     let (error_class, error_message) = attempt_error_from_proxy(&e);
@@ -1052,13 +1054,14 @@ async fn dispatch(
                         _ => true,
                     };
                     last_err = Some(e);
-                    // Non-retryable → stop entirely. Retryable → re-hit the
+                    // Neither retryable nor the target's own configuration →
+                    // stop entirely. Retryable → re-hit the
                     // same target until `retries` is exhausted, then fall over
                     // to the next target (the outer loop advances).
-                    if !retryable {
+                    if !moves_on {
                         break 'targets;
                     }
-                    if attempt_idx == budget.attempts || !budget_covers {
+                    if !retryable || attempt_idx == budget.attempts || !budget_covers {
                         break;
                     }
                 }
@@ -1424,11 +1427,16 @@ async fn responses_to_target(
     };
 
     let azure = crate::dispatch::is_azure_key(&pk_entry.value);
-    let (url, (auth_name, auth_hv)) = if azure {
+    let (url, (auth_name, auth_hv), token_wait) = if azure {
         crate::dispatch::azure_upstream(
             &pk_entry,
             &upstream_model,
             aisix_provider_azure_openai::AzureOperation::Responses,
+            if is_stream {
+                timeouts.stream
+            } else {
+                timeouts.request
+            },
         )
         .await
         .map_err(|e| {
@@ -1464,7 +1472,11 @@ async fn responses_to_target(
                 "api key contains invalid header chars: {e}"
             )))
         })?;
-        (url, (axum::http::header::AUTHORIZATION, auth_hv))
+        (
+            url,
+            (axum::http::header::AUTHORIZATION, auth_hv),
+            Duration::ZERO,
+        )
     };
 
     // Build headers explicitly so the PK's `request.default_headers` and
@@ -1507,7 +1519,7 @@ async fn responses_to_target(
     // read timeout instead.
     if !is_stream {
         if let Some(d) = timeouts.request {
-            req = req.timeout(d);
+            req = req.timeout(d.saturating_sub(token_wait));
         }
     }
     let send_started = Instant::now();
@@ -1527,18 +1539,16 @@ async fn responses_to_target(
         &upstream_model,
     )
     .await?;
-    let upstream_resp =
-        crate::stream_timeout::send_prepared(outbound, connect_deadline, send_started)
-            .await
-            .map_err(|be| {
-                crate::cooldown::note_failure(
-                    &state.runtime_status,
-                    model_id,
-                    model.cooldown.as_ref(),
-                    be,
-                )
-            })
-            .map_err(ProxyError::Bridge)?;
+    let upstream_resp = crate::stream_timeout::send_prepared(
+        outbound,
+        connect_deadline.map(|d| d.saturating_sub(token_wait)),
+        send_started,
+    )
+    .await
+    .map_err(|be| {
+        crate::cooldown::note_failure(&state.runtime_status, model_id, model.cooldown.as_ref(), be)
+    })
+    .map_err(ProxyError::Bridge)?;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
     let captured_prompt = content_cap.map(|_| serde_json::to_string(body).unwrap_or_default());
@@ -2792,7 +2802,8 @@ async fn responses_cross_provider_to_target(
                 // concurrency hold now the stream has ended (sync analog of the
                 // reservation's async `commit_tokens`). Tokens count even on an
                 // output-guardrail block — the upstream still billed them.
-                let streamed_tokens = total_tokens_with_cache(
+                let streamed_tokens = crate::chat::cache_inclusive_total(
+                    u64::from(comp.upstream_total_tokens.unwrap_or(0)),
                     comp.prompt_tokens,
                     comp.completion_tokens,
                     comp.cache_creation_tokens,
@@ -3376,7 +3387,8 @@ impl ResponseUsage {
 /// The token cost a non-streamed `/v1/responses` call commits to its
 /// rate-limit layers for `usage`.
 fn responses_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
-    total_tokens_with_cache(
+    crate::chat::cache_inclusive_total(
+        u64::from(usage.upstream_total_tokens),
         usage.prompt_tokens,
         usage.completion_tokens,
         usage.cache_creation_tokens,
@@ -3387,7 +3399,8 @@ fn responses_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
 /// [`responses_committed_tokens`] for an attempt's recorded usage.
 fn response_usage_charge(usage: &ResponseUsage) -> aisix_ratelimit::TokenCharge {
     aisix_ratelimit::TokenCharge::new(
-        total_tokens_with_cache(
+        crate::chat::cache_inclusive_total(
+            u64::from(usage.upstream_total_tokens),
             usage.prompt_tokens,
             usage.completion_tokens,
             usage.cache_creation_tokens,

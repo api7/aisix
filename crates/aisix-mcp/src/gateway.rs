@@ -32,7 +32,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams,
@@ -88,6 +88,15 @@ pub const SUPPORTED_PROTOCOL_VERSION_NAMES: &[&str] =
 struct NamedUpstream {
     name: String,
     bridge: Arc<dyn McpBridge>,
+}
+
+/// Whether the MCP service takes `body` for a `tools/call`.
+pub fn reads_as_tool_call(body: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice(body),
+        Ok(rmcp::model::ClientJsonRpcMessage::Request(request))
+            if matches!(request.request, rmcp::model::ClientRequest::CallToolRequest(_))
+    )
 }
 
 /// Strip `server`'s namespace prefix from `name`: `Some(bare)` when `name`
@@ -476,6 +485,9 @@ pub struct ToolsListCounts {
     pub total: u32,
     /// Tools left after the caller's ACL filtered the list.
     pub returned: u32,
+    /// Servers are registered, but none was asked: the caller's ACL reaches no
+    /// tool of any of them, so `total` says nothing about them.
+    pub none_reachable: bool,
 }
 
 /// The outcome of the tool call and whether a bridge began an upstream operation.
@@ -521,6 +533,8 @@ pub struct McpGateway {
     /// builds one from `*_for_request`; a gateway kept alive across requests
     /// (conformance server, tests) keeps the first numbers forever.
     tools_list: Arc<OnceLock<ToolsListCounts>>,
+    /// See [`ToolsListCounts::none_reachable`].
+    none_reachable: bool,
     /// The first token-exchange failure an upstream operation hit while
     /// serving the request, shared with every clone like `tools_list`. The
     /// single-server endpoint answers it with an HTTP status rather than
@@ -534,6 +548,8 @@ pub struct McpGateway {
     /// like `tools_list`. Only the request's telemetry reads it; the caller's
     /// answer is whatever the handler returned.
     tool_call: Arc<ToolCallTelemetry>,
+    /// See [`McpGateway::held_during_tool_call`].
+    tool_call_hold: Arc<Mutex<Option<ToolCallHold>>>,
     /// When set, this gateway serves exactly one upstream under its **original**
     /// tool names: `tools/list` strips the `<server>__` namespace prefix and
     /// `tools/call` accepts both the bare and the prefixed form. ACL decisions
@@ -541,6 +557,8 @@ pub struct McpGateway {
     /// across the aggregated and the scoped endpoint.
     scoped: Option<Arc<ScopedServer>>,
 }
+
+type ToolCallHold = Arc<dyn std::any::Any + Send + Sync>;
 
 /// The single-server scope of a gateway built by
 /// [`McpGateway::from_snapshot_scoped`].
@@ -554,11 +572,6 @@ struct ScopedServer {
     /// Disabled servers stay reserved so this scope's callable name surface
     /// does not shift when another server's `enabled` flag is toggled.
     foreign: std::collections::HashSet<String>,
-    /// Whether the caller's ACL can reach this server. One it cannot gets
-    /// no caller credentials, so its token-exchange failure is a missing
-    /// grant, not a sign-in the caller could repeat: it is the ACL that
-    /// answers (an empty list, a refused call), never an auth challenge.
-    reachable: bool,
 }
 
 impl McpGateway {
@@ -597,10 +610,24 @@ impl McpGateway {
             tool_acl: ToolAcl::allow_all(),
             scoped: None,
             tools_list: Arc::new(OnceLock::new()),
+            none_reachable: false,
             auth_failure: Arc::new(OnceLock::new()),
             user_oauth_failure: Arc::new(OnceLock::new()),
             tool_call: Arc::new(ToolCallTelemetry::default()),
+            tool_call_hold: Arc::default(),
         }
+    }
+
+    /// Keep `hold` until the one `tools/call` this gateway serves has ended
+    /// upstream. The transport runs a call on its own task, which outlives a
+    /// caller that hangs up, so whatever the caller's request holds for the
+    /// call would otherwise be released while the call is still going on.
+    pub fn held_during_tool_call(self, hold: ToolCallHold) -> Self {
+        *self
+            .tool_call_hold
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hold);
+        self
     }
 
     /// Scope this gateway to a per-tool [`ToolAcl`]: `tools/list` returns only
@@ -645,9 +672,7 @@ impl McpGateway {
     /// caller with the token it has, checked before any MCP message is served
     /// for the same reason as [`McpGateway::preflight_upstream_auth`].
     pub async fn preflight_user_oauth(&self) -> Option<UserOAuthFailure> {
-        if !self.scoped.as_ref()?.reachable {
-            return None;
-        }
+        self.scoped.as_ref()?;
         let upstream = self.upstreams.first()?;
         match upstream.bridge.preflight_auth().await {
             Err(McpError::UserOAuth(error)) => Some(error.failure),
@@ -662,9 +687,7 @@ impl McpGateway {
     /// in from how its first request is answered. Other auth types, and the
     /// aggregated gateway, pass without contacting anything.
     pub async fn preflight_upstream_auth(&self) -> Option<TokenExchangeFailure> {
-        if !self.scoped.as_ref()?.reachable {
-            return None;
-        }
+        self.scoped.as_ref()?;
         let upstream = self.upstreams.first()?;
         match upstream.bridge.preflight_auth().await {
             Err(McpError::TokenExchange(error)) => Some(error.failure),
@@ -673,9 +696,6 @@ impl McpGateway {
     }
 
     fn note_auth_failure(&self, error: &McpError) {
-        if self.scoped.as_ref().is_some_and(|scoped| !scoped.reachable) {
-            return;
-        }
         match error {
             McpError::TokenExchange(error) => {
                 let _ = self.auth_failure.set(error.clone());
@@ -692,8 +712,8 @@ impl McpGateway {
     /// (connect per request), a `type: openapi` server through an
     /// [`OpenApiBridge`] that serves tools generated from its spec. Disabled
     /// servers are skipped, and so is a row whose name currently resolves to
-    /// another row. Registration order follows the snapshot's iteration
-    /// order.
+    /// another row. Servers are ordered by name, so that every gateway lists
+    /// the same tools in the same order: clients key prompt caches on it.
     pub fn from_snapshot(snapshot: &AisixSnapshot) -> Self {
         Self::from_snapshot_for_request(
             snapshot,
@@ -714,8 +734,8 @@ impl McpGateway {
     /// default. `caller` carries the agent's own credentials to the
     /// `oauth_delegate` and `oauth2_token_exchange` servers — only to those
     /// `acl` (the caller's tool ACL, which also scopes the gateway) can
-    /// reach. Any other server is still listed, without them, and its
-    /// tools are filtered out by the same ACL.
+    /// reach. Any other server is left out: none of its tools could be listed
+    /// or called, and asking it would only make the caller wait for it.
     pub fn from_snapshot_for_request(
         snapshot: &AisixSnapshot,
         client_headers: Option<&http::HeaderMap>,
@@ -723,9 +743,10 @@ impl McpGateway {
         acl: ToolAcl,
     ) -> Self {
         crate::openapi::sweep_tool_cache(&snapshot.mcp_servers);
-        let upstreams = snapshot
-            .mcp_servers
-            .entries()
+        let mut any_enabled = false;
+        let mut servers = snapshot.mcp_servers.entries();
+        servers.sort_by(|a, b| (&a.value.name, &a.id).cmp(&(&b.value.name, &b.id)));
+        let upstreams = servers
             .into_iter()
             .filter(|entry| {
                 // Access, limits and guardrails resolve a name to one row, so
@@ -736,17 +757,22 @@ impl McpGateway {
                         .get_by_name(&entry.value.name)
                         .is_some_and(|current| current.id == entry.id)
             })
+            .inspect(|_| any_enabled = true)
+            .filter(|entry| acl.may_reach_server(&entry.value.name, &entry.id))
             .map(|entry| {
                 // Here, not inside one bridge constructor: `type: mcp` and
                 // `type: openapi` rows share the credential fields, so the
                 // cleartext warning covers both.
                 crate::bridge::warn_cleartext_credential(&entry.value);
                 let name = entry.value.name.clone();
-                let bridge = bridge_for(entry, client_headers, caller, &acl);
+                let bridge = bridge_for(entry, client_headers, caller);
                 (name, bridge)
             })
             .collect::<Vec<_>>();
-        McpGateway::new(upstreams).with_tool_acl(acl)
+        let none_reachable = any_enabled && upstreams.is_empty();
+        let mut gateway = McpGateway::new(upstreams).with_tool_acl(acl);
+        gateway.none_reachable = none_reachable;
+        gateway
     }
 
     /// Build a gateway scoped to the single **enabled** `mcp_servers` entry
@@ -765,7 +791,10 @@ impl McpGateway {
     }
 
     /// [`McpGateway::from_snapshot_scoped`], forwarding client headers the
-    /// same way [`McpGateway::from_snapshot_for_request`] does.
+    /// same way [`McpGateway::from_snapshot_for_request`] does. A server that
+    /// `acl` cannot reach is left out here too, so it is the ACL that answers
+    /// (an empty list, a refused call), never the server or a sign-in
+    /// challenge.
     pub fn from_snapshot_scoped_for_request(
         snapshot: &AisixSnapshot,
         server: &str,
@@ -781,7 +810,10 @@ impl McpGateway {
         crate::bridge::warn_cleartext_credential(&entry.value);
         let name = entry.value.name.clone();
         let reachable = acl.may_reach_server(&name, &entry.id);
-        let bridge = bridge_for(entry, client_headers, caller, &acl);
+        let upstream = reachable.then(|| {
+            let bridge = bridge_for(entry, client_headers, caller);
+            (name.clone(), bridge)
+        });
         let foreign = snapshot
             .mcp_servers
             .entries()
@@ -789,12 +821,9 @@ impl McpGateway {
             .filter(|e| e.value.name != name)
             .map(|e| e.value.name.clone())
             .collect();
-        let mut gateway = McpGateway::new([(name.clone(), bridge)]).with_tool_acl(acl);
-        gateway.scoped = Some(Arc::new(ScopedServer {
-            name,
-            foreign,
-            reachable,
-        }));
+        let mut gateway = McpGateway::new(upstream).with_tool_acl(acl);
+        gateway.none_reachable = !reachable;
+        gateway.scoped = Some(Arc::new(ScopedServer { name, foreign }));
         Some(gateway)
     }
 
@@ -812,8 +841,8 @@ impl ServerHandler for McpGateway {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        // Fan out concurrently; each upstream call is already deadline-bounded
-        // by its bridge, so a slow upstream cannot stall the aggregate.
+        // Fan out concurrently. The aggregate waits for its slowest upstream,
+        // which each bridge bounds with that server's own timeout.
         let listed = futures::future::join_all(
             self.upstreams
                 .iter()
@@ -878,6 +907,7 @@ impl ServerHandler for McpGateway {
         let _ = self.tools_list.set(ToolsListCounts {
             total,
             returned: tools.len() as u32,
+            none_reachable: self.none_reachable,
         });
         // A scoped gateway serves its single upstream's tools under their
         // original names — the namespace prefix exists to disambiguate the
@@ -930,6 +960,13 @@ impl ServerHandler for McpGateway {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // Taken, so that it ends with the call and not with the last clone of
+        // the gateway, which the transport may keep a little longer.
+        let _hold = self
+            .tool_call_hold
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         // Resolve `(server, tool, namespaced)` from the caller's tool name.
         // Scoped: the name is the upstream's original one, but a caller that
         // sends the namespaced form anyway (an aggregated-endpoint client
@@ -1171,7 +1208,6 @@ fn bridge_for(
     entry: Arc<ResourceEntry<aisix_core::McpServer>>,
     client_headers: Option<&http::HeaderMap>,
     caller: &CallerCredentials,
-    acl: &ToolAcl,
 ) -> Arc<dyn McpBridge> {
     let mut forwarded = forwarded_client_headers(&entry.value, client_headers);
     if matches!(
@@ -1185,12 +1221,6 @@ fn bridge_for(
         // gateway credential itself.
         forwarded.retain(|(name, _)| name != http::header::AUTHORIZATION);
     }
-    let no_caller = CallerCredentials::default();
-    let caller = if acl.may_reach_server(&entry.value.name, &entry.id) {
-        caller
-    } else {
-        &no_caller
-    };
     match entry.value.server_type {
         McpServerType::Mcp => {
             let mut upstream = upstream_from_mcp_server(&entry.value)
@@ -1255,20 +1285,20 @@ pub fn streamable_http_service(
     )
 }
 
-/// Namespace an upstream tool: `server<SEP>tool`, preserving its schema and
+/// Namespace an upstream tool: `server<SEP>tool`, with its schema and
 /// (optional) description.
 fn prefixed_tool(server: &str, tool: crate::McpTool) -> Tool {
-    let schema = match tool.input_schema {
-        serde_json::Value::Object(map) => map,
-        // A non-object schema is malformed per JSON Schema; advertise an empty
-        // object rather than dropping the tool.
-        _ => serde_json::Map::new(),
-    };
-    Tool::new_with_raw(
+    let mut listed = Tool::new_with_raw(
         format!("{server}{TOOL_NAMESPACE_SEPARATOR}{}", tool.name),
         tool.description.map(Cow::Owned),
-        schema,
-    )
+        tool.input_schema,
+    );
+    listed.title = tool.title;
+    listed.output_schema = tool.output_schema;
+    listed.annotations = tool.annotations;
+    listed.icons = tool.icons;
+    listed.meta = tool.meta;
+    listed
 }
 
 /// Map our [`crate::McpToolResult`] back onto rmcp's `CallToolResult`,

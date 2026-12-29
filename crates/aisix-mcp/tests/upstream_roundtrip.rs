@@ -156,6 +156,11 @@ async fn spawn_echo_server_requiring_header(required: RequiredHeader) -> SocketA
 /// with a long `expires_in`. Returns its URL and the hit counter, so tests can
 /// assert exactly how many times a token was (re-)minted.
 async fn spawn_token_endpoint() -> (String, Arc<AtomicUsize>) {
+    spawn_token_endpoint_until(usize::MAX).await
+}
+
+/// The same, answering `503` after `last` tokens.
+async fn spawn_token_endpoint_until(last: usize) -> (String, Arc<AtomicUsize>) {
     use axum::response::IntoResponse;
     let hits = Arc::new(AtomicUsize::new(0));
     let counter = hits.clone();
@@ -165,6 +170,9 @@ async fn spawn_token_endpoint() -> (String, Arc<AtomicUsize>) {
             let counter = counter.clone();
             async move {
                 let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n > last {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 axum::Json(serde_json::json!({
                     "access_token": format!("tok-{n}"),
                     "token_type": "Bearer",
@@ -225,7 +233,7 @@ async fn lists_and_calls_tools_over_streamable_http() {
     );
     assert!(
         echo.input_schema["properties"]["text"].is_object(),
-        "schema should describe the `text` argument, got: {}",
+        "schema should describe the `text` argument, got: {:?}",
         echo.input_schema
     );
 
@@ -350,65 +358,250 @@ async fn oauth2_mints_token_and_reuses_it_across_operations() {
     );
 }
 
-#[tokio::test]
-async fn upstream_401_with_challenge_invalidates_the_cached_token() {
-    let (token_url, mints) = spawn_token_endpoint().await;
-    // This upstream never accepts our minted tokens: every request gets a
-    // 401 WITH a `WWW-Authenticate` challenge (rmcp's `AuthRequired` shape).
-    let addr = spawn_echo_server_requiring_header(RequiredHeader {
-        name: "authorization",
-        expected: "Bearer some-other-token".to_string(),
-        www_authenticate: true,
-    })
-    .await;
+/// Start an echo server that answers `401` to any request in `methods` (every
+/// request when empty) whose token is not `accepted`.
+async fn spawn_echo_server_rejecting_tokens(
+    methods: &'static [&'static str],
+    accepted: &'static str,
+    www_authenticate: bool,
+) -> SocketAddr {
+    use axum::response::IntoResponse;
+    let service = StreamableHttpService::new(
+        || Ok(EchoServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let gate = move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let method = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["method"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let gated = methods.is_empty() || methods.contains(&method.as_str());
+        if gated && parts.headers.get("authorization").unwrap() != &format!("Bearer {accepted}") {
+            let mut response =
+                (axum::http::StatusCode::UNAUTHORIZED, "token rejected").into_response();
+            if www_authenticate {
+                response.headers_mut().insert(
+                    axum::http::header::WWW_AUTHENTICATE,
+                    axum::http::HeaderValue::from_static("Bearer realm=\"mcp\""),
+                );
+            }
+            return response;
+        }
+        next.run(axum::extract::Request::from_parts(parts, body.into()))
+            .await
+    };
+    let app = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(gate));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    addr
+}
 
-    let upstream = McpUpstream::new(format!("http://{addr}/mcp")).with_oauth2(OAuthClientConfig {
-        client_id: "cid-401-challenge".to_string(),
+fn oauth2_bridge(addr: SocketAddr, token_url: String) -> EphemeralBridge {
+    EphemeralBridge::new(oauth2_upstream(addr, token_url))
+}
+
+fn oauth2_upstream(addr: SocketAddr, token_url: String) -> McpUpstream {
+    // The token cache is process-global and a port may be reused.
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    McpUpstream::new(format!("http://{addr}/mcp")).with_oauth2(OAuthClientConfig {
+        client_id: format!("cid-rejected-{id}"),
         client_secret: "cs".to_string(),
         token_url,
         token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretPost,
         scopes: Vec::new(),
-    });
-    let bridge = EphemeralBridge::new(upstream);
+    })
+}
 
-    assert!(bridge.list_tools().await.is_err());
-    assert!(bridge.list_tools().await.is_err());
-    assert_eq!(
-        mints.load(Ordering::SeqCst),
-        2,
-        "each upstream 401 must invalidate the cached token so the next attempt re-mints"
+/// The upstream has revoked the first minted token, whether it says so at the
+/// handshake or only once a tool is listed or called. rmcp reports a 401 with
+/// and without a challenge in different shapes.
+#[tokio::test]
+async fn a_rejected_minted_token_is_replaced_within_the_operation() {
+    for methods in [
+        &[] as &'static [&'static str],
+        &["tools/list", "tools/call"],
+    ] {
+        for www_authenticate in [true, false] {
+            for call in [true, false] {
+                let case = format!("{methods:?} challenge={www_authenticate} call={call}");
+                let (token_url, mints) = spawn_token_endpoint().await;
+                let addr =
+                    spawn_echo_server_rejecting_tokens(methods, "tok-2", www_authenticate).await;
+                let bridge = oauth2_bridge(addr, token_url);
+
+                if call {
+                    let result = bridge
+                        .call_tool("echo", serde_json::json!({ "text": "hi" }))
+                        .await
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(result.content[0]["text"], "hi", "{case}");
+                } else {
+                    let tools = bridge
+                        .list_tools()
+                        .await
+                        .unwrap_or_else(|e| panic!("{case}: {e}"));
+                    assert_eq!(tools.len(), 1, "{case}");
+                }
+                // The accepted token is the one kept.
+                bridge.list_tools().await.expect("list");
+                assert_eq!(mints.load(Ordering::SeqCst), 2, "{case}");
+            }
+        }
+    }
+}
+
+/// The first token is refused on the second page of a list, or, on a server that
+/// wants an argument repeated in a header, on the listing that says so.
+#[tokio::test]
+async fn a_token_rejected_while_listing_is_replaced_within_the_operation() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+            let message: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let fresh = headers["authorization"] == "Bearer tok-2";
+            let modern = headers
+                .get("mcp-protocol-version")
+                .is_some_and(|version| version == "2026-07-28");
+            let paged = message["params"]["cursor"].is_string();
+            let (status, answer) = match message["method"].as_str().unwrap() {
+                "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                "initialize" => (
+                    StatusCode::OK,
+                    serde_json::json!({ "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "stub", "version": "0" },
+                    } }),
+                ),
+                "server/discover" => (
+                    StatusCode::OK,
+                    serde_json::json!({ "result": {
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": { "tools": {} },
+                        "ttlMs": 0,
+                        "cacheScope": "private",
+                    } }),
+                ),
+                "tools/list"
+                    if !fresh
+                        && (modern || paged || headers["authorization"] == "Bearer tok-4") =>
+                {
+                    return (StatusCode::UNAUTHORIZED, "token rejected").into_response()
+                }
+                "tools/list" => {
+                    let mut result = serde_json::json!({ "tools": [{
+                        "name": if paged { "second" } else { "first" },
+                        "inputSchema": { "type": "object", "properties": {
+                            "region": { "type": "string", "x-mcp-header": "Region" },
+                        } },
+                    }] });
+                    if !paged {
+                        result["nextCursor"] = "2".into();
+                    }
+                    (StatusCode::OK, serde_json::json!({ "result": result }))
+                }
+                _ if headers.contains_key("mcp-param-region") => (
+                    StatusCode::OK,
+                    serde_json::json!({ "result": { "content": [], "isError": false } }),
+                ),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": { "code": -32020, "message": "header" } }),
+                ),
+            };
+            let mut answer = answer;
+            answer["jsonrpc"] = "2.0".into();
+            answer["id"] = message["id"].clone();
+            (status, axum::Json(answer)).into_response()
+        }),
     );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let (token_url, mints) = spawn_token_endpoint().await;
+    let tools = oauth2_bridge(addr, token_url).list_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["first", "second"]);
+    assert_eq!(mints.load(Ordering::SeqCst), 2);
+
+    // A credential that cannot be replaced leaves what was listed.
+    let fixed = McpUpstream::new(format!("http://{addr}/mcp")).with_bearer("fixed");
+    let tools = EphemeralBridge::new(fixed).list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+
+    // So does a new token that is refused from the first page on (`tok-4`),
+    // and one that cannot be had.
+    let (token_url, mints) = spawn_token_endpoint().await;
+    mints.store(2, Ordering::SeqCst);
+    let tools = oauth2_bridge(addr, token_url).list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(mints.load(Ordering::SeqCst), 4);
+    let (token_url, _) = spawn_token_endpoint_until(1).await;
+    let tools = oauth2_bridge(addr, token_url).list_tools().await.unwrap();
+    assert_eq!(tools.len(), 1);
+
+    let (token_url, mints) = spawn_token_endpoint().await;
+    let modern = oauth2_upstream(addr, token_url).with_protocol(aisix_mcp::McpProtocol::V20260728);
+    EphemeralBridge::new(modern)
+        .call_tool("first", serde_json::json!({ "region": "eu" }))
+        .await
+        .unwrap();
+    assert_eq!(mints.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn upstream_401_without_challenge_also_invalidates_the_cached_token() {
+async fn a_token_rejected_twice_fails_the_operation_and_is_not_kept() {
     let (token_url, mints) = spawn_token_endpoint().await;
-    // Same rejection, but WITHOUT `WWW-Authenticate` — rmcp surfaces this as
-    // a generic `HTTP 401` response error, the other shape the invalidation
-    // path must recognise.
-    let addr = spawn_echo_server_requiring_header(RequiredHeader {
-        name: "authorization",
-        expected: "Bearer some-other-token".to_string(),
-        www_authenticate: false,
-    })
-    .await;
-
-    let upstream = McpUpstream::new(format!("http://{addr}/mcp")).with_oauth2(OAuthClientConfig {
-        client_id: "cid-401-bare".to_string(),
-        client_secret: "cs".to_string(),
-        token_url,
-        token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretPost,
-        scopes: Vec::new(),
-    });
-    let bridge = EphemeralBridge::new(upstream);
+    let addr = spawn_echo_server_rejecting_tokens(&["tools/list"], "none", true).await;
+    let bridge = oauth2_bridge(addr, token_url);
 
     assert!(bridge.list_tools().await.is_err());
+    assert_eq!(mints.load(Ordering::SeqCst), 2);
     assert!(bridge.list_tools().await.is_err());
-    assert_eq!(
-        mints.load(Ordering::SeqCst),
-        2,
-        "a bare upstream 401 must also invalidate the cached token"
+    assert_eq!(mints.load(Ordering::SeqCst), 4);
+}
+
+/// The aggregated `tools/list` waits for its slowest server, so connecting and
+/// listing do not each get the whole timeout.
+#[tokio::test]
+async fn connecting_and_listing_share_one_timeout() {
+    let service = StreamableHttpService::new(
+        || Ok(EchoServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
     );
+    let app = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                // `initialize`, `notifications/initialized` and `tools/list`:
+                // no one of them reaches the timeout, all three do.
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                next.run(request).await
+            },
+        ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let upstream = McpUpstream::new(format!("http://{addr}/mcp"))
+        .with_timeout(std::time::Duration::from_millis(1000));
+    let started = std::time::Instant::now();
+    assert!(EphemeralBridge::new(upstream).list_tools().await.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_millis(1400));
 }
 
 #[tokio::test]
@@ -437,6 +630,43 @@ async fn misconfigured_oauth2_upstream_fails_cleanly_without_leaking() {
         !msg.contains("super-secret"),
         "the client secret must never leak: {msg}"
     );
+}
+
+/// The stream for messages a server starts on its own has no reader here.
+#[tokio::test]
+async fn a_session_opens_no_standalone_stream() {
+    let gets = Arc::new(AtomicUsize::new(0));
+    let service = StreamableHttpService::new(
+        || Ok(EchoServer),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    let app = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn({
+            let gets = gets.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                if request.method() == axum::http::Method::GET {
+                    gets.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(request)
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let bridge = RmcpBridge::connect(&McpUpstream::new(format!("http://{addr}/mcp")))
+        .await
+        .expect("connect");
+    // Long enough for the transport's own task to have opened one.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let result = bridge
+        .call_tool("echo", serde_json::json!({ "text": "hi" }))
+        .await
+        .expect("call");
+    assert_eq!(result.content[0]["text"], "hi");
+    assert_eq!(gets.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

@@ -314,7 +314,8 @@ fn mantle_count_tokens_url(region: &str) -> String {
 
 /// Count on Bedrock Mantle's Anthropic `count_tokens`: the base model id,
 /// the request's messages, `system` and `tools`, and the options counting
-/// reads (`thinking`, `tool_choice`, `output_config`), authenticated like
+/// reads (`thinking`, `tool_choice`, `output_config`, `context_management`),
+/// with the betas they need in the header, authenticated like
 /// every other Bedrock call on the provider key: its bearer API key, or
 /// SigV4 (service `bedrock`).
 async fn mantle_count_tokens(
@@ -332,6 +333,7 @@ async fn mantle_count_tokens(
         "thinking",
         "tool_choice",
         "output_config",
+        "context_management",
     ] {
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             count.insert(key.to_string(), v.clone());
@@ -351,16 +353,21 @@ async fn mantle_count_tokens(
     if let Some(thinking) = count.get_mut("thinking").and_then(Value::as_object_mut) {
         thinking.remove("display");
     }
+    let count = Value::Object(count);
+    let betas = platform::count_tokens_betas(&count).join(",");
     let bytes = Vec::from(
-        aisix_gateway::json_body(&Value::Object(count))
+        aisix_gateway::json_body(&count)
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
     );
     let url = mantle_count_tokens_url(creds.region());
 
-    let unsigned = [
+    let mut unsigned = vec![
         ("content-type".to_string(), "application/json".to_string()),
         ("anthropic-version".to_string(), "2023-06-01".to_string()),
     ];
+    if !betas.is_empty() {
+        unsigned.push(("anthropic-beta".to_string(), betas));
+    }
     let auth = creds.request_auth(ctx.deadline).await?;
     let signed =
         crate::bridge::auth_headers(&auth, creds.region(), "POST", &url, &unsigned, &bytes)?;

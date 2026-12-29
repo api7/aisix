@@ -2096,6 +2096,7 @@ mod tests {
 
     fn synth(text: String) -> ChatResponse {
         ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),
