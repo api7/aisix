@@ -6,6 +6,8 @@ import {
   EtcdClient,
   legacyIds,
   SeedClient,
+  signedJobId,
+  signedVideoId,
   spawnApp,
   startMockIdp,
   waitConfigPropagation,
@@ -19,7 +21,8 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // other keys of its team, and for nobody else; a provider's raw id and the
 // unsigned id shape of earlier releases are not accepted at all. One object
 // keeps one id across create, retrieve and list, and the ids, owner tokens
-// and cursors the previous sealing issued keep working. Lists are
+// and cursors the previous sealing issued keep working. An object follows
+// its Model through a rename. Lists are
 // narrowed the same way, `GET /v1/files` is refused, a completed batch is
 // billed to its creator whoever observes it, and without a signing key the
 // surface is unavailable rather than open.
@@ -198,6 +201,8 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
   const keyIds = {} as Record<Caller, string>;
   let jwtKeyId = "";
   let videoModelId = "";
+  let seed: SeedClient;
+  let pkId = "";
 
   const call = (who: Caller, method: string, path: string, body?: unknown) =>
     fetch(`${app!.proxyUrl}${path}`, {
@@ -250,7 +255,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     upstream = await startJobsUpstream();
     otlp = await startMockOtlp();
     app = await spawnApp({ idSigningKey: null });
-    const seed = new SeedClient(etcd, app.etcdPrefix);
+    seed = new SeedClient(etcd, app.etcdPrefix);
 
     await seed.update("id_signing_key", randomUUID(), { secret: SECRET });
     await seed.createObservabilityExporter({
@@ -264,6 +269,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       api_key: "sk-upstream-owner",
       api_base: `${upstream.baseUrl}/v1`,
     });
+    pkId = pk.id;
     for (const name of ["owner-m", "owner-get", "owner-list", "owner-jwt"]) {
       await seed.createModel({
         display_name: name,
@@ -660,6 +666,104 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       await res.arrayBuffer();
     });
     expect(new URLSearchParams(resumed[0]!.query).get("after")).toBe("batch-legacy-owner");
+  });
+
+  test("an object's id, its batches and their billing survive a rename of its model", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !otlp) return ctx.skip();
+    const RENAMER = "sk-owner-renamer";
+    const as = (method: string, path: string, body?: unknown) =>
+      fetch(`${app!.proxyUrl}${path}`, {
+        method,
+        headers: { authorization: `Bearer ${RENAMER}`, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    const row = { provider: "openai", model_name: "gpt-4o", provider_key_id: pkId };
+    const model = await seed.createModel({ ...row, display_name: "rename-before" });
+    const key = await seed.createApiKey({
+      key_hash: sha256(RENAMER),
+      allowed_models: [],
+      allowed_model_ids: [model.id],
+    });
+    const modelNames = async () => {
+      const res = await as("GET", "/v1/models");
+      const body = (await res.json()) as { data?: { id: string }[] };
+      return (body.data ?? []).map((m) => m.id);
+    };
+    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-before"]);
+
+    const form = new FormData();
+    form.set("model", "rename-before");
+    form.set("file", new Blob(['{"custom_id":"r1"}\n']), "input.jsonl");
+    const uploaded = await fetch(`${app.proxyUrl}/v1/files`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${RENAMER}` },
+      body: form,
+    });
+    expect(uploaded.status).toBe(200);
+    const file = ((await uploaded.json()) as { id: string }).id;
+    const newBatch = async () => {
+      const res = await as("POST", "/v1/batches", {
+        input_file_id: file,
+        endpoint: "/v1/chat/completions",
+        completion_window: "24h",
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const batch = await newBatch();
+    const video = signedVideoId(model.id, "rename-before", "video_rename", key.id, null, SECRET);
+
+    // The old name goes to a model of another account.
+    await seed.update("models", model.id, { ...row, display_name: "rename-after" });
+    const otherPk = await seed.createProviderKey({
+      display_name: "rename-other-pk",
+      api_key: "sk-other",
+      api_base: "http://127.0.0.1:9/v1",
+    });
+    await seed.createModel({ ...row, display_name: "rename-before", provider_key_id: otherPk.id });
+    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-after"]);
+
+    for (const [method, path] of [
+      ["GET", `/v1/files/${file}`],
+      ["GET", `/v1/files/${file}/content`],
+      ["POST", `/v1/batches/${batch}/cancel`],
+      ["GET", `/v1/videos/${video}`],
+    ] as const) {
+      const res = await as(method, path);
+      expect(res.status, `${method} ${path}`).toBe(200);
+      const text = await res.text();
+      if (!path.endsWith("/content")) {
+        expect(JSON.parse(text).id).toBe(path.split("/")[3]);
+      }
+    }
+    const later = await newBatch();
+
+    // Observed by a list only, both are billed to the model they ran on.
+    const listed = await as("GET", "/v1/batches?model=rename-after");
+    expect(listed.status).toBe(200);
+    const ids = ((await listed.json()) as { data: { id: string }[] }).data.map((b) => b.id);
+    expect(ids).toEqual([later, batch]);
+    const billed = () =>
+      otlp!.spans.filter(
+        (s) =>
+          s.attributes["aisix.operation"] === "batch_completion" &&
+          s.attributes["aisix.api_key_id"] === key.id,
+      );
+    await expect.poll(() => billed().length, { timeout: 15_000 }).toBe(2);
+    for (const span of billed()) {
+      expect(span.attributes["aisix.requested_model"]).toBe("rename-after");
+    }
+  });
+
+  test("an id that records its model by name alone keeps working, unchanged", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const id = signedJobId("file-by-name", "owner-m", keyIds.a, "team-1", SECRET);
+    const reached = await upstreamCallsDuring(async () => {
+      const res = await call("a", "GET", `/v1/files/${id}`);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { id: string }).id).toBe(id);
+    });
+    expect(reached.map((r) => r.path)).toEqual(["/v1/files/file-by-name"]);
   });
 
   test("a list that observes a completed batch bills it to its creator", async (ctx) => {

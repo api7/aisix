@@ -330,7 +330,10 @@ const CENSUS_SIGNING_SECRET: &str = "census-signing-secret-0123456789abcdef";
 fn census_file_id() -> String {
     crate::job_ids::IdSigner::new(CENSUS_SIGNING_SECRET.as_bytes()).sign_id(
         "file-census",
-        "census-openai",
+        &crate::job_ids::JobModel {
+            name: "census-openai".into(),
+            id: None,
+        },
         &crate::job_ids::Owner {
             key_id: "ak-census".into(),
             team_id: None,

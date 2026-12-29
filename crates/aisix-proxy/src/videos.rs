@@ -2085,7 +2085,9 @@ async fn dispatch_create(
 /// The key ACL runs against the REQUESTED ALIAS carried inside the id —
 /// the identical check the submit performed — so wildcard-alias journeys
 /// (Model `wan/*`, key allowlisted for `wan/turbo`) can poll their own
-/// tasks. Two deliberate 404 folds close a disclosure oracle on guessed
+/// tasks. Once neither the row nor a group answers to that alias, a key that
+/// may use the row under its present name keeps its tasks: the id names the
+/// row itself. Two deliberate 404 folds close a disclosure oracle on guessed
 /// entry UUIDs: an ACL denial and the unsupported-provider case both
 /// surface as `video_not_found`, because a 403 (which would echo a model
 /// identity) or a 501 (which reveals the entry exists and names its
@@ -2119,7 +2121,14 @@ fn resolve_get_target(
         .ok_or_else(not_found)?;
     let model_entry = snapshot.models.get_by_id(&entry_id).ok_or_else(not_found)?;
     let display_name = model_entry.value.display_name.clone();
-    match resolve_video_target(snapshot, auth, model_entry, &alias, client_ctx) {
+    let renamed = !crate::model_resolve::row_serves_name(&model_entry.value, &alias)
+        && !group_routes_to(snapshot, &alias, &display_name);
+    let addressed = if renamed && !auth.key().can_access(snapshot, &alias) {
+        &display_name
+    } else {
+        &alias
+    };
+    match resolve_video_target(snapshot, auth, model_entry, addressed, client_ctx) {
         Ok(Ok(target)) => Ok((target, task_id, alias)),
         // Unsupported provider → uniform 404 (oracle fold, see above).
         Ok(Err(_)) => Err(not_found()),

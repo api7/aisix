@@ -71,7 +71,7 @@ use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::form_body::FormBody;
-use crate::job_ids::{IdSigner, Owner, OWNER_METADATA_KEY};
+use crate::job_ids::{IdSigner, JobModel, Owner, OWNER_METADATA_KEY};
 use crate::reject::AisixPath;
 use crate::state::ProxyState;
 
@@ -118,6 +118,9 @@ pub(crate) fn require_safe_upstream_id(raw: &str) -> Result<(), ProxyError> {
 /// The Model + ProviderKey a jobs request routes through.
 pub(crate) struct JobTarget {
     pub model_entry: Arc<ResourceEntry<Model>>,
+    /// The name the request addressed the Model by: the one it sent, or the
+    /// one recorded in the id it sent. A wildcard row serves many.
+    requested: String,
     pub pk_entry: Arc<ResourceEntry<ProviderKey>>,
     pub secret: String,
     pub adapter: Adapter,
@@ -137,6 +140,13 @@ pub(crate) struct JobTarget {
 impl JobTarget {
     fn display_name(&self) -> &str {
         &self.model_entry.value.display_name
+    }
+    /// What an object created through this target records.
+    fn job_model(&self) -> JobModel {
+        JobModel {
+            name: self.requested.clone(),
+            id: Some(self.model_entry.id.clone()),
+        }
     }
     fn provider_label(&self) -> &str {
         self.model_entry.value.provider.as_deref().unwrap_or("")
@@ -187,21 +197,12 @@ pub(crate) fn resolve_target(
     wanted: Option<&str>,
     client_ctx: &ClientContext,
 ) -> Result<JobTarget, ProxyError> {
-    let model_entry = match wanted {
+    let (model_entry, requested) = match wanted {
         Some(name) => {
             let entry = crate::model_resolve::resolve_model(snapshot, name)
                 .ok_or_else(|| ProxyError::ModelNotFound(name.to_string()))?;
-            if !auth.key().can_access(snapshot, name) {
-                return Err(ProxyError::ModelForbidden(name.to_string()));
-            }
-            let m = &entry.value;
-            if m.is_routing() || m.is_ensemble() || m.is_semantic() {
-                return Err(ProxyError::InvalidRequest(format!(
-                    "model {name:?} is a virtual router; files/batches/fine-tuning \
-                     requests must route to a direct model"
-                )));
-            }
-            entry
+            check_addressed_model(snapshot, auth, name, &entry.value)?;
+            (entry, name.to_string())
         }
         None => snapshot
             .models
@@ -219,6 +220,10 @@ pub(crate) fn resolve_target(
                         .and_then(|id| snapshot.provider_keys.get_by_id(id))
                         .is_some_and(|pk| supported_adapter(&pk.value).is_some())
             })
+            .map(|entry| {
+                let name = entry.value.display_name.clone();
+                (entry, name)
+            })
             .ok_or_else(|| {
                 ProxyError::InvalidRequest(
                     "no model specified and no accessible OpenAI-compatible model found; \
@@ -228,6 +233,49 @@ pub(crate) fn resolve_target(
             })?,
     };
 
+    target_through(snapshot, model_entry, requested, client_ctx)
+}
+
+/// The target of a request that names an object by id: the Model the object
+/// was created through, whatever it is called by now.
+fn resolve_recorded_target(
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    recorded: &JobModel,
+    client_ctx: &ClientContext,
+) -> Result<JobTarget, ProxyError> {
+    let (entry, name) =
+        crate::model_resolve::find_recorded_model(snapshot, recorded.id.as_deref(), &recorded.name)
+            .ok_or_else(|| ProxyError::ModelNotFound(recorded.name.clone()))?;
+    crate::model_resolve::note_addressed_model(&name, &entry);
+    check_addressed_model(snapshot, auth, &name, &entry.value)?;
+    target_through(snapshot, entry, name, client_ctx)
+}
+
+fn check_addressed_model(
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    name: &str,
+    model: &Model,
+) -> Result<(), ProxyError> {
+    if !auth.key().can_access(snapshot, name) {
+        return Err(ProxyError::ModelForbidden(name.to_string()));
+    }
+    if model.is_routing() || model.is_ensemble() || model.is_semantic() {
+        return Err(ProxyError::InvalidRequest(format!(
+            "model {name:?} is a virtual router; files/batches/fine-tuning \
+             requests must route to a direct model"
+        )));
+    }
+    Ok(())
+}
+
+fn target_through(
+    snapshot: &aisix_core::AisixSnapshot,
+    model_entry: Arc<ResourceEntry<Model>>,
+    requested: String,
+    client_ctx: &ClientContext,
+) -> Result<JobTarget, ProxyError> {
     let model = &model_entry.value;
     crate::dispatch::check_ip_access(model, &client_ctx.source_ip)?;
 
@@ -253,6 +301,7 @@ pub(crate) fn resolve_target(
     let extra_headers = aisix_gateway::resolve_default_headers(&header_ctx);
     Ok(JobTarget {
         model_entry,
+        requested,
         pk_entry,
         secret,
         adapter,
@@ -790,7 +839,7 @@ const ID_FIELDS: &[&str] = &[
 /// caller that happens to read it.
 #[derive(Clone, Copy)]
 struct Rewrite<'a> {
-    model: &'a str,
+    model: &'a JobModel,
     owner: &'a Owner,
     signer: &'a IdSigner,
 }
@@ -1434,7 +1483,7 @@ pub(crate) async fn create_file(
         )
         .await?;
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &target.job_model(),
             owner: &Owner::of(&auth),
             signer: &signer,
         };
@@ -1719,8 +1768,9 @@ pub(crate) async fn create_batch(
         let signer = IdSigner::resolve(&state, &snapshot)?;
         let file = signer.open_for(&input_file_id, &auth)?;
         require_safe_upstream_id(&file.raw)?;
-        let target = resolve_target(&snapshot, &auth, Some(&file.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &file.model, &client)?;
         let owner = Owner::of(&auth);
+        let job_model = target.job_model();
 
         // Forward the provider wire shape: raw file id, no gateway-only
         // routing fields.
@@ -1730,10 +1780,7 @@ pub(crate) async fn create_batch(
             obj.remove("provider");
         }
         if carries_owner_metadata(&target, crate::operation::BATCHES) {
-            stamp_owner(
-                &mut req_json,
-                signer.sign_owner(target.display_name(), &owner),
-            )?;
+            stamp_owner(&mut req_json, signer.sign_owner(&job_model, &owner))?;
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
         // Several times the size of the body, and nothing below reads it.
@@ -1815,7 +1862,7 @@ pub(crate) async fn create_batch(
         .await?;
         let (status, resp_headers, bytes) = response;
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &job_model,
             owner: &owner,
             signer: &signer,
         };
@@ -1864,7 +1911,7 @@ pub(crate) async fn get_batch(
         let signer = IdSigner::resolve(&state, &snapshot)?;
         let batch = signer.open_for(&id, &auth)?;
         require_safe_upstream_id(&batch.raw)?;
-        let target = resolve_target(&snapshot, &auth, Some(&batch.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &batch.model, &client)?;
         let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
@@ -1922,7 +1969,7 @@ pub(crate) async fn get_batch(
         }
 
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &batch.model,
             owner: &batch.owner,
             signer: &signer,
         };
@@ -2066,27 +2113,31 @@ pub(crate) async fn create_ft_job(
             }
             None => None,
         };
-        let target = resolve_target(&snapshot, &auth, Some(&training.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &training.model, &client)?;
         // Both files go to the training file's upstream account, which only
         // knows the validation file if it was uploaded there too.
         let validation = match validation {
             Some(v) => {
-                let same_account = crate::model_resolve::resolve_model(&snapshot, &v.model)
-                    .and_then(|m| m.value.provider_key_id.clone())
-                    .and_then(|pk| snapshot.provider_keys.get_by_id(&pk))
-                    .is_some_and(|pk| {
-                        let (a, b) = (&pk.value, &target.pk_entry.value);
-                        pk.id == target.pk_entry.id
-                            || (a.provider == b.provider
-                                && a.adapter == b.adapter
-                                && a.api_base == b.api_base
-                                && a.api_key == b.api_key)
-                    });
+                let same_account = crate::model_resolve::find_recorded_model(
+                    &snapshot,
+                    v.model.id.as_deref(),
+                    &v.model.name,
+                )
+                .and_then(|(m, _)| m.value.provider_key_id.clone())
+                .and_then(|pk| snapshot.provider_keys.get_by_id(&pk))
+                .is_some_and(|pk| {
+                    let (a, b) = (&pk.value, &target.pk_entry.value);
+                    pk.id == target.pk_entry.id
+                        || (a.provider == b.provider
+                            && a.adapter == b.adapter
+                            && a.api_base == b.api_base
+                            && a.api_key == b.api_key)
+                });
                 if !same_account {
                     return Err(ProxyError::InvalidRequest(format!(
                         "`validation_file` was uploaded through model {:?}, whose provider \
                          account differs from that of `training_file` (model {:?})",
-                        v.model, training.model
+                        v.model.name, training.model.name
                     )));
                 }
                 Some(v.raw)
@@ -2094,6 +2145,7 @@ pub(crate) async fn create_ft_job(
             None => None,
         };
         let owner = Owner::of(&auth);
+        let job_model = target.job_model();
 
         if let Some(obj) = req_json.as_object_mut() {
             obj.insert("training_file".into(), Value::String(training.raw));
@@ -2103,10 +2155,7 @@ pub(crate) async fn create_ft_job(
             obj.remove("provider");
         }
         if carries_owner_metadata(&target, crate::operation::FINE_TUNING) {
-            stamp_owner(
-                &mut req_json,
-                signer.sign_owner(target.display_name(), &owner),
-            )?;
+            stamp_owner(&mut req_json, signer.sign_owner(&job_model, &owner))?;
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
         // Several times the size of the body, and nothing below reads it.
@@ -2163,7 +2212,7 @@ pub(crate) async fn create_ft_job(
         .await?;
         let (status, resp_headers, bytes) = response;
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &job_model,
             owner: &owner,
             signer: &signer,
         };
@@ -2370,10 +2419,11 @@ async fn list_owned(
         // an upstream body is held back from failure rows until it has
         // been screened.
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
+        let listed_through = target.job_model();
         let mut kept: Vec<Value> = Vec::new();
         let mut has_more = false;
         let mut budget_spent = false;
-        let mut settle: Vec<(String, Owner, String, Value)> = Vec::new();
+        let mut settle: Vec<(JobModel, Owner, String, Value)> = Vec::new();
         let mut envelope: Option<(StatusCode, HeaderMap, serde_json::Map<String, Value>)> = None;
         for page_no in 1..=MAX_LIST_PAGES {
             let mut query = passed.clone();
@@ -2452,7 +2502,7 @@ async fn list_owned(
                 rewrite_response_ids(
                     &mut entry,
                     Rewrite {
-                        model: model.as_deref().unwrap_or(target.display_name()),
+                        model: model.as_ref().unwrap_or(&listed_through),
                         owner: &owner,
                         signer: &signer,
                     },
@@ -2674,7 +2724,7 @@ async fn forward_simple(
         let signer = IdSigner::resolve(&state, &snapshot)?;
         let owned = signer.open_for(&spec.id, &auth)?;
         require_safe_upstream_id(&owned.raw)?;
-        let target = resolve_target(&snapshot, &auth, Some(&owned.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &owned.model, &client)?;
 
         let reservation = crate::quota::enforce_single_attempt(
             &state,
@@ -2728,7 +2778,7 @@ async fn forward_simple(
 
         let (status, resp_headers, bytes) = response;
         let rewrite = spec.rewrite_ids.then_some(Rewrite {
-            model: target.display_name(),
+            model: &owned.model,
             owner: &owned.owner,
             signer: &signer,
         });
@@ -2833,8 +2883,9 @@ impl BillingTarget {
     /// The batch's own Model, named by its owner token. Resolved without
     /// the observer's access check: billing follows the batch, not the
     /// caller that listed it.
-    fn resolve(snapshot: &aisix_core::AisixSnapshot, model: &str) -> Option<Self> {
-        let model_entry = crate::model_resolve::resolve_model(snapshot, model)?;
+    fn resolve(snapshot: &aisix_core::AisixSnapshot, model: &JobModel) -> Option<Self> {
+        let (model_entry, _) =
+            crate::model_resolve::find_recorded_model(snapshot, model.id.as_deref(), &model.name)?;
         let m = &model_entry.value;
         if m.is_routing() || m.is_ensemble() || m.is_semantic() {
             return None;
@@ -3304,11 +3355,18 @@ mod tests {
         IdSigner::new(TEST_SIGNING_SECRET.as_bytes())
     }
 
+    fn recorded(model: &str) -> JobModel {
+        JobModel {
+            name: model.into(),
+            id: None,
+        }
+    }
+
     /// An id the gateway would have handed key `k-1` ([`apikey_entry`]).
     fn signed(raw: &str, model: &str) -> String {
         signer().sign_id(
             raw,
-            model,
+            &recorded(model),
             &Owner {
                 key_id: "k-1".into(),
                 team_id: None,
@@ -3318,7 +3376,7 @@ mod tests {
     }
 
     fn opened(id: &str) -> Option<(String, String)> {
-        signer().open_id(id).map(|o| (o.raw, o.model))
+        signer().open_id(id).map(|o| (o.raw, o.model.name))
     }
 
     fn build_app_with_sink(
@@ -4217,7 +4275,7 @@ mod tests {
 
         // The caller's own batch lies just past where the scan stopped.
         let mine = signer().sign_owner(
-            "jobs-a",
+            &recorded("jobs-a"),
             &Owner {
                 key_id: "k-1".into(),
                 team_id: None,
