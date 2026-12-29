@@ -505,6 +505,15 @@ impl SseDecoder {
     }
 }
 
+/// [`String::from_utf8_lossy`], fast for the text that is valid: that one
+/// reads byte by byte, `from_utf8` many at once.
+pub fn utf8_lossy(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => String::from_utf8_lossy(bytes),
+    }
+}
+
 /// The event one complete frame carries, as [`SseDecoder`] reads it:
 /// `None` for a frame with no `data`, or only empty `data`.
 pub fn decode_event(frame: &[u8]) -> Option<SseEvent> {
@@ -512,7 +521,7 @@ pub fn decode_event(frame: &[u8]) -> Option<SseEvent> {
     if data.is_empty() {
         return None;
     }
-    let text = String::from_utf8_lossy(&data);
+    let text = utf8_lossy(&data);
     Some(if text.trim() == "[DONE]" {
         SseEvent::Done
     } else {
@@ -523,6 +532,19 @@ pub fn decode_event(frame: &[u8]) -> Option<SseEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utf8_lossy_reads_what_the_standard_one_does() {
+        for bytes in [
+            &b""[..],
+            b"plain",
+            "你好 🦀".as_bytes(),
+            b"cut \xf0\x9f\xa6",
+            b"\xff in \xc3\x28 between",
+        ] {
+            assert_eq!(utf8_lossy(bytes), String::from_utf8_lossy(bytes));
+        }
+    }
 
     #[test]
     fn single_event_is_emitted_on_terminator() {

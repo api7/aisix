@@ -370,11 +370,10 @@ impl Encoder {
             Wire::Converted { audio_mime, origin } => (audio_mime, origin),
             Wire::Native => (None, None),
             Wire::OpenAi => {
-                return Some(
-                    Event::default()
-                        .json_data(openai)
-                        .expect("serializable chat chunk"),
-                )
+                // Not `Event::json_data`: it searches each of the serializer's
+                // small writes for line breaks, which compact JSON never has.
+                let json = serde_json::to_string(&openai).expect("serializable chat chunk");
+                return Some(Event::default().data(json));
             }
         };
         self.converted
@@ -445,3 +444,55 @@ pub(crate) fn stream_error_body(code: u16, payload: String, native: Option<&Valu
 pub(crate) use request::{
     has_execution, needs_policy_input, policy_input, redact, translate, with_model_effort,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chat event is what axum's `Event::json_data` makes of the chunk,
+    /// byte for byte.
+    #[tokio::test]
+    async fn a_chat_event_has_the_bytes_of_json_data() {
+        let mut chunks: Vec<ChatChunk> = [
+            "hello",
+            "",
+            "line\nline\r\n\ttab \"quoted\" back\\slash \u{0}\u{1f}",
+            "你好 🦀 \u{2028}\u{feff}",
+        ]
+        .into_iter()
+        .map(|text| {
+            serde_json::from_value(json!({
+                "id": "chatcmpl-1", "model": "up", "delta": {"content": text},
+            }))
+            .unwrap()
+        })
+        .collect();
+        chunks.push(
+            serde_json::from_value(json!({
+                "id": "chatcmpl-1", "model": "up", "choice_index": 1,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{"index": 0, "function": {"arguments": "{\"a\":\n1.5}"}}],
+                    "refusal": "no\nway",
+                },
+                "finish_reason": "stop",
+                "logprobs": {"content": [{"token": "\n", "logprob": -1e-7}]},
+            }))
+            .unwrap(),
+        );
+        async fn bytes(event: Event) -> bytes::Bytes {
+            let events = futures::stream::iter([Ok::<_, std::convert::Infallible>(event)]);
+            let body = axum::response::Sse::new(events).into_response().into_body();
+            axum::body::to_bytes(body, usize::MAX).await.unwrap()
+        }
+        for chunk in chunks {
+            let want = crate::render::render_chunk(7, chunk.clone(), "alias");
+            let want = bytes(Event::default().json_data(want).unwrap()).await;
+            let got = Encoder::default()
+                .chunk(Wire::OpenAi, 7, chunk, "alias")
+                .unwrap();
+            assert_eq!(bytes(got).await, want);
+            assert!(want.starts_with(b"data: {") && want.ends_with(b"}\n\n"));
+        }
+    }
+}

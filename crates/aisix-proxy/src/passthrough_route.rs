@@ -4591,7 +4591,11 @@ impl StreamRecord {
                     .any(|text| text.as_str().is_some_and(|text| !text.is_empty()));
             self.finish.finished_with(index, reason.unwrap_or_default());
         }
-        if let Some(reason) = event.pointer("/delta/stop_reason").and_then(|r| r.as_str()) {
+        if let Some(reason) = event
+            .get("delta")
+            .and_then(|d| d.get("stop_reason"))
+            .and_then(|r| r.as_str())
+        {
             self.finish.finished_with(0, reason);
         }
         // An error frame is no answer, whatever envelope it comes in.

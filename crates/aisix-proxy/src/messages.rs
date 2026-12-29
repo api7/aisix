@@ -3107,11 +3107,12 @@ fn build_anthropic_sse_stream(
                             crate::attribution::note_upstream_first_frame();
                     }
                     let comp = guard.comp();
-                    if !chunk.id.is_empty() {
+                    // Both are the same on every chunk of nearly all streams.
+                    if !chunk.id.is_empty() && chunk.id != comp.provider_request_id {
                         comp.provider_request_id =
                         crate::usage_attr::sanitize_provider_response_id(&chunk.id);
                     }
-                    if !chunk.model.is_empty() {
+                    if !chunk.model.is_empty() && chunk.model != comp.provider_model_version {
                         comp.provider_model_version = chunk.model.clone();
                     }
                     if let Some(tier) = &chunk.service_tier {
@@ -4646,7 +4647,11 @@ fn drain_anthropic_sse_frames_sealed(
                         late_failure: true,
                     };
                 }
-                if let Some(reason) = json.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                if let Some(reason) = json
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
                     finish.finished_with(0, reason);
                 }
                 update_anthropic_usage(acc, &json, attempt_started, first_token_seen);

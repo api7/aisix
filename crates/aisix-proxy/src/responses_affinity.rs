@@ -44,7 +44,10 @@
 //!
 //! Who can read one origin's context is its [`Boundary`].
 
+use std::sync::LazyLock;
+
 use base64::Engine as _;
+use memchr::memmem::Finder;
 use serde_json::Value;
 
 use crate::json_splice::PathSeg;
@@ -906,7 +909,14 @@ impl ResponseMark {
 
     /// Tag one SSE frame; `None` forwards it unchanged.
     pub(crate) fn apply_to_sse_frame(&self, frame: &[u8]) -> Option<Vec<u8>> {
-        if self.is_noop() {
+        // As in `restamp_sse_frame`: every value the tags go on is inside one
+        // of these two.
+        static KEYS: LazyLock<[Finder<'static>; 2]> =
+            LazyLock::new(|| ["\"response\"", "\"item\""].map(Finder::new));
+        if self.is_noop()
+            || !tracing::enabled!(tracing::Level::DEBUG)
+                && !crate::model_echo::may_have_key(frame, &KEYS.each_ref())
+        {
             return None;
         }
         crate::model_echo::splice_sse_frame(frame, |payload| self.apply_to_event_json(payload))
@@ -1268,6 +1278,12 @@ mod tests {
         let item = b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"CT\"}}\n\n";
         let out = mark.apply_to_sse_frame(item).unwrap();
         assert!(String::from_utf8(out).unwrap().contains("aisix_enc_v1:"));
+        for escaped in [
+            &b"data: {\"\\u0069tem\":{\"encrypted_content\":\"CT\"}}\n\n"[..],
+            b"data: {\"respons\\u0065\":{\"id\":\"resp_up\"}}\n\n",
+        ] {
+            assert!(mark.apply_to_sse_frame(escaped).is_some());
+        }
         let delta = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
         assert!(mark.apply_to_sse_frame(delta).is_none());
         let direct = ContextAffinity::default().response_mark("m-1", Some("pk-1"), false);

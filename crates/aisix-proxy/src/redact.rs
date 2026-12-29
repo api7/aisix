@@ -2099,11 +2099,11 @@ pub(crate) fn last_frame_end(raw: &[u8]) -> usize {
 pub(crate) fn frame_payload(frame_raw: &[u8]) -> Option<Cow<'_, str>> {
     let ranges = data_line_ranges(frame_raw);
     let (first, rest) = ranges.split_first()?;
-    let mut payload = String::from_utf8_lossy(&frame_raw[first.clone()]);
+    let mut payload = aisix_gateway::sse::utf8_lossy(&frame_raw[first.clone()]);
     for r in rest {
         let payload = payload.to_mut();
         payload.push('\n');
-        payload.push_str(&String::from_utf8_lossy(&frame_raw[r.clone()]));
+        payload.push_str(&aisix_gateway::sse::utf8_lossy(&frame_raw[r.clone()]));
     }
     Some(payload)
 }
