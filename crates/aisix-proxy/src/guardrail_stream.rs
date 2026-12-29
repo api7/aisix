@@ -35,6 +35,26 @@ pub(crate) fn synth_chat_response(model: &str, text: String) -> ChatResponse {
     }
 }
 
+/// The messages of a [`ChatResponse`] whose choices say `texts`, one each: the
+/// first, and those of the further choices. The kinds that read a response as
+/// one text join them again; `semantic` judges each.
+pub(crate) fn choice_messages(
+    texts: Vec<String>,
+) -> (ChatMessage, Vec<aisix_gateway::chat::ChatChoice>) {
+    let mut texts = texts.into_iter();
+    let first = ChatMessage::assistant(texts.next().unwrap_or_default());
+    let more = (1..)
+        .zip(texts)
+        .map(|(index, text)| aisix_gateway::chat::ChatChoice {
+            index,
+            message: ChatMessage::assistant(text),
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+        })
+        .collect();
+    (first, more)
+}
+
 /// End-of-stream output observation for a live-forward path. Reachable
 /// only when the output-hook chain's resolved streaming policy is
 /// `EndOfStreamCheck` — today that is exactly the monitor-only chains,

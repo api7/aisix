@@ -7327,15 +7327,14 @@ where
                     let rest = match window.as_mut() {
                         Some(w) => w.scan_rest(&tc_part, &synth).await,
                         None => {
-                            let content_part = content_buffer.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
-                            let final_text = if tc_part.is_empty() {
-                                content_part
-                            } else if content_part.is_empty() {
-                                tc_part.to_string()
-                            } else {
-                                format!("{content_part}\n{tc_part}")
-                            };
-                            Some(ctx.chain.check_output_non_segment_observed(&synth(final_text)).await)
+                            let none = ChoiceTexts::default();
+                            let whole = whole_scan_response(
+                                guard.comp(),
+                                content_buffer.as_ref().unwrap_or(&none),
+                                tool_calls_buf.as_ref().unwrap_or(&none),
+                                "",
+                            );
+                            Some(ctx.chain.check_output_non_segment_observed(&whole).await)
                         }
                     };
                     // The segment pass still reads text a member holds even
@@ -7426,25 +7425,13 @@ where
                 (content_buffer.as_ref(), output_guardrail.as_ref())
             {
                 // EndOfStreamCheck: scan content + tool-call text (#448 parity).
-                let tc_part = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
-                let scan_text = join_lines(&content.joined(), &tc_part);
-                let synthesized = aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
-                    id: guard.comp().provider_request_id.clone(),
-                    model: guard.comp().provider_model_version.clone(),
-                    message: aisix_gateway::ChatMessage::assistant(scan_text),
-                    finish_reason: aisix_gateway::FinishReason::Stop,
-                    usage: aisix_gateway::UsageStats::new(
-                        guard.comp().prompt_tokens,
-                        guard.comp().completion_tokens,
-                    ),
-                    service_tier: None,
-                };
+                let none = ChoiceTexts::default();
+                let calls = tool_calls_buf.as_ref().unwrap_or(&none);
+                let synthesized = whole_scan_response(guard.comp(), content, calls, "");
                 // Every kind that reads slots judges the ones the buffered
                 // branch's mask walker would rewrite, not the joined text
                 // above (#1027), so a monitor observes what `block` would do.
                 let segments = crate::redact::collect_segments(|g| {
-                    let none = ChoiceTexts::default();
-                    let calls = tool_calls_buf.as_ref().unwrap_or(&none);
                     ChoiceTexts::offer(content, calls, g);
                 });
                 let verdict = check_sent_output(
@@ -7555,6 +7542,27 @@ fn stream_scan_response(comp: &StreamCompletion) -> impl Fn(String) -> ChatRespo
         finish_reason: aisix_gateway::FinishReason::Stop,
         usage: usage.clone(),
         service_tier: None,
+    }
+}
+
+/// What the output guardrails read of a streamed response at its end: a
+/// message per choice, and `extra` with the first.
+fn whole_scan_response(
+    comp: &StreamCompletion,
+    content: &ChoiceTexts,
+    calls: &ChoiceTexts,
+    extra: &str,
+) -> ChatResponse {
+    let mut texts = ChoiceTexts::joined_by_choice(content, calls);
+    match texts.first_mut() {
+        Some(first) => *first = join_lines(first, extra),
+        None => texts.push(extra.to_owned()),
+    }
+    let (message, more_choices) = crate::guardrail_stream::choice_messages(texts);
+    ChatResponse {
+        message,
+        more_choices,
+        ..stream_scan_response(comp)(String::new())
     }
 }
 
@@ -7992,15 +8000,8 @@ where
             } else if hold_back {
                 // `buffer_full`: scan the whole response, then mask and
                 // release it.
-                let tc = join_lines(&tool_calls.joined(), &partial_args.text());
-                let text = content.joined();
-                let final_text = match (text.is_empty(), tc.is_empty()) {
-                    (_, true) => text,
-                    (true, false) => tc,
-                    (false, false) => format!("{text}\n{tc}"),
-                };
-                let synth = stream_scan_response(guard.comp());
-                let (verdict, hits) = ctx.chain.check_output_non_segment_observed(&synth(final_text)).await;
+                let whole = whole_scan_response(guard.comp(), &content, &tool_calls, &partial_args.text());
+                let (verdict, hits) = ctx.chain.check_output_non_segment_observed(&whole).await;
                 guard.comp().monitor_hits.extend(hits);
                 let mut seg_counts = crate::redact::RedactionCounts::new();
                 let mut seg_hits = Vec::new();
@@ -8059,18 +8060,14 @@ where
                 }
             } else {
                 // A chain that does not hold: one check of what went out.
-                let scan_text = join_lines(
-                    &join_lines(&content.joined(), &tool_calls.joined()),
-                    &partial_args.text(),
-                );
-                let synth = stream_scan_response(guard.comp());
+                let whole = whole_scan_response(guard.comp(), &content, &tool_calls, &partial_args.text());
                 let segments = crate::redact::collect_segments(|g| {
                     ChoiceTexts::offer(&content, &tool_calls, g);
                     partial_args.offer(g);
                 });
                 let verdict = check_sent_output(
                     ctx.chain.as_ref(),
-                    &synth(scan_text),
+                    &whole,
                     segments,
                     &mut guard.comp().monitor_hits,
                 )

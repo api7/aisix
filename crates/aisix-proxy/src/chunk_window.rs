@@ -74,7 +74,33 @@ impl ChoiceTexts {
     /// The text to scan once the response has ended: every call's
     /// arguments are complete, and those that do not parse are read as sent.
     pub(crate) fn joined(&self) -> String {
-        self.scan(false).0
+        self.scan(false, None).0
+    }
+
+    /// The same, a text per choice: its `content`, then its tool `calls`.
+    pub(crate) fn joined_by_choice(content: &Self, calls: &Self) -> Vec<String> {
+        let choices: std::collections::BTreeSet<u32> = [content, calls]
+            .into_iter()
+            .flat_map(Self::keys)
+            .map(|(choice, _)| *choice)
+            .collect();
+        choices
+            .into_iter()
+            .map(|choice| {
+                let mut lines = [content, calls]
+                    .map(|t| t.scan(false, Some(choice)).0)
+                    .to_vec();
+                lines.retain(|line| !line.is_empty());
+                lines.join("\n")
+            })
+            .collect()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &(u32, u64)> {
+        self.texts
+            .keys()
+            .chain(self.arguments.keys())
+            .chain(self.inputs.keys())
     }
 
     /// The text a window scan reads while the response streams, and the
@@ -82,7 +108,7 @@ impl ChoiceTexts {
     /// still streaming (they do not parse yet) adds nothing and is not
     /// covered, so the chunks carrying it stay held.
     pub(crate) fn window_scan(&self) -> (String, usize) {
-        self.scan(true)
+        self.scan(true, None)
     }
 
     /// The (choice, call) of each call whose arguments are still streaming.
@@ -94,12 +120,10 @@ impl ChoiceTexts {
             .collect()
     }
 
-    fn scan(&self, window: bool) -> (String, usize) {
+    fn scan(&self, window: bool, choice: Option<u32>) -> (String, usize) {
         let keys: std::collections::BTreeSet<&(u32, u64)> = self
-            .texts
             .keys()
-            .chain(self.arguments.keys())
-            .chain(self.inputs.keys())
+            .filter(|(of, _)| choice.is_none_or(|choice| choice == *of))
             .collect();
         let mut lines: Vec<std::borrow::Cow<'_, str>> = Vec::new();
         let mut covered = self.len();
@@ -778,6 +802,28 @@ mod tests {
             service_tier: None,
             accounting_usage: None,
         }
+    }
+
+    /// Deltas of the choices interleave; each choice's text is its own.
+    #[test]
+    fn each_choice_has_its_content_and_calls_in_one_text() {
+        let (mut content, mut calls) = (ChoiceTexts::default(), ChoiceTexts::default());
+        content.push(0, ChoiceTexts::CONTENT, "hel");
+        content.push(1, ChoiceTexts::CONTENT, "good");
+        content.push(0, ChoiceTexts::CONTENT, "lo");
+        content.push(1, ChoiceTexts::CONTENT, "bye");
+        let call = |name, args| ToolCallParts {
+            name,
+            args,
+            input: "",
+        };
+        calls.push_call(0, 2, call("look_up", ""));
+        calls.push_call(2, 2, call("send", ""));
+        calls.push_call(0, 2, call("", r#"{"q":"x"}"#));
+        let texts = ChoiceTexts::joined_by_choice(&content, &calls);
+        assert_eq!(texts.len(), 3);
+        assert!(texts[0].starts_with("hello\nlook_up\n"), "{texts:?}");
+        assert_eq!(texts[1..], ["goodbye", "send"]);
     }
 
     #[test]

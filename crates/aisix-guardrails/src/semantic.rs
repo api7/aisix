@@ -95,7 +95,7 @@ use std::time::{Duration, Instant};
 
 use aisix_core::best_similarity_by;
 use aisix_core::models::{GuardrailHookPoint, GuardrailScore, SemanticConfig};
-use aisix_gateway::{ChatFormat, ChatResponse, Role};
+use aisix_gateway::{ChatFormat, ChatMessage, ChatResponse, Role};
 use async_trait::async_trait;
 
 use crate::{
@@ -624,11 +624,14 @@ impl Guardrail for SemanticGuardrail {
         if !self.hook_enabled(GuardrailHookPoint::Output) {
             return GuardrailVerdict::Allow;
         }
-        let text = resp.guardrail_output_text();
-        if text.is_empty() {
-            return GuardrailVerdict::Allow;
-        }
-        self.screen(vec![text], self.cfg.output_fail_open, "output")
+        // Each choice is an answer of its own: joined, one would dilute what
+        // another is about.
+        let texts = resp
+            .messages()
+            .map(ChatMessage::guardrail_output_text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        self.screen(texts, self.cfg.output_fail_open, "output")
             .await
     }
 }
@@ -642,7 +645,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    use aisix_gateway::{ChatMessage, FinishReason, UsageStats};
+    use aisix_gateway::{FinishReason, UsageStats};
 
     use super::*;
 
@@ -1024,6 +1027,26 @@ mod tests {
         let v = g.check_input(&req(&[("user", "jailbreak")])).await;
         assert!(matches!(v, GuardrailVerdict::Allow), "{v:?}");
         assert!(g.runs_on_output());
+    }
+
+    #[tokio::test]
+    async fn each_choice_of_a_response_is_judged_on_its_own() {
+        let stub = Arc::new(StubEmbedder::default());
+        // An allow-list the first choice meets and the second does not.
+        let c = cfg(&[], &["refund policy questions"]);
+        let g = build_with(c, GuardrailHookPoint::Output, false, stub.clone());
+        let mut two = resp("your refund is on its way");
+        two.more_choices.push(aisix_gateway::chat::ChatChoice {
+            index: 1,
+            message: ChatMessage::assistant("the weather is fine"),
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+        });
+        assert!(g.check_output(&two).await.is_block());
+        assert_eq!(
+            stub.batches().last().unwrap(),
+            &["your refund is on its way", "the weather is fine"]
+        );
     }
 
     #[tokio::test]

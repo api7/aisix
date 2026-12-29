@@ -1817,23 +1817,31 @@ impl ChatResponse {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&message.content_str());
-            if let Some(refusal) = message.extra.get("refusal").and_then(Value::as_str) {
+            out.push_str(&message.guardrail_output_text());
+        }
+        out
+    }
+}
+
+impl ChatMessage {
+    /// One choice's part of [`ChatResponse::guardrail_output_text`].
+    pub fn guardrail_output_text(&self) -> String {
+        let mut out = self.content_str().into_owned();
+        if let Some(refusal) = self.extra.get("refusal").and_then(Value::as_str) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(refusal);
+        }
+        for key in ["tool_calls", "function_call"] {
+            if let Some(calls) = self.extra.get(key).filter(|v| !v.is_null()) {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(refusal);
-            }
-            for key in ["tool_calls", "function_call"] {
-                if let Some(calls) = message.extra.get(key).filter(|v| !v.is_null()) {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    // Serialize the whole tool-call payload so no function
-                    // name or argument can escape inspection regardless of
-                    // the provider-specific shape (tool-call ids left out).
-                    out.push_str(&crate::tool_calls::tool_calls_scan_text(calls));
-                }
+                // Serialize the whole tool-call payload so no function
+                // name or argument can escape inspection regardless of
+                // the provider-specific shape (tool-call ids left out).
+                out.push_str(&crate::tool_calls::tool_calls_scan_text(calls));
             }
         }
         out
