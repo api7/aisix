@@ -2124,11 +2124,19 @@ pub struct EmbeddingRequest {
     /// `[[1, 2], [3]]`), verbatim; `input` is then empty. Only an
     /// OpenAI-wire upstream takes it; any other refuses the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_input: Option<serde_json::Value>,
+    pub token_input: Option<TokenInput>,
     /// Every other field the caller sent (`user`, …), forwarded as is to
     /// an OpenAI-wire upstream.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Token ids to embed: one input, or several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TokenInput {
+    One(Vec<u64>),
+    Many(Vec<Vec<u64>>),
 }
 
 impl EmbeddingRequest {
