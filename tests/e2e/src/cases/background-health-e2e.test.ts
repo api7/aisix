@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -8,6 +10,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -187,6 +190,14 @@ describe("background health e2e", () => {
     expect(unhealthy.last_check_status).toBe(503);
     expect(unhealthy.status_reason).toBe("background_check_failed");
 
+    const warned = await waitForLogLine(
+      app,
+      (l) => l.includes("background check failed") && l.includes("bg-unhealthy"),
+      "the unhealthy model named in the log",
+    );
+    expect(warned).toContain("WARN");
+    expect(warned).toContain("503");
+
     expect(ignored.status).toBe("healthy");
     expect(ignored.last_check_status).toBe(429);
     expect(ignored.status_reason).toBe("ignored_transient_error");
@@ -321,3 +332,48 @@ describe("background health e2e", () => {
     await waitConfigPropagation(async () => (await status(dropped.id)) === "healthy");
   });
 });
+
+test("shutdown does not wait for a background check that is not answered", async (ctx) => {
+  const etcd = new EtcdClient();
+  if (!(await etcd.ping())) return ctx.skip();
+  let probed!: () => void;
+  const arrived = new Promise<void>((resolve) => (probed = resolve));
+  const silent = createServer((req) => {
+    req.resume();
+    probed();
+  });
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  const app = await spawnApp({ admin: false });
+  try {
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "bg-silent-pk",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${(silent.address() as AddressInfo).port}/v1`,
+    });
+    await seed.createModel({
+      display_name: "bg-silent",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+      background_model_check: {
+        enabled: true,
+        interval_seconds: 5,
+        timeout_seconds: 60,
+        prompt: "Respond with OK",
+        max_tokens: 8,
+        ignore_statuses: [],
+        stale_after_seconds: 90,
+      },
+    });
+    await arrived;
+    const exited = app.waitForExit(15_000);
+    app.signal("SIGTERM");
+    await exited;
+    expect(app.exitCode()).toBe(0);
+  } finally {
+    await app.exit();
+    silent.closeAllConnections();
+    await new Promise<void>((resolve) => silent.close(() => resolve()));
+  }
+}, 60_000);

@@ -1146,6 +1146,14 @@ describe("cooldown observability — the state gauge follows a target back into 
       )
       .toBe("healthy");
 
+    // The gauge follows on its own, with no request to the target.
+    await expect
+      .poll(() => scrapeDeploymentState(app!.metricsUrl, "cd-recover-flaky-model"), {
+        timeout: 15_000,
+        interval: 500,
+      })
+      .toBe(0);
+
     // The target is back in rotation and serving. The gauge must agree.
     const recovered = await client.chat.completions.create({
       model: "cd-recover-router",

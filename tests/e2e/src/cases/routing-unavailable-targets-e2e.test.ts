@@ -17,9 +17,13 @@ import {
 // Which targets of a model group a request may reach when some of them
 // cannot serve: a target that is cooling down takes no `max_fallbacks` slot,
 // one that is not configured leaves the others serving, and a group with
-// nothing left answers for itself.
+// nothing left answers for itself. A semantic router treats its targets alike.
 
 const CALLER = "sk-routing-unavailable-targets";
+const THRIFTY = "sk-routing-unavailable-targets-two-a-minute";
+// Targets no request can be served by: absent, on an absent key, or of a kind
+// a router does not dispatch to.
+const UNSERVABLE = ["ghost", "keyless", "embedder", "router"];
 const STRATEGIES = ["failover", "round_robin", "least_latency", "least_busy", "least_cost"];
 
 /**
@@ -146,10 +150,26 @@ describe("model group targets that cannot serve", () => {
     await group("one-keyless", ["keyless"]);
     await group("two-keyless", ["keyless", "keyless-too"]);
 
-    await seed.createApiKey({
-      key_hash: createHash("sha256").update(CALLER).digest("hex"), allowed_models: ["*"],
-    });
-    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    const router = (name: string, target: string, fallback: string) =>
+      seed.createModel({
+        display_name: name,
+        semantic: {
+          embedding_model: "embedder", default: fallback, match: { threshold: 0.5 },
+          routes: [{ name: "only", target, examples: ["hi"] }],
+        },
+      });
+    for (const target of UNSERVABLE) await router(`router-to-${target}`, target, "good");
+    await router("router-to-nothing", "ghost", "keyless");
+    await direct("minute-limited", { rate_limit: { rpm: 1 } });
+    await direct("day-limited", { rate_limit: { rpd: 1 } });
+    await group("limited", ["minute-limited", "day-limited"]);
+
+    for (const [key, extra] of [[CALLER, {}], [THRIFTY, { rate_limit: { rpm: 2 } }]] as const) {
+      await seed.createApiKey({
+        key_hash: createHash("sha256").update(key).digest("hex"), allowed_models: ["*"], ...extra,
+      });
+    }
+    const proxy = new ProxyClient(app.proxyUrl, THRIFTY);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   }, 60_000);
 
@@ -158,11 +178,11 @@ describe("model group targets that cannot serve", () => {
     await upstream?.close();
   });
 
-  async function post(model: string, endpoint = "chat", extra: Record<string, unknown> = {}) {
+  async function post(model: string, endpoint = "chat", extra: Record<string, unknown> = {}, key = CALLER) {
     const [path, body] = ENDPOINTS[endpoint]!;
     const res = await fetch(`${app!.proxyUrl}${path}`, {
       method: "POST",
-      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
       body: JSON.stringify({ model, ...body, ...extra }),
     });
     return { status: res.status, text: await res.text(), retryAfter: res.headers.get("retry-after") };
@@ -260,6 +280,52 @@ describe("model group targets that cannot serve", () => {
       }
     },
   );
+
+  const DECIDED = ["chat", "messages", "responses"];
+
+  test.for(UNSERVABLE)("a semantic route whose target cannot be dispatched to is served by the default: %s", async (target, ctx) => {
+    if (!app) return ctx.skip();
+    for (const endpoint of DECIDED) {
+      const { status, text } = await post(`router-to-${target}`, endpoint);
+      expect(status, `${endpoint}: ${text}`).toBe(200);
+    }
+    const names = (l: string) =>
+      l.includes("semantic target excluded before dispatch") && l.includes(`router-to-${target}`);
+    expect(await waitForLogLine(app, names, `${target} named in the log`)).toContain("WARN");
+    expect(completeLines(app).filter(names)).toHaveLength(1);
+  });
+
+  test("a semantic router with no target it can dispatch to answers a configuration error", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const endpoint of DECIDED) {
+      const { status, text } = await post("router-to-nothing", endpoint);
+      expect(status, `${endpoint}: ${text}`).toBe(500);
+      expect(text).not.toContain("ghost");
+      expect(text).not.toContain("keyless");
+    }
+  });
+
+  test("targets that are all over their limits answer with the wait that ends first", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (let i = 0; i < 2; i++) expect((await post("limited")).status).toBe(200);
+    for (const endpoint of ["chat", "messages", "responses", "embeddings"]) {
+      for (const extra of endpoint === "chat" ? [{}, { stream: true }] : [{}]) {
+        const { status, text, retryAfter } = await post("limited", endpoint, extra);
+        expect(status, `${endpoint}: ${text}`).toBe(429);
+        expect(Number(retryAfter), endpoint).toBeGreaterThan(0);
+        expect(Number(retryAfter), endpoint).toBeLessThanOrEqual(60);
+      }
+    }
+  });
+
+  test("a request turned away for its group's configuration leaves the key's limit alone", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const endpoint of ["chat", "messages", "responses", "embeddings"]) {
+      const { status, text } = await post("ghosts", endpoint, {}, THRIFTY);
+      expect(status, `${endpoint}: ${text}`).toBe(500);
+    }
+    expect((await post("good", "chat", {}, THRIFTY)).status).toBe(200);
+  });
 
   test("a model addressed directly still names the key it lacks", async (ctx) => {
     if (!app) return ctx.skip();
