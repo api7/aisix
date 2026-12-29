@@ -694,7 +694,7 @@ async fn scan_input_blob(
         *applied = chain.applied().to_vec();
     }
     let chat = aisix_gateway::ChatFormat::new(
-        target.display_name(),
+        target.requested.as_str(),
         vec![aisix_gateway::ChatMessage::user(job_body_text(blob))],
     );
     let (verdict, hits) =
@@ -778,7 +778,7 @@ async fn scan_output_blob(
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
-        model: target.display_name().to_string(),
+        model: target.requested.clone(),
         message: aisix_gateway::ChatMessage::assistant(job_body_text(blob)),
         finish_reason: aisix_gateway::FinishReason::Stop,
         usage: aisix_gateway::UsageStats::default(),

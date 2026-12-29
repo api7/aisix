@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -56,6 +57,7 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
   let upstream: OpenAiUpstream | undefined;
   let realtime: WebSocketServer | undefined;
   let etcdReachable = false;
+  let callerId = "";
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -141,7 +143,7 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
 
     // Seeded last: this key authenticating implies everything above it is
     // in the gateway's snapshot.
-    await seed.createApiKey({
+    const caller = await seed.createApiKey({
       key_hash: HASH,
       allowed_models: [
         BLOCKED,
@@ -153,6 +155,7 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
         "csm-wild/*",
       ],
     });
+    callerId = caller.id;
   });
 
   afterAll(async () => {
@@ -247,6 +250,25 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
     };
     expect(await firstReply(WILD_ALLOWED)).toEqual({ type: "session.updated" });
     expect(await firstReply(WILD_BLOCKED)).toMatchObject({ type: "error", error: { code: "content_filtered" } });
+  });
+
+  test("batches: a script branching on ctx.model sees the name the input file was uploaded under", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    await waitForPolicy();
+    const create = async (model: string) => {
+      const res = await post("/v1/batches", {
+        input_file_id: signedJobId("file-1", model, callerId),
+        endpoint: "/v1/chat/completions",
+        completion_window: "24h",
+      });
+      return { status: res.status, body: await res.text() };
+    };
+    const blocked = await create(WILD_BLOCKED);
+    expect(blocked.status, blocked.body).toBe(422);
+    // Past the script: the mock behind these names speaks WebSocket only.
+    const allowed = await create(WILD_ALLOWED);
+    expect(allowed.body).not.toContain("content_filter");
+    expect(allowed.status, allowed.body).not.toBe(422);
   });
 
   test("count_tokens: a script branching on ctx.model blocks only the addressed model", async (ctx) => {
