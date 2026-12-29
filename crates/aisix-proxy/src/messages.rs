@@ -176,7 +176,15 @@ pub async fn messages(
             crate::redact::merge_counts(&mut redaction_counts, output_redactions);
             monitor_hits.extend(output_monitor_hits);
             let elapsed = started.elapsed();
-            let status = response.status().as_u16();
+            let refusal = response.as_ref().err();
+            let status = refusal.map_or(200, |err| err.status().as_u16());
+            let guardrail_blocked = refusal.is_some_and(ProxyError::is_guardrail_block);
+            if let Some(err) = refusal {
+                crate::usage_attr::note_failure_request(&snapshot, || {
+                    serde_json::to_string(&body).unwrap_or_default()
+                });
+                crate::usage_attr::note_client_error_body(&snapshot, || err.anthropic_body());
+            }
             // ONE ProviderKey lookup for both the metric emit and the
             // winner's usage event below (#941).
             let target_id = routing
@@ -231,7 +239,7 @@ pub async fn messages(
                     &request_id,
                     Some(metrics.provider_request_id.as_str()),
                     &routing,
-                    None,
+                    refusal,
                 );
                 crate::request_metrics::record(
                     &state,
@@ -239,7 +247,10 @@ pub async fn messages(
                     crate::request_metrics::Caller::new(&auth),
                     request_upstream,
                     status,
-                    crate::attempt::answered_error_source(false, &routing),
+                    refusal.map_or_else(
+                        || crate::attempt::answered_error_source(false, &routing),
+                        crate::attempt::error_source,
+                    ),
                     elapsed,
                 );
             }
@@ -309,9 +320,7 @@ pub async fn messages(
                     metrics,
                     &client,
                     attempt,
-                    // The winner served the caller — nothing refused it.
-                    /* guardrail_blocked */
-                    false,
+                    guardrail_blocked,
                     applied_guardrails.clone(),
                     redaction_counts.clone(),
                     monitor_hits.clone(),
@@ -321,7 +330,7 @@ pub async fn messages(
                     &audit,
                 );
             }
-            response
+            response.unwrap_or_else(ProxyError::into_anthropic_response)
         }
         Err(MessagesDispatchError { err, routing }) => {
             let status = err.status().as_u16();
@@ -911,6 +920,9 @@ async fn dispatch(
                     let latency_ms = ms_since(attempt_started);
                     // Feed the least_latency EWMA for this target.
                     state.runtime_status.record_latency(&target.id, latency_ms);
+                    let refusal = outcome.response.as_ref().err();
+                    let (error_class, error_message) =
+                        refusal.map(attempt_error_from_proxy).unwrap_or_default();
                     routing.record(
                         state,
                         AttemptRecord {
@@ -919,10 +931,10 @@ async fn dispatch(
                             target_model,
                             target_model_id: target.id.clone(),
                             provider_key_id: outcome.provider_key_id.clone(),
-                            status: 200,
+                            status: refusal.map_or(200, |err| err.status().as_u16()),
                             success: true,
-                            error_class: String::new(),
-                            error_message: String::new(),
+                            error_class,
+                            error_message,
                             latency_ms,
                             dispatched: true,
                         },
@@ -941,9 +953,11 @@ async fn dispatch(
                         )
                         .await;
                     }
-                    if state.expose_debug_headers {
+                    if let (true, Ok(response)) =
+                        (state.expose_debug_headers, &mut outcome.response)
+                    {
                         crate::dispatch_plan::insert_debug_headers(
-                            outcome.response.headers_mut(),
+                            response.headers_mut(),
                             request_id,
                             is_routing_request.then_some(target.model.display_name.as_str()),
                             plan.semantic_route.as_deref(),
@@ -1787,7 +1801,7 @@ async fn anthropic_passthrough_dispatch(
         // `metrics` here is unused on this path (the stream computes
         // the real counts at end-of-stream).
         Ok(DispatchOutcome {
-            response,
+            response: Ok(response),
             provider_label,
             upstream_protocol: wire_protocol,
             provider_key_id: pk_id.to_string(),
@@ -1921,11 +1935,23 @@ async fn anthropic_passthrough_dispatch(
                         reason = %reason,
                         "guardrail blocked /v1/messages passthrough response",
                     );
-                    return Err(crate::error::guardrail_block_error(
-                        "response",
-                        guardrail_name.as_deref(),
-                        unavailable.as_deref(),
-                    ));
+                    return Ok(DispatchOutcome {
+                        response: Err(crate::error::guardrail_block_error(
+                            "response",
+                            guardrail_name.as_deref(),
+                            unavailable.as_deref(),
+                        )),
+                        provider_label,
+                        upstream_protocol: wire_protocol,
+                        provider_key_id: pk_id.to_string(),
+                        upstream_model,
+                        metrics,
+                        usage_handled_by_stream: false,
+                        routing: RoutingTelemetry::default(),
+                        captured_content: None,
+                        output_redactions: crate::redact::RedactionCounts::new(),
+                        output_monitor_hits,
+                    });
                 }
             }
         }
@@ -1979,7 +2005,7 @@ async fn anthropic_passthrough_dispatch(
 
         crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Messages, &mut json_body);
         Ok(DispatchOutcome {
-            response: Json(json_body).into_response(),
+            response: Ok(Json(json_body).into_response()),
             provider_label,
             upstream_protocol: wire_protocol,
             provider_key_id: pk_id.to_string(),
@@ -2767,7 +2793,7 @@ async fn cross_provider_dispatch(
                 .insert(HeaderName::from_static("x-aisix-request-id"), hv);
         }
         return Ok(DispatchOutcome {
-            response,
+            response: Ok(response),
             provider_label,
             upstream_protocol: bridge.wire_protocol(),
             provider_key_id: provider_key_id.to_string(),
@@ -2890,11 +2916,23 @@ async fn cross_provider_dispatch(
                 reason = %reason,
                 "guardrail blocked /v1/messages response",
             );
-            return Err(crate::error::guardrail_block_error(
-                "response",
-                guardrail_name.as_deref(),
-                unavailable.as_deref(),
-            ));
+            return Ok(DispatchOutcome {
+                response: Err(crate::error::guardrail_block_error(
+                    "response",
+                    guardrail_name.as_deref(),
+                    unavailable.as_deref(),
+                )),
+                provider_label,
+                upstream_protocol: bridge.wire_protocol(),
+                provider_key_id: provider_key_id.to_string(),
+                upstream_model,
+                metrics,
+                usage_handled_by_stream: false,
+                routing: RoutingTelemetry::default(),
+                captured_content: None,
+                output_redactions: crate::redact::RedactionCounts::new(),
+                output_monitor_hits,
+            });
         }
     }
 
@@ -2909,8 +2947,25 @@ async fn cross_provider_dispatch(
     // `DispatchOutcome`, never to the CP sink.
     let envelope =
         messages_turn_envelope(&resp.message, &state_provider_key, envelope_key.as_ref());
-    let mut json = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref())
-        .map_err(ProxyError::Bridge)?;
+    let rendered = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref());
+    let mut json = match rendered {
+        Ok(json) => json,
+        Err(err) => {
+            return Ok(DispatchOutcome {
+                response: Err(ProxyError::Bridge(err)),
+                provider_label,
+                upstream_protocol: bridge.wire_protocol(),
+                provider_key_id: provider_key_id.to_string(),
+                upstream_model,
+                metrics,
+                usage_handled_by_stream: false,
+                routing: RoutingTelemetry::default(),
+                captured_content: None,
+                output_redactions,
+                output_monitor_hits,
+            });
+        }
+    };
     if resp.id.is_empty() {
         json["id"] = format!("msg_{}", Uuid::new_v4().simple()).into();
     }
@@ -2935,7 +2990,7 @@ async fn cross_provider_dispatch(
     });
     crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Messages, &mut json);
     Ok(DispatchOutcome {
-        response: Json(json).into_response(),
+        response: Ok(Json(json).into_response()),
         provider_label,
         upstream_protocol: bridge.wire_protocol(),
         provider_key_id: provider_key_id.to_string(),
@@ -3780,7 +3835,10 @@ impl<F: FnOnce(AnthropicStreamCompletion)> Drop for CompleteAnthropicStreamOnDro
 /// metadata for the outer wrapper to emit a UsageEvent with the
 /// proper token counts and provider-detail fields.
 struct DispatchOutcome {
-    response: Response,
+    /// `Err` when the upstream answered and the gateway then refused to pass
+    /// the answer on (an output guardrail's block, tool arguments that are
+    /// not JSON). The tokens are spent, so the request still reports them.
+    response: Result<Response, ProxyError>,
     provider_label: String,
     /// The wire the winning attempt actually spoke, which is not always
     /// the one the Provider Key defaults to: a key whose adapter is
