@@ -1261,22 +1261,17 @@ fn custom_tool_input(arguments: &str, truncated: bool) -> String {
 /// The freeform input so far inside a wrapper object cut short in its string
 /// or right after it.
 pub(crate) fn cut_custom_tool_input(arguments: &str) -> Option<String> {
-    wrapped_custom_tool_input(&format!("{arguments}}}")).or_else(|| {
-        // A cut inside an escape sequence leaves up to eleven characters
-        // (`\ud83d\ude0`) that say nothing yet.
-        (0..12)
-            .filter_map(|cut| arguments.split_at_checked(arguments.len().checked_sub(cut)?))
-            .filter(|(_, rest)| rest.is_empty() || rest.starts_with('\\'))
-            .find_map(|(whole, _)| wrapped_custom_tool_input(&format!("{whole}\"}}")))
-    })
+    wrapper_input(&aisix_gateway::tool_calls::cut_arguments(arguments)?)
 }
 
 /// The freeform input inside `arguments`, when they are the wrapper object.
 pub(crate) fn wrapped_custom_tool_input(arguments: &str) -> Option<String> {
-    serde_json::from_str::<Value>(arguments)
-        .ok()
-        .as_ref()
-        .and_then(Value::as_object)
+    wrapper_input(&serde_json::from_str(arguments).ok()?)
+}
+
+fn wrapper_input(arguments: &Value) -> Option<String> {
+    arguments
+        .as_object()
         // Exactly the one member the wrapper has. A model that answered
         // with its freeform payload verbatim may itself have produced a
         // JSON object carrying a `content` field beside others — reading

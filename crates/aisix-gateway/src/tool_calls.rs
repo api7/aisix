@@ -1333,7 +1333,10 @@ fn push_content_text(value: &Value, top: bool, out: &mut String) {
                     continue;
                 }
                 match v {
-                    Value::String(s) if k == "arguments" => push_line(out, &arguments_scan_text(s)),
+                    Value::String(s) if k == "arguments" => {
+                        push_line(out, &arguments_scan_text(s));
+                        push_line(out, &cut_arguments_scan_text(s));
+                    }
                     Value::Object(_) | Value::Array(_) if k == "input" || k == "arguments" => {
                         push_arguments_value(v, out)
                     }
@@ -1362,6 +1365,32 @@ pub fn arguments_scan_text(raw: &str) -> Cow<'_, str> {
     }
 }
 
+/// What escapes hide from [`arguments_scan_text`] in arguments cut short: a
+/// custom tool's freeform input reaches the caller decoded even then. Empty
+/// for arguments that are whole, or that have no escape.
+pub fn cut_arguments_scan_text(raw: &str) -> String {
+    if !raw.contains('\\') || serde_json::from_str::<serde::de::IgnoredAny>(raw).is_ok() {
+        return String::new();
+    }
+    cut_arguments(raw)
+        .map(|v| arguments_value_scan_text(&v))
+        .unwrap_or_default()
+}
+
+/// The object `raw` opens, when it was cut short in or right after one of
+/// the object's own strings.
+pub fn cut_arguments(raw: &str) -> Option<Value> {
+    let parse = |text: String| serde_json::from_str::<Value>(&text).ok();
+    parse(format!("{raw}}}")).or_else(|| {
+        // A cut inside an escape sequence leaves up to eleven characters
+        // (`\ud83d\ude0`) that say nothing yet.
+        (0..12)
+            .filter_map(|cut| raw.split_at_checked(raw.len().checked_sub(cut)?))
+            .filter(|(_, rest)| rest.is_empty() || rest.starts_with('\\'))
+            .find_map(|(whole, _)| parse(format!("{whole}\"}}")))
+    })
+}
+
 /// [`arguments_scan_text`] of arguments already parsed.
 pub fn arguments_value_scan_text(value: &Value) -> String {
     let mut out = String::new();
@@ -1387,6 +1416,19 @@ fn push_arguments_value(value: &Value, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_cut_short_are_also_read_with_their_escapes_decoded() {
+        for (raw, text) in [
+            (r#"{"content":"\u0061b\n\u00"#, "content\nab\n"),
+            (r#"{"a":1,"b":"\u0061""#, "a\n1\nb\na"),
+            (r#"{"b":"\u0061"}"#, ""),
+            (r#"{"b":"plain"#, ""),
+            (r"no \u0061 object", ""),
+        ] {
+            assert_eq!(cut_arguments_scan_text(raw), text, "{raw}");
+        }
+    }
 
     fn declared(body: &Value) -> Vec<Value> {
         responses_declared_tools(body.get("tools"), body.get("input"))

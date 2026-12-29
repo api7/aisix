@@ -7,7 +7,9 @@ import {
   ProxyClient,
   SeedClient,
   spawnApp,
+  startOpenAiUpstream,
   waitConfigPropagation,
+  type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
 
@@ -31,6 +33,8 @@ const PATCH = 'line one\n"quoted" two';
 /** The wrapper around a custom tool's input, cut inside an escape. */
 const CUT_ARGS = `${JSON.stringify({ content: PATCH }).slice(0, -2)}\\u00`;
 
+const MODERATED = ["window", "buffer_full"] as const;
+
 const ANSWERS: Record<string, Answer> = {
   refusal: { message: { content: null, refusal: REFUSAL }, finish: "stop" },
   text: { message: { content: "Hello" }, finish: "length" },
@@ -46,6 +50,7 @@ const ANSWERS: Record<string, Answer> = {
 describe("a chat answer rendered on /v1/responses", () => {
   let app: SpawnedApp | undefined;
   let upstream: Server | undefined;
+  let moderation: OpenAiUpstream | undefined;
   let connections = 0;
   const sent: Json[] = [];
   /** Answers with the tool the request offered last, for the name round trip. */
@@ -120,6 +125,17 @@ describe("a chat answer rendered on /v1/responses", () => {
         guardrail_id: guard.id, scope_type: "model", scope_id: id, priority: 1,
       });
     }
+    moderation = await startOpenAiUpstream({ nonStreamBody: { results: [{ flagged: false, categories: {}, category_scores: {} }] } });
+    for (const mode of MODERATED) {
+      const model = await seed.createModel({
+        display_name: `custom-${mode}`, provider: "openai", model_name: "custom", provider_key_id: pk.id,
+      });
+      const guard = await seed.createGuardrail(
+        { name: `ap-${mode}`, enabled: true, hook_point: "output", kind: "openai_moderation", api_key: "sk-mod", endpoint: moderation.baseUrl, stream_processing_mode: mode },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(guard.id, model.id);
+    }
     await seed.createApiKey({
       key_hash: createHash("sha256").update(CALLER).digest("hex"),
       allowed_models: ["*"],
@@ -130,6 +146,7 @@ describe("a chat answer rendered on /v1/responses", () => {
 
   afterAll(async () => {
     await app?.exit();
+    await moderation?.close();
     upstream?.closeAllConnections();
     await new Promise<void>((resolve) => (upstream ? upstream.close(() => resolve()) : resolve()));
   });
@@ -206,6 +223,17 @@ describe("a chat answer rendered on /v1/responses", () => {
       expect(custom.final).toEqual([["custom_tool_call", "incomplete"]]);
       expect(custom.output[0].input).toBe(PATCH);
       expect((await statuses("whole")).final).toEqual([["message", "completed"]]);
+    });
+
+    test(`a cut custom tool input is judged as the caller reads it, stream ${stream}`, async (ctx) => {
+      if (!app) return ctx.skip();
+      for (const mode of MODERATED) {
+        const before = moderation!.receivedRequests.length;
+        const { response } = await respond(`custom-${mode}`, stream, TOOLS);
+        expect(response.output[0].input).toBe(PATCH);
+        const judged = moderation!.receivedRequests.slice(before).map((r) => JSON.stringify((JSON.parse(r.body) as Json).input));
+        expect(judged.join("\n"), mode).toContain(JSON.stringify(PATCH).slice(1, -1));
+      }
     });
 
     test(`a vendor's own finish reason, stream ${stream}`, async (ctx) => {

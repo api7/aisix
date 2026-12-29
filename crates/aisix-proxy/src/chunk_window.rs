@@ -142,10 +142,13 @@ impl ChoiceTexts {
                     covered -= args.raw().len();
                     continue;
                 }
+                let cut = aisix_gateway::tool_calls::cut_arguments_scan_text(args.raw());
                 let args = aisix_gateway::tool_calls::arguments_scan_text(args.raw());
-                if !args.is_empty() {
-                    lines.push(args);
-                }
+                lines.extend(
+                    [args, cut.into()]
+                        .into_iter()
+                        .filter(|text| !text.is_empty()),
+                );
             }
         }
         (lines.join("\n"), covered)
