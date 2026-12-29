@@ -81,7 +81,7 @@ fn best_wildcard_row(
     snapshot: &AisixSnapshot,
     requested: &str,
 ) -> Option<(Arc<ResourceEntry<Model>>, String)> {
-    let mut best: Option<((usize, usize), Arc<ResourceEntry<Model>>, String)> = None;
+    let mut best = None::<(_, Arc<ResourceEntry<Model>>, String)>;
     for entry in snapshot.models.entries() {
         let model = &entry.value;
         if !model.display_name.contains('*') {
