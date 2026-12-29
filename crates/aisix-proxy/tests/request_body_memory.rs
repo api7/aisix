@@ -419,6 +419,20 @@ fn blobs(count: usize, bytes: usize) -> impl Iterator<Item = String> {
     (0..count).map(move |i| base64_blob(bytes, i))
 }
 
+fn completions_body((count, bytes): (usize, usize)) -> String {
+    fill(
+        serde_json::json!({"model": "vision", "prompt": vec![SLOT; count]}),
+        blobs(count, bytes),
+    )
+}
+
+fn image_generation_body((count, bytes): (usize, usize)) -> String {
+    fill(
+        serde_json::json!({"model": "vision", "prompt": "x", "reference_images": vec![SLOT; count]}),
+        blobs(count, bytes),
+    )
+}
+
 /// Builds a request body of `(blocks, bytes per block)`.
 type BodyFn = fn((usize, usize)) -> String;
 
@@ -881,6 +895,24 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             peak: Some(2.0 + MARGIN),
             capture_content: false,
             ..Family::new("rerank (no content capture)", "/v1/rerank", rerank_body)
+        },
+        Family {
+            peak: Some(2.0 + MARGIN),
+            capture_content: false,
+            ..Family::new(
+                "completions (no content capture)",
+                "/v1/completions",
+                completions_body,
+            )
+        },
+        Family {
+            peak: Some(2.0 + MARGIN),
+            capture_content: false,
+            ..Family::new(
+                "image generation (no content capture)",
+                "/v1/images/generations",
+                image_generation_body,
+            )
         },
         // One large string is written whole, so the next write doubles the
         // buffer: both this test's request string and the wire buffer reach

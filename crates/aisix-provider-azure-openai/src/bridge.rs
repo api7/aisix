@@ -31,7 +31,6 @@ use reqwest::{header, Client, StatusCode};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-use aisix_provider_openai::close_strict_response_format_schema;
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
     apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
@@ -42,6 +41,7 @@ use aisix_provider_openai::wire::{
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
     OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
+use aisix_provider_openai::{close_strict_response_format_schema, request_bytes, WithModel};
 
 use crate::aad_token_mint::TokenMinter;
 use crate::endpoint::{
@@ -922,25 +922,17 @@ impl Bridge for AzureOpenAiBridge {
                 .or_insert_with(|| "search_document".into());
             (
                 cohere_endpoint_url(&ctx.provider_key_id, key, CohereOperation::Embed)?,
-                body,
+                aisix_gateway::json_body(&body)
+                    .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?,
                 Some(encoding),
             )
         } else {
             (
                 self.resolve_url(ctx, deployment, AzureOperation::Embeddings)?,
-                prepare_outbound_body(
-                    &embed_request_body(req, deployment),
-                    false,
-                    false,
-                    key.request.as_ref(),
-                    key.response.as_ref(),
-                )?
-                .0,
+                request_bytes(&embed_request_body(req, deployment), key)?,
                 None,
             )
         };
-        let body = aisix_gateway::json_body(&body)
-            .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         let client = self.client_for(ctx);
         let started = Instant::now();
         with_deadline(ctx.deadline, started, async move {
@@ -992,23 +984,8 @@ impl Bridge for AzureOpenAiBridge {
         let op = AzureOperation::ImageGenerations;
         let url = self.resolve_url(ctx, deployment, op)?;
         let (auth, token_wait) = self.resolve_auth(ctx).await?;
-        let mut outbound = body.clone();
-        if let Some(obj) = outbound.as_object_mut() {
-            if op.sends_body_model(&ctx.provider_key) {
-                obj.insert("model".to_string(), Value::String(deployment.to_string()));
-            } else {
-                obj.shift_remove("model");
-            }
-        }
-        let (outbound, _) = prepare_outbound_body(
-            &outbound,
-            false,
-            false,
-            ctx.provider_key.request.as_ref(),
-            ctx.provider_key.response.as_ref(),
-        )?;
-        let outbound = aisix_gateway::json_body(&outbound)
-            .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+        let model = op.sends_body_model(&ctx.provider_key).then_some(deployment);
+        let outbound = request_bytes(&WithModel { body, model }, &ctx.provider_key)?;
         let headers = build_request_headers(&auth, &ctx.request_id, false, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
         let started = Instant::now() - token_wait;
