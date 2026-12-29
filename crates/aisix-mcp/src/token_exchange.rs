@@ -22,7 +22,7 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::Deserialize;
 
 use crate::error::{McpError, TokenExchangeError, TokenExchangeFailure};
-use crate::token_cache::{token_lifetime, TokenCache};
+use crate::token_cache::{expires_in_secs, token_lifetime, TokenCache};
 
 /// RFC 7523 JWT bearer grant, which Microsoft Entra ID's On-Behalf-Of flow
 /// is built on.
@@ -359,16 +359,6 @@ async fn exchange(
     }
     let lifetime = token_lifetime(token.expires_in.as_ref().and_then(expires_in_secs));
     Ok((access_token, lifetime))
-}
-
-/// `expires_in` as seconds. Entra ID returns it as a number; some
-/// endpoints send a numeric string.
-fn expires_in_secs(value: &serde_json::Value) -> Option<u64> {
-    match value {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
 }
 
 /// Shared handle used by the bridges: the config plus the caller's subject.

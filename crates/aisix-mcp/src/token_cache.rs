@@ -33,6 +33,16 @@ pub(crate) fn token_lifetime(expires_in: Option<u64>) -> Duration {
         .min(MAX_TOKEN_LIFETIME)
 }
 
+/// `expires_in` as seconds. Entra ID returns it as a number; some
+/// endpoints send a numeric string.
+pub(crate) fn expires_in_secs(value: &serde_json::Value) -> Option<u64> {
+    match value {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// One cached upstream access token. Never printed: the struct deliberately
 /// has no `Debug` impl.
 struct CachedToken {
