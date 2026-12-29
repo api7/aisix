@@ -130,15 +130,16 @@ fn declared_messages_base(ctx: &BridgeContext) -> &str {
 /// The Anthropic Messages body a chat request becomes for a token count: the
 /// conversion the chat call to the same upstream takes. `platform` names a
 /// platform serving Claude (as in [`MediaUrls::Refused`]); `None` is an
-/// Anthropic-wire upstream.
+/// Anthropic-wire upstream. Also returns `ctx` with the time the media
+/// downloads took charged to its deadline.
 ///
 /// The caller applies the provider key's body overrides, then
 /// [`retain_counted_fields`].
-pub async fn count_tokens_body(
+pub async fn count_tokens_body<'c>(
     req: std::borrow::Cow<'_, ChatFormat>,
-    ctx: &BridgeContext,
+    ctx: &'c BridgeContext,
     platform: Option<&'static str>,
-) -> Result<serde_json::Value, BridgeError> {
+) -> Result<(serde_json::Value, std::borrow::Cow<'c, BridgeContext>), BridgeError> {
     let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
     let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
     let upstream = upstream_model(ctx)?;
@@ -150,9 +151,17 @@ pub async fn count_tokens_body(
         ),
         None => {
             let url = messages_url(ctx)?;
+            let anthropic = is_anthropic_api(&url);
             (
-                MediaUrls::Accepted,
-                is_anthropic_api(&url),
+                // Anthropic's count refuses the URL sources its Messages API
+                // reads.
+                // <https://platform.claude.com/docs/en/build-with-claude/token-counting>
+                if anthropic {
+                    MediaUrls::Refused("Anthropic token counting")
+                } else {
+                    MediaUrls::Accepted
+                },
+                anthropic,
                 keeps_mid_system(&url, &ctx.model),
             )
         }
@@ -165,8 +174,9 @@ pub async fn count_tokens_body(
         split_system_with(&req, reads_claude_state, mid_system, urls, &fetched)
             .map_err(|e| BridgeError::InvalidRequest(e.to_string()))?;
     let body = build_request(&req, upstream, system, messages, false)?;
-    serde_json::to_value(&body)
-        .map_err(|e| BridgeError::Config(format!("serialize Anthropic request body: {e}")))
+    let body = serde_json::to_value(&body)
+        .map_err(|e| BridgeError::Config(format!("serialize Anthropic request body: {e}")))?;
+    Ok((body, fetched.charge(ctx)))
 }
 
 /// Drop the fields of a Messages body that only shape generation, which
@@ -691,6 +701,42 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_count_has_an_image_url_downloaded_only_for_anthropics_own_api() {
+        let model: aisix_core::Model = serde_json::from_value(serde_json::json!({
+            "display_name": "m", "provider": "anthropic", "model_name": "claude",
+            "provider_key_id": "11111111-1111-1111-1111-111111111111",
+        }))
+        .unwrap();
+        let model = std::sync::Arc::new(model);
+        let chat: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "https://127.0.0.1:1/a.png"}},
+            ]}],
+        }))
+        .unwrap();
+        for (base, downloaded) in [
+            ("https://api.anthropic.com", true),
+            ("https://claude.example", false),
+        ] {
+            let key: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
+                "display_name": "k", "provider": "anthropic", "adapter": "anthropic",
+                "api_key": "k", "api_base": base,
+            }))
+            .unwrap();
+            let ctx = BridgeContext::new("r", model.clone(), std::sync::Arc::new(key));
+            let body = count_tokens_body(std::borrow::Cow::Borrowed(&chat), &ctx, None).await;
+            match body {
+                // The address is one the gateway does not download from.
+                Err(e) => assert!(downloaded, "{base}: {e}"),
+                Ok((body, _)) => {
+                    assert!(!downloaded, "{base}");
+                    assert_eq!(body["messages"][0]["content"][0]["source"]["type"], "url");
+                }
+            }
+        }
+    }
+
     use super::*;
     use aisix_core::{Model, ProviderKey};
     use aisix_gateway::{ChatMessage, FinishReason, Role};
