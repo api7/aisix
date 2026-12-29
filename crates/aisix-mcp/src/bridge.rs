@@ -937,6 +937,19 @@ impl RmcpBridge {
     }
 }
 
+/// Whether only the caller can settle `error`, by signing in again or by what
+/// the identity provider asks of them. They have to be told.
+fn asks_the_caller(error: &McpError) -> bool {
+    use crate::error::{TokenExchangeFailure, UserOAuthFailure};
+    match error {
+        McpError::UserOAuth(error) => error.failure == UserOAuthFailure::AuthorizationRequired,
+        McpError::TokenExchange(error) => {
+            matches!(error.failure, TokenExchangeFailure::SubjectRejected { .. })
+        }
+        _ => false,
+    }
+}
+
 /// The pages before the one that failed hold tools that can be used.
 fn keep_listed((tools, error): (Vec<McpTool>, Option<McpError>)) -> Result<Vec<McpTool>, McpError> {
     match error {
@@ -1611,8 +1624,9 @@ impl McpBridge for EphemeralBridge {
                 async move {
                     match bridge.list_pages(deadline).await {
                         (tools, Some(error @ McpError::Unauthorized(_))) => {
-                            if !tools.is_empty() {
-                                *refused.lock().unwrap_or_else(|p| p.into_inner()) = tools;
+                            let mut refused = refused.lock().unwrap_or_else(|p| p.into_inner());
+                            if tools.len() > refused.len() {
+                                *refused = tools;
                             }
                             Err(error)
                         }
@@ -1623,12 +1637,7 @@ impl McpBridge for EphemeralBridge {
             })
             .await;
         match listed {
-            // The user has to learn that a new sign-in is needed.
-            Err(McpError::UserOAuth(error))
-                if error.failure == crate::error::UserOAuthFailure::AuthorizationRequired =>
-            {
-                Err(McpError::UserOAuth(error))
-            }
+            Err(error) if asks_the_caller(&error) => Err(error),
             Err(error) => {
                 let tools = std::mem::take(&mut *refused.lock().unwrap_or_else(|p| p.into_inner()));
                 keep_listed((tools, Some(error)))
@@ -1726,6 +1735,25 @@ impl EphemeralBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_refusal_the_caller_can_settle_is_put_before_the_tools_already_listed() {
+        use crate::error::{TokenExchangeFailure, UserOAuthFailure};
+        for (error, asks) in [
+            (UserOAuthFailure::AuthorizationRequired.into(), true),
+            (UserOAuthFailure::Unavailable.into(), false),
+            (UserOAuthFailure::Misconfigured.into(), false),
+            (
+                TokenExchangeFailure::SubjectRejected { claims: None }.into(),
+                true,
+            ),
+            (TokenExchangeFailure::Unavailable.into(), false),
+            (TokenExchangeFailure::Misconfigured.into(), false),
+            (McpError::Unauthorized("401".to_string()), false),
+        ] {
+            assert_eq!(asks_the_caller(&error), asks, "{error}");
+        }
+    }
 
     #[test]
     fn cleartext_credential_detection() {
