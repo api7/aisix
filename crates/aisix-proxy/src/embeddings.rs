@@ -15,7 +15,9 @@
 //! `"type": "not_implemented"`.
 
 use aisix_core::AppliedGuardrail;
-use aisix_gateway::{BridgeCapability, BridgeError, ChatFormat, ChatMessage, EmbeddingRequest};
+use aisix_gateway::{
+    BridgeCapability, BridgeError, ChatFormat, ChatMessage, EmbeddingObject, EmbeddingRequest,
+};
 use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -687,6 +689,19 @@ async fn dispatch(
             // document (or echoes the upstream id it was sent); the client
             // asked for an alias and gets the alias back.
             embed_resp.model = client_facing_model;
+            // Vertex AI and Titan return floats whatever was asked, and so do
+            // some compatible servers. A client library that asked for base64
+            // decodes the array as if it were, into a wrong vector.
+            if req.wants_base64() {
+                embed_resp.data = embed_resp
+                    .data
+                    .into_iter()
+                    .map(|object| EmbeddingObject {
+                        embedding: object.embedding.into_base64(),
+                        ..object
+                    })
+                    .collect();
+            }
             // #701: clear any cooldown/unhealthy mark now the upstream
             // answered — same recovery signal as rerank/audio/chat.
             state.health.record_success(&model.display_name);

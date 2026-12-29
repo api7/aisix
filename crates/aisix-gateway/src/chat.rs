@@ -2137,9 +2137,9 @@ pub struct ChatDelta {
 ///     for payload-size reasons see the same bytes the upstream
 ///     returned.
 ///
-/// The gateway does NOT translate between the two formats. If a
-/// future caller needs cross-format translation, that belongs at
-/// the dispatcher, not the wire layer.
+/// The wire layer does not translate between the two formats; the
+/// embeddings handler encodes floats for a caller that asked for base64
+/// ([`Self::into_base64`]).
 ///
 /// Reference: <https://platform.openai.com/docs/api-reference/embeddings/object>.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2147,6 +2147,21 @@ pub struct ChatDelta {
 pub enum EmbeddingVector {
     Float(Vec<f32>),
     Base64(String),
+}
+
+impl EmbeddingVector {
+    /// The vector as OpenAI's `encoding_format: "base64"`: the base64 text
+    /// of its little-endian `f32`s.
+    pub fn into_base64(self) -> Self {
+        use base64::Engine;
+        match self {
+            Self::Float(values) => {
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Self::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
+            encoded => encoded,
+        }
+    }
 }
 
 /// Single embedding object as returned by a provider.
@@ -2212,6 +2227,17 @@ pub struct EmbeddingRequest {
 }
 
 impl EmbeddingRequest {
+    /// Whether the caller is owed base64 vectors: it asked for them, and for
+    /// no native representation other than floats.
+    pub fn wants_base64(&self) -> bool {
+        self.encoding_format.as_deref() == Some("base64")
+            && self.embedding_types.as_ref().is_none_or(|types| {
+                types
+                    .as_array()
+                    .is_some_and(|types| types.as_slice() == ["float"])
+            })
+    }
+
     /// Refuse token-id input on an upstream that takes text only.
     pub fn require_text_input(&self) -> Result<(), crate::BridgeError> {
         match self.token_input {

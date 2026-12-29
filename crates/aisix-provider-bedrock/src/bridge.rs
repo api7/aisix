@@ -1553,15 +1553,9 @@ impl Bridge for BedrockBridge {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 max_tokens: Option<&'a serde_json::Value>,
             }
-            // Encode float32 vectors for the standard API and preserve
-            // requests for other native vector representations.
+            // Bedrock has no base64 vectors, so a caller that wants them is
+            // answered from the floats (the embeddings handler encodes them).
             // https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
-            let encode_base64 = req.encoding_format.as_deref() == Some("base64")
-                && req.embedding_types.as_ref().is_none_or(|types| {
-                    types
-                        .as_array()
-                        .is_some_and(|types| types.as_slice() == ["float"])
-                });
             let embed_v4 = base_id.contains("embed-v4");
             let embedding_types = req.embedding_types.clone().or_else(|| {
                 req.encoding_format.as_deref().map(|f| {
@@ -1596,19 +1590,10 @@ impl Bridge for BedrockBridge {
                     BridgeError::upstream_json_decode("Bedrock Cohere embedding response", &e)
                 })?;
             for (i, values) in parsed.embeddings.into_vectors().into_iter().enumerate() {
-                let embedding = if encode_base64 {
-                    let bytes: Vec<_> = values
-                        .iter()
-                        .flat_map(|value| value.to_le_bytes())
-                        .collect();
-                    EmbeddingVector::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
-                } else {
-                    EmbeddingVector::Float(values)
-                };
                 data.push(EmbeddingObject {
                     index: i as u32,
                     object: "embedding".to_string(),
-                    embedding,
+                    embedding: EmbeddingVector::Float(values),
                 });
             }
             // Cohere reports billed tokens under `meta.billed_units` when it
