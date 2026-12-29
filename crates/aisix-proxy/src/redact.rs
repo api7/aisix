@@ -1305,7 +1305,7 @@ fn responses_item_is_system(item: &Value) -> bool {
 /// string-or-parts content (`input_text` / `output_text` / plain `text` /
 /// `refusal`);
 /// `function_call` carries JSON-encoded `arguments`;
-/// `function_call_output` carries a string `output`.
+/// `function_call_output` carries the tool's result ([`redact_tool_output`]).
 fn redact_responses_item(
     chain: &dyn Guardrail,
     dir: Direction,
@@ -1320,11 +1320,7 @@ fn redact_responses_item(
                 for part in parts {
                     let field = match part.get("type").and_then(Value::as_str) {
                         Some("input_text" | "output_text" | "text") => Some("text"),
-                        Some("refusal")
-                            if matches!(dir, Direction::Output | Direction::OutputEcho) =>
-                        {
-                            Some("refusal")
-                        }
+                        Some("refusal") => Some("refusal"),
                         _ => None,
                     };
                     match field {
@@ -1371,7 +1367,7 @@ fn redact_responses_item(
         }
         Some("function_call_output" | "custom_tool_call_output") => {
             if let Some(output) = item.get_mut("output") {
-                apply_to_text_slot(chain, dir, output, counts);
+                redact_tool_output(chain, dir, output, counts);
             }
         }
         // A `reasoning` item replayed on the REQUEST. Its `content[].text`
@@ -1443,18 +1439,44 @@ fn redact_responses_item(
     for key in scanned.iter().filter(|k| !covered.contains(k)) {
         match *key {
             "name" => offer_tool_name(chain, dir, item.get("name")),
-            "arguments" => {
-                if let Some(Value::String(args)) = item.get_mut("arguments") {
+            "arguments" => match item.get_mut("arguments") {
+                Some(Value::String(args)) => {
                     let mut owned = std::mem::take(args);
                     redact_json_encoded(chain, dir, &mut owned, counts);
                     *args = owned;
                 }
-            }
+                // A client-run search's arguments are the JSON object itself.
+                Some(args) if ty.as_deref() == Some("tool_search_call") => {
+                    redact_value_strings(chain, dir, args, counts);
+                }
+                _ => {}
+            },
             key => {
                 if let Some(slot) = item.get_mut(key) {
                     apply_to_text_slot(chain, dir, slot, counts);
                 }
             }
+        }
+    }
+}
+
+/// The result a `function_call_output` or `custom_tool_call_output` item
+/// carries, read as `responses::tool_output_scan_text` reads it.
+fn redact_tool_output(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    output: &mut Value,
+    counts: &mut RedactionCounts,
+) {
+    let items = match output {
+        Value::Array(items) => items.as_mut_slice(),
+        output => std::slice::from_mut(output),
+    };
+    for item in items {
+        if !crate::responses::is_tool_output_part(item) {
+            redact_value_strings(chain, dir, item, counts);
+        } else if let Some(text) = item.get_mut("text") {
+            apply_to_value_string(chain, dir, text, counts);
         }
     }
 }

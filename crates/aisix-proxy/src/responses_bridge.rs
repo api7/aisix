@@ -974,7 +974,7 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
 /// Whether one array element is a Responses content part rather than a
 /// member of a plain JSON array: a bare string, a typed part this bridge
 /// maps, or anything carrying a `text` member.
-fn is_content_part(item: &Value) -> bool {
+pub(crate) fn is_content_part(item: &Value) -> bool {
     if item.is_string() {
         return true;
     }

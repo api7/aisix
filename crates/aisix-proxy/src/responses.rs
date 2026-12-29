@@ -1173,7 +1173,8 @@ pub(crate) fn responses_item_role(item: &Value) -> Role {
 /// model will see:
 /// - `content` — message items;
 /// - `output` — tool-result items (`function_call_output`,
-///   `custom_tool_call_output`, `*_call_output`) the caller feeds back;
+///   `custom_tool_call_output`, `*_call_output`) the caller feeds back
+///   (`tool_output_scan_text` for the first two);
 /// - `reason` — an `mcp_approval_response` justification;
 /// - `summary` — a `reasoning` item's summary parts;
 /// - `name` plus `arguments` / `input` — a replayed tool call. These carry
@@ -1214,35 +1215,86 @@ pub(crate) fn responses_item_role(item: &Value) -> Role {
 /// kind). Reading a key absent on other item types is a harmless no-op.
 /// <https://platform.openai.com/docs/api-reference/responses/create>
 pub(crate) fn responses_item_text(item: &Value) -> String {
-    let arguments = item
-        .get("arguments")
-        .and_then(Value::as_str)
-        .map(|args| aisix_gateway::tool_calls::arguments_scan_text(args).into_owned());
+    let output = match item.get("type").and_then(Value::as_str) {
+        Some("function_call_output" | "custom_tool_call_output") => tool_output_scan_text,
+        _ => responses_value_text,
+    };
+    let text = |key| item.get(key).map(responses_value_text);
     [
-        item.get("content"),
-        item.get("output"),
-        item.get("reason"),
-        item.get("summary"),
-        item.get("name"),
+        text("content"),
+        item.get("output").map(output),
+        text("reason"),
+        text("summary"),
+        text("name"),
+        item_arguments(item)
+            .map(|args| aisix_gateway::tool_calls::arguments_scan_text(&args).into_owned()),
     ]
     .into_iter()
     .flatten()
-    .map(responses_value_text)
-    .chain(arguments)
     .chain(item.get("input").map(responses_value_text))
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join("\n")
 }
 
+/// A tool call item's `arguments` as JSON text: the encoded string, or a
+/// `tool_search_call`'s JSON object, which that item carries unencoded.
+fn item_arguments(item: &Value) -> Option<Cow<'_, str>> {
+    match item.get("arguments")? {
+        Value::String(args) => Some(args.as_str().into()),
+        Value::Object(args)
+            if !args.is_empty()
+                && item.get("type").and_then(Value::as_str) == Some("tool_search_call") =>
+        {
+            serde_json::to_string(args).ok().map(Into::into)
+        }
+        _ => None,
+    }
+}
+
+/// The text of a function or custom tool's result: a string, the text of
+/// its content parts, and any other JSON the tool returned (an object, a
+/// list of records) read as a call's arguments are.
+fn tool_output_scan_text(output: &Value) -> String {
+    let element = |item: &Value| {
+        if is_tool_output_part(item) {
+            let text = item.get("text").and_then(Value::as_str);
+            text.unwrap_or_default().to_owned()
+        } else {
+            aisix_gateway::tool_calls::arguments_value_scan_text(item)
+        }
+    };
+    match output {
+        Value::Array(items) => items
+            .iter()
+            .map(element)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        output => element(output),
+    }
+}
+
+/// Whether a tool result, or one element of it, is a content part rather
+/// than JSON the tool returned.
+pub(crate) fn is_tool_output_part(item: &Value) -> bool {
+    item.is_object() && crate::responses_bridge::is_content_part(item)
+}
+
 /// Plain text of one Responses-API content slot: a bare string, or the
-/// concatenated `text` of an array of typed parts.
+/// concatenated text (or refusal) of an array of typed parts.
 fn responses_value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
             .iter()
-            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+            .filter_map(|p| {
+                let field = match p.get("type").and_then(Value::as_str) {
+                    Some("refusal") => "refusal",
+                    _ => "text",
+                };
+                p.get(field).and_then(Value::as_str)
+            })
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
