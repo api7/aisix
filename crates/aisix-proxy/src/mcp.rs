@@ -25,6 +25,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use tower::ServiceExt;
 
 use crate::auth::AuthenticatedKey;
@@ -81,19 +82,96 @@ impl McpRequestLog {
 /// handshake / discovery methods, recover the called tool's name + arguments,
 /// and echo the request id back in a synthesized error. Unknown fields ignored.
 #[derive(Deserialize)]
-struct JsonRpcPeek {
+struct JsonRpcPeek<'a> {
     method: Option<String>,
-    params: Option<PeekParams>,
+    #[serde(borrow)]
+    params: Option<PeekParams<'a>>,
     /// JSON-RPC request id, echoed back if the gateway synthesizes an error.
-    id: Option<serde_json::Value>,
+    #[serde(borrow)]
+    id: Option<UnparsedJson<'a>>,
 }
 
 #[derive(Deserialize)]
-struct PeekParams {
+struct PeekParams<'a> {
     /// The namespaced `<server>__<tool>` name on a `tools/call`.
     name: Option<String>,
     /// The tool arguments, scanned by input guardrails.
-    arguments: Option<serde_json::Value>,
+    #[serde(borrow)]
+    arguments: Option<UnparsedJson<'a>>,
+}
+
+/// A JSON value left as text, because parsed it takes many times the room.
+/// Accepts exactly what parses as a [`serde_json::Value`]: a [`RawValue`] alone
+/// lets through strings and numbers that one refuses.
+struct UnparsedJson<'a>(&'a RawValue);
+
+impl UnparsedJson<'_> {
+    fn parse(&self) -> serde_json::Value {
+        serde_json::from_str(self.0.get()).expect("checked when it was read")
+    }
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for UnparsedJson<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <&RawValue>::deserialize(deserializer)?;
+        serde_json::from_str::<ParsesAsValue>(raw.get()).map_err(serde::de::Error::custom)?;
+        Ok(Self(raw))
+    }
+}
+
+/// Reads what a [`serde_json::Value`] reads and keeps none of it.
+struct ParsesAsValue;
+
+impl<'de> Deserialize<'de> for ParsesAsValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ParsesAsValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<ParsesAsValue, E> {
+                Ok(ParsesAsValue)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<ParsesAsValue, E> {
+                Ok(ParsesAsValue)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<ParsesAsValue, E> {
+                Ok(ParsesAsValue)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<ParsesAsValue, E> {
+                Ok(ParsesAsValue)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<ParsesAsValue, E> {
+                Ok(ParsesAsValue)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<ParsesAsValue, E> {
+                Ok(ParsesAsValue)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ParsesAsValue, A::Error> {
+                while seq.next_element::<ParsesAsValue>()?.is_some() {}
+                Ok(ParsesAsValue)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ParsesAsValue, A::Error> {
+                while map.next_entry::<ParsesAsValue, ParsesAsValue>()?.is_some() {}
+                Ok(ParsesAsValue)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The arguments of the `tools/call` in `body`, parsed.
+fn tool_call_arguments(body: &[u8]) -> Option<serde_json::Value> {
+    let peek = serde_json::from_slice::<JsonRpcPeek<'_>>(body).ok()?;
+    peek.params?.arguments.map(|arguments| arguments.parse())
 }
 
 /// Serve a `/mcp` request. The [`AuthenticatedKey`] extractor enforces a valid
@@ -421,7 +499,7 @@ async fn dispatch(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
 
-    let peek = serde_json::from_slice::<JsonRpcPeek>(&bytes).ok();
+    let peek = serde_json::from_slice::<JsonRpcPeek<'_>>(&bytes).ok();
 
     let is_tool_call = peek.as_ref().and_then(|p| p.method.as_deref()) == Some("tools/call");
     // Recorded from the SAME parse the gates below use, and BEFORE the first
@@ -513,6 +591,15 @@ async fn dispatch(
     } else {
         (String::new(), String::new())
     };
+    let rpc_id = peek
+        .as_ref()
+        .and_then(|p| p.id.as_ref())
+        .map(|id| id.0.to_owned());
+    let opening = matches!(
+        peek.as_ref().and_then(|p| p.method.as_deref()),
+        Some("initialize" | "server/discover")
+    );
+    drop(peek);
 
     // Reuse the LLM path's rate-limit + budget gate on the unit of work, plus
     // the key's own limit for the MCP server this tool belongs to
@@ -565,7 +652,6 @@ async fn dispatch(
     // tool) leaves the id empty and simply matches no MCP-server scope.
     // An empty chain short-circuits, keeping the no-guardrail path cheap (and
     // skipping the response buffering the output check needs).
-    let rpc_id = peek.as_ref().and_then(|p| p.id.clone());
     let guardrail_chain = is_tool_call
         .then(|| {
             let mcp_server_id = snapshot
@@ -587,17 +673,16 @@ async fn dispatch(
 
     // Input guardrails: scan the tool arguments.
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
+    let mut argument_labels = Vec::new();
     if let Some(chain) = &guardrail_chain {
-        let args = peek
-            .as_ref()
-            .and_then(|p| p.params.as_ref())
-            .and_then(|p| p.arguments.as_ref());
+        let args = tool_call_arguments(&bytes);
         // The argument VALUES, joined — the same shape the output side
         // hands the blob-check kinds, so neither direction feeds them the
         // tool's parameter names or JSON punctuation. A payload with no
         // string value falls back to its number values, as the output side
         // does.
         let args_text = args
+            .as_ref()
             .map(|args| {
                 let mut leaves = Vec::new();
                 collect_string_leaves(args, &mut leaves);
@@ -607,6 +692,11 @@ async fn dispatch(
                 leaves.join("\n")
             })
             .unwrap_or_default();
+        if judges_labels(chain) {
+            argument_labels = args.as_ref().map(json_labels).unwrap_or_default();
+        }
+        // The parsed arguments are not kept while a guardrail answers.
+        drop(args);
         let chat =
             aisix_gateway::ChatFormat::new("", vec![aisix_gateway::ChatMessage::user(args_text)]);
         // Segment-moderating members (custom scripts, Bedrock ANONYMIZE,
@@ -625,8 +715,14 @@ async fn dispatch(
             if verdict.is_block() || !aisix_guardrails::Guardrail::checks_local_segments(chain) {
                 verdict
             } else {
-                let (local, hits) =
-                    check_local_json(chain, &bytes, tool_argument_path, args, &[], true);
+                let (local, hits) = check_local_json(
+                    chain,
+                    &bytes,
+                    tool_argument_path,
+                    &argument_labels,
+                    &[],
+                    true,
+                );
                 monitor_hits.extend(hits);
                 verdict.merged_with(local)
             };
@@ -651,7 +747,7 @@ async fn dispatch(
             );
             crate::usage_attr::note_client_error_body(&snapshot, || {
                 jsonrpc_guardrail_block_body(
-                    rpc_id.clone(),
+                    rpc_id.as_deref(),
                     "tool call",
                     guardrail_name.as_deref(),
                     unavailable.as_deref(),
@@ -677,7 +773,7 @@ async fn dispatch(
                 /* dispatched */ false,
             );
             return jsonrpc_guardrail_block(
-                rpc_id,
+                rpc_id.as_deref(),
                 "tool call",
                 guardrail_name.as_deref(),
                 unavailable.as_deref(),
@@ -737,7 +833,7 @@ async fn dispatch(
                     );
                     crate::usage_attr::note_client_error_body(&snapshot, || {
                         jsonrpc_guardrail_block_body(
-                            rpc_id.clone(),
+                            rpc_id.as_deref(),
                             "tool call",
                             None,
                             Some(crate::error::TAG_MASK_WRITEBACK_FAILED),
@@ -763,7 +859,7 @@ async fn dispatch(
                         /* dispatched */ false,
                     );
                     return jsonrpc_guardrail_block(
-                        rpc_id,
+                        rpc_id.as_deref(),
                         "tool call",
                         None,
                         Some(crate::error::TAG_MASK_WRITEBACK_FAILED),
@@ -782,14 +878,10 @@ async fn dispatch(
     // shape; the aisix#1027 scan/rewrite divergence is not widened).
     let bytes = match &guardrail_chain {
         Some(chain) if aisix_guardrails::Guardrail::moderates_segments(chain) => {
-            let args = peek
-                .as_ref()
-                .and_then(|p| p.params.as_ref())
-                .and_then(|p| p.arguments.as_ref());
             match moderate_tool_arguments(
                 chain,
                 &bytes,
-                args,
+                &argument_labels,
                 &mut monitor_hits,
                 &mut redaction_counts,
             )
@@ -815,7 +907,7 @@ async fn dispatch(
                     );
                     crate::usage_attr::note_client_error_body(&snapshot, || {
                         jsonrpc_guardrail_block_body(
-                            rpc_id.clone(),
+                            rpc_id.as_deref(),
                             "tool call",
                             guardrail_name.as_deref(),
                             unavailable.as_deref(),
@@ -841,7 +933,7 @@ async fn dispatch(
                         /* dispatched */ false,
                     );
                     return jsonrpc_guardrail_block(
-                        rpc_id,
+                        rpc_id.as_deref(),
                         "tool call",
                         guardrail_name.as_deref(),
                         unavailable.as_deref(),
@@ -851,6 +943,7 @@ async fn dispatch(
         }
         _ => bytes,
     };
+    drop(argument_labels);
     // Post-mask by construction: cloned AFTER the write-backs above, so a
     // capturing exporter can never archive a value the mask removed
     // (same ordering rule as the LLM path — mask first, capture after).
@@ -929,10 +1022,6 @@ async fn dispatch(
     // fail the whole surface.
     let token_exchange_failure = gateway.token_exchange_failure();
     let user_oauth_failure = gateway.user_oauth_failure();
-    let opening = matches!(
-        peek.as_ref().and_then(|p| p.method.as_deref()),
-        Some("initialize" | "server/discover")
-    );
     if opening {
         if let Some(server) = user_oauth_scope {
             if let Some(failure) = gateway.preflight_user_oauth().await {
@@ -1114,7 +1203,7 @@ async fn dispatch(
                     );
                     crate::usage_attr::note_client_error_body(&snapshot, || {
                         jsonrpc_guardrail_block_body(
-                            rpc_id.clone(),
+                            rpc_id.as_deref(),
                             "tool result",
                             guardrail_name.as_deref(),
                             unavailable.as_deref(),
@@ -1140,7 +1229,7 @@ async fn dispatch(
                         dispatched,
                     );
                     return jsonrpc_guardrail_block(
-                        rpc_id,
+                        rpc_id.as_deref(),
                         "tool result",
                         guardrail_name.as_deref(),
                         unavailable.as_deref(),
@@ -1308,11 +1397,12 @@ enum SegmentPassOutcome {
     },
 }
 
-/// Segment pass over the request's `params.arguments` (`args`).
+/// Segment pass over the request's `params.arguments`, whose names and numbers
+/// are `labels`.
 async fn moderate_tool_arguments(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
-    args: Option<&serde_json::Value>,
+    labels: &[String],
     monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
     counts_out: &mut crate::redact::RedactionCounts,
 ) -> SegmentPassOutcome {
@@ -1320,7 +1410,7 @@ async fn moderate_tool_arguments(
         chain,
         body,
         tool_argument_path,
-        args,
+        labels,
         &[],
         true,
         monitor_hits,
@@ -1331,10 +1421,10 @@ async fn moderate_tool_arguments(
 
 /// Run the chain's segment-moderating members (custom scripts, Bedrock
 /// ANONYMIZE) over the string leaves `pred` selects (#1363), and after
-/// them the object keys and numbers under `structured` and the `fallback`
-/// text ([`result_fallback_text`]), which a mask cannot rewrite and leaves
-/// as they are: collect the decoded slots with the
-/// same byte-splice walker the write-back uses, moderate them in ONE
+/// them `labels` ([`json_labels`]) and the `fallback` text
+/// ([`result_fallback_text`]), which a mask cannot rewrite and leaves as they
+/// are: collect the decoded slots with the same byte-splice walker the
+/// write-back uses, moderate them in ONE
 /// chain pass, and splice the positionally aligned masked texts back.
 /// Every byte outside a masked span reaches the peer verbatim.
 #[allow(clippy::too_many_arguments)]
@@ -1342,7 +1432,7 @@ async fn moderate_selected_segments(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
     pred: fn(&[crate::json_splice::PathSeg]) -> bool,
-    structured: Option<&serde_json::Value>,
+    labels: &[String],
     fallback: &[String],
     input: bool,
     monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
@@ -1373,10 +1463,9 @@ async fn moderate_selected_segments(
     };
     let mut marks = vec![mark(aisix_guardrails::SegmentRole::Rewritable); texts.len()];
     let mut seen = std::collections::HashSet::new();
-    let labels = structured.map(json_labels).unwrap_or_default();
-    for label in labels.into_iter().chain(fallback.iter().cloned()) {
-        if seen.insert(label.clone()) {
-            texts.push(label);
+    for label in labels.iter().chain(fallback) {
+        if seen.insert(label) {
+            texts.push(label.clone());
             marks.push(mark(aisix_guardrails::SegmentRole::Unwritable));
         }
     }
@@ -1443,6 +1532,12 @@ async fn moderate_selected_segments(
     }
 }
 
+/// Whether `chain` has a member that judges [`json_labels`].
+fn judges_labels(chain: &aisix_guardrails::GuardrailChain) -> bool {
+    aisix_guardrails::Guardrail::checks_local_segments(chain)
+        || aisix_guardrails::Guardrail::moderates_segments(chain)
+}
+
 /// Every object key and number of `v`: judged, never rewritten.
 fn json_labels(v: &serde_json::Value) -> Vec<String> {
     let mut labels = Vec::new();
@@ -1468,14 +1563,13 @@ fn json_labels(v: &serde_json::Value) -> Vec<String> {
 /// Run the chain's local kinds (keyword, pii) over one direction of a
 /// tool call (#1027): every string leaf `pred` selects — collected by the
 /// byte-splice walker the mask write-back uses, so the judged slots and
-/// the rewritten slots are one set — plus every object key and number
-/// under `structured` and `fallback`, the content values of a tool result in
-/// no standard field ([`result_fallback_text`]), which have no write-back.
+/// the rewritten slots are one set — plus `labels` ([`json_labels`]) and
+/// `fallback`, the content values of a tool result in no standard field ([`result_fallback_text`]), which have no write-back.
 fn check_local_json(
     chain: &aisix_guardrails::GuardrailChain,
     body: &[u8],
     pred: fn(&[crate::json_splice::PathSeg]) -> bool,
-    structured: Option<&serde_json::Value>,
+    labels: &[String],
     fallback: &[String],
     input: bool,
 ) -> (
@@ -1506,16 +1600,10 @@ fn check_local_json(
             Vec::new(),
         );
     }
-    if let Some(v) = structured {
-        segments.extend(
-            json_labels(v)
-                .into_iter()
-                .map(|text| segment(text, SegmentRole::Unwritable)),
-        );
-    }
     segments.extend(
-        fallback
+        labels
             .iter()
+            .chain(fallback)
             .map(|text| segment(text.clone(), SegmentRole::Unwritable)),
     );
     aisix_guardrails::Guardrail::check_local_segments(chain, &segments, input)
@@ -1560,10 +1648,7 @@ fn note_blocked_tool_call(
 
 /// The prompt half of [`tool_call_capture`].
 fn tool_call_prompt(request_bytes: &[u8]) -> String {
-    serde_json::from_slice::<JsonRpcPeek>(request_bytes)
-        .ok()
-        .and_then(|p| p.params)
-        .and_then(|p| p.arguments)
+    tool_call_arguments(request_bytes)
         .map(|v| v.to_string())
         .unwrap_or_default()
 }
@@ -1687,6 +1772,13 @@ async fn apply_output_guardrails(
     } else {
         scanned.join("\n")
     };
+    drop(scanned);
+    let labels = match result.get("structuredContent") {
+        Some(structured) if judges_labels(chain) => json_labels(structured),
+        _ => Vec::new(),
+    };
+    // The parsed result is not kept while a guardrail answers.
+    drop(value);
     let resp = aisix_gateway::ChatResponse {
         logprobs: None,
         more_choices: Vec::new(),
@@ -1712,7 +1804,7 @@ async fn apply_output_guardrails(
                 chain,
                 response_bytes,
                 tool_result_path,
-                result.get("structuredContent"),
+                &labels,
                 &fallback,
                 false,
             );
@@ -1778,7 +1870,7 @@ async fn apply_output_guardrails(
             chain,
             body_now,
             tool_result_path,
-            result.get("structuredContent"),
+            &labels,
             &fallback,
             false,
             monitor_hits,
@@ -2042,7 +2134,7 @@ fn emit_tool_call_usage(
 /// lines or bloat the response.
 fn reject_unsupported_protocol_version(
     headers: &axum::http::HeaderMap,
-    peek: Option<&JsonRpcPeek>,
+    peek: Option<&JsonRpcPeek<'_>>,
 ) -> Option<Response> {
     const MAX_ECHO: usize = 64;
     let value = headers.get("mcp-protocol-version")?;
@@ -2062,9 +2154,12 @@ fn reject_unsupported_protocol_version(
     // carrying an object/array id would otherwise be reflected into an
     // id-invalid response envelope.
     let id = peek
-        .and_then(|p| p.id.clone())
-        .filter(|id| id.is_string() || id.is_number())
-        .unwrap_or(serde_json::Value::Null);
+        .and_then(|p| p.id.as_ref())
+        .map(|id| id.0)
+        .filter(|id| {
+            id.get()
+                .starts_with(|c: char| matches!(c, '"' | '-' | '0'..='9'))
+        });
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -2099,7 +2194,7 @@ fn reject_unsupported_protocol_version(
 /// A policy rejection is the second kind — the request was well-formed and the
 /// caller should learn, in-band, that content policy stopped it.
 fn jsonrpc_guardrail_block(
-    id: Option<serde_json::Value>,
+    id: Option<&RawValue>,
     side: &str,
     guardrail_name: Option<&str>,
     unavailable: Option<&str>,
@@ -2114,7 +2209,7 @@ fn jsonrpc_guardrail_block(
 
 /// The body [`jsonrpc_guardrail_block`] sends.
 fn jsonrpc_guardrail_block_body(
-    id: Option<serde_json::Value>,
+    id: Option<&RawValue>,
     side: &str,
     guardrail_name: Option<&str>,
     unavailable: Option<&str>,
@@ -2122,7 +2217,7 @@ fn jsonrpc_guardrail_block_body(
     let message = crate::error::guardrail_block_message(side, guardrail_name, unavailable);
     serde_json::json!({
         "jsonrpc": "2.0",
-        "id": id.unwrap_or(serde_json::Value::Null),
+        "id": id,
         "result": {
             "content": [{ "type": "text", "text": message }],
             "isError": true,
@@ -4018,6 +4113,40 @@ mod tests {
         );
     }
 
+    /// The arguments and the id stay text, but a body is read as a tool call
+    /// exactly when they parse. What the MCP service refuses as unparsable must
+    /// not count as a call here.
+    #[test]
+    fn unparsed_json_accepts_what_a_value_accepts() {
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        for (json, parses) in [
+            (
+                r#"{"a":[1,-2.5e3,true,null,"x\u00e9\ud83d\ude00"],"a":{}}"#,
+                true,
+            ),
+            (r#""\ud83d""#, false),
+            (r#"{"\ud83d":1}"#, false),
+            ("[1e999]", false),
+            (&deep(100), true),
+            (&deep(200), false),
+        ] {
+            let value = serde_json::from_str::<serde_json::Value>(json);
+            assert_eq!(value.is_ok(), parses, "{json}");
+            for body in [
+                format!(r#"{{"method":"tools/call","params":{{"arguments":{json}}}}}"#),
+                format!(r#"{{"method":"tools/call","id":{json}}}"#),
+            ] {
+                assert_eq!(
+                    serde_json::from_str::<JsonRpcPeek<'_>>(&body).is_ok(),
+                    parses,
+                    "{body}"
+                );
+            }
+            let body = format!(r#"{{"params":{{"arguments":{json}}}}}"#);
+            assert_eq!(tool_call_arguments(body.as_bytes()), value.ok(), "{json}");
+        }
+    }
+
     #[tokio::test]
     async fn output_block_envelope_echoes_id_and_shape() {
         // Both hooks funnel the block through `jsonrpc_guardrail_block`; assert
@@ -4025,7 +4154,7 @@ mod tests {
         // the result shape/status/content-type is caught without an rmcp
         // upstream.
         let resp = jsonrpc_guardrail_block(
-            Some(serde_json::json!(42)),
+            Some(serde_json::value::to_raw_value(&42).unwrap().as_ref()),
             "tool result",
             Some("mcp-output-guard"),
             None,
