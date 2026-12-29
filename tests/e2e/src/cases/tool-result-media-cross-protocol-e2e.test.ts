@@ -487,7 +487,11 @@ describe("tool-result media across protocol conversion", () => {
     const claude = await forwarded("/v1/responses", responsesLoop("tm-claude", output));
     expect(claude.messages.at(-1).content[0].content).toEqual([
       { type: "text", text: "report:" },
-      { type: "document", source: { type: "base64", media_type: "application/pdf", data: PDF_B64 } },
+      {
+        type: "document",
+        title: "r.pdf",
+        source: { type: "base64", media_type: "application/pdf", data: PDF_B64 },
+      },
     ]);
     const converse = await forwarded("/v1/responses", responsesLoop("tm-nova", output));
     const result = converse.messages.at(-1).content[0].toolResult.content;

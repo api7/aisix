@@ -576,11 +576,12 @@ describe("usage reported before the trailing usage frame is provisional", () => 
     ]);
     expect(frames[2]!.delta.text).toBe(ANSWER);
     expect(frames[4]!.delta.stop_reason).toBe("max_tokens");
-    expect(frames[4]!.usage).toEqual(
-      cached
+    expect(frames[4]!.usage).toEqual({
+      ...(cached
         ? { input_tokens: P - C, cache_read_input_tokens: C, output_tokens: O }
-        : { input_tokens: P, output_tokens: O },
-    );
+        : { input_tokens: P, output_tokens: O }),
+      output_tokens_details: { thinking_tokens: O },
+    });
     await expectUsageEvent(requestId, cached);
   });
 
