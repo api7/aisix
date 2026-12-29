@@ -40,7 +40,7 @@
 //! and `serde_json::Map` sorts its keys, so the request side reads into
 //! [`Json`], which keeps document order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 
@@ -226,6 +226,20 @@ pub(crate) struct Request {
     videos: Option<Json>,
 }
 
+impl Request {
+    /// The request without its input and media: what reading and writing the
+    /// answers needs.
+    pub(crate) fn questions_only(self) -> Self {
+        Self {
+            input: Input::State(Json::Null),
+            assets: Vec::new(),
+            audio: None,
+            videos: None,
+            ..self
+        }
+    }
+}
+
 enum Input {
     State(Json),
     Messages(Vec<Vec<Part>>),
@@ -352,14 +366,15 @@ pub(crate) fn parse_systemone_request(doc: &Json) -> Result<Request, String> {
     }
     // A repeated name is one question, the last spelling winning, as it is
     // for every other JSON reader of the same body.
-    let entries: Vec<&(String, Json)> = entries
+    let mut names = HashSet::with_capacity(entries.len());
+    let mut last: Vec<&(String, Json)> = entries
         .iter()
-        .enumerate()
-        .filter(|(i, (name, _))| !entries[i + 1..].iter().any(|(k, _)| k == name))
-        .map(|(_, e)| e)
+        .rev()
+        .filter(|(name, _)| names.insert(name.as_str()))
         .collect();
-    let questions = entries
-        .iter()
+    last.reverse();
+    let questions = last
+        .into_iter()
         .map(|(name, q)| systemone_question(name, q))
         .collect::<Result<_, _>>()?;
     Ok(Request {
@@ -773,7 +788,7 @@ fn decisions_question(i: usize, q: &Json) -> Result<Question, String> {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let mut keys = std::collections::HashSet::new();
+            let mut keys = HashSet::new();
             if !options.iter().all(|o| keys.insert(o.value.key())) {
                 return Err(format!(
                     "`questions[{i}]`: choice values must be unique, and a boolean cannot share \
@@ -827,7 +842,7 @@ fn optional_string(obj: &Json, key: &str, i: usize) -> Result<Option<String>, St
 /// a distinct one, else positions for all of them.
 fn systemone_keys(questions: &[Question]) -> Vec<String> {
     let names: Vec<&str> = questions.iter().filter_map(|q| q.name.as_deref()).collect();
-    let distinct: std::collections::HashSet<&str> = names.iter().copied().collect();
+    let distinct: HashSet<&str> = names.iter().copied().collect();
     if names.len() == questions.len() && distinct.len() == names.len() {
         names.into_iter().map(str::to_owned).collect()
     } else {
@@ -888,7 +903,7 @@ pub(crate) fn to_systemone_request(
                 .into(),
         );
     }
-    let mut assets: Vec<(String, Asset)> = Vec::new();
+    let mut assets: HashMap<Asset, String> = HashMap::new();
     let state = match &req.input {
         Input::State(state) => state.clone(),
         Input::Messages(messages) => {
@@ -905,15 +920,10 @@ pub(crate) fn to_systemone_request(
                         let asset = image_asset(image.as_ref().map_err(Clone::clone)?, images)?;
                         // An image the request repeats is one asset, under
                         // the name of its first position.
-                        let name = match assets.iter().find(|(_, a)| *a == asset) {
-                            Some((name, _)) => name.clone(),
-                            None => {
-                                let name = format!("aisix_image_{position:0width$}");
-                                assets.push((name.clone(), asset));
-                                name
-                            }
-                        };
-                        texts.push(name);
+                        let name = assets
+                            .entry(asset)
+                            .or_insert_with(|| format!("aisix_image_{position:0width$}"));
+                        texts.push(name.clone());
                     }
                 }
             }
@@ -925,12 +935,15 @@ pub(crate) fn to_systemone_request(
         ("state".to_owned(), state),
     ];
     if !assets.is_empty() {
+        let mut assets: Vec<(Asset, String)> = assets.into_iter().collect();
+        // Names are numbered to one width, so this is the request's order.
+        assets.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
         out.push((
             "assets".to_owned(),
             Json::Object(
                 assets
                     .into_iter()
-                    .map(|(name, a)| {
+                    .map(|(a, name)| {
                         (
                             name,
                             Json::Object(vec![
@@ -1621,7 +1634,7 @@ pub(crate) fn answers_from_systemone(body: &Value, req: &Request) -> Result<Vec<
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{UNEXPECTED}: `answers` is missing or not an object"))?;
     let keys = systemone_keys(&req.questions);
-    let expected_keys: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let expected_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
     for (index, (key, answer)) in answers.iter().enumerate() {
         let path = if expected_keys.contains(key.as_str()) {
             format!("answers.{key}")
@@ -2460,6 +2473,32 @@ mod tests {
     const PREDICATE: &str = r#"[{"type":"predicate","instructions":"Cat?"}]"#;
 
     #[test]
+    fn a_repeated_question_name_is_one_question_the_last_spelling_winning() {
+        let req = parse_systemone_request(&parse(
+            r#"{"state":"s","questions":{
+                "a":{"type":"noul","instructions":"first"},
+                "b":{"type":"noul","instructions":"b"},
+                "a":{"type":"noul","instructions":"last"},
+                "c":{"type":"noul","instructions":"c"}}}"#,
+        ))
+        .unwrap();
+        let asked: Vec<_> = req
+            .questions
+            .iter()
+            .map(|q| {
+                (
+                    q.name.as_deref().unwrap(),
+                    q.instructions.as_ref().unwrap().text(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [("b", "b".into()), ("a", "last".into()), ("c", "c".into())]
+        );
+    }
+
+    #[test]
     fn images_become_named_assets_in_their_place() {
         let req = image_request(
             r#"[{"type":"input_text","text":"first"},
@@ -2495,8 +2534,11 @@ mod tests {
         let req = image_request(&format!("[{}]", parts.join(",")), PREDICATE);
         let out = to_value(&to_systemone_request("jev", &req, &OPTED_IN).unwrap());
         let assets = out["assets"].as_object().unwrap();
-        assert_eq!(assets.len(), 10);
-        assert!(assets.contains_key("aisix_image_01") && assets.contains_key("aisix_image_10"));
+        let names: Vec<_> = (1..=10).map(|i| format!("aisix_image_{i:02}")).collect();
+        assert_eq!(
+            assets.keys().collect::<Vec<_>>(),
+            names.iter().collect::<Vec<_>>()
+        );
         // No gateway format check: the upstream decides about a GIF.
         assert_eq!(assets["aisix_image_01"]["format"], "gif");
     }
