@@ -196,6 +196,8 @@ describe("streamed transcription duration cost basis", () => {
   let tokensUp: OpenAiUpstream | undefined;
   let durationUp: OpenAiUpstream | undefined;
   let absurdUp: OpenAiUpstream | undefined;
+  let mistralUp: OpenAiUpstream | undefined;
+  let mistralStreamUp: OpenAiUpstream | undefined;
   let otlp: OtlpReceiver | undefined;
   let etcdReachable = false;
 
@@ -219,6 +221,27 @@ describe("streamed transcription duration cost basis", () => {
     });
     absurdUp = await startOpenAiUpstream({
       nonStreamBody: { text: "hello", usage: { type: "duration", seconds: 4e9 } },
+    });
+    // https://docs.mistral.ai/api/endpoint/audio/transcriptions
+    const mistralUsage = {
+      prompt_audio_seconds: REPORTED_SECONDS,
+      prompt_tokens: 4,
+      completion_tokens: 6,
+      total_tokens: 10,
+    };
+    mistralUp = await startOpenAiUpstream({
+      nonStreamBody: { model: "voxtral-mini-latest", text: "hello", language: null, segments: [], usage: mistralUsage },
+    });
+    mistralStreamUp = await startOpenAiUpstream({
+      rawBody: [
+        { type: "transcription.text.delta", text: "hello" },
+        { type: "transcription.done", model: "voxtral-mini-latest", text: "hello", language: null, usage: mistralUsage },
+      ]
+        .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+        // The connection failing after the last event takes nothing from it.
+        .concat('event: error\ndata: {"error":{"message":"overloaded","type":"server_error"}}\n\n')
+        .join(""),
+      rawContentType: "text/event-stream",
     });
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
@@ -245,6 +268,8 @@ describe("streamed transcription duration cost basis", () => {
     await model("stream-tokens", tokensUp, "gpt-4o-transcribe");
     await model("stream-duration", durationUp, "whisper-1");
     await model("absurd-duration", absurdUp, "whisper-1");
+    await model("mistral", mistralUp, "voxtral-mini-latest");
+    await model("mistral-stream", mistralStreamUp, "voxtral-mini-latest");
     await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -255,19 +280,23 @@ describe("streamed transcription duration cost basis", () => {
     await tokensUp?.close();
     await durationUp?.close();
     await absurdUp?.close();
+    await mistralUp?.close();
+    await mistralStreamUp?.close();
     await otlp?.close();
   });
 
   const transcribe = async (
     model: string,
-    audio: Uint8Array,
+    /** The upload, or the `file_url` sent instead of one. */
+    audio: Uint8Array | string,
     stream: boolean,
     expectBody = "transcript.text.done",
   ) => {
     const form = new FormData();
     form.set("model", model);
     if (stream) form.set("stream", "true");
-    form.set("file", new Blob([audio], { type: "audio/wav" }), "a.wav");
+    if (typeof audio === "string") form.set("file_url", audio);
+    else form.set("file", new Blob([audio], { type: "audio/wav" }), "a.wav");
     const resp = await fetch(`${app!.proxyUrl}/v1/audio/transcriptions`, {
       method: "POST",
       headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
@@ -344,5 +373,15 @@ describe("streamed transcription duration cost basis", () => {
       return;
     }
     expect(await transcribe("stream-tokens", aacBytes(100, 7, 0), true)).toBe(0);
+  });
+
+  test("Mistral's reported audio length prices a transcription of a URL", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const url = "https://files.example.com/a.mp3";
+    expect(await transcribe("mistral", url, false, "hello")).toBe(REPORTED_SECONDS);
+    expect(await transcribe("mistral-stream", url, true, "transcription.done")).toBe(REPORTED_SECONDS);
   });
 });

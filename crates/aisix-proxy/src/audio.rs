@@ -861,8 +861,9 @@ enum AudioUpstreamBody {
 type UpstreamBytes = std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>;
 
 /// Reads the finish off an audio event stream: OpenAI's
-/// `transcript.text.done` and `speech.audio.done`, or the `finish_reason` of
-/// the chat-style chunks an OpenAI-compatible server streams instead.
+/// `transcript.text.done` and `speech.audio.done`, Mistral's
+/// `transcription.done`, or the `finish_reason` of the chat-style chunks an
+/// OpenAI-compatible server streams instead.
 struct AudioFinish {
     finish: AnswerFinish,
     /// Chat-style chunks went by, and the `[DONE]` that ends them has not.
@@ -895,7 +896,7 @@ impl AudioFinish {
         {
             return self.finish.completes_despite(&err);
         }
-        if let Some("transcript.text.done" | "speech.audio.done") =
+        if let Some("transcript.text.done" | "transcription.done" | "speech.audio.done") =
             event.get("type").and_then(Value::as_str)
         {
             self.finish.finished_with(0, "stop");
@@ -3513,12 +3514,14 @@ fn extract_token_usage(body: &Value) -> Option<UsageStats> {
 
 /// Audio length in seconds as the upstream reported it.
 ///
-/// Two shapes, both from OpenAI's transcription object: the default
-/// `json` format carries `usage: {type: "duration", seconds: N}`, and
-/// `verbose_json` carries a top-level `duration`. Neither is present on
-/// the `text` / `srt` / `vtt` formats — those response bodies are not
-/// JSON at all — which is what `probe_audio_duration_seconds` covers.
+/// OpenAI's transcription object has two shapes: the default `json` format
+/// carries `usage: {type: "duration", seconds: N}`, and `verbose_json`
+/// carries a top-level `duration`. Mistral reports
+/// `usage.prompt_audio_seconds`. None is present on the `text` / `srt` /
+/// `vtt` formats — those response bodies are not JSON at all — which is what
+/// `probe_audio_duration_seconds` covers.
 /// <https://platform.openai.com/docs/api-reference/audio/json-object>
+/// <https://docs.mistral.ai/api/endpoint/audio/transcriptions>
 fn upstream_duration_seconds(body: &[u8]) -> Option<f64> {
     duration_from_response(&serde_json::from_slice::<Value>(body).ok()?)
 }
@@ -3528,7 +3531,7 @@ fn upstream_duration_seconds(body: &[u8]) -> Option<f64> {
 fn duration_from_response(json: &Value) -> Option<f64> {
     let from_usage = json
         .get("usage")
-        .and_then(|u| u.get("seconds"))
+        .and_then(|u| u.get("seconds").or_else(|| u.get("prompt_audio_seconds")))
         .and_then(Value::as_f64);
     let seconds = from_usage.or_else(|| json.get("duration").and_then(Value::as_f64))?;
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
