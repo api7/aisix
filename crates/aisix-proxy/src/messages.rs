@@ -7968,8 +7968,8 @@ event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"
             out.completion_tokens, 0,
             "completion zeroed when delivered==0"
         );
-        assert_eq!(out.cache_creation_tokens, 0);
-        assert_eq!(out.cache_read_tokens, 0);
+        assert_eq!(out.cache_creation_tokens, 3, "input side preserved");
+        assert_eq!(out.cache_read_tokens, 2, "input side preserved");
         assert_eq!(out.chunks_delivered, 0);
 
         // delivered>0: counts preserved.

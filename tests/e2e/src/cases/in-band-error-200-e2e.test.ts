@@ -33,7 +33,8 @@ import type { OpenAiUpstreamOptions } from "../harness/upstream-openai.js";
 // completion holding the partial text, whose choice carries the `error` and
 // `finish_reason: "error"`. The caller gets the error on every surface
 // translated through chat, the tokens the upstream billed are recorded, and no
-// other target runs the request again.
+// other target runs the request again. A stream says it with a top-level
+// `error` beside a choice finished with "error", after the partial text.
 //
 // An `error` that reports nothing (`{}`) beside a normal answer is not a
 // failure; some OpenAI-compatible servers send one on every success.
@@ -91,6 +92,7 @@ const brokenOff = (choice: Record<string, unknown>) => ({
   usage: { prompt_tokens: 11, completion_tokens: 4, total_tokens: 15 },
 });
 const BROKEN_OFF_GROUP = "ib-broken-off-group";
+const BROKEN_OFF_STREAM_GROUP = "ib-broken-off-stream-group";
 
 const BLOCKED_PHRASE = "a phrase the upstream never says";
 const AUDIO_ERROR_MESSAGE = "Audio transcription upstream is overloaded";
@@ -204,6 +206,15 @@ const MODELS: Record<string, Seeded> = {
     kind: "chat",
   },
   "ib-broken-off": { upstream: { nonStreamBody: brokenOff({ error: PROVIDER_ERROR }) }, kind: "responses-bridge" },
+  "ib-broken-off-stream": {
+    upstream: {
+      streamEvents: [
+        okChunk({ role: "assistant", content: PARTIAL }),
+        JSON.stringify({ ...JSON.parse(okChunk({ content: "" }, "error")), error: PROVIDER_ERROR }),
+      ],
+    },
+    kind: "responses-bridge",
+  },
   "ib-broken-off-bare": { upstream: { nonStreamBody: brokenOff({}) }, kind: "responses-bridge" },
   "ib-chat-empty-error-stream": { upstream: EMPTY_ERROR_STREAM, kind: "chat" },
   "ib-audio-live": { upstream: AUDIO_FAILURE, kind: "audio" },
@@ -370,19 +381,20 @@ describe("an upstream 200 that reports a failure in its body", () => {
         max_fallbacks: 1,
       },
     });
-    await seed.createModel({
-      display_name: BROKEN_OFF_GROUP,
-      routing: {
-        strategy: "failover",
-        targets: [{ model: "ib-broken-off" }, { model: "ib-chat-empty-error-ns" }],
-        max_fallbacks: 1,
-      },
-    });
+    for (const [group, first, second] of [
+      [BROKEN_OFF_GROUP, "ib-broken-off", "ib-chat-empty-error-ns"],
+      [BROKEN_OFF_STREAM_GROUP, "ib-broken-off-stream", "ib-chat-empty-error-stream"],
+    ]) {
+      await seed.createModel({
+        display_name: group,
+        routing: { strategy: "failover", targets: [{ model: first }, { model: second }], max_fallbacks: 1 },
+      });
+    }
     // Seeded last: the key authenticating implies the whole seed set is in
     // the snapshot.
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: [...Object.keys(MODELS), RESPONSES_GROUP, BROKEN_OFF_GROUP],
+      allowed_models: [...Object.keys(MODELS), RESPONSES_GROUP, BROKEN_OFF_GROUP, BROKEN_OFF_STREAM_GROUP],
       allowed_routes: ["*"],
     });
     const probe = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -514,6 +526,18 @@ describe("an upstream 200 that reports a failure in its body", () => {
         expect(row.get("prompt_tokens"), model).toBe("11");
         expect(row.get("completion_tokens"), model).toBe("4");
       }
+    });
+
+    test(`${path}: a stream the provider broke off ends in its error, and no other target answers`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const res = await post(path, { model: BROKEN_OFF_STREAM_GROUP, stream: true, ...request });
+      expect(res.status, res.text).toBe(200);
+      expect(res.text).toContain(PARTIAL);
+      expect(res.text).toContain(PROVIDER_MESSAGE);
+      expect(res.text).not.toContain(ANSWER);
+      const row = await usageRow(res.requestId);
+      expectInBandFailure(row, "502", PROVIDER_MESSAGE);
+      expect(Number(row.get("completion_tokens"))).toBeGreaterThan(0);
     });
   }
 
