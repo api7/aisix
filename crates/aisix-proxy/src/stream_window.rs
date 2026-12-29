@@ -549,6 +549,23 @@ impl<K: Ord + Clone> WindowHold<K> {
         !self.unmaskable && m.vouch == WindowVouch::Observes && by_text
     }
 
+    /// Whether member `i` is a local kind that [`Self::observes_segments`].
+    fn observes_sent_text(&self, i: usize) -> bool {
+        self.observes_segments(i) && !self.members[i].guardrail.moderates_segments()
+    }
+
+    /// The text member `i` judged before and reads again as context: a match
+    /// within it is counted already.
+    fn context(&self, i: usize) -> Vec<String> {
+        let m = &self.members[i];
+        (self.channels.iter())
+            .filter_map(|(k, c)| {
+                let (from, vouched) = (*m.from.get(k)?, *m.vouched.get(k)?);
+                (from < vouched).then(|| c.text[from - c.base..vouched - c.base].to_owned())
+            })
+            .collect()
+    }
+
     /// How far member `i` can judge each channel's text: to its end, but for
     /// text a `pii` match could still grow into, where a number cut short
     /// reads as another. A local kind that only observes text by text judges
@@ -557,7 +574,7 @@ impl<K: Ord + Clone> WindowHold<K> {
     fn judged(&self, i: usize) -> BTreeMap<K, usize> {
         let m = &self.members[i];
         let grows = matches!(m.vouch, WindowVouch::ReleasePoint | WindowVouch::Observes);
-        let sent_only = self.observes_segments(i) && !m.guardrail.moderates_segments();
+        let sent_only = self.observes_sent_text(i);
         self.channels
             .iter()
             .map(|(k, c)| {
@@ -765,6 +782,10 @@ impl<K: Ord + Clone> WindowHold<K> {
             .filter(|t| !t.is_empty())
             .collect();
         let (v, mut h) = check_local_texts(m.guardrail.as_ref(), texts);
+        uncount(
+            &mut h,
+            &check_local_texts(m.guardrail.as_ref(), self.context(i)).1,
+        );
         hits.append(&mut h);
         let ends = self.ends();
         self.scanned(i, ends, judged);
@@ -801,6 +822,8 @@ impl<K: Ord + Clone> WindowHold<K> {
                 let (v, mut h) = check_local_texts(guardrail.as_ref(), texts);
                 // The relay's segment pass counts the text still held.
                 uncount(&mut h, &check_local_texts(guardrail.as_ref(), held).1);
+                let context = self.context(i);
+                uncount(&mut h, &check_local_texts(guardrail.as_ref(), context).1);
                 hits.append(&mut h);
                 verdict = v;
             }
@@ -986,6 +1009,7 @@ impl<K: Ord + Clone> WindowHold<K> {
     /// Record a clean scan of member `i` over each channel's text up to
     /// `ends`, of which it `judged` the text up to there.
     fn scanned(&mut self, i: usize, ends: BTreeMap<K, usize>, judged: BTreeMap<K, usize>) {
+        let sent_only = self.observes_sent_text(i);
         let m = &mut self.members[i];
         let mut advanced = false;
         let mut kept = 0;
@@ -1003,6 +1027,10 @@ impl<K: Ord + Clone> WindowHold<K> {
             // a value's tail as a value.
             let from = if c.ended && vouched == c.end() {
                 vouched
+            } else if sent_only {
+                // Its next scan starts where this one stopped judging, which
+                // can be within a match.
+                c.base + tail_start(&c.text[..vouched - c.base], m.keep)
             } else {
                 vouched.min(c.base + tail_start(seen, m.keep))
             };
@@ -1627,12 +1655,13 @@ mod tests {
     /// response's end then holds the rest only.
     #[tokio::test]
     async fn a_monitored_local_match_released_in_part_is_reported() {
-        let table = aisix_core::ResourceTable::new();
         let phrase = "project falcon";
-        for (i, row) in [
+        for (size, overlap) in [(40, 16), (256, 64), (400, 16)] {
+            let table = aisix_core::ResourceTable::new();
+            for (i, row) in [
             serde_json::json!({"name": "enforcing", "kind": "pii", "hook_point": "output",
                 "detectors": [{"type": "email", "action": "mask"}],
-                "stream_processing_mode": "window", "window_size": 40, "window_overlap_size": 16}),
+                "stream_processing_mode": "window", "window_size": size, "window_overlap_size": overlap}),
             serde_json::json!({"name": "monitored", "kind": "keyword", "hook_point": "output",
                 "enforcement_mode": "monitor",
                 "patterns": [{"kind": "literal", "value": phrase}]}),
@@ -1643,30 +1672,35 @@ mod tests {
             let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
             table.insert(aisix_core::ResourceEntry::new(format!("g{i}"), row, 1));
         }
-        let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
-            &table,
-            None,
-            &aisix_guardrails::GuardrailEmbedderSlot::none(),
-        ));
-        for (at, tail) in (0..30).flat_map(|at| (0..12).map(move |tail| (at, tail))) {
-            let text = format!("{}{phrase} {}", "a ".repeat(at), "b ".repeat(tail));
-            let mut w = hold(Arc::clone(&chain));
-            let (mut hits, mut sent) = (Vec::new(), 0);
-            for c in text.chars() {
-                w.push(0, &c.to_string());
-                if w.due() {
-                    if let Some((_, h)) = w.scan_due("", 0, synth).await {
-                        hits.extend(h);
+            let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
+                &table,
+                None,
+                &aisix_guardrails::GuardrailEmbedderSlot::none(),
+            ));
+            for (at, tail) in (0..size).flat_map(|at| [0, 5, 11, size].map(move |tail| (at, tail)))
+            {
+                let text = format!("{}{phrase} {}", "a ".repeat(at), "b ".repeat(tail));
+                let mut w = hold(Arc::clone(&chain));
+                let (mut hits, mut sent) = (Vec::new(), 0);
+                for c in text.chars() {
+                    w.push(0, &c.to_string());
+                    if w.due() {
+                        if let Some((_, h)) = w.scan_due("", 0, synth).await {
+                            hits.extend(h);
+                        }
+                        sent += w.release(|l| l.clone()).0[&0].bytes;
                     }
-                    sent += w.release(|l| l.clone()).0[&0].bytes;
                 }
+                if let Some((_, h)) = w.scan_rest("", synth).await {
+                    hits.extend(h);
+                }
+                // What the relay's segment pass reads: the text still held.
+                hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
+                assert!(
+                    !hits.is_empty(),
+                    "{size}: missed at {at}/{tail}, {sent} bytes sent"
+                );
             }
-            if let Some((_, h)) = w.scan_rest("", synth).await {
-                hits.extend(h);
-            }
-            // What the relay's segment pass reads: the text still held.
-            hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
-            assert!(!hits.is_empty(), "missed at {at}/{tail}, {sent} bytes sent");
         }
     }
 
@@ -1719,33 +1753,47 @@ mod tests {
         }
     }
 
-    /// Wherever the last release falls, against the text and in it.
+    /// Wherever the releases fall, against the text and in it, whether or not
+    /// the monitored rule has a window of its own.
     #[tokio::test]
     async fn a_monitored_value_is_counted_once_at_the_end_of_the_response() {
-        for size in [40, 400] {
-            let table = aisix_core::ResourceTable::new();
-            for (i, row) in [
-            serde_json::json!({"name": "enforcing", "kind": "pii", "hook_point": "output",
-                "detectors": [{"type": "us_ssn", "action": "block"}],
-                "stream_processing_mode": "window", "window_size": size, "window_overlap_size": 16}),
-            serde_json::json!({"name": "monitored", "kind": "pii", "hook_point": "output",
-                "enforcement_mode": "monitor",
-                "stream_processing_mode": "window", "window_size": 64, "window_overlap_size": 16,
-                "detectors": [{"type": "email", "action": "mask"}]}),
-        ]
-        .into_iter()
-        .enumerate()
+        let sizes = [(40, 16), (256, 64), (400, 16)];
+        for (own_window, (size, overlap)) in [true, false]
+            .into_iter()
+            .flat_map(|w| sizes.map(|s| (w, s)))
         {
-            let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
-            table.insert(aisix_core::ResourceEntry::new(format!("g{i}"), row, 1));
-        }
+            let mut monitored = serde_json::json!({
+                "name": "monitored", "kind": "pii", "hook_point": "output",
+                "enforcement_mode": "monitor",
+                "detectors": [{"type": "email", "action": "mask"}],
+                "custom_patterns": [{"name": "id", "regex": r"employee id (\d{6})", "action": "mask"}],
+            });
+            if own_window {
+                monitored["stream_processing_mode"] = "window".into();
+                monitored["window_size"] = 64.into();
+                monitored["window_overlap_size"] = 16.into();
+            }
+            let enforcing = serde_json::json!({
+                "name": "enforcing", "kind": "pii", "hook_point": "output",
+                "detectors": [{"type": "us_ssn", "action": "block"}],
+                "stream_processing_mode": "window",
+                "window_size": size, "window_overlap_size": overlap,
+            });
+            let table = aisix_core::ResourceTable::new();
+            for (id, row) in [("g0", enforcing), ("g1", monitored)] {
+                let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
+                table.insert(aisix_core::ResourceEntry::new(id, row, 1));
+            }
             let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
                 &table,
                 None,
                 &aisix_guardrails::GuardrailEmbedderSlot::none(),
             ));
-            for (at, tail) in (0..60).flat_map(|at| (0..20).map(move |tail| (at, tail))) {
-                let text = format!("{}ann@example.com {}", "a ".repeat(at), "b ".repeat(tail));
+            for (at, tail, value) in (0..size).flat_map(|at| {
+                [0, 7, 19, size]
+                    .map(move |tail| (at, tail, ["ann@example.com", "employee id 123456"][at % 2]))
+            }) {
+                let text = format!("{}{value} {}", "a ".repeat(at), "b ".repeat(tail));
                 let mut w = hold(Arc::clone(&chain));
                 let (mut hits, mut sent) = (Vec::new(), 0);
                 for c in text.chars() {
@@ -1765,7 +1813,7 @@ mod tests {
                 let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
                 assert_eq!(
                     counted, 1,
-                    "{size}: at {at}/{tail}, {sent} bytes sent: {hits:?}"
+                    "{size}, {own_window}: at {at}/{tail}, {sent} bytes sent: {hits:?}"
                 );
             }
         }

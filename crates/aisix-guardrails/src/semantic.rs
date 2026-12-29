@@ -409,7 +409,12 @@ impl SemanticGuardrail {
                 {
                     let more = Box::pin(self.embed_in_pieces(piece, failure, open)).await;
                     out.vectors.extend(more.vectors);
-                    out.failed = out.failed.or(more.failed);
+                    // A failure other calls would get too is the one to act on.
+                    if let Some(failure) = more.failed {
+                        if out.failed.is_none() || failure.failure != EmbedFailure::TooLarge {
+                            out.failed = Some(failure);
+                        }
+                    }
                 }
                 Err(failure) => {
                     out.failed.get_or_insert(failure);
