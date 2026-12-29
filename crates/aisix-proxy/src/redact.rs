@@ -1684,54 +1684,44 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
     if !chain.redacts_output() {
         return counts;
     }
-    // A choice whose text this rewrites loses the log probabilities of
-    // that text.
+    // A choice whose text or tool-call input this rewrites loses the log
+    // probabilities of the tokens it was made of.
     let choices = std::iter::once((&mut resp.message, &mut resp.logprobs)).chain(
         resp.more_choices
             .iter_mut()
             .map(|c| (&mut c.message, &mut c.logprobs)),
     );
     for (message, logprobs) in choices {
-        let before = (
-            message.content.clone(),
-            message.content_blocks.clone(),
-            message.extra.get("refusal").cloned(),
-        );
+        let mut local = RedactionCounts::new();
         if let Some(content) = message.content.as_mut() {
-            apply_to_string(chain, Direction::Output, content, &mut counts);
+            apply_to_string(chain, Direction::Output, content, &mut local);
         } else if let Some(parts) = message.content_blocks.as_mut() {
             for part in parts.iter_mut() {
                 if part.get("type").and_then(Value::as_str) == Some("text") {
                     if let Some(text) = part.get_mut("text") {
-                        apply_to_value_string(chain, Direction::Output, text, &mut counts);
+                        apply_to_value_string(chain, Direction::Output, text, &mut local);
                     }
                 }
             }
         }
         if let Some(refusal) = message.extra.get_mut("refusal") {
-            apply_to_value_string(chain, Direction::Output, refusal, &mut counts);
+            apply_to_value_string(chain, Direction::Output, refusal, &mut local);
         }
         if let Some(tool_calls) = message.extra.get_mut("tool_calls") {
-            redact_tool_call_arguments(chain, Direction::Output, tool_calls, &mut counts);
+            redact_tool_call_arguments(chain, Direction::Output, tool_calls, &mut local);
         }
         if let Some(call) = message.extra.get_mut("function_call") {
             offer_tool_name(chain, Direction::Output, call.get("name"));
             if let Some(Value::String(s)) = call.get_mut("arguments") {
                 let mut owned = std::mem::take(s);
-                redact_json_encoded(chain, Direction::Output, &mut owned, &mut counts);
+                redact_json_encoded(chain, Direction::Output, &mut owned, &mut local);
                 *s = owned;
             }
         }
-        let after = (
-            &message.content,
-            &message.content_blocks,
-            message.extra.get("refusal"),
-        );
-        if (&before.0, &before.1, before.2.as_ref()) != after
-            && logprobs.as_ref().is_some_and(|v| !v.is_null())
-        {
+        if !local.is_empty() && logprobs.as_ref().is_some_and(|v| !v.is_null()) {
             *logprobs = Some(Value::Null);
         }
+        merge_counts(&mut counts, local);
     }
     counts
 }
@@ -1743,6 +1733,14 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
 pub(crate) fn drop_chunk_logprobs(chunk: &mut ChatChunk) {
     if chunk.logprobs.as_ref().is_some_and(|v| !v.is_null()) {
         chunk.logprobs = Some(Value::Null);
+    }
+}
+
+/// [`drop_chunk_logprobs`] on every chunk of `choice`, as a buffered answer
+/// loses them for the whole choice.
+fn drop_choice_logprobs(chunks: &mut [ChatChunk], choice: u32) {
+    for chunk in chunks.iter_mut().filter(|c| c.choice_index == choice) {
+        drop_chunk_logprobs(chunk);
     }
 }
 
@@ -1908,7 +1906,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
         };
         function.get_mut("arguments")
     }
-    for sites in channels.values() {
+    for (&(choice, _), sites) in &channels {
         let wrapped = sites.iter().any(|&(ci, ti)| {
             function_of(&chunks[ci], ti).is_some_and(|f| f.get(WRAPPED_INPUT).is_some())
         });
@@ -1943,6 +1941,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 });
             }
         }
+        drop_choice_logprobs(chunks, choice);
         merge_counts(&mut counts, local);
     }
     fn custom_input_slot(chunk: &mut ChatChunk, ti: usize) -> Option<&mut Value> {
@@ -1954,7 +1953,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
             .get_mut("custom")?
             .get_mut("input")
     }
-    for sites in custom_channels.values() {
+    for (&(choice, _), sites) in &custom_channels {
         let mut joined: String = sites
             .iter()
             .filter_map(|&(ci, ti)| {
@@ -1984,6 +1983,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 });
             }
         }
+        drop_choice_logprobs(chunks, choice);
         merge_counts(&mut counts, local);
     }
 
