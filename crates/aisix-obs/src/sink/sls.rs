@@ -261,7 +261,7 @@ fn to_log(record: &SinkRecord) -> Result<Log, SinkError> {
     let mut log = Log::from_unixtime(now_unix_secs());
     log.add_content_kv("schema_version", record.schema_version);
 
-    let usage = aisix_core::json::to_value(&record.usage)
+    let usage = aisix_core::json::to_value(record.usage.as_ref())
         .map_err(|e| SinkError::Permanent(format!("sls: serialize usage: {e}")))?;
     if let serde_json::Value::Object(fields) = usage {
         for (key, value) in fields {

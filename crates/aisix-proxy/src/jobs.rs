@@ -3181,7 +3181,7 @@ async fn attribute_batch_usage(
             ..Default::default()
         });
         state.otlp_fan_out.fan_out(
-            &event,
+            &std::sync::Arc::new(event),
             None,
             None,
             Some(&facts),

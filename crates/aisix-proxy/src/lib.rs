@@ -897,7 +897,7 @@ fn capture_streamed_output(
         cell.observe_responses_finish();
     }
     let snapshot = state.snapshot.load();
-    let exporters = snapshot.observability_exporters.entries();
+    let exporters = snapshot.observability_exporters.rows();
     if let Some(cap) = aisix_obs::content_capture_cap(exporters.iter().map(|e| &e.value)) {
         cell.capture_stream_output(aisix_obs::OutputCollector::new(wire, cap as usize));
     }

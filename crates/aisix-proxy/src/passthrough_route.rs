@@ -880,7 +880,7 @@ async fn dispatch(
     let content_cap = aisix_obs::content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     )

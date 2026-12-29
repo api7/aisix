@@ -269,15 +269,11 @@ impl Wire {
         now: i64,
         resp: ChatResponse,
         req: &ChatFormat,
-        content_cap: Option<u32>,
+        capture: Option<(&CapturedContent, u32)>,
     ) -> (Response, Option<CapturedContent>) {
-        let capture = content_cap.map(|cap| {
-            let content = CapturedContent::new(
-                &crate::chat::captured_request_json(req),
-                &resp.message.content_str(),
-                cap as usize,
-            );
-            (content, cap)
+        let capture = capture.map(|(prompt, cap)| {
+            let text = resp.message.content_str();
+            (prompt.clone().with_response(&text, cap as usize), cap)
         });
         let body = match self {
             Self::OpenAi => {
@@ -324,21 +320,18 @@ impl Wire {
 pub(crate) fn native_unary(
     raw: Vec<u8>,
     resp: ChatResponse,
-    req: &ChatFormat,
-    content_cap: Option<u32>,
+    capture: Option<(&CapturedContent, u32)>,
 ) -> (Response, Option<CapturedContent>) {
     let body = native::render_body(raw, &resp);
-    let content = content_cap.map(|cap| {
-        CapturedContent::new(
-            &crate::chat::captured_request_json(req),
-            &resp.message.content_str(),
-            cap as usize,
-        )
-        .with_output(
-            serde_json::from_slice(&body)
-                .ok()
-                .map(|v| OutputCollector::from_body(OutputWire::Gemini, cap as usize, &v)),
-        )
+    let content = capture.map(|(prompt, cap)| {
+        prompt
+            .clone()
+            .with_response(&resp.message.content_str(), cap as usize)
+            .with_output(
+                serde_json::from_slice(&body)
+                    .ok()
+                    .map(|v| OutputCollector::from_body(OutputWire::Gemini, cap as usize, &v)),
+            )
     });
     let response = (
         [(

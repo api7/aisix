@@ -75,6 +75,31 @@ pub(super) fn skim(payload: &str) -> Option<Skim<'_>> {
     (reader.at == reader.bytes.len()).then_some(reader.out)
 }
 
+/// How many bytes of a string come before its first quote, backslash or control
+/// character, eight at a time; `None` when there is no such byte.
+fn plain_len(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    // The high bit of every byte below `n`, for `n` up to 0x80. A borrow can
+    // also mark a byte above one that is, so only the lowest mark counts.
+    let below = |word: u64, n: u8| word.wrapping_sub(ONES * u64::from(n)) & !word & HIGH;
+    let mut at = 0;
+    while let Some(chunk) = bytes[at..].first_chunk() {
+        let word = u64::from_le_bytes(*chunk);
+        let found = below(word, 0x20)
+            | below(word ^ (ONES * u64::from(b'"')), 1)
+            | below(word ^ (ONES * u64::from(b'\\')), 1);
+        if found != 0 {
+            return Some(at + found.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    bytes[at..]
+        .iter()
+        .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
+        .map(|end| at + end)
+}
+
 struct Reader<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -228,10 +253,7 @@ impl<'a> Reader<'a> {
         let start = self.at;
         let mut escaped = false;
         loop {
-            let end = self.at
-                + self.bytes[self.at..]
-                    .iter()
-                    .position(|&b| b == b'"' || b == b'\\' || b < 0x20)?;
+            let end = self.at + plain_len(&self.bytes[self.at..])?;
             self.at = end + 1;
             match self.bytes[end] {
                 b'"' => return Some((start..end, escaped)),
@@ -309,5 +331,34 @@ impl<'a> Reader<'a> {
             _ => {}
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_len;
+
+    /// Against the byte-by-byte search, for every byte at every place of a
+    /// word, in front of every byte that could be mistaken for an end.
+    #[test]
+    fn plain_len_stops_at_the_first_byte_that_ends_a_run() {
+        let ends = |b: u8| b == b'"' || b == b'\\' || b < 0x20;
+        for len in 0..20 {
+            for at in 0..len {
+                for byte in 0..=u8::MAX {
+                    for around in [b'a', b'!', b'#', b' ', b']', 0x7f, 0x80, 0xff, b'"', 0] {
+                        let mut bytes = vec![b'a'; len];
+                        bytes[at..].fill(around);
+                        bytes[at] = byte;
+                        assert_eq!(
+                            plain_len(&bytes),
+                            bytes.iter().position(|&b| ends(b)),
+                            "{bytes:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(plain_len(b""), None);
     }
 }

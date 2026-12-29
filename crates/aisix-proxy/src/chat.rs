@@ -1832,7 +1832,7 @@ async fn dispatch(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );
@@ -2015,7 +2015,14 @@ async fn dispatch(
             crate::redact::redact_chat_format(resolved_chain.as_ref(), req),
         );
     }
-    crate::usage_attr::note_failure_request(snapshot, || captured_request_json(req));
+    // Nothing changes the request from here on, so what a failure row reports
+    // of it is also what the success paths capture.
+    let req: &ChatFormat = req;
+    let captured_prompt =
+        content_cap.map(|cap| CapturedContent::new(&captured_request_json(req), "", cap as usize));
+    if let Some(prompt) = &captured_prompt {
+        crate::attribution::note_failure_request(prompt.clone());
+    }
 
     // Key-level budgets, decided from the pushed budget documents.
     crate::budget::enforce_key(state, snapshot, auth).map_err(&with_model)?;
@@ -2623,7 +2630,7 @@ async fn dispatch(
         // Capture the prompt for content-capturing exporters; the response is
         // assembled inside the stream into `comp.response_text`. Both gated on
         // `content_cap` (None on the common content-free path).
-        let captured_prompt_for_telem = content_cap.map(|_| captured_request_json(req));
+        let captured_prompt_for_telem = captured_prompt.clone();
         // #790: the bridge sets `stream_options.include_usage` on every
         // streaming upstream leg, whatever the client sent — the usage that
         // produces is for the gateway's own accounting. It reaches the
@@ -2748,14 +2755,9 @@ async fn dispatch(
                 &client_for_telem,
                 // Prompt captured up front, response assembled across the
                 // stream into `comp.response_text`; both gated on the cap.
-                match (&captured_prompt_for_telem, content_cap) {
-                    (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                        prompt,
-                        &comp.response_text,
-                        cap as usize,
-                    )),
-                    _ => None,
-                },
+                captured_prompt_for_telem
+                    .zip(content_cap)
+                    .map(|(prompt, cap)| prompt.with_response(&comp.response_text, cap as usize)),
                 // The stream's Drop-guard emit IS the request's end —
                 // body EOF or client drop.
                 /* terminal */
@@ -3357,7 +3359,8 @@ async fn dispatch(
                         envelope_key.as_ref(),
                     );
                 }
-                let (mut response, captured_content) = wire.unary(now, cached, req, content_cap);
+                let (mut response, captured_content) =
+                    wire.unary(now, cached, req, captured_prompt.as_ref().zip(content_cap));
                 if state.expose_debug_headers {
                     response
                         .headers_mut()
@@ -4064,9 +4067,10 @@ async fn dispatch(
     if winner_wire == Wire::OpenAi {
         crate::responses_upstream::seal_message(&mut upstream.message, envelope_key.as_ref());
     }
+    let capture = captured_prompt.as_ref().zip(content_cap);
     let (mut response, captured_content) = match native_raw {
-        Some(raw) => gemini::native_unary(raw, upstream, req, content_cap),
-        None => winner_wire.unary(now, upstream, req, content_cap),
+        Some(raw) => gemini::native_unary(raw, upstream, capture),
+        None => winner_wire.unary(now, upstream, req, capture),
     };
     // Header only when the gate was open — policy-disabled requests have
     // no cache header at all so a user can tell at a glance whether the

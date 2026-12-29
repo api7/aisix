@@ -1321,7 +1321,7 @@ async fn responses_to_target(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );
@@ -2549,7 +2549,7 @@ async fn responses_cross_provider_to_target(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );
