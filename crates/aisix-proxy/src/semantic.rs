@@ -410,6 +410,7 @@ pub(crate) async fn resolve(
             prompt,
             request_id,
             routing.client,
+            default_target.authorized,
         )
         .await
         {
@@ -623,7 +624,8 @@ fn serve_route(
         routing,
         &route.target_ref(snapshot),
         Some(default_target),
-    )?;
+    )
+    .inspect_err(|_| note_unserved(score, pinned))?;
     // `x-aisix-route` reports the route that actually served the request:
     // a winner displaced by its target's gates is a fall-through to
     // `default`, not a served route.
@@ -639,6 +641,16 @@ fn serve_route(
     Ok(eligible.into_dispatch(name))
 }
 
+/// Record a route that was decided on and whose request nothing could serve.
+fn note_unserved(score: Option<f64>, pinned: bool) {
+    crate::attribution::note_semantic_decision(SemanticAccessLog {
+        route: None,
+        score,
+        fallback: Some(SemanticFallback::TargetUnavailable),
+        pinned,
+    });
+}
+
 /// Text blocks a client injects into a user turn beside the human ask, as
 /// `(opening, closing)` delimiters, lowercase: they match case-insensitively.
 #[derive(Clone, Copy)]
@@ -647,9 +659,10 @@ pub(crate) struct InjectedBlocks(&'static [(&'static str, &'static str)]);
 const REMINDER: (&str, &str) = ("<system-reminder>", "</system-reminder>");
 
 /// What Codex puts in user turns of its own: the AGENTS.md instructions,
-/// environment context and plugin hints.
-const CODEX_BLOCKS: [(&str, &str); 6] = [
+/// environment context, plugin hints and the skills a prompt names.
+const CODEX_BLOCKS: [(&str, &str); 7] = [
     REMINDER,
+    ("<skill>", "</skill>"),
     ("<environment_context>", "</environment_context>"),
     ("<recommended_plugins>", "</recommended_plugins>"),
     ("<user_instructions>", "</user_instructions>"),
@@ -688,8 +701,14 @@ where
     P: IntoIterator<Item = &'a str>,
 {
     for parts in user_turns {
-        let joined = parts.into_iter().collect::<Vec<_>>().join(" ");
-        let text = strip_blocks(&joined, blocks);
+        // Part by part: a client injects a block whole, so one that opens in
+        // the user's own words does not close in the next part.
+        let text = parts
+            .into_iter()
+            .map(|part| strip_blocks(part, blocks))
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         if !text.is_empty() {
             return text;
         }
@@ -983,7 +1002,7 @@ const CLASSIFIER_QUESTION: &str = "route";
 const CLASSIFIER_INSTRUCTIONS: &str =
     "Which route should handle this user request to an AI assistant?";
 const GEMINI_DECISION_MODEL: &str = "gemini-decision-1";
-const GEMINI_NO_MATCH: &str = "no_match";
+const NO_MATCH: &str = "no_match";
 
 #[derive(serde::Serialize)]
 struct ClassifierRequest<'a> {
@@ -1012,17 +1031,30 @@ struct ClassifierChoice<'a> {
     criteria: Criteria<'a>,
 }
 
-/// The authorized routes in configured order. Gemini Decision requires
-/// at least two choice options, so a single route is paired with a miss.
+/// The authorized routes in configured order. A choice of one says nothing
+/// about the prompt, so a single route is paired with a miss: always for
+/// Gemini Decision, which requires two options, and for Jev when the caller
+/// may use the default a miss is served by.
 #[derive(Clone, Copy)]
 struct Criteria<'a> {
     routes: &'a [&'a SemanticRoute],
     kind: ClassifierType,
+    default_authorized: bool,
 }
 
 impl Criteria<'_> {
     fn has_no_match(&self) -> bool {
-        self.kind == ClassifierType::GeminiDecision && self.routes.len() == 1
+        self.routes.len() == 1
+            && (self.kind == ClassifierType::GeminiDecision || self.default_authorized)
+    }
+
+    /// The miss's option key, apart from the one route's own name.
+    fn no_match_key(&self) -> &'static str {
+        if self.kind == ClassifierType::Jev && self.routes.iter().any(|r| r.name == NO_MATCH) {
+            "no_match_other"
+        } else {
+            NO_MATCH
+        }
     }
 }
 
@@ -1043,7 +1075,7 @@ impl serde::Serialize for Criteria<'_> {
         }
         if has_no_match {
             map.serialize_entry(
-                GEMINI_NO_MATCH,
+                self.no_match_key(),
                 "The request does not fit the offered route.",
             )?;
         }
@@ -1069,8 +1101,8 @@ struct ClassifierAnswer {
 }
 
 /// Ask the classifier which route fits `prompt`. Returns the index of the
-/// route it picked and its confidence. The supplemental Gemini choice
-/// returns no route.
+/// route it picked and its confidence. The supplemental miss choice returns
+/// no route.
 /// Every way the call can fail comes back as `Err` with a reason for the
 /// log, and the caller applies `classifier.on_failure`.
 ///
@@ -1084,9 +1116,16 @@ async fn classify(
     prompt: &str,
     request_id: &str,
     client: Option<&crate::client_ip::ClientContext>,
+    default_authorized: bool,
 ) -> Result<(Option<usize>, f64), (DecisionFailure, String)> {
     crate::attribution::detached(classify_inner(
-        snapshot, routes, classifier, prompt, request_id, client,
+        snapshot,
+        routes,
+        classifier,
+        prompt,
+        request_id,
+        client,
+        default_authorized,
     ))
     .await
 }
@@ -1217,13 +1256,18 @@ async fn classify_inner(
     prompt: &str,
     request_id: &str,
     client: Option<&crate::client_ip::ClientContext>,
+    default_authorized: bool,
 ) -> Result<(Option<usize>, f64), (DecisionFailure, String)> {
     use DecisionFailure::{ClassifierInvalidResponse, ClassifierUnavailable, ClassifierUpstream};
     let target =
         classifier_target(snapshot, classifier).map_err(|msg| (ClassifierUnavailable, msg))?;
     let pk = &target.pk.value;
     let kind = classifier.r#type;
-    let criteria = Criteria { routes, kind };
+    let criteria = Criteria {
+        routes,
+        kind,
+        default_authorized,
+    };
     let body = serde_json::to_vec(&ClassifierRequest {
         input: match kind {
             ClassifierType::Jev => ClassifierInput::State(prompt),
@@ -1354,7 +1398,7 @@ async fn classify_inner(
         ClassifierInvalidResponse,
         "classifier response carries no answer to the routing question".to_owned(),
     ))?;
-    if criteria.has_no_match() && answer.choice == GEMINI_NO_MATCH {
+    if criteria.has_no_match() && answer.choice == criteria.no_match_key() {
         return Ok((None, answer.confidence));
     }
     let picked = routes
@@ -1386,17 +1430,49 @@ impl Candidate {
     }
 }
 
-fn candidate_for_target(snapshot: &AisixSnapshot, alias: &str) -> Result<Candidate, ProxyError> {
-    let entry = snapshot.models.get_by_name(alias).ok_or_else(|| {
-        ProxyError::InvalidRequest(format!(
-            "semantic router target {alias:?} does not resolve to a known model",
-        ))
-    })?;
-    Ok(if entry.value.is_routing() {
-        Candidate::Group(entry)
-    } else {
-        Candidate::Direct(entry)
-    })
+/// The target named `alias`, or `None` when the configuration cannot serve
+/// it: a row the loader rejected, a dangling reference in a resources file, or
+/// a kind a router does not dispatch to. Named in the log, throttled as the
+/// health exclusions are.
+fn candidate_for_target(
+    state: &ProxyState,
+    snapshot: &AisixSnapshot,
+    router: &Model,
+    alias: &str,
+) -> Option<Candidate> {
+    let reason = match snapshot.models.get_by_name(alias) {
+        None => "model_not_configured",
+        Some(entry) if entry.value.is_routing() => return Some(Candidate::Group(entry)),
+        Some(entry)
+            if entry.value.is_ensemble()
+                || entry.value.is_semantic()
+                || entry.value.is_embedding() =>
+        {
+            "model_kind_not_dispatchable"
+        }
+        Some(entry)
+            if entry
+                .value
+                .provider_key_id
+                .as_deref()
+                .is_some_and(|id| snapshot.provider_keys.get_by_id(id).is_some()) =>
+        {
+            return Some(Candidate::Direct(entry));
+        }
+        Some(_) => "provider_key_not_configured",
+    };
+    if state
+        .runtime_status
+        .should_log_exclusion(&router.display_name, alias, reason)
+    {
+        tracing::warn!(
+            router = %router.display_name,
+            target_model = alias,
+            reason,
+            "semantic target excluded before dispatch",
+        );
+    }
+    None
 }
 
 /// The target [`select_eligible`] picked.
@@ -1426,6 +1502,8 @@ impl Eligible {
 /// semantic single-winner analogue of the group filter
 /// (`routing::targets_allowed_for_ip` + `filter_attempt_models`):
 ///
+/// - a target the configuration cannot serve is dropped, and with none left
+///   the request fails as a configuration error;
 /// - the target's client-IP allowlist is a HARD gate: an excluded
 ///   candidate is dropped, and with every candidate excluded the caller
 ///   gets the same 403 as the entry gate, naming only the alias they
@@ -1454,14 +1532,15 @@ fn select_eligible(
     fallback: Option<&DefaultTarget<'_>>,
 ) -> Result<Eligible, ProxyError> {
     let mut candidates: Vec<(Candidate, bool)> = Vec::with_capacity(2);
-    candidates.push((candidate_for_target(snapshot, primary)?, false));
+    candidates.extend(
+        candidate_for_target(state, snapshot, router, primary).map(|target| (target, false)),
+    );
     if let Some(default) = fallback.filter(|default| default.alias != primary) {
-        // A dangling `default` only matters when it must actually serve;
-        // as a mere fallback candidate it is skipped, not fatal.
         if default.authorized {
-            if let Ok(candidate) = candidate_for_target(snapshot, default.alias) {
-                candidates.push((candidate, true));
-            }
+            candidates.extend(
+                candidate_for_target(state, snapshot, router, default.alias)
+                    .map(|target| (target, true)),
+            );
         } else if let Some(crate::routing::TargetFilter::Gemini(admits)) = routing.target_filter {
             // An ACL-denied default may still affect Gemini's compatibility
             // with a Chat cache entry keyed on the router alias.
@@ -1473,6 +1552,12 @@ fn select_eligible(
                 admits(&entry.value);
             }
         }
+    }
+    if candidates.is_empty() {
+        // The log names the targets; the caller addressed only the router.
+        return Err(ProxyError::Bridge(aisix_gateway::BridgeError::Config(
+            "no semantic routing target has both its model and its provider key configured".into(),
+        )));
     }
     candidates.retain(|(candidate, fell_back)| {
         let allowed = candidate.model().ip_allowed(routing.source_ip);
@@ -1545,11 +1630,7 @@ fn select_eligible(
     for (i, (candidate, _)) in candidates.iter().enumerate() {
         match candidate {
             Candidate::Direct(entry) => {
-                let stale_after = entry
-                    .value
-                    .background_model_check
-                    .as_ref()
-                    .map(|cfg| std::time::Duration::from_secs(cfg.stale_after_seconds));
+                let stale_after = crate::health::stale_after(&entry.value);
                 if matches!(
                     state
                         .runtime_status
@@ -1828,18 +1909,19 @@ async fn embed_texts_inner(
         .ok_or(ProxyError::ProviderUnavailable)?;
     let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
     let dimensions = model.embedding.as_ref().map(|e| e.dimensions);
+    let expected_count = texts.len();
 
-    let sent = texts.len();
     let req = EmbeddingRequest {
         extra: Default::default(),
         token_input: None,
         model: upstream_model,
+        input_was_single: texts.len() == 1,
         input: texts,
-        input_was_single: sent == 1,
         encoding_format: Some("float".to_string()),
         dimensions,
         input_type: None,
         embedding_types: None,
+        reject_truncation: purpose == InternalCallPurpose::SemanticCacheEmbedding,
     };
     let ctx = {
         let base = crate::dispatch::bridge_ctx(
@@ -1932,11 +2014,11 @@ async fn embed_texts_inner(
             }
         }
     }
-    if out.len() != sent {
+    if out.len() != expected_count {
         return Err(EmbedTextsError::UnusableResponse(format!(
             "embedding endpoint returned {} vectors for {} inputs",
             out.len(),
-            sent,
+            expected_count,
         )));
     }
     Ok(out)
@@ -2327,6 +2409,7 @@ mod tests {
         let cases = [
             "<environment_context>\n  <cwd>/repo</cwd>\n</environment_context>",
             "<recommended_plugins>p</recommended_plugins>",
+            "<skill>\n<name>demo</name>\n<path>skills/demo/SKILL.md</path>\nbody\n</skill>",
             "<user_instructions>u</user_instructions>",
             "<environments_instructions>e</environments_instructions>",
             "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nbe terse\n</INSTRUCTIONS>",
@@ -2374,6 +2457,16 @@ mod tests {
         ];
         assert_eq!(classification_text(turns, GENERIC), "review the contract");
         assert_eq!(classification_text(Vec::<Vec<&str>>::new(), GENERIC), "");
+
+        // A block that opens in one part does not close in another.
+        let quoted: Vec<Vec<&str>> = vec![vec![
+            "what does <system-reminder> do",
+            "<system-reminder>r</system-reminder>",
+        ]];
+        assert_eq!(
+            classification_text(quoted, GENERIC),
+            "what does <system-reminder> do"
+        );
 
         // A Codex turn holding only what Codex injected is skipped.
         let codex_turns: Vec<Vec<&str>> = vec![
