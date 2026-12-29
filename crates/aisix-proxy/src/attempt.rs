@@ -97,6 +97,8 @@ pub(crate) struct RoutingTelemetry {
     /// the same chokepoints the per-attempt metrics use, so a dispatch
     /// path cannot record an attempt without its span boundaries.
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
+    /// See [`Self::for_token_count`].
+    token_count: bool,
 }
 
 /// The target of an attempt about to be dispatched, as
@@ -126,6 +128,16 @@ impl RoutingTelemetry {
         }
     }
 
+    /// Telemetry of a token-counting request. Its attempts leave the
+    /// `least_latency` ranking alone: an upstream without a counting endpoint
+    /// answers 404 there and still serves completions.
+    pub fn for_token_count(requested_model: &str) -> Self {
+        Self {
+            token_count: true,
+            ..Self::for_request(requested_model)
+        }
+    }
+
     /// Attach the request's trace bundle so attempt boundaries land on it.
     pub fn with_trace(
         mut self,
@@ -148,6 +160,11 @@ impl RoutingTelemetry {
     pub fn record(&mut self, state: &crate::state::ProxyState, rec: AttemptRecord) {
         if rec.dispatched {
             Self::record_deployment(state, &rec.target_model_id, rec.status);
+        }
+        if !self.token_count && is_target_failure(&rec.error_class, rec.status) {
+            state
+                .runtime_status
+                .record_target_failure(&rec.target_model_id, rec.latency_ms);
         }
         if rec.kind == "fallback" {
             state.metrics.record_routing_fallback(
@@ -380,6 +397,23 @@ pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
         BridgeError::InvalidUpstreamCredentials(_) => "invalid_credentials",
         BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. } => "transport",
         BridgeError::StreamAborted => "stream_aborted",
+    }
+}
+
+/// Whether an attempt's [`routing_error_class`] and status say the target
+/// itself failed, rather than the caller's request or a limit of the
+/// gateway's own.
+fn is_target_failure(error_class: &str, status: u16) -> bool {
+    match error_class {
+        "timeout" | "transport" | "stream_aborted" | "invalid_config" | "invalid_credentials" => {
+            true
+        }
+        "upstream_status" | "upstream_in_band" => {
+            matches!(status, 401 | 403 | 404 | 408 | 429 | 500..)
+        }
+        // 501 is a capability the target's adapter lacks.
+        "config" => status == 500,
+        _ => false,
     }
 }
 

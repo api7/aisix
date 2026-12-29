@@ -607,6 +607,20 @@ pub struct HealthTracker {
 /// jitter, roughly matching LiteLLM's last-10-samples moving average.
 const LATENCY_EWMA_ALPHA: f64 = 0.3;
 
+/// How long a target whose latest attempt failed ranks last under
+/// `least_latency` before one request is routed by its normal rank again.
+const FAILED_TARGET_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A target whose latest attempt failed, as `least_latency` ranks it.
+#[derive(Debug, Clone, Copy)]
+struct FailedTarget {
+    /// When the failed attempt was sent. Only the success of an attempt sent
+    /// no earlier clears the failure.
+    sent_at: Instant,
+    /// The target ranks last until then.
+    retry_at: Instant,
+}
+
 /// Minimum gap between two `routing candidate excluded` lines for the same
 /// (target, reason). The exclusion happens on the per-request routing path,
 /// so an unthrottled line would be one log per request for as long as a
@@ -660,6 +674,13 @@ pub struct ModelRuntimeStatusTracker {
     /// `in_flight`: measuring a target must not create the entry a first
     /// success publishes `aisix_deployment_state` from.
     latency_ewma_ms: DashMap<String, f64>,
+    /// Targets whose latest attempt failed, also read by `least_latency`.
+    failed_targets: DashMap<String, FailedTarget>,
+}
+
+fn attempt_sent_at(now: Instant, latency_ms: u32) -> Instant {
+    now.checked_sub(Duration::from_millis(u64::from(latency_ms)))
+        .unwrap_or(now)
 }
 
 /// RAII guard that decrements a target's in-flight counter when dropped.
@@ -775,6 +796,7 @@ impl ModelRuntimeStatusTracker {
             exclusion_log: DashMap::new(),
             in_flight: DashMap::new(),
             latency_ewma_ms: DashMap::new(),
+            failed_targets: DashMap::new(),
         }
     }
 
@@ -1086,6 +1108,53 @@ impl ModelRuntimeStatusTracker {
                 *prev = LATENCY_EWMA_ALPHA * sample + (1.0 - LATENCY_EWMA_ALPHA) * *prev;
             })
             .or_insert(sample);
+        if self.failed_targets.contains_key(model_id) {
+            let sent_at = attempt_sent_at(Instant::now(), latency_ms);
+            self.failed_targets
+                .remove_if(model_id, |_, failed| sent_at >= failed.sent_at);
+        }
+    }
+
+    /// Record a failed attempt that is the target's fault, so that
+    /// `least_latency` ranks it last for [`FAILED_TARGET_RETRY_INTERVAL`].
+    pub(crate) fn record_target_failure(&self, model_id: &str, latency_ms: u32) {
+        if !self.bookkeeping_active() {
+            return;
+        }
+        let now = Instant::now();
+        let sent_at = attempt_sent_at(now, latency_ms);
+        let retry_at = now + FAILED_TARGET_RETRY_INTERVAL;
+        self.failed_targets
+            .entry(model_id.to_string())
+            .and_modify(|failed| {
+                failed.sent_at = failed.sent_at.max(sent_at);
+                failed.retry_at = retry_at;
+            })
+            .or_insert(FailedTarget { sent_at, retry_at });
+    }
+
+    /// When a target that ranks last after a failure is next tried by its
+    /// normal rank; `None` when it already is.
+    pub(crate) fn ranks_last_until(&self, model_id: &str) -> Option<Instant> {
+        self.failed_targets
+            .get(model_id)
+            .map(|failed| failed.retry_at)
+            .filter(|retry_at| *retry_at > Instant::now())
+    }
+
+    /// A request is about to go to `model_id` first. If the target failed and
+    /// is due another try, this request is that try: the target ranks last
+    /// for the others until it succeeds or the interval passes again.
+    pub(crate) fn claim_retry(&self, model_id: &str) {
+        if !self.failed_targets.contains_key(model_id) {
+            return;
+        }
+        if let Some(mut failed) = self.failed_targets.get_mut(model_id) {
+            let now = Instant::now();
+            if failed.retry_at <= now {
+                failed.retry_at = now + FAILED_TARGET_RETRY_INTERVAL;
+            }
+        }
     }
 
     /// Current latency EWMA (ms) for `model_id`, or `None` if never sampled.
@@ -1468,6 +1537,34 @@ mod tests {
                 Some(DeploymentState::Healthy)
             );
         }
+    }
+
+    /// Ages a recorded failure so the retry is due.
+    fn make_retry_due(t: &ModelRuntimeStatusTracker, id: &str) {
+        t.failed_targets.get_mut(id).unwrap().retry_at = Instant::now();
+    }
+
+    #[test]
+    fn a_due_retry_goes_to_one_request() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.record_target_failure("m", 0);
+        assert!(t.ranks_last_until("m").is_some());
+        make_retry_due(&t, "m");
+        assert!(t.ranks_last_until("m").is_none());
+        t.claim_retry("m");
+        assert!(t.ranks_last_until("m").is_some());
+        t.record_latency("m", 0);
+        assert!(t.ranks_last_until("m").is_none());
+    }
+
+    #[test]
+    fn a_success_sent_before_the_failed_attempt_does_not_clear_the_failure() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.record_target_failure("m", 10);
+        t.record_latency("m", 60_000);
+        assert!(t.ranks_last_until("m").is_some());
+        t.record_latency("m", 0);
+        assert!(t.ranks_last_until("m").is_none());
     }
 
     #[test]

@@ -30,7 +30,8 @@
 //! - **least_cost**: cheapest target first, by combined input+output per-1K
 //!   price; targets without a `cost` rank last.
 //! - **least_latency**: fastest target first, by an EWMA of observed upstream
-//!   latency; targets with no samples yet rank first (probe, then exploit).
+//!   latency; targets with no samples yet rank first (probe, then exploit),
+//!   and a target whose latest attempt failed ranks last between retries.
 //! - **least_busy**: least-loaded target first, by in-flight requests
 //!   divided by target `weight` (the APISIX least_conn score).
 
@@ -1252,11 +1253,19 @@ fn cost_key(pricing: &PricingIndex, model: &Model) -> f64 {
 
 /// Observed-latency key used to rank `least_latency` targets. A target with
 /// no latency samples yet sorts first (treated as −∞) so it gets probed;
-/// once it has an EWMA it ranks by that.
-fn latency_key(runtime_status: &crate::ModelRuntimeStatusTracker, id: &str) -> f64 {
-    runtime_status
-        .latency_ewma_ms(id)
-        .unwrap_or(f64::NEG_INFINITY)
+/// once it has an EWMA it ranks by that. Targets waiting out a failure sort
+/// after every other one, the next due for a retry first, so a group whose
+/// targets have all failed takes turns.
+fn latency_key(
+    runtime_status: &crate::ModelRuntimeStatusTracker,
+    id: &str,
+) -> (Option<std::time::Instant>, f64) {
+    (
+        runtime_status.ranks_last_until(id),
+        runtime_status
+            .latency_ewma_ms(id)
+            .unwrap_or(f64::NEG_INFINITY),
+    )
 }
 
 /// Rank the resolved attempt list by the strategy's runtime metric,
@@ -1282,7 +1291,9 @@ fn order_attempts_by_metric(
         }
         RoutingStrategy::LeastLatency => {
             attempts.sort_by(|a, b| {
-                latency_key(runtime_status, &a.id).total_cmp(&latency_key(runtime_status, &b.id))
+                let (a_waits, a_latency) = latency_key(runtime_status, &a.id);
+                let (b_waits, b_latency) = latency_key(runtime_status, &b.id);
+                a_waits.cmp(&b_waits).then(a_latency.total_cmp(&b_latency))
             });
         }
         RoutingStrategy::LeastBusy => {
@@ -1785,6 +1796,11 @@ pub(crate) fn resolve_attempt_models(
             pricing,
         );
         resolved.sort_by_key(|a| std::cmp::Reverse(a.priority));
+        if routing.strategy == RoutingStrategy::LeastLatency && !req.counting {
+            if let Some(first) = resolved.first() {
+                runtime_status.claim_retry(&first.id);
+            }
+        }
     }
     if let Some(origin) = req.context_origin {
         resolved = pin_context_origin(snapshot, runtime_status, routing, resolved, origin);

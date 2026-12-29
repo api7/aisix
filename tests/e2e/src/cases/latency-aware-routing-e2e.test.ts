@@ -7,7 +7,9 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitStatusConfigSynced,
   type OpenAiUpstream,
+  type OpenAiUpstreamOptions,
   type SpawnedApp,
 } from "../harness/index.js";
 
@@ -158,5 +160,228 @@ describe("latency-aware (least_latency) routing e2e", () => {
     ]);
     expect(fast.receivedRequests.length - fastBaseline).toBe(5);
     expect(slow.receivedRequests.length - slowBaseline).toBe(0);
+  });
+
+  function errorBody(status: number) {
+    return { error: { message: `upstream ${status}`, type: "upstream" } };
+  }
+
+  /**
+   * A `least_latency` group over one upstream per entry, in declaration
+   * order, once the gateway has applied it.
+   */
+  async function createGroup(
+    name: string,
+    targets: OpenAiUpstreamOptions[],
+    model: Record<string, unknown> = {},
+  ): Promise<OpenAiUpstream[]> {
+    if (!app || !seed) throw new Error("app not started");
+    const started: OpenAiUpstream[] = [];
+    for (const [i, options] of targets.entries()) {
+      const upstream = await startOpenAiUpstream(options);
+      started.push(upstream);
+      upstreams.push(upstream);
+      await createOpenAiModel(`${name}-${i}`, upstream, model);
+    }
+    await seed.createModel({
+      display_name: name,
+      routing: {
+        strategy: "least_latency",
+        targets: targets.map((_, i) => ({ model: `${name}-${i}` })),
+      },
+    });
+    await waitStatusConfigSynced(app.metricsUrl, seed);
+    return started;
+  }
+
+  async function post(path: string, body: Record<string, unknown>) {
+    const res = await fetch(`${app!.proxyUrl}${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${CALLER_PLAINTEXT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, text: await res.text() };
+  }
+
+  const chat = (model: string) =>
+    post("/v1/chat/completions", {
+      model,
+      messages: [{ role: "user", content: "hi" }],
+    });
+
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // Past the interval after which a failed target is tried again.
+  const RETRY_DUE_MS = 5_500;
+
+  const messages = [{ role: "user", content: "hi" }];
+  const endpoints: Array<[string, string, Record<string, unknown>]> = [
+    ["chat completions", "/v1/chat/completions", { messages }],
+    ["streamed chat completions", "/v1/chat/completions", { messages, stream: true }],
+    ["messages", "/v1/messages", { messages, max_tokens: 16 }],
+    ["responses", "/v1/responses", { input: "hi" }],
+    ["embeddings", "/v1/embeddings", { input: "hi" }],
+  ];
+  test.concurrent.each(endpoints)(
+    "a target that has only failed stops being tried first on %s",
+    async (label, path, body) => {
+      if (!etcdReachable) return;
+      const name = `lat-401-${label.replaceAll(" ", "-")}`;
+      const healthy: OpenAiUpstreamOptions =
+        path === "/v1/embeddings"
+          ? {
+              nonStreamBody: {
+                object: "list",
+                model: "gpt-4o-mini",
+                data: [{ object: "embedding", index: 0, embedding: [0.1] }],
+                usage: { prompt_tokens: 1, total_tokens: 1 },
+              },
+            }
+          : path === "/v1/responses"
+            ? {
+                nonStreamBody: {
+                  id: "resp_1",
+                  object: "response",
+                  status: "completed",
+                  model: "gpt-4o-mini",
+                  output: [],
+                  usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+                },
+              }
+            : body.stream
+              ? {
+                  streamEvents: [
+                    JSON.stringify({
+                      id: "c",
+                      object: "chat.completion.chunk",
+                      created: 1,
+                      model: "gpt-4o-mini",
+                      choices: [
+                        { index: 0, delta: { content: "ok" }, finish_reason: "stop" },
+                      ],
+                    }),
+                    "[DONE]",
+                  ],
+                }
+              : { nonStreamBody: okBody("ok") };
+      const [broken, working] = await createGroup(name, [
+        { status: 401, errorBody: errorBody(401) },
+        healthy,
+      ]);
+
+      expect((await post(path, { model: name, ...body })).status).toBe(401);
+      for (let i = 0; i < 3; i++) {
+        expect((await post(path, { model: name, ...body })).status).toBe(200);
+      }
+      expect(broken.receivedRequests.length).toBe(1);
+      expect(working.receivedRequests.length).toBe(3);
+    },
+  );
+
+  test.concurrent("a failed target gets one request once its retry is due", async () => {
+    if (!etcdReachable) return;
+    const [broken, working] = await createGroup("lat-retry", [
+      { status: 403, errorBody: errorBody(403), responseDelayMs: 300 },
+      { nonStreamBody: okBody("ok") },
+    ]);
+    expect((await chat("lat-retry")).status).toBe(403);
+    expect((await chat("lat-retry")).status).toBe(200);
+
+    await sleep(RETRY_DUE_MS);
+    const statuses = [];
+    const probe = chat("lat-retry");
+    await sleep(100);
+    for (let i = 0; i < 4; i++) statuses.push((await chat("lat-retry")).status);
+    expect(statuses).toEqual([200, 200, 200, 200]);
+    expect((await probe).status).toBe(403);
+    expect(broken.receivedRequests.length).toBe(2);
+    expect(working.receivedRequests.length).toBe(5);
+  });
+
+  test.concurrent("one success gives a target its rank back", async () => {
+    if (!etcdReachable) return;
+    const [fast, slow] = await createGroup("lat-recover", [
+      {
+        nonStreamBody: okBody("fast"),
+        scriptedResponses: [
+          { nonStreamBody: okBody("fast") },
+          { status: 500, errorBody: errorBody(500) },
+        ],
+      },
+      { nonStreamBody: okBody("slow"), responseDelayMs: 300 },
+    ]);
+    // Measure both, then have the fast one fail once: the request fails over.
+    expect((await chat("lat-recover")).text).toContain("fast");
+    expect((await chat("lat-recover")).text).toContain("slow");
+    expect((await chat("lat-recover")).text).toContain("slow");
+    const served = async () => (await chat("lat-recover")).text.includes("fast");
+    expect(await served()).toBe(false);
+    expect(fast.receivedRequests.length).toBe(2);
+
+    await sleep(RETRY_DUE_MS);
+    expect([await served(), await served(), await served()]).toEqual([true, true, true]);
+    expect(slow.receivedRequests.length).toBe(3);
+  });
+
+  test.concurrent("a rejected request says nothing about the target", async () => {
+    if (!etcdReachable) return;
+    for (const status of [400, 422]) {
+      const name = `lat-${status}`;
+      const [first, second] = await createGroup(name, [
+        {
+          nonStreamBody: okBody("first"),
+          scriptedResponses: [{ status, errorBody: errorBody(status) }],
+        },
+        { nonStreamBody: okBody("second") },
+      ]);
+      expect((await chat(name)).status).toBe(status);
+      expect((await chat(name)).text).toContain("first");
+      expect(first.receivedRequests.length).toBe(2);
+      expect(second.receivedRequests.length).toBe(0);
+    }
+  });
+
+  test.concurrent("a group whose targets have all failed keeps trying them in turn", async () => {
+    if (!etcdReachable) return;
+    const [a, b] = await createGroup("lat-all-failed", [
+      { status: 401, errorBody: errorBody(401) },
+      {
+        nonStreamBody: okBody("back"),
+        scriptedResponses: [{ status: 429, errorBody: errorBody(429) }],
+      },
+    ]);
+    const statuses = [];
+    for (let i = 0; i < 4; i++) statuses.push((await chat("lat-all-failed")).status);
+    expect(statuses).toEqual([401, 429, 401, 200]);
+    expect(a.receivedRequests.length).toBe(2);
+    expect(b.receivedRequests.length).toBe(2);
+  });
+
+  test.concurrent("a failed token count leaves the ranking alone", async () => {
+    if (!etcdReachable) return;
+    const answer = {
+      nonStreamBody: {
+        id: "msg_1",
+        type: "message",
+        role: "assistant",
+        model: "claude",
+        content: [{ type: "text", text: "ok" }],
+        stop_reason: "end_turn",
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    };
+    const [first, second] = await createGroup(
+      "lat-count",
+      [{ ...answer, scriptedResponses: [{ status: 404, errorBody: errorBody(404) }] }, answer],
+      { provider: "anthropic", model_name: "claude" },
+    );
+    await post("/v1/messages/count_tokens", { model: "lat-count", messages });
+    expect(first.receivedRequests.length).toBe(1);
+    const res = await post("/v1/messages", { model: "lat-count", messages, max_tokens: 16 });
+    expect(res.status).toBe(200);
+    expect(first.receivedRequests.length).toBe(2);
+    expect(second.receivedRequests.length).toBe(0);
   });
 });

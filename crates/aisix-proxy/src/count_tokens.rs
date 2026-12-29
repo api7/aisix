@@ -783,7 +783,7 @@ async fn dispatch(
     let fallback_statuses: &[u16] = plan.fallback_statuses(&model_entry.value);
 
     let is_routing_request = crate::dispatch_plan::is_routing_request(&model_entry.value);
-    *routing = crate::attempt::RoutingTelemetry::for_request(&model_entry.value.display_name)
+    *routing = crate::attempt::RoutingTelemetry::for_token_count(&model_entry.value.display_name)
         .with_trace(client.trace.clone());
     let mut last_err: Option<ProxyError> = None;
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
