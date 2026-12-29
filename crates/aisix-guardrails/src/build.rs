@@ -1811,7 +1811,8 @@ fn stage_build_rejections(
 ///
 /// A DISABLED attachment still counts as naming its guardrail: switching an
 /// attachment off is the operator saying "not here, for now", and reporting
-/// that as an oversight would train them to ignore the line.
+/// that as an oversight would train them to ignore the line. An exclusion does
+/// not: it only takes traffic away from what other rows attach.
 fn unattached_ids(
     guardrails: &ResourceTable<DomainGuardrail>,
     attachments: &ResourceTable<GuardrailAttachment>,
@@ -1819,6 +1820,7 @@ fn unattached_ids(
     let attached: std::collections::HashSet<String> = attachments
         .entries()
         .into_iter()
+        .filter(|a| a.value.exclusion.is_none())
         .map(|a| a.value.guardrail_id.clone())
         .collect();
     let mut out: Vec<(String, String)> = guardrails
@@ -4108,6 +4110,18 @@ mod tests {
             unattached_ids(&guardrails, &attachments).is_empty(),
             "fixture must be attached, or this test proves nothing",
         );
+        // An exclusion only takes traffic away: a guardrail with nothing else
+        // runs nowhere.
+        let excluded: ResourceTable<GuardrailAttachment> = ResourceTable::default();
+        excluded.insert(attachment_entry(
+            "a-1",
+            parse_attachment(
+                r#"{ "guardrail_id": "g-attached", "scope_type": "env", "priority": 100,
+                     "enabled": false,
+                     "exclusion": { "scope_type": "model", "scope_id": "m-1", "enabled": true } }"#,
+            ),
+        ));
+        assert_eq!(unattached_ids(&guardrails, &excluded).len(), 1);
 
         let t0 = Instant::now();
         let stamped = presence_timestamps(&guardrails, &HashMap::new(), t0);
