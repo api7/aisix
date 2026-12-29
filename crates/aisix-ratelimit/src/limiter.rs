@@ -385,7 +385,8 @@ impl Drop for Reservation {
         if self.committed {
             return;
         }
-        self.store.release(&self.key, &self.member);
+        self.store
+            .release_reservation(&self.key, &self.member, self.has_concurrency_slot);
     }
 }
 
@@ -517,7 +518,12 @@ impl MultiReservation {
                 } else if let Some(task) = spawn_lease_loss_forwarder(source, lease_loss.clone()) {
                     lease_loss_tasks.push(task);
                 }
-                (store, r.key.clone(), r.member.clone())
+                (
+                    store,
+                    r.key.clone(),
+                    r.member.clone(),
+                    r.has_concurrency_slot,
+                )
             })
             .collect();
         StreamConcurrencyGuard {
@@ -543,8 +549,8 @@ impl std::fmt::Debug for MultiReservation {
 /// cancelled — instead of at handler return. See
 /// [`MultiReservation::into_stream_hold`].
 pub struct StreamConcurrencyGuard {
-    /// `(store, key, member)` per held layer.
-    holds: Vec<(Arc<dyn RateStore>, String, String)>,
+    /// `(store, key, member, has_concurrency_slot)` per held layer.
+    holds: Vec<(Arc<dyn RateStore>, String, String, bool)>,
     /// Renews the lease used by shared stores while this guard owns a live
     /// stream. These tasks began at reservation acquisition and are stopped
     /// before terminal release to prevent a late renewal from racing teardown.
@@ -577,8 +583,8 @@ impl StreamConcurrencyGuard {
         for task in self.lease_loss_tasks.drain(..) {
             task.abort();
         }
-        for (store, key, member) in &self.holds {
-            store.release(key, member);
+        for (store, key, member, has_concurrency_slot) in &self.holds {
+            store.release_reservation(key, member, *has_concurrency_slot);
         }
     }
 }
