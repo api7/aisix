@@ -14,6 +14,7 @@ import {
 } from "../harness/index.js";
 
 const CALLER_PLAINTEXT = "sk-latency-routing-e2e-caller";
+const REFUSED_PLAINTEXT = "sk-lat-aware-refused";
 const CALLER_KEY_HASH = createHash("sha256")
   .update(CALLER_PLAINTEXT)
   .digest("hex");
@@ -48,6 +49,11 @@ describe("latency-aware (least_latency) routing e2e", () => {
 
     app = await spawnApp();
     seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(REFUSED_PLAINTEXT).digest("hex"),
+      allowed_models: ["*"],
+      rate_limit: { rpd: 1 },
+    });
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
       allowed_models: ["*"],
@@ -194,11 +200,11 @@ describe("latency-aware (least_latency) routing e2e", () => {
     return started;
   }
 
-  async function post(path: string, body: Record<string, unknown>) {
+  async function post(path: string, body: Record<string, unknown>, key = CALLER_PLAINTEXT) {
     const res = await fetch(`${app!.proxyUrl}${path}`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${CALLER_PLAINTEXT}`,
+        authorization: `Bearer ${key}`,
         "content-type": "application/json",
       },
       body: JSON.stringify(body),
@@ -305,8 +311,11 @@ describe("latency-aware (least_latency) routing e2e", () => {
 
   test.concurrent("a failed target gets one request once its retry is due", async () => {
     if (!etcdReachable) return;
+    let release!: () => void;
+    const respondAfter = new Promise<void>((resolve) => (release = resolve));
+    const refusal = { status: 403, errorBody: errorBody(403) };
     const [broken, working] = await createGroup("lat-retry", [
-      { status: 403, errorBody: errorBody(403), responseDelayMs: 300 },
+      { ...refusal, scriptedResponses: [refusal, { ...refusal, respondAfter }] },
       { nonStreamBody: okBody("ok") },
     ]);
     expect((await chat("lat-retry")).status).toBe(403);
@@ -315,8 +324,9 @@ describe("latency-aware (least_latency) routing e2e", () => {
     await sleep(RETRY_DUE_MS);
     const statuses = [];
     const probe = chat("lat-retry");
-    await sleep(100);
+    while (broken.receivedRequests.length < 2) await sleep(10);
     for (let i = 0; i < 4; i++) statuses.push((await chat("lat-retry")).status);
+    release();
     expect(statuses).toEqual([200, 200, 200, 200]);
     expect((await probe).status).toBe(403);
     expect(broken.receivedRequests.length).toBe(2);
@@ -364,6 +374,45 @@ describe("latency-aware (least_latency) routing e2e", () => {
       expect(first.receivedRequests.length).toBe(2);
       expect(second.receivedRequests.length).toBe(0);
     }
+  });
+
+  test.concurrent("a stream refused for what the request holds says nothing about the target", async () => {
+    if (!etcdReachable) return;
+    const error = {
+      message: "too long", type: "invalid_request_error", code: "context_length_exceeded",
+    };
+    const [first] = await createGroup(
+      "lat-in-band",
+      [{ streamEvents: [JSON.stringify({ error })] }, { nonStreamBody: okBody("other") }],
+      { stream_timeout: 5_000 },
+    );
+    const stream = () =>
+      post("/v1/chat/completions", { model: "lat-in-band", messages, stream: true });
+    await stream();
+    const tried = first.receivedRequests.length;
+    expect(tried).toBeGreaterThan(0);
+    await stream();
+    expect(first.receivedRequests.length).toBe(tried * 2);
+  });
+
+  test.concurrent("a request that is never sent does not use up a failed target's retry", async () => {
+    if (!etcdReachable) return;
+    const [recovered] = await createGroup("lat-refused", [
+      {
+        nonStreamBody: okBody("recovered"),
+        scriptedResponses: [{ status: 403, errorBody: errorBody(403) }],
+      },
+      { nonStreamBody: okBody("other"), responseDelayMs: 50 },
+    ]);
+    expect((await chat("lat-refused")).status).toBe(403);
+    const refused = () =>
+      post("/v1/chat/completions", { model: "lat-refused", messages }, REFUSED_PLAINTEXT);
+    expect((await refused()).text).toContain("other");
+
+    await sleep(RETRY_DUE_MS);
+    expect((await refused()).status).toBe(429);
+    expect((await chat("lat-refused")).text).toContain("recovered");
+    expect(recovered.receivedRequests.length).toBe(2);
   });
 
   test.concurrent("a group whose targets have all failed keeps trying them in turn", async () => {

@@ -590,9 +590,17 @@ async fn probe_fails_on_a_database_that_holds_no_index() {
     let err = store(on(1)).await.probe().await.unwrap_err();
     assert!(err.to_string().contains("db != 0"), "{err}");
     // Twice: the probe leaves nothing behind that fails the next one.
-    let zero = store(on(0)).await;
+    let ns = unique("probe-left");
+    let zero = store(on(0)).await.with_env_namespace(&ns);
     zero.probe().await.unwrap();
     zero.probe().await.unwrap();
+    let mut conn = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let names: Vec<String> = redis::cmd("FT._LIST").query_async(&mut conn).await.unwrap();
+    assert!(!names.iter().any(|n| n.contains(&ns)), "{names:?}");
 }
 
 #[tokio::test]

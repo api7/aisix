@@ -47,6 +47,7 @@ const CALLER_KEY_HASH = createHash("sha256")
 
 const VIDEO_MODEL = "pt-rl-video-model";
 const GZIP_MODEL = "pt-rl-gzip-model";
+const DEEP_BODY_MODEL = "pt-rl-deep-body-model";
 const REPEATED_KEY_MODEL = "pt-rl-repeated-key-model";
 const SYNTH_PATH = "api/v1/services/aigc/video-generation/video-synthesis";
 
@@ -97,7 +98,7 @@ describe("passthrough e2e: body-model rate limiting on the raw tunnel", () => {
       api_base: upstream.baseUrl,
       provider: "alibaba",
     });
-    for (const name of [VIDEO_MODEL, GZIP_MODEL, REPEATED_KEY_MODEL]) {
+    for (const name of [VIDEO_MODEL, GZIP_MODEL, DEEP_BODY_MODEL, REPEATED_KEY_MODEL]) {
       await seed.createModel({
         display_name: name,
         provider: "alibaba",
@@ -228,6 +229,19 @@ describe("passthrough e2e: body-model rate limiting on the raw tunnel", () => {
     expect(first.status, await first.text()).toBe(200);
     const second = await call();
     expect(second.status, await second.text()).toBe(429);
+  });
+
+  test("a deeply nested body still counts against its model", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    await awaitWindowHeadroom();
+    const deep = "[".repeat(200) + "]".repeat(200);
+    const call = async () =>
+      (await fetch(`${app!.proxyUrl}/passthrough/alibaba/${SYNTH_PATH}`, {
+        method: "POST",
+        headers,
+        body: `{"model":"${DEEP_BODY_MODEL}","input":{"prompt":"a city","tree":${deep}}}`,
+      })).status;
+    expect([await call(), await call()]).toEqual([200, 429]);
   });
 
   test("unregistered body model: repeated calls keep flowing (no model-layer cap)", async (ctx) => {

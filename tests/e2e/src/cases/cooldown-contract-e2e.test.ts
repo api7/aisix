@@ -1193,10 +1193,12 @@ describe("cooldown contract — a request sent before the failure does not end t
       ],
       usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
     };
+    let release!: () => void;
+    const respondAfter = new Promise<void>((resolve) => (release = resolve));
     upstream = await startOpenAiUpstream({
       nonStreamBody: ok,
       scriptedResponses: [
-        { nonStreamBody: ok, responseDelayMs: 1_500 },
+        { nonStreamBody: ok, respondAfter },
         { status: 503, errorBody: { error: { message: "busy", type: "server_error" } } },
       ],
     });
@@ -1239,6 +1241,7 @@ describe("cooldown contract — a request sent before the failure does not end t
     const older = send();
     while (upstream.receivedRequests.length === 0) await new Promise((r) => setTimeout(r, 10));
     expect((await send()).status).toBe(502);
+    release();
     expect((await older).status).toBe(200);
 
     const row = (await admin.listModelStatuses()).find((r) => r.id === model.id)!;

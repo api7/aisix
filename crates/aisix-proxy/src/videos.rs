@@ -1435,10 +1435,8 @@ async fn proxy_content(
     // byte stream. reqwest strips `Content-Length` when it transparently
     // decompresses, so it is relayed only when the upstream sent it (video
     // bytes are not compressed, so it is normally present and accurate).
-    // If a mid-stream read timeout truncates the body, the relayed
-    // Content-Length exceeds the bytes delivered; the connection closes and
-    // the client observes a short read (an incomplete download), which is the
-    // intended signal that the transfer failed rather than a silent partial.
+    // A mid-stream read timeout breaks the body off, so the client sees an
+    // incomplete download rather than a silent partial.
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
     let content_length = resp.headers().get(header::CONTENT_LENGTH).cloned();
 
@@ -1446,16 +1444,21 @@ async fn proxy_content(
     // span: without it the per-chunk read-timeout warnings lose their
     // request-id correlation, unlike every other streaming path in the crate
     // (chat / messages / responses / responses_bridge all wrap the same way).
+    let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
     let chunks = crate::stream_timeout::with_read_timeout_bytes(
         aisix_gateway::upstream_body_stream(resp),
         stream_budget,
+        stalled.clone(),
     );
     let stream_hold = reservation.into_stream_hold();
     let wrapped = crate::request_id::in_request_span(async_stream::stream! {
         let _hold = stream_hold;
         futures::pin_mut!(chunks);
         while let Some(chunk) = chunks.next().await {
-            yield chunk;
+            yield chunk.map_err(axum::BoxError::from);
+        }
+        if let Some(e) = stalled.fired() {
+            yield Err(crate::passthrough_route::abort_relay(e.into()).await);
         }
     });
     let mut response = Response::new(axum::body::Body::from_stream(wrapped));

@@ -2223,7 +2223,8 @@ async fn dispatch(
                     target_model: &target_model,
                     model_id: &attempt.id,
                 };
-                let (idx, kind) = stream_routing.begin_attempt(attempt_target);
+                let (idx, kind) =
+                    stream_routing.begin_attempt(&state.runtime_status, attempt_target);
                 // Check budget and rate limits before contacting this target.
                 let member_reservation = match target_gate
                     .reserve(
@@ -2335,6 +2336,7 @@ async fn dispatch(
                                 error_message: String::new(),
                                 latency_ms,
                                 dispatched: true,
+                                request_error: false,
                             },
                         );
                         won = Some(StreamWin {
@@ -2366,6 +2368,7 @@ async fn dispatch(
                                 error_message: attempt_error_message(&err),
                                 latency_ms,
                                 dispatched: err.reached_upstream(),
+                                request_error: crate::attempt::names_a_request_error(&err),
                             },
                         );
                         let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
@@ -3489,7 +3492,8 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &attempt.id,
             };
-            let (attempt_index, kind) = routing.begin_attempt(attempt_target);
+            let (attempt_index, kind) =
+                routing.begin_attempt(&state.runtime_status, attempt_target);
 
             // Check budget and rate limits before contacting this target.
             let member_reservation = match target_gate
@@ -3592,6 +3596,7 @@ async fn dispatch(
                             error_message: String::new(),
                             latency_ms: attempt_latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
                     won_member_reservation = member_reservation;
@@ -3614,6 +3619,7 @@ async fn dispatch(
                             error_message: attempt_error_message(&err),
                             latency_ms: attempt_latency_ms,
                             dispatched: err.reached_upstream(),
+                            request_error: crate::attempt::names_a_request_error(&err),
                         },
                     );
                     let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
@@ -5991,6 +5997,7 @@ fn emit_failed_subcall(
             error_message: failure.error_message.clone(),
             latency_ms: failure.latency_ms,
             dispatched: failure.dispatched,
+            request_error: false,
         }],
         /* terminal_last */ false,
         &ctx.audit,

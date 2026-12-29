@@ -388,7 +388,10 @@ fn adds_marker(before: &str, after: &str) -> bool {
         let end = hash
             .find(|c: char| !c.is_ascii_alphanumeric())
             .unwrap_or(hash.len());
-        !before.contains(&after[start..start + MARKER.len() + end])
+        let marker = &after[start..start + MARKER.len() + end];
+        !before.match_indices(marker).any(|(at, _)| {
+            !before[at + marker.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        })
     })
 }
 
@@ -1048,6 +1051,7 @@ mod tests {
         let old = "see <<ccr:ABCDEF012345>>";
         assert!(!adds_marker(old, "<<ccr:abcdef012345>>"));
         assert!(!adds_marker(old, "shorter"));
+        assert!(adds_marker(old, "<<ccr:abcdef01234>>"));
         assert!(adds_marker(
             old,
             "<<ccr:abcdef012345>> <<ccr:0123456789ab>>"

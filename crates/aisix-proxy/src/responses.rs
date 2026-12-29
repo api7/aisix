@@ -839,7 +839,7 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &target.id,
             };
-            let (idx, kind) = routing.begin_attempt(attempt_target);
+            let (idx, kind) = routing.begin_attempt(&state.runtime_status, attempt_target);
             let attempt_started = Instant::now();
             // Winning-attempt classification (#655) for the streaming path's
             // end-of-stream UsageEvent. The non-streaming / buffered paths emit
@@ -984,6 +984,7 @@ async fn dispatch(
                             error_message,
                             latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
                     // A live stream counts its own when it ends.
@@ -1051,6 +1052,7 @@ async fn dispatch(
                             error_message,
                             latency_ms: ms_since(attempt_started),
                             dispatched: attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     // See `RetryBudget::covers`: a default budget skips
@@ -2049,7 +2051,7 @@ async fn responses_to_target(
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
         let wrapped: std::pin::Pin<
             Box<dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>,
-        > = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        > = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             upstream_body,
             stream_budget,
             read_timeout.clone(),

@@ -1308,6 +1308,13 @@ async fn dispatch(
             trace,
             dispatched,
         );
+        // The gateway let go of its share when the call ended.
+        if matches!(
+            tool_call.failure(),
+            Some(aisix_mcp::ToolCallFailure::PermissionDenied)
+        ) {
+            refund_call(reservation).await;
+        }
         return response;
     }
     response

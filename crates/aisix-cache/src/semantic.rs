@@ -137,6 +137,9 @@ fn normalize(v: &mut [f32]) {
     }
 }
 
+/// How far rounding can leave the similarity of two equal vectors under 1.
+const ROUNDING: f32 = 1e-6;
+
 /// Dot product, summed in lanes the compiler can vectorize.
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     const LANES: usize = 16;
@@ -483,7 +486,7 @@ impl SemanticCacheStore for MemorySemanticCache {
         Ok(best.and_then(|(entry, similarity)| {
             // `> 0.0` (not just `>= threshold`): 0.0 is the degenerate
             // fold — see the trait docs.
-            (similarity >= threshold && similarity > 0.0).then(|| SemanticHit {
+            (similarity + ROUNDING >= threshold && similarity > 0.0).then(|| SemanticHit {
                 response: entry.response.clone(),
                 similarity,
                 expires_at: entry.expires_at,

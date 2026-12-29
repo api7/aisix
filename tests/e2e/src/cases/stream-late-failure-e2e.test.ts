@@ -582,10 +582,9 @@ describe("an upstream failure after the finished answer", () => {
     const sent = await sendAudio(wire, `${wire}__${name}`);
     await expectFailure(sent);
     expect(await cooling(`${wire}__${name}`)).toBe(true);
-    // A body cut short of the length its upstream declared is a broken one.
     if (wire === "speech" && name !== "cut") {
       expect(sent.row.get("status_code")).toBe("504");
-      expect(sent.aborted).toBe(name === "cut-sized-stall");
+      expect(sent.aborted).toBe(true);
     }
   });
 

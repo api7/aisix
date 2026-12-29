@@ -805,16 +805,13 @@ fn check_target_budget(
 }
 
 /// Give the request's reservation back when choosing its targets ended in a
-/// refusal, since no upstream was called for it. A semantic router's failed
-/// decision keeps it: the model that decides was called.
+/// refusal, since no upstream was called for it. A semantic router that asked
+/// the model that decides keeps it.
 pub(crate) async fn refund_unplanned<T>(
     result: Result<T, ProxyError>,
     request: &mut MultiReservation,
 ) -> Result<T, ProxyError> {
-    if result
-        .as_ref()
-        .is_err_and(|err| !matches!(err, ProxyError::SemanticDecisionFailed { .. }))
-    {
+    if result.is_err() && !crate::attribution::semantic_decision_called() {
         std::mem::take(request).refund().await;
     }
     result

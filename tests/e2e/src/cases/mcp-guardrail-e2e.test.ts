@@ -4,6 +4,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  awaitWindowHeadroom,
   spawnApp,
   startMcpUpstream,
   waitConfigPropagation,
@@ -156,7 +157,7 @@ describe("mcp guardrails e2e: /mcp", () => {
     await seed.createApiKey({
       key_hash: sha256(ONE_CALL_KEY),
       allowed_models: [],
-      mcp_access: { allow: ["*"] },
+      mcp_access: { allow: ["beta__*"] },
       rate_limit: { rpm: 1 },
     });
     await seed.createApiKey({
@@ -211,13 +212,16 @@ describe("mcp guardrails e2e: /mcp", () => {
     expect(blocked.json?.result?.structuredContent).toBeUndefined();
   });
 
-  test("a call refused for its arguments takes nothing off the key's limit", async (ctx) => {
+  test("a call refused before it reaches its server takes nothing off the key's limit", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
+    await awaitWindowHeadroom();
     for (let i = 0; i < 2; i++) {
       const refused = await callTool("beta__echo", EVERYWHERE_PATTERN, ONE_CALL_KEY);
       expect(refused.status).toBe(200);
       expect(refused.json?.result?.isError).toBe(true);
     }
+    const denied = await callTool("alpha__echo", "hello", ONE_CALL_KEY);
+    expect(denied.json?.error).toBeDefined();
     expect((await callTool("beta__echo", "hello", ONE_CALL_KEY)).status).toBe(200);
     expect((await callTool("beta__echo", "hello", ONE_CALL_KEY)).status).toBe(429);
   });

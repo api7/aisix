@@ -831,7 +831,7 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &target.id,
             };
-            let (idx, kind) = routing.begin_attempt(attempt_target);
+            let (idx, kind) = routing.begin_attempt(&state.runtime_status, attempt_target);
             // Reserve THIS target's own model rate-limit layers before
             // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
             // 429 attempt and move on to the remaining targets in strategy
@@ -925,6 +925,7 @@ async fn dispatch(
                             error_message: String::new(),
                             latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
                     outcome.routing = routing;
@@ -984,6 +985,7 @@ async fn dispatch(
                             error_message,
                             latency_ms: ms_since(attempt_started),
                             dispatched: attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     // See `RetryBudget::covers`: a default budget skips
@@ -1494,7 +1496,7 @@ async fn anthropic_passthrough_dispatch(
         let stream_budget = timeouts.stream;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
         let wrapped: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>> =
-            Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+            Box::pin(crate::stream_timeout::with_read_timeout_bytes(
                 upstream_bytes,
                 stream_budget,
                 read_timeout.clone(),

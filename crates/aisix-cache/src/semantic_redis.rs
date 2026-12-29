@@ -81,7 +81,7 @@ impl std::fmt::Debug for RedisSemanticCache {
 fn classify_probe_error(e: &redis::RedisError) -> ProbeOutcome {
     let not_ready = matches!(
         e.code(),
-        Some("LOADING" | "MASTERDOWN" | "CLUSTERDOWN" | "TRYAGAIN")
+        Some("LOADING" | "MASTERDOWN" | "CLUSTERDOWN" | "TRYAGAIN" | "OOM" | "READONLY")
     );
     if e.is_io_error() || not_ready {
         ProbeOutcome::Inconclusive(CacheError::Backend(format!(
@@ -271,6 +271,7 @@ impl RedisSemanticCache {
         let index = format!("{}:probe", self.prefix);
         match create_index(&mut conn, &index, &format!("{index}:"), 1).await {
             Ok(()) => {
+                // One left behind is empty, and the next probe takes it over.
                 let _ = redis::cmd("FT.DROPINDEX")
                     .arg(&index)
                     .query_async::<()>(&mut conn)
@@ -739,6 +740,7 @@ mod probe_classification_tests {
             redis::ErrorKind::MasterDown,
             redis::ErrorKind::ClusterDown,
             redis::ErrorKind::TryAgain,
+            redis::ErrorKind::ReadOnly,
         ] {
             let err = redis::RedisError::from((not_ready, "not ready"));
             assert!(

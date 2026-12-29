@@ -4,6 +4,7 @@ import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startMockSls,
@@ -252,14 +253,13 @@ describe("native-provider embeddings e2e (#723)", () => {
       model_name: "gpt-4o",
       provider_key_id: chatKey.id,
     });
-    await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
-        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
-      });
-      if (res.status !== 200) return false;
-      const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      return (body.data ?? []).some((m) => m.id === "vertex-cache-chat");
+    const caller = "sk-vertex-cache-caller";
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(caller).digest("hex"),
+      allowed_models: ["*"],
     });
+    const proxy = new ProxyClient(app.proxyUrl, caller);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
 
     await client.chat.completions.create({
       model: "vertex-cache-chat",

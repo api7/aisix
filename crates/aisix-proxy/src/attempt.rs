@@ -76,6 +76,9 @@ pub(crate) struct AttemptRecord {
     /// and the initial/retry/fallback classification the next attempt is
     /// measured against.
     pub dispatched: bool,
+    /// The upstream's error names something wrong with the request, so it
+    /// says nothing about the target ([`is_request_error`]).
+    pub request_error: bool,
 }
 
 /// Per-attempt telemetry accumulated while serving one request. Direct
@@ -163,7 +166,11 @@ impl RoutingTelemetry {
         }
         // A failure inside an answer that was served counts through
         // `StreamFailure::count_against`.
-        if !self.token_count && !rec.success && is_target_failure(&rec.error_class, rec.status) {
+        if !self.token_count
+            && !rec.success
+            && !rec.request_error
+            && is_target_failure(&rec.error_class, rec.status)
+        {
             state
                 .runtime_status
                 .record_target_failure(&rec.target_model_id, rec.latency_ms);
@@ -216,6 +223,7 @@ impl RoutingTelemetry {
                 error_message,
                 latency_ms: 0,
                 dispatched: false,
+                request_error: false,
             },
         );
     }
@@ -242,7 +250,14 @@ impl RoutingTelemetry {
     /// served entirely from `Drop`, and the guard can only name the target
     /// it was waiting on if the target was recorded BEFORE the dispatch it
     /// may never come back from.
-    pub fn begin_attempt(&mut self, target: AttemptTarget<'_>) -> (u32, &'static str) {
+    pub fn begin_attempt(
+        &mut self,
+        runtime_status: &crate::ModelRuntimeStatusTracker,
+        target: AttemptTarget<'_>,
+    ) -> (u32, &'static str) {
+        if !self.token_count {
+            runtime_status.claim_retry(target.model_id);
+        }
         let index = self.attempts.len() as u32;
         let kind = if self.attempts.is_empty() {
             "initial"
@@ -553,7 +568,7 @@ pub(crate) fn count_held_stream_cut(
 /// way: the Responses API accepts a request first and reports these inside the
 /// stream.
 /// <https://platform.openai.com/docs/api-reference/responses/object>
-fn names_a_request_error(err: &BridgeError) -> bool {
+pub(crate) fn names_a_request_error(err: &BridgeError) -> bool {
     let BridgeError::UpstreamInBand {
         status: None,
         parsed: Some(view),
@@ -585,6 +600,11 @@ fn names_a_request_error(err: &BridgeError) -> bool {
                     | "failed_to_download_image"
             )
         )
+}
+
+/// [`names_a_request_error`] for a dispatch loop's error.
+pub(crate) fn is_request_error(err: &ProxyError) -> bool {
+    matches!(err, ProxyError::Bridge(err) if names_a_request_error(err))
 }
 
 /// A guardrail refusal that ended a stream after its `200` head. The

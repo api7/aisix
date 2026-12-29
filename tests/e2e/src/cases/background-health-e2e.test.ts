@@ -343,8 +343,9 @@ test("shutdown does not wait for a background check that is not answered", async
     probed();
   });
   await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
-  const app = await spawnApp({ admin: false });
+  let app: SpawnedApp | undefined;
   try {
+    app = await spawnApp({ admin: false });
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const pk = await seed.createProviderKey({
       display_name: "bg-silent-pk",
@@ -372,7 +373,7 @@ test("shutdown does not wait for a background check that is not answered", async
     await exited;
     expect(app.exitCode()).toBe(0);
   } finally {
-    await app.exit();
+    await app?.exit();
     silent.closeAllConnections();
     await new Promise<void>((resolve) => silent.close(() => resolve()));
   }

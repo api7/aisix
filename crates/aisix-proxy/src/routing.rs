@@ -728,7 +728,7 @@ where
                 });
                 tokio::time::sleep(retry_backoff(attempt_idx as u32, hint)).await;
             }
-            let (index, kind) = telemetry.begin_attempt(attempt_target);
+            let (index, kind) = telemetry.begin_attempt(&state.runtime_status, attempt_target);
             let mut member_reservation = match target_gate
                 .reserve_attempt(
                     state,
@@ -795,6 +795,7 @@ where
                             error_message: refusal.unwrap_or_default(),
                             latency_ms,
                             dispatched,
+                            request_error: false,
                         },
                     );
                     return Ok(Dispatched {
@@ -861,6 +862,7 @@ where
                             error_message,
                             latency_ms: crate::attempt::ms_since(attempt_started),
                             dispatched: crate::attempt::attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     if !moves_on {
@@ -1917,12 +1919,6 @@ pub(crate) fn resolve_attempt_models(
             // Last, so an unavailable target takes no slot from one that can
             // serve.
             attempts.truncate(routing.max_fallbacks_or_default() + 1);
-            // The target this request goes to first, after every reordering.
-            if routing.strategy == RoutingStrategy::LeastLatency && !req.counting {
-                if let Some(first) = attempts.first() {
-                    runtime_status.claim_retry(&first.id);
-                }
-            }
             log_candidate_exclusions(runtime_status, virtual_name, attempts.len(), &excluded);
             Ok(attempts)
         }

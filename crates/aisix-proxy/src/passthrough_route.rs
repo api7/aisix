@@ -4943,10 +4943,10 @@ fn body_model_rate_limit(
     provider_lower: &str,
     body: &[u8],
 ) -> Option<crate::quota::ModelRateLimit> {
-    // Read as a `Value`, where the last of repeated `model` keys wins, like
-    // the recorded model name ([`body_model_name`]).
-    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let name = body.get("model")?.as_str()?;
+    // The last of repeated `model` keys, like the recorded model name
+    // ([`body_model_name`]).
+    let [model] = raw_top_level_last(body, ["model"])?;
+    let name = &*serde_json::from_str::<String>(model?.get()).ok()?;
     let matches_provider = |m: &aisix_core::Model| {
         m.provider
             .as_deref()
@@ -7057,7 +7057,7 @@ fn stream_opaque_response(
         let mut relayed = 0;
         let mut aborted: Option<axum::BoxError> = None;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
-        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream_resp),
             stream_read_timeout,
             read_timeout.clone(),
@@ -7192,7 +7192,7 @@ fn stream_response(
         // client cancels it, rather than when the response headers are built.
         let _stream_hold = stream_hold;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
-        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream_resp),
             stream_read_timeout,
             read_timeout.clone(),

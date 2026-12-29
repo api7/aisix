@@ -7,6 +7,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  awaitWindowHeadroom,
   completeLines,
   spawnApp,
   waitConfigPropagation,
@@ -21,6 +22,7 @@ import {
 
 const CALLER = "sk-routing-unavailable-targets";
 const THRIFTY = "sk-routing-unavailable-targets-two-a-minute";
+const ONCE = "sk-routing-unavailable-targets-one-a-minute";
 // Targets no request can be served by: absent, on an absent key, or of a kind
 // a router does not dispatch to.
 const UNSERVABLE = ["ghost", "keyless", "embedder", "router"];
@@ -164,7 +166,11 @@ describe("model group targets that cannot serve", () => {
     await direct("day-limited", { rate_limit: { rpd: 1 } });
     await group("limited", ["minute-limited", "day-limited"]);
 
-    for (const [key, extra] of [[CALLER, {}], [THRIFTY, { rate_limit: { rpm: 2 } }]] as const) {
+    for (const [key, extra] of [
+      [CALLER, {}],
+      [ONCE, { rate_limit: { rpm: 1 } }],
+      [THRIFTY, { rate_limit: { rpm: 2 } }],
+    ] as const) {
       await seed.createApiKey({
         key_hash: createHash("sha256").update(key).digest("hex"), allowed_models: ["*"], ...extra,
       });
@@ -252,15 +258,30 @@ describe("model group targets that cannot serve", () => {
     expect(status, text).toBe(200);
   });
 
+  /** How many lines match once every request answered so far is logged. */
+  async function countLogged(matches: (line: string) => boolean): Promise<number> {
+    const last = (await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "good", messages: [{ role: "user", content: "hi" }] }),
+    }));
+    const id = last.headers.get("x-aisix-request-id")!;
+    await last.text();
+    await waitForLogLine(
+      app!, (l) => l.includes("proxy request completed") && l.includes(id), "the last request's access-log line",
+    );
+    return completeLines(app!).filter(matches).length;
+  }
+
   test("a target left out for its configuration is named in the log", async (ctx) => {
     if (!app) return ctx.skip();
-    expect((await post("some-missing")).status).toBe(200);
+    for (let i = 0; i < 2; i++) expect((await post("some-missing")).status).toBe(200);
     for (const [target, reason] of [["ghost", "model_not_configured"], ["keyless", "provider_key_not_configured"]]) {
       const names = (l: string) =>
         l.includes("routing candidate excluded before dispatch")
         && l.includes("some-missing") && l.includes(`${target}`) && l.includes(reason!);
       expect(await waitForLogLine(app, names, reason!)).toContain("WARN");
-      expect(completeLines(app).filter(names)).toHaveLength(1);
+      expect(await countLogged(names)).toBe(1);
     }
   });
 
@@ -292,7 +313,7 @@ describe("model group targets that cannot serve", () => {
     const names = (l: string) =>
       l.includes("semantic target excluded before dispatch") && l.includes(`router-to-${target}`);
     expect(await waitForLogLine(app, names, `${target} named in the log`)).toContain("WARN");
-    expect(completeLines(app).filter(names)).toHaveLength(1);
+    expect(await countLogged(names)).toBe(1);
   });
 
   test("a semantic router with no target it can dispatch to answers a configuration error", async (ctx) => {
@@ -320,11 +341,21 @@ describe("model group targets that cannot serve", () => {
 
   test("a request turned away for its group's configuration leaves the key's limit alone", async (ctx) => {
     if (!app) return ctx.skip();
+    await awaitWindowHeadroom();
     for (const endpoint of ["chat", "messages", "responses", "embeddings"]) {
       const { status, text } = await post("ghosts", endpoint, {}, THRIFTY);
       expect(status, `${endpoint}: ${text}`).toBe(500);
     }
-    expect((await post("good", "chat", {}, THRIFTY)).status).toBe(200);
+    const statuses = [];
+    for (let i = 0; i < 3; i++) statuses.push((await post("good", "chat", {}, THRIFTY)).status);
+    expect(statuses).toEqual([200, 200, 429]);
+  });
+
+  test("a request whose router asked the deciding model counts, whatever became of it", async (ctx) => {
+    if (!app) return ctx.skip();
+    await awaitWindowHeadroom();
+    expect((await post("router-to-nothing", "messages", {}, ONCE)).status).toBe(500);
+    expect((await post("router-to-nothing", "messages", {}, ONCE)).status).toBe(429);
   });
 
   test("a model addressed directly still names the key it lacks", async (ctx) => {

@@ -1787,6 +1787,21 @@ pub(crate) fn note_semantic_decision(decision: aisix_obs::SemanticAccessLog) {
     let _ = CURRENT.try_with(|a| a.lock().semantic = Some(decision));
 }
 
+/// Whether a semantic router called the model that decides for this request.
+pub(crate) fn semantic_decision_called() -> bool {
+    CURRENT
+        .try_with(|a| {
+            a.lock().semantic.as_ref().is_some_and(|decision| {
+                !decision.pinned
+                    && !matches!(
+                        decision.fallback,
+                        Some(aisix_obs::SemanticFallback::EmptyPrompt)
+                    )
+            })
+        })
+        .unwrap_or(false)
+}
+
 /// Note that the request body was read only to be discarded by a refusal
 /// decided before it was read, so the line reports no request size.
 pub(crate) fn note_request_body_discarded() {
@@ -2521,6 +2536,7 @@ mod tests {
                 error_message: String::new(),
                 latency_ms: 5,
                 dispatched: true,
+                request_error: false,
             });
             // A failure after the winner settled names the winner.
             assert_eq!(unattempted_model_id("my-group"), "m-target");

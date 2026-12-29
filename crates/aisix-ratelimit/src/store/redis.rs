@@ -530,8 +530,8 @@ local tokens = tonumber(ARGV[3])
 local grace = tonumber(ARGV[4])
 local tpm_step = tonumber(ARGV[5])
 local tpd_step = tonumber(ARGV[6])
--- First, so the slot is given back even when Redis is out of memory and
--- refuses the token writes, which abort the script.
+-- First, so the slot is given back even when a token write fails, which
+-- aborts the script.
 redis.call('ZREM', prefix .. ':conc', member)
 local t = redis.call('TIME')
 local now = tonumber(t[1])

@@ -1204,7 +1204,7 @@ impl ModelRuntimeStatusTracker {
             .filter(|retry_at| *retry_at > Instant::now())
     }
 
-    /// A request is about to go to `model_id` first. If the target failed and
+    /// A request is about to go to `model_id`. If the target failed and
     /// is due another try, this request is that try: the target ranks last
     /// for the others until it succeeds or the interval passes again.
     pub(crate) fn claim_retry(&self, model_id: &str) {

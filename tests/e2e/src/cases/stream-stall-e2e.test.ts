@@ -62,6 +62,11 @@ async function startUpstream() {
     req.on("end", () => {
       const mode = /(silent|partial|finished|serves)-\w+/.exec(Buffer.concat(parts).toString("latin1"))![1]!;
       calls.push(mode);
+      if (req.url!.includes("/speech")) {
+        res.writeHead(200, { "content-type": "audio/mpeg" });
+        res.write("partial");
+        return;
+      }
       const [body, end] = req.url!.includes("/messages")
         ? [ANTHROPIC, ANTHROPIC_END]
         : req.url!.includes("/responses")
@@ -114,6 +119,7 @@ describe("a stream whose upstream goes quiet", () => {
           provider_key_id: pk.id, stream_timeout: 500, ...extra,
         });
       await direct("silent", { cooldown: { enabled: true, default_seconds: 120 } });
+      await direct("silent", { display_name: `silent-first-${provider}` });
       await direct("partial");
       await direct("finished");
       await direct("serves");
@@ -123,7 +129,7 @@ describe("a stream whose upstream goes quiet", () => {
         display_name: `group-${provider}`,
         routing: {
           strategy: "failover", retries: 0,
-          targets: [{ model: `silent-${provider}` }, { model: `serves-${provider}` }],
+          targets: [{ model: `silent-first-${provider}` }, { model: `serves-${provider}` }],
         },
       });
     }
@@ -185,8 +191,10 @@ describe("a stream whose upstream goes quiet", () => {
 
   test.for(RELAYS)("before its first event fails over: %s", async ([endpoint, provider], ctx) => {
     if (!app) return ctx.skip();
+    const before = [upstream!.calls("silent"), upstream!.calls("serves")];
     const { status, text, cut } = await stream(endpoint, `group-${provider}`);
     expect(status, text).toBe(200);
+    expect([upstream!.calls("silent"), upstream!.calls("serves")]).toEqual(before.map((n) => n + 1));
     expect(text).toContain("partial");
     expect(cut).toBe(false);
   });
@@ -211,6 +219,14 @@ describe("a stream whose upstream goes quiet", () => {
       }
     },
   );
+
+  test("part-way through a synthesized voice breaks the download off", async (ctx) => {
+    if (!app) return ctx.skip();
+    const { status, text, cut } = await stream("audio/speech", "partial-openai");
+    expect(status, text).toBe(200);
+    expect(text).toBe("partial");
+    expect(cut).toBe(true);
+  });
 
   test.for([...RELAYS, ["audio/transcriptions", "openai"]] as const)(
     "after a complete answer ends it as usual: %s",
