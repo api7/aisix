@@ -31,7 +31,10 @@ const hasDocker = await docker("version", "--format", "{{.Server.Version}}").the
 if (!hasDocker && process.env.CI) throw new Error("this spec needs a docker daemon, and CI has one");
 
 /** Write one caller key straight to etcd and wait for `app` to count it. */
-async function seedKeyAndWait(app: SpawnedApp, etcd: EtcdClient, timeoutMs = 45_000): Promise<void> {
+async function seedKeyAndWait(
+  app: SpawnedApp,
+  etcd: { put(key: string, value: string): Promise<unknown> },
+): Promise<void> {
   const count = async () => {
     const res = await fetch(`${app.metricsUrl}/status/config`);
     if (!res.ok) return -1;
@@ -45,7 +48,7 @@ async function seedKeyAndWait(app: SpawnedApp, etcd: EtcdClient, timeoutMs = 45_
     `${app.etcdPrefix}/api_keys/${id}`,
     JSON.stringify({ key_hash: createHash("sha256").update(id).digest("hex"), allowed_models: ["*"] }),
   );
-  await waitConfigPropagation(async () => (await count()) === before + 1, timeoutMs);
+  await waitConfigPropagation(async () => (await count()) === before + 1, 45_000);
 }
 
 describe("etcd endpoints that refuse the connection", () => {
@@ -109,21 +112,22 @@ describe.skipIf(!hasDocker)("etcd cluster members that stop serving", () => {
     await docker("network", "rm", peers).catch(() => undefined);
   }, 60_000);
 
-  test("changes keep arriving when its member is isolated, then when the next one dies", async () => {
+  test("changes keep arriving whichever member is isolated, and after one dies", async () => {
     const prefix = `/aisix-e2e-cluster-${randomUUID()}`;
     app = await spawnApp({ etcdPrefix: prefix, extra: { etcd: { endpoints, prefix } } });
-    const [first, second, third] = endpoints.map((e) => new EtcdClient(e));
-    await seedKeyAndWait(app, first);
+    const members = endpoints.map((e) => new EtcdClient(e));
 
-    // Still accepting connections, but no longer part of a cluster.
-    await docker("network", "disconnect", peers, names[0]);
-    await seedKeyAndWait(app, second);
+    for (const [i, name] of names.entries()) {
+      // Still accepting connections, but no longer part of a cluster.
+      await docker("network", "disconnect", peers, name);
+      await seedKeyAndWait(app, members[(i + 1) % 3]);
+      await docker("network", "connect", peers, name);
+      await waitConfigPropagation(async () => members[i].put("/ready", "2").then(() => true, () => false), 60_000);
+    }
 
-    await docker("network", "connect", peers, names[0]);
-    await waitConfigPropagation(async () => first.put("/ready", "2").then(() => true, () => false), 60_000);
-    await docker("kill", names[1]);
-    await seedKeyAndWait(app, third);
-  }, 240_000);
+    await docker("kill", names[0]);
+    await seedKeyAndWait(app, members[1]);
+  }, 360_000);
 });
 
 describe.skipIf(!hasDocker)("etcd over TLS", () => {
@@ -165,18 +169,22 @@ describe.skipIf(!hasDocker)("etcd over TLS", () => {
     await issue("client", "client-ca", "extendedKeyUsage=clientAuth");
 
     const tlsPort = await pickFreePort();
-    const plainPort = await pickFreePort();
     await docker(
       "run", "-d", "--name", name, "-v", `${dir}:/tls:ro`,
-      "-p", `127.0.0.1:${tlsPort}:2379`, "-p", `127.0.0.1:${plainPort}:2378`, IMAGE,
+      "-p", `127.0.0.1:${tlsPort}:2379`, IMAGE,
       "etcd",
-      // The plaintext listener is the test's own way in.
-      "--listen-client-urls", "https://0.0.0.0:2379,http://0.0.0.0:2378",
+      // The plaintext listener is the test's own way in, through etcdctl:
+      // etcd's JSON API dials whichever listener it picks, and is refused on
+      // the TLS one.
+      "--listen-client-urls", "https://0.0.0.0:2379,http://127.0.0.1:2378",
       "--advertise-client-urls", "https://etcd:2379",
       "--cert-file", "/tls/server.crt", "--key-file", "/tls/server.key",
       "--client-cert-auth", "--trusted-ca-file", "/tls/client-ca.crt",
     );
-    const etcd = new EtcdClient(`http://127.0.0.1:${plainPort}`);
+    const etcd = {
+      put: (key: string, value: string) =>
+        docker("exec", name, "etcdctl", "--endpoints", "http://127.0.0.1:2378", "put", key, value),
+    };
     const ready = () => etcd.put("/ready", "1").then(() => true, () => false);
     await waitConfigPropagation(ready, 60_000);
 
