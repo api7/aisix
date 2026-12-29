@@ -4411,6 +4411,8 @@ pub struct AnthropicSseEncoder {
     /// Reasoning that arrived while a tool_use block was open, written as
     /// its own thinking block once the tool_use blocks close.
     held_reasoning: String,
+    /// Text that arrived while a tool_use block was open.
+    held_text: String,
     /// Claude's signature for the held reasoning, and redacted thinking that
     /// arrived while a tool_use block was open, written with it.
     held_signature: Option<String>,
@@ -4565,6 +4567,7 @@ impl AnthropicSseEncoder {
             tool_calls: std::collections::BTreeMap::new(),
             open_tool: None,
             held_reasoning: String::new(),
+            held_text: String::new(),
             held_signature: None,
             held_redacted: Vec::new(),
             refused: false,
@@ -4781,18 +4784,16 @@ impl AnthropicSseEncoder {
             }
         }
 
-        // Text closes the tool_use block, so the call's own fragments in
-        // the same chunk go first.
-        let tool_calls = chunk.delta.tool_calls.as_deref().unwrap_or_default();
-        if tool_block_open {
-            self.write_tool_calls(&mut events, tool_calls);
-        }
+        // Text is held like reasoning while a tool_use block is open.
         if let Some(text) = &text {
-            self.write_text(&mut events, text);
+            if tool_block_open {
+                self.held_text.push_str(text);
+            } else {
+                self.write_text(&mut events, text);
+            }
         }
-        if !tool_block_open {
-            self.write_tool_calls(&mut events, tool_calls);
-        }
+        let tool_calls = chunk.delta.tool_calls.as_deref().unwrap_or_default();
+        self.write_tool_calls(&mut events, tool_calls);
 
         // ── Finish ──
         if let Some(fr) = &chunk.finish_reason {
@@ -5135,6 +5136,13 @@ impl AnthropicSseEncoder {
         }
         for data in std::mem::take(&mut self.held_redacted) {
             self.redacted_block(events, &data);
+        }
+        if !self.held_text.is_empty() {
+            let text = std::mem::take(&mut self.held_text);
+            self.write_text(events, &text);
+            if let Some(idx) = self.text_block_index.take() {
+                events.push(content_block_stop_event(idx));
+            }
         }
     }
 
@@ -9139,6 +9147,29 @@ mod tests {
                 "message_stop",
             ]
         );
+    }
+
+    /// Text between two fragments of a call's arguments does not cut the
+    /// arguments short.
+    #[test]
+    fn sse_encoder_text_amid_tool_arguments_keeps_them_whole() {
+        let mut enc = AnthropicSseEncoder::new("msg_01", "m", 0);
+        let mut events = enc.next_events(&tool_call_chunk(0, "call_1", "fn_a", "{\"a\":"));
+        events.extend(enc.next_events(&tool_call_chunk(1, "call_2", "fn_b", "{\"b\":")));
+        events.extend(enc.next_events(&delta_chunk("done")));
+        events.extend(enc.next_events(&tool_call_chunk(0, "", "", "1}")));
+        events.extend(enc.next_events(&tool_call_chunk(1, "", "", "2}")));
+        events.extend(finish(&mut enc, &tool_finish_chunk()));
+        let written = |block: u64, field: &str| -> String {
+            events
+                .iter()
+                .filter(|e| e.event == "content_block_delta" && e.data["index"] == block)
+                .filter_map(|e| e.data["delta"][field].as_str())
+                .collect()
+        };
+        assert_eq!(written(0, "partial_json"), "{\"a\":1}");
+        assert_eq!(written(1, "partial_json"), "{\"b\":2}");
+        assert_eq!(written(2, "text"), "done");
     }
 
     #[test]
