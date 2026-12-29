@@ -530,12 +530,14 @@ local tokens = tonumber(ARGV[3])
 local grace = tonumber(ARGV[4])
 local tpm_step = tonumber(ARGV[5])
 local tpd_step = tonumber(ARGV[6])
+-- First, so the slot is given back even when Redis is out of memory and
+-- refuses the token writes, which abort the script.
+redis.call('ZREM', prefix .. ':conc', member)
 local t = redis.call('TIME')
 local now = tonumber(t[1])
 if tokens > 0 then
   add_tokens(prefix, now, tokens, grace, tpm_step, tpd_step)
 end
-redis.call('ZREM', prefix .. ':conc', member)
 return 1
 "#
 );
@@ -1050,13 +1052,19 @@ impl RateStore for RedisStore {
     }
 
     async fn commit(&self, key: &str, tokens: u64, member: &str, window_type: RateLimitWindowType) {
-        self.lease_members
-            .remove(&(key.to_string(), member.to_string()));
+        // Only a member that took a concurrency slot has an ownership entry.
+        let may_hold_remote_slot = self
+            .lease_members
+            .remove(&(key.to_string(), member.to_string()))
+            .is_some_and(|(_, ownership)| ownership != LeaseOwnership::LocalOnly);
         let prefix = self.bucket_prefix(key);
         let mut conn = match self.conn.acquire().await {
             Ok(c) => c,
             Err(e) => {
                 self.note_failure("commit", &e);
+                if may_hold_remote_slot {
+                    self.spawn_shared_release(key, member);
+                }
                 return self.local.commit(key, tokens, member, window_type).await;
             }
         };
@@ -1099,6 +1107,9 @@ impl RateStore for RedisStore {
             }
             Err(e) => {
                 self.note_failure("commit", &e);
+                if may_hold_remote_slot {
+                    self.spawn_shared_release(key, member);
+                }
                 self.local.commit(key, tokens, member, window_type).await;
             }
         }

@@ -2028,3 +2028,37 @@ async fn refund_decrements_the_shared_sliding_sub_bucket() {
         .expect("refunded unit reopens");
     assert!(a.pre_commit(&key, &limits).await.is_err());
 }
+
+/// Redis refuses the token write of a commit, as it does at `maxmemory` with
+/// eviction off. The concurrency slot is still given back. A counter of the
+/// wrong type stands in for the full server, which other tests share.
+#[tokio::test]
+async fn commit_returns_the_slot_when_the_token_write_is_refused() {
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: RATELIMIT_TEST_REDIS_URL not set");
+        return;
+    };
+    let mut raw = raw_conn(&url).await;
+    let store = store(&url).await;
+    let key = unique_key("commit-refused");
+    let limits = sliding(RateLimit {
+        concurrency: Some(1),
+        ..rl()
+    });
+    store.acquire(&key, &limits, "m-1").await.expect("first");
+    let _: () = redis::cmd("SET")
+        .arg(format!("{DEFAULT_PREFIX}:{{{key}}}:sw:tpm"))
+        .arg("not a hash")
+        .arg("EX")
+        .arg(60)
+        .query_async(&mut raw)
+        .await
+        .expect("SET");
+    store
+        .commit(&key, 10, "m-1", RateLimitWindowType::Sliding)
+        .await;
+    store
+        .acquire(&key, &limits, "m-2")
+        .await
+        .expect("the slot is free again");
+}
