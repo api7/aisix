@@ -682,10 +682,10 @@ describe("Bedrock default chain on web identity (IRSA)", () => {
     app = await spawnApp({
       extraEnv: {
         ...awsEnv(sts.url),
-        // Blank, not absent: the gateway inherits this process's environment.
-        AWS_ACCESS_KEY_ID: "",
-        AWS_SECRET_ACCESS_KEY: "",
-        AWS_SESSION_TOKEN: "",
+        // Not even the ones this process has: they win over web identity.
+        AWS_ACCESS_KEY_ID: undefined,
+        AWS_SECRET_ACCESS_KEY: undefined,
+        AWS_SESSION_TOKEN: undefined,
         AWS_ROLE_ARN: `arn:aws:iam::${ACCOUNT}:role/WebRole`,
         AWS_WEB_IDENTITY_TOKEN_FILE: tokenFile,
       },
