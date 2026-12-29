@@ -388,7 +388,12 @@ describe("budgets pushed as documents decide requests locally", () => {
         reason: reason("api_key", IDS.windowKey),
       },
     });
-    await waitConfigPropagation(async () => (await chat(KEYS.windowKey)).status === 429, 10_000);
+    const marker = "sk-bd-e2e-window-marker";
+    await seed!.update("api_keys", randomUUID(), { key_hash: hash(marker), allowed_models: ["*"] });
+    await waitConfigPropagation(
+      async () => (await new ProxyClient(app!.proxyUrl, marker).listModels()).status === 200,
+      10_000,
+    );
     const error = await refusedUntil(KEYS.windowKey, end);
     expect(error).toMatchObject({ scope: "api_key", period: "hour", period_hours: 5 });
     await waitConfigPropagation(async () => (await chat(KEYS.windowKey)).status === 200);
