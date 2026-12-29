@@ -59,9 +59,9 @@ pub struct MemoryCache {
 }
 
 /// Per-entry expiry that defers to the value's stashed `ttl`.
-/// `expire_after_read` / `expire_after_update` return `None` so reads
-/// don't extend an entry's life (semantic is "expires N seconds from
-/// insert", not "expires N seconds from last access").
+/// A write over an existing entry starts its life again; a read does not
+/// extend it (semantic is "expires N seconds from insert", not "expires N
+/// seconds from last access").
 struct PerEntryExpiry;
 
 impl Expiry<String, Entry> for PerEntryExpiry {
@@ -70,6 +70,16 @@ impl Expiry<String, Entry> for PerEntryExpiry {
         _key: &String,
         value: &Entry,
         _current_time: Instant,
+    ) -> Option<Duration> {
+        Some(value.ttl)
+    }
+
+    fn expire_after_update(
+        &self,
+        _key: &String,
+        value: &Entry,
+        _updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
         Some(value.ttl)
     }

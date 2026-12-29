@@ -71,22 +71,70 @@ impl std::fmt::Debug for RedisSemanticCache {
     }
 }
 
-/// Which kind of answer a failed `FT._LIST` is.
+/// Which kind of answer a failed probe command is.
 ///
 /// An I/O error — a command timeout, a dropped connection, the
 /// connection layer's cool-off — says nothing about whether the server
-/// has the search module. Everything else is the server replying, which
-/// on this command means it does not know it.
+/// has the search module, and nor does a server that is not ready to
+/// answer. Everything else is the server replying, which on these commands
+/// means it cannot serve a vector index.
 fn classify_probe_error(e: &redis::RedisError) -> ProbeOutcome {
-    if e.is_io_error() {
+    let not_ready = matches!(
+        e.code(),
+        Some("LOADING" | "MASTERDOWN" | "CLUSTERDOWN" | "TRYAGAIN")
+    );
+    if e.is_io_error() || not_ready {
         ProbeOutcome::Inconclusive(CacheError::Backend(format!(
             "vector-search probe did not complete (cache.redis unreachable \
              or too slow; this does not mean the server lacks vector search): {e}"
         )))
     } else {
         ProbeOutcome::Unsupported(CacheError::Backend(format!(
-            "vector search unsupported (requires Redis 8+ or the search module): {e}"
+            "vector search unsupported (requires Redis 8+ or the search module, \
+             on a database that can hold an index): {e}"
         )))
+    }
+}
+
+/// Create a vector index over the documents under `doc_prefix`; one that
+/// another replica, or an earlier run, already created will do.
+async fn create_index(
+    conn: &mut aisix_redis::RedisConnHandle,
+    index: &str,
+    doc_prefix: &str,
+    dims: usize,
+) -> Result<(), redis::RedisError> {
+    let created = redis::cmd("FT.CREATE")
+        .arg(index)
+        .arg("ON")
+        .arg("HASH")
+        .arg("PREFIX")
+        .arg(1)
+        .arg(doc_prefix)
+        .arg("SCHEMA")
+        .arg("scope_fp")
+        .arg("TAG")
+        .arg("embedding")
+        .arg("VECTOR")
+        .arg("HNSW")
+        .arg(6)
+        .arg("TYPE")
+        .arg("FLOAT32")
+        .arg("DIM")
+        .arg(dims)
+        .arg("DISTANCE_METRIC")
+        .arg("COSINE")
+        .query_async::<()>(conn)
+        .await;
+    match created {
+        Err(e)
+            if e.to_string()
+                .to_ascii_lowercase()
+                .contains("already exists") =>
+        {
+            Ok(())
+        }
+        created => created,
     }
 }
 
@@ -215,7 +263,20 @@ impl RedisSemanticCache {
             ));
         }
         match redis::cmd("FT._LIST").query_async::<()>(&mut conn).await {
-            Ok(()) => ProbeOutcome::Supported,
+            Ok(()) => {}
+            Err(e) => return classify_probe_error(&e),
+        }
+        // A server can know the commands and still refuse the index: Redis
+        // holds indexes on database 0 only.
+        let index = format!("{}:probe", self.prefix);
+        match create_index(&mut conn, &index, &format!("{index}:"), 1).await {
+            Ok(()) => {
+                let _ = redis::cmd("FT.DROPINDEX")
+                    .arg(&index)
+                    .query_async::<()>(&mut conn)
+                    .await;
+                ProbeOutcome::Supported
+            }
             Err(e) => classify_probe_error(&e),
         }
     }
@@ -267,39 +328,9 @@ impl RedisSemanticCache {
         let index = self.index_name(policy_id, generation, dims);
         let doc_prefix = self.doc_prefix(policy_id, generation, dims);
         let mut conn = self.acquire().await?;
-        let created = redis::cmd("FT.CREATE")
-            .arg(&index)
-            .arg("ON")
-            .arg("HASH")
-            .arg("PREFIX")
-            .arg(1)
-            .arg(&doc_prefix)
-            .arg("SCHEMA")
-            .arg("scope_fp")
-            .arg("TAG")
-            .arg("embedding")
-            .arg("VECTOR")
-            .arg("HNSW")
-            .arg(6)
-            .arg("TYPE")
-            .arg("FLOAT32")
-            .arg("DIM")
-            .arg(dims)
-            .arg("DISTANCE_METRIC")
-            .arg("COSINE")
-            .query_async::<()>(&mut conn)
-            .await;
-        match created {
-            Ok(()) => {}
-            // Another replica (or an earlier run) already created it.
-            Err(e)
-                if e.to_string()
-                    .to_ascii_lowercase()
-                    .contains("already exists") => {}
-            Err(e) => {
-                self.note_failure("semantic_index");
-                return Err(CacheError::Backend(format!("redis FT.CREATE: {e}")));
-            }
+        if let Err(e) = create_index(&mut conn, &index, &doc_prefix, dims).await {
+            self.note_failure("semantic_index");
+            return Err(CacheError::Backend(format!("redis FT.CREATE: {e}")));
         }
         // Publish under the entry lock, re-checking monotonicity: a
         // concurrent task may have ensured a NEWER identity while our
@@ -589,7 +620,9 @@ impl SemanticCacheStore for RedisSemanticCache {
         let json = serde_json::to_string(&response)
             .map_err(|e| CacheError::Backend(format!("redis encode: {e}")))?;
         let mut conn = self.acquire().await?;
+        // One transaction: a document without its TTL would never expire.
         let mut pipe = redis::pipe();
+        pipe.atomic();
         pipe.cmd("HSET")
             .arg(&doc_key)
             .arg("scope_fp")

@@ -22,7 +22,6 @@
 //! vector) backend. Like the exact memory backend, it is per-instance —
 //! replicas do not share entries.
 
-use aisix_core::best_similarity_by;
 use aisix_gateway::ChatResponse;
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -126,9 +125,41 @@ pub trait SemanticCacheStore: Send + Sync + 'static {
     }
 }
 
+/// Scale `v` to unit length, so scoring a pair takes only their dot product.
+/// A zero vector has no direction and stays as it is, scoring 0 against
+/// everything.
+fn normalize(v: &mut [f32]) {
+    let norm = dot(v, v).sqrt();
+    if norm > 0.0 {
+        for x in v {
+            *x /= norm;
+        }
+    }
+}
+
+/// Dot product, summed in lanes the compiler can vectorize.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let (a_lanes, b_lanes) = (a.chunks_exact(LANES), b.chunks_exact(LANES));
+    let rest: f32 = a_lanes
+        .remainder()
+        .iter()
+        .zip(b_lanes.remainder())
+        .map(|(x, y)| x * y)
+        .sum();
+    let mut sums = [0.0f32; LANES];
+    for (x, y) in a_lanes.zip(b_lanes) {
+        for i in 0..LANES {
+            sums[i] += x[i] * y[i];
+        }
+    }
+    sums.iter().sum::<f32>() + rest
+}
+
 struct SemanticEntry {
     scope_fp: String,
     exact_key: String,
+    /// Unit length ([`normalize`]).
     embedding: Vec<f32>,
     response: ChatResponse,
     expires_at: Instant,
@@ -433,14 +464,22 @@ impl SemanticCacheStore for MemorySemanticCache {
             return Ok(None);
         }
         let now = Instant::now();
-        let best = best_similarity_by(
-            embedding,
-            policy
-                .entries
-                .iter()
-                .filter(|entry| entry.scope_fp == scope_fp && entry.expires_at > now)
-                .map(|entry| (entry, entry.embedding.as_slice())),
-        );
+        let mut probe = embedding.to_vec();
+        normalize(&mut probe);
+        let best = policy
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.embedding.len() == probe.len()
+                    && entry.scope_fp == scope_fp
+                    && entry.expires_at > now
+            })
+            .map(|entry| (entry, dot(&probe, &entry.embedding)))
+            .filter(|(_, similarity)| similarity.is_finite())
+            .fold(None::<(&SemanticEntry, f32)>, |best, scored| match best {
+                Some(best) if best.1 >= scored.1 => Some(best),
+                _ => Some(scored),
+            });
         Ok(best.and_then(|(entry, similarity)| {
             // `> 0.0` (not just `>= threshold`): 0.0 is the degenerate
             // fold — see the trait docs.
@@ -458,11 +497,12 @@ impl SemanticCacheStore for MemorySemanticCache {
         generation: u32,
         scope_fp: &str,
         exact_key: &str,
-        embedding: Vec<f32>,
+        mut embedding: Vec<f32>,
         mut response: ChatResponse,
         ttl: Duration,
         max_entries: u32,
     ) -> Result<(), CacheError> {
+        normalize(&mut embedding);
         // Same as a serialized entry: a hit was served by no upstream.
         response.service_tier = None;
         let now = Instant::now();
