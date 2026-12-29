@@ -971,13 +971,13 @@ where
             let late_at = finish.observe(&buf[..end]);
             late_failure = late_at.is_some();
             let whole_frames = finish.finish.is_complete()
-                && buf.len() - end <= crate::messages::MAX_SSE_FRAME_BUF_BYTES;
+                && buf.len() - end <= aisix_gateway::sse::MAX_SSE_FRAME_BYTES;
             let upto = late_at.unwrap_or(if whole_frames { end } else { buf.len() });
             if upto > sent {
                 yield Ok(Bytes::copy_from_slice(&buf[sent..upto]));
                 sent = upto;
             }
-            if buf.len() - end > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+            if buf.len() - end > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                 // No frame to read: what is left of it passes as it came.
                 buf.clear();
                 sent = 0;
@@ -1341,7 +1341,7 @@ where
         // telemetry for that pathological case) rather than OOM. Same
         // bound and same trade as the `/v1/responses` passthrough.
         let mut decoder = Some(aisix_gateway::SseDecoder::with_max_frame_bytes(
-            crate::messages::MAX_SSE_FRAME_BUF_BYTES,
+            aisix_gateway::sse::MAX_SSE_FRAME_BYTES,
         ));
         futures::pin_mut!(upstream);
         if window.is_some() {
@@ -1395,7 +1395,7 @@ where
                 if !out.is_empty() {
                     yield Ok(Bytes::from(out));
                 }
-                if refusal.is_none() && !live && partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                if refusal.is_none() && !live && partial.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     // Held text cannot be released past a frame no scan
                     // can read.
                     tracing::warn!(
@@ -1424,7 +1424,7 @@ where
                 if !complete.is_empty() {
                     yield Ok(Bytes::from(win.release(guard.observed(), &complete)));
                 }
-                if partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                if partial.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     // No frame to read: it goes out as it came.
                     yield Ok(Bytes::from(std::mem::take(&mut partial)));
                 }

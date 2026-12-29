@@ -4655,7 +4655,7 @@ where
     // on (AISIX-Cloud#1074) — whether estimation is needed is only known
     // at end-of-stream — with the estimation cap as the floor. The cap
     // bounds delta accumulation; a terminal event's full output text is
-    // instead bounded by MAX_SSE_FRAME_BUF_BYTES (an oversized frame
+    // instead bounded by MAX_SSE_FRAME_BYTES (an oversized frame
     // never parses). The end-of-stream scan reads all of it, so with one
     // the accumulator is unbounded; `CapturedContent::new` re-truncates
     // to the exporter cap either way.
@@ -4735,12 +4735,8 @@ where
                 // The restamp cannot be recovered here, and not for want of
                 // trying: at the cap the frame is genuinely still arriving, so
                 // its JSON is incomplete, so `json_splice` refuses it and falls
-                // back to verbatim by design. Reaching this needs a single SSE
-                // frame over 1 MiB — on this surface `response.completed`
-                // carries the whole Response object, so a caller with a very
-                // large `tools[]` can get there. Named in the PR description as
-                // a known limit rather than papered over.
-                if buf.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                // back to verbatim by design.
+                if buf.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     if let Some(win) = window.as_mut() {
                         // Held text cannot be released past a frame no scan
                         // can read: refuse, as the hold-back relays do.

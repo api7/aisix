@@ -4142,13 +4142,6 @@ fn emit_anthropic_usage_event(
 // end-of-stream OR on client-disconnect (mirroring chat.rs's
 // `CompleteOnDrop`), so a streamed request always ships a UsageEvent.
 
-/// Upper bound on the in-flight SSE frame buffer (PR #436 audit
-/// MEDIUM-2). Real Anthropic SSE frames are a few KB at most; this
-/// ceiling only trips on a non-conformant upstream that never emits a
-/// frame terminator, guarding against per-request memory exhaustion.
-/// Shared with the `/v1/responses` streaming usage parser (#808).
-pub(crate) const MAX_SSE_FRAME_BUF_BYTES: usize = 1 << 20; // 1 MiB
-
 /// Accumulated usage observed across an Anthropic SSE stream.
 /// Sourced from `message_start` (input + cache tokens, id, model) and
 /// `message_delta` (running output_tokens, stop_reason). All fields
@@ -5160,9 +5153,7 @@ where
                 // few hundred bytes. A malformed / hostile upstream
                 // that streams bytes WITHOUT a blank-line terminator
                 // would otherwise grow `buf` unboundedly (per-request
-                // memory exhaustion). Real Anthropic SSE frames are
-                // well under a few KB, so a 1 MiB ceiling can only be
-                // hit by a non-conformant stream.
+                // memory exhaustion).
                 //
                 // Under a hold-back policy those bytes fail closed, for the
                 // same reason the EOF tail below does: an unterminated frame
@@ -5175,7 +5166,7 @@ where
                 // remainder goes downstream rather than being dropped or held
                 // until OOM. Delivery is preserved — only that frame's usage
                 // parse and model restamp are lost.
-                if buf.len() > MAX_SSE_FRAME_BUF_BYTES {
+                if buf.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     if hold.is_some() {
                         tracing::warn!(
                             guardrail_hook = "output",
@@ -8923,13 +8914,13 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
         assert!(!streamed.contains("claude-3-5-haiku-20241022"));
     }
 
-    /// A single frame that never terminates and runs past the 1 MiB frame
+    /// A single frame that never terminates and runs past the frame
     /// cap. Same bypass as the tail, reached by size instead of by EOF, so it
     /// takes the same refusal — and `unscannable_body` rather than a
     /// size-shaped tag, because the scan is what it missed.
     #[tokio::test]
     async fn holdback_refuses_a_frame_that_overruns_the_cap_without_terminating() {
-        let huge = "y".repeat(super::MAX_SSE_FRAME_BUF_BYTES + 1024);
+        let huge = "y".repeat(aisix_gateway::sse::MAX_SSE_FRAME_BYTES + 1024);
         let sse = format!(
             concat!(
                 "event: content_block_delta\n",
