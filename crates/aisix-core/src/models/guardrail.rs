@@ -409,7 +409,7 @@ pub struct AliyunTextModerationConfig {
     #[schemars(length(min = 1))]
     pub region: String,
     /// Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Aliyun AccessKey ID.
@@ -529,7 +529,7 @@ pub struct AliyunAiGuardrailConfig {
     #[schemars(length(min = 1))]
     pub region: String,
     /// Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Aliyun AccessKey ID.
@@ -728,8 +728,8 @@ fn default_aliyun_window_overlap_size() -> u32 {
 /// `ApplyGuardrail` on every governed request.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct BedrockConfig {
-    /// Guardrail identifier issued by the AWS console.
-    #[schemars(length(min = 1, max = 64))]
+    /// Guardrail identifier issued by the AWS console, or its ARN.
+    #[schemars(length(min = 1, max = 2048))]
     pub guardrail_id: String,
     /// Version label: `DRAFT`, `1`, `2`, ...
     #[schemars(length(min = 1, max = 16))]
@@ -765,7 +765,7 @@ pub struct LakeraConfig {
     pub api_key: String,
     /// Endpoint override, e.g. a regional or self-hosted Lakera deployment.
     /// The gateway appends `/v2/guard`. Defaults to `https://api.lakera.ai`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Lakera project whose policy applies (`project-...`). Omitted → the
@@ -821,7 +821,7 @@ pub struct OpenaiModerationConfig {
     pub api_key: String,
     /// Endpoint override, such as an Azure OpenAI deployment. AISIX appends
     /// `/moderations`. Defaults to `https://api.openai.com/v1`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Moderation model sent to the provider. The default is
@@ -978,7 +978,7 @@ pub struct SemanticConfig {
     /// stopped screening. Empty resolves to nothing, so the row degrades
     /// per `fail_open` — fail-closed by default — rather than
     /// disappearing.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(length(min = 1))]
     pub embedding_model: String,
     /// Resource id of the `embedding`-kind Model used to embed both the
@@ -1729,7 +1729,7 @@ pub struct Guardrail {
     #[serde(default = "default_direction")]
     pub direction: String,
 
-    /// RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.
+    /// RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 

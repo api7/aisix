@@ -200,12 +200,9 @@ describe("the proxy listener waits for the first configuration", () => {
     await seedFixtures(prefix);
 
     const app = await spawnBehindRelay(relay, prefix, {
-      // "aisix listening" is emitted once per worker on the
-      // thread-per-core path, so the count below only means "bound once"
-      // with the single-listener mode pinned. The gate itself sits
-      // outside `serve_http` and covers both modes; the sibling spec
-      // exercises whichever mode the suite is running.
-      threadPerCore: false,
+      // "aisix listening" is emitted once per worker, so the count below
+      // only means "bound once" with a single worker.
+      workers: 1,
       // The bind line is INFO.
       logLevel: "info",
     });

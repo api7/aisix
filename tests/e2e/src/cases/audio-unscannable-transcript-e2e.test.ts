@@ -133,9 +133,10 @@ describe("an undecodable transcription response follows the response-side failur
     // One model per failure policy, each carrying its own row. The literal
     // is absent from the transcript on purpose: what these rows decide is
     // the undecodable body, not a content match.
-    for (const [display, failOpen] of [
-      ["unscannable-closed", false],
-      ["unscannable-open", true],
+    for (const [display, failOpen, mode] of [
+      ["unscannable-closed", false, "block"],
+      ["unscannable-open", true, "block"],
+      ["unscannable-observed", false, "monitor"],
     ] as const) {
       const model = await seed.createModel({
         display_name: display,
@@ -149,6 +150,7 @@ describe("an undecodable transcription response follows the response-side failur
           enabled: true,
           hook_point: "output",
           fail_open: failOpen,
+          enforcement_mode: mode,
           kind: "keyword",
           patterns: [{ kind: "literal", value: "zzz-never-present-zzz" }],
         },
@@ -209,10 +211,13 @@ describe("an undecodable transcription response follows the response-side failur
     expect(body.error.message).not.toContain(TRANSCRIPT_HEAD);
   });
 
-  test("a fail-open row relays it verbatim and records the bypass", async (ctx) => {
+  test.for([
+    ["a fail-open row", "unscannable-open"],
+    ["a row that only observes", "unscannable-observed"],
+  ] as const)("%s relays it verbatim and records the bypass", async ([, model], ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
 
-    const res = await transcribe("unscannable-open");
+    const res = await transcribe(model);
     expect(res.status).toBe(200);
     const relayed = Buffer.from(await res.arrayBuffer());
     expect(relayed.equals(TRANSCRIPT)).toBe(true);
@@ -222,7 +227,7 @@ describe("an undecodable transcription response follows the response-side failur
     const log = await waitForSlsLog(
       sls,
       LOGSTORE,
-      (l) => l.get("requested_model") === "unscannable-open",
+      (l) => l.get("requested_model") === model,
       "a usage row for the relayed transcription",
     );
     expect(

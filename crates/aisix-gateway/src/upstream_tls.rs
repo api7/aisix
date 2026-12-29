@@ -455,10 +455,9 @@ thread_local! {
 /// Declares the calling thread a proxy worker with its own runtime, so
 /// its dispatches use a pool this thread alone polls.
 ///
-/// Called once per worker in thread-per-core serving. Left unset
-/// everywhere else — the shared runtime's threads, the blocking pool,
-/// background tasks — so those keep dispatching on the process-wide
-/// pools exactly as before.
+/// Called once per proxy worker. Left unset everywhere else — the control
+/// runtime's threads, the blocking pool, background tasks — so those
+/// dispatch on the process-wide pools.
 pub fn mark_worker_thread() {
     IS_WORKER_THREAD.set(true);
 }

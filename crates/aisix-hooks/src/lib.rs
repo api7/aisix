@@ -13,3 +13,12 @@ macro_rules! request_local {
         ::tokio::task_local! { $($declaration)* }
     };
 }
+
+/// Names the `GuardrailMetricsSink` that hears of every run of a guardrail.
+/// `$sink` is the gateway's own, an `Arc<Metrics>`.
+#[macro_export]
+macro_rules! guardrail_metrics_sink {
+    ($sink:expr) => {
+        $sink
+    };
+}

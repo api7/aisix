@@ -26,9 +26,7 @@
 //! - `2` — Down (8+ consecutive upstream failures)
 //!
 //! The `config` block surfaces the etcd watch supervisor's freshness
-//! state — without it a wedged watch can let the gateway serve a
-//! frozen snapshot for hours while still reporting healthy. See
-//! issue #114. The block is omitted when the supervisor isn't wired
+//! state. The block is omitted when the supervisor isn't wired
 //! (legacy / test deployments).
 
 use axum::extract::State;
@@ -47,8 +45,7 @@ pub struct ModelHealth {
     pub health: u8,
 }
 
-/// Etcd watch supervisor freshness, surfaced so operators can detect
-/// a wedged config stream. `snapshot_age_seconds` is `None` before the
+/// Etcd watch supervisor freshness. `snapshot_age_seconds` is `None` before the
 /// supervisor's first apply (boot) — the JSON serialises that as
 /// `null`, distinct from `0` (just-applied).
 #[derive(Debug, Serialize)]
@@ -58,8 +55,8 @@ pub struct ConfigStatus {
     pub snapshot_revision: i64,
     /// Wall-clock seconds since the supervisor last applied an event.
     /// `null` when the supervisor has not yet completed its first
-    /// cycle — a fresh boot before etcd is reachable. A large value
-    /// (e.g. > 300) suggests a stalled watch.
+    /// cycle — a fresh boot before etcd is reachable. It keeps growing
+    /// while nobody changes the configuration.
     pub snapshot_age_seconds: Option<u64>,
 }
 
@@ -77,33 +74,27 @@ pub struct HealthResponse {
     pub config: Option<ConfigStatus>,
 }
 
-/// A snapshot older than this (or never applied) means the etcd watch is
-/// not delivering fresh config, so the gateway may be serving a frozen
-/// snapshot — reflected as `degraded` (#114, #618).
-const SNAPSHOT_STALE_SECS: u64 = 300;
-
 /// Aggregate the top-level `status` from per-model health and config
 /// freshness so a single glance reflects real state instead of a fixed
 /// `"ok"` marker (#618):
 ///
 /// - `"unhealthy"` — at least one model is Down (health level 2).
 /// - `"degraded"` — at least one model is Degraded (level 1), or the
-///   config watch is stale / not yet applied.
-/// - `"ok"` — every model is Healthy and config is fresh (or the watch
-///   supervisor isn't wired, so freshness can't be assessed).
-fn aggregate_status(models: &[ModelHealth], config: Option<&ConfigStatus>) -> &'static str {
+///   configuration has not been applied yet or its source does not
+///   answer, so changes are not arriving. Its age is not an input, for
+///   the reason given at [`aisix_proxy::health::config_readiness_block`].
+/// - `"ok"` — otherwise.
+fn aggregate_status(
+    models: &[ModelHealth],
+    config: Option<&ConfigStatus>,
+    source_connected: bool,
+) -> &'static str {
     if models.iter().any(|m| m.health >= 2) {
         return "unhealthy";
     }
     let degraded_model = models.iter().any(|m| m.health == 1);
-    let stale_config = match config {
-        Some(c) => match c.snapshot_age_seconds {
-            None => true,
-            Some(age) => age > SNAPSHOT_STALE_SECS,
-        },
-        None => false,
-    };
-    if degraded_model || stale_config {
+    let never_applied = config.is_some_and(|c| c.snapshot_age_seconds.is_none());
+    if degraded_model || never_applied || !source_connected {
         return "degraded";
     }
     "ok"
@@ -113,10 +104,10 @@ pub async fn get_health(
     _auth: AdminAuth,
     State(state): State<AdminState>,
 ) -> Result<Json<HealthResponse>, AdminError> {
-    // Read from the store so the list is always consistent with what
-    // operators have written — the snapshot is updated asynchronously by
-    // the etcd watch supervisor and may lag by up to 500 ms.
-    let all_models = state.store.list_models().await?;
+    // The models requests are served with. The store holds rows that did
+    // not load, and cannot be read while the configuration source is down.
+    let mut all_models = state.snapshot.load().models.entries();
+    all_models.sort_by(|a, b| a.id.cmp(&b.id));
 
     let models: Vec<ModelHealth> = all_models
         .into_iter()
@@ -146,7 +137,14 @@ pub async fn get_health(
         }
     });
 
-    let status = aggregate_status(&models, config.as_ref());
+    let status = aggregate_status(
+        &models,
+        config.as_ref(),
+        state
+            .config_status
+            .as_ref()
+            .is_none_or(|status| status.source_connected()),
+    );
 
     Ok(Json(HealthResponse {
         status,
@@ -267,21 +265,24 @@ mod tests {
     #[test]
     fn aggregate_ok_when_all_healthy_and_fresh() {
         let models = vec![mh(0), mh(0)];
-        assert_eq!(super::aggregate_status(&models, Some(&cfg(Some(5)))), "ok");
+        assert_eq!(
+            super::aggregate_status(&models, Some(&cfg(Some(5))), true),
+            "ok"
+        );
     }
 
     #[test]
     fn aggregate_ok_when_watch_status_unwired() {
         // No supervisor → freshness can't be assessed, base on models only.
         let models = vec![mh(0)];
-        assert_eq!(super::aggregate_status(&models, None), "ok");
+        assert_eq!(super::aggregate_status(&models, None, true), "ok");
     }
 
     #[test]
     fn aggregate_degraded_when_a_model_degraded() {
         let models = vec![mh(0), mh(1)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(Some(5)))),
+            super::aggregate_status(&models, Some(&cfg(Some(5))), true),
             "degraded"
         );
     }
@@ -290,16 +291,25 @@ mod tests {
     fn aggregate_unhealthy_when_a_model_down_even_if_config_stale() {
         let models = vec![mh(0), mh(2)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(Some(9999)))),
+            super::aggregate_status(&models, Some(&cfg(Some(9999))), true),
             "unhealthy"
         );
     }
 
     #[test]
-    fn aggregate_degraded_when_config_stale() {
+    fn aggregate_ok_when_nobody_changed_the_config_for_a_day() {
         let models = vec![mh(0)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(Some(super::SNAPSHOT_STALE_SECS + 1)))),
+            super::aggregate_status(&models, Some(&cfg(Some(86_400))), true),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn aggregate_degraded_while_the_config_source_does_not_answer() {
+        let models = vec![mh(0)];
+        assert_eq!(
+            super::aggregate_status(&models, Some(&cfg(Some(5))), false),
             "degraded"
         );
     }
@@ -308,7 +318,7 @@ mod tests {
     fn aggregate_degraded_when_config_never_applied() {
         let models = vec![mh(0)];
         assert_eq!(
-            super::aggregate_status(&models, Some(&cfg(None))),
+            super::aggregate_status(&models, Some(&cfg(None)), true),
             "degraded"
         );
     }

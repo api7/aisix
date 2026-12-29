@@ -2,13 +2,12 @@
 //!
 //! Tokenizing a response the upstream reported no usage for costs tens of
 //! milliseconds of CPU per MiB of text. On a request worker that time is
-//! taken from every other connection the worker serves — under
-//! thread-per-core, one worker per core, a small request queued behind one
-//! large estimate waits for all of it. Estimation therefore runs here, on
+//! taken from every other connection the worker serves: a small request
+//! queued behind one large estimate waits for all of it. Estimation therefore runs here, on
 //! threads of its own, and the request that needs it awaits the result.
 //!
 //! The pool is plain OS threads fed by a channel, so it serves the
-//! thread-per-core workers and the multi-thread runtime alike. It has as
+//! proxy workers and the control runtime alike. It has as
 //! many threads as the proxy has workers ([`configure`]) and admits at most
 //! [`SLOTS_PER_THREAD`] jobs per thread, running or queued: a job owns the
 //! text it counts (up to `OUTPUT_ACCUMULATION_CAP`) plus its request, so
@@ -51,8 +50,8 @@ struct Pool {
 
 static THREADS: OnceLock<usize> = OnceLock::new();
 
-/// Size the pool by the proxy's worker count, `proxy.workers` or the
-/// available parallelism when that is unset. Each pool thread holds its own
+/// Size the pool by the proxy's worker count
+/// ([`aisix_core::ProxyConfig::worker_threads`]). Each pool thread holds its own
 /// tokenizer instances (`token_estimate::bpe_for`), so this is what bounds
 /// the pool's memory. Takes effect only before the first pooled estimate;
 /// without it the pool follows the available parallelism.

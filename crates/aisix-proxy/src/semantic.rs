@@ -1987,7 +1987,7 @@ mod tests {
         let provider_keys = ResourceTable::default();
         provider_keys.insert(ResourceEntry::new("pk-embed", pk, 1));
         let snapshot = AisixSnapshot {
-            provider_keys,
+            provider_keys: provider_keys.into(),
             ..Default::default()
         };
         let embed_entry = ResourceEntry::new("m-embed", embed_model, 1);

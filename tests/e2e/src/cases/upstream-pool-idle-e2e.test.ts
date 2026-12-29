@@ -131,18 +131,15 @@ describe("upstream pool idle timeout", () => {
     expiringUpstream = await startCountingUpstream();
     holdingUpstream = await startCountingUpstream();
 
-    // One pool, so the connection counts below measure the idle deadline
-    // and nothing else. Under thread-per-core serving each worker keeps
-    // its own pool and the kernel decides which worker takes each
-    // connection, which would make "the second call reused the first
-    // call's connection" a question about that choice instead.
+    // One worker and so one pool: the connection counts below measure the
+    // idle deadline, not which worker the kernel gave each connection to.
     expiring = await spawnApp({
-      threadPerCore: false,
+      workers: 1,
       extra: { upstream: { pool_idle_timeout_secs: POOL_IDLE_S } },
     });
     // 0 switches the knob off, leaving reqwest's own 90s pool lifetime.
     holding = await spawnApp({
-      threadPerCore: false,
+      workers: 1,
       extra: { upstream: { pool_idle_timeout_secs: 0 } },
     });
 

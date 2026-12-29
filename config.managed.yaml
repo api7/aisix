@@ -90,13 +90,11 @@ etcd:
   # `timeout: 0` gets. (A model's `stream_timeout: 0` instead falls back
   # to the next level of a resolution chain these flat startup keys do
   # not have.)
-  # `dial_timeout_ms` bounds a dial — the TCP connect, the TLS handshake
-  # above it and the authentication exchange when `user` is set — and an
-  # expired dial is retried, not fatal. The whole dial gets it once per
-  # configured endpoint (`dial_timeout_ms x max(1, endpoints)`), as
-  # headroom for a cluster with unreachable members. The window in which
-  # no listener is bound is `dial_timeout_ms x endpoints x 2`, because
-  # boot dials two providers one after the other. It defaults to 5000,
+  # `dial_timeout_ms` bounds connecting to one endpoint — the TCP connect,
+  # the TLS handshake above it and the authentication exchange when `user`
+  # is set — and an expired dial is retried, not fatal. The window in
+  # which no listener is bound is `dial_timeout_ms x endpoints x 2`,
+  # because boot dials two providers one after the other. It defaults to 5000,
   # because boot awaits the dial before binding any listener: a control
   # plane that accepts the connection and then answers nothing would
   # otherwise hold the proxy and metrics ports closed indefinitely, with
@@ -107,8 +105,8 @@ etcd:
   # read, creating the watch, the admin reads) but never the established
   # watch stream. While it is unset, creating the watch and a one-key
   # liveness read sent ahead of each unbounded read are still bounded, by
-  # `dial_timeout_ms x endpoints x 4` (at least 30 s; unbounded when
-  # `dial_timeout_ms` is 0), so a connection that cannot answer is replaced
+  # `dial_timeout_ms x 4` for each endpoint tried (at least 30 s; unbounded
+  # when `dial_timeout_ms` is 0), so a connection that cannot answer is replaced
   # instead of waited on. A `request_timeout_ms` the range read cannot finish
   # inside makes the gateway retry it forever without ever serving
   # traffic, so leave it unset unless a slow etcd must fail fast.
@@ -145,13 +143,16 @@ proxy:
   #       cert_file: "/etc/aisix/tls/proxy.crt"
   #       key_file:  "/etc/aisix/tls/proxy.key"
   #   - addr: "0.0.0.0:3000"
-  # Serving topology; on for Linux by default. A managed deployment
-  # reaches these through the environment rather than by editing this
-  # file: AISIX_PROXY__THREAD_PER_CORE, AISIX_PROXY__WORKERS. `workers`
-  # also sizes the token-estimate pool: one thread per worker, each holding
-  # one tokenizer instance per encoding it has counted with (about 17 MiB
-  # cl100k, 27 MiB o200k, 39 MiB o200k_harmony).
-  # thread_per_core: true
+  # Number of proxy worker threads. A managed deployment reaches it through
+  # the environment rather than by editing this file: AISIX_PROXY__WORKERS.
+  # Omitted, on Linux it follows the parallelism available to the process;
+  # on every other platform it is 1, because only Linux spreads incoming
+  # connections across listeners that share a port. An explicit value
+  # applies everywhere. With fewer than about four client connections per
+  # worker the load can be uneven across workers. Also sizes the
+  # token-estimate pool: one thread per worker, each holding one tokenizer
+  # instance per encoding it has counted with (about 17 MiB cl100k, 27 MiB
+  # o200k, 39 MiB o200k_harmony).
   # workers: 4
   # Headers a caller may hand the gateway its own request id in; that id
   # then becomes the x-aisix-request-id response header, the request_id on
@@ -188,9 +189,10 @@ proxy:
   # expose_debug_headers: false
 
 admin:
-  # Bind to an unbindable port so even if managed mode somehow
-  # toggled off, the admin surface wouldn't accidentally come up
-  # without an operator-supplied key.
+  # Never bound in managed mode; validation still wants the slots filled.
+  # This file is for managed mode only: with `managed.enabled: false` the
+  # admin listener does come up, on a random loopback port and with the
+  # published key below, so start from `config.example.yaml` instead.
   addr: "127.0.0.1:0"
   admin_keys:
     - "managed-mode-admin-disabled"

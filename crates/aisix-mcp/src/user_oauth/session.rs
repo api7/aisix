@@ -64,6 +64,10 @@ pub struct SessionToken {
     pub exp: i64,
     /// The ID token's claims at sign-in, less those about the token itself.
     pub claims: serde_json::Value,
+    /// The scopes the provider granted at sign-in. Empty in a token issued
+    /// before they were kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// Who a session is for, as the sign-in established it.
@@ -72,6 +76,9 @@ pub struct SessionIdentity {
     pub provider: String,
     pub identity: String,
     pub claims: serde_json::Value,
+    /// As [`SessionToken::scopes`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 pub struct SessionTokenPair {
@@ -246,6 +253,7 @@ impl SessionKeys {
             iat,
             exp: iat + ttl,
             claims: identity.claims.clone(),
+            scopes: identity.scopes.clone(),
         };
         SessionTokenPair {
             access_token: self.mint(
@@ -506,6 +514,7 @@ mod tests {
             provider: "corp".to_owned(),
             identity: "alice".to_owned(),
             claims: serde_json::json!({"sub": "alice"}),
+            scopes: Vec::new(),
         }
     }
 
@@ -678,6 +687,7 @@ mod tests {
             iat: now,
             exp: now + 60,
             claims: serde_json::json!({}),
+            scopes: Vec::new(),
         };
         let current = keys.mint(TokenKind::Access, &token);
         assert!(current.starts_with(&format!("{ACCESS_TOKEN_PREFIX}{SEALED_PREFIX}")));
@@ -760,6 +770,7 @@ mod tests {
                 iat: now - 10,
                 exp: now - 1,
                 claims: serde_json::json!({}),
+                scopes: Vec::new(),
             },
         );
         assert!(keys.open_access_token(&expired).is_none());

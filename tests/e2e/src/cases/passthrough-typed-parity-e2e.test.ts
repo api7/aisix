@@ -613,14 +613,15 @@ describe("passthrough e2e: a recognised protocol is recorded as its own endpoint
     ["nested-embeddings", "embeddings"],
     ["nested-images", "images"],
   ] as [string, Protocol][]) {
-    test.concurrent(`a ${protocol} call answered with ${answer} is still judged unreadable`, async (ctx) => {
+    test.concurrent(`a ${protocol} call answered with ${answer} is scanned as an ordinary body`, async (ctx) => {
       if (!app) return ctx.skip();
       const closed = await relay("closed", answer, protocol);
-      expect(closed.status).toBe(422);
-      expect(closed.event.guardrail_blocked).toBe(true);
+      expect(closed.status).toBe(answer === "unknown-shape" ? 200 : 422);
+      expect(closed.text).not.toContain(FORBIDDEN);
+      expect(closed.text).not.toContain("unscannable_body");
       const lenient = await relay("lenient", answer, protocol);
       expect(lenient.status).toBe(200);
-      expect(lenient.event.guardrail_bypassed_reason).toBeTruthy();
+      expect(lenient.event.guardrail_bypassed_reason ?? "").toBe("");
     });
   }
 

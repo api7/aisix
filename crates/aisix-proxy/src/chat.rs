@@ -1180,6 +1180,7 @@ async fn resolve_cache_hit(
     snapshot: &AisixSnapshot,
     cache: &Arc<dyn Cache>,
     key: &str,
+    scope_epoch_key: &str,
     ttl: Option<Duration>,
     semantic_gate: Option<&SemanticGateCtx>,
     request_id: &str,
@@ -1204,6 +1205,10 @@ async fn resolve_cache_hit(
     }
     let sem = semantic_gate?;
     let vector = cache_semantic_embed(state, snapshot, sem, request_id).await?;
+    let observed_epoch = state
+        .cache
+        .as_ref()
+        .map(|b| b.write_epochs().snapshot(scope_epoch_key));
     match sem
         .store
         .lookup(
@@ -1230,18 +1235,32 @@ async fn resolve_cache_hit(
                 .saturating_duration_since(std::time::Instant::now());
             let backfill_ttl = ttl.map(|t| t.min(remaining)).unwrap_or(remaining);
             if !backfill_ttl.is_zero() {
-                // The backfill is an exact-half write, so it reports
-                // under the exact latch like the other two.
-                match cache
-                    .put_with_ttl(key, hit.response.clone(), backfill_ttl)
-                    .await
-                {
-                    Ok(()) => note_cache_ok(state, policy_backend, CacheHalf::Exact),
-                    Err(err) if note_cache_failed(state, policy_backend, CacheHalf::Exact) => {
-                        tracing::warn!(error = %err, key = %key, "cache backfill write failed");
+                // Coordinate against concurrent post-upstream refreshes or
+                // oversized invalidations in the same scope partition so a
+                // pre-refresh L2 hit cannot overwrite L1 after the refresh.
+                let epoch_guard = match (state.cache.as_ref(), observed_epoch) {
+                    (Some(backends), Some(ep)) => {
+                        backends
+                            .write_epochs()
+                            .lock_if_unchanged(scope_epoch_key, ep)
+                            .await
                     }
-                    Err(err) => {
-                        tracing::debug!(error = %err, key = %key, "cache backfill write failed");
+                    _ => None,
+                };
+                if state.cache.is_none() || epoch_guard.is_some() {
+                    // The backfill is an exact-half write, so it reports
+                    // under the exact latch like the other two.
+                    match cache
+                        .put_with_ttl(key, hit.response.clone(), backfill_ttl)
+                        .await
+                    {
+                        Ok(()) => note_cache_ok(state, policy_backend, CacheHalf::Exact),
+                        Err(err) if note_cache_failed(state, policy_backend, CacheHalf::Exact) => {
+                            tracing::warn!(error = %err, key = %key, "cache backfill write failed");
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, key = %key, "cache backfill write failed");
+                        }
                     }
                 }
             }
@@ -2928,6 +2947,7 @@ async fn dispatch(
         _ => None,
     };
     let cache_key = cache_key_full.as_ref().map(|k| k.fingerprint());
+    let cache_scope_fp = cache_key_full.as_ref().map(|k| k.scope_fingerprint());
 
     let cache_status = if policy_cache.is_some() {
         if cc.no_cache {
@@ -3033,6 +3053,7 @@ async fn dispatch(
                 snapshot,
                 cache,
                 key,
+                cache_scope_fp.as_deref().unwrap_or(key.as_str()),
                 matched_policy_ttl,
                 semantic_gate.as_ref(),
                 request_id,
@@ -3863,64 +3884,100 @@ async fn dispatch(
         // Generated images run to megabytes each.
         upstream.messages().any(|m| m.extra.contains_key("images")),
     ) {
-        match cache.put_with_ttl(key, upstream.clone(), ttl).await {
-            Ok(()) => note_cache_ok(state, policy_backend, CacheHalf::Exact),
-            Err(err) if note_cache_failed(state, policy_backend, CacheHalf::Exact) => {
-                tracing::warn!(error = %err, key = %key, "cache write failed");
-            }
-            Err(err) => tracing::debug!(error = %err, key = %key, "cache write failed"),
-        }
-        // Semantic (L2) write. Reuses the read path's embedding; when
-        // the read path was bypassed (`no-cache`) compute one now so
-        // the refreshed entry is findable by similarity too. A `None`
-        // without `no-cache` means the read path already tried and
-        // failed to embed this request — don't pay a second doomed call.
-        if let Some(sem) = semantic_gate.as_ref() {
-            let vector = match semantic_embedding.take() {
+        let exact_accepts = cache.accepts_entry(key, &upstream);
+        let sem_accepts = semantic_gate.as_ref().is_none_or(|sem| {
+            sem.store
+                .accepts_entry(&sem.scope_fp, key, &upstream, sem.cfg.max_entries)
+        });
+        // Compute or reuse the semantic embedding OUTSIDE the stripe mutex.
+        // When the semantic store will reject the response on size (`!sem_accepts`),
+        // skip the remote embedding call entirely and invalidate L2 directly below.
+        let vector = match semantic_gate.as_ref() {
+            Some(sem) if sem_accepts => match semantic_embedding.take() {
                 Some(v) => Some(v),
                 None if cc.no_cache => cache_semantic_embed(state, snapshot, sem, request_id).await,
                 None => None,
-            };
-            if let Some(vector) = vector {
-                match sem
-                    .store
-                    .store(
-                        &sem.policy_id,
-                        sem.generation,
-                        &sem.scope_fp,
-                        key,
-                        vector,
-                        upstream.clone(),
-                        ttl,
-                        sem.cfg.max_entries,
-                    )
-                    .await
-                {
-                    // Re-armed here too, not only on the lookup: a
-                    // `no-cache` request skips the lookup entirely, so
-                    // the write is the only success that half sees.
-                    Ok(()) => note_cache_ok(state, policy_backend, CacheHalf::Semantic),
-                    Err(err) => {
-                        if note_cache_failed(state, policy_backend, CacheHalf::Semantic) {
-                            tracing::warn!(
-                                target: "aisix::cache",
-                                policy_name = %sem.policy_name,
-                                error = %err,
-                                "semantic cache write failed",
-                            );
-                        } else {
-                            tracing::debug!(
-                                target: "aisix::cache",
-                                policy_name = %sem.policy_name,
-                                error = %err,
-                                "semantic cache write failed",
-                            );
-                        }
-                        state
-                            .metrics
-                            .record_cache_semantic_store_failure(&sem.policy_name, "store");
-                    }
+            },
+            _ => None,
+        };
+
+        let scope_epoch_key = cache_scope_fp.as_deref().unwrap_or(key.as_str());
+        let _write_epoch_guard = match state.cache.as_ref() {
+            Some(backends) => Some(backends.write_epochs().begin_write(scope_epoch_key).await),
+            None => None,
+        };
+
+        // Update or invalidate L2 FIRST so no concurrent L2 lookup can observe
+        // a stale value after L1 is invalidated or refreshed.
+        if let Some(sem) = semantic_gate.as_ref() {
+            let sem_res = match (sem_accepts, vector) {
+                (true, Some(vector)) => {
+                    sem.store
+                        .store(
+                            &sem.policy_id,
+                            sem.generation,
+                            &sem.scope_fp,
+                            key,
+                            vector,
+                            upstream.clone(),
+                            ttl,
+                            sem.cfg.max_entries,
+                        )
+                        .await
                 }
+                _ => {
+                    // Response exceeded L2's size/entry budget or embedding
+                    // failed: purge any pre-existing L2 entry for this exact
+                    // key across both memory and Redis backends so L2 cannot
+                    // continue serving or backfilling a stale response.
+                    sem.store
+                        .invalidate_exact(&sem.policy_id, sem.generation, &sem.scope_fp, key)
+                        .await
+                }
+            };
+            match sem_res {
+                // Re-armed here too, not only on the lookup: a
+                // `no-cache` request skips the lookup entirely, so
+                // the write/invalidation is the only success that half sees.
+                Ok(()) => note_cache_ok(state, policy_backend, CacheHalf::Semantic),
+                Err(err) => {
+                    if note_cache_failed(state, policy_backend, CacheHalf::Semantic) {
+                        tracing::warn!(
+                            target: "aisix::cache",
+                            policy_name = %sem.policy_name,
+                            error = %err,
+                            "semantic cache write failed",
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "aisix::cache",
+                            policy_name = %sem.policy_name,
+                            error = %err,
+                            "semantic cache write failed",
+                        );
+                    }
+                    state
+                        .metrics
+                        .record_cache_semantic_store_failure(&sem.policy_name, "store");
+                }
+            }
+        }
+
+        if exact_accepts {
+            match cache.put_with_ttl(key, upstream.clone(), ttl).await {
+                Ok(()) => note_cache_ok(state, policy_backend, CacheHalf::Exact),
+                Err(err) if note_cache_failed(state, policy_backend, CacheHalf::Exact) => {
+                    tracing::warn!(error = %err, key = %key, "cache write failed");
+                }
+                Err(err) => tracing::debug!(error = %err, key = %key, "cache write failed"),
+            }
+        } else {
+            match cache.invalidate(key).await {
+                Ok(()) => note_cache_ok(state, policy_backend, CacheHalf::Exact),
+                Err(err) if note_cache_failed(state, policy_backend, CacheHalf::Exact) => {
+                    tracing::warn!(error = %err, key = %key, "cache invalidate failed");
+                }
+                Err(err) => tracing::debug!(error = %err, key = %key, "cache invalidate failed"),
             }
         }
     }

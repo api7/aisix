@@ -2,10 +2,10 @@
 //!
 //! Runs only when `REDIS_FAILOVER_SENTINELS` and `REDIS_FAILOVER_MASTER`
 //! are set, pointing at a master + replica + sentinel topology (CI brings
-//! one up). The test forces a Sentinel failover, then proves that after
-//! [`RedisConn::note_error`] the next [`RedisConn::acquire`] re-resolves
-//! the *new* master — a write (rejected by a read-only replica) succeeds
-//! only if the connection followed the promotion.
+//! one up). The test forces a Sentinel failover, then proves that the
+//! connection follows it to the *new* master with nothing but commands
+//! being issued — a write (rejected by a read-only replica) succeeds only
+//! if it did.
 
 use std::time::Duration;
 
@@ -193,30 +193,19 @@ async fn sentinel_reresolves_master_after_failover() {
         sentinel_state(&sentinel_url, &master).await,
     );
 
-    // The cached connection now points at the demoted (read-only) old
-    // master. note_error() drops it so acquire re-resolves the new master.
-    conn.note_error().await;
-
-    // A write must succeed again — proving acquire followed the promotion.
-    // Retry briefly: the freshly promoted master may take a moment to
-    // accept writes after role change.
+    // The connection still ends at the demoted (read-only) old master, or
+    // was closed by the failover. Either way the first failed write below
+    // sends it to the new one in the background.
     //
-    // The budget is deliberately much longer than the role change needs.
-    // Nothing above has failed a command through THIS connection — the
-    // failover and the promotion poll both use their own clients, and
-    // `note_error` only drops the cached master — so the cool-off is
-    // normally closed here and the first iteration re-resolves straight
-    // away. What the budget is for is the case where it is not: if a write
-    // below lands on a socket the failover dropped, that is an I/O error,
-    // the cool-off opens, and nothing gets through for `BREAKER_WINDOW`
-    // (30s). Sized to outlast one such window rather than to race it.
+    // The budget is deliberately much longer than the role change needs:
+    // a write that finds the new master not answering yet opens the
+    // cool-off, and nothing gets through for `BREAKER_WINDOW` (30s).
     let mut wrote = false;
     for _ in 0..200 {
         // acquire itself can fail transiently right after a failover (the
         // sentinel master lookup may briefly error); retry rather than
         // abort, since absorbing that instability is the loop's whole job.
         let Ok(mut handle) = conn.acquire().await else {
-            conn.note_error().await;
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         };
@@ -228,7 +217,6 @@ async fn sentinel_reresolves_master_after_failover() {
             wrote = true;
             break;
         }
-        conn.note_error().await;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(

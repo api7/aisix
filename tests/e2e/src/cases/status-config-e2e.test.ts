@@ -13,7 +13,6 @@ import {
   pickFreePorts,
   spawnApp,
   startOpenAiUpstream,
-  suiteThreadPerCore,
   waitConfigPropagation,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -101,6 +100,9 @@ describe("status/config: etcd watch source", () => {
     upstream = await startOpenAiUpstream();
     app = await spawnApp();
     seed = new SeedClient(etcd, app.etcdPrefix);
+    // Another deployment on the same etcd whose prefix merely starts with
+    // this gateway's: its keys are not this gateway's to reject.
+    await etcd.put(`${app.etcdPrefix}-staging/models/${randomUUID()}`, "{}");
 
     const pk = await seed.createProviderKey({
       display_name: "status-pk",
@@ -562,9 +564,6 @@ async function spawnPointedAtDeadEtcd(): Promise<MinimalApp> {
     proxy: {
       addr: `127.0.0.1:${proxyPort}`,
       request_body_limit_bytes: 10485760,
-      // This file spawns the binary itself, so it has to honour the
-      // suite-wide serving mode the shared harness applies.
-      ...(suiteThreadPerCore !== undefined ? { thread_per_core: suiteThreadPerCore } : {}),
     },
     admin: { addr: `127.0.0.1:${adminPort}`, admin_keys: [`admin-${randomUUID()}`] },
     observability: {

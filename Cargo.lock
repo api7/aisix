@@ -124,6 +124,7 @@ dependencies = [
  "ipnet",
  "jsonschema",
  "once_cell",
+ "percent-encoding",
  "regex",
  "ring",
  "rustix",
@@ -153,7 +154,9 @@ dependencies = [
  "h2",
  "hex",
  "http 1.4.0",
+ "rand 0.8.7",
  "ring",
+ "rustls",
  "serde",
  "serde_ignored",
  "serde_json",
@@ -256,6 +259,7 @@ dependencies = [
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "futures",
  "hex",
  "http 1.4.0",
@@ -267,6 +271,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sse-stream",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",
@@ -491,6 +496,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dashmap",
+ "flate2",
  "futures",
  "hex",
  "http-body 1.0.1",
@@ -503,6 +509,7 @@ dependencies = [
  "rand 0.8.7",
  "regex",
  "reqwest 0.12.28",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -558,6 +565,7 @@ dependencies = [
  "aisix-etcd",
  "aisix-gateway",
  "aisix-guardrails",
+ "aisix-hooks",
  "aisix-mcp",
  "aisix-obs",
  "aisix-provider-anthropic",
@@ -1960,9 +1968,9 @@ dependencies = [
 
 [[package]]
 name = "etcd-client"
-version = "0.14.1"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc0452bcc559431b16f472b7ab86e2f9ccd5f3c2da3795afbd6b773665e047fe"
+checksum = "27f998f8294bc5e7d4f8ea31bd08a1e4a69f94e79d88bc289ea48e9eb7c33b39"
 dependencies = [
  "http 1.4.0",
  "prost 0.13.5",
@@ -4344,6 +4352,12 @@ name = "rustversion"
 version = "1.0.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
+
+[[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 
 [[package]]
 name = "ryu"

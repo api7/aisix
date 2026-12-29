@@ -72,14 +72,14 @@ pub struct McpServer {
     pub url: String,
 
     /// The OpenAPI 3.x document (as a JSON object) whose operations become
-    /// this server's tools. Required when `type` is `openapi`; ignored
-    /// otherwise. A document with no operation that can become a tool is
-    /// rejected.
+    /// this server's tools. Required when `type` is `openapi`, and
+    /// refused for any other `type`. A document with no operation that can
+    /// become a tool is rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<serde_json::Value>,
 
     /// Header name the API key is sent under when `type` is `openapi` and
-    /// `auth_type` is `api_key`. Defaults to `x-api-key` when unset. Ignored
+    /// `auth_type` is `api_key`. Defaults to `x-api-key` when unset. Refused
     /// for `type: mcp`, whose API-key header is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]

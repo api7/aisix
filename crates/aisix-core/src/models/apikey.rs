@@ -21,7 +21,9 @@ use crate::resource::Resource;
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApiKey {
     /// SHA-256 hexadecimal hash of the plaintext bearer. The proxy hashes
-    /// incoming bearer tokens before lookup.
+    /// incoming bearer tokens before lookup. Letter case and surrounding
+    /// whitespace do not matter.
+    #[serde(deserialize_with = "normalized_hash")]
     #[schemars(length(min = 1))]
     pub key_hash: String,
 
@@ -205,6 +207,12 @@ pub struct ApiKey {
     /// etcd-key uuid. Filled by the loader and never included in the JSON payload.
     #[serde(skip)]
     pub(crate) runtime_id: String,
+}
+
+/// The form [`ApiKey::hash_bearer`] produces: several common tools print the
+/// digest in uppercase or with a line break after it.
+fn normalized_hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(String::deserialize(d)?.trim().to_ascii_lowercase())
 }
 
 impl ApiKey {
@@ -482,6 +490,16 @@ mod tests {
         assert_eq!(k.key_hash, SAMPLE_HASH);
         assert_eq!(k.allowed_models.len(), 2);
         assert_eq!(k.rate_limit.as_ref().unwrap().concurrency, Some(5));
+    }
+
+    #[test]
+    fn key_hash_matches_however_a_tool_printed_it() {
+        let hash = ApiKey::hash_bearer("sk-x");
+        for printed in [format!("{hash}\n"), format!(" {}", hash.to_uppercase())] {
+            let k: ApiKey =
+                serde_json::from_value(serde_json::json!({"key_hash": printed})).unwrap();
+            assert_eq!(k.name(), hash);
+        }
     }
 
     #[test]

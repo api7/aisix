@@ -4,8 +4,13 @@
 //! `exhausted` once its limit is reached; every decision here is local, so a
 //! request never waits on the control plane and an outage cannot turn into
 //! blanket rejections. An exhausted mark names the period it was set in and
-//! stops applying at the next period boundary on its own, so a block lifts on
-//! time even while the control plane is unreachable.
+//! stops applying when that period ends on its own, so a block lifts on time
+//! even while the control plane is unreachable. A calendar period ends at the
+//! next boundary in the policy timezone; an hour-based window has arbitrary
+//! bounds, which the mark carries.
+//!
+//! When several budgets of one scope deny a request, the one that resets last
+//! is reported: at an earlier reset the request would still be refused.
 //!
 //! Two kinds of target:
 //!
@@ -49,6 +54,19 @@ struct ActiveMark<'a> {
     resets_at: DateTime<Tz>,
 }
 
+/// Keep the denial that resets last, or the lowest budget id on a tie.
+fn keep_latest<'a>(
+    denied: &mut Option<(&'a Entry, ActiveMark<'a>)>,
+    entry: &'a Entry,
+    mark: ActiveMark<'a>,
+) {
+    if denied.as_ref().is_none_or(|(current, latest)| {
+        (mark.resets_at, &current.id) > (latest.resets_at, &entry.id)
+    }) {
+        *denied = Some((entry, mark));
+    }
+}
+
 /// Customer-facing detail for a budget denial, lifted into the 429 `error`
 /// block so a programmatic client can see which budget tripped (`scope` /
 /// `scope_ref`) and by how much (`limit` / `spent`, in the organization's
@@ -63,6 +81,7 @@ pub struct BudgetReason {
     /// Feeds `aisix_budget_remaining`; not part of the response body.
     pub remaining: Option<String>,
     pub period: Option<String>,
+    pub period_hours: Option<u64>,
     pub period_resets_at: Option<String>,
     pub retry_after_seconds: Option<u64>,
 }
@@ -347,7 +366,7 @@ impl BudgetGate {
     }
 
     /// The key-level budgets for `auth`. When several are exhausted, the
-    /// most specific is reported.
+    /// most specific scope is reported, and within it the latest reset.
     pub(crate) fn key_verdict(&self, auth: &AuthenticatedKey) -> Verdict {
         let user_id = auth.entry.value.user_id.as_deref();
         let mut applies = false;
@@ -360,9 +379,12 @@ impl BudgetGate {
             };
             let rank = scope_rank(budget.scope);
             // Higher rank wins; on a tie the scope that sorts first by name,
-            // as the control plane breaks it.
-            let better = denied.as_ref().is_none_or(|(r, scope, ..)| {
-                rank > *r || (rank == *r && budget.scope.as_str() < scope.as_str())
+            // as the control plane breaks it; within one scope the latest reset.
+            let better = denied.as_ref().is_none_or(|(r, scope, _, mark)| {
+                rank.cmp(r)
+                    .then_with(|| scope.as_str().cmp(budget.scope.as_str()))
+                    .then_with(|| reason.resets_at.cmp(&mark.resets_at))
+                    .is_gt()
             });
             if better {
                 denied = Some((rank, budget.scope, entry, reason));
@@ -393,16 +415,13 @@ impl BudgetGate {
         let Some(budgets) = self.index.provider_key.get(provider_key_id) else {
             return Verdict::Allow;
         };
+        let mut denied = None;
         for entry in budgets {
-            if let Some(reason) = self.in_force_reason(&entry.value, None) {
-                return Verdict::Exceeded(Box::new(self.reason(&entry.value, reason)));
+            if let Some(mark) = self.in_force_reason(&entry.value, None) {
+                keep_latest(&mut denied, entry, mark);
             }
         }
-        if self.unverified {
-            Verdict::Unverified
-        } else {
-            Verdict::Allow
-        }
+        self.verdict(denied, true)
     }
 
     /// Check the caller-addressed model before dispatching. An intermediate
@@ -531,8 +550,17 @@ impl BudgetGate {
         })
     }
 
+    fn verdict(&self, denied: Option<(&Entry, ActiveMark<'_>)>, applies: bool) -> Verdict {
+        match denied {
+            Some((entry, mark)) => Verdict::Exceeded(Box::new(self.reason(&entry.value, mark))),
+            None if applies && self.unverified => Verdict::Unverified,
+            None => Verdict::Allow,
+        }
+    }
+
     fn conditional_verdict(&self, entries: &[Entry], input: &ConditionInput<'_>) -> Verdict {
         let mut applies = false;
+        let mut denied = None;
         for entry in entries {
             let budget = &entry.value;
             let Some(conditional) = &budget.conditional else {
@@ -542,17 +570,11 @@ impl BudgetGate {
                 continue;
             }
             applies = true;
-            if let Some(mark) =
-                self.active_mark(budget.effective_period(), conditional.exhausted.as_ref())
-            {
-                return Verdict::Exceeded(Box::new(self.reason(budget, mark)));
+            if let Some(mark) = self.active_mark(budget, conditional.exhausted.as_ref()) {
+                keep_latest(&mut denied, entry, mark);
             }
         }
-        if applies && self.unverified {
-            Verdict::Unverified
-        } else {
-            Verdict::Allow
-        }
+        self.verdict(denied, applies)
     }
 
     fn resource_verdict(
@@ -562,7 +584,7 @@ impl BudgetGate {
         already_checked: &[Option<&Tags>],
     ) -> Verdict {
         let mut applies = false;
-        let mut denied: Option<(&Entry, ActiveMark<'_>)> = None;
+        let mut denied = None;
         for (key, value) in tags {
             if already_checked
                 .iter()
@@ -580,23 +602,12 @@ impl BudgetGate {
                 let Some(tag) = &budget.resource_tag else {
                     continue;
                 };
-                if let Some(mark) =
-                    self.active_mark(budget.effective_period(), tag.exhausted.as_ref())
-                {
-                    if denied
-                        .as_ref()
-                        .is_none_or(|(current, _)| entry.id < current.id)
-                    {
-                        denied = Some((entry, mark));
-                    }
+                if let Some(mark) = self.active_mark(budget, tag.exhausted.as_ref()) {
+                    keep_latest(&mut denied, entry, mark);
                 }
             }
         }
-        match denied {
-            Some((entry, mark)) => Verdict::Exceeded(Box::new(self.reason(&entry.value, mark))),
-            None if applies && self.unverified => Verdict::Unverified,
-            None => Verdict::Allow,
-        }
+        self.verdict(denied, applies)
     }
 
     /// [`Self::provider_key_verdict`] as an error.
@@ -611,12 +622,11 @@ impl BudgetGate {
         budget: &'a Budget,
         user_id: Option<&str>,
     ) -> Option<ActiveMark<'a>> {
-        let period = budget.effective_period();
         let (exhausted, exhausted_members) = match &budget.quarterly {
             Some(state) => (&state.exhausted, &state.exhausted_members),
             None => (&budget.exhausted, &budget.exhausted_members),
         };
-        if let Some(mark) = self.active_mark(period, exhausted.as_ref()) {
+        if let Some(mark) = self.active_mark(budget, exhausted.as_ref()) {
             return Some(mark);
         }
         if budget.scope != BudgetScope::TeamMember {
@@ -624,7 +634,7 @@ impl BudgetGate {
         }
         let mark = exhausted_members.get(user_id?)?;
         let resets_at =
-            self.active_until(period, Some(&mark.period_start), mark.period_end.as_deref())?;
+            self.active_until(budget, Some(&mark.period_start), mark.period_end.as_deref())?;
         Some(ActiveMark {
             reason: &mark.reason,
             resets_at,
@@ -633,12 +643,12 @@ impl BudgetGate {
 
     fn active_mark<'a>(
         &self,
-        period: BudgetPeriod,
+        budget: &Budget,
         mark: Option<&'a BudgetExhausted>,
     ) -> Option<ActiveMark<'a>> {
         let mark = mark?;
         let resets_at = self.active_until(
-            period,
+            budget,
             mark.period_start.as_deref(),
             mark.period_end.as_deref(),
         )?;
@@ -650,18 +660,24 @@ impl BudgetGate {
 
     fn active_until(
         &self,
-        period: BudgetPeriod,
+        budget: &Budget,
         start: Option<&str>,
         end: Option<&str>,
     ) -> Option<DateTime<Tz>> {
+        let period = budget.effective_period();
+        let window = budget.window();
         let Some(start) = start else {
-            return end
-                .is_none()
-                .then(|| budget_next_period_start(self.now, period, self.tz));
+            return end.is_none().then(|| match window {
+                Some(window) => (self.now + window).with_timezone(&self.tz),
+                None => budget_next_period_start(self.now, period, self.tz),
+            });
         };
         let start = DateTime::parse_from_rfc3339(start).ok()?;
+        let end = match end {
+            Some(end) => Some(DateTime::parse_from_rfc3339(end).ok()?),
+            None => window.map(|window| start + window),
+        };
         if let Some(end) = end {
-            let end = DateTime::parse_from_rfc3339(end).ok()?;
             return (start <= self.now && self.now < end).then(|| end.with_timezone(&self.tz));
         }
         // Before managed budgets carried both boundaries the control plane
@@ -704,7 +720,12 @@ impl BudgetGate {
             message: match &doc.message_prefix {
                 Some(prefix) => format!(
                     "{prefix} Resets {} {}.",
-                    resets_at.format("%Y-%m-%d %H:%M"),
+                    // Only a calendar period always ends on a whole minute.
+                    resets_at.format(if budget.window().is_some() {
+                        "%Y-%m-%d %H:%M:%S"
+                    } else {
+                        "%Y-%m-%d %H:%M"
+                    }),
                     self.tz
                 ),
                 None => doc
@@ -719,6 +740,7 @@ impl BudgetGate {
             spent: amount(&doc.spent),
             remaining: amount(&doc.remaining),
             period: Some(budget.effective_period().as_str().to_string()),
+            period_hours: budget.period_hours,
             period_resets_at: Some(period_resets_at),
             retry_after_seconds: Some(
                 (resets_at.with_timezone(&Utc) - self.now)
@@ -1039,6 +1061,128 @@ mod tests {
             reason.period_resets_at.as_deref(),
             Some("2027-04-01T00:00:00+08:00")
         );
+    }
+
+    #[test]
+    fn an_hour_window_is_printed_in_the_policy_timezone_and_a_zero_limit_never_lifts() {
+        let snap = snapshot_with(&[
+            (
+                "window",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-window", "period": "day", "period_hours": 5,
+                    "exhausted": {
+                        "period_start": "2026-10-29T22:17:43Z",
+                        "period_end": "2026-10-30T03:17:43Z",
+                        "reason": {"message_prefix": "Out."}
+                    }
+                }),
+            ),
+            (
+                "zero",
+                serde_json::json!({
+                    "scope": "api_key", "scope_ref": "k-zero", "period": "day", "period_hours": 5,
+                    "exhausted": {"reason": {"limit": "0"}}
+                }),
+            ),
+        ]);
+        insert_policy(&snap, "env-1", Some("Asia/Shanghai"));
+        let k = |id: &str| key(&snap, id, serde_json::json!({}));
+        let exceeded = |now, id: &str| match gate_at(&snap, now, false).key_verdict(&k(id)) {
+            Verdict::Exceeded(reason) => reason,
+            other => panic!("{id} should be exhausted at {now}: {other:?}"),
+        };
+
+        // Across the UTC day boundary the window is still the same one.
+        let r = exceeded(at(2026, 10, 30, 2), "k-window");
+        assert_eq!(r.period.as_deref(), Some("hour"));
+        assert_eq!(r.period_hours, Some(5));
+        assert_eq!(
+            r.period_resets_at.as_deref(),
+            Some("2026-10-30T11:17:43+08:00")
+        );
+        assert_eq!(r.message, "Out. Resets 2026-10-30 11:17:43 Asia/Shanghai.");
+        assert_eq!(r.retry_after_seconds, Some(47 * 60 + 43));
+
+        for (now, resets_at) in [
+            (at(2026, 10, 30, 2), "2026-10-30T15:30:00+08:00"),
+            (at(2026, 10, 31, 2), "2026-10-31T15:30:00+08:00"),
+        ] {
+            let r = exceeded(now, "k-zero");
+            assert_eq!(r.period_resets_at.as_deref(), Some(resets_at));
+            assert_eq!(r.retry_after_seconds, Some(5 * 3600));
+        }
+    }
+
+    /// The day budget has the lowest id and the hour budget the highest, so
+    /// neither end of the id order picks the month.
+    #[test]
+    fn the_latest_reset_is_reported_among_one_scopes_exhausted_budgets() {
+        let team = "ede910f0-3d66-47d2-937b-eb669190c5c0";
+        let key_id = "83b11182-4f2c-4bc2-9759-9fe157c64c5d";
+        let mark = serde_json::json!({"reason": {}});
+        let targets = [
+            serde_json::json!({"scope": "member", "scope_ref": "user-1", "exhausted": mark}),
+            serde_json::json!({"scope": "provider_key", "scope_ref": "pk", "exhausted": mark}),
+            serde_json::json!({"scope": "org", "scope_ref": "o", "conditional": {
+                "conditions": [
+                    {"dimension": "team", "operator": "==", "value": team},
+                    {"dimension": "api_key", "operator": "==", "value": key_id}
+                ],
+                "exhausted": mark
+            }}),
+            serde_json::json!({"scope": "org", "scope_ref": "o", "resource_tag": {
+                "kind": "model", "key": "pool", "value": "premium", "exhausted": mark
+            }}),
+        ];
+        let mut docs = Vec::new();
+        for (i, target) in targets.iter().enumerate() {
+            for (id, period, hours) in [
+                ("a", "day", None),
+                ("b", "month", None),
+                ("c", "day", Some(5)),
+            ] {
+                let mut doc = target.clone();
+                doc["period"] = serde_json::json!(period);
+                if let Some(hours) = hours {
+                    doc["period_hours"] = serde_json::json!(hours);
+                }
+                docs.push((format!("{id}-{i}"), doc));
+            }
+        }
+        let docs: Vec<_> = docs
+            .iter()
+            .map(|(id, doc)| (id.as_str(), doc.clone()))
+            .collect();
+        let snap = snapshot_with(&docs);
+        let gate = gate_at(&snap, at(2026, 10, 29, 13), false);
+        let tags = [("pool".to_owned(), "premium".to_owned())]
+            .into_iter()
+            .collect();
+        let Err(ProxyError::BudgetExceeded(tagged)) = gate.check_entry_model(&tags, &[]) else {
+            panic!("the model tag budgets are exhausted");
+        };
+        let member = key(&snap, "k-1", serde_json::json!({"user_id": "user-1"}));
+        let conditional = key(&snap, key_id, serde_json::json!({"team_id": team}));
+        let mut reasons = vec![("model_tag", tagged)];
+        for (scope, verdict) in [
+            ("member", gate.key_verdict(&member)),
+            ("provider_key", gate.provider_key_verdict("pk")),
+            ("conditional", gate.key_verdict(&conditional)),
+        ] {
+            let Verdict::Exceeded(reason) = verdict else {
+                panic!("the {scope} budgets are exhausted");
+            };
+            reasons.push((scope, reason));
+        }
+        for (scope, reason) in reasons {
+            assert_eq!(reason.scope.as_deref(), Some(scope));
+            assert_eq!(reason.period.as_deref(), Some("month"), "{scope}");
+            assert_eq!(
+                reason.period_resets_at.as_deref(),
+                Some("2026-11-01T00:00:00Z"),
+                "{scope}"
+            );
+        }
     }
 
     #[test]

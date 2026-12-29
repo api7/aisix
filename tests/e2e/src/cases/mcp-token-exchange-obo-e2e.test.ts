@@ -149,6 +149,11 @@ async function startMockEntra(): Promise<MockEntra> {
           error: "invalid_client",
           error_description: "AADSTS7000215: Invalid client secret provided.",
         });
+      } else if (behavior === "noresource") {
+        json(400, {
+          error: "invalid_resource",
+          error_description: "AADSTS500011: The resource principal was not found in the tenant.",
+        });
       } else if (behavior === "stray404") {
         json(404, { error: TOKEN_BODY_SENTINEL });
       } else if (behavior === "cut-body") {
@@ -343,6 +348,7 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
       ["oboretry", "mint-retry", retryUpstream.url],
       ["oboreject", "reject", upstream.url],
       ["obofault", "fault", upstream.url],
+      ["obonoresource", "noresource", upstream.url],
       ["obounexpected", "stray404", upstream.url],
       ["obotruncated", "cut-body", upstream.url],
       ["obomalformed", "malformed", upstream.url],
@@ -529,6 +535,7 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
     const cases: [string, number, string][] = [
       ["/mcp/oboreject", 401, "token_exchange_subject_rejected"],
       ["/mcp/obofault", 500, "token_exchange_misconfigured"],
+      ["/mcp/obonoresource", 500, "token_exchange_misconfigured"],
       ["/mcp/obodown", 503, "token_exchange_unavailable"],
       ["/mcp/obounreachable", 503, "token_exchange_unavailable"],
       ["/mcp/obothrottle", 503, "token_exchange_unavailable"],

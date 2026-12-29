@@ -207,7 +207,12 @@ const claimsOf = (sub: string, team = "engineering") => ({
 
 async function awaitInteractive(serverUrl: string): Promise<void> {
   await waitConfigPropagation(async () => {
-    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" });
+    // The proxy only listens once its configuration has loaded.
+    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" }).catch((e: Error) => {
+      if ((e.cause as { code?: string } | undefined)?.code === "ECONNREFUSED") return undefined;
+      throw e;
+    });
+    if (res === undefined) return false;
     const location = res.headers.get("location");
     return res.status === 302 && location !== null && location.includes("/authorize") && location.includes("nonce=");
   });
@@ -647,8 +652,13 @@ describe("keyless sign-in on managed gateways", () => {
     if (stop.kind !== "page") throw new Error("expected the consent page");
     // A reload shows the same page, spending nothing at the provider.
     const exchanges = provider.tokenRequests.length;
+    // Another application's cookie on the same line is none of its business,
+    // whatever bytes it holds.
+    const foreign = { value: Buffer.from("\u5f20\u4e09").toString("latin1"), path: "/" };
+    browser.cookies = new Map([["name", foreign], ...browser.cookies]);
     const reloaded = await browser.request(stop.url);
     expect(reloaded.status).toBe(200);
+    browser.cookies.delete("name");
     expect(await reloaded.text()).toContain("Allow");
     expect(provider.tokenRequests.length).toBe(exchanges);
 
@@ -1423,6 +1433,40 @@ describe("keyless sessions follow the configuration on the next request", () => 
     expect((await new Browser().walk(authorizeUrl(url()))).kind).toBe("landed");
     provider.grantedScope = undefined;
     await seed.update("oidc_providers", providerId, providerRow());
+  });
+
+  test("a scope required after sign-in is asked of a session too, until it signs in again", async () => {
+    if (!etcdReachable) return;
+    await ownKey("scoped");
+    provider.claims = claimsOf("alice", "scoped");
+    upstream.user = "up-alice";
+    const before = await signInByHand(url());
+    await opened(before.access_token);
+
+    await seed.update("oidc_providers", providerId, { ...providerRow(), required_scopes: ["mcp:tools"] });
+    await refusedSoon(before.access_token);
+    const refresh = (token: string) =>
+      tokenRequest(url(), { grant_type: "refresh_token", refresh_token: token });
+    const refused = await refresh(before.refresh_token);
+    expect(refused.status).toBe(400);
+    expect(await oauthError(refused)).toBe("invalid_grant");
+
+    // Granted by name, or by a response that names no scope at all.
+    for (const granted of [undefined, null]) {
+      provider.grantedScope = granted;
+      const after = await signInByHand(url());
+      await opened(after.access_token);
+      const refreshed = await refresh(after.refresh_token);
+      expect(refreshed.status).toBe(200);
+      await opened(((await refreshed.json()) as { access_token: string }).access_token);
+    }
+    provider.grantedScope = undefined;
+
+    // The refused refresh spent nothing.
+    await seed.update("oidc_providers", providerId, providerRow());
+    await settled();
+    await opened(before.access_token);
+    expect((await refresh(before.refresh_token)).status).toBe(200);
   });
 
   test("a second provider with login, or login on one that cannot use it, is a 500 at authorize", async () => {

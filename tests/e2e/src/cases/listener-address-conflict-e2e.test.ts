@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
-import { pickFreePorts, spawnApp, suiteThreadPerCore, type SpawnedApp } from "../harness/index.js";
+import { pickFreePorts, spawnApp, type SpawnedApp } from "../harness/index.js";
 import { waitForReady } from "../harness/app.js";
 
 // A listener whose address is taken stops the gateway at start, with an
@@ -43,11 +43,7 @@ describe("listener address conflicts at startup", () => {
       admin: addrs.admin !== undefined,
       extraEnv: { ...(addrs.admin ? { AISIX_ADMIN__ADDR: addrs.admin } : {}), ...extraEnv },
       extra: {
-        // `extra` replaces the whole block, the suite's serving mode included.
-        proxy: {
-          addr: addrs.proxy,
-          ...(suiteThreadPerCore !== undefined ? { thread_per_core: suiteThreadPerCore } : {}),
-        },
+        proxy: { addr: addrs.proxy },
         observability: {
           log_level: "info",
           metrics: { prometheus: { enabled: true, addr: addrs.metrics } },
@@ -133,7 +129,7 @@ describe("listener address conflicts at startup", () => {
     );
   }
 
-  async function startOverlapping(threadPerCore: boolean): Promise<[SpawnedApp, number]> {
+  test("overlapping proxy listeners start", async () => {
     const [port, metrics] = await pickFreePorts(2);
     const app = await spawnApp({
       resourcesFile: RESOURCES,
@@ -141,8 +137,7 @@ describe("listener address conflicts at startup", () => {
       extra: {
         proxy: {
           addr: `127.0.0.1:${port}`, // required, and ignored beside `listeners`
-          thread_per_core: threadPerCore,
-          ...(threadPerCore ? { workers: 2 } : {}),
+          workers: 2,
           listeners: [{ addr: `0.0.0.0:${port}` }, { addr: `127.0.0.1:${port}` }],
         },
         observability: {
@@ -153,17 +148,7 @@ describe("listener address conflicts at startup", () => {
       },
     });
     apps.push(app);
-    return [app, port];
-  }
-
-  test("overlapping proxy listeners start under thread-per-core", async () => {
-    const [, port] = await startOverlapping(true);
     await waitForReady(`http://127.0.0.1:${port}/livez`, 10_000);
-  });
-
-  test("overlapping proxy listeners are refused before any of them binds otherwise", async () => {
-    const [app, port] = await startOverlapping(false);
-    await expectRefusedStart(app, `proxy listener bind 127.0.0.1:${port} failed`);
   });
 
   // Nothing joins this task before shutdown, so the log is the only sign.

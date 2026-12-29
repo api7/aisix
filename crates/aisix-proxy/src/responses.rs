@@ -1513,8 +1513,8 @@ async fn responses_to_target(
     // declares which surfaces it serves, a `deepseek` (or `byo`) model
     // can take the verbatim passthrough too, and hard-coding "openai"
     // would split its metric series across two provider labels. The
-    // billed amount is unaffected — that comes from the cost inlined on
-    // the model document, not from this label.
+    // billed amount is unaffected — the control plane prices the usage
+    // event's tokens by the models it names, not by this label.
     let provider_label = model
         .provider
         .as_deref()
@@ -4564,37 +4564,50 @@ impl VerbatimWindow {
             .outcome
             .refusal
             .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
-        let message =
-            crate::error::guardrail_block_message("response", guardrail_name, unavailable);
-        let mut frames = crate::responses_bridge::responses_error_frame(
+        refusal_frames(
+            self.snapshot.as_ref(),
             self.next_seq,
-            "content_filter",
-            &message,
-        );
-        let mut response = self
-            .snapshot
-            .clone()
-            .unwrap_or_else(|| serde_json::json!({"object": "response"}));
-        if let Some(obj) = response.as_object_mut() {
-            obj.insert("status".into(), "failed".into());
-            obj.insert(
-                "error".into(),
-                serde_json::json!({"code": "invalid_prompt", "message": message}),
-            );
-            obj.insert("output".into(), serde_json::json!([]));
-            obj.insert("usage".into(), Value::Null);
-        }
-        frames.push_str(&format!(
-            "event: response.failed\ndata: {}\n\n",
-            serde_json::json!({
-                "type": "response.failed",
-                "sequence_number": self.next_seq + 1,
-                "response": response,
-            })
-        ));
-        crate::error::note_client_error_frame(&frames);
-        bytes::Bytes::from(frames)
+            guardrail_name,
+            unavailable,
+        )
     }
+}
+
+/// The frames a refused Responses stream ends on. Without `response.failed` a
+/// client such as Codex takes the end for a dropped connection and sends the
+/// request again.
+pub(crate) fn refusal_frames(
+    // The Response object the stream opened with, if one was seen.
+    snapshot: Option<&Value>,
+    next_seq: u64,
+    guardrail_name: Option<&str>,
+    unavailable: Option<&str>,
+) -> bytes::Bytes {
+    let message = crate::error::guardrail_block_message("response", guardrail_name, unavailable);
+    let mut frames =
+        crate::responses_bridge::responses_error_frame(next_seq, "content_filter", &message);
+    let mut response = snapshot
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({"object": "response"}));
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("status".into(), "failed".into());
+        obj.insert(
+            "error".into(),
+            serde_json::json!({"code": "invalid_prompt", "message": message}),
+        );
+        obj.insert("output".into(), serde_json::json!([]));
+        obj.insert("usage".into(), Value::Null);
+    }
+    frames.push_str(&format!(
+        "event: response.failed\ndata: {}\n\n",
+        serde_json::json!({
+            "type": "response.failed",
+            "sequence_number": next_seq + 1,
+            "response": response,
+        })
+    ));
+    crate::error::note_client_error_frame(&frames);
+    bytes::Bytes::from(frames)
 }
 
 /// Wrap a Responses-API upstream byte stream so the terminal event's usage is
@@ -6026,7 +6039,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }

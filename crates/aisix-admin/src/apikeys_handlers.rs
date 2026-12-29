@@ -6,6 +6,9 @@
 //! an explicit read-safe allowlist of fields, manually mapped, so a
 //! field newly added to `ApiKey` never leaks here by default.
 
+use std::collections::BTreeMap;
+
+use aisix_core::models::{McpRateLimit, Tags};
 use aisix_core::resource::ResourceEntry;
 use aisix_core::ApiKey;
 use axum::extract::{Path, State};
@@ -19,6 +22,8 @@ use crate::state::AdminState;
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicApiKey {
     pub key_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub allowed_models: Vec<String>,
     /// Shown whenever the stored key carries it, because an array here —
     /// `[]` included — decides access on its own and `allowed_models` is
@@ -34,7 +39,25 @@ pub struct PublicApiKey {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_access: Option<aisix_core::models::McpAccess>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_rate_limits: Option<BTreeMap<String, McpRateLimit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_rate_limits_by_id: Option<BTreeMap<String, McpRateLimit>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_agents: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_routes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(skip_serializing_if = "Tags::is_empty")]
+    pub tags: Tags,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jwt_subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -45,12 +68,22 @@ impl From<ApiKey> for PublicApiKey {
     fn from(value: ApiKey) -> Self {
         Self {
             key_hash: value.key_hash,
+            display_name: value.display_name,
             allowed_models: value.allowed_models,
             allowed_model_ids: value.allowed_model_ids,
             allow_all_models: value.allow_all_models,
             rate_limit: value.rate_limit,
             mcp_access: value.mcp_access,
+            mcp_rate_limits: value.mcp_rate_limits,
+            mcp_rate_limits_by_id: value.mcp_rate_limits_by_id,
             allowed_agents: value.allowed_agents,
+            allowed_routes: value.allowed_routes,
+            team_id: value.team_id,
+            user_id: value.user_id,
+            user_name: value.user_name,
+            tags: value.tags,
+            jwt_provider: value.jwt_provider,
+            jwt_subject: value.jwt_subject,
             expires_at: value.expires_at,
             disabled: value.disabled,
         }
@@ -106,6 +139,44 @@ mod tests {
     fn public(doc: serde_json::Value) -> serde_json::Value {
         let key: ApiKey = serde_json::from_value(doc).unwrap();
         serde_json::to_value(PublicApiKey::from(key)).unwrap()
+    }
+
+    /// Everything an operator needs to read a key's permissions, compared
+    /// against the published schema so a field added to `ApiKey` has to be
+    /// shown here or excluded by name.
+    #[test]
+    fn every_field_of_a_stored_key_is_shown() {
+        let doc = serde_json::json!({
+            "key_hash": "h",
+            "display_name": "n",
+            "allowed_models": ["m"],
+            "allowed_model_ids": ["i"],
+            "allow_all_models": true,
+            "rate_limit": {"rpm": 1},
+            "mcp_access": {"allow": ["*"]},
+            "mcp_rate_limits": {"s": {"rpm": 1}},
+            "mcp_rate_limits_by_id": {"i": {"rpm": 1}},
+            "allowed_agents": ["a"],
+            "allowed_routes": ["*"],
+            "team_id": "t",
+            "user_id": "u",
+            "user_name": "un",
+            "tags": {"department": "rnd"},
+            "jwt_provider": "p",
+            "jwt_subject": "s",
+            "expires_at": "2030-01-01T00:00:00Z",
+            "disabled": true,
+        });
+        let fields = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
+            v.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(public(doc.clone()), doc);
+
+        let openapi: serde_json::Value =
+            serde_json::from_str(crate::openapi::merged_openapi()).unwrap();
+        let schemas = &openapi["components"]["schemas"];
+        assert_eq!(fields(&schemas["ApiKey"]["properties"]), fields(&doc));
+        assert_eq!(fields(&schemas["PublicApiKey"]["properties"]), fields(&doc));
     }
 
     #[test]

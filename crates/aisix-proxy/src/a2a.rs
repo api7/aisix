@@ -91,8 +91,7 @@ struct A2aCall {
     guardrail_audit: crate::usage_attr::GuardrailAudit,
     /// Per-detector mask counts, both hooks.
     redactions: crate::redact::RedactionCounts,
-    /// `UsageEvent::request_headers`, captured off the inbound request.
-    request_headers: std::collections::BTreeMap<String, String>,
+    client: crate::client_ip::ClientOrigin,
     /// When the gateway received the request — the origin of the
     /// caller-side time to first event.
     request_started: Instant,
@@ -102,13 +101,11 @@ struct A2aCall {
 
 impl A2aCall {
     fn received(
-        snapshot: &aisix_core::AisixSnapshot,
-        headers: &HeaderMap,
+        client: crate::client_ip::ClientOrigin,
         started: Instant,
         agent: Option<&str>,
     ) -> Self {
-        let request_headers = crate::client_ip::capture_request_headers(headers, snapshot);
-        crate::attribution::note_request_headers(&request_headers);
+        crate::attribution::note_client_origin(&client);
         Self {
             metric_agent: agent.map(str::to_owned),
             method: String::new(),
@@ -124,7 +121,7 @@ impl A2aCall {
             guardrail_monitor_hits: Vec::new(),
             guardrail_audit: None,
             redactions: Default::default(),
-            request_headers,
+            client,
             request_started: started,
             client_type: crate::attribution::client_type(),
         }
@@ -333,13 +330,13 @@ async fn dispatch(
     // Resolve the agent from the live snapshot. A disabled agent is treated as
     // absent — not served, same as a missing one.
     let snapshot = state.snapshot.load();
+    let (parts, body) = request.into_parts();
     let active_agent = snapshot
         .a2a_agents
         .get_by_name(agent)
         .filter(|entry| entry.value.enabled);
     let mut call = A2aCall::received(
-        &snapshot,
-        request.headers(),
+        crate::client_ip::ClientOrigin::of(&parts, state, &snapshot),
         request_started,
         active_agent.as_ref().map(|entry| entry.value.name.as_str()),
     );
@@ -361,7 +358,7 @@ async fn dispatch(
         Err((status, class, reason)) => {
             crate::usage_attr::note_rejected_request_body(
                 &snapshot,
-                request.into_body(),
+                body,
                 state.request_body_limit_bytes,
             )
             .await;
@@ -391,7 +388,6 @@ async fn dispatch(
 
     let upstream = upstream_from_a2a_agent(&entry.value);
 
-    let (parts, body) = request.into_parts();
     // Resolved here rather than inside the bridge: the inbound headers exist
     // only on this side, and the same resolved set serves the buffered and the
     // streaming dispatch below.
@@ -524,6 +520,8 @@ async fn dispatch(
         }
     };
 
+    let request = value.to_string();
+    drop(value);
     if is_streaming_operation(call.operation) {
         return dispatch_stream(
             auth,
@@ -534,7 +532,7 @@ async fn dispatch(
             trace.clone(),
             upstream,
             forwarded,
-            value,
+            request,
             call,
             rpc_id,
             reservation,
@@ -547,7 +545,7 @@ async fn dispatch(
     let bridge = HttpBridge::new(upstream).with_forwarded_client_headers(forwarded);
     let started = Instant::now();
     crate::attribution::note_upstream_wait_begin();
-    let result = bridge.send(&value).await;
+    let result = bridge.send(request).await;
     crate::attribution::note_upstream_wait_end(result.is_ok());
     let latency = started.elapsed();
 
@@ -573,6 +571,15 @@ async fn dispatch(
                 .err();
                 call.record(found);
                 call.applied_guardrails = guardrail_chain.applied().to_vec();
+            }
+            if call.operation == "agent/getAuthenticatedExtendedCard" {
+                if let Some(card) = response_value
+                    .get_mut("result")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    let base = gateway_base(&parts.uri, &parts.headers).unwrap_or_default();
+                    rewrite_card_fields(card, &format!("{base}/a2a/{agent}"));
+                }
             }
             if in_band.is_some() {
                 crate::usage_attr::note_client_error_body(&snapshot, || response_value.to_string());
@@ -790,7 +797,7 @@ async fn dispatch_stream(
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
     upstream: aisix_a2a::A2aUpstream,
     forwarded: Vec<(HeaderName, HeaderValue)>,
-    request: serde_json::Value,
+    request: String,
     call: A2aCall,
     rpc_id: Option<serde_json::Value>,
     reservation: aisix_ratelimit::MultiReservation,
@@ -801,7 +808,7 @@ async fn dispatch_stream(
     // Left open for the whole stream: `/a2a` reports the whole stream as the
     // caller's wait, and the agent is working for all of it.
     crate::attribution::note_upstream_wait_begin();
-    let events = match bridge.send_stream(&request).await {
+    let events = match bridge.send_stream(request).await {
         Ok(events) => events,
         // The upstream refused before any event: the headers have not gone out,
         // so this is still an ordinary error response rather than a stream.
@@ -869,6 +876,10 @@ async fn dispatch_stream(
             let mut error_event = false;
             let open = match events.next().await {
                 Some(Ok(value)) => {
+                    // An agent goes on with a task once it is authorized.
+                    if guard.call.facts.task_state == "auth-required" {
+                        guard.call.stream.reached_end = false;
+                    }
                     // Read the task's progress off the event on its way past.
                     guard.call.facts.observe_result(&value);
                     // An agent may refuse a streaming call with a JSON-RPC
@@ -899,6 +910,15 @@ async fn dispatch_stream(
                     }
                     arrived = Some(value);
                     true
+                }
+                // The caller has the whole answer, so how the agent then
+                // closed the connection changes nothing.
+                Some(Err(err))
+                    if guard.call.stream.reached_end
+                        && guard.call.facts.task_state != "auth-required" =>
+                {
+                    tracing::debug!(agent = %agent_label, error = %err.diagnostic_message(), "A2A stream broke off after its last event");
+                    false
                 }
                 Some(Err(err)) => {
                     // Mid-stream the status line is long gone, so the failure
@@ -981,9 +1001,10 @@ async fn dispatch_stream(
                     guard.count_ahead().await;
                     guard.call.stream.reached_end = true;
                 }
-                yield Ok::<_, std::convert::Infallible>(
-                    axum::response::sse::Event::default().data(value.to_string()),
-                );
+                // The parsed event is not kept while a slow caller takes it.
+                let event = axum::response::sse::Event::default().data(value.to_string());
+                drop(value);
+                yield Ok::<_, std::convert::Infallible>(event);
             }
             // The agent said it, so it is counted; the capture reads it masked.
             for event in &withheld {
@@ -1124,10 +1145,23 @@ async fn agent_card(
 /// JSON-RPC over HTTP only, so an entry naming a transport it does not proxy
 /// now points somewhere that will reject the caller. That is the intended
 /// trade — failing loudly beats silently bypassing governance.
+///
+/// `signatures` cover the addresses, so none of them still holds: the card is
+/// served unsigned rather than with a signature that reads as tampering.
 fn rewrite_card_urls(card: &mut aisix_a2a::AgentCard, gateway_url: &str) {
     card.url = gateway_url.to_string();
+    rewrite_card_fields(&mut card.rest, gateway_url);
+}
+
+/// [`rewrite_card_urls`] over a card's JSON object, for the extended card an
+/// agent answers a call with. A 1.0 one has no top-level `url`.
+fn rewrite_card_fields(card: &mut serde_json::Map<String, serde_json::Value>, gateway_url: &str) {
+    card.remove("signatures");
+    if let Some(url) = card.get_mut("url") {
+        *url = serde_json::Value::String(gateway_url.to_string());
+    }
     for key in ["supportedInterfaces", "additionalInterfaces"] {
-        let Some(serde_json::Value::Array(interfaces)) = card.rest.get_mut(key) else {
+        let Some(serde_json::Value::Array(interfaces)) = card.get_mut(key) else {
             continue;
         };
         for interface in interfaces {
@@ -1464,7 +1498,9 @@ fn emit_a2a_usage_counted(
         a2a_context_id: call.facts.context_id.clone(),
         a2a_task_state: call.facts.task_state.to_string(),
         a2a_stream_event_count: call.stream.event_count,
-        request_headers: call.request_headers.clone(),
+        client_source_ip: call.client.source_ip.clone(),
+        client_user_agent: call.client.user_agent.clone(),
+        request_headers: call.client.request_headers.clone(),
         // An A2A agent reports no usage of its own, so these are the
         // gateway's own count of the words that passed through — flagged as
         // estimated, which is exactly what `usage_estimated` is for. Cost
@@ -2633,7 +2669,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }

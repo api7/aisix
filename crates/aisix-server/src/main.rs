@@ -166,14 +166,13 @@ enum CliCommand {
     },
 }
 
-/// Threads left to the control surfaces when the proxy serves from
-/// thread-per-core workers.
+/// Threads left to the control surfaces.
 ///
-/// The proxy's own runtimes belong to its workers in that mode, so this
-/// runtime is only running the etcd watch, the admin and metrics
-/// listeners, signal handling, and the background exporters. Two threads
-/// keep a config reload from stalling behind a telemetry flush without
-/// taking a core back from the workers.
+/// The proxy serves from its own thread-per-core workers, so this runtime
+/// is only running the etcd watch, the admin and metrics listeners, signal
+/// handling, and the background exporters. Two threads keep a config reload
+/// from stalling behind a telemetry flush without taking a core back from
+/// the workers.
 const CONTROL_RUNTIME_THREADS: usize = 2;
 
 /// How long the exit waits for the log queue to reach its sink.
@@ -226,23 +225,17 @@ pub fn main() -> anyhow::Result<()> {
         .config
         .expect("clap enforces --config unless a subcommand is given");
 
-    // Steps 1-2: config. Read before the runtime exists because
-    // `proxy.thread_per_core` and `proxy.workers` decide how many threads
-    // this runtime gets — and, in thread-per-core mode, that it is not
-    // the runtime serving proxy traffic at all.
+    // Steps 1-2: config.
     let cfg = Config::load_from_path(Some(&config_path))
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
     aisix_gateway::tls_policy::install_process_default(&cfg)
         .map_err(|e| anyhow::anyhow!("config load failed: {e}"))?;
 
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all();
-    builder.worker_threads(if cfg.proxy.thread_per_core_enabled() {
-        CONTROL_RUNTIME_THREADS
-    } else {
-        cfg.proxy.worker_threads()
-    });
-    builder.build()?.block_on(async_main(cfg))
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(CONTROL_RUNTIME_THREADS)
+        .build()?
+        .block_on(async_main(cfg))
 }
 
 async fn async_main(cfg: Config) -> anyhow::Result<()> {
@@ -828,9 +821,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // fails). Both outcomes narrow triage substantially.
             probe_etcd_dns(&cfg.etcd.endpoints).await;
 
-            // Same extra trust root reused by the etcd connect options.
-            let connect_options =
-                build_etcd_connect_options_with_extra_ca(&cfg.etcd, extra_ca_pem.as_deref())?;
+            // Same extra trust root reused by the etcd dial options.
+            let dial_options = etcd_dial_options(&cfg.etcd, extra_ca_pem.as_deref())?;
             // effective_prefix() is `<prefix>/<env_id>` in v3 managed mode
             // (env_id populated from the register response above), bare
             // `<prefix>` in self-hosted dev where env_id is empty.
@@ -849,9 +841,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 EtcdConfigProvider::connect(
                     &cfg.etcd.endpoints,
                     etcd_prefix.clone(),
-                    connect_options.clone(),
+                    dial_options.clone(),
                     cfg.etcd.request_timeout(),
-                    cfg.etcd.dial_budget(),
+                    cfg.etcd.dial_timeout(),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("etcd connect failed: {e}"))?,
@@ -864,9 +856,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 EtcdConfigProvider::connect(
                     &cfg.etcd.endpoints,
                     global_prefix.clone(),
-                    connect_options.clone(),
+                    dial_options.clone(),
                     cfg.etcd.request_timeout(),
-                    cfg.etcd.dial_budget(),
+                    cfg.etcd.dial_timeout(),
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("etcd connect failed: {e}"))?,
@@ -886,8 +878,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 Some((
                     Arc::new(aisix_etcd::LazyEtcdClient::new(
                         cfg.etcd.endpoints.clone(),
-                        connect_options.clone(),
-                        cfg.etcd.dial_budget(),
+                        dial_options.clone(),
+                        cfg.etcd.dial_timeout(),
                     )),
                     etcd_prefix.clone(),
                     cfg.etcd.request_timeout(),
@@ -1045,7 +1037,17 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 .with_metrics((*metrics).clone());
             Limiter::with_store(Arc::new(store))
         }
-        RateLimitBackend::Memory => Limiter::new(),
+        RateLimitBackend::Memory => {
+            if cfg.ratelimit.redis.is_some() {
+                tracing::warn!(
+                    target: "aisix::ratelimit",
+                    "ratelimit.redis is configured but not used: ratelimit.backend is `memory`, \
+                     so every replica counts on its own. Set ratelimit.backend to `redis` to \
+                     share the counters."
+                );
+            }
+            Limiter::new()
+        }
     });
     let metrics_upkeep_task = {
         let metrics = metrics.clone();
@@ -1247,7 +1249,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             aisix_guardrails::LiveGuardrailIndex::new_with_sink_and_status(
                 snapshot_handle.clone(),
                 bedrock_endpoint_url,
-                Some(metrics.clone()),
+                Some(aisix_hooks::guardrail_metrics_sink!(metrics.clone())),
                 embedder,
                 Some(config_status.clone()),
             )
@@ -1271,8 +1273,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     proxy_state
         .otlp_fan_out
         .set_service_name(&cfg.observability.service_name);
-    // This is the control runtime under `proxy.thread_per_core`, and the one
-    // runtime that serves everything otherwise.
+    // This is the control runtime, not a proxy worker's.
     proxy_state
         .otlp_fan_out
         .set_pipeline_runtime(tokio::runtime::Handle::current());
@@ -1446,16 +1447,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         _ => None,
     };
     // Per-model runtime health as an operational read on the metrics/status
-    // listener (`GET /status/models`). Standalone mode shares the admin
-    // surface's store handle, so the status-listener view and
-    // `GET /admin/v1/models/status` read the very same source; managed mode
-    // has no admin store and serves the applied snapshot through the same
-    // read-only view file mode uses.
+    // listener (`GET /status/models`).
     let status_models_state = aisix_admin::ModelsStatusState {
-        store: match &admin_store {
-            Some(store) => Arc::clone(store),
-            None => Arc::new(FileManagedStore::new(snapshot_handle.clone())),
-        },
+        snapshot: snapshot_handle.clone(),
         runtime_status_tracker: Some(runtime_status_tracker.clone()),
     };
     let admin_serve_handle = if let Some(admin_store) = admin_store.filter(|_| cfg.admin.enabled) {
@@ -1475,7 +1469,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             // exposes etcd watch staleness — without this, a wedged
             // watch lets the gateway serve stale config indefinitely
             // while reporting healthy. See issue #114.
-            admin_state = admin_state.with_watch_status(supervisor.watch_status());
+            admin_state = admin_state
+                .with_watch_status(supervisor.watch_status())
+                .with_config_status(config_status.clone());
         }
         let admin_router = aisix_admin::build_router(admin_state);
 
@@ -1567,10 +1563,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             },
         });
     }
-    let proxy_workers = cfg
-        .proxy
-        .thread_per_core_enabled()
-        .then(|| cfg.proxy.worker_threads());
+    let proxy_workers = cfg.proxy.worker_threads();
     // Only the proxy listeners' connections are counted for the drain: it is
     // about client traffic, and folding the platform's probes into the number
     // would report a connection nobody is waiting on.
@@ -1586,18 +1579,15 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // backlog nobody accepts from. The admin and metrics listeners already
     // hold their addresses, so sharing one with them always fails here.
     //
-    // Overlapping proxy listeners (`0.0.0.0:P` and `127.0.0.1:P`) can share a
-    // port only through thread-per-core's `SO_REUSEPORT`. Without it their
-    // probes are held together, so the overlap fails here too.
-    let mut probes = Vec::new();
+    // Each probe is released before the next: overlapping proxy listeners
+    // (`0.0.0.0:P` and `127.0.0.1:P`) may share a port, because the workers
+    // bind with `SO_REUSEPORT`, which a probe does not set.
     for ListenerBind { addr, .. } in &proxy_binds {
-        let probe = bind_listener(*addr)
-            .map_err(|e| anyhow::anyhow!("proxy listener bind {addr} failed: {e}"))?;
-        if proxy_workers.is_none() {
-            probes.push(probe);
-        }
+        drop(
+            bind_listener(*addr)
+                .map_err(|e| anyhow::anyhow!("proxy listener bind {addr} failed: {e}"))?,
+        );
     }
-    drop(probes);
     for bind in &proxy_binds {
         if let Some(tls) = bind.tls.as_ref() {
             downstream_tls_acceptor(tls, &bind.tls_field).await?;
@@ -1622,7 +1612,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         // The proxy listeners bind only once the gate opens, so probe them
         // again with this socket in place: on a shared address it is this
         // listener that gives way. One at a time, because proxy listeners
-        // may overlap each other under thread-per-core.
+        // may overlap each other.
         let bound = bind_listener(debug_addr).and_then(|listener| {
             for bind in &proxy_binds {
                 bind_listener(bind.addr)?;
@@ -1663,11 +1653,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let gate_status = config_status.clone();
     let mut gate_cancel = cancel_rx.clone();
     let mut gate_retire = retire_rx.clone();
-    // The gate wraps the call rather than living inside `serve_http`, which
-    // both listener modes enter: `serve_http_tpc` branches off before the
-    // single-listener bind, so a gate placed further in would not cover the
-    // thread-per-core `SO_REUSEPORT` path. Left lazy so the shutdown
-    // coordinator below is spawned before the wait begins.
+    // Left lazy so the shutdown coordinator below is spawned before the wait
+    // for the first configuration begins.
     let proxy_serve = async move {
         if !await_first_config(
             &gate_status,
@@ -1704,9 +1691,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     // Work a request handed off to emit its usage later (a completed
     // batch's attribution) still owes that event to both usage streams, so
-    // they close only once it has finished or its bound has passed. Under
-    // `proxy.thread_per_core` the workers already waited for it before
-    // their runtimes stopped, and this returns at once.
+    // they close only once it has finished or its bound has passed. After a
+    // clean drain the workers already waited for it before their runtimes
+    // stopped, and this returns at once.
     let serving = async move {
         let served = proxy_serve.await;
         background_usage.finish_background().await;
@@ -1812,90 +1799,102 @@ fn register_memory_probes(metrics: &aisix_obs::Metrics, state: &ProxyState) {
     });
 }
 
-/// Build the etcd-client `ConnectOptions` from `cfg.etcd`, wiring in
-/// the mTLS bundle when `cfg.etcd.tls` is present.
-///
-/// Returns `Ok(None)` for plain HTTP etcd (no TLS, no user/password) so
-/// callers can pass the value straight into `Client::connect`.
+/// The PEM files behind `etcd.tls`, as last read from disk.
+struct EtcdTlsPem {
+    ca: Vec<u8>,
+    cert: Vec<u8>,
+    key: Vec<u8>,
+}
+
+impl EtcdTlsPem {
+    fn read(tls: &EtcdTlsConfig, extra_ca_pem: Option<&[u8]>) -> anyhow::Result<Self> {
+        let read = |key: &str, path: &str| {
+            std::fs::read(path).map_err(|e| anyhow::anyhow!("etcd.tls.{key} = {path:?}: {e}"))
+        };
+        let mut ca = read("ca_cert_file", &tls.ca_cert_file)?;
+        // Append the operator-supplied extra trust root (typically a
+        // self-signed dev CA in e2e). rustls's PEM parser handles
+        // multi-cert blobs natively, so concatenation is enough — no
+        // need to construct a chain explicitly.
+        if let Some(extra) = extra_ca_pem {
+            if !ca.ends_with(b"\n") {
+                ca.push(b'\n');
+            }
+            ca.extend_from_slice(extra);
+        }
+        Ok(Self {
+            ca,
+            cert: read("client_cert_file", &tls.client_cert_file)?,
+            key: read("client_key_file", &tls.client_key_file)?,
+        })
+    }
+}
+
+/// Build what every etcd dial uses from `cfg.etcd`, wiring in the mTLS
+/// bundle when `cfg.etcd.tls` is present.
 ///
 /// Design notes:
 ///
-/// - We deliberately read the cert / key files inside this helper
-///   rather than in a `load_from_path` prologue. It keeps the config
-///   struct a pure POD — serialisable round-trippable — and the I/O
-///   failure bubbles up as a nicely-contextualised BootstrapError at
-///   the same point as other etcd connection errors.
-/// - `domain_name` defaults to the hostname portion of the first
-///   endpoint. Callers only need to override when the CA issues certs
-///   under a different name than the DNS they're dialing (rare but
-///   possible when the endpoint is an IP or internal alias).
-#[cfg(test)]
-fn build_etcd_connect_options(etcd: &EtcdConfig) -> anyhow::Result<Option<ConnectOptions>> {
-    build_etcd_connect_options_with_extra_ca(etcd, None)
-}
-
-fn build_etcd_connect_options_with_extra_ca(
+/// - The cert / key files are read here rather than in a
+///   `load_from_path` prologue, so a missing file fails the boot at the
+///   same point as other etcd connection errors. They are read again on
+///   every dial: a certificate manager renews them in place, and etcd
+///   refuses a reconnect that presents the expired one. A read that fails
+///   after boot leaves that dial on the last files read.
+/// - Without `domain_name`, each endpoint's certificate is verified
+///   against that endpoint's own host name.
+fn etcd_dial_options(
     etcd: &EtcdConfig,
     extra_ca_pem: Option<&[u8]>,
-) -> anyhow::Result<Option<ConnectOptions>> {
-    let mut needs_options = false;
-    let mut options = ConnectOptions::new();
+) -> anyhow::Result<aisix_etcd::DialOptions> {
+    let mut base = ConnectOptions::new();
 
-    // `with_connect_timeout` bounds establishing the channel only; it is
-    // not a deadline on the calls made over it (that is
-    // `etcd.request_timeout_ms`, applied per call). Per ATTEMPT, so the
-    // per-endpoint value rather than `dial_budget`, which is what bounds
-    // the whole dial one level up.
+    // `with_connect_timeout` bounds the TCP connect only; it is not a
+    // deadline on the calls made over the connection (that is
+    // `etcd.request_timeout_ms`, applied per call).
     if let Some(dial) = etcd.dial_timeout() {
-        options = options.with_connect_timeout(dial);
-        needs_options = true;
+        base = base.with_connect_timeout(dial);
     }
 
     if let (Some(user), Some(env_key)) = (etcd.user.as_ref(), etcd.password_env.as_ref()) {
         let pw = std::env::var(env_key).map_err(|_| {
             anyhow::anyhow!("etcd.password_env = {env_key:?} is set but the env var is missing")
         })?;
-        options = options.with_user(user.clone(), pw);
-        needs_options = true;
+        base = base.with_user(user.clone(), pw);
     }
 
-    if let Some(tls) = etcd.tls.as_ref() {
-        let mut ca_pem = std::fs::read(&tls.ca_cert_file)
-            .map_err(|e| anyhow::anyhow!("etcd.tls.ca_cert_file = {:?}: {e}", tls.ca_cert_file))?;
-        // Append the operator-supplied extra trust root (typically a
-        // self-signed dev CA in e2e). rustls's PEM parser handles
-        // multi-cert blobs natively, so concatenation is enough — no
-        // need to construct a chain explicitly.
-        if let Some(extra) = extra_ca_pem {
-            if !ca_pem.ends_with(b"\n") {
-                ca_pem.push(b'\n');
-            }
-            ca_pem.extend_from_slice(extra);
+    let Some(tls) = etcd.tls.clone() else {
+        return Ok(aisix_etcd::DialOptions::per_dial(move |_| base.clone()));
+    };
+    for endpoint in &etcd.endpoints {
+        if endpoint.starts_with("http://") {
+            anyhow::bail!("etcd.tls is set but endpoint {endpoint:?} is not https://");
         }
-        let cert_pem = std::fs::read(&tls.client_cert_file).map_err(|e| {
-            anyhow::anyhow!(
-                "etcd.tls.client_cert_file = {:?}: {e}",
-                tls.client_cert_file
-            )
-        })?;
-        let key_pem = std::fs::read(&tls.client_key_file).map_err(|e| {
-            anyhow::anyhow!("etcd.tls.client_key_file = {:?}: {e}", tls.client_key_file)
-        })?;
-
-        let domain = match tls.domain_name.clone() {
-            Some(d) => d,
-            None => default_domain_from_endpoint(&etcd.endpoints[0])?,
-        };
-
-        let tls_opts = TlsOptions::new()
-            .domain_name(domain)
-            .ca_certificate(Certificate::from_pem(ca_pem))
-            .identity(Identity::from_pem(cert_pem, key_pem));
-        options = options.with_tls(tls_opts);
-        needs_options = true;
+        default_domain_from_endpoint(endpoint)?;
     }
-
-    Ok(needs_options.then_some(options))
+    let extra_ca_pem = extra_ca_pem.map(<[u8]>::to_vec);
+    let last_read = std::sync::Mutex::new(EtcdTlsPem::read(&tls, extra_ca_pem.as_deref())?);
+    Ok(aisix_etcd::DialOptions::per_dial(move |endpoint| {
+        let mut pem = last_read.lock().expect("etcd TLS files");
+        match EtcdTlsPem::read(&tls, extra_ca_pem.as_deref()) {
+            Ok(fresh) => *pem = fresh,
+            Err(err) => tracing::warn!(
+                error = %err,
+                "cannot read the etcd TLS files; connecting with the ones read before",
+            ),
+        }
+        let mut tls_opts = TlsOptions::new()
+            .ca_certificate(Certificate::from_pem(&pem.ca))
+            .identity(Identity::from_pem(&pem.cert, &pem.key));
+        let domain = tls
+            .domain_name
+            .clone()
+            .or_else(|| default_domain_from_endpoint(endpoint).ok());
+        if let Some(domain) = domain {
+            tls_opts = tls_opts.domain_name(domain);
+        }
+        base.clone().with_tls(tls_opts)
+    }))
 }
 
 /// How often a gateway that started without its cache backend re-states
@@ -2830,13 +2829,24 @@ struct ListenerBind {
 }
 
 /// Serve `router` on every listener in `binds`, each with its own
-/// optional TLS, until the drain ends.
+/// optional TLS, until the drain ends. This is the proxy's; the admin,
+/// metrics and debug surfaces go through [`serve_http`] instead.
 ///
 /// One router and one application state across the set, so which port a
 /// request arrived on changes nothing but the scheme — that is what lets
 /// a deployment answer HTTPS and plaintext HTTP at the same time
-/// (`proxy.listeners`, AISIX-Cloud#1662). The admin, metrics and debug
-/// surfaces go through [`serve_http`] instead.
+/// (`proxy.listeners`, AISIX-Cloud#1662).
+///
+/// Serving is thread-per-core: `workers` independent threads, each with its
+/// own runtime and its own `SO_REUSEPORT` listener on every address. A
+/// connection is accepted, read, dispatched, and answered on one thread,
+/// and the upstream call it makes runs on that thread's own connection pool
+/// (see `upstream_tls::mark_worker_thread`), so a request costs no
+/// cross-thread handoff, wakeup or context switch.
+///
+/// The kernel decides which listener gets each connection, hashing the
+/// 4-tuple. That spreads evenly across many client connections and
+/// unevenly across few.
 #[allow(clippy::too_many_arguments)]
 async fn serve_listeners(
     binds: Vec<ListenerBind>,
@@ -2844,7 +2854,7 @@ async fn serve_listeners(
     idle_timeout: Option<Duration>,
     shutdown: ShutdownWatch,
     label: &'static str,
-    workers: Option<usize>,
+    workers: usize,
     drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
     proxy_protocol: Option<ProxyProtocolTrust>,
 ) -> anyhow::Result<()> {
@@ -2859,49 +2869,110 @@ async fn serve_listeners(
         resolved.push((bind.addr, tls));
     }
 
-    // Thread-per-core serving is the proxy's; the admin and metrics
-    // surfaces are control traffic and keep their single listener.
-    if let Some(workers) = workers {
-        return serve_http_tpc(
-            resolved,
-            router,
-            idle_timeout,
-            shutdown,
-            label,
-            workers,
-            drain,
-            proxy_protocol,
-        )
-        .await;
+    // An address someone else already holds has to stay a loud boot
+    // failure. Every socket on a `SO_REUSEPORT` address has to set the
+    // option, so a socket that does not set it fails to bind exactly
+    // when something else is there — which is the check the worker
+    // sockets below deliberately give up, since they must co-bind with
+    // each other. Without this a second gateway would start silently
+    // and split traffic with the first.
+    for (addr, _) in &resolved {
+        drop(
+            std::net::TcpListener::bind(addr)
+                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?,
+        );
     }
 
-    // Bound before any of them starts accepting, so a bind failure on the
-    // second listener still aborts startup rather than leaving the gateway
-    // serving on fewer ports than it reported.
-    let mut listeners = Vec::with_capacity(resolved.len());
-    for (addr, tls) in resolved {
-        let listener = bind_listener(addr)
-            .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
-        log_listening(addr, label, tls.is_some());
-        listeners.push((listener, tls));
+    // Every listener is bound before any worker spawns, so a bind
+    // failure — fd exhaustion on the last socket included — aborts
+    // startup before a single connection is accepted. A worker gets one
+    // socket per configured address, so the worker count is the thread
+    // count whatever the listener set is, and the kernel still spreads each
+    // address's connections across the workers.
+    let mut per_worker: Vec<Vec<WorkerListener>> = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let mut mine = Vec::with_capacity(resolved.len());
+        for (addr, tls) in &resolved {
+            let listener = bind_reuseport_listener(*addr)
+                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
+            mine.push(WorkerListener {
+                addr: *addr,
+                listener,
+                tls: tls.clone(),
+            });
+        }
+        per_worker.push(mine);
     }
 
-    // Each listener runs the same accept loop the single one always did,
-    // on its own task — the shape the admin listener has had all along.
-    let mut serving = tokio::task::JoinSet::new();
-    for (listener, tls) in listeners {
-        serving.spawn(accept_loop(
-            listener,
-            router.clone(),
-            tls,
-            idle_timeout,
-            shutdown.clone(),
-            label,
-            drain.clone(),
-            proxy_protocol.clone(),
-        ));
+    // One slot per worker so no worker blocks reporting its exit.
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(workers);
+    let all_served = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
+    for (worker, listeners) in per_worker.into_iter().enumerate() {
+        let router = router.clone();
+        let shutdown = shutdown.clone();
+        let exit_tx = exit_tx.clone();
+        let all_served = all_served.clone();
+        // Every worker raises and lowers the same process-wide count, so
+        // the drain heartbeat reports the listener as a whole rather than
+        // whichever worker happened to accept.
+        let drain = drain.clone();
+        let proxy_protocol = proxy_protocol.clone();
+        std::thread::Builder::new()
+            // Tells the workers in `ps -T` / `top -H` from the control
+            // runtime's `tokio-rt-worker` threads.
+            .name(format!("tpc-{worker}"))
+            .spawn(move || {
+                let mut exit = WorkerExit {
+                    tx: exit_tx,
+                    worker,
+                    outcome: None,
+                };
+                exit.outcome = Some(run_tpc_worker(
+                    listeners,
+                    router,
+                    idle_timeout,
+                    shutdown,
+                    label,
+                    worker,
+                    drain,
+                    proxy_protocol,
+                    all_served,
+                ));
+            })?;
     }
-    join_listeners(serving, label).await
+    // Only the workers hold senders from here, so a `RecvError` means
+    // every worker is gone.
+    drop(exit_tx);
+
+    // A graceful shutdown ends the workers together, but each drains its
+    // own connections on its own clock — an idle worker is done at once
+    // while a sibling may hold an in-flight stream for minutes. A done
+    // worker waits for the slowest before it drops its runtime (see
+    // `run_tpc_worker`), and this waits for every worker, so the fastest
+    // drain cannot end the process under the slowest. Everything else
+    // stays immediately fatal: an accept loop failing, a panic unwinding,
+    // or a worker stopping without a shutdown signal has to bring the
+    // process down rather than leave it serving on fewer listeners than
+    // it reported binding.
+    let shutdown_seen = shutdown.cancel;
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..workers {
+            match exit_rx.recv() {
+                Ok(Ok(())) if *shutdown_seen.borrow() => {}
+                Ok(Ok(())) => {
+                    return Err(anyhow::anyhow!(
+                        "a proxy worker stopped serving without a shutdown signal"
+                    ));
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(anyhow::anyhow!("a proxy worker exited without reporting"));
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?
 }
 
 /// Wait for every listener task, surfacing the FIRST failure rather than
@@ -3041,10 +3112,9 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Accept and serve on `listener` until the drain ends, then wait for
 /// the connections still open to finish.
 ///
-/// The single accept path for every listener the gateway binds — both
-/// serving modes, TLS and plaintext, proxy and control surfaces. The
-/// per-listener differences are all parameters, so a rule proved on one
-/// listener holds on all of them.
+/// The single accept path for every listener the gateway binds — TLS and
+/// plaintext, proxy and control surfaces. The per-listener differences are
+/// all parameters, so a rule proved on one listener holds on all of them.
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: std::net::TcpListener,
@@ -3302,8 +3372,8 @@ async fn accept_loop(
     // A connection that upgraded ends its task at the 101, but its session
     // is still in flight (a Realtime WebSocket holds a drain guard until
     // it closes). The drain's own wait is over by now, so this one is what
-    // keeps the listener — and in thread-per-core mode the worker runtime
-    // the session runs on — up until such a session opened after the
+    // keeps the listener — and, on the proxy, the worker runtime the
+    // session runs on — up until such a session opened after the
     // drain ended has finished.
     if let Some(drain) = drain {
         while drain.in_flight() > 0 {
@@ -3460,140 +3530,6 @@ async fn serve_connection<I, S>(
     }
 }
 
-/// Serve from `workers` independent threads, each with its own runtime
-/// and its own `SO_REUSEPORT` listener on the same address.
-///
-/// A connection is accepted, read, dispatched, and answered on one
-/// thread, and the upstream call it makes runs on that thread's own
-/// connection pool (see `upstream_tls::mark_worker_thread`). That is the
-/// point of the mode: the shared runtime hands a request between threads
-/// roughly once per request — first when a worker steals the task, again
-/// when the upstream response lands on whichever thread happens to own
-/// that connection — and each handoff costs a wakeup and a context
-/// switch. Here there are none.
-///
-/// The kernel decides which listener gets each connection, hashing the
-/// 4-tuple. That spreads evenly across many client connections and
-/// unevenly across few, which is why the mode is documented as a
-/// throughput setting rather than a latency one.
-#[allow(clippy::too_many_arguments)]
-async fn serve_http_tpc(
-    binds: Vec<(std::net::SocketAddr, Option<tokio_rustls::TlsAcceptor>)>,
-    router: axum::Router,
-    idle_timeout: Option<Duration>,
-    shutdown: ShutdownWatch,
-    label: &'static str,
-    workers: usize,
-    drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
-    proxy_protocol: Option<ProxyProtocolTrust>,
-) -> anyhow::Result<()> {
-    // An address someone else already holds has to stay a loud boot
-    // failure. Every socket on a `SO_REUSEPORT` address has to set the
-    // option, so a socket that does not set it fails to bind exactly
-    // when something else is there — which is the check the worker
-    // sockets below deliberately give up, since they must co-bind with
-    // each other. Without this a second gateway would start silently
-    // and split traffic with the first.
-    for (addr, _) in &binds {
-        drop(
-            std::net::TcpListener::bind(addr)
-                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?,
-        );
-    }
-
-    // Every listener is bound before any worker spawns, so a bind
-    // failure — fd exhaustion on the last socket included — aborts
-    // startup before a single connection is accepted, exactly as the
-    // single listener does. A worker gets one socket per configured
-    // address, so the worker count is the thread count whatever the
-    // listener set is, and the kernel still spreads each address's
-    // connections across the workers.
-    let mut per_worker: Vec<Vec<WorkerListener>> = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let mut mine = Vec::with_capacity(binds.len());
-        for (addr, tls) in &binds {
-            let listener = bind_reuseport_listener(*addr)
-                .map_err(|e| anyhow::anyhow!("{label} listener bind {addr} failed: {e}"))?;
-            mine.push(WorkerListener {
-                addr: *addr,
-                listener,
-                tls: tls.clone(),
-            });
-        }
-        per_worker.push(mine);
-    }
-
-    // One slot per worker so no worker blocks reporting its exit.
-    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(workers);
-    let all_served = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
-    for (worker, listeners) in per_worker.into_iter().enumerate() {
-        let router = router.clone();
-        let shutdown = shutdown.clone();
-        let exit_tx = exit_tx.clone();
-        let all_served = all_served.clone();
-        // Every worker raises and lowers the same process-wide count, so
-        // the drain heartbeat reports the listener as a whole rather than
-        // whichever worker happened to accept.
-        let drain = drain.clone();
-        let proxy_protocol = proxy_protocol.clone();
-        std::thread::Builder::new()
-            // Names the mode in `ps -T` / `top -H`: `tpc-N` here,
-            // tokio's own `tokio-rt-worker` on the shared runtime.
-            .name(format!("tpc-{worker}"))
-            .spawn(move || {
-                let mut exit = WorkerExit {
-                    tx: exit_tx,
-                    worker,
-                    outcome: None,
-                };
-                exit.outcome = Some(run_tpc_worker(
-                    listeners,
-                    router,
-                    idle_timeout,
-                    shutdown,
-                    label,
-                    worker,
-                    drain,
-                    proxy_protocol,
-                    all_served,
-                ));
-            })?;
-    }
-    // Only the workers hold senders from here, so a `RecvError` means
-    // every worker is gone.
-    drop(exit_tx);
-
-    // A graceful shutdown ends the workers together, but each drains its
-    // own connections on its own clock — an idle worker is done at once
-    // while a sibling may hold an in-flight stream for minutes. A done
-    // worker waits for the slowest before it drops its runtime (see
-    // `run_tpc_worker`), and this waits for every worker, so the fastest
-    // drain cannot end the process under the slowest. Everything else
-    // stays immediately fatal: an accept loop failing, a panic unwinding,
-    // or a worker stopping without a shutdown signal has to bring the
-    // process down rather than leave it serving on fewer listeners than
-    // it reported binding.
-    let shutdown_seen = shutdown.cancel;
-    tokio::task::spawn_blocking(move || {
-        for _ in 0..workers {
-            match exit_rx.recv() {
-                Ok(Ok(())) if *shutdown_seen.borrow() => {}
-                Ok(Ok(())) => {
-                    return Err(anyhow::anyhow!(
-                        "a proxy worker stopped serving without a shutdown signal"
-                    ));
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(anyhow::anyhow!("a proxy worker exited without reporting"));
-                }
-            }
-        }
-        Ok(())
-    })
-    .await?
-}
-
 /// Reports a worker's exit exactly once, including when a panic unwinds
 /// out of it and there is no return value to send.
 struct WorkerExit {
@@ -3739,19 +3675,9 @@ fn bind_listener(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpLis
 /// address has to set it, which is why this cannot go through
 /// `TcpListener::bind`.
 fn bind_reuseport_listener(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    #[cfg(not(unix))]
-    return Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "thread-per-core serving needs SO_REUSEPORT, which this platform \
-         does not have; set proxy.thread_per_core: false",
-    ));
-
-    #[cfg(unix)]
-    {
-        let socket = listener_socket(addr)?;
-        socket.set_reuse_port(true)?;
-        bind_and_listen(socket, addr)
-    }
+    let socket = listener_socket(addr)?;
+    socket.set_reuse_port(true)?;
+    bind_and_listen(socket, addr)
 }
 
 /// How often the drain loop re-reads the in-flight count once the
@@ -4209,26 +4135,7 @@ mcp_servers:
     }
 
     #[test]
-    fn build_connect_options_none_when_plain_http() {
-        let etcd = aisix_core::EtcdConfig {
-            endpoints: vec!["http://127.0.0.1:2379".into()],
-            prefix: "/aisix".into(),
-            env_id: String::new(),
-            user: None,
-            password_env: None,
-            dial_timeout_ms: None,
-            request_timeout_ms: None,
-            tls: None,
-        };
-        let opts = build_etcd_connect_options(&etcd).unwrap();
-        assert!(
-            opts.is_none(),
-            "plain HTTP etcd must not synthesise options"
-        );
-    }
-
-    #[test]
-    fn build_connect_options_surfaces_missing_cert_files() {
+    fn etcd_dial_options_surface_missing_cert_files() {
         let etcd = aisix_core::EtcdConfig {
             endpoints: vec!["https://etcd.aisix.cloud:2379".into()],
             prefix: "/aisix".into(),
@@ -4244,7 +4151,7 @@ mcp_servers:
                 domain_name: None,
             }),
         };
-        let err = build_etcd_connect_options(&etcd).unwrap_err();
+        let err = etcd_dial_options(&etcd, None).err().unwrap();
         // The error must mention which file was missing — operators
         // should not have to diff config against filesystem state.
         assert!(
@@ -5504,7 +5411,6 @@ managed:
                         listeners: Vec::new(),
                         real_ip: Default::default(),
                         request_id: Default::default(),
-                        thread_per_core: None,
                         workers: None,
                         url_rewrites: Vec::new(),
                         expose_debug_headers: false,

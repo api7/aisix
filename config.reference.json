@@ -99,7 +99,6 @@
           "x-aisix-request-id"
         ]
       },
-      "thread_per_core": null,
       "tls": null,
       "url_rewrites": [],
       "workers": null

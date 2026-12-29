@@ -474,6 +474,11 @@ async fn open_upstream(
     builder = builder.headers(headers);
 
     builder = match body {
+        // The client sends no length for a request without a body, and some
+        // upstreams answer these methods 411 without one.
+        UpstreamBody::Empty if matches!(method, Method::POST | Method::PUT | Method::PATCH) => {
+            builder.header(header::CONTENT_LENGTH, 0)
+        }
         UpstreamBody::Empty => builder,
         UpstreamBody::Json(bytes) => builder
             .header(header::CONTENT_TYPE, "application/json")
@@ -3169,7 +3174,7 @@ async fn attribute_batch_usage(
             None,
             None,
             Some(&facts),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(std::sync::Arc::as_ref),
         );
         tracing::info!(
             batch_id = %raw_batch_id,
@@ -3208,7 +3213,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }

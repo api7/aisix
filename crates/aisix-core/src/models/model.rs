@@ -88,13 +88,16 @@ impl Adapter {
     }
 }
 
-/// Per-token price. Both values are per 1,000 tokens, in the organization's currency.
+/// Per-token price, used to rank routing targets by cost. Both values are
+/// per 1,000 tokens and must be in the same currency as every other price
+/// they are ranked against, including the pricing documents that the
+/// environment's models refer to.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
 pub struct ModelCost {
-    /// Prompt token price per 1,000 tokens, in the organization's currency.
+    /// Prompt token price per 1,000 tokens.
     #[schemars(range(min = 0.0))]
     pub input_per_1k: f64,
-    /// Completion token price per 1,000 tokens, in the organization's currency.
+    /// Completion token price per 1,000 tokens.
     #[schemars(range(min = 0.0))]
     pub output_per_1k: f64,
 }
@@ -324,7 +327,9 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingConfig>,
 
-    /// Per-token cost for budget tracking. Omit it when cost tracking is not needed.
+    /// Per-token price used to rank this model as a `least_cost` routing target.
+    /// It applies when `pricing_key` is omitted or matches no pricing document.
+    /// A target with no price from either source ranks last in its priority tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ModelCost>,
 
