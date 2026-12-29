@@ -281,6 +281,26 @@ describe("guardrails scan content text, not wire framing", () => {
     expect(texts.some((t) => t.includes("METADATAMARK") && t.includes("METADATAIDMARK"))).toBe(true);
   });
 
+  test("Realtime: the text beside a large inline image is read decoded, the image is not", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const image = IMAGE_B64.repeat(12_000);
+    const frame = JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_image", image_url: `data:image/png;base64,${image}` },
+          { type: "input_text", text: "ESCAPED" },
+        ],
+      },
+    }).replace("ESCAPED", "\\u7981\\u6b62\\u8bcd");
+    expect(frame.length).toBeGreaterThan(256 * 1024);
+    const texts = await realtimeScan(frame);
+    expect(texts.some((t) => t.includes("禁止词"))).toBe(true);
+    for (const text of texts) expect(text).not.toContain(IMAGE_B64);
+  });
+
   test("batch jobs: request and response are read by their string values", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const file = await client.files.create(
