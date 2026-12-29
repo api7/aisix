@@ -14,11 +14,11 @@ macro_rules! request_local {
     };
 }
 
-/// Resolves the guardrails that a request goes by. `$state` is the
-/// `ProxyState` that they belong to.
+/// Names the `GuardrailMetricsSink` that hears of every run of a guardrail.
+/// `$sink` is the gateway's own, an `Arc<Metrics>`.
 #[macro_export]
-macro_rules! guardrail_chain {
-    ($state:expr, $chain:expr) => {
-        $chain
+macro_rules! guardrail_metrics_sink {
+    ($sink:expr) => {
+        $sink
     };
 }
