@@ -113,17 +113,28 @@ async fn serve(
     downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     let mut handshake_span = Some(tracing::Span::current());
+    let connected = Instant::now();
+    let idle = state
+        .default_timeouts
+        .stream
+        .or(state.default_timeouts.request);
     loop {
-        let Ok(Some(Ok(frame))) = bounded(state.default_timeouts.stream, None, ws.next()).await
-        else {
-            return;
+        let frame = match bounded(idle, None, ws.next()).await {
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            Ok(Some(Ok(frame))) if !frame.is_close() => frame,
+            ended => {
+                if ended.is_err() {
+                    let close = Message::Close(Some(super::close_frame(1001, "idle timeout")));
+                    let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, ws.send(close)).await;
+                } else {
+                    answer_close(ws).await;
+                }
+                if handshake_span.is_some() {
+                    record_unused(state, &auth, &client, connected);
+                }
+                return;
+            }
         };
-        if matches!(frame, Message::Ping(_) | Message::Pong(_)) {
-            continue;
-        }
-        if matches!(frame, Message::Close(_)) {
-            return;
-        }
         // A shutdown waits for a task, not for the reusable connection
         // between two: that one is idle, like a pooled HTTP/1.1 connection.
         let _drain = crate::DrainGuard::new(state.livez.clone());
@@ -223,7 +234,10 @@ async fn serve(
         .await;
         match result {
             Ok(End::Finished) => continue,
-            Ok(End::Disconnected) => return,
+            Ok(End::Disconnected) => {
+                answer_close(ws).await;
+                return;
+            }
             Ok(End::Failed(_)) => {
                 let _ =
                     tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, ws.send(Message::Close(None)))
@@ -236,6 +250,74 @@ async fn serve(
                 return;
             }
         }
+    }
+}
+
+/// Flush the reply the transport queued to the client's Close; without it the
+/// client sees 1006.
+async fn answer_close(ws: &mut ClientSocket) {
+    let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, SinkExt::close(ws)).await;
+}
+
+/// The record of a connection that ended without starting a task: no model ran,
+/// so there is no usage, only the request itself.
+fn record_unused(
+    state: &ProxyState,
+    auth: &AuthenticatedKey,
+    client: &ClientContext,
+    connected: Instant,
+) {
+    crate::reject::emit_unrouted_access_log(
+        "GET",
+        PATH,
+        &client.request_id,
+        Some(&auth.entry.id),
+        200,
+        connected,
+    );
+    crate::reject::record_undispatched(
+        state,
+        PATH,
+        crate::request_metrics::Caller::new(auth),
+        200,
+        aisix_obs::ErrorSource::None,
+        connected,
+    );
+}
+
+/// Whether `path` is one of the values the protocol itself fixes or numbers a
+/// task by, which nobody said.
+fn is_protocol_value(path: &[crate::json_splice::PathSeg]) -> bool {
+    let key = |at: usize, names: &[&str]| names.iter().any(|name| path[at].is_key(name));
+    match path.len() {
+        2 => {
+            key(0, &["header"]) && key(1, &["action", "event", "streaming", "task_id"])
+                || key(0, &["payload"]) && key(1, &["task_group", "task", "function", "model"])
+        }
+        3 | 4 if key(0, &["payload"]) && key(1, &["parameters"]) => {
+            key(2, &["format", "language_hints", "vocabulary_id"])
+        }
+        _ => false,
+    }
+}
+
+/// The status of a `task-failed` code, from the platform's error code table;
+/// `None` for a failure of its own.
+/// <https://help.aliyun.com/zh/model-studio/error-code>
+fn task_failed_status(code: &str) -> Option<u16> {
+    match code.split('.').next().unwrap_or(code) {
+        "BadRequest"
+        | "CLIENT_ERROR"
+        | "InvalidParameter"
+        | "NO_INPUT_AUDIO_ERROR"
+        | "NO_VALID_AUDIO_ERROR"
+        | "DataInspectionFailed"
+        | "Arrearage"
+        // No audio, or only silence, for too long.
+        | "RequestTimeOut" => Some(400),
+        "InvalidApiKey" => Some(401),
+        "Throttling" => Some(429),
+        _ => None,
     }
 }
 
@@ -352,6 +434,7 @@ impl Task {
         let mut forwarded = aisix_gateway::ForwardedClientHeaders::resolve(&header_ctx);
         forwarded.drop_non_ascii_values();
         forwarded.apply(request.headers_mut());
+        super::set_request_id(&mut request, &client.request_id);
         let chain = state.resolve_guardrails(&aisix_guardrails::RequestContext {
             passthrough_route_id: "",
             model_id: &entry.id,
@@ -454,7 +537,10 @@ impl Task {
             let text = match transcript {
                 Some(text) => text,
                 None => {
-                    decoded = crate::json_splice::collect_string_values(frame.as_bytes())
+                    decoded =
+                        crate::json_splice::collect_string_values_where(frame.as_bytes(), |path| {
+                            !is_protocol_value(path)
+                        })
                         .map_err(|_| invalid("task frame exceeds guardrail scan limits"))?;
                     &decoded
                 }
@@ -576,14 +662,7 @@ impl Task {
                                 .unwrap_or("DashScope task failed");
                             Some(End::Failed(ProxyError::Bridge(
                                 BridgeError::UpstreamInBand {
-                                    status: match code {
-                                        "BadRequest"
-                                        | "CLIENT_ERROR"
-                                        | "InvalidParameter"
-                                        | "NO_INPUT_AUDIO_ERROR"
-                                        | "NO_VALID_AUDIO_ERROR" => Some(400),
-                                        _ => None,
-                                    },
+                                    status: task_failed_status(code),
                                     message: format!("{code}: {message}"),
                                     parsed: None,
                                     wire: aisix_gateway::UpstreamWire::Unknown,
@@ -597,6 +676,10 @@ impl Task {
                             .capture
                             .take()
                             .map(|(content, cap)| (content.with_response(&text, cap), cap));
+                    } else if event.pointer("/payload/output/sentence/sentence_end")
+                        == Some(&json!(false))
+                    {
+                        // A partial result, repeated whole by each later one.
                     } else if let Some((content, cap)) = &mut self.capture {
                         content.append_response_frame(&text, *cap);
                     }
@@ -762,6 +845,7 @@ impl Task {
             &client.request_id,
             Some(&auth.entry.id),
             Some((&target.provider, &self.model)),
+            None,
             error,
             None,
             (!upstream_id.is_empty()).then_some(upstream_id.as_str()),
@@ -785,5 +869,57 @@ mod tests {
             End::after_write(Some(End::Finished), false),
             Some(End::Disconnected)
         ));
+    }
+
+    #[test]
+    fn a_control_frame_is_checked_without_the_values_the_protocol_fixes() {
+        let scanned = |frame: Value| {
+            crate::json_splice::collect_string_values_where(frame.to_string().as_bytes(), |path| {
+                !is_protocol_value(path)
+            })
+            .unwrap()
+        };
+        let run = |parameters: Value, input: Value| {
+            json!({
+                "header": {"action": "run-task", "task_id": "t", "streaming": "duplex"},
+                "payload": {
+                    "task_group": "audio", "task": "asr", "function": "recognition",
+                    "model": "fun-asr-realtime", "parameters": parameters, "input": input,
+                },
+            })
+        };
+        let usual = json!({
+            "format": "pcm", "sample_rate": 16000, "language_hints": ["zh", "en"], "vocabulary_id": "vocab-1",
+        });
+        assert_eq!(scanned(run(usual, json!({}))), "");
+        let other = scanned(run(json!({"note": "said"}), json!({"text": "spoken"})));
+        assert!(
+            other.contains("said") && other.contains("spoken"),
+            "{other}"
+        );
+        assert_eq!(
+            scanned(json!({
+                "header": {"event": "task-started", "task_id": "t", "attributes": {"note": "said"}},
+                "payload": {},
+            })),
+            "said"
+        );
+    }
+
+    #[test]
+    fn a_task_failure_is_classified_by_the_first_part_of_its_code() {
+        for (code, status) in [
+            ("Throttling.RateQuota", Some(429)),
+            ("Throttling", Some(429)),
+            ("InvalidApiKey", Some(401)),
+            ("InvalidParameter.DataInspection", Some(400)),
+            ("DataInspectionFailed", Some(400)),
+            ("Arrearage", Some(400)),
+            ("RequestTimeOut", Some(400)),
+            ("InternalError.Algo", None),
+            ("", None),
+        ] {
+            assert_eq!(task_failed_status(code), status, "{code}");
+        }
     }
 }
