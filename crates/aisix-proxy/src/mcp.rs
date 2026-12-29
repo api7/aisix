@@ -3370,8 +3370,9 @@ mod tests {
         }))
         .expect("valid mcp server");
         handle.rcu(|snap| {
-            let mut new = snap.clone();
-            Arc::make_mut(&mut new.mcp_servers).insert(ResourceEntry::new(id, server.clone(), 1));
+            let new = snap.clone();
+            new.mcp_servers
+                .insert(ResourceEntry::new(id, server.clone(), 1));
             new
         });
     }
@@ -3385,17 +3386,11 @@ mod tests {
         let guardrail: Guardrail = serde_json::from_str(guardrail_json).unwrap();
         let attachment: GuardrailAttachment = serde_json::from_str(attachment_json).unwrap();
         handle.rcu(|snap| {
-            let mut new = snap.clone();
-            Arc::make_mut(&mut new.guardrails).insert(ResourceEntry::new(
-                "g1",
-                guardrail.clone(),
-                1,
-            ));
-            Arc::make_mut(&mut new.guardrail_attachments).insert(ResourceEntry::new(
-                "att-g1",
-                attachment.clone(),
-                1,
-            ));
+            let new = snap.clone();
+            new.guardrails
+                .insert(ResourceEntry::new("g1", guardrail.clone(), 1));
+            new.guardrail_attachments
+                .insert(ResourceEntry::new("att-g1", attachment.clone(), 1));
             new
         });
     }
@@ -3961,19 +3956,6 @@ mod tests {
         );
         assert_eq!(
             output_open.bypass_reason().as_deref(),
-            Some(crate::error::TAG_UNSCANNABLE_BODY),
-        );
-
-        // A row that only observes releases it whatever its `fail_open` says.
-        const OUTPUT_MONITOR_GUARD: &str = r#"{"name":"mcp-output-monitor","kind":"keyword","hook_point":"output","enforcement_mode":"monitor","patterns":[{"kind":"literal","value":"forbidden-token"}]}"#;
-        let output_monitor = env_chain_with(OUTPUT_MONITOR_GUARD);
-        assert!(
-            output_guardrail_block(&output_monitor, sse_body, "echo", &mut Vec::new())
-                .await
-                .is_none(),
-        );
-        assert_eq!(
-            output_monitor.bypass_reason().as_deref(),
             Some(crate::error::TAG_UNSCANNABLE_BODY),
         );
 

@@ -7820,6 +7820,7 @@ mod tests {
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         let resp = bridge.embed(&req, &ctx).await.expect("titan embed");
         assert_eq!(resp.data.len(), 2);
@@ -7872,6 +7873,7 @@ mod tests {
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         let resp = bridge.embed(&req, &ctx).await.expect("titan embed");
@@ -7910,6 +7912,7 @@ mod tests {
             dimensions: Some(512),
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         // V2: dimensions forwards.
@@ -7965,6 +7968,7 @@ mod tests {
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         let resp = bridge.embed(&req, &ctx).await.expect("cohere embed");
         assert_eq!(resp.data.len(), 2);
@@ -7997,6 +8001,7 @@ mod tests {
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         let err = bridge.embed(&req, &ctx).await.unwrap_err();
         match err {

@@ -27,7 +27,6 @@
 mod a2a;
 mod a2a_output;
 mod answer_finish;
-mod answer_json;
 mod attempt;
 mod attribution;
 mod audio;
@@ -1902,13 +1901,11 @@ mod tests {
         // idempotent: re-inserting the same id merely overwrites with
         // identical data, so retries under contention are safe.
         handle.rcu(|snap| {
-            let mut new_snap = snap.clone();
-            Arc::make_mut(&mut new_snap.guardrails).insert(ResourceEntry::new(
-                gid.clone(),
-                row.clone(),
-                1,
-            ));
-            Arc::make_mut(&mut new_snap.guardrail_attachments).insert(ResourceEntry::new(
+            let new_snap = snap.clone();
+            new_snap
+                .guardrails
+                .insert(ResourceEntry::new(gid.clone(), row.clone(), 1));
+            new_snap.guardrail_attachments.insert(ResourceEntry::new(
                 format!("att-{gid}"),
                 att.clone(),
                 1,

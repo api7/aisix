@@ -11,8 +11,7 @@
 //! wide, installed once at boot by [`init`], the same shape
 //! `aisix_gateway::upstream_http` uses for the outbound connection layer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -57,21 +56,6 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: Send + 'static,
 {
-    with_heartbeat_between_events(upstream, interval, Arc::default())
-}
-
-/// [`with_heartbeat`] for a relay whose chunks can end inside an event: no
-/// heartbeat goes out while `mid_event` says the last one did, since the
-/// comment would land in the middle of the event's data.
-pub(crate) fn with_heartbeat_between_events<S, E>(
-    upstream: S,
-    interval: Option<Duration>,
-    mid_event: Arc<AtomicBool>,
-) -> impl Stream<Item = Result<Bytes, E>> + Send
-where
-    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
-    E: Send + 'static,
-{
     async_stream::stream! {
         let mut upstream = std::pin::pin!(upstream);
         loop {
@@ -83,7 +67,6 @@ where
                 Some(d) => match tokio::time::timeout(d, upstream.next()).await {
                     Ok(Some(item)) => yield item,
                     Ok(None) => break,
-                    Err(_) if mid_event.load(Ordering::Relaxed) => {}
                     Err(_) => yield Ok(Bytes::from_static(HEARTBEAT)),
                 },
             }
@@ -115,26 +98,6 @@ mod tests {
                 Bytes::from_static(b"data: hi\n\n"),
             ],
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn silence_inside_an_event_emits_nothing_until_it_ends() {
-        let mid_event = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&mid_event);
-        let upstream = async_stream::stream! {
-            flag.store(true, Ordering::Relaxed);
-            yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"a\":"));
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            flag.store(false, Ordering::Relaxed);
-            yield Ok(Bytes::from_static(b"1}\n\n"));
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        };
-        let out: Vec<_> =
-            with_heartbeat_between_events(upstream, Some(Duration::from_millis(100)), mid_event)
-                .collect()
-                .await;
-        let sent: Vec<Bytes> = out.into_iter().map(|r| r.unwrap()).collect();
-        assert_eq!(sent.concat(), b"data: {\"a\":1}\n\n:\n\n");
     }
 
     /// A stream that keeps producing must not have anything injected —

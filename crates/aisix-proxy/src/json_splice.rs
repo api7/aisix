@@ -101,66 +101,11 @@ impl SpliceError {
 /// passthrough body. It remains well beyond serde_json's usual recursion cap.
 pub(crate) const MAX_JSON_DEPTH: usize = 4_096;
 
-/// Shortest base64 payload read as inline media. Real media is far longer,
-/// while a shorter run could still be a word.
-const MIN_INLINE_MEDIA_BASE64_BYTES: usize = 128;
-
-/// Whether `path` is a field a provider defines as the base64 of media bytes.
-fn is_media_field(path: &[PathSeg]) -> bool {
-    let is_any = |seg: Option<&PathSeg>, names: &[&str]| {
-        seg.is_some_and(|s| names.iter().any(|n| s.is_key(n)))
-    };
-    let Some((last, parents)) = path.split_last() else {
-        return false;
-    };
-    let last = Some(last);
-    is_any(
-        last,
-        &[
-            "b64_json",
-            "partial_image_b64",
-            "bytesBase64Encoded",
-            "file_data",
-        ],
-    ) || (is_any(last, &["data", "bytes"])
-        && is_any(
-            parents.last(),
-            &[
-                "inline_data",
-                "inlineData",
-                "source",
-                "input_audio",
-                "audio",
-            ],
-        ))
-}
-
-/// Whether a string value is inline media, which holds no text: a base64
-/// `data:` URI of a media type, or the base64 a [`is_media_field`] holds. A
-/// media field holding anything else is text like any other.
-fn is_inline_media(media_field: bool, value: &str) -> bool {
-    let is_base64 = |payload: &str| {
-        payload.len() >= MIN_INLINE_MEDIA_BASE64_BYTES
-            && payload
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+/-_=".contains(&b))
-    };
-    let Some(uri) = value
-        .get(..5)
-        .filter(|scheme| scheme.eq_ignore_ascii_case("data:"))
-        .map(|_| &value[5..])
-    else {
-        return media_field && is_base64(value);
-    };
-    uri.split_once(";base64,").is_some_and(|(mime, payload)| {
-        ["image/", "audio/", "video/", "application/pdf"]
-            .iter()
-            .any(|kind| mime.starts_with(kind))
-            && mime.len() <= 128
-            && !mime.contains(char::is_whitespace)
-            && is_base64(payload)
-    })
-}
+/// Bounded collection policy for decoded JSON text passed to guardrails.
+/// Source selectors use the same limits so a wide document cannot shift its
+/// allocation from selector bookkeeping into decoded scan text.
+pub(crate) const MAX_JSON_SCAN_VALUES: usize = 1_024;
+pub(crate) const MAX_JSON_SCAN_TEXT_BYTES: usize = 256 * 1024;
 
 /// Validate JSON-number syntax without materializing the value. serde_json
 /// can reject a syntactically valid number outside its runtime numeric range.
@@ -585,7 +530,7 @@ fn splice_values(
 /// preserves duplicate keys and works beyond serde_json's default
 /// container-recursion limit, up to [`MAX_JSON_DEPTH`]. Object keys are
 /// decoded only to maintain the scanner's structure and are never included in
-/// the returned text, and neither is inline media ([`is_inline_media`]).
+/// the returned text.
 pub fn collect_string_values(input: &[u8]) -> Result<String, SpliceError> {
     collect_string_values_where(input, |_| true)
 }
@@ -619,21 +564,16 @@ pub fn collect_scan_values_where(
     let mut out = String::new();
     let mut collect_error = None;
     let arguments = std::cell::Cell::new(false);
-    let media_field = std::cell::Cell::new(false);
     rewrite_string_values(
         input,
         |path| match select(path) {
             Some(args) => {
                 arguments.set(args);
-                media_field.set(is_media_field(path));
                 true
             }
             None => false,
         },
         |value| {
-            if is_inline_media(media_field.get(), value) {
-                return None;
-            }
             let value = if arguments.get() {
                 aisix_gateway::tool_calls::arguments_scan_text(value)
             } else {
@@ -649,7 +589,9 @@ pub fn collect_scan_values_where(
                     collect_error = Some(SpliceError::unevaluable());
                     return None;
                 };
-                if out.try_reserve(next_len - out.len()).is_err() {
+                if next_len > MAX_JSON_SCAN_TEXT_BYTES
+                    || out.try_reserve(next_len - out.len()).is_err()
+                {
                     collect_error = Some(SpliceError::unevaluable());
                     return None;
                 }
@@ -674,18 +616,31 @@ pub fn collect_string_values_where_vec(
     mut include: impl FnMut(&[PathSeg]) -> bool,
 ) -> Result<Vec<String>, SpliceError> {
     let mut out = Vec::new();
+    let mut source_bytes = 0usize;
     let mut collect_error = None;
     rewrite_string_values(
         input,
         |path| include(path),
         |value| {
             if collect_error.is_none() {
+                let Some(next_bytes) = source_bytes.checked_add(value.len()) else {
+                    collect_error = Some(SpliceError::unevaluable());
+                    return None;
+                };
+                if out.len() >= MAX_JSON_SCAN_VALUES
+                    || next_bytes > MAX_JSON_SCAN_TEXT_BYTES
+                    || out.try_reserve(1).is_err()
+                {
+                    collect_error = Some(SpliceError::unevaluable());
+                    return None;
+                }
                 let mut decoded = String::new();
-                if out.try_reserve(1).is_err() || decoded.try_reserve(value.len()).is_err() {
+                if decoded.try_reserve(value.len()).is_err() {
                     collect_error = Some(SpliceError::unevaluable());
                     return None;
                 }
                 decoded.push_str(value);
+                source_bytes = next_bytes;
                 out.push(decoded);
             }
             None
@@ -866,49 +821,22 @@ mod tests {
     }
 
     #[test]
-    fn large_and_wide_json_text_is_collected_whole() {
-        let text = "x".repeat(1024 * 1024);
-        let doc = serde_json::json!({ "text": text }).to_string();
-        assert_eq!(collect_string_values(doc.as_bytes()).unwrap(), text);
-        assert_eq!(
-            collect_string_values_where_vec(doc.as_bytes(), |_| true).unwrap(),
-            vec![text]
+    fn collected_json_text_over_the_shared_cap_is_unevaluable() {
+        let doc = format!(
+            r#"{{"text":"{}"}}"#,
+            "x".repeat(MAX_JSON_SCAN_TEXT_BYTES + 1)
         );
+        let error = collect_string_values(doc.as_bytes())
+            .expect_err("a JSON text collection must stay bounded");
+        assert!(error.is_unevaluable(), "{error}");
+        let error = collect_string_values_where_vec(doc.as_bytes(), |_| true)
+            .expect_err("vector collection shares the text cap");
+        assert!(error.is_unevaluable(), "{error}");
 
-        let wide = serde_json::to_string(&vec!["v"; 5_000]).unwrap();
-        assert_eq!(
-            collect_string_values_where_vec(wide.as_bytes(), |_| true)
-                .unwrap()
-                .len(),
-            5_000
-        );
-    }
-
-    #[test]
-    fn inline_media_is_left_out_and_text_in_a_media_field_is_not() {
-        let blob = "QUJD".repeat(64);
-        let doc = serde_json::json!({
-            "url": format!("data:image/png;base64,{blob}"),
-            "parts": [{"inline_data": {"mime_type": "image/png", "data": blob}}],
-            "data": [{"b64_json": blob}],
-            "clean": "kept",
-        })
-        .to_string();
-        assert_eq!(
-            collect_string_values(doc.as_bytes()).unwrap(),
-            "kept\nimage/png"
-        );
-
-        for text in [
-            serde_json::json!({ "b64_json": "a sentence, not base64" }),
-            serde_json::json!({ "source": {"data": "Word"} }),
-            serde_json::json!({ "url": "data:image/png;base64,not base64 at all" }),
-            serde_json::json!({ "url": format!("data:text/plain;base64,{blob}") }),
-            serde_json::json!({ "data": blob }),
-        ] {
-            let collected = collect_string_values(text.to_string().as_bytes()).unwrap();
-            assert!(!collected.is_empty(), "{text}");
-        }
+        let values = format!("[{}]", "\"\",".repeat(MAX_JSON_SCAN_VALUES) + "\"\"",);
+        let error = collect_string_values_where_vec(values.as_bytes(), |_| true)
+            .expect_err("vector collection also bounds empty values");
+        assert!(error.is_unevaluable(), "{error}");
     }
 
     #[test]

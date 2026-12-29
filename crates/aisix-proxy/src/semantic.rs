@@ -1701,6 +1701,7 @@ async fn embed_texts_inner(
         dimensions,
         input_type: None,
         embedding_types: None,
+        reject_truncation: purpose == InternalCallPurpose::SemanticCacheEmbedding,
     };
     let ctx = {
         let base = crate::dispatch::bridge_ctx(

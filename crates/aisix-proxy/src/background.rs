@@ -99,7 +99,7 @@ async fn run_one(
         Err(err) => {
             let status = background_status_code(&err);
             if let Some(ignored) = status.filter(|s| cfg.ignore_statuses.contains(s)) {
-                tracker.record_ignored_check(id, ignored, crate::health::IGNORED_TRANSIENT_ERROR);
+                tracker.record_ignored_check(id, ignored, "ignored_transient_error");
             } else {
                 tracker.mark_unhealthy(id, status, "background_check_failed");
             }

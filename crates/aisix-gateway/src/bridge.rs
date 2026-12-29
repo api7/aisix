@@ -1125,50 +1125,18 @@ pub fn in_band_error_in_body(body: &[u8], wire: UpstreamWire) -> Option<BridgeEr
 
 /// The parsed 2xx body, when its top-level `error` reports a failure by
 /// [`in_band_error_reported`] — for a caller that reads the envelope with
-/// its own wire's taxonomy. The body is read only as far as its top-level
-/// `error` until that reports one.
+/// its own wire's taxonomy. The parse is skipped unless the body mentions
+/// an `"error"` key.
 pub fn in_band_error_body(body: &[u8]) -> Option<serde_json::Value> {
     const KEY: &[u8] = b"\"error\"";
     if !body.windows(KEY.len()).any(|w| w == KEY) {
         return None;
     }
-    let TopLevelError(error) = serde_json::from_slice(body).ok()?;
-    error
-        .as_ref()
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value
+        .get("error")
         .is_some_and(in_band_error_reported)
-        .then(|| serde_json::from_slice(body).ok())?
-}
-
-/// An object's `error`, the last one if it repeats, as a parsed map holds.
-struct TopLevelError(Option<serde_json::Value>);
-
-impl<'de> serde::Deserialize<'de> for TopLevelError {
-    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct Fields;
-        impl<'de> serde::de::Visitor<'de> for Fields {
-            type Value = TopLevelError;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<TopLevelError, A::Error> {
-                let mut error = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "error" {
-                        error = Some(map.next_value()?);
-                    } else {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(TopLevelError(error))
-            }
-        }
-        de.deserialize_map(Fields)
-    }
+        .then_some(value)
 }
 
 /// Read a 2xx body and decode it as the success shape `T`, unless it
@@ -1977,6 +1945,7 @@ mod tests {
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         let cases: Vec<(BridgeError, BridgeCapability, &str)> = vec![

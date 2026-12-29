@@ -914,6 +914,9 @@ impl Bridge for VertexBridge {
             if let Some(dims) = req.dimensions {
                 body["parameters"] = serde_json::json!({"outputDimensionality": dims});
             }
+            if req.reject_truncation {
+                body["parameters"]["autoTruncate"] = serde_json::json!(false);
+            }
             apply_body_overrides(&mut body, ctx);
             outbound_bytes(&body)?
         };
@@ -5392,6 +5395,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
         assert_eq!(resp.object, "list");
@@ -5462,6 +5466,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
@@ -5502,10 +5507,26 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: Some(256),
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         bridge.embed(&req, &ctx).await.expect("embed dispatch");
         let received = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
-        assert_eq!(body["parameters"]["outputDimensionality"], 256);
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256})
+        );
+
+        let whole = EmbeddingRequest {
+            reject_truncation: true,
+            ..req
+        };
+        bridge.embed(&whole, &ctx).await.expect("embed dispatch");
+        let received = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256, "autoTruncate": false})
+        );
     }
 }

@@ -101,8 +101,7 @@ is only justified when something would have read that side of the exchange.
 Gate the refusal on `Guardrail::refuses_unevaluable_input(&chain)` for a
 request-side one and `refuses_unevaluable_output(&chain)` for a response-side
 one. Those fold two conditions per member — the member reads that side, and its
-failure policy is fail-closed, which a monitor row's never is — and a chain is
-`any` over its members. Both
+failure policy is fail-closed — and a chain is `any` over its members. Both
 halves must hold on the same member, which is why there is a combined predicate
 rather than two you could `&&` together: a chain of [output-only fail-closed,
 input-only fail-open] reads the request and contains a fail-closed row, yet
@@ -190,8 +189,8 @@ unscannable sites as the full set: the places that scan a mangled copy
 unconditionally, with no failure policy involved. `jobs::scan_output_blob`
 scans `String::from_utf8_lossy` of a batch or fine-tuning response and, where
 the verdict lets it through, relays the original bytes whatever the row's
-failure policy says; `passthrough_route` scans the lossy text of a body that
-is neither JSON nor in a coding it decodes. Neither consults `refuses_unevaluable_*`, so a fail-CLOSED row does not refuse there
+failure policy says; `passthrough_route` scans the lossy body. Neither
+consults `refuses_unevaluable_*`, so a fail-CLOSED row does not refuse there
 either — not something telemetry can paper over, and making them refuse is a
 behaviour change rather than an observability one. Tagging them instead
 would fire the field on every job response and every passthrough body, which

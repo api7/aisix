@@ -2200,6 +2200,7 @@ data: {\"error\":{\"message\":\"The server had an error processing your request\
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         bridge
             .embed(&request, &ctx)

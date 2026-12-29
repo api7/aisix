@@ -1027,7 +1027,7 @@ mod tests {
         let table = aisix_core::snapshot::ResourceTable::default();
         table.insert(aisix_core::ResourceEntry::new(id.to_string(), model, 1));
         aisix_core::AisixSnapshot {
-            models: table.into(),
+            models: table,
             ..Default::default()
         }
     }

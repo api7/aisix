@@ -359,9 +359,6 @@ struct RuntimeEntry {
     emitted_state: Option<DeploymentState>,
 }
 
-/// `status_reason` of a background check whose failure does not count.
-pub(crate) const IGNORED_TRANSIENT_ERROR: &str = "ignored_transient_error";
-
 impl RuntimeEntry {
     /// Serving state as the router sees it: a target that is cooling down,
     /// or that its background check has marked unhealthy, is out of
@@ -394,12 +391,7 @@ impl RuntimeEntry {
             cooldown_until,
             last_checked_at: self.last_checked_at,
             last_check_status: self.last_check_status,
-            // A cooldown or a failed check that has lapsed explains nothing
-            // about a healthy status; an ignored check does.
-            status_reason: self
-                .status_reason
-                .clone()
-                .filter(|r| status != RuntimeStatus::Healthy || r == IGNORED_TRANSIENT_ERROR),
+            status_reason: self.status_reason.clone(),
         }
     }
 
@@ -1593,9 +1585,7 @@ mod tests {
         t.mark_cooldown("m-1", Duration::from_millis(5), "retryable_failure");
         assert_eq!(t.status("m-1").status, RuntimeStatus::Cooldown);
         thread::sleep(Duration::from_millis(10));
-        let lapsed = t.status("m-1");
-        assert_eq!(lapsed.status, RuntimeStatus::Healthy);
-        assert_eq!(lapsed.status_reason, None);
+        assert_eq!(t.status("m-1").status, RuntimeStatus::Healthy);
     }
 
     #[test]

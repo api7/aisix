@@ -424,7 +424,7 @@ mod tests {
             table.insert(ResourceEntry::new(id, model, 1));
         }
         AisixSnapshot {
-            models: table.into(),
+            models: table,
             ..Default::default()
         }
     }

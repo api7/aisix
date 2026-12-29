@@ -2222,7 +2222,7 @@ mod tests {
             ));
         }
         AisixSnapshot {
-            models: table.into(),
+            models: table,
             ..Default::default()
         }
     }
@@ -2383,7 +2383,7 @@ mod tests {
             table.insert(aisix_core::ResourceEntry::new(format!("m-{i}"), model, 1));
         }
         AisixSnapshot {
-            models: table.into(),
+            models: table,
             ..Default::default()
         }
     }
