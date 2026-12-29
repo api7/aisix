@@ -757,7 +757,8 @@ impl ChatContent {
 ///   * `input_text` / `output_text` / `text` → `{type:"text", text}`
 ///   * `input_image` → `{type:"image_url", image_url:{url, detail?}}`, the
 ///     `image_url` passed through as given (an https URL or a `data:` URL)
-///   * `input_file` → `{type:"file", file:{file_data?, filename?, file_id?}}`
+///   * `input_file` → `{type:"file", file:{file_data?, filename?, file_id?}}`,
+///     a `file_url` in `file_id`
 ///   * `input_audio` → `{type:"input_audio", input_audio:{data, format}}`
 ///
 /// Parts that carry none of the above are skipped.
@@ -842,13 +843,18 @@ fn input_image_block(part: &Value) -> Option<Value> {
 }
 
 /// `input_file` → the chat `file` part, carrying whichever of
-/// `file_data` / `filename` / `file_id` the caller sent.
+/// `file_data` / `filename` / `file_id` the caller sent. A `file_url` goes
+/// into `file_id`, the chat part's slot for a file named by reference, which
+/// each provider bridge reads as a URL when it is one.
 fn input_file_block(part: &Value) -> Option<Value> {
     let mut file = Map::new();
     for key in ["file_data", "filename", "file_id"] {
         if let Some(v) = part.get(key).filter(|v| !v.is_null()) {
             file.insert(key.to_string(), v.clone());
         }
+    }
+    if let Some(url) = part.get("file_url").filter(|v| !v.is_null()) {
+        file.entry("file_id").or_insert_with(|| url.clone());
     }
     (!file.is_empty()).then(|| json!({"type": "file", "file": Value::Object(file)}))
 }

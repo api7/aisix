@@ -416,6 +416,30 @@ describe("chat media content parts → native provider media shapes", () => {
     }
   });
 
+  test("a file a /v1/responses request names by file_url reaches Gemini and Claude", async (ctx) => {
+    if (!ready(ctx)) return;
+    const ask = (model: string) => forwarded("/v1/responses", {
+      model,
+      input: [
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "Summarize." },
+            { type: "input_file", file_url: "https://files.example/r.pdf" },
+          ],
+        },
+      ],
+    });
+    expect((await ask("media-gemini")).contents[0].parts).toEqual([
+      { text: "Summarize." },
+      { fileData: { mimeType: "application/pdf", fileUri: "https://files.example/r.pdf" } },
+    ]);
+    expect((await ask("media-claude")).messages[0].content).toEqual([
+      { type: "text", text: "Summarize." },
+      { type: "document", source: { type: "url", url: "https://files.example/r.pdf" } },
+    ]);
+  });
+
   test("gemini: parts it cannot take are refused, not dropped", async (ctx) => {
     if (!ready(ctx)) return;
     const user = (part: unknown) => [{ role: "user", content: [text("hi"), part] }];
