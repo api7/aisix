@@ -1563,12 +1563,17 @@ fn redact_partial_args(
         None
     });
     let mut out: Vec<Option<String>> = vec![None; pieces.len()];
-    let mut done: std::collections::HashSet<&(u64, usize, String)> = Default::default();
-    for (key, _) in &pieces {
-        if !done.insert(key) {
-            continue;
-        }
-        let sites: Vec<usize> = (0..pieces.len()).filter(|&i| &pieces[i].0 == key).collect();
+    // The pieces of each value, values in the order they started.
+    let mut values: Vec<Vec<usize>> = Vec::new();
+    let mut started: HashMap<&(u64, usize, String), usize> = HashMap::new();
+    for (i, (key, _)) in pieces.iter().enumerate() {
+        let value = *started.entry(key).or_insert_with(|| {
+            values.push(Vec::new());
+            values.len() - 1
+        });
+        values[value].push(i);
+    }
+    for sites in values {
         let whole: String = sites.iter().map(|&i| pieces[i].1.as_str()).collect();
         if whole.is_empty() {
             continue;
