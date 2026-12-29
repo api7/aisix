@@ -208,7 +208,10 @@ const claimsOf = (sub: string, team = "engineering") => ({
 async function awaitInteractive(serverUrl: string): Promise<void> {
   await waitConfigPropagation(async () => {
     // The proxy only listens once its configuration has loaded.
-    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" }).catch(() => undefined);
+    const res = await fetch(authorizeUrl(serverUrl), { redirect: "manual" }).catch((e: Error) => {
+      if ((e.cause as { code?: string } | undefined)?.code === "ECONNREFUSED") return undefined;
+      throw e;
+    });
     if (res === undefined) return false;
     const location = res.headers.get("location");
     return res.status === 302 && location !== null && location.includes("/authorize") && location.includes("nonce=");

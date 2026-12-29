@@ -95,6 +95,8 @@ const UNRELATED_REFRESH_ERRORS: &[&str] = &[
     "server_error",
     "temporarily_unavailable",
     "slow_down",
+    "invalid_request",
+    "invalid_scope",
     "invalid_client",
     "unsupported_grant_type",
     "invalid_target",
@@ -648,7 +650,9 @@ impl UserOAuthManager {
         // Keyed on the token being replaced too: a caller holding a rejected
         // token cannot share the outcome of a proactive refresh, which may
         // hand that very token back. The lease still lets only one through.
-        let flight_key = digest(&[&key, replacing.rejected().unwrap_or_default()]);
+        let rejected = replacing.rejected().map(str::to_owned);
+        let flight_key = digest(&[&key, rejected.as_deref().unwrap_or_default()]);
+        let refreshed_key = key.clone();
         let flight = self
             .inflight
             .lock()
@@ -678,14 +682,20 @@ impl UserOAuthManager {
             })
             .clone();
         // The caller stops waiting at the server's timeout. The refresh itself
-        // runs on, so that what it obtains is stored for the next request.
+        // runs on, so that what it obtains is stored for the next request. It
+        // may have the new token and only be waiting for the store to take it.
         tokio::time::timeout(server.timeout, flight)
             .await
             .unwrap_or_else(|_| {
-                Err(UserOAuthError::with_diagnostic(
-                    UserOAuthFailure::Unavailable,
-                    "waiting for the upstream OAuth token refresh timed out",
-                ))
+                self.cached(&refreshed_key)
+                    .map(|(token, _)| token)
+                    .filter(|token| Some(token) != rejected.as_ref())
+                    .ok_or_else(|| {
+                        UserOAuthError::with_diagnostic(
+                            UserOAuthFailure::Unavailable,
+                            "waiting for the upstream OAuth token refresh timed out",
+                        )
+                    })
             })
     }
 
@@ -757,7 +767,11 @@ impl UserOAuthManager {
         }
         match self.discovery.token_endpoint(server, Some(issuer)).await {
             Err(TokenEndpointError::OtherIssuer) => {
-                Some(issued_elsewhere(server, replacing.fallback(&record, now)))
+                // Asked anew: the lookup may have outlasted the token.
+                Some(issued_elsewhere(
+                    server,
+                    replacing.fallback(&record, unix_now()),
+                ))
             }
             _ => None,
         }
@@ -968,6 +982,8 @@ impl UserOAuthManager {
         };
         let value = serde_json::to_vec(&refreshed).expect("token record serializes");
         let label_values = TokenLabels::new(server, subject);
+        // Nobody has to wait for the store to use the new token.
+        self.remember(key, &refreshed);
         let mut delays = STORE_RETRY_DELAYS.iter();
         let written = loop {
             let written = self
@@ -989,8 +1005,6 @@ impl UserOAuthManager {
             if lease_taken.elapsed() + *delay >= LEASE_TTL {
                 break written;
             }
-            // Nobody has to wait for the store to use the new token.
-            self.remember(key, &refreshed);
             tokio::time::sleep(*delay).await;
         };
         match written {
@@ -1820,6 +1834,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_store_slower_than_the_caller_does_not_cost_it_the_new_token() {
+        let upstream = RotatingUpstream::start("old", Duration::ZERO, 3600).await;
+        let server = server_at(&upstream.token_url, Duration::from_secs(1));
+        let store = Arc::new(FlakyStore::default());
+        store_token(store.as_ref(), &server, "old", 3600).await;
+        store
+            .failures
+            .store(100, std::sync::atomic::Ordering::SeqCst);
+        let token = Arc::new(UserOAuthManager::new(store))
+            .refresh_rejected(&server, &UserSubject::member("u"), "old")
+            .await;
+        assert_eq!(token.as_deref(), Ok("new-1"));
+    }
+
     /// An upstream may hand the same access token back with a later expiry.
     #[tokio::test]
     async fn a_refresh_that_keeps_the_access_token_still_ends_the_wait() {
@@ -1990,6 +2019,9 @@ mod tests {
             ("Not Found", 404, false),
             ("server_error", 400, false),
             ("slow_down", 400, false),
+            ("invalid_request", 400, false),
+            ("invalid_scope", 400, false),
+            ("unsupported_grant_type", 400, false),
             ("invalid_client", 401, false),
             ("incorrect_client_credentials", 200, false),
             ("internal_error", 200, false),

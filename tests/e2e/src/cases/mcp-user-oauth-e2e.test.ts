@@ -474,7 +474,8 @@ describe("per-user OAuth to an upstream MCP server", () => {
     { status: 200, error: "bad_refresh_token" },
   ])("a refresh refused with $error deletes the record and asks the client to sign in again", async (refusal) => {
     if (!etcdReachable) return;
-    await fetch(`${url("flaky")}/oauth/credential`, { method: "DELETE", headers: key(BOB) });
+    const reset = await fetch(`${url("flaky")}/oauth/credential`, { method: "DELETE", headers: key(BOB) });
+    expect(reset.status).toBe(204);
     flaky.user = "dave";
     const state = new ClientAuthState();
     const { client } = await signIn(url("flaky"), key(BOB), state);

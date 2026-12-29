@@ -679,8 +679,13 @@ impl UserOAuthManager {
             return;
         };
         let key = registration_key(server, registration_endpoint, redirect_uri);
-        let Ok(Some(stored)) = self.store.get(NS_CLIENT, &key).await else {
-            return;
+        let stored = match self.store.get(NS_CLIENT, &key).await {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return,
+            Err(error) => {
+                store_failure(error);
+                return;
+            }
         };
         if decode_client(&stored).is_some_and(|stored| stored.client_id == client.client_id) {
             if let Err(error) = self

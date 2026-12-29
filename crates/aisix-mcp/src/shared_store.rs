@@ -371,15 +371,22 @@ mod tests {
         put("codes", "expired", Duration::ZERO, new).await;
         put("codes", "live", TTL, new).await;
         // Written again, or gone and back, a record lives by its last write.
-        let version = put("flows", "extended", Duration::from_millis(20), new).await;
-        put("flows", "extended", TTL, PutCondition::IfVersion(version)).await;
-        put("flows", "back", Duration::from_millis(20), new).await;
-        store.delete("flows", "back", None).await.unwrap();
+        let version = put("flows", "extended", TTL, new).await;
+        put(
+            "flows",
+            "extended",
+            3 * TTL,
+            PutCondition::IfVersion(version),
+        )
+        .await;
         put("flows", "back", TTL, new).await;
+        store.delete("flows", "back", None).await.unwrap();
+        put("flows", "back", 3 * TTL, new).await;
 
-        tokio::time::sleep(Duration::from_millis(30)).await;
         put("tokens", "k", TTL, new).await;
-        let state = store.state();
+        let mut state = store.state();
+        let flows = state.namespaces.get_mut("flows").unwrap();
+        flows.drop_expired(Instant::now() + 2 * TTL);
         let mut kept: Vec<_> = state
             .namespaces
             .iter()
