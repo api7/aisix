@@ -303,6 +303,39 @@ async fn reports_a_failure_when_no_candidate_serves_a_card() {
 }
 
 #[tokio::test]
+async fn the_card_failure_reported_is_the_one_that_tells_something() {
+    // The one candidate the agent serves is tried first here, and the 404s of
+    // the rest say nothing about it.
+    let serving = |answer: axum::response::Response| async move {
+        let answer = Arc::new(tokio::sync::Mutex::new(Some(answer)));
+        let app = Router::new().route(
+            "/a2a/.well-known/agent-card.json",
+            get(move || {
+                let answer = answer.clone();
+                async move { answer.lock().await.take().unwrap() }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        HttpBridge::new(upstream(format!("http://{addr}/a2a"), A2aAuth::None))
+            .fetch_agent_card()
+            .await
+            .unwrap_err()
+            .client_message()
+            .to_string()
+    };
+    assert!(serving(StatusCode::UNAUTHORIZED.into_response())
+        .await
+        .ends_with("HTTP 401"));
+    assert!(
+        serving(Json(json!({"description": "no name"})).into_response())
+            .await
+            .contains("malformed agent card")
+    );
+}
+
+#[tokio::test]
 async fn announces_the_pinned_wire_version_on_every_upstream_call() {
     // #911: the gateway sent no `A2A-Version` at all. The spec makes an agent
     // read an absent value as 0.3, so a 1.0-pinned agent rejected every call
@@ -520,6 +553,34 @@ async fn opening_a_stream_is_bounded_even_though_reading_it_is_not() {
     assert!(
         elapsed < Duration::from_millis(2_000),
         "opening took {elapsed:?}; it must be bounded by timeout_ms"
+    );
+}
+
+#[tokio::test]
+async fn a_json_answer_to_a_streaming_call_is_bounded_like_the_opening() {
+    // Headers at once, then a JSON body that never ends: not a stream either.
+    let app = Router::new().fallback(any(|| async {
+        let body =
+            futures::stream::iter([Ok::<_, std::io::Error>("{")]).chain(futures::stream::pending());
+        (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            axum::body::Body::from_stream(body),
+        )
+    }));
+    use futures::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let bridge = HttpBridge::new(A2aUpstream {
+        timeout: Duration::from_millis(400),
+        ..upstream(format!("http://{addr}/a2a"), A2aAuth::None)
+    });
+
+    let opened =
+        tokio::time::timeout(Duration::from_secs(5), bridge.send_stream(message_stream())).await;
+    assert!(
+        matches!(opened, Ok(Err(A2aError::Connect(_)))),
+        "the answer must be given up on after timeout_ms"
     );
 }
 

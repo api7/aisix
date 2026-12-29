@@ -876,6 +876,10 @@ async fn dispatch_stream(
         let mut events = events;
         loop {
             // `ends`: a caller reads no further than what this turn hands it.
+                    // An agent goes on with a task once it is authorized.
+                    if guard.call.facts.task_state == "auth-required" {
+                        guard.call.stream.reached_end = false;
+                    }
             let (mut arrived, mut broken, mut ends) = (None, None, true);
             let mut error_event = false;
             let open = match events.next().await {
@@ -907,6 +911,15 @@ async fn dispatch_stream(
                         // stamp TTFT, so the two figures answer the same
                         // question.
                         guard.call.stream.ttfb.get_or_insert_with(|| started.elapsed());
+                // The caller has the whole answer, so how the agent then
+                // closed the connection changes nothing.
+                Some(Err(err))
+                    if guard.call.stream.reached_end
+                        && guard.call.facts.task_state != "auth-required" =>
+                {
+                    tracing::debug!(agent = %agent_label, error = %err.diagnostic_message(), "A2A stream broke off after its last event");
+                    false
+                }
                     }
                     arrived = Some(value);
                     true
