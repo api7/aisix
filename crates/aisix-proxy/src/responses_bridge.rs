@@ -2516,7 +2516,8 @@ impl ResponsesSseEncoder {
     /// The Response object embedded in a lifecycle event. `output` and
     /// `usage` are filled only on a terminal event that reports the
     /// generation (`completed` / `incomplete`); a failed response carries
-    /// neither.
+    /// neither, nor the upstream's own fields: a guardrail trace quotes the
+    /// text an output guardrail may just have refused.
     fn response_object(
         &self,
         status: &str,
@@ -2524,6 +2525,7 @@ impl ResponsesSseEncoder {
         incomplete_reason: Option<&'static str>,
         error: Option<(&str, &str)>,
     ) -> Value {
+        let none = Map::new();
         response_resource(
             &self.reply,
             ResponseState {
@@ -2544,7 +2546,11 @@ impl ResponsesSseEncoder {
                 incomplete_reason,
                 error,
                 service_tier: self.service_tier.as_deref(),
-                provider_fields: &self.provider_fields,
+                provider_fields: if with_output_and_usage {
+                    &self.provider_fields
+                } else {
+                    &none
+                },
             },
         )
     }
@@ -5835,7 +5841,11 @@ mod tests {
     #[test]
     fn a_failure_is_followed_by_response_failed_carrying_the_error() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
-        let _ = enc.next_events(&content_chunk("partial"));
+        let mut chunk = content_chunk("partial");
+        chunk
+            .provider_fields
+            .insert("trace".into(), json!({"modelOutput": ["partial"]}));
+        let _ = enc.next_events(&chunk);
         let events = sse_events(&guardrail_failure_frames(
             &mut enc,
             true,
@@ -5862,6 +5872,7 @@ mod tests {
         // The output that was held back is not reported on a failure.
         assert_eq!(response["output"], json!([]));
         assert_eq!(response["usage"], Value::Null);
+        assert!(response.get("trace").is_none());
         assert!(enc.is_finished());
     }
 
