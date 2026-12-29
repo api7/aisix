@@ -196,10 +196,9 @@ impl Link {
     /// Open the connection again and use it from now on. Commands already
     /// running finish on the old one.
     async fn reopen(&self) -> RedisResult<()> {
-        let mut conn =
-            tokio::time::timeout(self.dial_budget, self.dialer.dial(self.timeout, false))
-                .await
-                .map_err(|_| connect_timed_out_error(self.dial_budget, self.timeout))??;
+        let mut conn = tokio::time::timeout(self.dial_budget, self.dialer.dial(self.timeout))
+            .await
+            .map_err(|_| connect_timed_out_error(self.dial_budget, self.timeout))??;
         match prove_with(&mut conn, proof_command(self.mode), self.timeout).await {
             Err(e)
                 if e.is_io_error() || classify_connect_failure(&e) == ConnectFailure::Refused =>
@@ -241,18 +240,15 @@ enum Dialer {
 }
 
 impl Dialer {
-    /// `retry` lets `single` ride out a failed attempt on the driver's own
-    /// schedule, which a caller has to bound. The other modes make one
-    /// attempt either way.
-    async fn dial(&self, timeout: Duration, retry: bool) -> RedisResult<LiveConn> {
+    /// One attempt. The driver's own retry schedule for `single` waits
+    /// minutes and reports only its last error.
+    async fn dial(&self, timeout: Duration) -> RedisResult<LiveConn> {
         Ok(match self {
             Dialer::Single(client) => {
-                let mut cfg = ConnectionManagerConfig::new()
+                let cfg = ConnectionManagerConfig::new()
                     .set_connection_timeout(timeout)
-                    .set_response_timeout(timeout);
-                if !retry {
-                    cfg = cfg.set_number_of_retries(0);
-                }
+                    .set_response_timeout(timeout)
+                    .set_number_of_retries(0);
                 LiveConn::Single(ConnectionManager::new_with_config(client.clone(), cfg).await?)
             }
             Dialer::Cluster(client) => LiveConn::Cluster(client.get_async_connection().await?),
@@ -1156,64 +1152,35 @@ enum Probe {
 /// Ask the data node directly whether it refuses the settings we would
 /// connect with, and return the refusal if it does.
 ///
-/// This exists because none of the three drivers will say so. Each hides
-/// it differently and all three land in the same place — the gateway
-/// concludes the backend is merely unreachable, binds its listeners and
-/// serves fail-open for the life of the process against configuration
-/// that is never going to start working, while the log blames the
-/// network:
+/// This exists for the two modes whose connect hides it, landing in the
+/// same place — the gateway concludes the backend is merely unreachable,
+/// binds its listeners and serves fail-open for the life of the process
+/// against configuration that is never going to start working, while the
+/// log blames the network:
 ///
-/// - `single` — the connection manager's retry ladder swallows every
-///   attempt's error but the last, and runs past the boot budget, so the
-///   caller only ever sees the budget expire. This catches a refused
-///   password and equally a `database` the server does not have, which
-///   the same ladder hides the same way.
 /// - `cluster` — a seed that refuses is dropped from the initial
 ///   connection map; an empty map is an `IoError`.
 /// - `sentinel` — a master that refuses fails discovery's `ROLE` check
 ///   and is skipped, so the group reads as not found.
 ///
-/// A plain connection has none of that machinery, so the server's own
-/// answer is what returns. It runs a command rather than only
-/// connecting, because connecting proves nothing: a `requirepass` server
-/// accepts the socket and refuses the *commands*, which is how a
-/// `password` that never reached the handshake could look like a healthy
-/// boot and then fail every operation.
+/// It is asked even with nothing configured, because a `requirepass`
+/// backend addressed with no credential is hidden the same way. `single`
+/// does not need it: its connect returns the server's own answer.
+///
+/// A plain connection has none of that machinery. It runs a command rather
+/// than only connecting, because connecting proves nothing: a
+/// `requirepass` server accepts the socket and refuses the *commands*.
 ///
 /// It reports ONLY a refusal. Every other outcome is discarded and the
 /// mode's own error stands, so this can never turn a slow or unreachable
-/// backend into a boot failure. `Ok(true)` means the data node answered
-/// us, which is what lets the caller skip proving the same thing a
-/// second time.
-///
-/// What it costs a boot differs by mode, and neither case lengthens one.
-/// `cluster` and `sentinel` call it only after their own connect has
-/// already failed, so it spends what is left of a budget that is already
-/// forfeit. `single` calls it BEFORE the connection manager, so against
-/// an unreachable endpoint the probe is what spends that mode's single
-/// budget and the manager never gets to attempt inside it — the boot
-/// then reports the same non-permanent connect timeout, on the same
-/// deadline, that it reported when the manager spent the budget itself,
-/// and the background re-attach follows as before.
+/// backend into a boot failure.
 async fn settings_refusal(
     cfg: &RedisConnConfig,
     tls: &Option<redis::TlsCertificates>,
     timeout: Duration,
 ) -> Result<bool, redis::RedisError> {
-    // Nothing configured that the server could reject, so there is
-    // nothing to ask. Not an optimisation: it is what keeps a plain
-    // deployment from paying for the question — one connection on a
-    // healthy boot, and against an unreachable backend a share of the
-    // budget, which would make an outage take longer to report than it
-    // does today.
-    if !probe_is_worth_asking(cfg) {
-        return Ok(false);
-    }
     let probed = match cfg.mode {
-        RedisMode::Single => match cfg.url.as_deref() {
-            Some(url) => probe(url, cfg, tls, timeout).await,
-            None => Probe::Silent,
-        },
+        RedisMode::Single => Probe::Silent,
         RedisMode::Cluster => {
             // All seeds at once, not one after another. One answer
             // settles the question for every node, since the settings are
@@ -1251,53 +1218,6 @@ async fn settings_refusal(
         Probe::Refused(e) => Err(e),
         Probe::Answered => Ok(true),
         Probe::Silent => Ok(false),
-    }
-}
-
-/// Whether the question is worth asking at all.
-///
-/// Two reasons it is. The obvious one is that something is configured
-/// that the server could reject. The other is `cluster` and `sentinel`,
-/// where it is worth asking even when NOTHING is configured: a
-/// `requirepass` backend addressed with no credential answers `NOAUTH`,
-/// and both drivers bury that behind a failure of their own — an empty
-/// initial connection map for cluster, a master that failed its `ROLE`
-/// check for sentinel — so the gateway would report a live server as
-/// unreachable. `single` needs no such exception: its connection opens,
-/// and [`prove`] on that connection gets the `NOAUTH` directly.
-///
-/// Asking costs nothing a boot can feel. The probe runs alongside the
-/// connect rather than before it, so it spends wall clock the connect
-/// was spending anyway, and against a black-holed backend both meet the
-/// same deadline.
-fn probe_is_worth_asking(cfg: &RedisConnConfig) -> bool {
-    cfg.mode != RedisMode::Single || settings_the_server_can_reject(cfg)
-}
-
-/// Whether anything is configured that the data node itself can reject —
-/// a credential, from the explicit fields or from inside its own URL, or
-/// a `database` it may not have.
-///
-/// The Sentinel-discovered master has no URL of its own, so in that mode
-/// the fields are the only source; the `sentinels` URLs carry the
-/// sentinels' credentials, which are a different thing. `database` is
-/// not counted for `cluster`, which never sends it.
-fn settings_the_server_can_reject(cfg: &RedisConnConfig) -> bool {
-    if cfg.username.is_some() || cfg.password.is_some() {
-        return true;
-    }
-    if cfg.mode != RedisMode::Cluster && cfg.database.is_some_and(|db| db != 0) {
-        return true;
-    }
-    let in_url = |url: &String| {
-        url.trim().into_connection_info().is_ok_and(|i| {
-            i.redis.username.is_some() || i.redis.password.is_some() || i.redis.db != 0
-        })
-    };
-    match cfg.mode {
-        RedisMode::Single => cfg.url.as_ref().is_some_and(in_url),
-        RedisMode::Cluster => cfg.nodes.iter().any(in_url),
-        RedisMode::Sentinel => false,
     }
 }
 
@@ -1496,46 +1416,35 @@ pub async fn connect(cfg: &RedisConnConfig) -> RedisResult<RedisConn> {
 /// [`connect_with`], bounded in aggregate by the subsystem's command
 /// budget (`redis.timeout_secs`) rather than only per attempt.
 ///
-/// `connect_with` sets the budget natively on the driver, which bounds
-/// each connection ATTEMPT — but not the call, because the single-node
-/// connection manager retries the initial connect on the driver's own
-/// schedule before it reports a failure. That schedule is not derived
-/// from anything the operator configured and it runs to minutes: a boot
-/// against a black-holed Redis measured **eight minutes** on `redis`
-/// 0.27 at `timeout_secs: 2`, with no log line and no error until the
-/// last attempt gave up. Boot awaits this connection before it binds a
-/// listener, so the gateway answered nothing at all for that whole
-/// stretch. The budget the operator set is what a boot may spend on it.
+/// `single` tries again within that budget, so a Redis that comes up a
+/// moment after the gateway is still used from the start, and a failure
+/// is reported with the reason the last attempt gave. The other modes
+/// spend the budget walking their endpoints.
 ///
-/// Reconnects after a successful start are NOT bounded here — they run
-/// inside the driver on that same schedule, behind the breaker and the
-/// per-command budget, so they cost a caller nothing.
+/// Boot awaits this connection before it binds a listener, so what it may
+/// spend is the budget the operator set.
 pub async fn connect_bounded(
     cfg: &RedisConnConfig,
     policy: &FailurePolicy,
 ) -> RedisResult<RedisConn> {
     let per_attempt = policy.0.timeout;
     let budget = discovery_budget(configured_endpoints(cfg), per_attempt);
-    // Started ALONGSIDE the connect, not before it. Sequentially the two
-    // would share one budget, and in `single` mode that budget covers
-    // exactly one connection — so a healthy endpoint with a slow
-    // handshake (TLS across a WAN) would have had to complete two of
-    // them inside the time allowed for one, and would have started
-    // degraded for it. Run together they share the wall clock instead:
-    // a healthy connect gets the whole budget, and a black-holed one
-    // still reports on the same deadline, because both time out on it.
-    let probe = probe_is_worth_asking(cfg).then(|| {
+    if cfg.mode == RedisMode::Single {
+        return connect_single_until(cfg, policy, budget).await;
+    }
+    // Started alongside the connect, not after it, so asking costs no
+    // extra wall clock.
+    let probe = {
         let (cfg, timeout) = (cfg.clone(), per_attempt);
         tokio::spawn(async move {
             let tls = load_tls(&cfg).ok().flatten();
             settings_refusal(&cfg, &tls, timeout).await
         })
-    });
+    };
     let outcome = match tokio::time::timeout(budget, connect_with(cfg, policy)).await {
         Ok(r) => r,
         Err(_) => Err(connect_timed_out_error(budget, per_attempt)),
     };
-    let Some(probe) = probe else { return outcome };
     let Err(e) = outcome else {
         probe.abort();
         return outcome;
@@ -1556,6 +1465,31 @@ pub async fn connect_bounded(
         Ok(Ok(Err(refusal))) => Err(refusal),
         _ => Err(e),
     }
+}
+
+/// Wait between two attempts of [`connect_single_until`].
+const SINGLE_RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// Try a `single` endpoint until it answers or `budget` is spent. What the
+/// server refused, or this process cannot use, is final at once.
+async fn connect_single_until(
+    cfg: &RedisConnConfig,
+    policy: &FailurePolicy,
+    budget: Duration,
+) -> RedisResult<RedisConn> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut last = None;
+    while let Ok(attempt) = tokio::time::timeout_at(deadline, connect_with(cfg, policy)).await {
+        match attempt {
+            Err(e) if classify_connect_failure(&e) == ConnectFailure::Unreachable => last = Some(e),
+            done => return done,
+        }
+        if tokio::time::Instant::now() + SINGLE_RETRY_WAIT >= deadline {
+            break;
+        }
+        tokio::time::sleep(SINGLE_RETRY_WAIT).await;
+    }
+    Err(last.unwrap_or_else(|| connect_timed_out_error(budget, budget)))
 }
 
 /// How many endpoints a connect may have to pay for before it lands.
@@ -1667,11 +1601,18 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
                     Ok(info)
                 })
                 .collect::<RedisResult<Vec<_>>>()?;
+            // `certs` alone means "verify", whatever the node URLs say.
+            let mode = match nodes.first().map(|n| &n.addr) {
+                Some(redis::ConnectionAddr::TcpTls { insecure: true, .. }) => {
+                    redis::cluster::TlsMode::Insecure
+                }
+                _ => redis::cluster::TlsMode::Secure,
+            };
             let mut builder = ClusterClient::builder(nodes)
                 .connection_timeout(timeout)
                 .response_timeout(timeout);
             if let Some(certs) = &tls {
-                builder = builder.certs(certs.clone());
+                builder = builder.tls(mode).certs(certs.clone());
             }
             Dialer::Cluster(builder.build()?)
         }
@@ -1713,15 +1654,27 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
         }
     };
     let dial_budget = discovery_budget(configured_endpoints(cfg), timeout);
-    // `single` retries on the driver's own schedule, which the boot retry
-    // loop is tuned around; `connect_bounded` bounds it.
-    let dial = dialer.dial(timeout, true);
-    let mut conn = match cfg.mode {
+    let dial = dialer.dial(timeout);
+    let dialed = match cfg.mode {
         RedisMode::Sentinel => tokio::time::timeout(dial_budget, dial)
             .await
-            .map_err(|_| connect_timed_out_error(dial_budget, timeout))??,
-        _ => dial.await?,
+            .map_err(|_| connect_timed_out_error(dial_budget, timeout))?,
+        _ => dial.await,
     };
+    // Past this point the configuration was accepted, so nothing the dial
+    // raises may read as a local error: a host name resolving to nothing
+    // comes back with the same kind as an unparsable URL.
+    let mut conn = dialed.map_err(|e| {
+        if is_boot_fatal(&e) {
+            redis::RedisError::from((
+                redis::ErrorKind::IoError,
+                "redis connect failed",
+                e.to_string(),
+            ))
+        } else {
+            e
+        }
+    })?;
     prove(&mut conn, cfg.mode, timeout).await?;
     tracing::info!(
         target: "aisix::redis",
@@ -1744,10 +1697,24 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
     Ok(RedisConn { link, guard })
 }
 
+/// Whether any address of the configured mode is a `rediss://` one.
+fn uses_tls(cfg: &RedisConnConfig) -> bool {
+    let tls = |url: &String| url.trim().starts_with("rediss://");
+    match cfg.mode {
+        RedisMode::Single => cfg.url.as_ref().is_some_and(tls),
+        RedisMode::Cluster => cfg.nodes.iter().any(tls),
+        RedisMode::Sentinel => cfg.sentinels.iter().any(tls),
+    }
+}
+
 /// Read the `redis.tls` PEM files into the shape redis-rs wants, or
 /// `None` when the operator configured no custom trust material (the
-/// built-in root set, plus `SSL_CERT_FILE`, then applies).
+/// built-in root set, plus `SSL_CERT_FILE`, then applies) or no address
+/// uses TLS, where handing the driver certificates would fail the connect.
 fn load_tls(cfg: &RedisConnConfig) -> RedisResult<Option<redis::TlsCertificates>> {
+    if !uses_tls(cfg) {
+        return Ok(None);
+    }
     let read = |path: &str, field: &str| -> RedisResult<Vec<u8>> {
         std::fs::read(path).map_err(|e| {
             redis::RedisError::from((
@@ -1791,15 +1758,7 @@ fn insecure_url(url: &str, cfg: &RedisConnConfig) -> String {
     if cfg.tls.verify || !url.starts_with("rediss://") || url.contains('#') {
         return url.to_string();
     }
-    // The fragment must follow a path segment: redis-rs parses the URL
-    // with the `url` crate, and `rediss://host:6379#insecure` leaves the
-    // fragment attached to an empty path, which it then reads as a
-    // database index.
-    if url.rsplit('/').next().is_some_and(|s| s.contains(':')) {
-        format!("{url}/#insecure")
-    } else {
-        format!("{url}#insecure")
-    }
+    format!("{url}#insecure")
 }
 
 /// Re-export so dependents don't need a direct `redis` dependency just to
@@ -1832,25 +1791,57 @@ mod tls_tests {
         );
     }
 
-    /// redis-rs reads the fragment only after a path separator; without
-    /// the trailing slash it parses `6379#insecure` as the database
-    /// index and the connection fails to open at all.
     #[test]
-    fn verify_false_appends_the_insecure_fragment_after_a_path_separator() {
-        let cfg = cfg_with("rediss://redis.internal:6379", false);
-        assert_eq!(
-            insecure_url("rediss://redis.internal:6379", &cfg),
-            "rediss://redis.internal:6379/#insecure"
-        );
+    fn verify_false_turns_verification_off_and_changes_nothing_else() {
+        for url in [
+            "rediss://redis.internal:6379",
+            "rediss://redis.internal:6379/2",
+            "rediss://redis.internal:6379?protocol=resp3",
+        ] {
+            let plain = url.into_connection_info().unwrap();
+            let info = insecure_url(url, &cfg_with(url, false))
+                .as_str()
+                .into_connection_info()
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert!(
+                matches!(
+                    &info.addr,
+                    redis::ConnectionAddr::TcpTls { host, port: 6379, insecure: true, .. }
+                        if host == "redis.internal"
+                ),
+                "{url}: {:?}",
+                info.addr
+            );
+            assert_eq!(info.redis.db, plain.redis.db, "{url}");
+            assert_eq!(info.redis.protocol, plain.redis.protocol, "{url}");
+        }
     }
 
-    #[test]
-    fn verify_false_keeps_an_existing_path() {
-        let cfg = cfg_with("rediss://redis.internal:6379/2", false);
-        assert_eq!(
-            insecure_url("rediss://redis.internal:6379/2", &cfg),
-            "rediss://redis.internal:6379/2#insecure"
-        );
+    /// The `tls` block is documented as ignored on plaintext, so its files
+    /// are not even read there.
+    #[tokio::test]
+    async fn a_tls_block_is_ignored_for_plaintext_addresses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        drop(listener);
+        for mode in [RedisMode::Single, RedisMode::Cluster, RedisMode::Sentinel] {
+            let cfg = RedisConnConfig {
+                mode,
+                url: Some(url.clone()),
+                nodes: vec![url.clone()],
+                sentinels: vec![url.clone()],
+                master_name: Some("m".into()),
+                tls: OutboundTlsConfig {
+                    ca_file: Some("/nonexistent/redis-ca.pem".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let Err(err) = connect(&cfg).await else {
+                panic!("nothing listens there")
+            };
+            assert!(!is_boot_fatal(&err), "{mode:?}: {err}");
+        }
     }
 
     /// A plaintext connection never negotiates TLS, and redis-rs rejects
@@ -2046,62 +2037,6 @@ mod boot_check_tests {
         assert_eq!(with_db(RedisMode::Sentinel), 7);
         assert_eq!(with_db(RedisMode::Cluster), 0);
     }
-
-    /// `cluster` and `sentinel` ask even when nothing is configured,
-    /// because their drivers bury a `NOAUTH` behind a failure of their
-    /// own — measured against a live `requirepass` topology, both
-    /// reported `Unreachable` without this, for a server that was
-    /// answering. `single` does not need the exception: its connection
-    /// opens and `prove` gets the `NOAUTH` on it directly.
-    #[test]
-    fn cluster_and_sentinel_ask_even_with_nothing_configured() {
-        let plain = |mode| RedisConnConfig {
-            url: Some("redis://127.0.0.1:6379".into()),
-            nodes: vec!["redis://127.0.0.1:6379".into()],
-            sentinels: vec!["redis://127.0.0.1:26379".into()],
-            master_name: Some("mymaster".into()),
-            ..cfg(mode)
-        };
-        assert!(probe_is_worth_asking(&plain(RedisMode::Cluster)));
-        assert!(probe_is_worth_asking(&plain(RedisMode::Sentinel)));
-        // …and single stays gated, which is what keeps a plain
-        // deployment from opening a connection it does not need.
-        assert!(!probe_is_worth_asking(&plain(RedisMode::Single)));
-        assert!(probe_is_worth_asking(&RedisConnConfig {
-            password: Some("pw".into()),
-            ..plain(RedisMode::Single)
-        }));
-    }
-
-    /// The gate that keeps a plain deployment from paying for a question
-    /// whose answer is already known — and the reason the black-holed
-    /// boot still reports on the same deadline it always did.
-    #[test]
-    fn nothing_rejectable_configured_means_no_probe() {
-        let plain = RedisConnConfig {
-            url: Some("redis://127.0.0.1:6379".into()),
-            ..cfg(RedisMode::Single)
-        };
-        assert!(!settings_the_server_can_reject(&plain));
-        assert!(settings_the_server_can_reject(&RedisConnConfig {
-            password: Some("pw".into()),
-            ..plain.clone()
-        }));
-        assert!(settings_the_server_can_reject(&RedisConnConfig {
-            database: Some(3),
-            ..plain.clone()
-        }));
-        assert!(settings_the_server_can_reject(&RedisConnConfig {
-            url: Some("redis://:pw@127.0.0.1:6379".into()),
-            ..plain.clone()
-        }));
-        // DB 0 is the default the URL already means, so it is not a
-        // setting the operator asked for.
-        assert!(!settings_the_server_can_reject(&RedisConnConfig {
-            database: Some(0),
-            ..plain
-        }));
-    }
 }
 
 #[cfg(test)]
@@ -2117,6 +2052,24 @@ mod tests {
         };
         // Any error is fine — the point is it returns Err, not panics.
         assert!(connect(&cfg).await.is_err());
+    }
+
+    /// The reason is what tells an operator whether to look at the port,
+    /// the certificate or the network.
+    #[tokio::test]
+    async fn a_failed_start_reports_why_and_not_that_time_ran_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let cfg = RedisConnConfig {
+            url: Some(url),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let Err(err) = connect_bounded(&cfg, &FailurePolicy::new(&cfg)).await else {
+            panic!("nothing listens there")
+        };
+        assert!(err.is_connection_refusal(), "{err}");
     }
 }
 
