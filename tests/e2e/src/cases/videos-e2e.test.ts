@@ -116,6 +116,14 @@ describe("videos e2e: unified submit/poll/content surface", () => {
             request_id: "req-poll-02",
           },
         },
+        // How wan2.5 and earlier report the duration.
+        {
+          nonStreamBody: {
+            output: { task_id: "task-happy-01", task_status: "SUCCEEDED" },
+            usage: { video_count: 1, video_duration: 5, video_ratio: "1280*720" },
+            request_id: "req-poll-03",
+          },
+        },
       ],
     });
     upstreams.push(happyUpstream);
@@ -273,6 +281,7 @@ describe("videos e2e: unified submit/poll/content surface", () => {
     expect(content.headers.get("location")).toBe(
       "https://cdn.example.com/videos/task-happy-01.mp4",
     );
+    expect(await (await getVideo(id)).json()).toMatchObject({ status: "completed", seconds: "5" });
   });
 
   test("model rpm=1: second submit is a gateway 429; polling stays exempt", async (ctx) => {

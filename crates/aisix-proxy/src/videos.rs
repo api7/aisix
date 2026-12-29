@@ -300,9 +300,11 @@ struct PollView {
     /// Generated duration in seconds, when the provider reports it.
     seconds: Option<String>,
     /// Real completion percentage (0–100), when the provider reports a
-    /// granular value (Sora). `None` for providers that expose no progress —
-    /// those fall back to the binary 0/100 derived from `status`.
+    /// granular value (Sora, Runway). `None` for providers that expose no
+    /// progress — those fall back to the binary 0/100 derived from `status`.
     progress: Option<u32>,
+    /// `WIDTHxHEIGHT`, when the provider reports it.
+    size: Option<String>,
     /// Failure detail, populated only when `status == "failed"`.
     error_code: Option<String>,
     error_message: Option<String>,
@@ -766,6 +768,8 @@ impl VideoProvider {
                         u.get("output_video_duration")
                             .and_then(|d| d.as_u64())
                             .or_else(|| u.get("duration").and_then(|d| d.as_u64()))
+                            // wan2.5 and earlier.
+                            .or_else(|| u.get("video_duration").and_then(|d| d.as_u64()))
                     })
                     .map(|d| d.to_string());
                 Ok(PollView {
@@ -773,6 +777,7 @@ impl VideoProvider {
                     video_url: nonempty_str(output.get("video_url")).map(str::to_string),
                     seconds,
                     progress: None,
+                    size: None,
                     error_code: nonempty_str(output.get("code")).map(str::to_string),
                     error_message: nonempty_str(output.get("message")).map(str::to_string),
                 })
@@ -797,6 +802,7 @@ impl VideoProvider {
                     video_url,
                     seconds: None,
                     progress: None,
+                    size: None,
                     error_code: None,
                     error_message: None,
                 })
@@ -821,6 +827,7 @@ impl VideoProvider {
                         .map(str::to_string),
                     seconds,
                     progress: None,
+                    size: None,
                     error_code: v
                         .get("error")
                         .and_then(|e| nonempty_str(e.get("code")))
@@ -855,18 +862,23 @@ impl VideoProvider {
                     status,
                     video_url,
                     seconds: None,
-                    progress: None,
+                    // 0 to 1, reported while the task runs.
+                    progress: v
+                        .get("progress")
+                        .and_then(|p| p.as_f64())
+                        .map(|p| (p * 100.0).round().clamp(0.0, 100.0) as u32),
+                    size: None,
                     error_code: nonempty_str(v.get("failureCode")).map(str::to_string),
                     error_message: nonempty_str(v.get("failure")).map(str::to_string),
                 })
             }
             Self::Openai => {
-                // `Video { status, progress, seconds, error {code, message} }`
+                // `Video { status, progress, seconds, size, error {code, message} }`
                 // per the SDK (`openai-python` `types/video.py`). The job
                 // object carries NO downloadable URL — the finished bytes come
                 // from the separate `…/content` endpoint (Proxy delivery), so
                 // `video_url` stays None. `progress` is a real 0–100 percentage
-                // and is passed through (the other providers report only a
+                // and is passed through (a provider that reports none gets a
                 // binary 0/100 derived from status). `seconds` is a string on
                 // the wire.
                 let status = map_openai_status(
@@ -883,6 +895,7 @@ impl VideoProvider {
                     video_url: None,
                     seconds: nonempty_str(v.get("seconds")).map(str::to_string),
                     progress,
+                    size: nonempty_str(v.get("size")).map(str::to_string),
                     error_code: v
                         .get("error")
                         .and_then(|e| nonempty_str(e.get("code")))
@@ -911,21 +924,30 @@ impl VideoProvider {
     /// content-proxy URL (the same guard `poll_task` applies before the poll
     /// URL) so an attacker-suppliable decoded id can never smuggle path
     /// segments into the upstream request.
+    ///
+    /// `variant` is which rendition the caller asks for, OpenAI's `video`,
+    /// `thumbnail` or `spritesheet`; the upstream judges the value.
     fn content_delivery(
         self,
         base: &str,
         task_id: &str,
         poll: &PollView,
+        variant: Option<&str>,
     ) -> Result<ContentDelivery, ProxyError> {
         match self {
             Self::Openai => {
                 crate::jobs::require_safe_upstream_id(task_id)?;
-                Ok(ContentDelivery::Proxy {
-                    url: crate::dispatch::build_openai_url(
-                        base,
-                        &format!("{OPENAI_VIDEOS_PATH}/{task_id}/content"),
-                    ),
-                })
+                let mut url = crate::dispatch::build_openai_url(
+                    base,
+                    &format!("{OPENAI_VIDEOS_PATH}/{task_id}/content"),
+                );
+                if let Some(variant) = variant {
+                    let query = url::form_urlencoded::Serializer::new(String::new())
+                        .append_pair("variant", variant)
+                        .finish();
+                    url = format!("{url}?{query}");
+                }
+                Ok(ContentDelivery::Proxy { url })
             }
             _ => {
                 let video_url = poll.video_url.as_deref().ok_or_else(|| {
@@ -955,15 +977,60 @@ fn nonempty_str(v: Option<&serde_json::Value>) -> Option<&str> {
 }
 
 /// The envelope of a non-2xx: OpenAI's, or the top-level `{code, message}`
-/// DashScope answers with instead. Any other shape's text is the shared
-/// reader's, and carries no code.
+/// DashScope answers with instead, or Runway's `{error, issues, reason}`, whose
+/// `error` alone does not say which field is wrong. Any other shape's text is
+/// the shared reader's, and carries no code.
 fn video_error_view(body: &[u8]) -> Option<aisix_gateway::UpstreamErrorView> {
     if let Some(view) = aisix_provider_openai::parse_openai_error_envelope(body) {
         return Some(view);
     }
     let top: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if let Some(view) = runway_error_view(&top) {
+        return Some(view);
+    }
     Some(aisix_gateway::UpstreamErrorView {
         code: Some(nonempty_str(top.get("code"))?.to_string()),
+        ..Default::default()
+    })
+}
+
+/// <https://docs.dev.runwayml.com/errors/troubleshooting/>: each issue is
+/// `{path: [..], message}`.
+fn runway_error_view(top: &serde_json::Value) -> Option<aisix_gateway::UpstreamErrorView> {
+    let error = nonempty_str(top.get("error"))?;
+    let issues: Vec<String> = top
+        .get("issues")
+        .and_then(|i| i.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|issue| {
+            let message = nonempty_str(issue.get("message"))?;
+            let path: Vec<String> = issue
+                .get("path")
+                .and_then(|p| p.as_array())
+                .into_iter()
+                .flatten()
+                .map(|seg| seg.as_str().map_or_else(|| seg.to_string(), str::to_string))
+                .collect();
+            Some(if path.is_empty() {
+                message.to_string()
+            } else {
+                format!("{}: {message}", path.join("."))
+            })
+        })
+        .collect();
+    let reason = nonempty_str(top.get("reason"));
+    if issues.is_empty() && reason.is_none() {
+        return None;
+    }
+    let message = if issues.is_empty() {
+        error.to_string()
+    } else {
+        format!("{error}: {}", issues.join("; "))
+    };
+    Some(aisix_gateway::UpstreamErrorView {
+        message: Some(message),
+        code: reason.map(str::to_string),
         ..Default::default()
     })
 }
@@ -1430,45 +1497,68 @@ async fn proxy_content(
     }
 
     // Relay the upstream content headers before consuming the response into a
-    // byte stream. reqwest strips `Content-Length` when it transparently
-    // decompresses, so it is relayed only when the upstream sent it (video
-    // bytes are not compressed, so it is normally present and accurate).
-    // If a mid-stream read timeout truncates the body, the relayed
-    // Content-Length exceeds the bytes delivered; the connection closes and
-    // the client observes a short read (an incomplete download), which is the
-    // intended signal that the transfer failed rather than a silent partial.
-    let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
-    let content_length = resp.headers().get(header::CONTENT_LENGTH).cloned();
+    // byte stream. A `206` answers a `Range` the ProviderKey forwards, and
+    // says nothing without its range. reqwest strips `Content-Length` when it
+    // transparently decompresses, so it is relayed only when the upstream
+    // sent it.
+    let mut relayed = axum::http::HeaderMap::new();
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::ETAG,
+        header::LAST_MODIFIED,
+    ] {
+        if let Some(value) = resp.headers().get(&name) {
+            relayed.insert(name, value.clone());
+        }
+    }
+    let content_type = relayed
+        .entry(header::CONTENT_TYPE)
+        .or_insert(axum::http::HeaderValue::from_static("video/mp4"));
+    // A thumbnail or spritesheet is no `video.mp4`.
+    let is_image = content_type.as_bytes().starts_with(b"image/");
+    if !is_image {
+        relayed.insert(
+            header::CONTENT_DISPOSITION,
+            axum::http::HeaderValue::from_static("attachment; filename=\"video.mp4\""),
+        );
+    }
+    let expected_len = relayed
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
 
-    // `in_request_span` so each `poll_next` re-enters the handler's request
-    // span: without it the per-chunk read-timeout warnings lose their
-    // request-id correlation, unlike every other streaming path in the crate
-    // (chat / messages / responses / responses_bridge all wrap the same way).
-    let chunks = crate::stream_timeout::with_read_timeout_bytes(
+    let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
+    let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
         aisix_gateway::upstream_body_stream(resp),
         stream_budget,
+        stalled.clone(),
     );
     let stream_hold = reservation.into_stream_hold();
-    let wrapped = crate::request_id::in_request_span(async_stream::stream! {
+    let chunks = async_stream::stream! {
         let _hold = stream_hold;
         futures::pin_mut!(chunks);
         while let Some(chunk) = chunks.next().await {
             yield chunk;
         }
-    });
-    let mut response = Response::new(axum::body::Body::from_stream(wrapped));
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        content_type.unwrap_or_else(|| axum::http::HeaderValue::from_static("video/mp4")),
-    );
-    if let Some(cl) = content_length {
-        headers.insert(header::CONTENT_LENGTH, cl);
-    }
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        axum::http::HeaderValue::from_static("attachment; filename=\"video.mp4\""),
-    );
+    };
+    // A stall breaks the body: a short video must not pass for a complete one.
+    let model = target.display_name().to_string();
+    let body =
+        crate::audio::relay_bytes(chunks, stalled, expected_len, true, None, move |outcome| {
+            if let Some(failure) = outcome.failure {
+                tracing::warn!(
+                    model = %model,
+                    error = %failure.error_message,
+                    "video download ended early",
+                );
+            }
+        });
+    let mut response = Response::new(axum::body::Body::from_stream(body));
+    *response.status_mut() = status;
+    *response.headers_mut() = relayed;
     Ok(response)
 }
 
@@ -1489,14 +1579,14 @@ fn video_object_from_poll(video_id: &str, model: &str, poll: &PollView) -> Video
         object: "video",
         model: model.to_string(),
         status: poll.status,
-        // Pass through a provider-reported granular percentage (Sora);
+        // Pass through a provider-reported granular percentage;
         // otherwise fall back to the binary 0/100 derived from status.
         progress: poll
             .progress
             .unwrap_or(if poll.status == "completed" { 100 } else { 0 }),
         created_at: 0,
         seconds: poll.seconds.clone(),
-        size: None,
+        size: poll.size.clone(),
         error,
     }
 }
@@ -1713,18 +1803,17 @@ pub async fn create_video(
     {
         Ok(success) => {
             let status = success.response.status().as_u16();
-            // Label by the RESOLVED entry's display_name, not the requested
-            // alias: a wildcard Model (`wan/*`) accepts unbounded alias
-            // strings, and raw caller input in the `model` label is the
-            // #451 cardinality failure. Exact-match requests are unchanged
-            // (alias == display_name); wildcard traffic aggregates under
-            // the pattern itself.
-            let model_label = snapshot
-                .models
-                .get_by_id(&success.model_id)
-                .map(|e| e.value.display_name.clone())
-                .unwrap_or_else(|| crate::usage_attr::UNRESOLVED_MODEL_LABEL.to_string());
-            telemetry.finish_routed(status, &success.provider, &model_label, None, &routing);
+            // The same label a failed submit gets: a wildcard Model accepts
+            // unbounded alias strings, and raw caller input in the `model`
+            // label is the #451 cardinality failure.
+            let model_label = crate::usage_attr::metric_model_label(&snapshot, &model_name);
+            telemetry.finish_routed(
+                status,
+                &success.provider,
+                model_label.as_ref(),
+                None,
+                &routing,
+            );
             // One zero-token event per attempt that failed first (#655).
             // The route's own 501 is the terminal event below.
             let superseded = crate::usage_attr::split_route_refusal(&routing);
@@ -2100,7 +2189,7 @@ async fn dispatch_create(
 /// name the CALLER addressed at submit time. That last one is NOT the row's
 /// `display_name`: a wildcard row serves many caller-minted names, and the
 /// client-facing `model` echoes the one the caller used. Telemetry labels
-/// keep using `display_name` — see `usage_attr`.
+/// use [`followup_label`].
 fn resolve_get_target(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
@@ -2136,8 +2225,22 @@ fn resolve_get_target(
         Err(ProxyError::ModelForbidden(_)) => Err(not_found()),
         Err(err) => Err(GetTargetFailure {
             err,
-            model: Some(display_name),
+            model: Some(followup_label(snapshot, &alias, &display_name).to_string()),
         }),
+    }
+}
+
+/// The model a follow-up's telemetry names: the Model Group the task was
+/// submitted through, as its submit was labelled, else the row that holds it.
+fn followup_label<'a>(
+    snapshot: &aisix_core::AisixSnapshot,
+    alias: &'a str,
+    display_name: &'a str,
+) -> &'a str {
+    if group_routes_to(snapshot, alias, display_name) {
+        alias
+    } else {
+        display_name
     }
 }
 
@@ -2214,7 +2317,8 @@ pub async fn get_video(
     }
     .await;
 
-    let (provider, model_label) = (&target.provider_label, target.display_name());
+    let provider = &target.provider_label;
+    let model_label = followup_label(&snapshot, &requested_alias, target.display_name());
     match result {
         Ok(resp) => {
             telemetry.finish(resp.status().as_u16(), provider, model_label, None);
@@ -2233,6 +2337,7 @@ pub async fn video_content(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
     AisixPath(video_id): AisixPath<String>,
 ) -> Response {
     let mut telemetry = Telemetry {
@@ -2253,7 +2358,7 @@ pub async fn video_content(
     // One snapshot for the whole request (#941) — see `embeddings`.
     let snapshot = state.load_dispatch_snapshot();
 
-    let (target, task_id, _) =
+    let (target, task_id, requested_alias) =
         match resolve_get_target(&state, &snapshot, &auth, &video_id, &client) {
             Ok(resolved) => resolved,
             Err(failure) => {
@@ -2277,10 +2382,12 @@ pub async fn video_content(
             //              streams the bytes back with constant memory
             //              (OpenAI Sora; later Google-direct / Vertex Veo).
             "completed" => {
-                match target
-                    .provider
-                    .content_delivery(&target.base_url, &task_id, &poll)?
-                {
+                match target.provider.content_delivery(
+                    &target.base_url,
+                    &task_id,
+                    &poll,
+                    params.get("variant").map(String::as_str),
+                )? {
                     ContentDelivery::Redirect(video_url) => {
                         // The redirect target is provider-supplied: require a
                         // well-formed absolute http(s) URL so a malformed or
@@ -2336,7 +2443,8 @@ pub async fn video_content(
     }
     .await;
 
-    let (provider, model_label) = (&target.provider_label, target.display_name());
+    let provider = &target.provider_label;
+    let model_label = followup_label(&snapshot, &requested_alias, target.display_name());
     match result {
         Ok((resp, relays_body)) => {
             telemetry.duration_spans_body = relays_body;
@@ -4113,6 +4221,7 @@ mod tests {
             video_url: Some("https://cdn.example.com/out.mp4".into()),
             seconds: None,
             progress: None,
+            size: None,
             error_code: None,
             error_message: None,
         };
@@ -4123,7 +4232,7 @@ mod tests {
             VideoProvider::Runway,
         ] {
             match p
-                .content_delivery("https://host", "task-1", &poll_with_url)
+                .content_delivery("https://host", "task-1", &poll_with_url, None)
                 .unwrap()
             {
                 ContentDelivery::Redirect(u) => {
@@ -4139,12 +4248,13 @@ mod tests {
             status: "completed",
             video_url: None,
             seconds: None,
+            size: None,
             progress: Some(100),
             error_code: None,
             error_message: None,
         };
         match VideoProvider::Openai
-            .content_delivery("https://api.openai.com/v1", "vid_123", &poll_no_url)
+            .content_delivery("https://api.openai.com/v1", "vid_123", &poll_no_url, None)
             .unwrap()
         {
             ContentDelivery::Proxy { url } => {
@@ -4156,7 +4266,7 @@ mod tests {
         // A task id that would smuggle path segments is rejected before the
         // URL is built.
         assert!(VideoProvider::Openai
-            .content_delivery("https://api.openai.com/v1", "../secret", &poll_no_url)
+            .content_delivery("https://api.openai.com/v1", "../secret", &poll_no_url, None)
             .is_err());
     }
 
