@@ -586,7 +586,7 @@ pub(crate) async fn serve(
                 Some(c) => (
                     Some(u64::from(c.prompt_tokens)),
                     Some(u64::from(c.completion_tokens)),
-                    Some(u64::from(c.prompt_tokens) + u64::from(c.completion_tokens)),
+                    Some(c.total_tokens),
                 ),
                 None => (None, None, None),
             };
@@ -608,19 +608,39 @@ pub(crate) async fn serve(
             // key's successes landed on the real one.
             let attributed = crate::attribution::current().unwrap_or_default();
             let last_target = crate::request_metrics::LastTarget::new(&snapshot, &attributed);
+            let upstream = last_target.upstream(
+                metric_model.as_ref(),
+                req.is_streaming(),
+                routing.fallback_count() > 0,
+            );
+            let caller = crate::request_metrics::Caller::new(&auth);
             crate::request_metrics::record(
                 state,
                 path,
-                crate::request_metrics::Caller::new(&auth),
-                last_target.upstream(
-                    metric_model.as_ref(),
-                    req.is_streaming(),
-                    routing.fallback_count() > 0,
-                ),
+                caller,
+                upstream,
                 status,
                 crate::attempt::error_source(&err),
                 elapsed,
             );
+            // The upstream billed the answer the output guardrail refused.
+            if let Some(c) = charge.as_ref() {
+                crate::request_metrics::record_usage(
+                    state,
+                    path,
+                    caller,
+                    upstream,
+                    crate::request_metrics::Tokens {
+                        input: c.prompt_tokens,
+                        output: c.completion_tokens,
+                        total: c.total_tokens.min(u64::from(u32::MAX)) as u32,
+                        cached: c.cached_prompt_tokens,
+                        cache_read: c.cache_read_tokens,
+                        cache_creation: c.cache_creation_tokens,
+                        client_type: client.client_type(),
+                    },
+                );
+            }
             emit_access_log(
                 method,
                 path,
@@ -636,12 +656,15 @@ pub(crate) async fn serve(
                 None,
                 &routing,
                 Some(&err),
-                // This branch holds a `ProxyError` and never sees the cache
-                // gate, so it has no verdict of its own — `emit_access_log`
-                // falls back to the request's attribution cell, which is
-                // how a stored body the output guardrail refused still says
-                // the cache is what answered it.
-                None,
+                // An answered-then-blocked request carries the gate's
+                // verdict. For the rest `emit_access_log` falls back to the
+                // request's attribution cell, which is how a stored body the
+                // output guardrail refused still says the cache is what
+                // answered it.
+                charge.as_ref().map(|c| aisix_obs::CacheAccessLog {
+                    status: c.cache_status.as_str(),
+                    hit_layer: None,
+                }),
             );
             // `resolved_model_id` is populated by `dispatch` once
             // `req.model` resolves against the snapshot: a direct model's
@@ -816,6 +839,15 @@ pub(crate) async fn serve(
                             // bypass, so a request that failed open and then
                             // errored used to report an empty reason.
                             bypass_reason: crate::usage_attr::bypass_reason(&audit),
+                            // A stored answer the output guardrail refused.
+                            cache_status: attributed
+                                .cache_hit_layer
+                                .map(|_| CacheStatus::Hit.as_str().to_string())
+                                .unwrap_or_default(),
+                            cache_hit_layer: attributed
+                                .cache_hit_layer
+                                .unwrap_or_default()
+                                .to_string(),
                             ..UsageExtras::default()
                         },
                         guardrail_blocked,
@@ -1675,6 +1707,8 @@ struct UpstreamCharge {
     provider_key_id: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    /// The cache-inclusive total a served answer reports.
+    total_tokens: u64,
     /// True when the counters above were filled by the local estimator
     /// (AISIX-Cloud#1074) — the billed-then-blocked upstream response
     /// carried no usage block.
@@ -3084,6 +3118,17 @@ async fn dispatch(
                 // (AISIX-Cloud#1571).
                 let entry_model = &virtual_entry.value;
                 crate::attribution::note_cache_hit_entry(entry_model, hit_layer.as_str());
+                // Counted here too, so a blocked hit is counted as one.
+                state.metrics.record_cache_event(
+                    matched_policy
+                        .as_ref()
+                        .map(|e| e.value.name.as_str())
+                        .unwrap_or_default(),
+                    match hit_layer {
+                        CacheHitLayer::Exact => "hit_exact",
+                        CacheHitLayer::Semantic => "hit_semantic",
+                    },
+                );
                 reservation
                     .commit_tokens(aisix_ratelimit::TokenCharge::NONE)
                     .await;
@@ -3249,16 +3294,6 @@ async fn dispatch(
                     completion.min(u64::from(u32::MAX)) as u32,
                     cache_creation_tokens,
                     cache_read_tokens,
-                );
-                state.metrics.record_cache_event(
-                    matched_policy
-                        .as_ref()
-                        .map(|e| e.value.name.as_str())
-                        .unwrap_or_default(),
-                    match hit_layer {
-                        CacheHitLayer::Exact => "hit_exact",
-                        CacheHitLayer::Semantic => "hit_semantic",
-                    },
                 );
                 // AISIX-Cloud#1074: a hit replaying a body whose original
                 // upstream never reported usage answers the client with the
@@ -3784,6 +3819,7 @@ async fn dispatch(
                 provider_key_id: provider_key_id.clone(),
                 prompt_tokens: prompt_tokens_u32,
                 completion_tokens: completion_tokens_u32,
+                total_tokens: total,
                 usage_estimated,
                 estimated_counts,
                 cached_prompt_tokens,
@@ -3873,7 +3909,7 @@ async fn dispatch(
     // not the cache backend's global fallback. Backends without
     // per-entry support (defined via `Cache::put_with_ttl`'s default
     // impl) silently fall back to `put`.
-    if let (Some(ttl), Some(cache), Some(key), false, false) = (
+    if let (Some(ttl), Some(cache), Some(key), false, false, false) = (
         matched_policy_ttl,
         policy_cache.as_ref(),
         cache_key.as_ref(),
@@ -3881,6 +3917,11 @@ async fn dispatch(
         cc.no_store || crate::attribution::headroom_compression_failed(),
         // Generated images run to megabytes each.
         upstream.messages().any(|m| m.extra.contains_key("images")),
+        // OpenRouter reports a generation that broke off as a `200` whose
+        // choice finished with `error`; what it holds is not the answer.
+        std::iter::once(&upstream.finish_reason)
+            .chain(upstream.more_choices.iter().map(|c| &c.finish_reason))
+            .any(|r| matches!(r, aisix_gateway::FinishReason::Other(name) if name == "error")),
     ) {
         let exact_accepts = cache.accepts_entry(key, &upstream);
         let sem_accepts = semantic_gate.as_ref().is_none_or(|sem| {
@@ -5186,6 +5227,12 @@ fn record_success(
     // on_complete and are recorded there. All-zero is a no-op, which is what
     // the streaming branch reaching here produces.
     // #1002: `s.total_tokens` is the cache-inclusive canonical total.
+    // A response-cache hit reached no upstream, so it read and wrote none of
+    // its prompt cache.
+    let prompt_cache = |tokens: u32| match s.cache_hit_layer {
+        Some(_) => 0,
+        None => tokens,
+    };
     crate::request_metrics::record_usage(
         state,
         endpoint,
@@ -5202,9 +5249,9 @@ fn record_success(
             input: s.prompt_tokens.unwrap_or(0).min(u64::from(u32::MAX)) as u32,
             output: s.completion_tokens.unwrap_or(0).min(u64::from(u32::MAX)) as u32,
             total: s.total_tokens.unwrap_or(0).min(u64::from(u32::MAX)) as u32,
-            cached: s.cached_prompt_tokens,
-            cache_read: s.cache_read_tokens,
-            cache_creation: s.cache_creation_tokens,
+            cached: prompt_cache(s.cached_prompt_tokens),
+            cache_read: prompt_cache(s.cache_read_tokens),
+            cache_creation: prompt_cache(s.cache_creation_tokens),
             client_type,
         },
     );
