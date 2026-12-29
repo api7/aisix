@@ -42,6 +42,13 @@ const CALLERS = {
 } as const;
 type Caller = keyof typeof CALLERS;
 
+const UTF8_MODEL = "账号一模型";
+/** Models the caller's address may not use, and keys that may use one more
+ * besides them and none. */
+const IP_RESTRICTED = Array.from({ length: 12 }, (_, i) => `owner-ip-${i}`);
+const IP_KEY = "sk-owner-ip";
+const IP_REFUSED_KEY = "sk-owner-ip-refused";
+
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 interface StoredBatch {
@@ -278,6 +285,38 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
         provider_key_id: pk.id,
       });
     }
+    // Every answer and request through this Model is screened for a long
+    // unbroken string, which the gateway's own ids and tokens are.
+    const screened = await seed.createModel({
+      display_name: "owner-screened",
+      provider: "openai",
+      model_name: "gpt-4o",
+      provider_key_id: pk.id,
+    });
+    for (const hook_point of ["input", "output"]) {
+      const rule = await seed.createGuardrail(
+        {
+          name: `long-string-${hook_point}`,
+          enabled: true,
+          hook_point,
+          kind: "keyword",
+          patterns: [{ kind: "regex", value: "[A-Za-z0-9_-]{64,}" }],
+        },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(rule.id, screened.id);
+    }
+    for (const name of [UTF8_MODEL, "owner-ip-open", ...IP_RESTRICTED]) {
+      await seed.createModel({
+        display_name: name,
+        provider: "openai",
+        model_name: "gpt-4o",
+        provider_key_id: pk.id,
+        ...(IP_RESTRICTED.includes(name) ? { allowed_cidrs: ["203.0.113.0/24"] } : {}),
+      });
+    }
+    await seed.createApiKey({ key_hash: sha256(IP_KEY), allowed_models: [...IP_RESTRICTED, "owner-ip-open"] });
+    await seed.createApiKey({ key_hash: sha256(IP_REFUSED_KEY), allowed_models: IP_RESTRICTED });
     videoModelId = (await seed.createModel({
       display_name: "owner-video",
       provider: "openai",
@@ -587,6 +626,51 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
 
     // Another key's id is not a cursor.
     expect((await call("e", "GET", `/v1/batches?model=owner-m&after=${encodeURIComponent(teamA.id)}`)).status).toBe(404);
+  });
+
+  test("the gateway's own ids and owner token are not screened as anyone's text", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const file = await upload("c", "owner-screened");
+    const batch = await createBatch("c", file, { note: "kept" });
+    expect((await call("c", "GET", `/v1/batches/${batch.id}`)).status).toBe(200);
+    expect((await call("c", "POST", `/v1/batches/${batch.id}/cancel`)).status).toBe(200);
+    const listed = await call("c", "GET", "/v1/batches?model=owner-screened");
+    expect(listed.status).toBe(200);
+    const page = (await listed.json()) as { data: { id: string }[] };
+    expect(page.data.map((b) => b.id)).toContain(batch.id);
+    expect((await call("c", "POST", "/v1/fine_tuning/jobs", { training_file: file, model: "gpt-4o" })).status).toBe(200);
+
+    // The caller's own text is.
+    const refused = await call("c", "POST", "/v1/batches", {
+      input_file_id: file,
+      endpoint: "/v1/chat/completions",
+      metadata: { note: "n".repeat(64) },
+    });
+    expect(refused.status).toBe(422);
+  });
+
+  test("an upload goes to the model its header names, or to one its address may use", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const send = async (key: string, model?: string) => {
+      const form = new FormData();
+      form.set("purpose", "batch");
+      form.set("file", new Blob(['{"custom_id":"r1"}\n']), "input.jsonl");
+      const res = await fetch(`${app!.proxyUrl}/v1/files`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${key}`,
+          // As curl sends it: the name's UTF-8 bytes.
+          ...(model ? { "x-aisix-model": Buffer.from(model, "utf8").toString("latin1") } : {}),
+        },
+        body: form,
+      });
+      await res.arrayBuffer();
+      return res.status;
+    };
+    expect(await send(CALLERS.a.plaintext, UTF8_MODEL)).toBe(200);
+    expect(await send(CALLERS.a.plaintext, "账号二模型")).toBe(404);
+    expect(await send(IP_KEY)).toBe(200);
+    expect(await send(IP_REFUSED_KEY)).toBe(403);
   });
 
   test("an object keeps one id across create, retrieve and list", async (ctx) => {

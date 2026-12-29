@@ -153,6 +153,46 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     );
   });
 
+  // The caller's `api-version` wins over the key's on every route; the v1
+  // route takes none. Nothing else of its query goes up.
+  test.each(versions)("the caller's api-version on every files, batches and fine-tuning call (%s)", async (version) => {
+    if (!etcdReachable || !app || !jobs) return;
+    const file = signedJobId("file-1", `az-jobs-${version}`, callerId);
+    const job = signedJobId("job-1", `az-jobs-${version}`, callerId);
+    const upload = new FormData();
+    upload.set("model", `az-jobs-${version}`);
+    upload.set("purpose", "batch");
+    upload.set("file", new Blob(["{}\n"]), "in.jsonl");
+    const json = (body: unknown): RequestInit => ({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const calls: [string, string, RequestInit][] = [
+      ["/files", "/files", { method: "POST", body: upload }],
+      [`/files/${file}`, "/files/file-1", {}],
+      [`/files/${file}`, "/files/file-1", { method: "DELETE" }],
+      [`/files/${file}/content`, "/files/file-1/content", {}],
+      ["/batches", "/batches", json({ input_file_id: file, endpoint: "/v1/chat/completions", completion_window: "24h" })],
+      [`/batches/${job}`, "/batches/job-1", {}],
+      [`/batches/${job}/cancel`, "/batches/job-1/cancel", { method: "POST" }],
+      ["/fine_tuning/jobs", "/fine_tuning/jobs", json({ training_file: file, model: "gpt-4o" })],
+      [`/fine_tuning/jobs/${job}`, "/fine_tuning/jobs/job-1", {}],
+      [`/fine_tuning/jobs/${job}/cancel`, "/fine_tuning/jobs/job-1/cancel", { method: "POST" }],
+    ];
+    for (const [path, upstreamPath, init] of calls) {
+      const before = jobs.receivedRequests.length;
+      const res = await fetch(`${app.proxyUrl}/v1${path}?trace=1&api-version=2025-04-01-preview`, {
+        ...init,
+        headers: { ...init.headers, authorization: `Bearer ${CALLER}` },
+      });
+      expect(res.status, `${path}: ${await res.text()}`).toBe(200);
+      expect(jobs.receivedRequests.slice(before).map((r) => r.path)).toEqual([
+        version === "v1" ? `/openai/v1${upstreamPath}` : `/openai${upstreamPath}?api-version=2025-04-01-preview`,
+      ]);
+    }
+  });
+
   for (const route of ["files", "batches"] as const) {
     test.each(versions)(`${route} retrieve (%s)`, async (version) => {
       if (!etcdReachable || !app || !jobs) return;

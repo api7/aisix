@@ -62,7 +62,7 @@ use aisix_core::resource::ResourceEntry;
 use aisix_core::{Model, ProviderKey};
 use aisix_obs::{AccessLog, UsageEvent};
 use axum::body::Body;
-use axum::extract::{Multipart, Query, State};
+use axum::extract::{Multipart, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -180,16 +180,16 @@ fn explicit_model(params: &HashMap<String, String>, headers: &HeaderMap) -> Opti
     }
     headers
         .get("x-aisix-model")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+        // A Model name is UTF-8; a header that is not names no Model, which
+        // is not the same as naming none.
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_string())
         .filter(|m| !m.is_empty())
-        .map(str::to_string)
 }
 
 /// Resolve the routing target for a jobs request.
 ///
 /// `wanted = None` falls back to the first non-routing Model the key can
-/// access whose ProviderKey uses a supported adapter (LiteLLM's
+/// access from its address whose ProviderKey uses a supported adapter (LiteLLM's
 /// `custom_llm_provider="openai"` default). Deterministic operation
 /// should pass an explicit model — documented in the proxy docs.
 pub(crate) fn resolve_target(
@@ -205,22 +205,30 @@ pub(crate) fn resolve_target(
             check_addressed_model(snapshot, auth, name, &entry.value)?;
             (entry, name.to_string())
         }
-        None => snapshot
-            .models
-            .entries()
-            .into_iter()
-            .find(|e| {
-                let m = &e.value;
-                !m.is_routing()
-                    && !m.is_ensemble()
-                    && !m.is_semantic()
-                    && !m.display_name.contains('*')
-                    && auth.key().can_access(snapshot, &m.display_name)
-                    && m.provider_key_id
-                        .as_deref()
-                        .and_then(|id| snapshot.provider_keys.get_by_id(id))
-                        .is_some_and(|pk| supported_adapter(&pk.value).is_some())
-            })
+        None => {
+            let usable: Vec<_> = snapshot
+                .models
+                .entries()
+                .into_iter()
+                .filter(|e| {
+                    let m = &e.value;
+                    !m.is_routing()
+                        && !m.is_ensemble()
+                        && !m.is_semantic()
+                        && !m.display_name.contains('*')
+                        && auth.key().can_access(snapshot, &m.display_name)
+                        && m.provider_key_id
+                            .as_deref()
+                            .and_then(|id| snapshot.provider_keys.get_by_id(id))
+                            .is_some_and(|pk| supported_adapter(&pk.value).is_some())
+                })
+                .collect();
+            usable
+                .iter()
+                .find(|e| e.value.ip_allowed(&client_ctx.source_ip))
+                // Refused by its address, not told there is no such Model.
+                .or(usable.first())
+                .cloned()
             .map(|entry| {
                 let name = entry.value.display_name.clone();
                 (entry, name)
@@ -231,7 +239,8 @@ pub(crate) fn resolve_target(
                      pass `model` (query/header/form field) to select the routing model"
                         .into(),
                 )
-            })?,
+            })?
+        }
     };
 
     target_through(snapshot, model_entry, requested, client_ctx)
@@ -386,6 +395,22 @@ fn azure_jobs_url(
         Some(version) => format!("{base}/openai{path}?api-version={version}"),
         None => format!("{base}/openai/v1{path}"),
     }
+}
+
+/// The client's `api-version` pair of `raw_query`, for a call that forwards
+/// nothing else of it. Only Azure takes one.
+fn api_version_query<'a>(target: &JobTarget, raw_query: Option<&'a str>) -> &'a str {
+    if target.adapter != Adapter::AzureOpenai {
+        return "";
+    }
+    raw_query
+        .unwrap_or("")
+        .split('&')
+        .find(|pair| {
+            pair.strip_prefix("api-version=")
+                .is_some_and(|v| !v.is_empty())
+        })
+        .unwrap_or("")
 }
 
 /// Client query pairs forwarded upstream — routing hints are gateway-only.
@@ -683,8 +708,25 @@ async fn read_upstream(
 /// keys, syntax or escape sequences. A body that is not one JSON document
 /// within the scanner's limits is read as sent.
 fn job_body_text(body: &[u8]) -> String {
-    crate::json_splice::collect_string_values(body)
+    use crate::json_splice::PathSeg;
+    // The owner token the gateway writes is no text of the caller's or the
+    // provider's.
+    let owner_token = |path: &[PathSeg]| {
+        let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
+        let object = match path {
+            [data, PathSeg::Index(_), object @ ..] if key(data, "data") => object,
+            object => object,
+        };
+        matches!(object, [m, k] if key(m, "metadata") && key(k, OWNER_METADATA_KEY))
+    };
+    crate::json_splice::collect_string_values_where(body, |path| !owner_token(path))
         .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned())
+}
+
+fn remove_owner_token(v: &mut Value) {
+    if let Some(Value::Object(metadata)) = v.get_mut("metadata") {
+        metadata.remove(OWNER_METADATA_KEY);
+    }
 }
 
 /// Run the resolved input-guardrail chain over an opaque blob (whole-body
@@ -867,6 +909,9 @@ struct Rewrite<'a> {
 }
 
 fn rewrite_response_ids(v: &mut Value, rewrite: Rewrite<'_>) {
+    // The owner token is the gateway's bookkeeping, not the caller's
+    // metadata.
+    remove_owner_token(v);
     let Some(obj) = v.as_object_mut() else { return };
     let sign = |s: &mut String| {
         if !s.is_empty() {
@@ -885,11 +930,6 @@ fn rewrite_response_ids(v: &mut Value, rewrite: Rewrite<'_>) {
                 sign(s);
             }
         }
-    }
-    // The owner token is the gateway's bookkeeping, not the caller's
-    // metadata.
-    if let Some(Value::Object(metadata)) = obj.get_mut("metadata") {
-        metadata.remove(OWNER_METADATA_KEY);
     }
 }
 
@@ -1322,6 +1362,7 @@ pub(crate) async fn create_file(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
@@ -1494,7 +1535,11 @@ pub(crate) async fn create_file(
         )
         .await?;
 
-        let url = upstream_url(&target, "/files", "")?;
+        let url = upstream_url(
+            &target,
+            "/files",
+            api_version_query(&target, query.as_deref()),
+        )?;
         let (status, resp_headers, bytes) = send_upstream(
             &state,
             &target,
@@ -1571,6 +1616,7 @@ pub(crate) async fn get_file(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -1583,6 +1629,7 @@ pub(crate) async fn get_file(
             log_path: format!("/v1/files/{id}"),
             upstream_path: "/files/{id}",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -1594,6 +1641,7 @@ pub(crate) async fn delete_file(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -1606,6 +1654,7 @@ pub(crate) async fn delete_file(
             log_path: format!("/v1/files/{id}"),
             upstream_path: "/files/{id}",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -1617,6 +1666,7 @@ pub(crate) async fn file_content(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     method: Method,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
@@ -1630,6 +1680,7 @@ pub(crate) async fn file_content(
             log_path: format!("/v1/files/{id}/content"),
             upstream_path: "/files/{id}/content",
             id,
+            query,
             rewrite_ids: false,
             relay_raw_body: Some(method),
         },
@@ -1652,12 +1703,17 @@ async fn check_input_models(
     auth: &AuthenticatedKey,
     target: &JobTarget,
     raw_file_id: &str,
+    query: Option<&str>,
     source_ip: &str,
     request_id: &str,
 ) -> Result<Option<(StatusCode, HeaderMap, Bytes)>, ProxyError> {
     use std::ops::ControlFlow;
 
-    let url = upstream_url(target, &format!("/files/{raw_file_id}/content"), "")?;
+    let url = upstream_url(
+        target,
+        &format!("/files/{raw_file_id}/content"),
+        api_version_query(target, query),
+    )?;
     let resp = open_upstream(
         state,
         target,
@@ -1735,6 +1791,7 @@ pub(crate) async fn create_batch(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     // Result-wrapped so an extractor-layer 413 (chunked body over the
     // cap) maps to the OpenAI envelope instead of axum's stock
     // text/plain rejection — see completions.rs.
@@ -1803,6 +1860,9 @@ pub(crate) async fn create_batch(
         }
         if carries_owner_metadata(&target, crate::operation::BATCHES) {
             stamp_owner(&mut req_json, signer.sign_owner(&job_model, &owner))?;
+        } else {
+            // No caller's text either: it would go unscreened.
+            remove_owner_token(&mut req_json);
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
         // Several times the size of the body, and nothing below reads it.
@@ -1835,7 +1895,11 @@ pub(crate) async fn create_batch(
         )
         .await?;
 
-        let url = upstream_url(&target, "/batches", "")?;
+        let url = upstream_url(
+            &target,
+            "/batches",
+            api_version_query(&target, query.as_deref()),
+        )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         // The lines, not the batch, name the models that run.
         let unreadable = if auth.key().can_access_all_models(&snapshot)
@@ -1852,6 +1916,7 @@ pub(crate) async fn create_batch(
                 &auth,
                 &target,
                 &file.raw,
+                query.as_deref(),
                 &client.source_ip,
                 &request_id,
             )
@@ -1916,6 +1981,7 @@ pub(crate) async fn get_batch(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     let started = Instant::now();
@@ -1949,7 +2015,11 @@ pub(crate) async fn get_batch(
         )
         .await?;
 
-        let url = upstream_url(&target, &format!("/batches/{}", batch.raw), "")?;
+        let url = upstream_url(
+            &target,
+            &format!("/batches/{}", batch.raw),
+            api_version_query(&target, query.as_deref()),
+        )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let response = send_upstream(
             &state,
@@ -2023,6 +2093,7 @@ pub(crate) async fn cancel_batch(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -2035,6 +2106,7 @@ pub(crate) async fn cancel_batch(
             log_path: format!("/v1/batches/{id}/cancel"),
             upstream_path: "/batches/{id}/cancel",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -2070,6 +2142,7 @@ pub(crate) async fn create_ft_job(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     // Result-wrapped so an extractor-layer 413 (chunked body over the
     // cap) maps to the OpenAI envelope instead of axum's stock
     // text/plain rejection — see completions.rs.
@@ -2178,6 +2251,9 @@ pub(crate) async fn create_ft_job(
         }
         if carries_owner_metadata(&target, crate::operation::FINE_TUNING) {
             stamp_owner(&mut req_json, signer.sign_owner(&job_model, &owner))?;
+        } else {
+            // No caller's text either: it would go unscreened.
+            remove_owner_token(&mut req_json);
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
         // Several times the size of the body, and nothing below reads it.
@@ -2210,7 +2286,11 @@ pub(crate) async fn create_ft_job(
         )
         .await?;
 
-        let url = upstream_url(&target, "/fine_tuning/jobs", "")?;
+        let url = upstream_url(
+            &target,
+            "/fine_tuning/jobs",
+            api_version_query(&target, query.as_deref()),
+        )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let response = send_upstream(
             &state,
@@ -2266,6 +2346,7 @@ pub(crate) async fn get_ft_job(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -2278,6 +2359,7 @@ pub(crate) async fn get_ft_job(
             log_path: format!("/v1/fine_tuning/jobs/{id}"),
             upstream_path: "/fine_tuning/jobs/{id}",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -2289,6 +2371,7 @@ pub(crate) async fn cancel_ft_job(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -2301,6 +2384,7 @@ pub(crate) async fn cancel_ft_job(
             log_path: format!("/v1/fine_tuning/jobs/{id}/cancel"),
             upstream_path: "/fine_tuning/jobs/{id}/cancel",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -2443,6 +2527,8 @@ async fn list_owned(
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let listed_through = target.job_model();
         let mut kept: Vec<Value> = Vec::new();
+        // The Model and owner each of `kept` signs its ids for.
+        let mut kept_for: Vec<(Option<JobModel>, Owner)> = Vec::new();
         let mut has_more = false;
         let mut budget_spent = false;
         let mut settle: Vec<(JobModel, Owner, String, Value)> = Vec::new();
@@ -2491,7 +2577,7 @@ async fn list_owned(
                 .unwrap_or_default();
             let upstream_more = page.get("has_more").and_then(Value::as_bool) == Some(true);
             envelope = Some((status, resp_headers, page));
-            for mut entry in entries {
+            for entry in entries {
                 let Some(raw) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
                     continue;
                 };
@@ -2518,18 +2604,8 @@ async fn list_owned(
                 if let (true, Some(model)) = (surface == crate::operation::BATCHES, &model) {
                     settle.push((model.clone(), owner.clone(), raw.clone(), entry.clone()));
                 }
-                // A token with no room for its Model: the ids are minted
-                // for the Model this list went through, which reaches the
-                // same upstream account.
-                rewrite_response_ids(
-                    &mut entry,
-                    Rewrite {
-                        model: model.as_ref().unwrap_or(&listed_through),
-                        owner: &owner,
-                        signer: &signer,
-                    },
-                );
                 kept.push(entry);
+                kept_for.push((model, owner));
             }
             if kept.len() == limit {
                 has_more |= upstream_more;
@@ -2546,30 +2622,17 @@ async fn list_owned(
         let Some((status, resp_headers, mut page)) = envelope else {
             unreachable!("MAX_LIST_PAGES reads at least one page");
         };
-        let first = kept.first().and_then(|e| e.get("id")).cloned();
-        let last = kept.last().and_then(|e| e.get("id")).cloned();
-        if page.contains_key("first_id") {
-            page.insert("first_id".into(), first.unwrap_or(Value::Null));
-        }
-        match (budget_spent, &after) {
-            // Scanning stopped short: `last_id` resumes where it did, so a
-            // caller whose entries lie further down still reaches them.
-            (true, Some(scanned)) => {
-                page.insert("last_id".into(), signer.sign_cursor(scanned, &auth).into());
-            }
-            _ if page.contains_key("last_id") => {
-                page.insert("last_id".into(), last.unwrap_or(Value::Null));
-            }
-            _ => {}
-        }
-        page.insert("data".into(), Value::Array(kept));
+        // What the caller receives is screened, not the whole account, and
+        // by the provider's ids, not the gateway's long signed ones.
         page.insert("has_more".into(), Value::Bool(has_more));
+        let has_first_id = page.remove("first_id").is_some();
+        let has_last_id = page.remove("last_id").is_some();
+        page.insert("data".into(), Value::Array(std::mem::take(&mut kept)));
         let response = (
             status,
             resp_headers,
             Bytes::from(serde_json::to_vec(&page).unwrap_or_default()),
         );
-        // What the caller receives is screened, not the whole account.
         scan_output_blob(
             &output_chain,
             &target,
@@ -2581,12 +2644,46 @@ async fn list_owned(
             &mut applied,
         )
         .await?;
+        let (status, resp_headers, _) = response;
+        if let Some(Value::Array(screened)) = page.remove("data") {
+            kept = screened;
+        }
+        for (entry, (model, owner)) in kept.iter_mut().zip(&kept_for) {
+            // A token with no room for its Model: the ids are minted for the
+            // Model this list went through, which reaches the same upstream
+            // account.
+            rewrite_response_ids(
+                entry,
+                Rewrite {
+                    model: model.as_ref().unwrap_or(&listed_through),
+                    owner,
+                    signer: &signer,
+                },
+            );
+        }
+        let first = kept.first().and_then(|e| e.get("id")).cloned();
+        let last = kept.last().and_then(|e| e.get("id")).cloned();
+        if has_first_id {
+            page.insert("first_id".into(), first.unwrap_or(Value::Null));
+        }
+        match (budget_spent, &after) {
+            // Scanning stopped short: `last_id` resumes where it did, so a
+            // caller whose entries lie further down still reaches them.
+            (true, Some(scanned)) => {
+                page.insert("last_id".into(), signer.sign_cursor(scanned, &auth).into());
+            }
+            _ if has_last_id => {
+                page.insert("last_id".into(), last.unwrap_or(Value::Null));
+            }
+            _ => {}
+        }
+        page.insert("data".into(), Value::Array(kept));
+        let bytes = Bytes::from(serde_json::to_vec(&page).unwrap_or_default());
         for (model, owner, raw, entry) in &settle {
             if let Some(billing) = BillingTarget::resolve(&snapshot, model, &client) {
                 maybe_attribute_batch(&state, &snapshot, owner, &client, billing, raw, entry);
             }
         }
-        let (status, resp_headers, bytes) = response;
         Ok((json_response(status, &resp_headers, bytes, None), target))
     }
     .await;
@@ -2619,6 +2716,8 @@ struct FwdSpec {
     upstream_path: &'static str,
     /// The id as the caller sent it; verified before anything else.
     id: String,
+    /// The caller's query string.
+    query: Option<String>,
     rewrite_ids: bool,
     /// Relay the upstream body verbatim (file content download) instead
     /// of JSON id rewriting: the caller's method, a `HEAD` being served as
@@ -2764,7 +2863,11 @@ async fn forward_simple(
         )
         .await?;
 
-        let url = upstream_url(&target, &spec.upstream_path.replace("{id}", &owned.raw), "")?;
+        let url = upstream_url(
+            &target,
+            &spec.upstream_path.replace("{id}", &owned.raw),
+            api_version_query(&target, spec.query.as_deref()),
+        )?;
         if let Some(asked) = &spec.relay_raw_body {
             let resp = relay_file(&state, &target, &url, asked, &request_id, reservation).await?;
             return Ok((resp, target));
