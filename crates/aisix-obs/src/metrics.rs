@@ -4733,6 +4733,28 @@ mod tests {
     }
 
     #[test]
+    fn neighbouring_label_values_never_alias_cached_series() {
+        let metrics = Metrics::new(false);
+        // The same bytes when nothing marks where a label ends.
+        for (model, upstream_model) in [("x", "yz"), ("xy", "z")] {
+            metrics.record_proxy_and_llm_request(
+                RequestLabels {
+                    model,
+                    upstream_model,
+                    ..RequestLabels::default()
+                },
+                Duration::from_millis(1),
+            );
+        }
+        assert_eq!(Metrics::worker_request_series_len(), 2);
+        let rendered = metrics.render();
+        let series = rendered
+            .lines()
+            .filter(|line| line.starts_with(M_PROXY_REQUESTS_TOTAL));
+        assert_eq!(series.count(), 2, "{rendered}");
+    }
+
+    #[test]
     fn two_instances_on_one_thread_never_share_cached_handles() {
         let a = Metrics::new(false);
         let b = Metrics::new(false);

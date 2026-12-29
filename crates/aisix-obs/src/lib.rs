@@ -167,15 +167,10 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
     // (AISIX-Cloud#1060). tracing-subscriber's `ansi` default feature is on
     // and it does not probe the writer itself.
     let (queue, writer) = log_writer::LogWriter::start(std::io::stderr(), log_writer::CAPACITY);
-    let fmt_layer = fmt::layer().with_target(true).with_writer(queue);
     let fmt_layer = if std::io::stderr().is_terminal() {
-        fmt_layer.with_ansi(true).boxed()
+        fmt::layer().with_ansi(true).with_writer(queue).boxed()
     } else {
-        fmt_layer
-            .with_ansi(false)
-            .fmt_fields(log_format::PlainFields)
-            .event_format(log_format::PlainLine::default())
-            .boxed()
+        log_format::plain_layer(queue).boxed()
     };
 
     if tracing_subscriber::registry()

@@ -14,27 +14,29 @@ use std::fmt::{self, Write as _};
 use chrono::{DateTime, Datelike as _, Timelike as _, Utc};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::field::{RecordFields, VisitOutput as _};
-use tracing_subscriber::fmt::format::{DefaultVisitor, Format, Full, Writer};
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, FormattedFields};
+use tracing_subscriber::field::VisitOutput as _;
+use tracing_subscriber::fmt::format::{DefaultFields, DefaultVisitor, Format, Full, Writer};
+use tracing_subscriber::fmt::{self as tracing_fmt, FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::fmt::{FormattedFields, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
 
-/// Formats the fields of spans and events. Never writes colours.
-#[derive(Debug, Default)]
-pub(crate) struct PlainFields;
-
-impl<'w> FormatFields<'w> for PlainFields {
-    fn format_fields<R: RecordFields>(&self, writer: Writer<'w>, fields: R) -> fmt::Result {
-        let mut visitor = PlainVisitor {
-            writer,
-            is_empty: true,
-            result: Ok(()),
-        };
-        fields.record(&mut visitor);
-        visitor.result
-    }
+/// The layer that writes such lines to `writer`.
+///
+/// The fields of a span are left to the default format. Its text is stored
+/// in the span under the formatter's type, as `FormattedFields<DefaultFields>`,
+/// where another layer may read it.
+pub(crate) fn plain_layer<S, W>(writer: W) -> tracing_fmt::Layer<S, DefaultFields, PlainLine, W>
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    W: for<'a> MakeWriter<'a> + 'static,
+{
+    tracing_fmt::layer()
+        .with_ansi(false)
+        .event_format(PlainLine::default())
+        .with_writer(writer)
 }
 
+/// Writes the fields of an event. Never writes colours.
 struct PlainVisitor<'w> {
     writer: Writer<'w>,
     is_empty: bool,
@@ -58,21 +60,12 @@ impl PlainVisitor<'_> {
             if pad {
                 writer.write_char(' ')?;
             }
-            writer.write_str(name.strip_prefix("r#").unwrap_or(name))?;
-            writer.write_char('=')?;
+            if name != "message" {
+                writer.write_str(name.strip_prefix("r#").unwrap_or(name))?;
+                writer.write_char('=')?;
+            }
             value(writer)
         })();
-    }
-
-    /// Hands one field to the default format.
-    fn by_default(&mut self, record: impl FnOnce(&mut DefaultVisitor<'_>)) {
-        if self.result.is_err() {
-            return;
-        }
-        let mut visitor = DefaultVisitor::new(self.writer.by_ref(), self.is_empty);
-        record(&mut visitor);
-        self.result = visitor.finish();
-        self.is_empty = false;
     }
 }
 
@@ -104,7 +97,13 @@ impl Visit for PlainVisitor<'_> {
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.by_default(|visitor| visitor.record_error(field, value));
+        if self.result.is_err() || field.name().starts_with("log.") {
+            return;
+        }
+        let mut visitor = DefaultVisitor::new(self.writer.by_ref(), self.is_empty);
+        visitor.record_error(field, value);
+        self.result = visitor.finish();
+        self.is_empty = false;
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
@@ -212,7 +211,13 @@ where
         }
         writer.write_str(meta.target())?;
         writer.write_str(": ")?;
-        ctx.format_fields(writer.by_ref(), event)?;
+        let mut fields = PlainVisitor {
+            writer: writer.by_ref(),
+            is_empty: true,
+            result: Ok(()),
+        };
+        event.record(&mut fields);
+        fields.result?;
         writer.write_char('\n')
     }
 }
@@ -240,8 +245,9 @@ fn timestamp(at: DateTime<Utc>) -> [u8; 27] {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::{self, MakeWriter};
+    use std::time::Duration;
     use tracing_subscriber::prelude::*;
+    use tracing_subscriber::Registry;
 
     #[derive(Clone, Default)]
     struct Lines(Arc<Mutex<Vec<u8>>>);
@@ -267,14 +273,13 @@ mod tests {
     fn both(log: impl Fn()) -> (String, String) {
         let written = |plain: bool| {
             let lines = Lines::default();
-            let layer = fmt::layer().with_ansi(false).with_writer(lines.clone());
             let layer = if plain {
-                layer
-                    .fmt_fields(PlainFields)
-                    .event_format(PlainLine::default())
-                    .boxed()
+                plain_layer(lines.clone()).boxed()
             } else {
-                layer.boxed()
+                tracing_fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(lines.clone())
+                    .boxed()
             };
             tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), &log);
             let bytes = lines.0.lock().unwrap().clone();
@@ -346,6 +351,50 @@ mod tests {
                 "every type"
             )
         });
+        assert_same(|| {
+            tracing::info!(message = 5u64, after = 1u64);
+            tracing::info!(before = 1u64, message = true);
+            tracing::info!(message = -5i64);
+            tracing::info!(message = 1.5f64);
+        });
+    }
+
+    #[test]
+    fn an_access_log_line_is_written_as_the_default_format_does() {
+        for (path, error) in [
+            ("/v1/chat/completions", None),
+            ("/v1/\u{1b}[31m\"模型\"", Some("upstream said \"no\"\n")),
+        ] {
+            assert_same(|| {
+                crate::AccessLog {
+                    method: "POST",
+                    path,
+                    status: 502,
+                    latency: Duration::from_millis(12),
+                    duration: Duration::from_millis(3),
+                    provider: Some("openai"),
+                    model: Some("gpt-4o"),
+                    upstream_model: None,
+                    provider_key_id: Some("pk-1"),
+                    api_key_id: None,
+                    prompt_tokens: Some(9),
+                    completion_tokens: None,
+                    total_tokens: Some(u64::MAX),
+                    request_id: "r-1",
+                    provider_request_id: Some("up 1"),
+                    served_by_model: None,
+                    routing_attempt_count: Some(2),
+                    routing_fallback_count: None,
+                    error_kind: Some("upstream_error"),
+                    error,
+                    mcp: None,
+                    cache: None,
+                    request_body_bytes: Some(1),
+                    response_body_bytes: None,
+                }
+                .emit()
+            });
+        }
     }
 
     #[test]
@@ -360,6 +409,7 @@ mod tests {
             tracing::error!(error = as_dyn(&outer), after = 1u64, "failed");
             tracing::error!(error = as_dyn(&inner), "failed");
             tracing::error!(message = as_dyn(&outer));
+            tracing::error!(log.err = as_dyn(&inner), after = 1u64);
         });
     }
 
@@ -390,24 +440,27 @@ mod tests {
 
     #[test]
     fn a_record_of_the_log_crate_is_written_as_the_default_format_does() {
-        // What `tracing_log` turns such a record into.
-        assert_same(|| {
-            tracing::info!(
-                target: "log",
-                {
-                    log.target = "lofty::mpeg",
-                    log.module_path = "lofty",
-                    log.file = "a.rs",
-                    log.line = 3u64
-                },
-                "a record"
+        let record = || {
+            tracing_log::format_trace(
+                &log::Record::builder()
+                    .args(format_args!("a record"))
+                    .level(log::Level::Warn)
+                    .target("lofty::mpeg")
+                    .module_path(Some("lofty"))
+                    .file(Some("a.rs"))
+                    .line(Some(3))
+                    .build(),
             )
-        });
+            .unwrap()
+        };
+        let (default, _) = both(record);
+        assert!(default.contains(" lofty::mpeg: a record"), "{default}");
+        assert_same(record);
     }
 
-    /// The default format gives such an event up, and says so.
+    /// Both leave the event out rather than write half a line.
     #[test]
-    fn a_value_that_fails_to_format_is_reported_as_the_default_format_does() {
+    fn a_value_that_fails_to_format_drops_the_event_as_in_the_default_format() {
         struct Fails;
         impl std::fmt::Debug for Fails {
             fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -415,8 +468,23 @@ mod tests {
             }
         }
         let (default, plain) = both(|| tracing::info!(before = 1u64, bad = ?Fails, after = "x"));
-        assert!(!default.contains("after=\"x\""), "{default}");
-        assert_eq!(plain, default);
+        assert_eq!((default.as_str(), plain.as_str()), ("", ""));
+    }
+
+    #[test]
+    fn another_layer_can_read_the_text_of_a_spans_fields() {
+        let subscriber = tracing_subscriber::registry().with(plain_layer(Lines::default()));
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!("request", request_id = "r-1");
+            let text = span.with_subscriber(|(id, subscriber)| {
+                let registry = subscriber.downcast_ref::<Registry>().unwrap();
+                let span = registry.span(id).unwrap();
+                let extensions = span.extensions();
+                let fields = extensions.get::<FormattedFields<DefaultFields>>();
+                fields.map(|fields| fields.fields.clone())
+            });
+            assert_eq!(text.flatten().as_deref(), Some("request_id=\"r-1\""));
+        });
     }
 
     #[test]

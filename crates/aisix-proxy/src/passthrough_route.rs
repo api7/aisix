@@ -489,12 +489,13 @@ pub async fn entry(
             // per route needs the name on the event, not just in the log.
             event.passthrough_route_name = route_name.clone();
             let usage_model =
-                crate::usage_attr::usage_event_model_label(&snapshot, &event.requested_model);
+                crate::usage_attr::usage_event_model_label(&snapshot, &event.requested_model)
+                    .into_owned();
             crate::usage_attr::emit_prepared_usage_event(
                 &state,
                 &snapshot,
                 crate::operation::PASSTHROUGH,
-                event.clone(),
+                event,
                 crate::usage_attr::usage_attribution(
                     &usage_model,
                     &crate::usage_attr::ResolvedPk::unresolved(),

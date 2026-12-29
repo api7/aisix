@@ -70,6 +70,8 @@ backtrace = "0.3"
 tempfile.workspace = true
 wiremock.workspace = true
 futures.workspace = true
+log = "0.4"
+tracing-log = "0.2"
 # `test-util` plays the delivery retry ladder out on a paused clock: the
 # budget is minutes of wall time and the cases assert where each attempt
 # lands in it.

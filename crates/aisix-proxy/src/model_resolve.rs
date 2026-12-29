@@ -86,8 +86,7 @@ struct WildcardRows {
 impl WildcardRows {
     fn of(table: &ResourceTable<Model>) -> Self {
         let generation = table.generation();
-        let mut rows = table.entries();
-        rows.retain(|entry| {
+        let rows = table.matching_entries(|entry| {
             let model = &entry.value;
             // Only direct Models can serve a wildcard alias — routers /
             // ensembles / semantic routers have no upstream `model_name` to
