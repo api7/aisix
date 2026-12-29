@@ -213,3 +213,52 @@ fn an_entry_without_an_id_fails_validation() {
         "stderr: {stderr}"
     );
 }
+
+/// An attachment that names its target by display name, names a missing
+/// one, or omits `scope_id` matches no request. It is reported, and the
+/// file still validates.
+#[test]
+fn an_attachment_that_matches_nothing_is_reported_and_validates() {
+    let (ok, stdout, stderr) = validate(
+        r#"
+_format_version: "2"
+provider_keys:
+  - id: 0b6f3c1e-2f0a-4c5e-9d55-7d1a8b0c2e11
+    display_name: openai-prod
+    api_key: sk-not-a-real-key
+models:
+  - id: 6efd592d-a73b-573d-8e2c-e9e103692f92
+    display_name: chat
+    provider: openai
+    model_name: gpt-4o
+    provider_key_id: 0b6f3c1e-2f0a-4c5e-9d55-7d1a8b0c2e11
+guardrails:
+  - id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b
+    name: block-secrets
+    kind: keyword
+    patterns:
+      - kind: literal
+        value: AKIA
+guardrail_attachments:
+  - {id: 00000000-0000-4000-8000-000000000001, guardrail_id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b, priority: 1, scope_type: env}
+  - {id: 00000000-0000-4000-8000-000000000002, guardrail_id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b, priority: 1, scope_type: model, scope_id: 6efd592d-a73b-573d-8e2c-e9e103692f92}
+  - {id: 00000000-0000-4000-8000-000000000003, guardrail_id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b, priority: 1, scope_type: model, scope_id: chat}
+  - {id: 00000000-0000-4000-8000-000000000004, guardrail_id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b, priority: 1, scope_type: api_key}
+  - {id: 00000000-0000-4000-8000-000000000005, guardrail_id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b, priority: 1, scope_type: team, scope_id: elsewhere}
+  - {id: 00000000-0000-4000-8000-000000000006, guardrail_id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b, priority: 1, scope_type: team}
+  - {id: 00000000-0000-4000-8000-000000000007, guardrail_id: 3f1a2b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b, priority: 1, scope_type: mcp_server, scope_id: later, enabled: false}
+"#,
+    );
+    assert!(ok, "stderr: {stderr}");
+    assert!(stdout.contains("OK:"), "stdout: {stdout}");
+    let reported: Vec<&str> = stderr.lines().skip(1).collect();
+    assert_eq!(
+        reported,
+        [
+            r#"  - guardrail_attachments ("00000000-0000-4000-8000-000000000003"): scope_id "chat" is not the id of any entry under models"#,
+            r#"  - guardrail_attachments ("00000000-0000-4000-8000-000000000004"): scope_type "api_key" needs a scope_id"#,
+            r#"  - guardrail_attachments ("00000000-0000-4000-8000-000000000006"): scope_type "team" needs a scope_id"#,
+        ],
+        "stderr: {stderr}"
+    );
+}

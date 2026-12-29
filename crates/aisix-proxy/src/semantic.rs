@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use axum::http::HeaderMap;
 use dashmap::DashMap;
+use futures::StreamExt;
 
 use aisix_core::models::{
     resolve_model_ref, ClassifierType, EmbeddingFailureMode, OnEmbeddingFailure, Semantic,
@@ -193,12 +194,39 @@ pub(crate) fn failure_target<'a>(
 /// Per-instance cache of route example-utterance embeddings, populated
 /// lazily on the first request that needs them and reused across requests
 /// so a steady-state request's logical embedding batch contains only the
-/// prompt. Keyed by `(embedding_model_id, dimensions, example_text)` —
-/// changing the embedding model or its dimensions auto-invalidates, since
-/// a stale vector of the wrong dimension must never be served.
+/// prompt. Keyed by the example text and the [`VectorSpace`] its vector is
+/// in: vectors of two spaces have nothing to say about each other.
 #[derive(Debug, Default)]
 pub struct SemanticVectorCache {
-    vectors: DashMap<(String, u32, String), Arc<Vec<f32>>>,
+    vectors: DashMap<(Arc<VectorSpace>, String), Arc<Vec<f32>>>,
+}
+
+/// What decides which vector a text gets: the embedding Model, and what it
+/// sends the text to. The id alone does not say: the Model can be pointed at
+/// another upstream model, and its Provider Key at another endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct VectorSpace {
+    model_id: String,
+    dimensions: u32,
+    upstream_model: Option<String>,
+    provider_key_id: Option<String>,
+    api_base: Option<String>,
+}
+
+impl VectorSpace {
+    /// `None` when `entry` is not an embedding Model.
+    pub(crate) fn of(snapshot: &AisixSnapshot, entry: &ResourceEntry<Model>) -> Option<Arc<Self>> {
+        let model = &entry.value;
+        let provider_key =
+            (model.provider_key_id.as_deref()).and_then(|id| snapshot.provider_keys.get_by_id(id));
+        Some(Arc::new(Self {
+            model_id: entry.id.clone(),
+            dimensions: model.embedding.as_ref()?.dimensions,
+            upstream_model: model.upstream_model().map(str::to_owned),
+            provider_key_id: model.provider_key_id.clone(),
+            api_base: provider_key.and_then(|pk| pk.value.api_base.clone()),
+        }))
+    }
 }
 
 impl SemanticVectorCache {
@@ -207,28 +235,15 @@ impl SemanticVectorCache {
         self.vectors.len() as u64
     }
 
-    pub(crate) fn get(
-        &self,
-        embedding_model_id: &str,
-        dimensions: u32,
-        text: &str,
-    ) -> Option<Arc<Vec<f32>>> {
+    pub(crate) fn get(&self, space: &Arc<VectorSpace>, text: &str) -> Option<Arc<Vec<f32>>> {
         self.vectors
-            .get(&(embedding_model_id.to_string(), dimensions, text.to_string()))
+            .get(&(Arc::clone(space), text.to_string()))
             .map(|e| e.clone())
     }
 
-    pub(crate) fn insert(
-        &self,
-        embedding_model_id: &str,
-        dimensions: u32,
-        text: &str,
-        vec: Arc<Vec<f32>>,
-    ) {
-        self.vectors.insert(
-            (embedding_model_id.to_string(), dimensions, text.to_string()),
-            vec,
-        );
+    pub(crate) fn insert(&self, space: &Arc<VectorSpace>, text: &str, vec: Arc<Vec<f32>>) {
+        self.vectors
+            .insert((Arc::clone(space), text.to_string()), vec);
     }
 }
 
@@ -858,9 +873,11 @@ async fn decide_by_embedding(
     // wrong-kind reference is a config error; degrade via the failure
     // policy rather than 500.
     let embedding_model = semantic.embedding_model_ref(snapshot);
-    let embed_entry = match snapshot.models.get_by_name(&embedding_model) {
-        Some(e) if e.value.is_embedding() => e,
-        other => {
+    let found = snapshot.models.get_by_name(&embedding_model);
+    let space = found.as_ref().and_then(|e| VectorSpace::of(snapshot, e));
+    let (embed_entry, space) = match (found, space) {
+        (Some(e), Some(space)) => (e, space),
+        (other, _) => {
             tracing::warn!(
                 router = %router_entry.value.display_name,
                 embedding_model = %embedding_model,
@@ -871,25 +888,13 @@ async fn decide_by_embedding(
             return Err(DecisionFailure::EmbeddingUnavailable);
         }
     };
-    let dims = embed_entry
-        .value
-        .embedding
-        .as_ref()
-        .map(|e| e.dimensions)
-        .unwrap_or(0);
-
     // Assemble the prompt (index 0) with every uncached example text as one
-    // logical embedding batch. Providers without batch input may split it
-    // into multiple upstream calls. Steady state: only the prompt is uncached.
+    // logical embedding batch, sent in smaller ones when the upstream refuses
+    // it whole. Steady state: only the prompt is uncached.
     let mut pending: Vec<String> = Vec::new();
     for route in routes {
         for ex in &route.examples {
-            if state
-                .semantic_cache
-                .get(&embed_entry.id, dims, ex)
-                .is_none()
-                && !pending.iter().any(|p| p == ex)
-            {
+            if state.semantic_cache.get(&space, ex).is_none() && !pending.iter().any(|p| p == ex) {
                 pending.push(ex.clone());
             }
         }
@@ -905,41 +910,52 @@ async fn decide_by_embedding(
     let embed_deadline = semantic.embedding_timeout().or_else(|| {
         crate::routing::effective_timeouts(&embed_entry.value, None, state.default_timeouts).request
     });
-    let vectors = match embed_texts(
-        &state.hub,
-        snapshot,
-        &embed_entry,
-        embed_deadline,
-        request_id,
-        InternalCallPurpose::SemanticRouteEmbedding,
-        to_embed,
+    let answers = embed_each(
+        &EmbedCall {
+            hub: &state.hub,
+            snapshot,
+            embed_entry: &embed_entry,
+            timeout: embed_deadline,
+            request_id,
+            purpose: InternalCallPurpose::SemanticRouteEmbedding,
+            open: &tokio::sync::Semaphore::new(aisix_guardrails::MAX_CONCURRENT_CALLS),
+        },
+        &to_embed,
     )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            let failure = DecisionFailure::of_embedding_error(&e);
-            tracing::warn!(
-                router = %router_entry.value.display_name,
-                reason = %failure,
-                error = %embed_failure_text(&e),
-                "semantic embedding call failed; applying on_embedding_failure",
-            );
-            return Err(failure);
-        }
-    };
+    .await;
 
-    let mut iter = vectors.into_iter();
-    let prompt_vec = iter
-        .next()
-        .expect("embed_texts returns at least the prompt vector");
-    for text in &pending {
-        if let Some(v) = iter.next() {
-            state
-                .semantic_cache
-                .insert(&embed_entry.id, dims, text, Arc::new(v));
+    let mut vectors = Vec::with_capacity(answers.len());
+    let mut failed = None;
+    for (i, answer) in answers.into_iter().enumerate() {
+        match answer {
+            Ok(vector) => {
+                let vector = Arc::new(vector);
+                // An example stays embedded even when the decision fails.
+                if let Some(example) = i.checked_sub(1).and_then(|i| pending.get(i)) {
+                    state
+                        .semantic_cache
+                        .insert(&space, example, Arc::clone(&vector));
+                }
+                vectors.push(vector);
+            }
+            Err(e) => {
+                failed.get_or_insert(e);
+            }
         }
     }
+    if let Some(e) = failed {
+        let failure = DecisionFailure::of_embedding_error(&e);
+        tracing::warn!(
+            router = %router_entry.value.display_name,
+            reason = %failure,
+            error = %embed_failure_text(&e),
+            "semantic embedding call failed; applying on_embedding_failure",
+        );
+        return Err(failure);
+    }
+    let prompt_vec = vectors
+        .first()
+        .expect("embed_each answers for the prompt, the first text");
 
     let route_vecs: Vec<Vec<Arc<Vec<f32>>>> = routes
         .iter()
@@ -947,12 +963,12 @@ async fn decide_by_embedding(
             route
                 .examples
                 .iter()
-                .filter_map(|ex| state.semantic_cache.get(&embed_entry.id, dims, ex))
+                .filter_map(|ex| state.semantic_cache.get(&space, ex))
                 .collect()
         })
         .collect();
 
-    let decision = decide(semantic, routes, &prompt_vec, &route_vecs);
+    let decision = decide(semantic, routes, prompt_vec, &route_vecs);
     // The winner's score, or with no winner the closest miss: the number an
     // operator tunes a threshold against.
     let score = match decision.winner {
@@ -1722,11 +1738,133 @@ impl From<ProxyError> for EmbedTextsError {
     }
 }
 
+/// Everything about an embedding call but the texts. The deadline is a plain
+/// `Option<Duration>`, applied per upstream call, rather than any one
+/// feature's config type.
+pub(crate) struct EmbedCall<'a> {
+    pub hub: &'a aisix_gateway::Hub,
+    pub snapshot: &'a AisixSnapshot,
+    pub embed_entry: &'a ResourceEntry<Model>,
+    pub timeout: Option<std::time::Duration>,
+    pub request_id: &'a str,
+    pub purpose: InternalCallPurpose,
+    /// The upstream calls the caller may have open; each holds a permit.
+    pub open: &'a tokio::sync::Semaphore,
+}
+
+/// One text's vector, or the failure of the call that was to give it.
+pub(crate) type EmbedAnswer = Result<Vec<f32>, Arc<EmbedTextsError>>;
+
+/// [`embed_texts`], in smaller batches when the upstream refuses `texts` in
+/// one: how many inputs, and how many tokens together, an embeddings service
+/// takes per request differs by service and is not known here. The batch is
+/// halved until one is accepted and the rest is sent in batches of that size.
+///
+/// Returns one answer per text, in order. A text refused on its own for its
+/// length fails alone ([`input_too_long`]). After any other failure no further
+/// call is made, and the texts not embedded by then share it.
+pub(crate) async fn embed_each(call: &EmbedCall<'_>, texts: &[String]) -> Vec<EmbedAnswer> {
+    embed_part(call, texts, &std::sync::OnceLock::new()).await
+}
+
+fn embed_part<'a>(
+    call: &'a EmbedCall<'a>,
+    texts: &'a [String],
+    // The failure after which no further call is made.
+    failed: &'a std::sync::OnceLock<Arc<EmbedTextsError>>,
+) -> futures::future::BoxFuture<'a, Vec<EmbedAnswer>> {
+    Box::pin(async move {
+        let mut out: Vec<EmbedAnswer> = Vec::with_capacity(texts.len());
+        let mut size = texts.len();
+        while out.len() < texts.len() {
+            let rest = &texts[out.len()..];
+            let batch = &rest[..size.min(rest.len())];
+            let answered = {
+                let _permit = call.open.acquire().await;
+                match failed.get() {
+                    Some(e) => Err(Arc::clone(e)),
+                    None => embed_texts(
+                        call.hub,
+                        call.snapshot,
+                        call.embed_entry,
+                        call.timeout,
+                        call.request_id,
+                        call.purpose,
+                        batch.to_vec(),
+                    )
+                    .await
+                    .map_err(Arc::new),
+                }
+            };
+            let part = match answered {
+                Ok(vectors) => {
+                    out.extend(vectors.into_iter().map(Ok));
+                    batch.len()
+                }
+                Err(e) if batch.len() > 1 && refuses_request(&e) => {
+                    size = batch.len().div_ceil(2);
+                    continue;
+                }
+                Err(e) if input_too_long(&e) => {
+                    out.push(Err(e));
+                    // It may have been what the larger batches were refused
+                    // for, so the rest starts over, in parts at a time: each
+                    // can hold another such text.
+                    (rest.len() - 1).div_ceil(aisix_guardrails::MAX_CONCURRENT_CALLS)
+                }
+                Err(e) => {
+                    let _ = failed.set(Arc::clone(&e));
+                    out.resize_with(texts.len(), || Err(Arc::clone(&e)));
+                    break;
+                }
+            };
+            let parts: Vec<_> = texts[out.len()..]
+                .chunks(part.max(1))
+                .map(|part| embed_part(call, part, failed))
+                .collect();
+            let mut answers =
+                futures::stream::iter(parts).buffered(aisix_guardrails::MAX_CONCURRENT_CALLS);
+            while let Some(part) = answers.next().await {
+                out.extend(part);
+            }
+        }
+        out
+    })
+}
+
+/// The status and body text of an error the upstream answered with.
+fn upstream_refusal(err: &EmbedTextsError) -> Option<(u16, &str)> {
+    use aisix_gateway::BridgeError;
+    match err {
+        EmbedTextsError::Dispatch(ProxyError::Bridge(BridgeError::UpstreamStatus {
+            status,
+            message,
+            ..
+        })) => Some((*status, message)),
+        _ => None,
+    }
+}
+
+/// Whether the upstream turned the request down for what is in it, which a
+/// batch that is too large is one case of. Services word it too differently to
+/// tell it from the others.
+fn refuses_request(err: &EmbedTextsError) -> bool {
+    matches!(upstream_refusal(err), Some((400 | 413 | 422, _)))
+}
+
+/// Whether the upstream refused a text sent on its own for its length.
+pub(crate) fn input_too_long(err: &EmbedTextsError) -> bool {
+    match upstream_refusal(err) {
+        Some((413, _)) => true,
+        Some((400 | 422, message)) => aisix_guardrails::says_input_too_long(message),
+        _ => false,
+    }
+}
+
 /// Embed `texts` through the embedding model's bridge in one batched call,
-/// returning one float vector per input in input order. Shared by the
-/// semantic router (route matching) and the cache gate's semantic layer
-/// (`aisix-proxy::chat`), which is why the deadline arrives as a plain
-/// `Option<Duration>` rather than either feature's config type.
+/// returning one float vector per input in input order. The semantic cache
+/// calls it directly with its one text; the semantic router and the semantic
+/// guardrail through [`embed_each`].
 pub(crate) async fn embed_texts(
     hub: &aisix_gateway::Hub,
     snapshot: &AisixSnapshot,
@@ -2413,17 +2551,37 @@ mod tests {
     }
 
     #[test]
-    fn cache_round_trips_and_dimension_change_invalidates() {
+    fn cached_vectors_belong_to_one_vector_space() {
+        let space = |id: &str, dimensions: u32, upstream: &str, pk: &str, base: &str| {
+            let snapshot = AisixSnapshot::new();
+            let key = serde_json::from_value(serde_json::json!({
+                "display_name": pk, "api_key": "sk", "api_base": base, "provider": "openai",
+            }))
+            .unwrap();
+            snapshot
+                .provider_keys
+                .insert(ResourceEntry::new(pk, key, 1));
+            let model = serde_json::from_value(serde_json::json!({
+                "display_name": "embedder", "provider": "openai", "model_name": upstream,
+                "provider_key_id": pk, "embedding": { "dimensions": dimensions },
+            }))
+            .unwrap();
+            VectorSpace::of(&snapshot, &ResourceEntry::new(id, model, 1)).unwrap()
+        };
         let cache = SemanticVectorCache::default();
-        assert!(cache.get("bge", 1024, "hello").is_none());
-        cache.insert("bge", 1024, "hello", arc(vec![1.0, 2.0]));
-        assert_eq!(
-            cache.get("bge", 1024, "hello").unwrap().as_slice(),
-            &[1.0, 2.0]
-        );
-        // Different dimensions → different key → miss (auto-invalidation).
-        assert!(cache.get("bge", 512, "hello").is_none());
-        // Different embedding model → miss.
-        assert!(cache.get("other", 1024, "hello").is_none());
+        let bge = || space("bge", 1024, "bge-m3", "pk-1", "http://one/v1");
+        assert!(cache.get(&bge(), "hello").is_none());
+        cache.insert(&bge(), "hello", arc(vec![1.0, 2.0]));
+        assert_eq!(cache.get(&bge(), "hello").unwrap().as_slice(), &[1.0, 2.0]);
+        for other in [
+            space("bge", 512, "bge-m3", "pk-1", "http://one/v1"),
+            space("other", 1024, "bge-m3", "pk-1", "http://one/v1"),
+            // The same Model, pointed somewhere else.
+            space("bge", 1024, "bge-large", "pk-1", "http://one/v1"),
+            space("bge", 1024, "bge-m3", "pk-2", "http://one/v1"),
+            space("bge", 1024, "bge-m3", "pk-1", "http://two/v1"),
+        ] {
+            assert!(cache.get(&other, "hello").is_none(), "{other:?}");
+        }
     }
 }

@@ -68,6 +68,11 @@ export function checkInput() {
 export function checkInput() {
   return {};
 }`,
+  "cvd-memory": `
+export function checkInput(ctx) {
+  const kept = [];
+  for (;;) kept.push(ctx.text + kept.length);
+}`,
 } as const;
 
 type CaseModel = keyof typeof CASES;
@@ -259,6 +264,15 @@ describe("custom guardrail e2e: a broken script is distinguishable from an enfor
       expect(err.message, model).toContain("custom_no_verdict");
       expect(err.code, model).toBe("guardrail_unavailable");
     }
+  });
+
+  test("a script that runs out of memory is reported as that", async (ctx) => {
+    if (!etcdReachable) ctx.skip();
+    await ensureSeedLive();
+
+    const err = await expect422("cvd-memory", "a perfectly ordinary question");
+    expect(err.message).toContain("custom_out_of_memory");
+    expect(err.code).toBe("guardrail_unavailable");
   });
 
   test("the logs name the offending action and the accepted vocabulary", async (ctx) => {

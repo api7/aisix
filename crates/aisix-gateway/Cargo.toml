@@ -92,6 +92,10 @@ name = "aws_credential_endpoints_direct"
 required-features = ["aws"]
 
 [[test]]
+name = "aws_credential_fetch_outlives_caller"
+required-features = ["aws"]
+
+[[test]]
 name = "aws_client_connections"
 required-features = ["aws"]
 

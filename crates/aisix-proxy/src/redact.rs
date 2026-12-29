@@ -537,6 +537,14 @@ async fn moderate_body_inner(
 ) -> aisix_guardrails::GuardrailVerdict {
     use aisix_guardrails::{ScanSegment, SegmentMark, SegmentRole};
 
+    let runs = if dir.is_input() {
+        chain.runs_on_input()
+    } else {
+        chain.runs_on_output()
+    };
+    if !runs {
+        return non_segment_verdict;
+    }
     let joined = matches!(local, LocalSegments::Joined);
     let has_local = !joined && chain.checks_local_segments();
     let remote = chain.moderates_segments();
@@ -552,7 +560,7 @@ async fn moderate_body_inner(
     // Every member that needs a remote call short-circuits empty input
     // itself (bedrock/lakera/presidio/aliyun all refuse empty content), so
     // consulting the chain here costs no provider round-trip.
-    let (collected, local_extra) = match local {
+    let (mut collected, local_extra) = match local {
         LocalSegments::Given(segments) => (segments, None),
         LocalSegments::Walk(extra) => (collect_segments(|g| drop(walk(g))), Some(extra)),
         LocalSegments::Joined => (collect_segments(|g| drop(walk(g))), Some(Vec::new())),
@@ -560,19 +568,20 @@ async fn moderate_body_inner(
     // Given segments describe a body already sent, which no mask reaches.
     let writes_back = local_extra.is_some();
     if has_local {
-        let segments = match local_extra {
-            None => collected.clone(),
-            Some(extra) => {
-                let mut segments = collected.clone();
-                segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
-                    text: text.clone(),
-                    role: SegmentRole::Unwritable,
-                    in_latest_turn: *in_latest_turn,
-                }));
-                segments.extend(extra);
-                segments
-            }
+        // The remote pass below is the only other reader.
+        let mut segments = if remote {
+            collected.clone()
+        } else {
+            std::mem::take(&mut collected)
         };
+        if let Some(extra) = local_extra {
+            segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
+                text: text.clone(),
+                role: SegmentRole::Unwritable,
+                in_latest_turn: *in_latest_turn,
+            }));
+            segments.extend(extra);
+        }
         let (local_verdict, mut hits) = chain.check_local_segments(&segments, dir.is_input());
         monitor_hits_out.append(&mut hits);
         verdict = verdict.merged_with(local_verdict);
@@ -1193,20 +1202,26 @@ fn is_signed_thinking(block: &Value) -> bool {
 /// `redacted_thinking` carries only provider ciphertext under `data`, so
 /// there is no plaintext in it to screen.
 ///
-/// Every text is marked outside the latest-turn window, as it always has
-/// been on this route.
+/// Each text carries whether its message sits in the latest-turn window,
+/// judged as [`redact_anthropic_request`] judges the slots it does offer.
 pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
     body.get("messages")
         .and_then(Value::as_array)
         .map(|msgs| {
+            let window_from = anthropic_latest_turn_start(msgs);
             msgs.iter()
-                .filter_map(|m| m.get("content").and_then(Value::as_array))
-                .flatten()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
-                .filter(|b| is_signed_thinking(b))
-                .filter_map(|b| b.get("thinking").and_then(Value::as_str))
-                .filter(|t| !t.is_empty())
-                .map(|t| (t.to_owned(), false))
+                .enumerate()
+                .filter_map(|(i, m)| {
+                    let is_system = m.get("role").and_then(Value::as_str) == Some("system");
+                    let blocks = m.get("content").and_then(Value::as_array)?;
+                    Some((i >= window_from && !is_system, blocks))
+                })
+                .flat_map(|(in_turn, blocks)| blocks.iter().map(move |b| (in_turn, b)))
+                .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                .filter(|(_, b)| is_signed_thinking(b))
+                .filter_map(|(in_turn, b)| Some((in_turn, b.get("thinking")?.as_str()?)))
+                .filter(|(_, t)| !t.is_empty())
+                .map(|(in_turn, t)| (t.to_owned(), in_turn))
                 .collect()
         })
         .unwrap_or_default()
@@ -1610,7 +1625,9 @@ pub fn redact_transcription_response(
         return None;
     }
     let mut counts = RedactionCounts::new();
-    if let Ok(mut json) = serde_json::from_slice::<Value>(body) {
+    // A plain-text transcript of digits alone is JSON too, a number.
+    let json = serde_json::from_slice::<Value>(body).ok();
+    if let Some(mut json) = json.filter(Value::is_object) {
         let before = crate::transcript_words::Texts::of(&json);
         apply_to_text_beside_logprobs(
             chain,
@@ -1678,54 +1695,44 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
     if !chain.redacts_output() {
         return counts;
     }
-    // A choice whose text this rewrites loses the log probabilities of
-    // that text.
+    // A choice whose text or tool-call input this rewrites loses the log
+    // probabilities of the tokens it was made of.
     let choices = std::iter::once((&mut resp.message, &mut resp.logprobs)).chain(
         resp.more_choices
             .iter_mut()
             .map(|c| (&mut c.message, &mut c.logprobs)),
     );
     for (message, logprobs) in choices {
-        let before = (
-            message.content.clone(),
-            message.content_blocks.clone(),
-            message.extra.get("refusal").cloned(),
-        );
+        let mut local = RedactionCounts::new();
         if let Some(content) = message.content.as_mut() {
-            apply_to_string(chain, Direction::Output, content, &mut counts);
+            apply_to_string(chain, Direction::Output, content, &mut local);
         } else if let Some(parts) = message.content_blocks.as_mut() {
             for part in parts.iter_mut() {
                 if part.get("type").and_then(Value::as_str) == Some("text") {
                     if let Some(text) = part.get_mut("text") {
-                        apply_to_value_string(chain, Direction::Output, text, &mut counts);
+                        apply_to_value_string(chain, Direction::Output, text, &mut local);
                     }
                 }
             }
         }
         if let Some(refusal) = message.extra.get_mut("refusal") {
-            apply_to_value_string(chain, Direction::Output, refusal, &mut counts);
+            apply_to_value_string(chain, Direction::Output, refusal, &mut local);
         }
         if let Some(tool_calls) = message.extra.get_mut("tool_calls") {
-            redact_tool_call_arguments(chain, Direction::Output, tool_calls, &mut counts);
+            redact_tool_call_arguments(chain, Direction::Output, tool_calls, &mut local);
         }
         if let Some(call) = message.extra.get_mut("function_call") {
             offer_tool_name(chain, Direction::Output, call.get("name"));
             if let Some(Value::String(s)) = call.get_mut("arguments") {
                 let mut owned = std::mem::take(s);
-                redact_json_encoded(chain, Direction::Output, &mut owned, &mut counts);
+                redact_json_encoded(chain, Direction::Output, &mut owned, &mut local);
                 *s = owned;
             }
         }
-        let after = (
-            &message.content,
-            &message.content_blocks,
-            message.extra.get("refusal"),
-        );
-        if (&before.0, &before.1, before.2.as_ref()) != after
-            && logprobs.as_ref().is_some_and(|v| !v.is_null())
-        {
+        if !local.is_empty() && logprobs.as_ref().is_some_and(|v| !v.is_null()) {
             *logprobs = Some(Value::Null);
         }
+        merge_counts(&mut counts, local);
     }
     redact_provider_fields(chain, &mut resp.provider_fields, &mut counts);
     counts
@@ -1750,6 +1757,14 @@ fn redact_provider_fields(
 pub(crate) fn drop_chunk_logprobs(chunk: &mut ChatChunk) {
     if chunk.logprobs.as_ref().is_some_and(|v| !v.is_null()) {
         chunk.logprobs = Some(Value::Null);
+    }
+}
+
+/// [`drop_chunk_logprobs`] on every chunk of `choice`, as a buffered answer
+/// loses them for the whole choice.
+fn drop_choice_logprobs(chunks: &mut [ChatChunk], choice: u32) {
+    for chunk in chunks.iter_mut().filter(|c| c.choice_index == choice) {
+        drop_chunk_logprobs(chunk);
     }
 }
 
@@ -1919,7 +1934,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
         };
         function.get_mut("arguments")
     }
-    for sites in channels.values() {
+    for (&(choice, _), sites) in &channels {
         let wrapped = sites.iter().any(|&(ci, ti)| {
             function_of(&chunks[ci], ti).is_some_and(|f| f.get(WRAPPED_INPUT).is_some())
         });
@@ -1954,6 +1969,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 });
             }
         }
+        drop_choice_logprobs(chunks, choice);
         merge_counts(&mut counts, local);
     }
     fn custom_input_slot(chunk: &mut ChatChunk, ti: usize) -> Option<&mut Value> {
@@ -1965,7 +1981,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
             .get_mut("custom")?
             .get_mut("input")
     }
-    for sites in custom_channels.values() {
+    for (&(choice, _), sites) in &custom_channels {
         let mut joined: String = sites
             .iter()
             .filter_map(|&(ci, ti)| {
@@ -1995,6 +2011,7 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
                 });
             }
         }
+        drop_choice_logprobs(chunks, choice);
         merge_counts(&mut counts, local);
     }
 
@@ -5199,6 +5216,19 @@ mod tests {
         assert_eq!(rewritten, b"speaker: [EMAIL_REDACTED]\n");
         assert_eq!(counts.get("email"), Some(&1));
         assert!(redact_transcription_response(chain.as_ref(), b"all clean\n").is_none());
+        // Digits alone are a JSON document too.
+        let phone = aisix_guardrails::PiiGuardrail::new(
+            vec![
+                aisix_guardrails::builtin_rule("china_mobile", aisix_guardrails::PiiAction::Mask)
+                    .unwrap(),
+            ],
+            aisix_core::models::GuardrailHookPoint::Output,
+            1 << 20,
+            false,
+        );
+        let (rewritten, _) =
+            redact_transcription_response(&phone, b"13812345678").expect("rewrite");
+        assert_eq!(rewritten, b"[CHINA_MOBILE_REDACTED]");
     }
 
     // ── remote segment moderation (#932 bedrock follow-up) ──────────────
