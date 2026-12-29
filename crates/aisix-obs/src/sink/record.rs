@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::truncate::{omit_base64_media_in_json, truncate_content, truncate_sse};
+use super::truncate::{truncate_content, truncate_sse, truncate_without_media};
 use crate::usage::UsageEvent;
 
 /// Current canonical event schema version, emitted on every [`SinkRecord`]
@@ -291,8 +291,7 @@ impl CapturedContent {
     /// over the cap. A prompt that is not JSON has no fields to recognise and is
     /// only truncated.
     pub fn new(prompt: &str, response: &str, max_bytes: usize) -> Self {
-        let prompt = omit_base64_media_in_json(prompt);
-        let (prompt, p_cut) = truncate_content(&prompt, max_bytes);
+        let (prompt, p_cut) = truncate_without_media(prompt, max_bytes);
         let (response, r_cut) = truncate_content(response, max_bytes);
         Self {
             prompt: prompt.into_owned(),

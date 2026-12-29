@@ -23,7 +23,8 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Value};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{json, Map, Value};
 
 /// The client-facing protocol an output was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +148,10 @@ impl OutputCollector {
 
     /// Bytes of an SSE response, as handed to the caller.
     pub fn feed_sse(&mut self, bytes: &[u8]) {
+        // Nothing is added to a cut capture.
+        if self.truncated {
+            return;
+        }
         let Ok(events) = self.decoder.feed(bytes) else {
             // A frame outgrew the decoder: what follows is lost, so the
             // capture is incomplete.
@@ -154,8 +159,11 @@ impl OutputCollector {
             return;
         };
         for event in events {
+            if self.truncated {
+                return;
+            }
             if let aisix_gateway::SseEvent::Data(payload) = event {
-                if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+                if let Some(value) = read_fields(EVENT_FIELDS, &payload) {
                     self.observe_event(&value);
                 }
             }
@@ -163,9 +171,11 @@ impl OutputCollector {
     }
 
     pub fn finish(mut self) -> OutputCapture {
-        if let Ok(Some(aisix_gateway::SseEvent::Data(payload))) = self.decoder.finish() {
-            if let Ok(value) = serde_json::from_str::<Value>(&payload) {
-                self.observe_event(&value);
+        if !self.truncated {
+            if let Ok(Some(aisix_gateway::SseEvent::Data(payload))) = self.decoder.finish() {
+                if let Some(value) = read_fields(EVENT_FIELDS, &payload) {
+                    self.observe_event(&value);
+                }
             }
         }
         OutputCapture {
@@ -643,6 +653,130 @@ impl OutputCollector {
     }
 }
 
+/// Every field [`OutputCollector::observe_event`] reads, on any wire. The rest
+/// of an event — log probabilities, a generated image, the response object a
+/// Responses stream repeats — can be many times what is read.
+const EVENT_FIELDS: &[&str] = &[
+    "args",
+    "arguments",
+    "call_id",
+    "candidates",
+    "choices",
+    "content",
+    "content_block",
+    "content_index",
+    "custom",
+    "delta",
+    "execution",
+    "function",
+    "functionCall",
+    "id",
+    "index",
+    "input",
+    "item",
+    "name",
+    "output_index",
+    "partial_json",
+    "parts",
+    "reasoning",
+    "reasoning_content",
+    "summary",
+    "summary_index",
+    "text",
+    "thinking",
+    "thought",
+    "tool_calls",
+    "type",
+];
+
+/// Every field [`ResponsesFinishObserver`] and [`responses_finish_reason`] read.
+const FINISH_FIELDS: &[&str] = &[
+    "execution",
+    "incomplete_details",
+    "output",
+    "reason",
+    "response",
+    "status",
+    "type",
+];
+
+/// A tool call's arguments, whose own fields the model named.
+const ARGUMENT_FIELDS: [&str; 3] = ["args", "arguments", "input"];
+
+/// `payload` with only the `keep` fields of its objects, at any depth;
+/// `None` when it is not JSON.
+fn read_fields(keep: &'static [&'static str], payload: &str) -> Option<Value> {
+    let mut de = serde_json::Deserializer::from_str(payload);
+    let value = Fields(keep).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(value)
+}
+
+#[derive(Clone, Copy)]
+struct Fields(&'static [&'static str]);
+
+impl<'de> DeserializeSeed<'de> for Fields {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element_seed(self)? {
+            out.push(item);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if !self.0.contains(&key.as_ref()) {
+                map.next_value::<IgnoredAny>()?;
+            } else if ARGUMENT_FIELDS.contains(&key.as_ref()) {
+                out.insert(key.into_owned(), map.next_value()?);
+            } else {
+                out.insert(key.into_owned(), map.next_value_seed(self)?);
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
 fn is_client_execution(item: &Value) -> bool {
     item.get("execution").and_then(Value::as_str) == Some("client")
 }
@@ -710,7 +844,7 @@ impl ResponsesFinishObserver {
             {
                 continue;
             }
-            if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+            if let Some(value) = read_fields(FINISH_FIELDS, &payload) {
                 if matches!(
                     value.get("type").and_then(Value::as_str),
                     Some("response.completed" | "response.incomplete" | "response.failed")
@@ -1014,5 +1148,52 @@ mod tests {
                 {"type":"text","content":"Done"},
             ])
         );
+    }
+
+    #[test]
+    fn a_streamed_events_unread_fields_are_not_built_and_arguments_are_whole() {
+        let logprobs: Vec<Value> = (0..50)
+            .map(|i| json!({"token": "x", "bytes": [i]}))
+            .collect();
+        let event = json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "logprobs": logprobs,
+            "response": {"tools": [{"type": "function", "name": "f"}]},
+            "item": {"type": "tool_search_call", "call_id": "c", "execution": "client",
+                "result": "aGk=", "arguments": {"logprobs": [1], "query": {"response": "x"}}},
+        });
+        assert_eq!(
+            read_fields(EVENT_FIELDS, &event.to_string()).unwrap(),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {"type": "tool_search_call", "call_id": "c", "execution": "client",
+                    "arguments": {"logprobs": [1], "query": {"response": "x"}}},
+            })
+        );
+
+        let mut c = OutputCollector::new(OutputWire::OpenAiResponses, 4096);
+        c.feed_sse(&sse(&[event]));
+        assert_eq!(
+            parts(&c.finish()),
+            json!([{"type": "tool_call", "id": "c",
+                "name": aisix_gateway::tool_calls::CLIENT_TOOL_SEARCH_NAME,
+                "arguments": {"logprobs": [1], "query": {"response": "x"}}}])
+        );
+    }
+
+    #[test]
+    fn a_cut_responses_stream_keeps_the_text_captured_before_the_cut() {
+        let mut c = OutputCollector::new(OutputWire::OpenAiResponses, 8);
+        c.feed_sse(&sse(&[
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "kept"}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "past the cap"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message",
+                "content": [{"type": "output_text", "text": "kept past the cap"}]}}),
+        ]));
+        let out = c.finish();
+        assert!(out.truncated);
+        assert_eq!(parts(&out), json!([{"type": "text", "content": "kept"}]));
     }
 }
