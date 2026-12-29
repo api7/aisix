@@ -2306,7 +2306,16 @@ async fn dispatch(
                                 // relay sees the whole stream (and records TTFT
                                 // on it); the wrapper keeps enforcing the read
                                 // timeout on the rest.
-                                up.peek().await
+                                crate::token_estimate::first_chunk_recorded_on_cancel(
+                                    attempt_started,
+                                    crate::token_estimate::RateCommit::new(
+                                        &state.limiter,
+                                        [Some(&reservation), member_reservation.as_ref()],
+                                        chat_committed_tokens,
+                                    ),
+                                    up.peek(),
+                                )
+                                .await
                             } else {
                                 Ok(up)
                             }
@@ -6511,18 +6520,16 @@ fn settle_completion(
     // future before the first chunk was pulled), the upstream's
     // `usage` block is meaningless for billing — no completion
     // tokens crossed the wire to the client. Zero out the
-    // completion-side counters but keep `prompt_tokens` (the
-    // prompt was processed by upstream regardless, and the
-    // industry contract is "prompts always billed").
+    // completion-side counters but keep the input side, cache reads
+    // and writes included (the prompt was processed by upstream
+    // regardless, and the industry contract is "prompts always
+    // billed").
     if delivered == 0 {
         c.completion_tokens = 0;
         c.reasoning_tokens = 0;
         // The upstream's total describes counters no longer being
         // recorded.
         c.upstream_total_tokens = None;
-        c.cache_creation_tokens = 0;
-        c.cache_creation_ttl = c.cache_creation_ttl.without_cache_creation();
-        c.cache_read_tokens = 0;
         c.total_tokens = c.prompt_tokens as u64;
     }
     // Token-estimation fallback (AISIX-Cloud#1074), after the #419
@@ -6709,6 +6716,11 @@ impl<F: FnOnce(StreamCompletion)> CompleteOnDrop<F> {
         let Some((f, mut c)) = self.slot.take() else {
             return;
         };
+        // The stream ended before a chunk carried what the upstream had
+        // already reported.
+        if let Some(started) = aisix_gateway::response_tap::take_started_usage() {
+            c.observe_usage(&started, &mut None);
+        }
         // Snapshot the wire-delivered count for telemetry visibility
         // AND for the cost-leak gate below.
         let delivered = self.delivered.load(Ordering::Relaxed);
@@ -9007,15 +9019,15 @@ mod complete_on_drop_tests {
             "completion_tokens must zero when delivered==0 (#419)"
         );
         assert_eq!(out.reasoning_tokens, 0, "reasoning_tokens must zero");
-        assert_eq!(out.cache_creation_tokens, 0, "cache_creation must zero");
-        assert_eq!(out.cache_read_tokens, 0, "cache_read must zero");
+        assert_eq!(out.cache_creation_tokens, 1, "input side preserved");
+        assert_eq!(out.cache_read_tokens, 1, "input side preserved");
         assert_eq!(
             out.prompt_tokens, 10,
             "prompt_tokens preserved — prompt was processed regardless of delivery"
         );
         assert_eq!(
-            out.total_tokens, 10,
-            "total_tokens recomputed = prompt_tokens only when completion-side zeroed"
+            out.total_tokens, 12,
+            "total_tokens recomputed from the input side when completion-side zeroed"
         );
         assert_eq!(out.chunks_delivered, 0, "Drop must persist delivered count");
     }

@@ -548,6 +548,34 @@ pub(crate) async fn run_recorded_on_cancel<R: Send + 'static>(
     result
 }
 
+/// Run `first_chunk`, the wait for a stream's first chunk before the
+/// response is committed, so that a caller that hangs up during it is
+/// accounted for the usage the upstream had reported by then
+/// ([`aisix_gateway::response_tap::note_started_usage`]), charged to `rate`.
+pub(crate) async fn first_chunk_recorded_on_cancel<R>(
+    attempt_started: std::time::Instant,
+    rate: Option<RateCommit>,
+    first_chunk: impl std::future::Future<Output = R>,
+) -> R {
+    crate::attribution::publish_cancelled_usage(Box::new(move || {
+        let Some(usage) = aisix_gateway::response_tap::take_started_usage() else {
+            return CancelledUsage::default();
+        };
+        let usage = CancelledUsage {
+            usage,
+            answered_after_ms: Some(crate::attempt::measured_ms(attempt_started.elapsed())),
+            ..CancelledUsage::default()
+        };
+        if let Some(rate) = rate {
+            rate.commit(&usage);
+        }
+        usage
+    }));
+    let first = first_chunk.await;
+    crate::attribution::settle_cancelled_usage();
+    first
+}
+
 /// [`fill_missing`] for a non-streamed response, recorded by the cancel
 /// guard if the caller leaves while it is counted (see
 /// [`run_recorded_on_cancel`]). `upstream` is the response's usage as the

@@ -2622,7 +2622,17 @@ async fn responses_cross_provider_to_target(
         let upstream = crate::stream_timeout::with_read_timeout(upstream, stream_budget);
         let upstream: aisix_gateway::ChatChunkStream = if timeouts.stream_configured {
             let mut upstream = upstream;
-            let first_chunk = match upstream.next().await {
+            let first_chunk = match crate::token_estimate::first_chunk_recorded_on_cancel(
+                attempt_started,
+                crate::token_estimate::RateCommit::new(
+                    &state.limiter,
+                    [reservation.as_ref(), member_reservation.as_ref()],
+                    responses_committed_tokens,
+                ),
+                upstream.next(),
+            )
+            .await
+            {
                 Some(Ok(chunk)) => chunk,
                 Some(Err(err)) => {
                     if let Some((ttl, reason)) =

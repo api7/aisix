@@ -2829,15 +2829,21 @@ impl StreamState {
     /// as [`ChatChunk::accounting_usage`]. The client sees them only on the
     /// terminal `message_delta` usage, but a stream that stops before that
     /// event is still accounted with the input and cache counts the
-    /// upstream reported, rather than an estimate.
+    /// upstream reported, rather than an estimate. One that stops before
+    /// even a first chunk is accounted from
+    /// [`aisix_gateway::response_tap::note_started_usage`].
     ///
     /// The first chunk that shows the client something (its answer, or how
     /// it ended) opens the message with its `role`: OpenAI SDKs that
     /// accumulate a stream fail without one.
     pub fn next_chunk(&mut self, event: &AnthropicStreamEvent) -> Option<ChatChunk> {
         self.update(event);
+        if matches!(event, AnthropicStreamEvent::MessageStart { .. }) {
+            aisix_gateway::response_tap::note_started_usage(self.start_usage.clone());
+        }
         let mut chunk = self.to_chunk(event)?;
         if let Some(start) = self.start_usage.take() {
+            aisix_gateway::response_tap::note_started_usage(None);
             if chunk.usage.is_none() {
                 chunk.accounting_usage = Some(start);
             }

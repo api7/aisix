@@ -4797,13 +4797,10 @@ fn settle_anthropic_usage(
     usage.chunks_delivered = delivered;
     if delivered == 0 {
         // No bytes crossed the wire (client aborted before the
-        // first chunk). Don't bill the completion side; keep
-        // prompt_tokens per the "prompts always billed"
-        // industry contract (#419 parity).
+        // first chunk). Don't bill the completion side; keep the
+        // input side, cache reads and writes included, per the
+        // "prompts always billed" industry contract (#419 parity).
         usage.completion_tokens = 0;
-        usage.cache_creation_tokens = 0;
-        usage.cache_creation_ttl = aisix_gateway::CacheCreationTtl::NONE;
-        usage.cache_read_tokens = 0;
     }
     // Token-estimation fallback (AISIX-Cloud#1074), after the #419
     // gate. A floor-only completion count (message_start placeholder,

@@ -298,6 +298,8 @@ pub struct ResponseHeaderTap {
     sse: Option<SseObserver>,
     sse_credential: Option<SseCredentialObserver>,
     sse_model: Mutex<SseModelScope>,
+    /// See [`note_started_usage`].
+    started_usage: Mutex<Option<crate::UsageStats>>,
 }
 
 impl ResponseHeaderTap {
@@ -370,7 +372,14 @@ impl ResponseHeaderTap {
         }))
     }
 
+    fn started_usage(&self) -> std::sync::MutexGuard<'_, Option<crate::UsageStats>> {
+        self.started_usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn record(&self, headers: &http::HeaderMap, body: Option<Arc<UpstreamBodyTap>>) {
+        *self.started_usage() = None;
         let mut current = self.lock();
         *current = UpstreamResponseCapture {
             received: true,
@@ -439,6 +448,21 @@ pub fn note_billed_prompt_tokens(tokens: u32) {
 pub fn billed_prompt_tokens() -> u32 {
     TAP.try_with(|tap| tap.lock().billed_prompt_tokens)
         .unwrap_or(0)
+}
+
+/// Record the usage a streaming upstream reported before anything a chunk
+/// could carry (Claude's `message_start`, ahead of thinking it streams none
+/// of), and `None` once a chunk carries it. A caller that leaves in between
+/// is accounted from here.
+pub fn note_started_usage(usage: Option<crate::UsageStats>) {
+    let _ = TAP.try_with(|tap| *tap.started_usage() = usage);
+}
+
+/// Take what [`note_started_usage`] last recorded.
+pub fn take_started_usage() -> Option<crate::UsageStats> {
+    TAP.try_with(|tap| tap.started_usage().take())
+        .ok()
+        .flatten()
 }
 
 /// Record the source of the credential in the upstream's own auth slot.

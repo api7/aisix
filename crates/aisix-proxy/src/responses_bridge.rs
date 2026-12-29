@@ -3153,6 +3153,26 @@ pub struct ResponsesStreamCompletion {
     est_output_text: String,
 }
 
+impl ResponsesStreamCompletion {
+    fn observe_usage(&mut self, u: &aisix_gateway::chat::UsageStats) {
+        self.prompt_tokens = self.prompt_tokens.max(u.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.max(u.completion_tokens);
+        self.usage_reported = self.usage_reported.or(u.reported);
+        self.reasoning_tokens = self.reasoning_tokens.max(u.reasoning_tokens);
+        self.cached_prompt_tokens = self.cached_prompt_tokens.max(u.cached_prompt_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.max(u.cache_write_tokens);
+        self.modality = self.modality.max_fieldwise(&u.modality);
+        self.cache_creation_ttl = self.cache_creation_ttl.max_fieldwise(&u.cache_creation_ttl);
+        self.cache_creation_tokens = self.cache_creation_tokens.max(u.cache_creation_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.max(u.cache_read_tokens);
+        aisix_gateway::chat::merge_stream_upstream_total(
+            &mut self.upstream_total_tokens,
+            u.upstream_total_tokens,
+        );
+        self.reasoning_folded_into_completion = u.reasoning_folded_into_completion;
+    }
+}
+
 impl crate::attempt::RecordsStreamRefusal for ResponsesStreamCompletion {
     fn refusal_slots(&mut self) -> (&mut bool, &mut Option<crate::attempt::StreamRefusal>) {
         (&mut self.guardrail_blocked, &mut self.refusal)
@@ -3222,6 +3242,11 @@ impl<F: FnOnce(ResponsesStreamCompletion)> CompleteOnDrop<F> {
 impl<F: FnOnce(ResponsesStreamCompletion)> Drop for CompleteOnDrop<F> {
     fn drop(&mut self) {
         if let Some((f, mut comp)) = self.slot.take() {
+            // The stream ended before a chunk carried what the upstream had
+            // already reported.
+            if let Some(started) = aisix_gateway::response_tap::take_started_usage() {
+                comp.observe_usage(&started);
+            }
             // Token-estimation fallback (AISIX-Cloud#1074): fill the
             // counters the upstream never reported from the request +
             // the accumulated output text.
@@ -3406,21 +3431,7 @@ pub fn build_responses_bridge_stream(
                             }
                         }
                         if let Some(u) = chunk.usage.as_ref().or(chunk.accounting_usage.as_ref()) {
-                            comp.prompt_tokens = comp.prompt_tokens.max(u.prompt_tokens);
-                            comp.completion_tokens = comp.completion_tokens.max(u.completion_tokens);
-                            comp.usage_reported = comp.usage_reported.or(u.reported);
-                            comp.reasoning_tokens = comp.reasoning_tokens.max(u.reasoning_tokens);
-                            comp.cached_prompt_tokens = comp.cached_prompt_tokens.max(u.cached_prompt_tokens);
-                            comp.cache_write_tokens = comp.cache_write_tokens.max(u.cache_write_tokens);
-                            comp.modality = comp.modality.max_fieldwise(&u.modality);
-                            comp.cache_creation_ttl = comp.cache_creation_ttl.max_fieldwise(&u.cache_creation_ttl);
-                            comp.cache_creation_tokens = comp.cache_creation_tokens.max(u.cache_creation_tokens);
-                            comp.cache_read_tokens = comp.cache_read_tokens.max(u.cache_read_tokens);
-                            aisix_gateway::chat::merge_stream_upstream_total(
-                                &mut comp.upstream_total_tokens,
-                                u.upstream_total_tokens,
-                            );
-                            comp.reasoning_folded_into_completion = u.reasoning_folded_into_completion;
+                            comp.observe_usage(u);
                         }
                     }
                     // Window hold: the chunk waits until its window scans
