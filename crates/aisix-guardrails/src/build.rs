@@ -1240,23 +1240,21 @@ impl Guardrail for MonitorGuardrail {
         self.inner.runs_on_output()
     }
 
-    /// Forwarded, NOT forced false. A monitor row still participates in
-    /// the proxy-raised `unscannable_body` refusals — that is a settled
-    /// product decision, not an oversight (monitor mode downgrades a
-    /// guardrail's own verdict, and these refusals have none). Forcing
-    /// either hook predicate to `false` here would also disable
-    /// end-of-stream OBSERVATION, which `responses.rs` gates on
-    /// `runs_on_output`; a monitor row exists precisely to observe.
+    /// Forwarded: a monitor row reads its side of the exchange, which is
+    /// also what makes content it could not read count as a bypass.
     fn runs_on_input(&self) -> bool {
         self.inner.runs_on_input()
     }
 
+    /// Never, whatever the row's `fail_open` says: a monitor row refuses
+    /// nothing, content the gateway could not give it included.
     fn fails_closed_on_input(&self) -> bool {
-        self.inner.fails_closed_on_input()
+        false
     }
 
+    /// See [`Self::fails_closed_on_input`].
     fn fails_closed_on_output(&self) -> bool {
-        self.inner.fails_closed_on_output()
+        false
     }
 
     /// Forward the bind and re-wrap. A monitor-mode row is the one an
@@ -2196,6 +2194,40 @@ mod tests {
                 (1000, 100, crate::WindowVouch::Observes),
             ]
         );
+    }
+
+    /// A monitor row refuses nothing, content the gateway could not give it
+    /// included, but it still reads its side: that content is a bypass. An
+    /// enforcing fail-closed row beside it refuses as before.
+    #[test]
+    fn a_monitor_row_does_not_refuse_content_it_could_not_read() {
+        let row = |mode: &str, fail_open: bool| {
+            let row = parse(&format!(
+                r#"{{
+                    "name": "{mode}-{fail_open}",
+                    "kind": "keyword",
+                    "enforcement_mode": "{mode}",
+                    "fail_open": {fail_open},
+                    "patterns": [{{ "kind": "literal", "value": "x" }}]
+                }}"#
+            ));
+            build_one(&row, None, &GuardrailEmbedderSlot::none())
+                .unwrap()
+                .unwrap()
+        };
+        for (rows, refuses) in [
+            (vec![row("monitor", false)], false),
+            (vec![row("monitor", false), row("block", true)], false),
+            (vec![row("monitor", false), row("block", false)], true),
+        ] {
+            let chain = crate::GuardrailChain::new(rows)
+                .with_audit_log(Some(Arc::new(crate::GuardrailAuditLog::new())));
+            assert!(chain.runs_on_input() && chain.runs_on_output());
+            assert_eq!(chain.refuses_unevaluable_input(), refuses);
+            assert_eq!(chain.refuses_unevaluable_output(), refuses);
+            chain.record_unevaluable_input_bypass("unscannable_body");
+            assert_eq!(chain.bypass_reason().is_some(), !refuses);
+        }
     }
 
     fn parse(json: &str) -> DomainGuardrail {

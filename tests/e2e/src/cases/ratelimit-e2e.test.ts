@@ -411,7 +411,7 @@ describe("rate limit e2e: expired local keys are reclaimed under traffic while l
     );
     const port = (upstreamServer.address() as AddressInfo).port;
 
-    app = await spawnApp({ threadPerCore: false });
+    app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
 
     const pk = await seed.createProviderKey({
