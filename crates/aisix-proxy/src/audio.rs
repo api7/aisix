@@ -2177,9 +2177,11 @@ async fn multipart_dispatch(
             .iter()
             .map(|e| &e.value),
     );
-    let captured_prompt = content_cap.map(|_| captured_transcription_fields(&fields));
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        captured_transcription_fields(&fields)
+    });
     if let Some(prompt) = &captured_prompt {
-        crate::usage_attr::note_failure_request(snapshot, || prompt.clone());
+        prompt.note_for_failure();
     }
 
     let model_rl =
@@ -2593,7 +2595,6 @@ async fn multipart_dispatch(
             let redactions_c = redactions.clone();
             let input_monitor_hits = monitor_hits.clone();
             let client_c = client_ctx.clone();
-            let captured_prompt_c = captured_prompt.clone();
             // The winner's event measures its own attempt, to the end of the
             // stream — not the attempts that failed before it (#655).
             let winner_c = routing_out.winner().cloned();
@@ -2631,12 +2632,8 @@ async fn multipart_dispatch(
                     // than the one the request started on (#941).
                     let snap = state_c.snapshot.load();
                     let pk = crate::usage_attr::ResolvedPk::resolve(&snap, &pk_id_c);
-                    let captured_content = match (&captured_prompt_c, content_cap) {
-                        (Some(prompt), Some(cap)) => {
-                            Some(CapturedContent::new(prompt, &outcome.text(), cap as usize))
-                        }
-                        _ => None,
-                    };
+                    let captured_content =
+                        captured_prompt.map(|request| request.answered(&outcome.text()));
                     let mut monitor_hits = input_monitor_hits;
                     monitor_hits.extend(outcome.output_hits.iter().cloned());
                     let mut redactions = redactions_c;
@@ -2917,12 +2914,9 @@ async fn multipart_dispatch(
                 // content capture, matching the chat surface. A transcript
                 // refused at the buffer cap records the prompt alone, as
                 // every other route's cap refusal does.
-                captured_content: match (over_cap, &captured_prompt, content_cap) {
-                    (true, Some(prompt), Some(cap)) => {
-                        Some(CapturedContent::new(prompt, "", cap as usize))
-                    }
-                    _ => None,
-                },
+                captured_content: captured_prompt
+                    .filter(|_| over_cap)
+                    .map(|request| request.answered("")),
             });
         }
     }
@@ -2937,14 +2931,11 @@ async fn multipart_dispatch(
     // Content capture (#700): the transcript the caller sees — read from
     // the POST-redaction body so masked PII stays masked in the exported
     // content.
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
+    let captured_content = captured_prompt.map(|request| {
+        request.answered(
             &transcript.unwrap_or_else(|| String::from_utf8_lossy(&body_bytes).into_owned()),
-            cap as usize,
-        )),
-        _ => None,
-    };
+        )
+    });
 
     let mut out = axum::response::Response::new(axum::body::Body::from(body_bytes));
     copy_response_header(&upstream_headers, &mut out, header::CONTENT_TYPE);
@@ -4838,9 +4829,7 @@ mod tests {
     #[test]
     fn an_aac_file_of_zero_length_frames_is_not_measured() {
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            tx.send(super::probe_audio_duration_seconds(&adts(100, 7, 0)))
-        });
+        std::thread::spawn(move || tx.send(super::probe_audio_duration_seconds(&adts(100, 7, 0))));
         assert_eq!(
             rx.recv_timeout(std::time::Duration::from_secs(10)),
             Ok(None),

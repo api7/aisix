@@ -493,9 +493,10 @@ async fn dispatch(
             .iter()
             .map(|e| &e.value),
     );
-    let captured_prompt = content_cap.map(|_| captured_edit_fields(&fields));
+    let captured_prompt =
+        crate::usage_attr::CapturedRequest::new(content_cap, || captured_edit_fields(&fields));
     if let Some(prompt) = &captured_prompt {
-        crate::usage_attr::note_failure_request(snapshot, || prompt.clone());
+        prompt.note_for_failure();
     }
 
     let model_rl =
@@ -782,14 +783,8 @@ async fn dispatch(
         .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
         .await;
 
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &crate::images::captured_image_response(&resp_json),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content = captured_prompt
+        .map(|request| request.answered(&crate::images::captured_image_response(&resp_json)));
 
     Ok(EditsDispatchSuccess {
         response: Json(resp_json).into_response(),

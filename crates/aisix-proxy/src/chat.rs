@@ -2556,7 +2556,8 @@ async fn dispatch(
         // Capture the prompt for content-capturing exporters; the response is
         // assembled inside the stream into `comp.response_text`. Both gated on
         // `content_cap` (None on the common content-free path).
-        let captured_prompt_for_telem = content_cap.map(|_| captured_request_json(req));
+        let captured_prompt_for_telem =
+            crate::usage_attr::CapturedRequest::new(content_cap, || captured_request_json(req));
         // #790: the bridge sets `stream_options.include_usage` on every
         // streaming upstream leg, whatever the client sent — the usage that
         // produces is for the gateway's own accounting. It reaches the
@@ -2676,14 +2677,7 @@ async fn dispatch(
                 &client_for_telem,
                 // Prompt captured up front, response assembled across the
                 // stream into `comp.response_text`; both gated on the cap.
-                match (&captured_prompt_for_telem, content_cap) {
-                    (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                        prompt,
-                        &comp.response_text,
-                        cap as usize,
-                    )),
-                    _ => None,
-                },
+                captured_prompt_for_telem.map(|request| request.answered(&comp.response_text)),
                 // The stream's Drop-guard emit IS the request's end —
                 // body EOF or client drop.
                 /* terminal */

@@ -575,7 +575,9 @@ async fn dispatch(
     .await;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(&body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(&body).unwrap_or_default()
+    });
     let crate::routing::Dispatched {
         value: (answered, provider_label, pk_id),
         target,
@@ -756,14 +758,8 @@ async fn dispatch(
             // Content capture (AISIX-Cloud#947): the completion text from the
             // POST-redaction body, so the exported content matches what the
             // caller received.
-            let captured_content = match (&captured_prompt, content_cap) {
-                (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                    prompt,
-                    &completion_output_text(&resp_json),
-                    cap as usize,
-                )),
-                _ => None,
-            };
+            let captured_content = captured_prompt
+                .map(|request| request.answered(&completion_output_text(&resp_json)));
 
             Ok(CompletionDispatchSuccess {
                 response: Json(resp_json).into_response(),

@@ -716,7 +716,9 @@ async fn dispatch(
         },
     )
     .await;
-    let captured_prompt = content_cap.map(|_| String::from_utf8_lossy(raw).into_owned());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        String::from_utf8_lossy(raw).into_owned()
+    });
     let crate::routing::Dispatched {
         value: (body_bytes, answers, upstream, provider, pk_id, upstream_model),
         target,
@@ -789,14 +791,8 @@ async fn dispatch(
         .unwrap_or(body_bytes),
     };
 
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &String::from_utf8_lossy(&client_body),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content =
+        captured_prompt.map(|request| request.answered(&String::from_utf8_lossy(&client_body)));
 
     let mut resp = Response::new(axum::body::Body::from(client_body));
     resp.headers_mut().insert(
