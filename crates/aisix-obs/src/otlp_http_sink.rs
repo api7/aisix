@@ -3898,7 +3898,7 @@ mod tests {
                 ..PipelineConfig::default()
             },
         );
-        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
         let run = tokio::spawn(worker.run(cancel));
         assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(sample_event()))));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -3912,7 +3912,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(tokio::time::Instant::now())).unwrap();
         run.abort();
         last
     }

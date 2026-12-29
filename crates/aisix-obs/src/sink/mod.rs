@@ -28,8 +28,10 @@ pub use capabilities::{
 pub use datadog::{resolve_datadog_credential, DatadogSink};
 pub use manager::ExporterPipelines;
 pub use object_store::{build_object_store_sink, ObjectStoreSink};
+#[cfg(test)]
+pub(crate) use pipeline::DRAIN_RETRY_BUDGET;
 pub(crate) use pipeline::HTTP_BATCH_MAX_BYTES;
-pub use pipeline::{PipelineConfig, SinkHandle, SinkPipeline, SinkStatsSnapshot};
+pub use pipeline::{PipelineConfig, SinkHandle, SinkPipeline, SinkStatsSnapshot, StopSignal};
 pub(crate) use record::{is_mcp, speaks};
 pub use record::{CapturedContent, EventBatch, SinkContent, SinkRecord, SCHEMA_VERSION};
 pub use sls::{resolve_sls_credential, AliyunSlsSink};
