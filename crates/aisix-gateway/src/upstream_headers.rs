@@ -39,9 +39,11 @@
 //!
 //! Before #1167 the standard endpoints rebuilt the outbound header set from
 //! scratch and dropped every client header — the default this module
-//! preserves. `/passthrough/*` is the opposite policy (forward everything
-//! except what the route strips) and does not use this pipeline; there
-//! `forward_client_headers` overrides the strip instead.
+//! preserves. A passthrough route is the opposite policy (forward everything
+//! except what the route strips) and does not use this pipeline: there
+//! `forward_client_headers` overrides the strip, and the `default_headers` of
+//! the key an `inject` route sends replace the caller's headers of the same
+//! names.
 
 use std::collections::HashSet;
 

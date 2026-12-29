@@ -118,6 +118,7 @@ describe("forward_client_headers e2e: one capability across every proxy face", (
   let mcpUpstream: McpUpstream | undefined;
   let a2aUpstream: A2aUpstream | undefined;
   let etcdReachable = false;
+  let callerKeyId = "";
 
   const since = (mark: number): ReceivedRequest[] =>
     upstream!.receivedRequests.slice(mark);
@@ -373,7 +374,7 @@ describe("forward_client_headers e2e: one capability across every proxy face", (
       enabled: true,
     });
 
-    const callerKeyId = randomUUID();
+    callerKeyId = randomUUID();
 
     // Credential slots on `inject` hold whatever the ProviderKey lists, so
     // this one lists nothing at all.
@@ -436,6 +437,40 @@ describe("forward_client_headers e2e: one capability across every proxy face", (
       provider_key_id: anthropicRoutePk.id,
       forward_client_headers: ["x-api-key"],
     });
+    // Static headers the operator set on the key: the ones an upstream tells
+    // tenants apart by, a value no caller of this key resolves, and names the
+    // gateway or the caller's body already accounts for.
+    const configuredRequest = {
+      default_headers: {
+        "X-Tenant": "operator-tenant",
+        "x-key-owner": "${request.api_key.id}",
+        "x-team": "${request.api_key.team_id}",
+        authorization: "Bearer configured",
+        "api-key": "configured-second-credential",
+        "anthropic-version": "2023-02-02",
+        "content-type": "text/plain",
+      },
+    };
+    for (const [provider, path] of [["openai", "configured"], ["anthropic", "configured-anthropic"]]) {
+      const pk = await seed.createProviderKey({
+        display_name: `fwd-${path}-pk`,
+        api_key: GATEWAY_SECRET,
+        provider,
+        adapter: provider,
+        api_base: upstream.baseUrl,
+        request: configuredRequest,
+      });
+      await seed.createPassthroughRoute({
+        name: `fwd-route-${path}`,
+        path_prefix: `${ROUTE_PREFIX}-${path}`,
+        target_url: upstream.baseUrl,
+        auth_mode: "gateway_key",
+        credential_mode: "inject",
+        provider_key_id: pk.id,
+        forward_client_headers: ["x-*"],
+      });
+    }
+
     for (const [suffix, overrides] of [
       ["byo", {}],
       ["byo-glob", { forward_client_headers: ["x-*"] }],
@@ -778,6 +813,36 @@ describe("forward_client_headers e2e: one capability across every proxy face", (
     expect(seen.headers["x-api-key"]).toBe("caller-x-api-key");
     expect(occurrences(seen, "x-api-key")).toBe(1);
     expect(seen.headers.authorization).toBeUndefined();
+  });
+
+  test("an injecting route sends the headers configured on its key, not the caller's copies", async () => {
+    if (!etcdReachable) return;
+
+    const spoofed = {
+      authorization: `Bearer ${CALLER_KEY}`,
+      "x-tenant": "caller-tenant",
+      "x-key-owner": "caller-owner",
+      "x-team": "caller-team",
+    };
+    const seen = await callRoute("configured", spoofed);
+    expect(seen.headers["x-tenant"]).toBe("operator-tenant");
+    expect(seen.headers["x-key-owner"]).toBe(callerKeyId);
+    // Nothing resolves for this caller, and its own claim is not a stand-in.
+    expect(seen.headers["x-team"]).toBeUndefined();
+    for (const name of ["x-tenant", "x-key-owner", "authorization", "api-key", "content-type"]) {
+      expect(occurrences(seen, name), name).toBe(1);
+    }
+    expect(seen.headers.authorization).toBe(`Bearer ${GATEWAY_SECRET}`);
+    expect(seen.headers["api-key"]).toBe("configured-second-credential");
+    expect(seen.headers["content-type"]).toBe("application/json");
+    expect(seen.headers[PLAIN_HEADER]).toBe("kept");
+
+    for (const version of [{}, { "anthropic-version": "2023-01-01" }]) {
+      const anthropic = await callRoute("configured-anthropic", { ...spoofed, ...version });
+      expect(anthropic.headers["anthropic-version"]).toBe("2023-02-02");
+      expect(occurrences(anthropic, "anthropic-version")).toBe(1);
+      expect(anthropic.headers["x-api-key"]).toBe(GATEWAY_SECRET);
+    }
   });
 
   test("naming one slot beside a glob returns that slot and no other", async () => {

@@ -162,6 +162,10 @@ const ALWAYS_STRIP: &[&str] = &[
     "x-aisix-request-id",
 ];
 
+/// What describes the body, which a route relays as the caller sent it, so the
+/// key's `default_headers` has no say in them here.
+const DESCRIBES_RELAYED_BODY: &[&str] = &["content-encoding", "content-length", "content-type"];
+
 // ---------------------------------------------------------------------------
 // Routing entry points
 // ---------------------------------------------------------------------------
@@ -1123,6 +1127,22 @@ async fn dispatch(
         }
     }
     let needs_plain_response = output_guardrail_active || metering != Metering::Opaque;
+    // The headers the injected key's `default_headers` sets. A name it sets is
+    // the operator's: the caller's copy stays behind, even when the configured
+    // value does not resolve. A credential slot keeps the rules above.
+    let configured = pk_entry
+        .as_ref()
+        .and_then(|pk| pk.value.request.as_ref())
+        .filter(|_| route.credential_mode == PassthroughCredentialMode::Inject);
+    let is_configured = |name: &str| {
+        !DESCRIBES_RELAYED_BODY.contains(&name)
+            && configured.is_some_and(|request| {
+                request
+                    .default_headers
+                    .keys()
+                    .any(|set| set.eq_ignore_ascii_case(name))
+            })
+    };
     let mut builder = http_client.request(method.clone(), &url);
     for (name, value) in &incoming_headers {
         let lower = name.as_str().to_ascii_lowercase();
@@ -1144,6 +1164,9 @@ async fn dispatch(
             continue;
         }
         if strip.contains(&lower) && !forwards(&lower) {
+            continue;
+        }
+        if is_configured(&lower) && !aisix_core::displaces_a_gateway_header(&lower) {
             continue;
         }
         builder = builder.header(name, value);
@@ -1174,11 +1197,45 @@ async fn dispatch(
             // put two revisions on the wire and let the upstream pick.
             // A route relays the body verbatim and decodes nothing, so
             // the caller's revision is the right one to keep.
-            if !incoming_headers.contains_key("anthropic-version") {
+            if !incoming_headers.contains_key("anthropic-version")
+                && !is_configured("anthropic-version")
+            {
                 builder = builder.header("anthropic-version", "2023-06-01");
             }
         } else if !caller_credential {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
+        }
+        let provider_slot = if provider_lower == "anthropic" {
+            "x-api-key"
+        } else {
+            "authorization"
+        };
+        let header_ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(configured)
+            .with_vars(aisix_core::HeaderVars {
+                request_id: Some(&client.request_id),
+                api_key_id: Some(&client.caller.api_key_id),
+                api_key_name: client.caller.api_key_name.as_deref(),
+                api_key_team_id: client.caller.team_id.as_deref(),
+                api_key_user_id: client.caller.user_id.as_deref(),
+                provider_key_id: Some(&pk.id),
+                provider_key_name: Some(&pk.value.display_name),
+                ..Default::default()
+            });
+        let mut added = aisix_gateway::resolve_default_headers(&header_ctx);
+        added.retain(|(name, _)| {
+            let name = name.as_str();
+            let taken = name == provider_slot
+                || (name == "accept-encoding" && needs_plain_response)
+                || (aisix_core::displaces_a_gateway_header(name)
+                    && incoming_headers.contains_key(name)
+                    && forwards(name));
+            is_configured(name) && !taken
+        });
+        aisix_gateway::response_tap::note_sse_credential_headers(
+            added.iter().map(|(name, value)| (name, value)),
+        );
+        for (name, value) in added {
+            builder = builder.header(name, value);
         }
     }
 
