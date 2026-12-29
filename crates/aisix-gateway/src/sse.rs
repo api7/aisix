@@ -220,8 +220,19 @@ impl SseFrameSplitter {
         }
         match scan(pending, self.scanned) {
             Some((_, end)) => {
-                let frame = pending[..end].to_vec();
-                self.start += end;
+                // A frame that is most of the buffer takes the allocation
+                // with it, and only the rest is copied.
+                let frame = if self.start == 0 && end >= pending.len() - end {
+                    let rest = self.buf[end..].to_vec();
+                    self.buf.truncate(end);
+                    let mut frame = std::mem::replace(&mut self.buf, rest);
+                    frame.shrink_to_fit();
+                    frame
+                } else {
+                    let frame = pending[..end].to_vec();
+                    self.start += end;
+                    frame
+                };
                 self.scanned = 0;
                 self.after_cr = self.start == self.buf.len() && frame.last() == Some(&b'\r');
                 Ok(Some(frame))

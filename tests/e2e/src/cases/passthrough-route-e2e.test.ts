@@ -988,7 +988,7 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
     expect(upstream.receivedRequests).toHaveLength(upstreamCallsWhileStreaming + 2);
   });
 
-  test("a silent SSE gap terminates and releases the concurrency slot", async (ctx) => {
+  test("a silent SSE gap breaks the answer off and releases the concurrency slot", async (ctx) => {
     if (!etcdReachable || !app || !seed) {
       ctx.skip();
       return;
@@ -1060,7 +1060,13 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
     const started = Date.now();
     const stalled = await call();
     expect(stalled.status).toBe(200);
-    const body = await stalled.text();
+    let body = "";
+    await expect(
+      (async () => {
+        const decoder = new TextDecoder();
+        for await (const chunk of stalled.body!) body += decoder.decode(chunk as Uint8Array);
+      })(),
+    ).rejects.toThrow();
     const elapsed = Date.now() - started;
     expect(body).toContain("first");
     expect(body).not.toContain("late");
