@@ -333,9 +333,6 @@ pub enum MediaUrls {
     Refused(&'static str),
 }
 
-/// The most characters Anthropic takes in a `document` block's `title`.
-const DOCUMENT_TITLE_MAX: usize = 500;
-
 /// A user turn's content parts as Anthropic blocks, in the caller's
 /// order: text under [`anthropic_text_block`]'s rules, images and PDFs as
 /// `image` / `document` blocks. A part Claude cannot take is a 400 naming
@@ -356,14 +353,6 @@ fn anthropic_user_blocks(
             ContentPart::Media(media) => {
                 let mut translated =
                     anthropic_media_block(&media, urls, fetched).map_err(|r| invalid(&r))?;
-                let filename = block
-                    .pointer("/file/filename")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|name| !name.trim().is_empty() && translated["type"] == "document");
-                if let Some(name) = filename {
-                    let title: String = name.chars().take(DOCUMENT_TITLE_MAX).collect();
-                    translated["title"] = title.into();
-                }
                 if let Some(marker) = block.get("cache_control") {
                     translated["cache_control"] = marker.clone();
                 }
@@ -7090,28 +7079,6 @@ mod tests {
         let undeclared = body("required", "c");
         assert_eq!(undeclared["tools"].as_array().unwrap().len(), 2);
         assert!(undeclared.get("tool_choice").is_none());
-    }
-
-    #[test]
-    fn a_pdfs_filename_becomes_the_documents_title() {
-        let name = "x".repeat(DOCUMENT_TITLE_MAX + 1);
-        let message = block_message(
-            Role::User,
-            serde_json::json!([
-                {"type": "file", "file": {"filename": "a.pdf", "file_data": "data:application/pdf;base64,JVBE"}},
-                {"type": "file", "file": {"filename": name, "file_data": "data:application/pdf;base64,JVBE"}},
-                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBE"}},
-            ]),
-        );
-        let req = ChatFormat::new("c", vec![message]);
-        let (_, messages) = split_system(&req).unwrap();
-        let content = &messages[0].content;
-        assert_eq!(content[0]["title"], "a.pdf");
-        assert_eq!(
-            content[1]["title"].as_str().map(str::len),
-            Some(DOCUMENT_TITLE_MAX)
-        );
-        assert!(content[2].get("title").is_none());
     }
 
     /// A tool-call id another provider minted (Moonshot's `search:0`) goes to

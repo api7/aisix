@@ -442,11 +442,7 @@ describe("chat media content parts → native provider media shapes", () => {
       { type: "text", text: "What color?" },
       { type: "image", source: { type: "base64", media_type: "image/png", data: PNG_B64 } },
       { type: "image", source: { type: "url", url: "https://img.example/cat.png" } },
-      {
-        type: "document",
-        title: "a.pdf",
-        source: { type: "base64", media_type: "application/pdf", data: PDF_B64 },
-      },
+      { type: "document", source: { type: "base64", media_type: "application/pdf", data: PDF_B64 } },
     ]);
     expect(
       await refused("media-claude", [{ role: "user", content: [text("hi"), audio] }]),
