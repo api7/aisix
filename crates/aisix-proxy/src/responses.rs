@@ -21,7 +21,6 @@ use aisix_obs::{
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use futures::StreamExt;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -39,6 +38,7 @@ use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::guardrail_stream::{synth_chat_response, EosOutputScan};
+use crate::json::Json;
 use crate::state::ProxyState;
 use crate::usage_attr::{total_tokens_with_cache, ResolvedPk};
 

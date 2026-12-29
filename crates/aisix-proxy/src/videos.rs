@@ -76,7 +76,6 @@ use aisix_obs::{AccessLog, UsageEvent};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use futures::StreamExt as _;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -85,6 +84,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::{not_implemented_response, ProxyError};
+use crate::json::Json;
 use crate::reject::AisixPath;
 use crate::state::ProxyState;
 

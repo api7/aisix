@@ -39,6 +39,7 @@ pub mod gemini;
 pub mod headroom;
 pub mod hub;
 pub mod instructions;
+pub mod json;
 pub mod media_fetch;
 pub mod reasoning_envelope;
 pub mod reasoning_state;

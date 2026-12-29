@@ -29,7 +29,6 @@ use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use futures::{Stream, StreamExt};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -43,6 +42,7 @@ use crate::chunk_window::{capture_held, push_captured, window_tool_scan, ChoiceT
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
+use crate::json::Json;
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
 

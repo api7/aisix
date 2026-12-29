@@ -10,11 +10,10 @@ use axum::{
     extract::{FromRequestParts, State},
     http::Method,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde_json::{json, Value};
 
-use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyState};
+use crate::{auth::AuthenticatedKey, client_ip::ClientContext, json::Json, ProxyError, ProxyState};
 
 pub(crate) const ENDPOINT: &str = "/v1beta/models/:model:generateContent";
 pub(crate) const STREAM_ENDPOINT: &str = "/v1beta/models/:model:streamGenerateContent";

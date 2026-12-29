@@ -182,8 +182,9 @@ impl<'a> AnthropicMessage<'a> {
         let mut block = serde_json::json!({
             "type": "tool_result",
             "tool_use_id": claude_tool_call_id(tool_use_id),
-            "content": content,
         });
+        // Moved in: `json!` would copy the result.
+        block["content"] = content;
         if let Some(marker) = cache_control {
             block["cache_control"] = marker.clone();
         }
@@ -469,12 +470,11 @@ fn tool_use_blocks_from_openai<E>(
 ) -> Result<Vec<serde_json::Value>, E> {
     let mut blocks = Vec::with_capacity(tool_calls.len());
     for tc in tool_calls {
-        let text = |pointer| {
-            tc.pointer(pointer)
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-        };
-        let (Some(id), Some(name)) = (text("/id"), text("/function/name")) else {
+        fn text<'a>(object: Option<&'a serde_json::Value>, key: &str) -> Option<&'a str> {
+            object?.get(key)?.as_str().filter(|s| !s.is_empty())
+        }
+        let function = tc.get("function");
+        let (Some(id), Some(name)) = (text(Some(tc), "id"), text(function, "name")) else {
             continue;
         };
         let mut block = serde_json::json!({
@@ -483,7 +483,7 @@ fn tool_use_blocks_from_openai<E>(
             "name": name,
         });
         // Moved in: `json!` would copy the parsed arguments.
-        block["input"] = input(text("/function/arguments").unwrap_or_default())?;
+        block["input"] = input(text(function, "arguments").unwrap_or_default())?;
         if let Some(marker) = tc.get("cache_control") {
             block["cache_control"] = marker.clone();
         }
@@ -1426,40 +1426,46 @@ fn block_has_cache_control(block: &serde_json::Value) -> bool {
 pub fn translate_openai_tools_to_anthropic(
     tools: serde_json::Value,
 ) -> Option<Vec<serde_json::Value>> {
-    let arr = tools.as_array()?;
-    let translated: Vec<serde_json::Value> = arr
-        .iter()
-        .filter_map(|t| {
+    let serde_json::Value::Array(tools) = tools else {
+        return None;
+    };
+    // Every part is moved over: schemas are the bulk of an agent's request.
+    let translated: Vec<serde_json::Value> = tools
+        .into_iter()
+        .filter_map(|mut t| {
             // OpenAI: `{type: "function", function: {name, description,
             // parameters}}`. Skip entries that don't fit this shape
             // (defensive — non-function tools have no Anthropic mapping).
             if t.get("type").and_then(|v| v.as_str()) != Some("function") {
                 return None;
             }
-            let function = t.get("function")?.as_object()?;
-            let name = function.get("name")?.as_str()?;
+            let t = t.as_object_mut()?;
+            let mut function = match t.remove("function")? {
+                serde_json::Value::Object(function) => function,
+                _ => return None,
+            };
+            let name = function.remove("name").filter(|name| name.is_string())?;
             let mut anthropic_tool = serde_json::Map::new();
-            anthropic_tool.insert("name".into(), name.into());
-            if let Some(desc) = function.get("description") {
-                anthropic_tool.insert("description".into(), desc.clone());
+            anthropic_tool.insert("name".into(), name);
+            if let Some(desc) = function.remove("description") {
+                anthropic_tool.insert("description".into(), desc);
             }
-            if let Some(strict) = function.get("strict").filter(|v| !v.is_null()) {
-                anthropic_tool.insert("strict".into(), strict.clone());
+            if let Some(strict) = function.remove("strict").filter(|v| !v.is_null()) {
+                anthropic_tool.insert("strict".into(), strict);
             }
             // OpenAI's `parameters` maps to Anthropic's `input_schema`; both
             // are JSON Schema. Anthropic requires the field, with
             // `type: "object"`; OpenAI lets a function without parameters
             // leave either out.
-            let schema = match function.get("parameters") {
+            let schema = match function.remove("parameters") {
                 None | Some(serde_json::Value::Null) => {
                     serde_json::json!({"type": "object", "properties": {}})
                 }
-                Some(serde_json::Value::Object(params)) if !params.contains_key("type") => {
-                    let mut params = params.clone();
-                    params.insert("type".into(), "object".into());
+                Some(serde_json::Value::Object(mut params)) => {
+                    params.entry("type").or_insert_with(|| "object".into());
                     serde_json::Value::Object(params)
                 }
-                Some(params) => params.clone(),
+                Some(params) => params,
             };
             anthropic_tool.insert("input_schema".into(), schema);
             // Anthropic tools accept a `cache_control` prompt-cache
@@ -1471,10 +1477,10 @@ pub fn translate_openai_tools_to_anthropic(
             // hierarchy, so a stripped marker silently disables the
             // caller's whole caching strategy (AISIX-Cloud#1110 Gap A).
             if let Some(cc) = t
-                .get("cache_control")
-                .or_else(|| function.get("cache_control"))
+                .remove("cache_control")
+                .or_else(|| function.remove("cache_control"))
             {
-                anthropic_tool.insert("cache_control".into(), cc.clone());
+                anthropic_tool.insert("cache_control".into(), cc);
             }
             Some(serde_json::Value::Object(anthropic_tool))
         })
@@ -1554,36 +1560,39 @@ fn anthropic_tools_to_openai(
     tools: serde_json::Value,
     markers: CacheMarkers,
 ) -> Option<serde_json::Value> {
-    let arr = tools.as_array()?;
-    let translated: Vec<serde_json::Value> = arr
-        .iter()
-        .filter_map(|t| {
+    let serde_json::Value::Array(tools) = tools else {
+        return None;
+    };
+    // Every part is moved over: schemas are the bulk of an agent's request.
+    let translated: Vec<serde_json::Value> = tools
+        .into_iter()
+        .filter_map(|mut t| {
             if t.get("type")
                 .and_then(|v| v.as_str())
                 .is_some_and(is_anthropic_server_tool)
             {
                 return None;
             }
-            let name = t.get("name")?.as_str()?;
+            let t = t.as_object_mut()?;
+            let name = t.remove("name").filter(|name| name.is_string())?;
             let mut function = serde_json::Map::new();
-            function.insert("name".into(), name.into());
-            if let Some(desc) = t.get("description") {
-                function.insert("description".into(), desc.clone());
+            function.insert("name".into(), name);
+            if let Some(desc) = t.remove("description") {
+                function.insert("description".into(), desc);
             }
-            if let Some(schema) = t.get("input_schema") {
-                function.insert("parameters".into(), schema.clone());
+            if let Some(schema) = t.remove("input_schema") {
+                function.insert("parameters".into(), schema);
             }
-            if let Some(strict) = t.get("strict").filter(|v| !v.is_null()) {
-                function.insert("strict".into(), strict.clone());
+            if let Some(strict) = t.remove("strict").filter(|v| !v.is_null()) {
+                function.insert("strict".into(), strict);
             }
-            Some(with_marker_of(
-                serde_json::json!({
-                    "type": "function",
-                    "function": serde_json::Value::Object(function),
-                }),
-                t,
-                markers,
-            ))
+            let mut tool = serde_json::Map::new();
+            tool.insert("type".into(), "function".into());
+            tool.insert("function".into(), function.into());
+            if let (CacheMarkers::Keep, Some(marker)) = (markers, t.remove("cache_control")) {
+                tool.insert("cache_control".into(), marker);
+            }
+            Some(tool.into())
         })
         .collect();
     if translated.is_empty() {
@@ -2420,7 +2429,7 @@ pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
     {
         return Err(err);
     }
-    serde_json::from_slice(&body)
+    aisix_gateway::json::from_slice(&body)
         .map_err(|e| BridgeError::upstream_json_decode("Anthropic response", &e))
 }
 
@@ -4042,22 +4051,18 @@ fn tool_call_from_tool_use(
     let id = field("id")?;
     let name = field("name")?;
     let name = if scan { name } else { truncate_tool_name(name) };
-    let input = block
-        .get("input")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    Some(with_marker_of(
-        serde_json::json!({
-            "id": id,
-            "type": "function",
-            "function": {
-                "name": name,
-                "arguments": input.to_string(),
-            }
-        }),
-        block,
-        markers,
-    ))
+    let mut call = serde_json::json!({
+        "id": id,
+        "type": "function",
+        "function": {"name": name},
+    });
+    // Moved in: `json!` would copy the text.
+    call["function"]["arguments"] = match block.get("input") {
+        Some(input) => aisix_gateway::json::to_string(input),
+        None => "{}".to_string(),
+    }
+    .into();
+    Some(with_marker_of(call, block, markers))
 }
 
 /// Translate one Anthropic `tool_result` block into the OpenAI
@@ -4246,12 +4251,15 @@ fn translate_assistant_blocks(
             Some("text") => {
                 if let Some(t) = block.get("text").and_then(Value::as_str) {
                     text.push_str(t);
-                    marked_text |= markers == CacheMarkers::Keep && has_cache_control(block);
-                    text_parts.push(with_marker_of(
-                        serde_json::json!({"type": "text", "text": t}),
-                        block,
-                        markers,
-                    ));
+                    // Without markers the turn keeps the joined text alone.
+                    if markers == CacheMarkers::Keep {
+                        marked_text |= has_cache_control(block);
+                        text_parts.push(with_marker_of(
+                            serde_json::json!({"type": "text", "text": t}),
+                            block,
+                            markers,
+                        ));
+                    }
                 }
             }
             Some("tool_use") => {

@@ -503,12 +503,9 @@ pub async fn with_deadline<T>(
 /// arrives, which for a non-streaming call is the whole upstream wait, and
 /// the handler still holds its parsed request for retry and fallback; every
 /// other copy alive across that await is one more multiple of a request
-/// that can carry tens of MB of base64 images. `to_vec` grows its buffer by
-/// doubling, so the spare capacity is handed back before the buffer is held.
+/// that can carry tens of MB of base64 images.
 pub fn json_body<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<bytes::Bytes> {
-    let mut buf = serde_json::to_vec(value)?;
-    buf.shrink_to_fit();
-    Ok(bytes::Bytes::from(buf))
+    crate::json::to_bytes(value)
 }
 
 /// Same as [`transport_error_message`] for error types that aren't

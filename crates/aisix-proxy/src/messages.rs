@@ -44,7 +44,6 @@ use aisix_obs::{
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use serde_json::Value;
@@ -64,6 +63,7 @@ use crate::auth::{AnthropicAuth, AuthenticatedKey};
 use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
+use crate::json::Json;
 use crate::state::ProxyState;
 use crate::usage_attr::total_tokens_with_cache;
 

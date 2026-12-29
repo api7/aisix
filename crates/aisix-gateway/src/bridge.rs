@@ -20,6 +20,8 @@ use aisix_core::{HeaderVars, Model, ProviderKey};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use http::HeaderMap;
+use memchr::memmem::Finder;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::chat::{ChatChunk, ChatFormat, ChatResponse, EmbeddingRequest, EmbeddingResponse};
@@ -1154,10 +1156,8 @@ pub fn in_band_error_in_body(body: &[u8], wire: UpstreamWire) -> Option<BridgeEr
 /// its own wire's taxonomy. The body is read only as far as its top-level
 /// `error` until that reports one.
 pub fn in_band_error_body(body: &[u8]) -> Option<serde_json::Value> {
-    const KEY: &[u8] = b"\"error\"";
-    if !body.windows(KEY.len()).any(|w| w == KEY) {
-        return None;
-    }
+    static KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new(b"\"error\""));
+    KEY.find(body)?;
     let TopLevelError(error) = serde_json::from_slice(body).ok()?;
     error
         .as_ref()
@@ -1210,7 +1210,7 @@ pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
     if let Some(err) = in_band_error_in_body(&body, wire) {
         return Err(err);
     }
-    serde_json::from_slice(&body)
+    crate::json::from_slice(&body)
         .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
 }
 
