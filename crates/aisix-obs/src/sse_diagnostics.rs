@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use aisix_core::ResourceEntry;
 use aisix_core::{
     error_redaction::ErrorRedactor, snapshot::SnapshotHandle, AisixSnapshot, ObservabilityExporter,
 };
@@ -41,14 +42,14 @@ impl SseExport {
 
     pub(crate) fn capture(
         &self,
-        exporter: &ObservabilityExporter,
+        exporter: &ResourceEntry<ObservabilityExporter>,
     ) -> Option<(SseBinding, SseMode, Option<SseMode>)> {
         let current = self
             .snapshot
             .load()
             .observability_exporters
-            .get_by_name(&exporter.name)?;
-        if !current.value.enabled || current.value != *exporter {
+            .get_by_id(&exporter.id)?;
+        if !current.value.enabled || current.value != exporter.value {
             return None;
         }
         let targets = [&self.upstream, &self.downstream]

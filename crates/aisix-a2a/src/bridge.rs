@@ -344,16 +344,19 @@ pub trait A2aBridge: Send + Sync {
     async fn fetch_agent_card(&self) -> Result<AgentCard, A2aError>;
 
     /// Forward a JSON-RPC 2.0 request (such as `message/send`) to the upstream
-    /// service endpoint and return its JSON-RPC response verbatim.
-    async fn send(&self, request: &serde_json::Value) -> Result<serde_json::Value, A2aError>;
+    /// service endpoint and return its JSON-RPC response verbatim. The request
+    /// is its JSON text: parsed, a large one takes many times the room for as
+    /// long as the agent works on it.
+    async fn send(&self, request: String) -> Result<serde_json::Value, A2aError>;
 
     /// Open a streaming JSON-RPC call (`message/stream`, `tasks/resubscribe`)
-    /// and yield each event the upstream pushes, as it arrives.
+    /// and yield each event the upstream pushes, as it arrives. The request is
+    /// its JSON text, as for [`Self::send`].
     ///
     /// The returned stream resolves only once the upstream has accepted the
     /// call, so a refusal surfaces as an error here rather than as a stream
     /// that opens and immediately dies.
-    async fn send_stream(&self, request: &serde_json::Value) -> Result<A2aEventStream, A2aError>;
+    async fn send_stream(&self, request: String) -> Result<A2aEventStream, A2aError>;
 }
 
 /// The default [`A2aBridge`], built on the workspace HTTP client.
@@ -513,25 +516,48 @@ impl HttpBridge {
         &self,
         url: reqwest::Url,
         budget: Duration,
-    ) -> Result<AgentCard, A2aError> {
+    ) -> Result<AgentCard, (CardMiss, A2aError)> {
         let resp = self
             .prepare(self.client.get(url).timeout(budget))
             .send()
             .await
-            .map_err(connect_error)?;
+            .map_err(|e| (CardMiss::Refused, connect_error(e)))?;
+        let status = resp.status().as_u16();
         if !resp.status().is_success() {
-            return Err(A2aError::Connect(
-                format!(
-                    "failed to reach upstream A2A agent: agent card fetch returned HTTP {}",
-                    resp.status().as_u16()
-                )
-                .into(),
-            ));
+            let miss = match status {
+                404 | 405 => CardMiss::NotHere,
+                _ => CardMiss::Refused,
+            };
+            let message = format!(
+                "failed to reach upstream A2A agent: agent card fetch returned HTTP {status}"
+            );
+            return Err((miss, A2aError::Connect(message.into())));
         }
-        let bytes = read_capped(resp).await?;
-        serde_json::from_slice::<AgentCard>(&bytes)
-            .map_err(|e| decode_error("malformed agent card", e))
+        let bytes = read_capped(resp)
+            .await
+            .map_err(|e| (CardMiss::Refused, e))?;
+        serde_json::from_slice::<AgentCard>(&bytes).map_err(|e| {
+            let miss = if e.is_data() {
+                CardMiss::Unusable
+            } else {
+                CardMiss::NotHere
+            };
+            (miss, decode_error("malformed agent card", e))
+        })
     }
+}
+
+/// How much a failed card candidate says about why there is no card, least
+/// first. Most agents serve one candidate, so the others answer `404` whatever
+/// is wrong with that one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CardMiss {
+    /// Nothing at this address, or a page that is not JSON at all.
+    NotHere,
+    /// The agent refused, failed or could not be reached.
+    Refused,
+    /// JSON that is not a card this gateway can serve.
+    Unusable,
 }
 
 #[async_trait]
@@ -548,7 +574,7 @@ impl A2aBridge for HttpBridge {
         // `candidates × timeout_ms` — four times what the operator configured —
         // and pins a gateway request for the duration.
         let deadline = Instant::now() + self.upstream.timeout;
-        let mut last_err = None;
+        let mut telling: Option<(CardMiss, A2aError)> = None;
         for url in self.agent_card_urls()? {
             let budget = deadline.saturating_duration_since(Instant::now());
             if budget.is_zero() {
@@ -560,31 +586,38 @@ impl A2aBridge for HttpBridge {
             }
             match self.fetch_card_at(url.clone(), budget).await {
                 Ok(card) => return Ok(card),
-                Err(err) => {
+                Err((miss, err)) => {
                     tracing::debug!(
                         url = %aisix_gateway::redact_url(&url),
                         error = %err.diagnostic_message(),
                         "A2A agent card candidate did not answer"
                     );
-                    last_err = Some(err);
+                    if telling.as_ref().is_none_or(|(seen, _)| miss > *seen) {
+                        telling = Some((miss, err));
+                    }
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            A2aError::Connect(
-                "failed to reach upstream A2A agent: agent card fetch exceeded its timeout".into(),
-            )
-        }))
+        Err(telling.map_or_else(
+            || {
+                A2aError::Connect(
+                    "failed to reach upstream A2A agent: agent card fetch exceeded its timeout"
+                        .into(),
+                )
+            },
+            |(_, err)| err,
+        ))
     }
 
-    async fn send(&self, request: &serde_json::Value) -> Result<serde_json::Value, A2aError> {
+    async fn send(&self, request: String) -> Result<serde_json::Value, A2aError> {
         let resp = self
             .prepare(
                 self.endpoint
                     .clone()
                     .post_on(&self.client)
                     .timeout(self.upstream.timeout)
-                    .json(request),
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(request),
             )
             .send()
             .await
@@ -602,7 +635,7 @@ impl A2aBridge for HttpBridge {
             .map_err(|e| decode_error("malformed JSON-RPC response", e))
     }
 
-    async fn send_stream(&self, request: &serde_json::Value) -> Result<A2aEventStream, A2aError> {
+    async fn send_stream(&self, request: String) -> Result<A2aEventStream, A2aError> {
         // `timeout_ms` bounds OPENING the stream, and nothing after that.
         //
         // The two halves need different treatment. Reading the stream must not
@@ -614,23 +647,26 @@ impl A2aBridge for HttpBridge {
         // otherwise pin this request, and the quota slot it holds, forever.
         // `reqwest`'s own `.timeout()` cannot express that: it covers reading
         // the body too, so it would cap the stream's whole life.
-        let resp = tokio::time::timeout(
-            self.upstream.timeout,
+        let deadline = tokio::time::Instant::now() + self.upstream.timeout;
+        let timed_out = |_| {
+            A2aError::Connect(
+                "failed to reach upstream A2A agent: timed out opening the upstream stream".into(),
+            )
+        };
+        let resp = tokio::time::timeout_at(
+            deadline,
             self.prepare(
                 self.endpoint
                     .clone()
                     .post_on(&self.client)
                     .header(reqwest::header::ACCEPT, SSE_CONTENT_TYPE)
-                    .json(request),
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(request),
             )
             .send(),
         )
         .await
-        .map_err(|_| {
-            A2aError::Connect(
-                "failed to reach upstream A2A agent: timed out opening the upstream stream".into(),
-            )
-        })?
+        .map_err(timed_out)?
         .map_err(connect_error)?;
         let resp = aisix_gateway::tap_upstream_response(resp);
 
@@ -661,7 +697,9 @@ impl A2aBridge for HttpBridge {
                     .starts_with(SSE_CONTENT_TYPE)
             });
         if !is_sse {
-            let bytes = read_capped(resp).await?;
+            let bytes = tokio::time::timeout_at(deadline, read_capped(resp))
+                .await
+                .map_err(timed_out)??;
             let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
                 decode_error(
                     "upstream answered a streaming call with neither SSE nor JSON",
@@ -1036,7 +1074,7 @@ mod tests {
     async fn a_transport_failure_carries_a_safe_cause_and_a_detailed_diagnostic() {
         let bridge = bridge_at("http://127.0.0.1:1/a2a");
         let err = bridge
-            .send(&serde_json::json!({}))
+            .send("{}".to_string())
             .await
             .expect_err("nothing listens");
         assert_eq!(
@@ -1075,7 +1113,7 @@ mod tests {
     async fn a_failed_body_read_carries_a_safe_cause_and_a_detailed_diagnostic() {
         let bridge = bridge_at(&cut_short_url("/a2a").await);
         let err = bridge
-            .send(&serde_json::json!({}))
+            .send("{}".to_string())
             .await
             .expect_err("the body is cut short");
         assert!(

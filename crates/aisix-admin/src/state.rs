@@ -35,6 +35,8 @@ pub struct AdminState {
     /// stream that would otherwise let the gateway serve a stale
     /// snapshot indefinitely. See issue #114.
     pub watch_status: Option<WatchStatus>,
+    /// Load state of the configuration, for whether its source answers.
+    pub config_status: Option<aisix_core::ConfigStatus>,
     /// Shared liveness state for the public `GET /livez` endpoint.
     pub livez_state: Arc<LivezState>,
     /// Proxy router shared for the `/playground/chat/completions` endpoint.
@@ -52,11 +54,17 @@ impl AdminState {
     ) -> Self {
         Self {
             snapshot,
-            admin_keys: Arc::from(cfg.admin_keys.clone()),
+            // A presented key is trimmed before it is compared.
+            admin_keys: cfg
+                .admin_keys
+                .iter()
+                .map(|key| key.trim().to_owned())
+                .collect(),
             store,
             health_tracker: None,
             runtime_status_tracker: None,
             watch_status: None,
+            config_status: None,
             livez_state: Arc::new(LivezState::new()),
             proxy_router: None,
         }
@@ -67,6 +75,13 @@ impl AdminState {
     /// age so operators can spot a wedged config stream.
     pub fn with_watch_status(mut self, status: WatchStatus) -> Self {
         self.watch_status = Some(status);
+        self
+    }
+
+    /// Attach the configuration's load state. When set,
+    /// `/admin/v1/health` is `degraded` while its source does not answer.
+    pub fn with_config_status(mut self, status: aisix_core::ConfigStatus) -> Self {
+        self.config_status = Some(status);
         self
     }
 

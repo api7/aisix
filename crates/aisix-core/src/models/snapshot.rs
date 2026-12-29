@@ -30,92 +30,97 @@ use std::sync::Arc;
 
 /// Composite of every typed [`ResourceTable`] the gateway reads on the hot
 /// path. Cheap to construct empty; populated by the loader.
+///
+/// A clone shares every table with the original, so a change to one kind
+/// copies that kind's index alone. Change a clone through
+/// [`Arc::make_mut`]: inserting through the shared table would change the
+/// published snapshot too.
 #[derive(Debug, Default, Clone)]
 pub struct AisixSnapshot {
-    pub models: ResourceTable<Model>,
-    pub apikeys: ResourceTable<ApiKey>,
-    pub provider_keys: ResourceTable<ProviderKey>,
-    pub guardrails: ResourceTable<Guardrail>,
+    pub models: Arc<ResourceTable<Model>>,
+    pub apikeys: Arc<ResourceTable<ApiKey>>,
+    pub provider_keys: Arc<ResourceTable<ProviderKey>>,
+    pub guardrails: Arc<ResourceTable<Guardrail>>,
     /// Attachment rows: `/aisix/<env>/guardrail_attachments/<uuid>`.
     /// Each row binds a guardrail definition to a scope (env / model /
     /// mcp_server / api_key / team). `GuardrailIndex::build_from_snapshot` consumes
     /// both this table and `guardrails` to build the per-request resolver.
-    pub guardrail_attachments: ResourceTable<GuardrailAttachment>,
+    pub guardrail_attachments: Arc<ResourceTable<GuardrailAttachment>>,
     /// Per-env cache policies. Stage 2 honors only the existence of an
     /// enabled row to gate the cache; Stage 3 will parse `applies_to`
     /// + per-policy `ttl_seconds`. See `aisix-core::CachePolicy`.
-    pub cache_policies: ResourceTable<CachePolicy>,
+    pub cache_policies: Arc<ResourceTable<CachePolicy>>,
     /// Per-env observability exporters. Each enabled row receives a
     /// fan-out POST per chat completion (see `aisix-obs::OtlpHttpFanOut`).
-    pub observability_exporters: ResourceTable<ObservabilityExporter>,
-    pub rate_limit_policies: ResourceTable<RateLimitPolicy>,
+    pub observability_exporters: Arc<ResourceTable<ObservabilityExporter>>,
+    pub rate_limit_policies: Arc<ResourceTable<RateLimitPolicy>>,
     /// Registered upstream MCP servers: `/aisix/<env>/mcp_servers/<uuid>`. The
     /// MCP gateway endpoint aggregates each enabled server's tools and routes
     /// tool calls back to the owning server.
-    pub mcp_servers: ResourceTable<McpServer>,
+    pub mcp_servers: Arc<ResourceTable<McpServer>>,
     /// MCP access policies: `/aisix/<env>/mcp_policies/<uuid>`. Environment-
     /// default and team-scoped rows the MCP gateway endpoint combines with
     /// each caller key's `mcp_access` block into the per-request tool ACL.
-    pub mcp_policies: ResourceTable<McpPolicy>,
+    pub mcp_policies: Arc<ResourceTable<McpPolicy>>,
     /// Registered upstream A2A agents: `/aisix/<env>/a2a_agents/<uuid>`. The
     /// A2A gateway endpoint fronts each enabled agent, forwarding JSON-RPC
     /// requests to it and serving its card with URLs rewritten to the gateway.
-    pub a2a_agents: ResourceTable<A2aAgent>,
+    pub a2a_agents: Arc<ResourceTable<A2aAgent>>,
     /// Trusted external identity providers for inbound JWT authentication:
     /// `/aisix/<env>/oidc_providers/<uuid>`. The proxy auth path matches a
     /// JWT bearer's `iss` against these rows and, on success, binds the
     /// request to the API key whose `jwt_subject` equals the token's
     /// identity claim.
-    pub oidc_providers: ResourceTable<OidcProvider>,
+    pub oidc_providers: Arc<ResourceTable<OidcProvider>>,
     /// Claim-mapping rules: `/aisix/<env>/claim_mappings/<uuid>`. When a
     /// verified JWT's subject binds to no API key directly, the enabled
     /// rules for the matched trust provider are evaluated in priority
     /// order and the first match selects the key the request runs as.
-    pub claim_mappings: ResourceTable<ClaimMapping>,
+    pub claim_mappings: Arc<ResourceTable<ClaimMapping>>,
     /// Explicit passthrough bindings: `/aisix/<env>/passthrough_routes/<uuid>`.
     /// Each row maps a gateway entry (path prefix and/or inbound `Host`) to
     /// one upstream target with its own auth and credential handling; the
     /// proxy matches them after the typed routes (path) or before them
     /// (foreign `Host`).
-    pub passthrough_routes: ResourceTable<PassthroughRoute>,
+    pub passthrough_routes: Arc<ResourceTable<PassthroughRoute>>,
     /// The environment's inbound MCP OAuth discovery identity:
     /// `/aisix/<env>/mcp_auth_settings/<env-uuid>` — a singleton row
     /// (cp-api keys it by the environment id). Together with at least
     /// one enabled `oidc_providers` row it activates the `/mcp`
     /// RFC 9728 discovery surface (AISIX-Cloud#1143).
-    pub mcp_auth_settings: ResourceTable<McpAuthSettings>,
+    pub mcp_auth_settings: Arc<ResourceTable<McpAuthSettings>>,
     /// The environment's own pricing documents:
     /// `/aisix/<env>/pricing/<uuid>`. Indexed by `key`, and consulted
     /// before [`AisixSnapshot::global_pricing`] so an organization can
     /// override a catalog price.
-    pub pricing: ResourceTable<Pricing>,
+    pub pricing: Arc<ResourceTable<Pricing>>,
     /// The shared pricing catalog: `/aisix/global/pricing/<uuid>` — the
     /// one collection the gateway reads from outside its own environment
     /// prefix, and the only kind accepted there.
-    pub global_pricing: ResourceTable<Pricing>,
+    pub global_pricing: Arc<ResourceTable<Pricing>>,
     /// Team display names: `/aisix/<env>/teams/<team-id>`, keyed by the
     /// id API keys carry in `team_id`. Read only to label telemetry —
     /// see [`KeyOwnerNames`].
-    pub teams: ResourceTable<Team>,
+    pub teams: Arc<ResourceTable<Team>>,
     /// Member display names: `/aisix/<env>/users/<user-id>`, keyed by the
     /// id API keys carry in `user_id`. Read only to label telemetry —
     /// see [`KeyOwnerNames`].
-    pub users: ResourceTable<User>,
+    pub users: Arc<ResourceTable<User>>,
     /// Hard-stop budgets that apply in the environment:
     /// `/aisix/<env>/budgets/<budget-id>`. The proxy decides every
     /// request's budget locally from these rows.
-    pub budgets: ResourceTable<Budget>,
+    pub budgets: Arc<ResourceTable<Budget>>,
     /// What budgeted traffic does while usage cannot reach the control
     /// plane: `/aisix/<env>/budget_policy/<env-id>` — a singleton row.
-    pub budget_policy: ResourceTable<BudgetPolicy>,
+    pub budget_policy: Arc<ResourceTable<BudgetPolicy>>,
     /// How estimated usage counts: `/aisix/<env>/usage_accounting/<env-id>`
     /// — a singleton row the control plane writes only while its switch is
     /// on. Read through [`AisixSnapshot::excludes_estimated_usage`].
-    pub usage_accounting: ResourceTable<UsageAccounting>,
+    pub usage_accounting: Arc<ResourceTable<UsageAccounting>>,
     /// The secret ids on the files, batches, fine-tuning and videos surfaces are
     /// signed with: `/aisix/<env>/id_signing_key/<env-id>` — a singleton
     /// row.
-    pub id_signing_key: ResourceTable<IdSigningKey>,
+    pub id_signing_key: Arc<ResourceTable<IdSigningKey>>,
 }
 
 impl AisixSnapshot {
@@ -205,7 +210,7 @@ impl KeyOwnerNames {
     pub fn user_name<'a>(&'a self, key: &'a ApiKey) -> Option<&'a str> {
         match &self.user {
             Some(e) => Some(e.value.name.as_str()).filter(|n| !n.is_empty()),
-            None => key.user_name.as_deref(),
+            None => key.user_name.as_deref().filter(|n| !n.is_empty()),
         }
     }
 

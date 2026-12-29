@@ -25,6 +25,7 @@
 //! here — rewritable, or through `Guardrail::observe_unrewritable` when it
 //! cannot be rewritten.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -2093,11 +2094,14 @@ pub(crate) fn last_frame_end(raw: &[u8]) -> usize {
 /// Reading only the first line truncates the payload silently, which is
 /// how such a frame used to be invisible to the scan and rendered down to
 /// its first line by the redactor (#1100).
-pub(crate) fn frame_payload(frame_raw: &[u8]) -> Option<String> {
+///
+/// Borrowed from the frame when it has one `data:` line of valid UTF-8.
+pub(crate) fn frame_payload(frame_raw: &[u8]) -> Option<Cow<'_, str>> {
     let ranges = data_line_ranges(frame_raw);
     let (first, rest) = ranges.split_first()?;
-    let mut payload = String::from_utf8_lossy(&frame_raw[first.clone()]).into_owned();
+    let mut payload = String::from_utf8_lossy(&frame_raw[first.clone()]);
     for r in rest {
+        let payload = payload.to_mut();
         payload.push('\n');
         payload.push_str(&String::from_utf8_lossy(&frame_raw[r.clone()]));
     }
@@ -2124,7 +2128,7 @@ pub(crate) fn data_line_ranges(frame_raw: &[u8]) -> Vec<Range<usize>> {
 /// The line-based block scans read this rather than raw lines, so the
 /// payload they scan is the payload the redaction pass rewrites — the two
 /// cannot disagree about what a frame carries (#1100).
-pub(crate) fn sse_frame_payloads(raw: &[u8]) -> Vec<String> {
+pub(crate) fn sse_frame_payloads(raw: &[u8]) -> Vec<Cow<'_, str>> {
     let mut out = Vec::new();
     let mut rest = raw;
     while let Some((pos, len)) = frame_terminator(rest) {
@@ -2359,7 +2363,7 @@ fn excise_unscannable_frames(buf: &mut Vec<u8>) -> (Vec<String>, usize) {
     while let Some((pos, len)) = frame_terminator(rest) {
         match frame_payload(&rest[..pos]) {
             Some(p) if !payload_scannable(&p) => {
-                excised.push(p);
+                excised.push(p.into_owned());
                 excised_bytes += pos + len;
             }
             _ => kept.extend_from_slice(&rest[..pos + len]),

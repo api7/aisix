@@ -22,11 +22,12 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 //   - a request the gateway answers 501 itself because the provider lacks
 //     the capability, so no upstream call is made;
 //   - an MCP tool call whose upstream result the gateway cannot read back
-//     (it outgrows the body cap), answered 502 after the call went out.
+//     (it outgrows the message limit), a failure found after the call went out.
 // Each records zero tokens.
-//
-// The body cap is lowered so the MCP tool result outgrows it.
-const BODY_LIMIT = 65_536;
+
+// The gateway reads an MCP server's message up to 64 MiB. A text this long is
+// over it once its envelope is counted.
+const MCP_MESSAGE_LIMIT = 64 * 1024 * 1024;
 
 const CALLER = "sk-usage-event-every-request";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -65,10 +66,9 @@ describe("a usage event for every request", () => {
     otlp = await startMockOtlp();
     cohere = await startOpenAiUpstream({ nonStreamBody: COHERE_RERANK });
     mcp = await startMcpUpstream("big", {
-      reportContent: { summary: "done", log: "x".repeat(4 * BODY_LIMIT), structuredLog: "ok" },
+      toolFaults: { report: { kind: "large", textBytes: MCP_MESSAGE_LIMIT, framing: "json" } },
     });
     app = await spawnApp({
-      requestBodyLimitBytes: BODY_LIMIT,
       clientTypeRules: [{ pattern: "^every-request-client/", client: "every-request-client" }],
       extraEnv: {
         [`SLS_CRED_${CREDENTIAL_REF.toUpperCase()}_AK_ID`]: "mock-akid",
@@ -219,7 +219,7 @@ describe("a usage event for every request", () => {
     });
   }
 
-  test("an MCP tool result the gateway cannot read back records a 502 event", async (ctx) => {
+  test("an MCP tool result the gateway cannot read back records a failed call", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const rpc = (id: number, method: string, params: Record<string, unknown>) =>
       fetch(`${app!.proxyUrl}/mcp`, {
@@ -235,8 +235,11 @@ describe("a usage event for every request", () => {
       })
     ).text();
     const res = await rpc(2, "tools/call", { name: "big__report", arguments: {} });
-    const body = await res.text();
-    expect(res.status, body).toBe(502);
+    // Like any call its server fails, it is answered as a JSON-RPC error.
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      error: { code: -32603, message: "upstream MCP server 'big' failed to call tool" },
+    });
 
     const event = await waitForSlsLog(
       sls,
@@ -244,10 +247,14 @@ describe("a usage event for every request", () => {
       (log) => log.get("operation") === "mcp" && log.get("mcp_tool_name") === "report",
       "mcp usage event for big__report",
     );
-    expect(event.get("status_code")).toBe("502");
+    expect(event.get("status_code")).toBe("200");
+    expect(event.get("error_class")).toBe("transport");
+    expect(event.get("error_message")).toBe(
+      "upstream MCP tools/call response exceeded the size limit",
+    );
     expect(event.get("mcp_server_name")).toBe("big");
     expect(event.get("client_type")).toBe("every-request-client");
-    expect(event.get("client_user_agent")).toBeUndefined();
+    expect(event.get("client_user_agent")).toBe(auth["user-agent"]);
 
     // The exported tool span follows the MCP client span conventions.
     const deadline = Date.now() + 15_000;

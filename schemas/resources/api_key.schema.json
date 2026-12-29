@@ -344,7 +344,7 @@
       ]
     },
     "key_hash": {
-      "description": "SHA-256 hexadecimal hash of the plaintext bearer. The proxy hashes incoming bearer tokens before lookup.",
+      "description": "SHA-256 hexadecimal hash of the plaintext bearer. The proxy hashes incoming bearer tokens before lookup. Letter case and surrounding whitespace do not matter.",
       "minLength": 1,
       "type": "string"
     },

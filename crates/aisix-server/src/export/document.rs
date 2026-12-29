@@ -95,6 +95,9 @@ pub fn stored_documents(
         let Ok(key) = prefixes.resolve(&entry.key) else {
             continue;
         };
+        let Some(table_kind) = key.table_kind() else {
+            continue;
+        };
         let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&entry.value) else {
             continue;
         };
@@ -119,7 +122,7 @@ pub fn stored_documents(
             ));
         }
         let Value::Object(doc) = doc else { continue };
-        docs.insert((key.table_kind().to_string(), key.id.to_string()), doc);
+        docs.insert((table_kind.to_string(), key.id.to_string()), doc);
     }
     (docs, notes)
 }

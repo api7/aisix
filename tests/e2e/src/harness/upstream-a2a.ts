@@ -267,6 +267,27 @@ async function handle(
         },
       ],
       skills: [{ id: "invoice", name: "Process invoice", tags: ["billing"] }],
+      signatures: [{ protected: "eyJhbGciOiJFUzI1NiJ9", signature: "c2ln" }],
+    });
+    return;
+  }
+
+  if (req.method === "POST" && body?.method === "GetExtendedAgentCard") {
+    // A 1.0 card: the addresses are in the interfaces alone.
+    send(200, {
+      jsonrpc: "2.0",
+      id: body.id ?? null,
+      result: {
+        name: "Invoice Processor (extended)",
+        supportedInterfaces: [
+          {
+            url: "https://internal.upstream.invalid/a2a",
+            protocolBinding: "JSONRPC",
+            protocolVersion: "1.0",
+          },
+        ],
+        signatures: [{ protected: "eyJhbGciOiJFUzI1NiJ9", signature: "c2ln" }],
+      },
     });
     return;
   }

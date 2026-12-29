@@ -229,6 +229,50 @@ struct MatchedRoute {
     host: Option<String>,
 }
 
+impl MatchedRoute {
+    /// The part of `remainder` that is joined below the target. The `/v1`
+    /// dedup (#164) only applies when an operator-written prefix joins an
+    /// operator-written target; a host-matched full path is the real client's
+    /// own URL and is never rewritten.
+    fn forwarded_rest<'a>(&self, base: &str, remainder: &'a str) -> &'a str {
+        let rest = remainder.trim_start_matches('/');
+        if self.prefix_matched {
+            strip_redundant_version_segment(base, rest)
+        } else {
+            rest
+        }
+    }
+
+    /// The request path as this route forwards it, when that is not how it
+    /// was sent.
+    fn forwarded_spelling(&self) -> Option<String> {
+        let route = &self.entry.value;
+        let rest = self.forwarded_rest(
+            route.target_url.as_deref().unwrap_or_default(),
+            &self.remainder,
+        );
+        if self.remainder.is_empty() || self.remainder.strip_prefix('/') == Some(rest) {
+            return None;
+        }
+        let prefix = mount_prefix(route)
+            .filter(|_| self.prefix_matched)
+            .unwrap_or_default();
+        Some(format!("{prefix}/{rest}"))
+    }
+}
+
+/// The route's `path_prefix` as a mount point: a slash at its end is not part
+/// of it. One of nothing but slashes adds no condition to a route's `hosts`,
+/// and is taken as written on a route that has none.
+fn mount_prefix(route: &PassthroughRoute) -> Option<&str> {
+    let prefix = route.path_prefix.as_deref()?;
+    match prefix.trim_end_matches('/') {
+        "" if route.hosts.is_none() => Some(prefix),
+        "" => None,
+        mount => Some(mount),
+    }
+}
+
 /// `true` when `path` sits under `prefix` on a segment boundary:
 /// `/copilot` matches `/copilot` and `/copilot/x`, never `/copilotx`.
 fn path_under_prefix(path: &str, prefix: &str) -> bool {
@@ -242,14 +286,37 @@ fn path_under_prefix(path: &str, prefix: &str) -> bool {
 ///
 /// A route matches when every dimension it configures matches (`hosts`,
 /// `path_prefix`, or both). The most specific match wins: host-matched
-/// routes beat path-only ones, longer path prefixes beat shorter, and a
-/// residual tie picks the smallest resource id so replicas agree.
+/// routes beat path-only ones, longer path prefixes beat shorter, a route
+/// naming the host itself beats one matching it by wildcard, and a residual
+/// tie picks the smallest resource id so replicas agree.
+///
+/// The path is read the way the matched route forwards it: a spelling the
+/// join rewrites (`/openai//files`, or `/openai/v1/files` under a target that
+/// ends in `/v1`) belongs to the route that claims `/openai/files`. What the
+/// selected route forwards is unchanged.
 fn match_route(
     snapshot: &aisix_core::AisixSnapshot,
     host: Option<&str>,
     path: &str,
 ) -> Option<MatchedRoute> {
-    let mut best: Option<(bool, usize, Arc<ResourceEntry<PassthroughRoute>>)> = None;
+    let mut matched = match_route_as_sent(snapshot, host, path)?;
+    // Each change of route is to a longer prefix, so this ends.
+    while let Some(forwarded) = matched.forwarded_spelling() {
+        match match_route_as_sent(snapshot, host, &forwarded) {
+            Some(claimed) if claimed.entry.id != matched.entry.id => matched = claimed,
+            _ => break,
+        }
+    }
+    Some(matched)
+}
+
+fn match_route_as_sent(
+    snapshot: &aisix_core::AisixSnapshot,
+    host: Option<&str>,
+    path: &str,
+) -> Option<MatchedRoute> {
+    type Rank = (bool, usize, bool);
+    let mut best: Option<(Rank, Arc<ResourceEntry<PassthroughRoute>>)> = None;
     for e in snapshot.passthrough_routes.entries() {
         let r = &e.value;
         if !r.enabled {
@@ -265,7 +332,7 @@ fn match_route(
         if r.hosts.is_some() && !host_matched {
             continue;
         }
-        let prefix_len = match &r.path_prefix {
+        let prefix_len = match mount_prefix(r) {
             Some(p) => {
                 if !path_under_prefix(path, p) {
                     continue;
@@ -278,21 +345,21 @@ fn match_route(
             // Schema-unreachable, but never let such a row match everything.
             continue;
         }
-        let candidate = (host_matched, prefix_len, Arc::clone(&e));
+        let host_named = host.is_some_and(|host| {
+            let mut hosts = r.hosts.iter().flatten();
+            hosts.any(|pattern| pattern.eq_ignore_ascii_case(host))
+        });
+        let candidate = ((host_matched, prefix_len, host_named), Arc::clone(&e));
         best = Some(match best.take() {
             None => candidate,
-            Some(cur) => {
-                let cur_rank = (cur.0, cur.1);
-                let cand_rank = (candidate.0, candidate.1);
-                match cand_rank.cmp(&cur_rank) {
-                    std::cmp::Ordering::Greater => candidate,
-                    std::cmp::Ordering::Equal if candidate.2.id < cur.2.id => candidate,
-                    _ => cur,
-                }
-            }
+            Some(cur) => match candidate.0.cmp(&cur.0) {
+                std::cmp::Ordering::Greater => candidate,
+                std::cmp::Ordering::Equal if candidate.1.id < cur.1.id => candidate,
+                _ => cur,
+            },
         });
     }
-    best.map(|(_, prefix_len, entry)| {
+    best.map(|((_, prefix_len, _), entry)| {
         // A `preserve_host` route mirrors an upstream that owns its own
         // path space (the forward-proxy shape): the prefix is a MATCH
         // condition there, not a mount point, so the path is relayed whole.
@@ -378,7 +445,7 @@ pub async fn entry(
             emit_access_log(
                 &method,
                 &path,
-                &route_name,
+                BYO_PROVIDER_LABEL,
                 api_key_id,
                 status,
                 elapsed,
@@ -523,6 +590,13 @@ async fn dispatch(
             source_ip = %client.source_ip,
             "request rejected: client IP not in passthrough route source_cidrs"
         );
+        let auth_type = match route.auth_mode {
+            PassthroughAuthMode::Anonymous => "anonymous",
+            PassthroughAuthMode::GatewayKey | PassthroughAuthMode::HeaderKey => "none",
+        };
+        state
+            .metrics
+            .record_auth_decision(auth_type, false, "source_not_allowed");
         return Err(RouteError::pre_auth(ProxyError::RouteIpRestricted(
             route.name.clone(),
         )));
@@ -608,22 +682,11 @@ async fn dispatch(
             .to_string()
     };
 
-    // Build the target URL from the matched remainder. The `/v1` dedup
-    // (#164) only applies when an operator-written prefix joins an
-    // operator-written target; a host-matched full path is the real
-    // client's own URL and is never rewritten.
+    // Build the target URL from the matched remainder.
     let ids = crate::job_ids::IdOpener::new(state, snapshot, &auth);
     let remainder = crate::responses_affinity::passthrough_path(&matched.remainder, &ids)
         .map_err(|e| RouteError::of(e, &auth))?;
-    let rest_raw = remainder
-        .as_deref()
-        .unwrap_or(&matched.remainder)
-        .trim_start_matches('/');
-    let rest = if matched.prefix_matched {
-        strip_redundant_version_segment(&base, rest_raw)
-    } else {
-        rest_raw
-    };
+    let rest = matched.forwarded_rest(&base, remainder.as_deref().unwrap_or(&matched.remainder));
     let url =
         join_target_url(&base, rest, query.as_deref()).map_err(|e| RouteError::of(e, &auth))?;
 
@@ -679,7 +742,13 @@ async fn dispatch(
     // top-level keys; the response and stream frames reuse it. Keep a
     // malformed JSON-like root distinct from an ordinary opaque body: a
     // failed selector must never silently become a whole-body raw scan.
-    let (protocol, probe_error) = match probe_json(&body_bytes) {
+    let decoded_body = decode_request_body(&incoming_headers, &body_bytes, body_limit);
+    let probe = match &decoded_body {
+        None => probe_json(&body_bytes),
+        Some(Ok(decoded)) => probe_json(decoded),
+        Some(Err(())) => JsonProbe::Unevaluable(crate::json_splice::SpliceError::unevaluable()),
+    };
+    let (protocol, probe_error) = match probe {
         JsonProbe::Raw => (PassthroughProtocol::Raw, None),
         JsonProbe::Protocol(protocol) => (protocol, None),
         JsonProbe::Unevaluable(error) => (PassthroughProtocol::Raw, Some(error)),
@@ -744,13 +813,23 @@ async fn dispatch(
         incoming_headers.contains_key(slot) && forwards(slot)
     });
 
+    // Content capture (exporter-gated): the request body text, in the same
+    // exporter-only channel the typed endpoints use.
+    let content_cap = aisix_obs::content_capture_cap(
+        snapshot
+            .observability_exporters
+            .entries()
+            .iter()
+            .map(|e| &e.value),
+    )
+    .map(|cap| cap as usize);
+    let capture = |body: &[u8]| capture_source(body, content_cap.unwrap_or_default());
+
     // The rewrites of a relayed body: the gateway's own markers, which no
     // upstream can read, go before anything else reads it.
     let body_bytes = crate::responses_affinity::passthrough_response_ids(&body_bytes, &ids)
         .map_err(|e| {
-            crate::usage_attr::note_failure_request(snapshot, || {
-                String::from_utf8_lossy(&body_bytes).into_owned()
-            });
+            crate::usage_attr::note_failure_request(snapshot, || capture(&body_bytes));
             RouteError::of(e, &auth)
         })?
         .map_or(body_bytes, Bytes::from);
@@ -798,20 +877,24 @@ async fn dispatch(
             .map_or("", |pk| pk.id.as_str()),
     )
     .map_or(body_bytes, Bytes::from);
-    crate::usage_attr::note_failure_request(snapshot, || {
-        String::from_utf8_lossy(&body_bytes).into_owned()
-    });
-    let raw_shape = detect_raw_usage_shape(protocol, &body_bytes);
+    // What the gateway reads of the request from here on: the body itself, or
+    // its decoded copy. `body_bytes` is what goes upstream.
+    let readable_body = match decoded_body {
+        None => body_bytes.clone(),
+        Some(decoded) => decoded.unwrap_or_default(),
+    };
+    crate::usage_attr::note_failure_request(snapshot, || capture(&readable_body));
+    let raw_shape = detect_raw_usage_shape(protocol, &readable_body);
     let metering = metering_protocol(protocol, raw_shape, &path);
 
     // INPUT guardrails on the (envelope-extracted) request text.
-    if !resolved_chain.is_empty() {
-        let request_text =
-            probe_error.map_or_else(|| try_request_guardrail_text(protocol, &body_bytes), Err);
-        let text = match request_text {
-            Ok(text) => Some(text),
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
+        let request_scan =
+            probe_error.map_or_else(|| try_request_scan(protocol, &readable_body), Err);
+        let scan = match request_scan {
+            Ok(scan) => Some(scan),
             Err(err) if !err.is_unevaluable() => {
-                Some(request_guardrail_text(protocol, &body_bytes))
+                Some(request_scan_with_error(protocol, &readable_body, &mut None))
             }
             Err(err)
                 if !aisix_guardrails::Guardrail::refuses_unevaluable_input(&resolved_chain) =>
@@ -842,11 +925,9 @@ async fn dispatch(
                 ));
             }
         };
-        if let Some(text) = text {
-            let chat = aisix_gateway::ChatFormat::new(
-                route.name.clone(),
-                vec![aisix_gateway::ChatMessage::user(text)],
-            );
+        if let Some(scan) = scan {
+            let chat =
+                aisix_gateway::ChatFormat::new(route.name.clone(), scan.into_chat_messages());
             let (verdict, hits) = aisix_guardrails::Guardrail::check_input_unmaskable_observed(
                 &resolved_chain,
                 &chat,
@@ -879,24 +960,15 @@ async fn dispatch(
         }
     }
 
-    // Content capture (exporter-gated): the request body text, in the same
-    // exporter-only channel the typed endpoints use.
-    let content_cap = aisix_obs::content_capture_cap(
-        snapshot
-            .observability_exporters
-            .entries()
-            .iter()
-            .map(|e| &e.value),
-    );
     // The whole request body, as the typed endpoints capture it — they
     // serialize the parsed request, not the text they extracted from it.
     // Structure matters to an audit (roles, tool definitions, parameters),
     // and the capture truncator is JSON-aware, so it reduces the body
     // rather than cutting it mid-token.
-    let captured_prompt = content_cap.map(|_| String::from_utf8_lossy(&body_bytes).into_owned());
+    let captured_prompt = content_cap.map(|cap| capture_source(&readable_body, cap));
 
     // The alias the caller addressed, for the usage event's attribution.
-    let requested_model = body_model_name(&body_bytes);
+    let requested_model = body_model_name(&readable_body);
 
     // Rate limits AFTER the input guardrail so a content block doesn't burn
     // an RPM slot (matching the typed endpoints). The body's `model` field
@@ -908,7 +980,7 @@ async fn dispatch(
         .as_ref()
         .map(|pk| pk.value.provider.to_ascii_lowercase())
         .filter(|prov| !prov.is_empty())
-        .and_then(|prov| body_model_rate_limit(snapshot, &prov, &body_bytes));
+        .and_then(|prov| body_model_rate_limit(snapshot, &prov, &readable_body));
 
     // ----- outbound request -----
 
@@ -1064,6 +1136,10 @@ async fn dispatch(
 
     if !body_bytes.is_empty() {
         builder = builder.body(body_bytes.clone());
+    } else if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+        // The client sends no length for a request without a body, and some
+        // upstreams answer these methods 411 without one.
+        builder = builder.header(header::CONTENT_LENGTH, 0);
     }
 
     // Exchange bound. The timeout (route override, else the gateway
@@ -1169,6 +1245,7 @@ async fn dispatch(
         request_headers: client.request_headers.clone(),
         started,
         attempt_started,
+        upstream_latency: None,
         status: status.as_u16(),
         usage: None,
         labelled_usage: None,
@@ -1195,7 +1272,7 @@ async fn dispatch(
         monitor_hits,
         audit: audit_out.clone(),
         captured_prompt,
-        content_cap: content_cap.map(|c| c as usize),
+        content_cap,
         response_text: String::new(),
         guardrail_blocked: false,
         emitted: false,
@@ -1237,13 +1314,14 @@ async fn dispatch(
         telemetry.streaming = true;
         telemetry.stream_token_buckets = reservation.keys();
         if readable {
-            telemetry.record = StreamRecord::new(metering, &telemetry.requested_model, &body_bytes);
+            telemetry.record =
+                StreamRecord::new(metering, &telemetry.requested_model, &readable_body);
         }
         let stream_hold = reservation.into_stream_hold();
-        // Non-success replies, and encoded fail-open success replies, are
+        // Non-success replies, and success replies in a content coding, are
         // opaque relay contracts. They must remain byte-for-byte data: no
         // output guardrail, heartbeat, or SSE parsing may rewrite them.
-        if !status.is_success() || bypass_uninspectable_output {
+        if !readable {
             return Ok(stream_opaque_response(
                 upstream_resp,
                 resp_headers,
@@ -1283,6 +1361,7 @@ async fn dispatch(
         None => body_fut.await,
     };
     crate::attribution::note_upstream_wait_end(read.is_ok());
+    telemetry.upstream_latency = Some(attempt_started.elapsed());
     let resp_body = match read {
         Ok(body) => body,
         Err(e) => {
@@ -1312,7 +1391,7 @@ async fn dispatch(
     let requested_model = telemetry.requested_model.clone();
     let call = answered.then_some(crate::token_estimate::RelayedCall {
         model: &requested_model,
-        request: &body_bytes,
+        request: &readable_body,
         limiter: &state.limiter,
         reservation: &reservation,
         attempt_started,
@@ -1333,20 +1412,37 @@ async fn dispatch(
     telemetry.take_record(observed.record, answered);
     reservation.commit_tokens(charge).await;
 
-    if status.is_success() && !bypass_uninspectable_output && output_guardrail_active {
+    if readable && output_guardrail_active {
         let media_text = (protocol != PassthroughProtocol::Raw)
             .then(|| media_answer_text(&resp_body))
             .flatten();
+        // The error itself is the provider's failure, not an answer: only what
+        // stands beside it is scanned.
+        let beside_error = || {
+            let mut error = vec!["error"];
+            raw_object_members(&resp_body, |key, value| {
+                // Some providers describe the error beside it.
+                error.extend(
+                    ["message", "code", "type", "status", "request_id"]
+                        .into_iter()
+                        .filter(|name| *name == key && !value.get().starts_with(['{', '['])),
+                );
+            })?;
+            decoded_json_string_values_except_root_keys(&resp_body, &error, &mut None)
+                .filter(|text| !text.is_empty())
+        };
         let text = match media_text {
+            _ if in_band.is_some()
+                && matches!(detect_buffered_response_protocol(&resp_body), Ok(None)) =>
+            {
+                Ok(beside_error())
+            }
             Some(text) => Ok(Some(text).filter(|text| !text.is_empty())),
             None => try_buffered_response_guardrail_text(protocol, &resp_body).map(Some),
         };
         let text = match text {
             Ok(text) => text,
-            // An error body with no answer in it is the provider's failure,
-            // not an answer the guardrail could not read. One that carries
-            // answer text beside its error is still scanned.
-            Err(_) if in_band.is_some() => None,
+            Err(_) if in_band.is_some() => beside_error(),
             Err(err)
                 if !aisix_guardrails::Guardrail::refuses_unevaluable_output(&resolved_chain) =>
             {
@@ -1425,8 +1521,8 @@ async fn dispatch(
     if !status.is_success() {
         telemetry.keep_error_detail(&resp_body);
     }
-    if telemetry.content_cap.is_some() && !bypass_uninspectable_output && status.is_success() {
-        telemetry.response_text = response_capture_text(protocol, &resp_body);
+    if let Some(cap) = telemetry.content_cap.filter(|_| readable) {
+        telemetry.response_text = response_capture_text(protocol, &resp_body, cap);
     }
 
     let mut response = Response::builder()
@@ -1466,13 +1562,18 @@ async fn authenticate(
         request_id: &client.request_id,
         source_ip: crate::auth::LazySourceIp::Ready(&client.source_ip),
     };
+    let denied = |auth_type: &str, reason: &str| {
+        state.metrics.record_auth_decision(auth_type, false, reason);
+    };
     match route.auth_mode {
         PassthroughAuthMode::GatewayKey => {
             // Read exactly as `/v1/*` reads it: the first credential header
             // present decides, never a fall-through to the next.
-            let token = crate::auth::header_credential(headers).unwrap_or(Err(
-                ProxyError::MissingAuth(crate::auth::AUTHORIZATION_LABEL),
-            ))?;
+            let token = crate::auth::header_credential(headers)
+                .unwrap_or(Err(ProxyError::MissingAuth(
+                    crate::auth::AUTHORIZATION_LABEL,
+                )))
+                .inspect_err(|_| denied("none", "missing_credentials"))?;
             crate::auth::authenticate_token(state, &token, ctx).await
         }
         PassthroughAuthMode::HeaderKey => {
@@ -1487,7 +1588,10 @@ async fn authenticate(
                         .to_string()
                 })
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| ProxyError::MissingRouteAuthHeader(name.to_string()))?;
+                .ok_or_else(|| {
+                    denied("none", "missing_credentials");
+                    ProxyError::MissingRouteAuthHeader(name.to_string())
+                })?;
             crate::auth::authenticate_token(state, &token, ctx).await
         }
         PassthroughAuthMode::Anonymous => {
@@ -1495,6 +1599,7 @@ async fn authenticate(
             let entry = snapshot.apikeys.get_by_id(id).ok_or_else(|| {
                 // Operator misconfiguration, not a caller mistake — but
                 // never an anonymous pass.
+                denied("anonymous", "principal_missing");
                 ProxyError::InvalidRequest(format!(
                     "passthrough route {:?} anonymous key is not configured",
                     route.name
@@ -1503,9 +1608,11 @@ async fn authenticate(
             // The bound principal keeps its full lifecycle: a disabled or
             // expired anonymous key closes the route.
             if entry.value.disabled {
+                denied("anonymous", "principal_disabled");
                 return Err(ProxyError::ApiKeyDisabled);
             }
             if entry.value.expires_at.is_some() && entry.value.is_expired_at(chrono::Utc::now()) {
+                denied("anonymous", "principal_expired");
                 return Err(ProxyError::ApiKeyExpired);
             }
             state.metrics.record_auth_decision("anonymous", true, "");
@@ -1652,6 +1759,100 @@ fn replay_messages_envelopes(
     }
 }
 
+/// The most content a compressed request body is decoded to.
+const MAX_DECODED_BODY_BYTES: usize = 50 * 1024 * 1024;
+
+/// A readable copy of a request body whose bytes are not UTF-8 text as sent:
+/// one in a gzip or zstd content coding, or JSON behind a Unicode byte-order
+/// mark. `None` when the body reads as it is, `Err` when the coding does not
+/// decode or its content is over [`MAX_DECODED_BODY_BYTES`] or the request
+/// body limit.
+fn decode_request_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+    limit_bytes: usize,
+) -> Option<Result<Bytes, ()>> {
+    let mut codings = headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|coding| coding.trim().to_ascii_lowercase())
+        .filter(|coding| !coding.is_empty() && coding != "identity");
+    let cap = crate::error::body_read_cap(limit_bytes).min(MAX_DECODED_BODY_BYTES);
+    let mut content = Vec::new();
+    let decoded = match (codings.next().as_deref(), codings.next()) {
+        _ if body.is_empty() => return None,
+        (Some("gzip" | "x-gzip"), None) => read_within(
+            flate2::read::MultiGzDecoder::new(&body[..]),
+            &mut content,
+            cap,
+        ),
+        (Some("zstd"), None) => read_zstd_within(body, &mut content, cap),
+        _ => return decode_byte_order_mark(body).map(Ok),
+    };
+    Some(decoded.and_then(|()| {
+        let text = decode_byte_order_mark(&content).unwrap_or(Bytes::from(content));
+        // UTF-16 text can be longer as UTF-8.
+        (text.len() <= cap).then_some(text).ok_or(())
+    }))
+}
+
+/// Append everything `reader` yields to `out`, unless it fails or takes `out`
+/// over `cap`. Reads no further than one byte past it.
+fn read_within(reader: impl std::io::Read, out: &mut Vec<u8>, cap: usize) -> Result<(), ()> {
+    use std::io::Read;
+    let left = (cap - out.len()) as u64;
+    reader.take(left + 1).read_to_end(out).map_err(|_| ())?;
+    (out.len() <= cap).then_some(()).ok_or(())
+}
+
+fn read_zstd_within(mut body: &[u8], out: &mut Vec<u8>, cap: usize) -> Result<(), ()> {
+    // The content is one or more frames; the decoder reads one. It yields
+    // nothing until a whole window is decoded, so the window is bounded too.
+    while !body.is_empty() {
+        // A skippable frame carries no content: a magic number, its length and
+        // that many bytes.
+        if let [0x50..=0x5F, 0x2A, 0x4D, 0x18, a, b, c, d, rest @ ..] = body {
+            let length = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+            body = rest.get(length..).ok_or(())?;
+            continue;
+        }
+        let frame = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            &mut body,
+            MAX_DECODED_BODY_BYTES as u64,
+        )
+        .map_err(|_| ())?;
+        read_within(frame, out, cap)?;
+    }
+    Ok(())
+}
+
+/// The UTF-8 text of a JSON body that starts with a byte-order mark. Only
+/// JSON, because other bytes can start with the same values.
+fn decode_byte_order_mark(body: &[u8]) -> Option<Bytes> {
+    fn utf16(rest: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|b| unit([b[0], b[1]])).collect();
+        String::from_utf16_lossy(&units)
+    }
+    fn utf32(rest: &[u8], unit: fn([u8; 4]) -> u32) -> String {
+        rest.chunks_exact(4)
+            .map(|b| char::from_u32(unit([b[0], b[1], b[2], b[3]])))
+            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .collect()
+    }
+    let text = match body {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        // Before UTF-16 LE, whose mark is a prefix of this one.
+        [0xFF, 0xFE, 0, 0, rest @ ..] => utf32(rest, u32::from_le_bytes),
+        [0, 0, 0xFE, 0xFF, rest @ ..] => utf32(rest, u32::from_be_bytes),
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => return None,
+    };
+    raw_json_container_like(text.as_bytes()).then(|| Bytes::from(text))
+}
+
 /// The body envelope detected for one exchange. Not configuration:
 /// detected per request from the body's top-level keys
 /// ([`detect_protocol`]) and sticky for request extraction, stream frames,
@@ -1775,12 +1976,38 @@ fn resolve_buffered_response_protocol(
         return Ok(PassthroughProtocol::Raw);
     }
 
-    detect_buffered_response_protocol(body)
+    // Every generation response is a JSON object. Anything else (audio, a
+    // transcript, a JSON list) is an ordinary body.
+    let start = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    let start = start.trim_ascii_start();
+    if !start.starts_with(b"{") || start.len() < body.trim_ascii_start().len() {
+        // An event stream sent under another content type is a generation
+        // response whose events cannot be told apart from here. JSON behind a
+        // byte-order mark is one its reader does not decode.
+        let event_stream = [b"data:".as_slice(), b"event:"]
+            .iter()
+            .any(|field| start.starts_with(field))
+            || ([b":".as_slice(), b"id:", b"retry:"]
+                .iter()
+                .any(|field| start.starts_with(field))
+                && start
+                    .split(|b| matches!(b, b'\n' | b'\r'))
+                    .any(|line| line.starts_with(b"data:")));
+        if event_stream || decode_byte_order_mark(body).is_some() {
+            return Err(crate::json_splice::SpliceError::unevaluable());
+        }
+        return Ok(PassthroughProtocol::Raw);
+    }
+    // So is an object that names no generation envelope: a moderation or
+    // token-count answer, or a provider's own chat shape.
+    Ok(detect_buffered_response_protocol(body)
         .map_err(|_| crate::json_splice::SpliceError::unevaluable())?
-        .ok_or_else(crate::json_splice::SpliceError::unevaluable)
+        .unwrap_or(PassthroughProtocol::Raw))
 }
 
-/// Classify only providers' known response carriers. This uses source slices
+/// Classify only providers' known response carriers: `None` when the body
+/// names none, `Err` when it names one without the content that goes with it,
+/// or two that disagree. This uses source slices
 /// rather than `Value`, so duplicate response carriers remain visible to the
 /// existing selectors and opaque nested data never needs full deserialization.
 fn detect_buffered_response_protocol(body: &[u8]) -> Result<Option<PassthroughProtocol>, ()> {
@@ -1791,6 +2018,16 @@ fn detect_buffered_response_protocol(body: &[u8]) -> Result<Option<PassthroughPr
     if output.is_some() && has_choices {
         // The two carriers name incompatible envelope families. Neither a
         // request hint nor an empty `choices` array may choose between them.
+        return Err(());
+    }
+    if has_choices
+        && choices.is_none()
+        && !matches!(
+            object_label.as_deref(),
+            Some("chat.completion" | "text_completion")
+        )
+    {
+        // Choices that hold nothing readable, and no label to say why.
         return Err(());
     }
     let object = match object_label.as_deref() {
@@ -1840,7 +2077,8 @@ fn response_top_level_array_values<'a>(
     body: &'a [u8],
     key: &str,
 ) -> Result<Option<Vec<RawJson<'a>>>, ()> {
-    let values = raw_top_level_value_refs(body, key).ok_or(())?;
+    let mut values = raw_top_level_values(body, key).ok_or(())?;
+    values.retain(|value| value.get() != "null");
     if values.is_empty() {
         return Ok(None);
     }
@@ -1866,7 +2104,7 @@ fn buffered_choices_response_protocol(
     };
     let mut selected = None;
     for array in &arrays {
-        for choice in raw_array_item_refs(array).ok_or(())? {
+        for choice in raw_array_items(array).ok_or(())? {
             if !raw_is_object(&choice) {
                 return Err(());
             }
@@ -1964,16 +2202,20 @@ fn detect_raw_usage_shape(protocol: PassthroughProtocol, body: &[u8]) -> Option<
     if !matches!(protocol, PassthroughProtocol::Raw) {
         return None;
     }
-    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
-    let is_array = |field: &str| v.get(field).is_some_and(serde_json::Value::is_array);
-    if v.get("query").is_some() && (is_array("documents") || is_array("passages")) {
+    if raw_is_array_document(body) {
+        return Some(RawUsageShape::Json);
+    }
+    let fields = ["query", "documents", "passages", "model", "input"];
+    let [query, documents, passages, model, input] = raw_top_level_last(body, fields)?;
+    let starts =
+        |value: Option<RawJson<'_>>, open| value.is_some_and(|v| v.get().starts_with(open));
+    let documents = starts(documents, '[') || starts(documents, '"');
+    if query.is_some() && (documents || starts(passages, '[')) {
         Some(RawUsageShape::Rerank)
-    } else if v.get("model").is_some_and(serde_json::Value::is_string)
-        && v.get("input").is_some_and(serde_json::Value::is_object)
-    {
+    } else if starts(model, '"') && starts(input, '{') {
         Some(RawUsageShape::DashscopeNative)
     } else {
-        (v.is_object() || v.is_array()).then_some(RawUsageShape::Json)
+        Some(RawUsageShape::Json)
     }
 }
 
@@ -2033,6 +2275,10 @@ fn metering_protocol(
     if path.ends_with("/images/generations") || path.ends_with("/images/edits") {
         return Metering::Images;
     }
+    // Counts tokens and generates nothing, whatever envelope it is asked in.
+    if path.ends_with("/messages/count_tokens") || path.ends_with("/responses/input_tokens") {
+        return Metering::Opaque;
+    }
     match raw_shape {
         Some(RawUsageShape::Rerank) => return Metering::Rerank,
         Some(RawUsageShape::DashscopeNative) => return Metering::DashscopeNative,
@@ -2059,11 +2305,8 @@ const REQUESTED_MODEL_CAP: usize = 128;
 /// folds to the `unresolved` sentinel), so an arbitrary alias here cannot
 /// mint label cardinality.
 fn body_model_name(body: &[u8]) -> String {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return String::new();
-    };
-    v.get("model")
-        .and_then(|m| m.as_str())
+    raw_top_level_last(body, ["model"])
+        .and_then(|[model]| serde_json::from_str::<String>(model?.get()).ok())
         .map(|m| {
             m.chars()
                 .filter(|c| !c.is_control())
@@ -2078,11 +2321,7 @@ fn append_scan_text(out: &mut String, text: &str) -> Option<()> {
         return Some(());
     }
     let separator = if out.is_empty() { 0 } else { 1 };
-    let next_len = out.len().checked_add(separator)?.checked_add(text.len())?;
-    if next_len > MAX_RAW_SELECTOR_BYTES {
-        return None;
-    }
-    out.try_reserve(next_len - out.len()).ok()?;
+    out.try_reserve(separator + text.len()).ok()?;
     if separator != 0 {
         out.push('\n');
     }
@@ -2121,7 +2360,26 @@ fn collect_carrier_values(
     use crate::json_splice::PathSeg;
     let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
     let in_metadata = root == Some("metadata");
+    // The upstream's own ciphertext, replayed with the turn that carried it: a
+    // short pattern can match it by chance, and then does on every later turn.
+    let ciphertext = |path: &[PathSeg]| match (root, path) {
+        (
+            Some("reasoning_details" | "thinking_blocks"),
+            [PathSeg::Index(_), PathSeg::Key(field)],
+        ) => matches!(field.as_str(), "data" | "signature"),
+        (_, [parents @ .., last]) if key(last, "thought_signature") => {
+            let carrier = |name: &str| matches!(name, "extra_content" | "provider_specific_fields");
+            root.is_some_and(carrier)
+                || parents
+                    .iter()
+                    .any(|seg| matches!(seg, PathSeg::Key(k) if carrier(k)))
+        }
+        _ => false,
+    };
     crate::json_splice::collect_scan_values_where(body, |path| {
+        if ciphertext(path) {
+            return None;
+        }
         // A Chat call's `function.arguments` or a legacy
         // `function_call.arguments`, `root` naming the key the carrier was
         // read under; not a value of that name in a tool's schema or the
@@ -2233,57 +2491,16 @@ impl<'a> RawJson<'a> {
     }
 }
 
-// Source selectors retain only borrowed spans, but a wide array or repeated
-// top-level carrier can still make their bookkeeping unbounded. Keep one
-// shared budget for every selector collection and the nested Chat work list.
-const MAX_RAW_SELECTOR_ITEMS: usize = crate::json_splice::MAX_JSON_SCAN_VALUES;
-const MAX_RAW_SELECTOR_BYTES: usize = crate::json_splice::MAX_JSON_SCAN_TEXT_BYTES;
-// Nested Anthropic tool-result carriers are selected from source-preserved
-// spans. Cap their cumulative structural walk, not just the current work
-// queue, so deeply nested valid JSON cannot make the selector re-scan every
-// remaining suffix quadratically.
-const MAX_NESTED_CONTENT_SELECTOR_WORK_BYTES: usize = MAX_RAW_SELECTOR_BYTES * 8;
+/// Bytes the nested content walk may read, as a multiple of the content's
+/// own length, with a floor for small content. Each `tool_result` level reads
+/// what is left of the content again, so the walk is quadratic only in how
+/// deep it nests: ordinary content of any size stays far below this.
+const NESTED_CONTENT_WORK_FACTOR: usize = 32;
+const MIN_NESTED_CONTENT_WORK_BYTES: usize = 2 * 1024 * 1024;
 
-fn raw_selector_push<'a>(
-    values: &mut Vec<RawJson<'a>>,
-    source_bytes: &mut usize,
-    value: RawJson<'a>,
-) -> Option<()> {
-    if values.len() >= MAX_RAW_SELECTOR_ITEMS {
-        return None;
-    }
-    let next_bytes = source_bytes.checked_add(value.get().len())?;
-    if next_bytes > MAX_RAW_SELECTOR_BYTES {
-        return None;
-    }
-    values.try_reserve(1).ok()?;
-    *source_bytes = next_bytes;
-    values.push(value);
+fn charge_nested_content_work(budget: &mut usize, bytes: usize) -> Option<()> {
+    *budget = budget.checked_sub(bytes)?;
     Some(())
-}
-
-/// Keep a structural source reference without charging the span's bytes to a
-/// text-selector budget. Callers must only use this for a carrier that they
-/// subsequently narrow to a selected text field; opaque siblings must not
-/// make an otherwise valid carrier unevaluable merely because they are large.
-fn raw_selector_push_ref<'a>(values: &mut Vec<RawJson<'a>>, value: RawJson<'a>) -> Option<()> {
-    if values.len() >= MAX_RAW_SELECTOR_ITEMS {
-        return None;
-    }
-    values.try_reserve(1).ok()?;
-    values.push(value);
-    Some(())
-}
-
-fn charge_nested_content_selector_work(total: &mut usize, bytes: usize) -> bool {
-    let Some(next) = total.checked_add(bytes) else {
-        return false;
-    };
-    if next > MAX_NESTED_CONTENT_SELECTOR_WORK_BYTES {
-        return false;
-    }
-    *total = next;
-    true
 }
 
 fn raw_skip_ws(bytes: &[u8], pos: &mut usize) {
@@ -2428,27 +2645,41 @@ fn raw_object_members<'a>(body: &'a [u8], mut visit: impl FnMut(&str, RawJson<'a
 /// unrelated forwarded fields.
 fn raw_top_level_values<'a>(body: &'a [u8], wanted_key: &str) -> Option<Vec<RawJson<'a>>> {
     let mut values = Vec::new();
-    let mut source_bytes = 0;
-    let mut within_cap = true;
     raw_object_members(body, |key, value| {
-        if within_cap && key == wanted_key {
-            within_cap = raw_selector_push(&mut values, &mut source_bytes, value).is_some();
+        if key == wanted_key {
+            values.push(value);
         }
     })?;
-    within_cap.then_some(values)
+    Some(values)
 }
 
-/// Retaining a source fragment is a pointer copy, so nested carrier walks do
-/// not copy their remaining `tool_result.content` suffixes.
-fn raw_top_level_value_refs<'a>(body: &'a [u8], wanted_key: &str) -> Option<Vec<RawJson<'a>>> {
-    let mut values = Vec::new();
-    let mut within_cap = true;
+/// The value of each of `keys` at the top level of an object, the last one
+/// where a key repeats, as a materialized JSON map would hold. `None` when
+/// `body` is not an object.
+fn raw_top_level_last<'a, const N: usize>(
+    body: &'a [u8],
+    keys: [&str; N],
+) -> Option<[Option<RawJson<'a>>; N]> {
+    let mut last = [None; N];
     raw_object_members(body, |key, value| {
-        if within_cap && key == wanted_key {
-            within_cap = raw_selector_push_ref(&mut values, value).is_some();
+        if let Some(at) = keys.iter().position(|wanted| *wanted == key) {
+            last[at] = Some(value);
         }
     })?;
-    within_cap.then_some(values)
+    Some(last)
+}
+
+/// Whether `body` is one JSON array.
+fn raw_is_array_document(body: &[u8]) -> bool {
+    let mut pos = 0;
+    raw_skip_ws(body, &mut pos);
+    if body.get(pos) != Some(&b'[') || std::str::from_utf8(body).is_err() {
+        return false;
+    }
+    raw_value_end(body, pos).is_some_and(|mut end| {
+        raw_skip_ws(body, &mut end);
+        end == body.len()
+    })
 }
 
 /// Source values of top-level keys other than `excluded`, each with its
@@ -2459,16 +2690,12 @@ fn raw_top_level_members_except<'a>(
     excluded: &[&str],
 ) -> Option<Vec<(String, RawJson<'a>)>> {
     let mut values = Vec::new();
-    let mut keys = Vec::new();
-    let mut source_bytes = 0;
-    let mut within_cap = true;
     raw_object_members(body, |key, value| {
-        if within_cap && !excluded.contains(&key) {
-            within_cap = raw_selector_push(&mut values, &mut source_bytes, value).is_some();
-            keys.push(key.to_owned());
+        if !excluded.contains(&key) {
+            values.push((key.to_owned(), value));
         }
     })?;
-    within_cap.then(|| keys.into_iter().zip(values).collect())
+    Some(values)
 }
 
 /// Match the last source occurrence, the same duplicate-key convention a
@@ -2490,6 +2717,18 @@ fn raw_top_level_last_has_shape(body: &[u8], key: &str, allow_string: bool) -> b
     })
 }
 
+/// The source value of a top-level key that may appear once. A `null` is the
+/// same as no value: some servers send every field of a delta, unused ones
+/// `null`.
+fn raw_top_level_unique_value<'a>(body: &'a [u8], key: &str) -> Result<Option<RawJson<'a>>, ()> {
+    let mut values = raw_top_level_values(body, key).ok_or(())?;
+    match values.len() {
+        0 => Ok(None),
+        1 => Ok(values.pop().filter(|value| value.get() != "null")),
+        _ => Err(()),
+    }
+}
+
 fn raw_is_object(raw: &RawJson<'_>) -> bool {
     raw.get().trim_start().starts_with('{')
 }
@@ -2502,7 +2741,6 @@ fn raw_array_items<'a>(raw: &RawJson<'a>) -> Option<Vec<RawJson<'a>>> {
     (bytes.get(pos) == Some(&b'[')).then_some(())?;
     pos += 1;
     let mut values = Vec::new();
-    let mut source_bytes = 0;
     loop {
         raw_skip_ws(bytes, &mut pos);
         if bytes.get(pos) == Some(&b']') {
@@ -2512,50 +2750,9 @@ fn raw_array_items<'a>(raw: &RawJson<'a>) -> Option<Vec<RawJson<'a>>> {
         }
         let value_start = pos;
         let value_end = raw_value_end(bytes, value_start)?;
-        raw_selector_push(
-            &mut values,
-            &mut source_bytes,
-            RawJson {
-                source: &source[value_start..value_end],
-            },
-        )?;
-        pos = value_end;
-        raw_skip_ws(bytes, &mut pos);
-        match bytes.get(pos) {
-            Some(b',') => pos += 1,
-            Some(b']') => {
-                pos += 1;
-                raw_skip_ws(bytes, &mut pos);
-                return (pos == bytes.len()).then_some(values);
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn raw_array_item_refs<'a>(raw: &RawJson<'a>) -> Option<Vec<RawJson<'a>>> {
-    let source = raw.get();
-    let bytes = source.as_bytes();
-    let mut pos = 0;
-    raw_skip_ws(bytes, &mut pos);
-    (bytes.get(pos) == Some(&b'[')).then_some(())?;
-    pos += 1;
-    let mut values = Vec::new();
-    loop {
-        raw_skip_ws(bytes, &mut pos);
-        if bytes.get(pos) == Some(&b']') {
-            pos += 1;
-            raw_skip_ws(bytes, &mut pos);
-            return (pos == bytes.len()).then_some(values);
-        }
-        let value_start = pos;
-        let value_end = raw_value_end(bytes, value_start)?;
-        raw_selector_push_ref(
-            &mut values,
-            RawJson {
-                source: &source[value_start..value_end],
-            },
-        )?;
+        values.push(RawJson {
+            source: &source[value_start..value_end],
+        });
         pos = value_end;
         raw_skip_ws(bytes, &mut pos);
         match bytes.get(pos) {
@@ -2648,88 +2845,36 @@ fn append_typed_top_level_strings(
 }
 
 fn raw_top_level_string_values(body: &[u8], key: &str) -> Option<Vec<String>> {
-    let values = raw_top_level_values(body, key)?;
-    let mut strings = Vec::new();
-    strings.try_reserve(values.len()).ok()?;
-    for value in values {
-        strings.push(serde_json::from_str::<String>(value.get()).ok()?);
-    }
-    Some(strings)
+    raw_top_level_values(body, key)?
+        .into_iter()
+        .filter(|value| value.get() != "null")
+        .map(|value| serde_json::from_str::<String>(value.get()).ok())
+        .collect()
 }
 
 fn raw_top_level_unique_string(body: &[u8], key: &str) -> Result<Option<String>, ()> {
-    let mut values = raw_top_level_values(body, key).ok_or(())?;
-    match values.len() {
-        0 => Ok(None),
-        1 => serde_json::from_str(values.pop().expect("one value").get())
-            .map(Some)
-            .map_err(|_| ()),
-        _ => Err(()),
-    }
+    raw_top_level_unique_value(body, key)?
+        .map(|value| serde_json::from_str(value.get()).map_err(|_| ()))
+        .transpose()
 }
 
 fn raw_top_level_unique_index(body: &[u8], key: &str) -> Result<Option<usize>, ()> {
-    let mut values = raw_top_level_values(body, key).ok_or(())?;
-    match values.len() {
-        0 => Ok(None),
-        1 => serde_json::from_str(values.pop().expect("one value").get())
-            .map(Some)
-            .map_err(|_| ()),
-        _ => Err(()),
-    }
+    raw_top_level_unique_value(body, key)?
+        .map(|value| serde_json::from_str(value.get()).map_err(|_| ()))
+        .transpose()
 }
 
 fn raw_top_level_unique_object<'a>(body: &'a [u8], key: &str) -> Result<Option<RawJson<'a>>, ()> {
-    let mut values = raw_top_level_values(body, key).ok_or(())?;
-    match values.len() {
-        0 => Ok(None),
-        1 => {
-            let value = values.pop().expect("one value");
-            raw_is_object(&value).then_some(value).map(Some).ok_or(())
-        }
-        _ => Err(()),
+    match raw_top_level_unique_value(body, key)? {
+        Some(value) if !raw_is_object(&value) => Err(()),
+        value => Ok(value),
     }
 }
 
 fn raw_top_level_unique_array<'a>(body: &'a [u8], key: &str) -> Result<Option<RawJson<'a>>, ()> {
-    let mut values = raw_top_level_values(body, key).ok_or(())?;
-    match values.len() {
-        0 => Ok(None),
-        1 => {
-            let value = values.pop().expect("one value");
-            value
-                .get()
-                .trim_start()
-                .starts_with('[')
-                .then_some(value)
-                .map(Some)
-                .ok_or(())
-        }
-        _ => Err(()),
-    }
-}
-
-/// Like [`raw_top_level_unique_array`], but retains the carrier by reference
-/// so a large opaque extension inside it cannot exhaust the selected-text
-/// budget before the selector reaches the text field.
-fn raw_top_level_unique_array_ref<'a>(
-    body: &'a [u8],
-    key: &str,
-) -> Result<Option<RawJson<'a>>, ()> {
-    let mut values = raw_top_level_value_refs(body, key).ok_or(())?;
-    match values.len() {
-        0 => Ok(None),
-        1 => {
-            let value = values.pop().expect("one value");
-            value
-                .get()
-                .trim_start()
-                .starts_with('[')
-                .then_some(value)
-                .map(Some)
-                .ok_or(())
-        }
-        _ => Err(()),
+    match raw_top_level_unique_value(body, key)? {
+        Some(value) if !value.get().starts_with('[') => Err(()),
+        value => Ok(value),
     }
 }
 
@@ -2769,24 +2914,38 @@ fn append_raw_text_value(
             append_typed_top_level_strings(out, part_body, "text", scan_error)?;
         } else {
             append_raw_top_level_strings(out, part_body, "text")?;
+            if kind.as_deref() == Some("refusal") {
+                append_raw_top_level_strings(out, part_body, "refusal")?;
+            }
         }
     }
     Some(())
 }
 
-/// Source-preserving request text from Anthropic-compatible content blocks.
-/// It mirrors [`request_content_text`]: `text`, nested `tool_result`, a
-/// `tool_use` input, and plaintext `thinking` are input; image/document and
-/// signed `redacted_thinking` payloads are deliberately opaque. An ambiguous
-/// duplicate `type` is scanned as source rather than becoming a bypass.
+/// Source-preserving request text from Chat content parts and Anthropic
+/// content blocks: `text`, `refusal`, a `tool_use` name and input, plaintext
+/// `thinking`, a `search_result`, and what a `document` holds as text. Images,
+/// files (base64, URL or PDF documents) and signed `redacted_thinking`
+/// payloads are deliberately opaque. An ambiguous duplicate `type` is scanned
+/// as source rather than becoming a bypass. The content of a `tool_result` or
+/// `mcp_tool_result` goes to `tool_results`.
 fn append_chat_request_content_strings(
     out: &mut String,
+    tool_results: &mut String,
     content: &RawJson<'_>,
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
     enum Work<'a> {
-        Content { value: RawJson<'a>, depth: usize },
-        Block { value: RawJson<'a>, depth: usize },
+        Content {
+            value: RawJson<'a>,
+            depth: usize,
+            in_tool_result: bool,
+        },
+        Block {
+            value: RawJson<'a>,
+            depth: usize,
+            in_tool_result: bool,
+        },
     }
 
     // `tool_result.content` can itself contain another `tool_result`. Keep
@@ -2794,25 +2953,25 @@ fn append_chat_request_content_strings(
     // the content-carrier depth, while a wide valid array stays valid just as
     // it does for the byte scanner's frame stack. A carrier at the cap still
     // scans; only one more nested carrier is unevaluable.
-    let mut work = Vec::new();
-    let mut selector_work_bytes = 0;
-    let initial_bytes = content.get().len();
-    if initial_bytes > MAX_RAW_SELECTOR_BYTES || work.try_reserve(1).is_err() {
-        mark_unevaluable(scan_error);
-        return None;
-    }
-    work.push((
-        Work::Content {
-            value: *content,
-            depth: 0,
-        },
-        initial_bytes,
-    ));
-    let mut work_bytes = initial_bytes;
-    while let Some((work_item, item_bytes)) = work.pop() {
-        work_bytes = work_bytes.saturating_sub(item_bytes);
+    let mut budget = content
+        .get()
+        .len()
+        .saturating_mul(NESTED_CONTENT_WORK_FACTOR)
+        .max(MIN_NESTED_CONTENT_WORK_BYTES);
+    let mut work = vec![Work::Content {
+        value: *content,
+        depth: 0,
+        in_tool_result: false,
+    }];
+    while let Some(work_item) = work.pop() {
+        let (Work::Content { in_tool_result, .. } | Work::Block { in_tool_result, .. }) = work_item;
+        let out = if in_tool_result {
+            &mut *tool_results
+        } else {
+            &mut *out
+        };
         match work_item {
-            Work::Content { value, depth } => {
+            Work::Content { value, depth, .. } => {
                 let value_text = value.get().trim_start();
                 if value_text.starts_with('"') {
                     append_raw_string_value(out, &value)?;
@@ -2830,48 +2989,33 @@ fn append_chat_request_content_strings(
                 }
                 // Push backwards so the LIFO work stack preserves the
                 // previous depth-first, source-order traversal.
-                if !charge_nested_content_selector_work(&mut selector_work_bytes, value.get().len())
-                {
+                if charge_nested_content_work(&mut budget, value.get().len()).is_none() {
                     mark_unevaluable(scan_error);
                     return None;
                 }
-                let Some(blocks) = raw_array_item_refs(&value) else {
+                let Some(blocks) = raw_array_items(&value) else {
                     mark_unevaluable(scan_error);
                     return None;
                 };
-                for block in blocks.into_iter().rev() {
-                    let block_bytes = block.get().len();
-                    let Some(next_bytes) = work_bytes.checked_add(block_bytes) else {
-                        mark_unevaluable(scan_error);
-                        return None;
-                    };
-                    if work.len() >= MAX_RAW_SELECTOR_ITEMS
-                        || next_bytes > MAX_RAW_SELECTOR_BYTES
-                        || work.try_reserve(1).is_err()
-                    {
-                        mark_unevaluable(scan_error);
-                        return None;
-                    }
-                    work_bytes = next_bytes;
-                    work.push((
-                        Work::Block {
-                            value: block,
-                            depth,
-                        },
-                        block_bytes,
-                    ));
-                }
+                work.extend(blocks.into_iter().rev().map(|block| Work::Block {
+                    value: block,
+                    depth,
+                    in_tool_result,
+                }));
             }
             Work::Block {
                 value: block,
                 depth,
+                ..
             } => {
                 if !raw_is_object(&block) {
                     mark_unevaluable(scan_error);
                     return None;
                 }
                 let block_body = block.get().as_bytes();
-                if !charge_nested_content_selector_work(&mut selector_work_bytes, block_body.len())
+                // Read three times below: its types twice, then its content.
+                if charge_nested_content_work(&mut budget, block_body.len().saturating_mul(3))
+                    .is_none()
                 {
                     mark_unevaluable(scan_error);
                     return None;
@@ -2880,11 +3024,6 @@ fn append_chat_request_content_strings(
                     mark_unevaluable(scan_error);
                     return None;
                 };
-                if !charge_nested_content_selector_work(&mut selector_work_bytes, block_body.len())
-                {
-                    mark_unevaluable(scan_error);
-                    return None;
-                }
                 let kind = match raw_top_level_unique_type(block_body) {
                     Ok(kind) => kind,
                     Err(()) => {
@@ -2901,18 +3040,27 @@ fn append_chat_request_content_strings(
                 }
                 match kind.as_deref() {
                     Some("redacted_thinking") => {}
-                    Some("tool_result") => {
-                        if !charge_nested_content_selector_work(
-                            &mut selector_work_bytes,
-                            block_body.len(),
-                        ) {
-                            mark_unevaluable(scan_error);
-                            return None;
+                    Some(
+                        kind @ ("tool_result" | "mcp_tool_result" | "search_result" | "document"),
+                    ) => {
+                        let is_tool_result = matches!(kind, "tool_result" | "mcp_tool_result");
+                        if !is_tool_result {
+                            for key in ["title", "context", "text"] {
+                                append_raw_top_level_strings(out, block_body, key)?;
+                            }
                         }
-                        let Some(nested) = raw_top_level_value_refs(block_body, "content") else {
+                        let nested = if kind == "document" {
+                            document_source_content(out, block_body)
+                        } else {
+                            raw_top_level_values(block_body, "content")
+                        };
+                        let Some(mut nested) = nested else {
                             mark_unevaluable(scan_error);
                             return None;
                         };
+                        if !is_tool_result {
+                            nested.retain(|value| value.get().starts_with(['"', '[']));
+                        }
                         if nested.is_empty() {
                             continue;
                         }
@@ -2926,37 +3074,14 @@ fn append_chat_request_content_strings(
                             }
                             return None;
                         };
-                        for nested in nested.into_iter().rev() {
-                            let nested_bytes = nested.get().len();
-                            let Some(next_bytes) = work_bytes.checked_add(nested_bytes) else {
-                                mark_unevaluable(scan_error);
-                                return None;
-                            };
-                            if work.len() >= MAX_RAW_SELECTOR_ITEMS
-                                || next_bytes > MAX_RAW_SELECTOR_BYTES
-                                || work.try_reserve(1).is_err()
-                            {
-                                mark_unevaluable(scan_error);
-                                return None;
-                            }
-                            work_bytes = next_bytes;
-                            work.push((
-                                Work::Content {
-                                    value: nested,
-                                    depth,
-                                },
-                                nested_bytes,
-                            ));
-                        }
+                        work.extend(nested.into_iter().rev().map(|value| Work::Content {
+                            value,
+                            depth,
+                            in_tool_result: in_tool_result || is_tool_result,
+                        }));
                     }
-                    Some("tool_use") => {
-                        if !charge_nested_content_selector_work(
-                            &mut selector_work_bytes,
-                            block_body.len(),
-                        ) {
-                            mark_unevaluable(scan_error);
-                            return None;
-                        }
+                    Some("tool_use" | "mcp_tool_use") => {
+                        append_raw_top_level_strings(out, block_body, "name")?;
                         let Some(inputs) = raw_top_level_values(block_body, "input") else {
                             mark_unevaluable(scan_error);
                             return None;
@@ -2975,12 +3100,35 @@ fn append_chat_request_content_strings(
                     Some("text") => {
                         append_typed_top_level_strings(out, block_body, "text", scan_error)?
                     }
+                    Some("refusal") => {
+                        append_raw_top_level_strings(out, block_body, "refusal")?;
+                        append_raw_top_level_strings(out, block_body, "text")?
+                    }
                     _ => append_raw_top_level_strings(out, block_body, "text")?,
                 }
             }
         }
     }
     Some(())
+}
+
+/// The text a `document` block's `source` holds inline: a `text` source's
+/// `data` is appended, a `content` source's blocks are returned. A base64 or
+/// URL source is a file.
+fn document_source_content<'a>(out: &mut String, block_body: &'a [u8]) -> Option<Vec<RawJson<'a>>> {
+    let mut nested = Vec::new();
+    for source in raw_top_level_values(block_body, "source")? {
+        if !raw_is_object(&source) {
+            continue;
+        }
+        let source_body = source.source.as_bytes();
+        match raw_top_level_unique_type(source_body).ok()?.as_deref() {
+            Some("text") => append_raw_top_level_strings(out, source_body, "data")?,
+            Some("content") => nested.extend(raw_top_level_values(source_body, "content")?),
+            _ => {}
+        }
+    }
+    Some(nested)
 }
 
 /// Request text of a replayed reasoning part's `key`: an Anthropic
@@ -3003,7 +3151,7 @@ fn append_reasoning_part_strings(
         return None;
     };
     for value in values {
-        match raw_array_item_refs(&value) {
+        match raw_array_items(&value) {
             Some(entries) => {
                 for entry in entries {
                     append_reasoning_entry_strings(out, &entry, scan_error)?;
@@ -3046,8 +3194,56 @@ fn append_reasoning_entry_strings(
     Some(())
 }
 
+/// The request text a guardrail reads, one entry per message with the role
+/// that said it, so a rule narrowed to the user's messages or to the latest
+/// turn reads what it would on the typed endpoint. What no message carries
+/// (instructions, tool definitions, every other field) is the first, system
+/// one.
+#[derive(Default)]
+struct RequestScan {
+    messages: Vec<(aisix_gateway::Role, String)>,
+    /// The body names no roles, or one that cannot be read: it is checked as
+    /// one user text.
+    whole: bool,
+}
+
+impl RequestScan {
+    fn whole(text: String) -> Self {
+        Self {
+            messages: vec![(aisix_gateway::Role::User, text)],
+            whole: true,
+        }
+    }
+
+    fn text(&self) -> String {
+        self.messages
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// A message with no text is kept: it can still be where a turn ends.
+    fn into_chat_messages(self) -> Vec<aisix_gateway::ChatMessage> {
+        use aisix_gateway::{ChatMessage, Role};
+        if self.whole {
+            return vec![ChatMessage::user(self.text())];
+        }
+        self.messages
+            .into_iter()
+            .map(|(role, text)| match role {
+                Role::System | Role::Developer => ChatMessage::system(text),
+                Role::User => ChatMessage::user(text),
+                Role::Assistant => ChatMessage::assistant(text),
+                Role::Tool | Role::Function => ChatMessage::tool(text),
+            })
+            .collect()
+    }
+}
+
 fn append_chat_request_message_strings(
-    out: &mut String,
+    scan: &mut RequestScan,
     message: &RawJson<'_>,
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
@@ -3056,26 +3252,28 @@ fn append_chat_request_message_strings(
         return None;
     }
     let message_body = message.get().as_bytes();
-    append_scan_text(
-        out,
-        &decoded_json_string_values_except_root_keys(
-            message_body,
-            &[
-                "content",
-                "tool_calls",
-                "reasoning_content",
-                "reasoning",
-                "tool_call_id",
-            ],
-            scan_error,
-        )?,
-    )?;
+    let role = raw_top_level_unique_value(message_body, "role")
+        .ok()
+        .flatten()
+        .and_then(|role| serde_json::from_str::<aisix_gateway::Role>(role.get()).ok());
+    let mut excluded = vec![
+        "content",
+        "tool_calls",
+        "reasoning_content",
+        "reasoning",
+        "tool_call_id",
+    ];
+    excluded.extend(role.map(|_| "role"));
+    let mut text =
+        decoded_json_string_values_except_root_keys(message_body, &excluded, scan_error)?;
+    let out = &mut text;
+    let mut tool_results = String::new();
     let Some(contents) = raw_top_level_values(message_body, "content") else {
         mark_unevaluable(scan_error);
         return None;
     };
     for content in contents {
-        append_chat_request_content_strings(out, &content, scan_error)?;
+        append_chat_request_content_strings(out, &mut tool_results, &content, scan_error)?;
     }
     let Some(tool_calls) = raw_top_level_values(message_body, "tool_calls") else {
         mark_unevaluable(scan_error);
@@ -3085,6 +3283,21 @@ fn append_chat_request_message_strings(
         append_chat_request_tool_call_strings(out, &tool_calls, scan_error)?;
     }
     append_raw_top_level_strings(out, message_body, "reasoning_content")?;
+    append_raw_top_level_strings(out, message_body, "reasoning")?;
+    // An Anthropic user message answers a tool call beside what the user says.
+    if role == Some(aisix_gateway::Role::User) && !tool_results.is_empty() {
+        let only_tool_results = text.is_empty();
+        scan.messages
+            .push((aisix_gateway::Role::Tool, tool_results));
+        if only_tool_results {
+            return Some(());
+        }
+    } else {
+        append_scan_text(out, &tool_results)?;
+    }
+    scan.whole |= role.is_none();
+    scan.messages
+        .push((role.unwrap_or(aisix_gateway::Role::User), text));
     Some(())
 }
 
@@ -3120,10 +3333,10 @@ fn append_chat_request_tool_call_strings(
     Some(())
 }
 
-fn decoded_chat_request_string_values(
+fn decoded_chat_request_scan(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
-) -> Option<String> {
+) -> Option<RequestScan> {
     let mut out = decoded_json_string_values_except_root_keys(
         body,
         &["model", "system", "messages"],
@@ -3134,11 +3347,19 @@ fn decoded_chat_request_string_values(
         return None;
     };
     for system in system_values {
-        append_chat_request_content_strings(&mut out, &system, scan_error)?;
+        let mut nested = String::new();
+        append_chat_request_content_strings(&mut out, &mut nested, &system, scan_error)?;
+        append_scan_text(&mut out, &nested)?;
     }
     let Some(message_values) = raw_top_level_values(body, "messages") else {
         mark_unevaluable(scan_error);
         return None;
+    };
+    let mut scan = RequestScan {
+        messages: vec![(aisix_gateway::Role::System, out)],
+        // Which of two `messages` the upstream reads is its own choice, so
+        // neither can decide what the latest turn is.
+        whole: message_values.len() != 1,
     };
     for array in message_values {
         // The selected (last) carrier made this a Chat envelope. Preserve
@@ -3149,10 +3370,10 @@ fn decoded_chat_request_string_values(
             return None;
         };
         for message in messages {
-            append_chat_request_message_strings(&mut out, &message, scan_error)?;
+            append_chat_request_message_strings(&mut scan, &message, scan_error)?;
         }
     }
-    Some(out)
+    Some(scan)
 }
 
 fn append_responses_item_strings(
@@ -3160,6 +3381,14 @@ fn append_responses_item_strings(
     item: &RawJson<'_>,
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
+    // An embeddings, moderations or token-count `input` shares this
+    // envelope: a list of texts, of token ids, or of token id lists.
+    if item.get().starts_with('"') {
+        return append_raw_string_value(out, item);
+    }
+    if raw_is_token_ids(item) {
+        return Some(());
+    }
     if !raw_is_object(item) {
         mark_unevaluable(scan_error);
         return None;
@@ -3177,11 +3406,18 @@ fn append_responses_item_strings(
     // Opaque handles and ciphertext are never scan text, matching the typed
     // `/v1/responses` scan: `call_id` / `approval_request_id` on every item,
     // the `id` of a tool call, tool result, item reference, MCP approval
-    // request or reasoning item, and a reasoning item's `encrypted_content`.
+    // request or reasoning item, and the `encrypted_content` of a
+    // reasoning or compaction item.
     let kind = raw_top_level_unique_type(item_body).ok().flatten();
     let kind = kind.as_deref().unwrap_or_default();
     let mut excluded = text_keys.to_vec();
     excluded.extend(["call_id", "approval_request_id"]);
+    if matches!(raw_top_level_unique_string(item_body, "role"), Ok(Some(_))) {
+        excluded.push("role");
+    }
+    if kind == "message" {
+        excluded.push("type");
+    }
     if kind.ends_with("_call")
         || kind.ends_with("_call_output")
         || matches!(
@@ -3191,8 +3427,12 @@ fn append_responses_item_strings(
     {
         excluded.push("id");
     }
-    if kind == "reasoning" {
+    if matches!(kind, "reasoning" | "compaction") {
         excluded.push("encrypted_content");
+    }
+    // The generated image's base64 bytes.
+    if kind == "image_generation_call" {
+        excluded.push("result");
     }
     append_scan_text(
         out,
@@ -3210,26 +3450,56 @@ fn append_responses_item_strings(
     Some(())
 }
 
-fn decoded_responses_request_string_values(
+/// A number, or an array of nothing but numbers: token ids, which hold no
+/// text a guardrail reads.
+fn raw_is_token_ids(raw: &RawJson<'_>) -> bool {
+    let is_number = |raw: &RawJson<'_>| crate::json_splice::is_json_number(raw.get().as_bytes());
+    is_number(raw) || raw_array_items(raw).is_some_and(|items| items.iter().all(is_number))
+}
+
+/// The role an `input[]` item replays, as `/v1/responses` reads it.
+fn responses_request_item_role(item: &RawJson<'_>) -> Option<aisix_gateway::Role> {
+    if !raw_is_object(item) {
+        return None;
+    }
+    let member = |key| raw_top_level_unique_string(item.get().as_bytes(), key).ok();
+    Some(crate::responses::responses_item_role(&serde_json::json!({
+        "role": member("role")?,
+        "type": member("type")?,
+    })))
+}
+
+fn decoded_responses_request_scan(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
-) -> Option<String> {
-    let mut out =
-        decoded_json_string_values_except_root_keys(body, &["model", "input"], scan_error)?;
-    for input in raw_top_level_values(body, "input")? {
+) -> Option<RequestScan> {
+    use aisix_gateway::Role;
+    let rest = decoded_json_string_values_except_root_keys(body, &["model", "input"], scan_error)?;
+    let inputs = raw_top_level_values(body, "input")?;
+    let mut scan = RequestScan {
+        messages: vec![(Role::System, rest)],
+        whole: inputs.len() != 1,
+    };
+    for input in inputs {
         let value = input.get().trim_start();
         if value.starts_with('"') {
-            append_raw_string_value(&mut out, &input)?;
+            let mut text = String::new();
+            append_raw_string_value(&mut text, &input)?;
+            scan.messages.push((Role::User, text));
         } else if value.starts_with('[') {
             for item in raw_array_items(&input)? {
-                append_responses_item_strings(&mut out, &item, scan_error)?;
+                let mut text = String::new();
+                append_responses_item_strings(&mut text, &item, scan_error)?;
+                let role = responses_request_item_role(&item);
+                scan.whole |= role.is_none();
+                scan.messages.push((role.unwrap_or(Role::User), text));
             }
         } else {
             mark_unevaluable(scan_error);
             return None;
         }
     }
-    Some(out)
+    Some(scan)
 }
 
 fn decoded_completions_request_string_values(
@@ -3263,63 +3533,59 @@ fn decoded_completions_request_string_values(
 /// duplicate keys and stops at its default nesting limit. Scan decoded source
 /// values while preserving typed opaque boundaries: signed Anthropic
 /// `redacted_thinking`, image, and document payloads are not caller text.
-fn request_guardrail_text_with_scan_error(
+fn request_scan_with_error(
     protocol: PassthroughProtocol,
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
-) -> String {
-    let raw = || String::from_utf8_lossy(body).into_owned();
-    match protocol {
-        PassthroughProtocol::Raw => decoded_json_string_values(body).unwrap_or_else(raw),
+) -> RequestScan {
+    let scan = match protocol {
+        PassthroughProtocol::Raw => {
+            return RequestScan::whole(
+                decoded_json_string_values(body)
+                    .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned()),
+            )
+        }
         PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
-            // A malformed Chat carrier is unevaluable rather than a reason
-            // to send its opaque media source through an input guardrail.
-            match decoded_chat_request_string_values(body, scan_error) {
-                Some(text) => text,
-                None => {
-                    mark_unevaluable(scan_error);
-                    String::new()
-                }
-            }
+            decoded_chat_request_scan(body, scan_error)
         }
         PassthroughProtocol::OpenaiCompletions => {
-            match decoded_completions_request_string_values(body, scan_error) {
-                Some(text) => text,
-                None => {
-                    mark_unevaluable(scan_error);
-                    String::new()
-                }
-            }
+            decoded_completions_request_string_values(body, scan_error).map(RequestScan::whole)
         }
-        PassthroughProtocol::OpenaiResponses => {
-            match decoded_responses_request_string_values(body, scan_error) {
-                Some(text) => text,
-                None => {
-                    mark_unevaluable(scan_error);
-                    String::new()
-                }
-            }
-        }
-    }
+        PassthroughProtocol::OpenaiResponses => decoded_responses_request_scan(body, scan_error),
+    };
+    // A malformed carrier is unevaluable rather than a reason to send its
+    // opaque media source through an input guardrail.
+    scan.unwrap_or_else(|| {
+        mark_unevaluable(scan_error);
+        RequestScan::default()
+    })
 }
 
-fn request_guardrail_text(protocol: PassthroughProtocol, body: &[u8]) -> String {
-    let mut ignored_scan_error = None;
-    request_guardrail_text_with_scan_error(protocol, body, &mut ignored_scan_error)
-}
-
-/// Like [`request_guardrail_text`], but preserves scanner failures from the
+/// Like [`request_scan_with_error`], but preserves scanner failures from the
 /// exact typed source selectors that read a value for input inspection.
+fn try_request_scan(
+    protocol: PassthroughProtocol,
+    body: &[u8],
+) -> Result<RequestScan, crate::json_splice::SpliceError> {
+    if matches!(protocol, PassthroughProtocol::Raw) {
+        return try_raw_json_string_values(body).map(RequestScan::whole);
+    }
+    let mut scan_error = None;
+    let scan = request_scan_with_error(protocol, body, &mut scan_error);
+    scan_error.map_or(Ok(scan), Err)
+}
+
+#[cfg(test)]
+fn request_guardrail_text(protocol: PassthroughProtocol, body: &[u8]) -> String {
+    request_scan_with_error(protocol, body, &mut None).text()
+}
+
+#[cfg(test)]
 fn try_request_guardrail_text(
     protocol: PassthroughProtocol,
     body: &[u8],
 ) -> Result<String, crate::json_splice::SpliceError> {
-    if matches!(protocol, PassthroughProtocol::Raw) {
-        return try_raw_json_string_values(body);
-    }
-    let mut scan_error = None;
-    let text = request_guardrail_text_with_scan_error(protocol, body, &mut scan_error);
-    scan_error.map_or(Ok(text), Err)
+    try_request_scan(protocol, body).map(|scan| scan.text())
 }
 
 /// Return the string field which an explicitly typed Chat content part
@@ -3369,7 +3635,9 @@ fn chat_tool_continuation_fields(body: &[u8]) -> Option<&'static [(&'static str,
     match raw_top_level_unique_type(body).ok()?.as_deref() {
         Some("function") => Some(&[("function", "arguments")]),
         Some("custom") => Some(&[("custom", "input")]),
-        None if types.is_empty() => Some(&[("function", "arguments"), ("custom", "input")]),
+        None if types.iter().all(|kind| kind.get() == "null") => {
+            Some(&[("function", "arguments"), ("custom", "input")])
+        }
         _ => Some(&[]),
     }
 }
@@ -3436,6 +3704,12 @@ fn append_chat_output_message_strings(out: &mut String, message: &RawJson<'_>) -
     Some(())
 }
 
+/// The Anthropic block types that call a tool: the caller's, a hosted one, or
+/// one on an MCP server.
+fn is_anthropic_tool_use(kind: &str) -> bool {
+    matches!(kind, "tool_use" | "server_tool_use" | "mcp_tool_use")
+}
+
 /// Anthropic Messages replies can travel through a Chat passthrough route.
 /// Their generated text and tool-use payloads are visible output; all other
 /// content-block kinds remain opaque.
@@ -3454,7 +3728,7 @@ fn append_anthropic_output_content_strings(
         let block_body = block.get().as_bytes();
         match raw_top_level_unique_type(block_body).ok()?.as_deref() {
             Some("text") => append_raw_top_level_strings(out, block_body, "text")?,
-            Some("tool_use") => {
+            Some(kind) if is_anthropic_tool_use(kind) => {
                 append_raw_top_level_strings(out, block_body, "name")?;
                 for input in raw_top_level_values(block_body, "input")? {
                     append_scan_text(out, &arguments_source_text(&input, scan_error)?)?;
@@ -3479,14 +3753,14 @@ fn decoded_completions_response_string_values(
     body: &[u8],
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<String> {
-    let choices = match raw_top_level_unique_array_ref(body, "choices") {
+    let choices = match raw_top_level_unique_array(body, "choices") {
         Ok(Some(choices)) => choices,
         Ok(None) | Err(()) => {
             mark_unevaluable(scan_error);
             return None;
         }
     };
-    let choices = match raw_array_item_refs(&choices) {
+    let choices = match raw_array_items(&choices) {
         Some(choices) => choices,
         None => {
             mark_unevaluable(scan_error);
@@ -3667,6 +3941,13 @@ fn append_responses_output_item_strings(out: &mut String, item: &RawJson<'_>) ->
         Some("custom_tool_call") => {
             for key in ["name", "input"] {
                 append_raw_top_level_strings(out, item_body, key)?;
+            }
+        }
+        // Its arguments are a JSON value, not an encoded string.
+        Some("tool_search_call") => {
+            append_raw_top_level_strings(out, item_body, "name")?;
+            for arguments in raw_top_level_values(item_body, "arguments")? {
+                append_scan_text(out, &arguments_source_text(&arguments, &mut None)?)?;
             }
         }
         Some(_) | None => {}
@@ -4001,10 +4282,7 @@ fn image_event_has_no_text(payload: &[u8]) -> bool {
 /// intentionally separate from the broader guardrail source scan above.
 fn response_visible_text(protocol: PassthroughProtocol, body: &[u8]) -> String {
     let raw = || String::from_utf8_lossy(body).into_owned();
-    if matches!(protocol, PassthroughProtocol::Raw) {
-        return raw();
-    }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+    let Ok(v) = crate::answer_json::from_slice(body) else {
         return decoded_json_string_values(body).unwrap_or_else(raw);
     };
     if matches!(protocol, PassthroughProtocol::OpenaiResponses) {
@@ -4039,9 +4317,36 @@ fn response_visible_text(protocol: PassthroughProtocol, body: &[u8]) -> String {
     }
 }
 
+/// `body` as the text a content capture of `cap` bytes starts from. The capture
+/// cuts anything but JSON after its first `cap` bytes, so only those are
+/// decoded, unless they hold media it replaces first.
+fn capture_source(body: &[u8], cap: usize) -> String {
+    /// Enough past the cap that the text is over it, and that a media marker
+    /// starting before it is seen.
+    const MARGIN: usize = 64;
+    let is_json = |body| serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok();
+    if let Some(prefix) = cap.checked_add(MARGIN).and_then(|end| body.get(..end)) {
+        if !is_json(body) && !is_json(prefix) {
+            let text = String::from_utf8_lossy(prefix);
+            if let std::borrow::Cow::Borrowed(_) = aisix_obs::sink::omit_base64_media_in_json(&text)
+            {
+                return text.into_owned();
+            }
+        }
+    }
+    String::from_utf8_lossy(body).into_owned()
+}
+
 /// Captures preserve the existing typed visible-content contract; guardrail
 /// scanning may include additional raw fields that are forwarded downstream.
-fn response_capture_text(protocol: PassthroughProtocol, body: &[u8]) -> String {
+fn response_capture_text(protocol: PassthroughProtocol, body: &[u8], cap: usize) -> String {
+    if matches!(protocol, PassthroughProtocol::Raw) {
+        let text = capture_source(body, cap);
+        return match aisix_obs::sink::omit_base64_media_in_json(&text) {
+            std::borrow::Cow::Borrowed(_) => text,
+            std::borrow::Cow::Owned(omitted) => omitted,
+        };
+    }
     let text = response_visible_text(protocol, body);
     // Only the upstream's own body can carry media fields: extracted text is a
     // model's answer, whatever it looks like.
@@ -4184,6 +4489,11 @@ struct StreamRecord {
     /// The protocol's last frame arrived. A client may leave once it has
     /// been sent, so the estimate is counted before it is.
     ended: bool,
+    /// Which of the answers asked for have finished.
+    finish: crate::answer_finish::AnswerFinish,
+    /// A choice went on after its finish reason, as it does where a server
+    /// puts one on every chunk: only the stream's own end counts then.
+    went_on: bool,
 }
 
 impl StreamRecord {
@@ -4197,7 +4507,27 @@ impl StreamRecord {
             recognised: false,
             saw_payload: false,
             ended: false,
+            finish: crate::answer_finish::AnswerFinish::for_choices(
+                model,
+                Self::answers_asked_for(metering, request),
+            ),
+            went_on: false,
         })
+    }
+
+    /// `n`, for each prompt a completions request holds.
+    fn answers_asked_for(metering: Metering, request: &Bytes) -> u32 {
+        let Some([n, prompt]) = raw_top_level_last(request, ["n", "prompt"]) else {
+            return 1;
+        };
+        let n: Option<u32> = n.and_then(|n| serde_json::from_str(n.get()).ok());
+        // An array of token ids is one prompt.
+        let prompts = prompt
+            .filter(|_| metering == Metering::Completions)
+            .and_then(|prompt| raw_array_items(&prompt))
+            .filter(|items| items.iter().all(|i| i.get().starts_with(['"', '['])))
+            .map_or(1, |items| u32::try_from(items.len()).unwrap_or(u32::MAX));
+        n.unwrap_or(1).saturating_mul(prompts.max(1))
     }
 
     fn reader(
@@ -4245,11 +4575,36 @@ impl StreamRecord {
                 }
             }
         }
+        for choice in event
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let index = choice.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
+            let reason = choice.get("finish_reason").and_then(|r| r.as_str());
+            self.went_on |= self.finish.has_finished(index)
+                && [choice.pointer("/delta/content"), choice.get("text")]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.as_str().is_some_and(|text| !text.is_empty()));
+            self.finish.finished_with(index, reason.unwrap_or_default());
+        }
+        if let Some(reason) = event.pointer("/delta/stop_reason").and_then(|r| r.as_str()) {
+            self.finish.finished_with(0, reason);
+        }
         // An error frame is no answer, whatever envelope it comes in.
         let error = self.metering != Metering::Responses && chat_in_band_error(event).is_some();
         self.recognised |= self.reader.observe(event) && !error;
         self.ended |= event.get("type").and_then(|t| t.as_str()) == Some("message_stop")
             || crate::responses::is_terminal_response_event(event);
+    }
+
+    /// Whether the whole answer arrived, so that a failure of the upstream
+    /// after it is none of the request's.
+    fn complete(&self) -> bool {
+        self.ended || (self.finish.is_complete() && !self.went_on)
     }
 
     /// Whether missing counts may be estimated: never for a stream that is
@@ -4371,7 +4726,7 @@ async fn observe_buffered_response(
             .and_then(|usage| unidentified_usage(&usage));
         return BufferedResponseObservation::untyped(usage, metering);
     }
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+    let Ok(v) = crate::answer_json::from_slice(body) else {
         return BufferedResponseObservation::default();
     };
     match metering {
@@ -4475,9 +4830,10 @@ fn response_metering(body: &[u8], v: &serde_json::Value) -> Option<Metering> {
 /// total_tokens: 93}`), while the multimodal embedding and rerank services
 /// count it beside (`{input_tokens: 44, image_tokens: 64,
 /// total_tokens: 108}`). So `total_tokens` less the completion is the
-/// prompt whenever a total is reported; without one (only some embedding
-/// models omit it, and those report images beside the text), prompt is
-/// `input_tokens` (or `prompt_tokens`) plus the flat `image_tokens`. A
+/// prompt whenever a total is reported. Without one, prompt is
+/// `input_tokens` (or `prompt_tokens`), plus the flat `image_tokens` unless
+/// the reply generated something: a generation model omits the total on image
+/// input and counts the images inside `input_tokens`. A
 /// nested `input_tokens_details.image_tokens` is a breakdown already inside
 /// `input_tokens` and is never added. The cache hit and reasoning count
 /// are OpenAI-style subsets of prompt and completion.
@@ -4508,8 +4864,9 @@ fn dashscope_native_usage(
         None => {
             let input = flat("input_tokens").or_else(|| flat("prompt_tokens"));
             let image = flat("image_tokens");
+            let beside = image.filter(|image| completion.is_none() || Some(*image) > input);
             (input.is_some() || image.is_some())
-                .then(|| input.unwrap_or(0).saturating_add(image.unwrap_or(0)))
+                .then(|| input.unwrap_or(0).saturating_add(beside.unwrap_or(0)))
         }
     };
     let cached = detail(
@@ -4839,26 +5196,6 @@ fn path_is_within_base(candidate: &str, base: &str) -> bool {
 // Streaming relay
 // ---------------------------------------------------------------------------
 
-/// Default cap on bytes buffered while waiting for one SSE frame terminator.
-/// A hold-back policy instead derives its splitter cap from its own raw-byte
-/// limit, so an unterminated frame cannot outgrow the bytes it may hold.
-const MAX_HELD_STREAM_BYTES: usize = 1024 * 1024;
-
-/// Bound independently scanned output candidates even when an upstream never
-/// emits its terminal item event. Two source branches (first/last) are kept
-/// for each identity; supplemental values consume the same budget so one
-/// frame cannot fan out into an unbounded number of guardrail calls.
-const MAX_STREAM_GUARDRAIL_CHANNELS: usize = 64;
-
-/// Empty epochs still occupy bookkeeping and eventually trigger a custom
-/// guardrail scan, so cap them separately from their text candidates.
-const MAX_STREAM_GUARDRAIL_EPOCHS: usize = 64;
-
-/// Source identities are bookkeeping only, never output text. Bound them
-/// separately so a few large provider item ids cannot dominate the relay's
-/// memory while the content-channel cap still sees only 64 branches.
-const MAX_STREAM_GUARDRAIL_SOURCE_ID_BYTES: usize = 256;
-
 /// The gateway's shared frame splitter, with this relay's overflow policy:
 /// an oversized unterminated run is handed on as a frame. Bytes after the
 /// last complete frame stay buffered until more arrive; `take_rest` drains
@@ -4902,6 +5239,10 @@ impl SseFrameSplitter {
         frames
     }
 
+    fn at_frame_boundary(&self) -> bool {
+        self.0.at_frame_boundary()
+    }
+
     fn take_rest(&mut self) -> Vec<u8> {
         self.0.take_rest()
     }
@@ -4928,16 +5269,12 @@ fn is_usage_labelled_frame(frame: &[u8]) -> bool {
 /// opaque (`Raw`) stream has no error envelope the gateway could recognise.
 fn frame_in_band_error(
     protocol: PassthroughProtocol,
-    frame: &[u8],
+    event: &serde_json::Value,
 ) -> Option<aisix_gateway::BridgeError> {
-    if matches!(protocol, PassthroughProtocol::Raw) {
-        return None;
-    }
-    let payload = crate::redact::frame_payload(frame)?;
-    let value = serde_json::from_str::<serde_json::Value>(payload.trim()).ok()?;
     match protocol {
-        PassthroughProtocol::OpenaiResponses => crate::responses::responses_in_band_error(&value),
-        _ => chat_in_band_error(&value),
+        PassthroughProtocol::Raw => None,
+        PassthroughProtocol::OpenaiResponses => crate::responses::responses_in_band_error(event),
+        _ => chat_in_band_error(event),
     }
 }
 
@@ -5017,6 +5354,24 @@ fn decoded_responses_frame_string_values(body: &[u8]) -> Option<String> {
     Some(out)
 }
 
+/// The input a tool block already carries when it starts, as one text: a call
+/// made from code execution sends it whole there, others send `{}` and stream
+/// it as deltas.
+fn anthropic_start_input(block_body: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for input in raw_top_level_values(block_body, "input")? {
+        let text = if input.get().starts_with('"') {
+            serde_json::from_str(input.get()).ok()?
+        } else {
+            arguments_source_text(&input, &mut None)?
+        };
+        if !text.is_empty() {
+            out.push(text);
+        }
+    }
+    Some(out)
+}
+
 fn decoded_chat_frame_continuations(body: &[u8]) -> Option<Vec<String>> {
     match raw_top_level_unique_type(body).ok()?.as_deref() {
         Some("content_block_delta") => {
@@ -5037,19 +5392,7 @@ fn decoded_chat_frame_continuations(body: &[u8]) -> Option<Vec<String>> {
             let block_body = block.get().as_bytes();
             match raw_top_level_unique_type(block_body).ok()?.as_deref() {
                 Some("text") => raw_top_level_string_values(block_body, "text"),
-                Some("tool_use") => {
-                    let mut out = Vec::new();
-                    for input in raw_top_level_values(block_body, "input")? {
-                        out.extend(
-                            crate::json_splice::collect_string_values_where_vec(
-                                input.get().as_bytes(),
-                                |_| true,
-                            )
-                            .ok()?,
-                        );
-                    }
-                    Some(out)
-                }
+                Some(kind) if is_anthropic_tool_use(kind) => anthropic_start_input(block_body),
                 Some(_) | None => Some(Vec::new()),
             }
         }
@@ -5103,6 +5446,9 @@ fn decoded_chat_frame_continuations(body: &[u8]) -> Option<Vec<String>> {
                         let tool_body = tool_call.get().as_bytes();
                         for (container, field) in chat_tool_continuation_fields(tool_body)? {
                             for payload in raw_top_level_values(tool_body, container)? {
+                                if payload.get() == "null" {
+                                    continue;
+                                }
                                 if !raw_is_object(&payload) {
                                     return None;
                                 }
@@ -5142,7 +5488,9 @@ fn decoded_chat_frame_supplemental_values(body: &[u8]) -> Option<Vec<String>> {
             .ok()?
             .as_deref()
         {
-            Some("tool_use") => raw_top_level_string_values(block.get().as_bytes(), "name"),
+            Some(kind) if is_anthropic_tool_use(kind) => {
+                raw_top_level_string_values(block.get().as_bytes(), "name")
+            }
             Some(_) | None => Some(Vec::new()),
         };
     }
@@ -5168,6 +5516,9 @@ fn decoded_chat_frame_supplemental_values(body: &[u8]) -> Option<Vec<String>> {
                 let tool_body = tool_call.get().as_bytes();
                 for (container, _) in chat_tool_continuation_fields(tool_body)? {
                     for payload in raw_top_level_values(tool_body, container)? {
+                        if payload.get() == "null" {
+                            continue;
+                        }
                         if !raw_is_object(&payload) {
                             return None;
                         }
@@ -5223,16 +5574,26 @@ enum SourceContinuations {
     Unevaluable,
 }
 
-fn valid_stream_source_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= MAX_STREAM_GUARDRAIL_SOURCE_ID_BYTES
-}
-
-fn bounded_stream_source_id(id: String) -> Result<String, ()> {
-    if !valid_stream_source_id(&id) {
-        Err(())
-    } else {
-        Ok(id)
+/// The key prefix every carrier of one Responses output item shares. The
+/// item's `output_index` names it; an upstream (GitHub Copilot) can give each
+/// event of one item a different `item_id`, so that is read only when there is
+/// no index.
+fn responses_item_family(payload: &[u8], item: Option<&RawJson<'_>>) -> Result<Option<String>, ()> {
+    if let Some(index) = raw_top_level_unique_index(payload, "output_index")? {
+        return Ok(Some(format!("responses:{index}")));
     }
+    let top_level = raw_top_level_unique_string(payload, "item_id")?;
+    let nested = match item {
+        Some(item) => raw_top_level_unique_string(item.get().as_bytes(), "id")?,
+        None => None,
+    };
+    let id = match (top_level, nested) {
+        (Some(top_level), Some(nested)) if top_level != nested => return Err(()),
+        (top_level, nested) => top_level.or(nested),
+    };
+    Ok(id
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("responses:id:{id:?}")))
 }
 
 fn append_source_branches(
@@ -5276,41 +5637,10 @@ fn source_values_match_expected(mut source_values: Vec<String>, mut expected: Ve
     source_values == expected
 }
 
-fn responses_stream_coordinates(
-    payload: &[u8],
-    needs_content_index: bool,
-) -> Result<(String, String, String), ()> {
-    let item_id = raw_top_level_unique_string(payload, "item_id")?
+fn responses_content_index(payload: &[u8]) -> Result<String, ()> {
+    raw_top_level_unique_index(payload, "content_index")?
+        .map(|index| index.to_string())
         .ok_or(())
-        .and_then(bounded_stream_source_id)?;
-    let output_index = raw_top_level_unique_index(payload, "output_index")?
-        .ok_or(())?
-        .to_string();
-    let content_index = if needs_content_index {
-        raw_top_level_unique_index(payload, "content_index")?
-            .ok_or(())?
-            .to_string()
-    } else {
-        String::new()
-    };
-    Ok((item_id, output_index, content_index))
-}
-
-fn responses_output_item_coordinates(
-    payload: &[u8],
-    item: &RawJson<'_>,
-) -> Result<(String, String), ()> {
-    let output_index = raw_top_level_unique_index(payload, "output_index")?
-        .ok_or(())?
-        .to_string();
-    let nested_id = raw_top_level_unique_string(item.get().as_bytes(), "id")?
-        .ok_or(())
-        .and_then(bounded_stream_source_id)?;
-    match raw_top_level_unique_string(payload, "item_id")? {
-        Some(top_level_id) if top_level_id != nested_id => Err(()),
-        Some(top_level_id) => Ok((bounded_stream_source_id(top_level_id)?, output_index)),
-        None => Ok((nested_id, output_index)),
-    }
 }
 
 fn responses_content_part_selected_values(payload: &[u8]) -> Result<Vec<String>, ()> {
@@ -5412,14 +5742,18 @@ fn responses_source_continuations(payload: &[u8]) -> SourceContinuations {
             if fields.iter().all(|(_, values)| values.is_empty()) {
                 return Ok(());
             }
-            let (item_id, output_index, content_index) =
-                responses_stream_coordinates(payload, event.content_index)?;
+            let family = responses_item_family(payload, None)?.ok_or(())?;
+            let content_index = if event.content_index {
+                responses_content_index(payload)?
+            } else {
+                String::new()
+            };
             for (field, values) in fields {
                 append_responses_source_continuation(
                     &mut out,
                     &mut keys,
-                    format!("responses:{item_id:?}"),
-                    format!("{kind:?}:{output_index}:{content_index}:{field}"),
+                    family.clone(),
+                    format!("{kind:?}:{content_index}:{field}"),
                     values,
                 )?;
             }
@@ -5431,13 +5765,12 @@ fn responses_source_continuations(payload: &[u8]) -> SourceContinuations {
                 if values.is_empty() {
                     return Ok(());
                 }
-                let (item_id, output_index, content_index) =
-                    responses_stream_coordinates(payload, true)?;
+                let content_index = responses_content_index(payload)?;
                 append_responses_source_continuation(
                     &mut out,
                     &mut keys,
-                    format!("responses:{item_id:?}"),
-                    format!("{kind:?}:{output_index}:{content_index}:part"),
+                    responses_item_family(payload, None)?.ok_or(())?,
+                    format!("{kind:?}:{content_index}:part"),
                     values,
                 )
             }
@@ -5447,12 +5780,11 @@ fn responses_source_continuations(payload: &[u8]) -> SourceContinuations {
                 if values.is_empty() {
                     return Ok(());
                 }
-                let (item_id, output_index) = responses_output_item_coordinates(payload, &item)?;
                 append_responses_source_continuation(
                     &mut out,
                     &mut keys,
-                    format!("responses:{item_id:?}"),
-                    format!("{kind:?}:{output_index}:item"),
+                    responses_item_family(payload, Some(&item))?.ok_or(())?,
+                    format!("{kind:?}:item"),
                     values,
                 )
             }
@@ -5509,8 +5841,7 @@ fn append_raw_string_carrier(
 fn raw_part_identity(body: &[u8]) -> Result<String, ()> {
     // Content arrays can repeat a visible text or refusal field. Their numeric index
     // is the only canonical identity that remains stable when a provider
-    // later adds an optional `id`; id-only arrays use the unevaluable policy
-    // rather than silently switching source channels.
+    // later adds an optional `id`.
     raw_top_level_unique_index(body, "index")?
         .map(|index| format!("index:{index}"))
         .ok_or(())
@@ -5591,45 +5922,18 @@ fn anthropic_source_continuations(
                     block_body,
                     "text",
                 ),
-                Some("tool_use") => {
-                    let mut inputs = match raw_top_level_values(block_body, "input") {
-                        Some(inputs) => inputs,
-                        None => return SourceContinuations::Unevaluable,
-                    };
-                    let Some(input) = inputs.pop() else {
-                        return SourceContinuations::Absent;
-                    };
-                    if !inputs.is_empty() {
-                        return SourceContinuations::Unevaluable;
-                    }
-                    if input.get().trim_start().starts_with('"') {
-                        append_raw_string_carrier(
+                Some(kind) if is_anthropic_tool_use(kind) => {
+                    match anthropic_start_input(block_body) {
+                        Some(values) => append_source_branches(
                             &mut out,
                             &mut keys,
                             &mut source_values,
-                            SourceBranchIdentity {
-                                family: family.clone(),
-                                identity: "input".to_owned(),
-                                identity_is_ambiguous: false,
-                            },
-                            block_body,
-                            "input",
-                        )
-                    } else {
-                        // A nested tool input can have many source leaves but no
-                        // durable leaf identity on this envelope. An empty object is
-                        // harmless; a visible value must use the bounded policy.
-                        let text =
-                            match crate::json_splice::collect_string_values(input.get().as_bytes())
-                            {
-                                Ok(text) => text,
-                                Err(_) => return SourceContinuations::Unevaluable,
-                            };
-                        if text.is_empty() {
-                            Ok(())
-                        } else {
-                            Err(())
-                        }
+                            family.clone(),
+                            "input".to_owned(),
+                            false,
+                            values,
+                        ),
+                        None => Err(()),
                     }
                 }
                 Some(_) | None => Ok(()),
@@ -5717,6 +6021,7 @@ fn chat_choice_source_continuations(payload: &[u8]) -> SourceContinuations {
                         return SourceContinuations::Unevaluable;
                     };
                     let mut part_ids = std::collections::HashSet::new();
+                    let mut unindexed: Vec<String> = Vec::new();
                     for part in parts {
                         if !raw_is_object(&part) {
                             return SourceContinuations::Unevaluable;
@@ -5737,6 +6042,15 @@ fn chat_choice_source_continuations(payload: &[u8]) -> SourceContinuations {
                         if visible_values.is_empty() {
                             continue;
                         }
+                        // Mistral's reasoning models send text parts with no
+                        // `index`, then plain strings: one text, in order.
+                        if field == "text"
+                            && visible_values.len() == 1
+                            && raw_top_level_unique_index(part_body, "index") == Ok(None)
+                        {
+                            unindexed.extend(visible_values);
+                            continue;
+                        }
                         let part_id = match raw_part_identity(part_body) {
                             Ok(part_id) if part_ids.insert(part_id.clone()) => part_id,
                             _ => return SourceContinuations::Unevaluable,
@@ -5749,6 +6063,23 @@ fn chat_choice_source_continuations(payload: &[u8]) -> SourceContinuations {
                             format!("part:{part_id}:{field}"),
                             false,
                             visible_values,
+                        )
+                        .is_err()
+                        {
+                            return SourceContinuations::Unevaluable;
+                        }
+                    }
+                    if !unindexed.is_empty() {
+                        let text = unindexed.concat();
+                        source_values.extend(unindexed);
+                        if append_source_branches(
+                            &mut out,
+                            &mut keys,
+                            &mut Vec::new(),
+                            format!("chat:{choice_index}:content"),
+                            "scalar".to_owned(),
+                            true,
+                            vec![text],
                         )
                         .is_err()
                         {
@@ -5790,10 +6121,19 @@ fn chat_choice_source_continuations(payload: &[u8]) -> SourceContinuations {
                     return SourceContinuations::Unevaluable;
                 }
                 let tool_body = tool_call.get().as_bytes();
-                let tool_index = match raw_top_level_unique_index(tool_body, "index") {
-                    Ok(Some(index)) if tool_indexes.insert(index) => index.to_string(),
+                // Gemini's OpenAI-compatible endpoint sends each call whole,
+                // with an `id` and no `index`.
+                let tool_index = match (
+                    raw_top_level_unique_index(tool_body, "index"),
+                    raw_top_level_unique_string(tool_body, "id"),
+                ) {
+                    (Ok(Some(index)), _) => index.to_string(),
+                    (Ok(None), Ok(Some(id))) if !id.is_empty() => format!("id:{id:?}"),
                     _ => return SourceContinuations::Unevaluable,
                 };
+                if !tool_indexes.insert(tool_index.clone()) {
+                    return SourceContinuations::Unevaluable;
+                }
                 for (container, field) in match chat_tool_continuation_fields(tool_body) {
                     Some(fields) => fields,
                     None => return SourceContinuations::Unevaluable,
@@ -5854,11 +6194,15 @@ fn chat_choice_source_continuations(payload: &[u8]) -> SourceContinuations {
 }
 
 fn completions_source_continuations(payload: &[u8]) -> SourceContinuations {
-    let choices = match raw_top_level_unique_array_ref(payload, "choices") {
-        Ok(Some(choices)) => match raw_array_item_refs(&choices) {
+    let choices = match raw_top_level_unique_array(payload, "choices") {
+        Ok(Some(choices)) => match raw_array_items(&choices) {
             Some(choices) => choices,
             None => return SourceContinuations::Unevaluable,
         },
+        // The upstream's own failure carries no answer.
+        Ok(None) if aisix_gateway::in_band_error_body(payload).is_some() => {
+            return SourceContinuations::Absent
+        }
         Ok(None) | Err(()) => return SourceContinuations::Unevaluable,
     };
     let mut out = Vec::new();
@@ -5947,45 +6291,61 @@ fn stream_source_continuations(
     }
 }
 
-fn responses_terminal_continuation_prefix(payload: &[u8]) -> Result<Option<String>, ()> {
-    let payload = payload.trim_ascii();
-    // `[DONE]` terminates an SSE stream but is not a JSON Responses event.
-    // Treat it like the source-continuation path does: no carrier closes and
-    // no malformed payload is introduced. Other malformed payloads still
-    // reach the fail-closed path below.
+/// The key prefixes of the carriers a frame ends: a Responses output item, an
+/// Anthropic content block, or a Chat choice. Their text is complete, so once
+/// it has been scanned and released a window need not keep it. A Chat choice
+/// ends only on a chunk that adds nothing to it, because some servers put a
+/// finish reason on every chunk.
+fn closed_continuation_prefixes(
+    protocol: PassthroughProtocol,
+    payload: &[u8],
+) -> Result<Vec<String>, ()> {
     if payload.is_empty() || payload == b"[DONE]" {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let kind = match raw_top_level_unique_string(payload, "type") {
-        Ok(Some(kind)) => kind,
-        Ok(None) => return Ok(None),
-        Err(()) => return Err(()),
-    };
-    if kind != "response.output_item.done" {
-        return Ok(None);
+    match protocol {
+        PassthroughProtocol::OpenaiResponses => {
+            if raw_top_level_unique_string(payload, "type")?.as_deref()
+                != Some("response.output_item.done")
+            {
+                return Ok(Vec::new());
+            }
+            let item = raw_top_level_unique_object(payload, "item")?;
+            let family = responses_item_family(payload, item.as_ref())?;
+            Ok(family.map(|f| format!("{f}:")).into_iter().collect())
+        }
+        PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
+            Ok(closed_chat_prefixes(payload).unwrap_or_default())
+        }
+        PassthroughProtocol::Raw | PassthroughProtocol::OpenaiCompletions => Ok(Vec::new()),
     }
-    let top_level_id = raw_top_level_unique_string(payload, "item_id")?;
-    let nested_id = match raw_top_level_unique_object(payload, "item")? {
-        Some(item) => raw_top_level_unique_string(item.get().as_bytes(), "id")?,
-        None => None,
-    };
-    if top_level_id
-        .as_ref()
-        .is_some_and(|item_id| !valid_stream_source_id(item_id))
-        || nested_id
-            .as_ref()
-            .is_some_and(|item_id| !valid_stream_source_id(item_id))
-    {
-        return Err(());
+}
+
+fn closed_chat_prefixes(payload: &[u8]) -> Option<Vec<String>> {
+    if raw_top_level_unique_type(payload).ok()?.as_deref() == Some("content_block_stop") {
+        let index = raw_top_level_unique_index(payload, "index").ok()??;
+        return Some(vec![format!("anthropic:{index}:")]);
     }
-    let item_id = match (top_level_id, nested_id) {
-        (Some(top_level_id), Some(nested_id)) if top_level_id == nested_id => Some(top_level_id),
-        (Some(top_level_id), None) => Some(top_level_id),
-        (None, Some(nested_id)) => Some(nested_id),
-        (None, None) => None,
-        (Some(_), Some(_)) => return Err(()),
-    };
-    Ok(item_id.map(|item_id| format!("responses:{item_id:?}:")))
+    let choices = raw_top_level_unique_array(payload, "choices").ok()??;
+    let mut closed = Vec::new();
+    for choice in raw_array_items(&choices)? {
+        let choice = choice.get().as_bytes();
+        let mut adds = false;
+        if let Some(delta) = raw_top_level_unique_object(choice, "delta").ok()? {
+            raw_object_members(delta.get().as_bytes(), |name, value| {
+                adds |= name != "role" && !matches!(value.get(), "null" | "\"\"" | "[]" | "{}");
+            })?;
+        }
+        if !adds
+            && raw_top_level_unique_string(choice, "finish_reason")
+                .ok()?
+                .is_some_and(|reason| !matches!(&*reason, "" | "null"))
+        {
+            let index = raw_top_level_unique_index(choice, "index").ok()??;
+            closed.push(format!("chat:{index}:"));
+        }
+    }
+    Some(closed)
 }
 
 fn frame_guardrail_supplemental_values(
@@ -6113,9 +6473,10 @@ struct StreamGuardrailText {
     /// This is a local selection failure, not an upstream guardrail outage:
     /// output `fail_open` must not turn it into an unscanned provider field.
     supplemental_unevaluable: bool,
-    /// Responses item closures wait until their already-buffered text has
-    /// passed a guardrail scan. Removing them on the terminal event would
-    /// erase a short delta before an end-of-stream or full-buffer scan.
+    /// What the frame ends ([`closed_continuation_prefixes`]). Closures wait
+    /// until their already-buffered text has passed a guardrail scan.
+    /// Removing them on the terminal event would erase a short delta before
+    /// an end-of-stream or full-buffer scan.
     closed_prefixes: Vec<String>,
 }
 
@@ -6172,19 +6533,14 @@ fn stream_guardrail_text(
                 stream_source_continuations(protocol, payload.trim().as_bytes())
             })
     };
-    let (closed_prefixes, terminal_unevaluable) =
-        if matches!(protocol, PassthroughProtocol::OpenaiResponses) {
-            match payload
-                .as_ref()
-                .map(|payload| responses_terminal_continuation_prefix(payload.trim().as_bytes()))
-            {
-                Some(Ok(Some(prefix))) => (vec![prefix], false),
-                Some(Ok(None)) | None => (Vec::new(), false),
-                Some(Err(())) => (Vec::new(), true),
-            }
-        } else {
-            (Vec::new(), false)
-        };
+    let (closed_prefixes, terminal_unevaluable) = match payload
+        .as_ref()
+        .map(|payload| closed_continuation_prefixes(protocol, payload.trim().as_bytes()))
+    {
+        Some(Ok(prefixes)) => (prefixes, false),
+        Some(Err(())) => (Vec::new(), true),
+        None => (Vec::new(), false),
+    };
     let (continuations, has_source_continuations, source_unevaluable) = match source {
         SourceContinuations::Ready(source) => {
             let has_source_continuations = !source.is_empty();
@@ -6238,6 +6594,13 @@ fn append_stream_guardrail_text(
     closed_prefixes: &mut Vec<String>,
     text: &StreamGuardrailText,
 ) {
+    // A carrier that goes on after its end has not ended.
+    closed_prefixes.retain(|prefix| {
+        !text
+            .continuations
+            .iter()
+            .any(|c| !c.text.is_empty() && c.key.starts_with(prefix))
+    });
     for prefix in &text.closed_prefixes {
         // Do not retain a terminal with no outstanding carrier: otherwise a
         // stream of empty item.done events could grow the close set without
@@ -6261,69 +6624,19 @@ fn append_stream_guardrail_text(
             continuations.push(incoming.clone());
         }
     }
-    supplemental.extend(
-        text.supplemental
-            .iter()
-            .filter(|value| !value.is_empty())
-            .cloned(),
-    );
-}
-
-fn stream_continuation_would_exceed_cap(
-    continuations: &[StreamContinuation],
-    supplemental: &[String],
-    _closed_prefixes: &[String],
-    text: &StreamGuardrailText,
-) -> bool {
-    let mut keys: std::collections::HashSet<_> = continuations
-        .iter()
-        .map(|continuation| continuation.key.as_str())
-        .collect();
-    for continuation in &text.continuations {
-        keys.insert(continuation.key.as_str());
+    // Each is scanned on its own, so one repeated in every frame is kept once.
+    for value in text.supplemental.iter().filter(|value| !value.is_empty()) {
+        if !supplemental.contains(value) {
+            supplemental.push(value.clone());
+        }
     }
-    let mut supplemental_candidates = supplemental
-        .iter()
-        .filter(|value| !value.is_empty())
-        .map(String::as_str)
-        .collect::<std::collections::HashSet<_>>();
-    supplemental_candidates.extend(
-        text.supplemental
-            .iter()
-            .filter(|value| !value.is_empty())
-            .map(String::as_str),
-    );
-    keys.len() + supplemental_candidates.len() > MAX_STREAM_GUARDRAIL_CHANNELS
 }
 
 fn stream_continuation_identity_conflicts(
     continuations: &[StreamContinuation],
-    closed_prefixes: &[String],
     text: &StreamGuardrailText,
 ) -> bool {
-    // A just-arrived `response.output_item.done` both carries an
-    // authoritative item snapshot and closes older deltas for that item.
-    // Its own prefix must not make the snapshot look like a post-close
-    // continuation; only prefixes established by an earlier frame do that.
-    let was_closed = |key: &str| closed_prefixes.iter().any(|prefix| key.starts_with(prefix));
-    if text
-        .continuations
-        .iter()
-        .any(|continuation| was_closed(&continuation.key))
-    {
-        return true;
-    }
-    let is_closed = |key: &str| {
-        was_closed(key)
-            || text
-                .closed_prefixes
-                .iter()
-                .any(|prefix| key.starts_with(prefix))
-    };
-    let mut all = continuations
-        .iter()
-        .filter(|continuation| !is_closed(&continuation.key))
-        .collect::<Vec<_>>();
+    let mut all = continuations.iter().collect::<Vec<_>>();
     for incoming in &text.continuations {
         if all.iter().any(|existing| {
             existing.family == incoming.family
@@ -6341,6 +6654,7 @@ fn retire_scanned_stream_continuations(
     continuations: &mut Vec<StreamContinuation>,
     continuation_tails: &mut Vec<StreamContinuation>,
     closed_prefixes: &mut Vec<String>,
+    still_held: impl Fn(&str) -> bool,
 ) {
     continuations.retain(|continuation| {
         !closed_prefixes
@@ -6352,7 +6666,7 @@ fn retire_scanned_stream_continuations(
             .iter()
             .any(|prefix| continuation.key.starts_with(prefix))
     });
-    closed_prefixes.clear();
+    closed_prefixes.retain(|prefix| still_held(prefix));
 }
 
 /// A fail-open frame with no provable source identity is a hard boundary:
@@ -6376,45 +6690,21 @@ fn reset_stream_guardrail_epoch(
 /// literal from joining across the unknown frame.
 fn seal_stream_guardrail_epoch(
     sealed_epochs: &mut Vec<Vec<String>>,
-    queued_candidates: &mut usize,
     continuations: &mut Vec<StreamContinuation>,
     continuation_tails: &mut Vec<StreamContinuation>,
     supplemental: &mut Vec<String>,
     closed_prefixes: &mut Vec<String>,
-) -> bool {
+) {
     let candidates = stream_guardrail_scan_text(continuation_tails, continuations, supplemental);
-    let queued = candidates.is_empty()
-        || try_queue_stream_guardrail_epoch(sealed_epochs, queued_candidates, candidates);
+    if !candidates.is_empty() {
+        sealed_epochs.push(candidates);
+    }
     reset_stream_guardrail_epoch(
         continuations,
         continuation_tails,
         supplemental,
         closed_prefixes,
     );
-    queued
-}
-
-/// End-of-stream guardrails must keep epochs separate after an unevaluable
-/// frame, but untrusted streams cannot queue arbitrarily many independent
-/// external scans. An exhausted live fail-open stream records its bypass and
-/// discards later candidates instead.
-fn try_queue_stream_guardrail_epoch(
-    sealed_epochs: &mut Vec<Vec<String>>,
-    queued_candidates: &mut usize,
-    candidates: Vec<String>,
-) -> bool {
-    if sealed_epochs.len() >= MAX_STREAM_GUARDRAIL_EPOCHS {
-        return false;
-    }
-    let Some(total) = queued_candidates.checked_add(candidates.len()) else {
-        return false;
-    };
-    if total > MAX_STREAM_GUARDRAIL_CHANNELS {
-        return false;
-    }
-    *queued_candidates = total;
-    sealed_epochs.push(candidates);
-    true
 }
 
 fn stream_guardrail_scan_text(
@@ -6467,13 +6757,28 @@ fn frame_parts(
     frame: &[u8],
 ) -> (crate::held_content::Parts, Option<PassthroughUsage>) {
     let mut record = StreamRecord::new(metering, "", &Bytes::new());
-    let (parts, usage, _) = read_frame(protocol, metering, frame, record.as_mut());
+    let event = frame_event(protocol, metering, frame);
+    let (parts, usage, _) = read_frame(protocol, metering, frame, event.as_ref(), record.as_mut());
     let recorded = record.and_then(|r| {
         r.reader
             .reported()
             .then(|| PassthroughUsage::from_stats(&r.reader.settle(true, false).usage))
     });
     (parts, usage.or(recorded))
+}
+
+/// The JSON event a frame carries, parsed once for everything that reads the
+/// frame by field. An opaque stream's frame is parsed only for its usage.
+fn frame_event(
+    protocol: PassthroughProtocol,
+    metering: Metering,
+    frame: &[u8],
+) -> Option<serde_json::Value> {
+    let wanted = protocol != PassthroughProtocol::Raw
+        || metering == Metering::DashscopeNative
+        || is_usage_labelled_frame(frame);
+    let payload = wanted.then(|| crate::redact::frame_payload(frame))??;
+    serde_json::from_str(payload.trim()).ok()
 }
 
 /// The frame's guardrail and hold-back content, and the usage no typed
@@ -6486,6 +6791,8 @@ fn read_frame(
     protocol: PassthroughProtocol,
     metering: Metering,
     frame: &[u8],
+    // The frame's [`frame_event`].
+    event: Option<&serde_json::Value>,
     record: Option<&mut StreamRecord>,
 ) -> (
     crate::held_content::Parts,
@@ -6524,14 +6831,14 @@ fn read_frame(
             // serde_json::Value: its default recursion limit would otherwise
             // turn a valid deeply nested escaped string into raw source text
             // and let it bypass an output guardrail.
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+            if let Some(v) = event {
                 // A DashScope native stream reports cumulative usage on its
                 // frames; any other opaque stream only on a frame the server
                 // labelled a usage report.
                 let report = if metering == Metering::DashscopeNative {
                     v.get("usage").and_then(|u| dashscope_native_usage(u, true))
                 } else if usage_labelled {
-                    agent_token_usage(&v)
+                    agent_token_usage(v)
                 } else {
                     None
                 };
@@ -6546,7 +6853,7 @@ fn read_frame(
             };
             break 'payload;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+        let Some(v) = event else {
             // Unparseable joined payload — a non-conformant upstream that
             // put two independent JSON documents on two `data:` lines, say.
             // The frame is still FORWARDED, so scanning nothing here is a
@@ -6566,26 +6873,26 @@ fn read_frame(
             break 'payload;
         };
         if let Some(record) = record {
-            record.observe(&v);
+            record.observe(v);
         }
         if is_usage_labelled_frame(frame) {
-            labelled = agent_token_usage(&v);
+            labelled = agent_token_usage(v);
         }
         parts = match protocol {
             PassthroughProtocol::Raw => unreachable!("handled before typed frame parsing"),
             // The chat envelope also carries Anthropic Messages streams; the
             // two event shapes are disjoint, so reading both is exact.
             PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
-                let mut p = crate::held_content::chat_chunk_parts(&v);
-                let a = crate::held_content::anthropic_event_parts(&v);
+                let mut p = crate::held_content::chat_chunk_parts(v);
+                let a = crate::held_content::anthropic_event_parts(v);
                 p.scan.push_str(&a.scan);
                 p.reasoning += a.reasoning;
                 p
             }
             PassthroughProtocol::OpenaiCompletions => {
-                crate::held_content::completions_chunk_parts(&v)
+                crate::held_content::completions_chunk_parts(v)
             }
-            PassthroughProtocol::OpenaiResponses => crate::held_content::responses_event_parts(&v),
+            PassthroughProtocol::OpenaiResponses => crate::held_content::responses_event_parts(v),
         };
     }
     (parts, usage, labelled)
@@ -6596,55 +6903,93 @@ fn read_frame(
 /// decoded string values from that same frame.
 fn frame_capture_text(protocol: PassthroughProtocol, frame: &[u8], scan: &str) -> String {
     let payload = crate::redact::frame_payload(frame)
-        .map(|payload| payload.trim().to_owned())
-        .filter(|payload| !payload.is_empty() && payload != "[DONE]");
+        .filter(|payload| !matches!(payload.trim(), "" | "[DONE]"));
     let Some(payload) = payload else {
         return scan.to_string();
     };
-    let omitted = aisix_obs::sink::omit_base64_media_in_json(&payload);
+    let payload = payload.trim();
+    let omitted = aisix_obs::sink::omit_base64_media_in_json(payload);
     if matches!(protocol, PassthroughProtocol::Raw) {
         return omitted.into_owned();
     }
     // A frame cut partway through a payload has no answer to extract: what the
     // scan holds for it is the frame's own text, base64 included.
     let cut = matches!(omitted, std::borrow::Cow::Owned(_))
-        && serde_json::from_str::<serde::de::IgnoredAny>(&payload).is_err();
+        && serde_json::from_str::<serde::de::IgnoredAny>(payload).is_err();
     if cut {
         return omitted.into_owned();
     }
     scan.to_string()
 }
 
-/// The SSE error frame appended when an output guardrail blocks mid-relay,
-/// in the protocol of the stream it ends: the frame `/v1/messages` emits for
-/// the same refusal on an Anthropic Messages stream, the one
-/// `/v1/chat/completions` emits on every other.
-fn guardrail_error_frame(
-    anthropic: bool,
-    guardrail_name: Option<&str>,
-    unavailable: Option<&str>,
-) -> Bytes {
-    if anthropic {
-        return Bytes::from(crate::messages::guardrail_block_frame(
-            guardrail_name,
-            unavailable,
-        ));
+/// The SSE error frames appended when an output guardrail blocks mid-relay, in
+/// the protocol of the stream they end: what the typed endpoint of that
+/// protocol emits for the same refusal.
+struct RefusalFrames {
+    protocol: PassthroughProtocol,
+    /// The chat envelope also carries Anthropic Messages streams; the first
+    /// frame that says which one decides.
+    anthropic: Option<bool>,
+    /// A Responses stream's opening Response object, and the
+    /// `sequence_number` after the last one read.
+    response: Option<serde_json::Value>,
+    next_seq: u64,
+}
+
+impl RefusalFrames {
+    fn new(protocol: PassthroughProtocol) -> Self {
+        Self {
+            protocol,
+            anthropic: None,
+            response: None,
+            next_seq: 0,
+        }
     }
-    let frame = format!(
-        "event: error\ndata: {}\n\n",
-        crate::error::guardrail_block_frame_payload(guardrail_name, unavailable)
-    );
-    crate::error::note_client_error_frame(&frame);
-    Bytes::from(frame)
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        if self.anthropic.is_none() && is_messages_family(self.protocol) {
+            self.anthropic = anthropic_stream_frame(event);
+        }
+        if self.protocol == PassthroughProtocol::OpenaiResponses {
+            if let Some(seq) = event.get("sequence_number").and_then(|seq| seq.as_u64()) {
+                self.next_seq = self.next_seq.max(seq.saturating_add(1));
+            }
+            if event.get("type").and_then(|t| t.as_str()) == Some("response.created") {
+                self.response = event.get("response").cloned();
+            }
+        }
+    }
+
+    fn render(&self, guardrail_name: Option<&str>, unavailable: Option<&str>) -> Bytes {
+        if self.protocol == PassthroughProtocol::OpenaiResponses {
+            return crate::responses::refusal_frames(
+                self.response.as_ref(),
+                self.next_seq,
+                guardrail_name,
+                unavailable,
+            );
+        }
+        let requested = self.protocol == PassthroughProtocol::AnthropicMessages;
+        if self.anthropic.unwrap_or(requested) {
+            return Bytes::from(crate::messages::guardrail_block_frame(
+                guardrail_name,
+                unavailable,
+            ));
+        }
+        let frame = format!(
+            "event: error\ndata: {}\n\n",
+            crate::error::guardrail_block_frame_payload(guardrail_name, unavailable)
+        );
+        crate::error::note_client_error_frame(&frame);
+        Bytes::from(frame)
+    }
 }
 
 /// Whether a relayed chat-envelope frame is an Anthropic Messages event
 /// (`Some(true)`) or an OpenAI chat chunk (`Some(false)`). The two event
 /// shapes are disjoint; a frame that is neither (a comment, `[DONE]`, an
 /// in-band error) decides nothing.
-fn anthropic_stream_frame(frame: &[u8]) -> Option<bool> {
-    let payload = crate::redact::frame_payload(frame)?;
-    let v: serde_json::Value = serde_json::from_str(payload.trim()).ok()?;
+fn anthropic_stream_frame(v: &serde_json::Value) -> Option<bool> {
     if v.get("choices").is_some() {
         return Some(false);
     }
@@ -6677,10 +7022,19 @@ async fn wait_for_stream_lease_loss(receiver: &mut tokio::sync::watch::Receiver<
     }
 }
 
+/// The error that breaks a relayed body off where the upstream did, so the
+/// client does not take a cut answer for a complete one. The frames released
+/// before it are written out first: the connection drops what it still buffers
+/// when the body fails.
+async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
+    tokio::task::yield_now().await;
+    err
+}
+
 /// Relay an opaque upstream SSE representation without parsing or mutating
-/// its frames. This covers non-success error contracts and encoded successful
-/// replies intentionally bypassed by an output fail-open policy. The telemetry
-/// guard still fires from `Drop` when the client disconnects mid-relay.
+/// its frames. This covers non-success error contracts and successful replies
+/// in a content coding. The telemetry guard still fires from `Drop` when the
+/// client disconnects mid-relay.
 #[allow(clippy::too_many_arguments)]
 fn stream_opaque_response(
     upstream_resp: reqwest::Response,
@@ -6695,8 +7049,14 @@ fn stream_opaque_response(
 
     let route_name = telemetry.route_name.clone();
     let mut lease_loss = stream_hold.lease_loss_receiver();
+    // The server stops polling a sized body once that many bytes are written,
+    // so the relay never sees its own end: reaching the length is the end.
+    let expected_len = upstream_resp.content_length();
+    telemetry.reached_end = expected_len == Some(0);
     let stream = async_stream::stream! {
         let _stream_hold = stream_hold;
+        let mut relayed = 0;
+        let mut aborted: Option<axum::BoxError> = None;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
         let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
             aisix_gateway::upstream_body_stream(upstream_resp),
@@ -6726,7 +7086,9 @@ fn stream_opaque_response(
                     if !status.is_success() {
                         telemetry.keep_error_detail(&chunk);
                     }
-                    yield Ok::<_, std::convert::Infallible>(chunk);
+                    relayed += chunk.len() as u64;
+                    telemetry.reached_end = expected_len.is_some_and(|len| relayed >= len);
+                    yield Ok::<_, axum::BoxError>(chunk);
                 }
                 Err(err) => {
                     let bridge = if status.is_success() {
@@ -6740,6 +7102,7 @@ fn stream_opaque_response(
                         error = %telemetry.error_message,
                         "passthrough-route opaque SSE relay failed mid-stream",
                     );
+                    aborted = Some(err.into());
                     break;
                 }
             }
@@ -6751,8 +7114,12 @@ fn stream_opaque_response(
                 error = %telemetry.error_message,
                 "passthrough-route opaque SSE relay timed out mid-stream",
             );
+            aborted = Some(err.into());
         }
         telemetry.finish().await;
+        if let Some(err) = aborted {
+            yield Err(abort_relay(err).await);
+        }
     };
 
     let mut response = Response::builder()
@@ -6811,7 +7178,13 @@ fn stream_response(
     let splitter_cap = policy
         .hold_cap()
         .map(|(cap, _)| cap.saturating_mul(crate::held_content::RAW_HOLD_FACTOR))
-        .unwrap_or(MAX_HELD_STREAM_BYTES);
+        .unwrap_or(aisix_gateway::sse::MAX_SSE_FRAME_BYTES);
+    // With nothing to hold back, the upstream's bytes go out as they arrive
+    // and the frames are only read.
+    let live = !policy.holds_back();
+    // Whether the client was last sent part of an event.
+    let mid_event = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let heartbeat_mid_event = Arc::clone(&mid_event);
     let mut lease_loss = stream_hold.lease_loss_receiver();
 
     let stream = async_stream::stream! {
@@ -6832,7 +7205,8 @@ fn stream_response(
         // Under a window, per held frame: the text it carries per channel
         // and the content it holds.
         let mut pending_spans: Vec<WindowFrame> = Vec::new();
-        let mut supplemental_seq = 0usize;
+        // The supplementary values given to the window.
+        let mut window_supplemental = std::collections::HashSet::new();
         // Under a window, the tool-call arguments streamed so far, read by
         // value and scanned whole with every window (as the typed relays
         // do), never a window channel; bounded by the hold cap.
@@ -6869,14 +7243,13 @@ fn stream_response(
         // epochs still need their own terminal scan, but must not concatenate
         // with text that follows the unkeyable frame.
         let mut sealed_guardrail_epochs: Vec<Vec<String>> = Vec::new();
-        let mut queued_guardrail_candidates = 0;
-        let mut scan_budget_exhausted = false;
+        let mut unscanned_recorded = false;
         // Degrades a hold-back policy to live forwarding after a fail-open cap hit.
         let mut fail_opened = false;
         let mut blocked = false;
-        // The chat envelope also carries Anthropic Messages streams; the
-        // first frame that says which one decides the refusal frame's shape.
-        let mut anthropic: Option<bool> = None;
+        // What the upstream's stream broke off on, before its end.
+        let mut broken: Option<(aisix_gateway::BridgeError, axum::BoxError)> = None;
+        let mut refusal = RefusalFrames::new(protocol);
 
         'outer: loop {
             let chunk = match tokio::select! {
@@ -6891,16 +7264,8 @@ fn stream_response(
             } {
                 Some(Ok(c)) => c,
                 Some(Err(err)) => {
-                    // The response head is already on the wire, so there is
-                    // no status left to carry the failure — record it on the
-                    // event instead of ending as a silent success.
                     let bridge = crate::dispatch::reqwest_error_to_bridge(&err, telemetry.started);
-                    telemetry.record_failure(&bridge);
-                    tracing::warn!(
-                        route = %route_name,
-                        error = %telemetry.error_message,
-                        "passthrough-route upstream stream failed mid-relay",
-                    );
+                    broken = Some((bridge, err.into()));
                     break;
                 }
                 None => break,
@@ -6911,10 +7276,11 @@ fn stream_response(
                 telemetry.upstream_ttft_ms = crate::attempt::measured_ms(telemetry.attempt_started.elapsed());
                 crate::attribution::note_upstream_first_frame();
             }
+            let mut cut_event = false;
             for frame in splitter.push(&chunk) {
                 // Both completed and splitter-overflowed frames take the
                 // same raw-cap preflight below.
-                let _overflowed = frame.overflowed;
+                cut_event = frame.overflowed;
                 let frame = frame.bytes;
                 if !fail_opened {
                     if let Some((max_buffer_bytes, on_exceeded_fail_open)) = policy.hold_cap() {
@@ -6944,20 +7310,21 @@ fn stream_response(
                             capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
-                            yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                            yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                             break 'outer;
                             }
                         }
                     }
                 }
-                if anthropic.is_none() && is_messages_family(protocol) {
-                    anthropic = anthropic_stream_frame(&frame);
+                let event = frame_event(protocol, telemetry.metering, &frame);
+                if let Some(event) = &event {
+                    refusal.observe(event);
                 }
-                if let Some(err) = frame_in_band_error(protocol, &frame) {
+                if let Some(err) = event.as_ref().and_then(|event| frame_in_band_error(protocol, event)) {
                     telemetry.record_failure(&err);
                 }
                 let (parts, usage, labelled) =
-                    read_frame(protocol, telemetry.metering, &frame, telemetry.record.as_mut());
+                    read_frame(protocol, telemetry.metering, &frame, event.as_ref(), telemetry.record.as_mut());
                 if telemetry.record.as_ref().is_some_and(|r| r.ended) {
                     telemetry.count_ahead(true).await;
                 }
@@ -6968,12 +7335,14 @@ fn stream_response(
                     && policy.hold_cap().is_some()
                     && !fail_opened
                 {
-                    responses_held_content
-                        .observe_sse_frame(&frame)
+                    event
+                        .as_ref()
+                        .and_then(|event| responses_held_content.observe_event(event))
                         .unwrap_or_else(|| parts.held())
                 } else {
                     parts.held()
                 };
+                drop(event);
                 let delta = parts.scan;
                 if let Some(u) = usage {
                     merge_usage(&mut telemetry.usage, u);
@@ -6981,11 +7350,10 @@ fn stream_response(
                 // Captured once it is sent, so a refusal never exports text
                 // the client did not receive.
                 let captured = frame_capture(capture_cap, protocol, &frame, &delta);
-                // Source-preserving selectors impose their own bounded
-                // collection cap. A visible delta that already exceeds the
-                // configured hold cap is not an unscannable carrier: the
-                // established streaming contract reports
-                // `output_buffer_exceeded` before trying that selector.
+                // A visible delta that already exceeds the configured hold
+                // cap is not an unscannable carrier: the established
+                // streaming contract reports `output_buffer_exceeded` before
+                // reading its source.
                 if !fail_opened {
                     if let Some((max_buffer_bytes, on_exceeded_fail_open)) = policy.hold_cap() {
                         if held_content.would_exceed_after(held, frame.len(), window_args.raw_exempt(), max_buffer_bytes) {
@@ -7011,39 +7379,29 @@ fn stream_response(
                             capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
-                            yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                            yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                             break 'outer;
                             }
                         }
                     }
                 }
-                let guardrail_text = (output_guardrail_active && !scan_budget_exhausted && !fail_opened)
+                let guardrail_text = (output_guardrail_active && !fail_opened)
                     .then(|| stream_guardrail_text(protocol, &frame, delta.clone()));
                 let unevaluable_output = guardrail_text.as_ref().is_some_and(|text| {
                     text.unevaluable
-                        || stream_continuation_would_exceed_cap(
-                            &continuation_bufs,
-                            &supplemental_buf,
-                            &closed_continuation_prefixes,
-                            text,
-                        )
-                        || stream_continuation_identity_conflicts(
-                            &continuation_bufs,
-                            &closed_continuation_prefixes,
-                            text,
-                        )
+                        || stream_continuation_identity_conflicts(&continuation_bufs, text)
                 });
                 if unevaluable_output {
                     let supplemental_unevaluable = guardrail_text
                         .as_ref()
                         .is_some_and(|text| text.supplemental_unevaluable);
-                    // A holding policy has already promised not to release a
-                    // frame until it scans clean. `fail_open` can bypass an
-                    // unevaluable live stream, but it cannot release the
-                    // held prefix (or this frame) without a scan.
-                    let must_refuse = supplemental_unevaluable
-                        || (policy.holds_back() && !fail_opened)
-                        || aisix_guardrails::Guardrail::refuses_unevaluable_output(&chain);
+                    // A live stream has a chain that only observes: it is
+                    // never cut. A held one is refused unless every member
+                    // that reads it is fail-open, and then what is held
+                    // around this frame still goes out only once scanned.
+                    let must_refuse = !live
+                        && (supplemental_unevaluable
+                            || aisix_guardrails::Guardrail::refuses_unevaluable_output(&chain));
                     if must_refuse {
                         tracing::warn!(
                             guardrail_hook = "output",
@@ -7055,24 +7413,21 @@ fn stream_response(
                         pending_held.clear();
                         blocked = true;
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
-                        yield Ok(guardrail_error_frame(
-                            anthropic.unwrap_or(false),
-                            None,
+                        yield Ok(refusal.render(None,
                             Some(crate::error::TAG_UNSCANNABLE_BODY),
                         ));
                         break 'outer;
                     }
-                    chain.record_unevaluable_output_bypass(crate::error::TAG_UNSCANNABLE_BODY);
-                    if !seal_stream_guardrail_epoch(
+                    if !std::mem::replace(&mut unscanned_recorded, true) {
+                        chain.record_bypass(crate::error::TAG_UNSCANNABLE_BODY);
+                    }
+                    seal_stream_guardrail_epoch(
                         &mut sealed_guardrail_epochs,
-                        &mut queued_guardrail_candidates,
                         &mut continuation_bufs,
                         &mut continuation_tails,
                         &mut supplemental_buf,
                         &mut closed_continuation_prefixes,
-                    ) {
-                        scan_budget_exhausted = true;
-                    }
+                    );
                 }
                 let frame = Bytes::from(frame);
                 match &policy {
@@ -7080,7 +7435,7 @@ fn stream_response(
                         telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
                         telemetry.mark_first_delivery();
-                        yield Ok::<_, std::convert::Infallible>(frame);
+                        yield Ok::<_, axum::BoxError>(frame);
                     }
                     StreamOutputPolicy::EndOfStreamCheck => {
                         if let Some(text) = guardrail_text.as_ref().filter(|_| !unevaluable_output) {
@@ -7092,10 +7447,9 @@ fn stream_response(
                                 text,
                             );
                         }
+                        // The chunk it came in goes out below.
                         telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
-                        telemetry.mark_first_delivery();
-                        yield Ok(frame);
                     }
                     StreamOutputPolicy::Window {
                         max_buffer_bytes,
@@ -7114,7 +7468,7 @@ fn stream_response(
                             );
                             if let Some(w) = window.as_mut() {
                                 let received = window_args.received;
-                                spans = push_window_text(w, text, &mut supplemental_seq, &mut window_args);
+                                spans = push_window_text(w, text, &mut window_supplemental, &mut window_args);
                                 frame_args = (window_args.received - received).min(held);
                             }
                         }
@@ -7166,7 +7520,7 @@ fn stream_response(
                                 capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 pending.clear();
                                 pending_held.clear();
-                                yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                                yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
@@ -7192,7 +7546,7 @@ fn stream_response(
                                     blocked = true;
                                     telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
                                     capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
-                                    yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                                    yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
                                 let args_vouched = w.vouches_for_extra(window_args.received);
@@ -7219,10 +7573,17 @@ fn stream_response(
                                     continuation.text.clear();
                                 }
                                 supplemental_buf.clear();
+                                w.retire(|key| {
+                                    key.starts_with(WINDOW_SUPPLEMENTAL)
+                                        || closed_continuation_prefixes
+                                            .iter()
+                                            .any(|prefix| key.starts_with(prefix))
+                                });
                                 retire_scanned_stream_continuations(
                                     &mut continuation_bufs,
                                     &mut continuation_tails,
                                     &mut closed_continuation_prefixes,
+                                    |prefix| w.holds(|key| key.starts_with(prefix)),
                                 );
                             }
                         }
@@ -7264,28 +7625,68 @@ fn stream_response(
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
                                 capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
-                                yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                                yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
                         }
                     }
                 }
             }
+            if live {
+                mid_event.store(
+                    cut_event || !splitter.at_frame_boundary(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                telemetry.mark_first_delivery();
+                yield Ok(chunk);
+            }
         }
 
         if let Some(err) = read_timeout.fired() {
-            telemetry.record_failure(&err);
-            tracing::warn!(
-                route = %route_name,
-                error = %telemetry.error_message,
-                "passthrough-route upstream stream timed out mid-relay",
-            );
+            let cause = err.to_string().into();
+            broken = Some((err, cause));
+        }
+        let mut rest = splitter.take_rest();
+        let mut aborted = None;
+        if let Some((err, cause)) = broken.filter(|_| !blocked) {
+            let complete = telemetry.record.as_ref().is_some_and(StreamRecord::complete);
+            // An event the upstream never finished is neither scanned nor
+            // sent on: a client discards it too. It can still name its usage.
+            if !live {
+                let rest = std::mem::take(&mut rest);
+                let event = frame_event(protocol, telemetry.metering, &rest);
+                let (_, usage, labelled) =
+                    read_frame(protocol, telemetry.metering, &rest, event.as_ref(), telemetry.record.as_mut());
+                if let Some(u) = labelled {
+                    merge_usage(&mut telemetry.labelled_usage, u);
+                }
+                if let Some(u) = usage {
+                    merge_usage(&mut telemetry.usage, u);
+                }
+            }
+            if complete {
+                tracing::warn!(
+                    route = %route_name,
+                    error = %err,
+                    "passthrough-route upstream stream failed after its complete answer",
+                );
+            } else {
+                // The response head is already on the wire, so there is no
+                // status left to carry the failure: record it on the event,
+                // and break the body off once what is held is released.
+                telemetry.record_failure(&err);
+                tracing::warn!(
+                    route = %route_name,
+                    error = %telemetry.error_message,
+                    "passthrough-route upstream stream failed mid-relay",
+                );
+                aborted = Some(cause);
+            }
         }
 
         if !blocked {
             // Trailing bytes with no frame terminator, plus the final scan
             // of whatever the policy has not cleared yet.
-            let rest = splitter.take_rest();
             if !rest.is_empty() {
                 // The raw half of the hold-back cap is knowable without
                 // decoding the unterminated tail. Decide it before a parser
@@ -7317,7 +7718,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                        yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                         telemetry.finish().await;
                         return;
                     }
@@ -7334,11 +7735,12 @@ fn stream_response(
                         yield Ok(Bytes::from(rest));
                     }
                     None => {
-                if anthropic.is_none() && is_messages_family(protocol) {
-                    anthropic = anthropic_stream_frame(&rest);
+                let event = frame_event(protocol, telemetry.metering, &rest);
+                if let Some(event) = &event {
+                    refusal.observe(event);
                 }
                 let (parts, usage, labelled) =
-                    read_frame(protocol, telemetry.metering, &rest, telemetry.record.as_mut());
+                    read_frame(protocol, telemetry.metering, &rest, event.as_ref(), telemetry.record.as_mut());
                 if let Some(u) = labelled {
                     merge_usage(&mut telemetry.labelled_usage, u);
                 }
@@ -7346,12 +7748,14 @@ fn stream_response(
                     && policy.hold_cap().is_some()
                     && !fail_opened
                 {
-                    responses_held_content
-                        .observe_sse_frame(&rest)
+                    event
+                        .as_ref()
+                        .and_then(|event| responses_held_content.observe_event(event))
                         .unwrap_or_else(|| parts.held())
                 } else {
                     parts.held()
                 };
+                drop(event);
                 let delta = parts.scan;
                 if let Some(u) = usage {
                     merge_usage(&mut telemetry.usage, u);
@@ -7387,7 +7791,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                        yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                         telemetry.finish().await;
                         return;
                     }
@@ -7406,32 +7810,20 @@ fn stream_response(
                     }
                     None => {
                         let guardrail_text =
-                            (output_guardrail_active && !scan_budget_exhausted && !fail_opened)
+                            (output_guardrail_active && !fail_opened)
                                 .then(|| stream_guardrail_text(protocol, &rest, delta.clone()));
                         let unevaluable_output = guardrail_text.as_ref().is_some_and(|text| {
                     text.unevaluable
-                        || stream_continuation_would_exceed_cap(
-                            &continuation_bufs,
-                            &supplemental_buf,
-                            &closed_continuation_prefixes,
-                            text,
-                        )
-                        || stream_continuation_identity_conflicts(
-                            &continuation_bufs,
-                            &closed_continuation_prefixes,
-                            text,
-                        )
+                        || stream_continuation_identity_conflicts(&continuation_bufs, text)
                 });
                 if unevaluable_output {
                     let supplemental_unevaluable = guardrail_text
                         .as_ref()
                         .is_some_and(|text| text.supplemental_unevaluable);
-                    // See the matching frame path above: a holding policy
-                    // must not release its pending prefix unscanned just
-                    // because this terminal fragment is unevaluable.
-                    let must_refuse = supplemental_unevaluable
-                        || (policy.holds_back() && !fail_opened)
-                        || aisix_guardrails::Guardrail::refuses_unevaluable_output(&chain);
+                    // See the matching frame path above.
+                    let must_refuse = !live
+                        && (supplemental_unevaluable
+                            || aisix_guardrails::Guardrail::refuses_unevaluable_output(&chain));
                     if must_refuse {
                         tracing::warn!(
                             guardrail_hook = "output",
@@ -7442,25 +7834,22 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
-                        yield Ok(guardrail_error_frame(
-                            anthropic.unwrap_or(false),
-                            None,
+                        yield Ok(refusal.render(None,
                             Some(crate::error::TAG_UNSCANNABLE_BODY),
                         ));
                         telemetry.finish().await;
                         return;
                     }
-                    chain.record_unevaluable_output_bypass(crate::error::TAG_UNSCANNABLE_BODY);
-                    if !seal_stream_guardrail_epoch(
+                    if !std::mem::replace(&mut unscanned_recorded, true) {
+                        chain.record_bypass(crate::error::TAG_UNSCANNABLE_BODY);
+                    }
+                    seal_stream_guardrail_epoch(
                         &mut sealed_guardrail_epochs,
-                        &mut queued_guardrail_candidates,
                         &mut continuation_bufs,
                         &mut continuation_tails,
                         &mut supplemental_buf,
                         &mut closed_continuation_prefixes,
-                    ) {
-                        scan_budget_exhausted = true;
-                    }
+                    );
                 }
                 if let Some(text) = guardrail_text.as_ref().filter(|_| !unevaluable_output) {
                     append_stream_guardrail_text(
@@ -7472,7 +7861,7 @@ fn stream_response(
                     );
                     if let Some(w) = window.as_mut() {
                         let received = window_args.received;
-                        push_window_text(w, text, &mut supplemental_seq, &mut window_args);
+                        push_window_text(w, text, &mut window_supplemental, &mut window_args);
                         let args = (window_args.received - received).min(held);
                         window_args.in_held += args;
                         if args > 0 {
@@ -7511,7 +7900,7 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
+                        yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                         telemetry.finish().await;
                         return;
                     }
@@ -7536,8 +7925,10 @@ fn stream_response(
                     None => {
                         telemetry.note_last_frame(0);
                         telemetry.capture_sent(&captured);
-                        telemetry.mark_first_delivery();
-                        yield Ok(rest);
+                        if !live {
+                            telemetry.mark_first_delivery();
+                            yield Ok(rest);
+                        }
                     }
                 }
                     }
@@ -7575,27 +7966,19 @@ fn stream_response(
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                        yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                        yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                         telemetry.finish().await;
                         return;
                     }
                 }
             } else if output_guardrail_active && !fail_opened {
-                if !scan_budget_exhausted {
-                    let candidates = stream_guardrail_scan_text(
-                        &continuation_tails,
-                        &continuation_bufs,
-                        &supplemental_buf,
-                    );
-                    if (!candidates.is_empty() || sealed_guardrail_epochs.is_empty())
-                        && !try_queue_stream_guardrail_epoch(
-                            &mut sealed_guardrail_epochs,
-                            &mut queued_guardrail_candidates,
-                            candidates,
-                        )
-                    {
-                        chain.record_unevaluable_output_bypass(crate::error::TAG_UNSCANNABLE_BODY);
-                    }
+                let candidates = stream_guardrail_scan_text(
+                    &continuation_tails,
+                    &continuation_bufs,
+                    &supplemental_buf,
+                );
+                if !candidates.is_empty() || sealed_guardrail_epochs.is_empty() {
+                    sealed_guardrail_epochs.push(candidates);
                 }
                 for candidates in sealed_guardrail_epochs {
                     if output_guardrail_active {
@@ -7619,7 +8002,7 @@ fn stream_response(
                             pending.clear();
                             pending_held.clear();
                             telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                            yield Ok(guardrail_error_frame(anthropic.unwrap_or(false), guardrail_name.as_deref(), unavailable.as_deref()));
+                            yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                             telemetry.finish().await;
                             return;
                         }
@@ -7642,6 +8025,9 @@ fn stream_response(
         // a guardrail block); only a client that went away first leaves this
         // unset, and the emit turns that into a 499.
         telemetry.finish().await;
+        if let Some(err) = aborted {
+            yield Err(abort_relay(err).await);
+        }
     };
 
     // Re-attach the request span (the body is polled after the request-id
@@ -7651,10 +8037,13 @@ fn stream_response(
     // what the typed endpoints emit; relayed frames are untouched.
     let mut response = Response::builder()
         .status(status)
-        .body(Body::from_stream(crate::sse_keepalive::with_heartbeat(
-            crate::request_id::in_request_span(stream),
-            crate::sse_keepalive::interval(),
-        )))
+        .body(Body::from_stream(
+            crate::sse_keepalive::with_heartbeat_between_events(
+                crate::request_id::in_request_span(stream),
+                crate::sse_keepalive::interval(),
+                heartbeat_mid_event,
+            ),
+        ))
         .unwrap();
     copy_safe_headers(&resp_headers, response.headers_mut());
     // The relay re-chunks the body; a stale upstream length must not ride
@@ -7732,6 +8121,10 @@ struct WindowFrame {
 /// refuse has scanned all the arguments received.
 const WINDOW_ARGUMENTS_SPAN: &str = "\0arguments";
 
+/// The prefix of a supplementary value's window channel: one value, never
+/// continued.
+const WINDOW_SUPPLEMENTAL: &str = "\0supplemental/";
+
 /// A window's tool-call arguments: see `window_args` in [`stream_response`].
 struct WindowArguments {
     text: crate::sse_window::ScanText,
@@ -7793,7 +8186,7 @@ impl WindowArguments {
 fn push_window_text(
     w: &mut crate::stream_window::WindowHold<String>,
     text: &StreamGuardrailText,
-    supplemental_seq: &mut usize,
+    supplemental: &mut std::collections::HashSet<String>,
     args: &mut WindowArguments,
 ) -> Vec<(String, usize)> {
     let mut spans = Vec::new();
@@ -7842,9 +8235,12 @@ fn push_window_text(
         spans.push((c.key.clone(), c.text.len()));
     }
     for v in text.supplemental.iter().filter(|v| !v.is_empty()) {
+        // One seen before is scanned, or held ahead of this frame until it is.
+        if !supplemental.insert(v.clone()) {
+            continue;
+        }
         // Never a carrier key, which is a protocol path.
-        let key = format!("\0supplemental/{supplemental_seq}");
-        *supplemental_seq += 1;
+        let key = format!("{WINDOW_SUPPLEMENTAL}{}", supplemental.len());
         w.push(key.clone(), v);
         spans.push((key, v.len()));
     }
@@ -8007,6 +8403,9 @@ struct RouteTelemetry {
     /// When the upstream call itself began — the scope the two `upstream_*`
     /// figures are measured in, distinct from `started` (request receipt).
     attempt_started: Instant,
+    /// How long a buffered answer took to arrive; a stream's upstream is done
+    /// when the exchange is.
+    upstream_latency: Option<Duration>,
     status: u16,
     /// Every token dimension the exchange reported, accumulated field-wise
     /// across the response (buffered) or its frames (streamed).
@@ -8297,7 +8696,7 @@ impl RouteTelemetry {
         emit_access_log(
             &self.method,
             &self.path,
-            &self.route_name,
+            &self.provider_label,
             &self.api_key_id,
             self.status,
             // Same rule as the typed streaming endpoints, and the same
@@ -8397,7 +8796,10 @@ impl RouteTelemetry {
             provider_request_id: self.provider_request_id.clone(),
             provider_model_version: std::mem::take(&mut self.provider_model_version),
             finish_reason: std::mem::take(&mut self.finish_reason),
-            upstream_latency_ms: crate::attempt::measured_ms(self.attempt_started.elapsed()),
+            upstream_latency_ms: crate::attempt::measured_ms(
+                self.upstream_latency
+                    .unwrap_or_else(|| self.attempt_started.elapsed()),
+            ),
             upstream_ttft_ms: self.upstream_ttft_ms,
             // Streaming reports the caller's wait to the FIRST relayed
             // frame, per the field's contract — a relay is a delivery
@@ -8543,7 +8945,8 @@ struct AccessLogTokens {
 fn emit_access_log(
     method: &Method,
     path: &str,
-    route: &str,
+    // The `provider` label of the request's metrics.
+    provider: &str,
     api_key_id: &str,
     status: u16,
     // What the caller waited for: the first relayed frame on a streamed
@@ -8570,7 +8973,7 @@ fn emit_access_log(
         status,
         latency,
         duration,
-        provider: Some(route),
+        provider: Some(provider),
         model: None,
         upstream_model: target.upstream_model(),
         provider_key_id: target.provider_key_id(),
@@ -8636,6 +9039,175 @@ mod tests {
     }
 
     const PK_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+    /// A compressed body is decoded up to 50 MB however large a request the
+    /// gateway accepts, and up to the request body limit when that is lower.
+    #[test]
+    fn a_compressed_request_body_is_decoded_up_to_the_cap() {
+        use std::io::Write;
+        let gzip = |len: usize| {
+            let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            out.write_all(&vec![b' '; len]).unwrap();
+            ("gzip", out.finish().unwrap())
+        };
+        // One frame of RLE blocks, each repeating a space up to 128 KiB.
+        let zstd = |len: usize| {
+            let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+            out.extend((len as u32).to_le_bytes());
+            let mut left = len;
+            while left > 0 {
+                let block = left.min(128 * 1024);
+                left -= block;
+                let header = (block as u32) << 3 | 1 << 1 | u32::from(left == 0);
+                out.extend(&header.to_le_bytes()[..3]);
+                out.push(b' ');
+            }
+            ("zstd", out)
+        };
+        let decoded = |(coding, body): (&'static str, Vec<u8>), limit: usize| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+            decode_request_body(&headers, &Bytes::from(body), limit)
+                .expect("a coded body")
+                .map(|content| content.len())
+        };
+        for encode in [&gzip as &dyn Fn(usize) -> _, &zstd] {
+            for (limit, cap) in [(0, 50 << 20), (200 << 20, 50 << 20), (1 << 20, 1 << 20)] {
+                assert_eq!(decoded(encode(cap), limit), Ok(cap));
+                assert_eq!(decoded(encode(cap + 1), limit), Err(()));
+            }
+        }
+    }
+
+    /// A skippable frame between frames of content is passed over, and one
+    /// cut short leaves the body unreadable.
+    #[test]
+    fn a_zstd_request_body_may_hold_skippable_frames() {
+        let frame = [
+            &[0x28, 0xB5, 0x2F, 0xFD, 0x20, 2][..],
+            &((2u32 << 3 | 1).to_le_bytes()[..3]),
+            b"hi",
+        ]
+        .concat();
+        let skipped = [0x5E, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
+        let read = |body: Vec<u8>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+            decode_request_body(&headers, &Bytes::from(body), 0).expect("a coded body")
+        };
+        let body = [&skipped[..], &frame, &skipped, &frame].concat();
+        assert_eq!(read(body).as_deref(), Ok(&b"hihi"[..]));
+        assert_eq!(read([&frame[..], &skipped[..9]].concat()), Err(()));
+    }
+
+    /// An answer sent as an event stream, or behind a byte-order mark, under
+    /// another content type is not read as ordinary text.
+    #[test]
+    fn a_mislabelled_answer_cannot_be_read() {
+        let chat = PassthroughProtocol::OpenaiChat;
+        for body in [
+            &b": PROCESSING\n\ndata: {}\n\n"[..],
+            b"id: 1\r\ndata: {}\r\n\r\n",
+            b"\xEF\xBB\xBFdata: {}\n\n",
+            b"\xEF\xBB\xBF{\"choices\":[]}",
+        ] {
+            assert!(resolve_buffered_response_protocol(chat, body).is_err());
+        }
+        for body in [
+            &b"id: 7, name: x"[..],
+            b"\xEF\xBB\xBFplain transcript",
+            b"[1]",
+        ] {
+            let read = resolve_buffered_response_protocol(chat, body);
+            assert_eq!(read.ok(), Some(PassthroughProtocol::Raw));
+        }
+    }
+
+    /// A Chat choice ends on a finish reason that comes with nothing more.
+    #[test]
+    fn a_finish_reason_beside_text_does_not_end_a_choice() {
+        let closed = |choice: &str| {
+            let frame = format!(r#"{{"choices":[{{"index":0,{choice}}}]}}"#);
+            closed_chat_prefixes(frame.as_bytes()).unwrap()
+        };
+        for choice in [
+            r#""delta":{"content":"x"},"finish_reason":"stop""#,
+            r#""delta":{"tool_calls":[{"index":0}]},"finish_reason":"stop""#,
+            r#""delta":{},"finish_reason":"null""#,
+            r#""delta":{},"finish_reason":null"#,
+        ] {
+            assert!(closed(choice).is_empty(), "{choice}");
+        }
+        for choice in [
+            r#""delta":{},"finish_reason":"stop""#,
+            r#""delta":{"role":"assistant","content":""},"finish_reason":"length""#,
+        ] {
+            assert_eq!(closed(choice), ["chat:0:"], "{choice}");
+        }
+    }
+
+    /// A finish reason on every chunk says nothing about the answer's end.
+    #[test]
+    fn an_answer_that_goes_on_after_its_finish_reason_is_not_complete() {
+        let mut record = StreamRecord::new(Metering::Chat, "m", &Bytes::from("{}")).unwrap();
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]
+        });
+        record.observe(&chunk);
+        assert!(record.complete());
+        record.observe(&chunk);
+        assert!(!record.complete());
+    }
+
+    /// A choice that goes on after an empty chunk with a finish reason keeps
+    /// the text a word may be split across.
+    #[test]
+    fn a_choice_that_goes_on_is_open_again() {
+        let mut state = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (content, closed) in [("FORB", 0), ("", 1), ("IDDEN", 0)] {
+            let frame = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":\"stop\"}}]}}\n\n"
+            );
+            let text = stream_guardrail_text(
+                PassthroughProtocol::OpenaiChat,
+                frame.as_bytes(),
+                String::new(),
+            );
+            append_stream_guardrail_text(
+                &mut state.0,
+                &mut state.1,
+                &mut state.2,
+                &mut state.3,
+                &text,
+            );
+            assert_eq!(state.3.len(), closed, "{content}");
+        }
+    }
+
+    /// Every prompt of a completions request is owed its own answers.
+    #[test]
+    fn a_completions_stream_is_complete_once_every_prompt_is_answered() {
+        let complete = |request: &str, answered: &[u32]| {
+            let request = Bytes::from(request.to_owned());
+            let mut record = StreamRecord::new(Metering::Completions, "m", &request).unwrap();
+            for index in answered {
+                record.observe(&serde_json::json!({
+                    "choices": [{"index": index, "text": "x", "finish_reason": "stop"}]
+                }));
+            }
+            record.complete()
+        };
+        assert!(!complete(r#"{"prompt":["a","b"]}"#, &[0]));
+        assert!(complete(r#"{"prompt":["a","b"]}"#, &[0, 1]));
+        assert!(!complete(r#"{"prompt":[[1],[2]],"n":2}"#, &[0, 1, 2]));
+        for one in [
+            r#"{"prompt":"a"}"#,
+            r#"{"prompt":[1,2]}"#,
+            r#"{"prompt":["a"]}"#,
+        ] {
+            assert!(complete(one, &[0]), "{one}");
+        }
+    }
 
     /// Buffered usage for a request identified from its body alone.
     fn usage_for(
@@ -8993,6 +9565,10 @@ mod tests {
     }
 
     // ---- pure helpers ----
+
+    /// A small splitter cap, and a text well past any single frame's norm.
+    const TEST_FRAME_BYTES: usize = 1024 * 1024;
+    const LARGE_TEXT_BYTES: usize = 512 * 1024;
 
     #[test]
     fn path_prefix_matches_on_segment_boundary_only() {
@@ -9356,8 +9932,88 @@ mod tests {
     }
 
     #[test]
+    fn a_route_naming_the_host_wins_over_a_wildcard() {
+        let snap = AisixSnapshot::new();
+        for (id, name, hosts, prefix) in [
+            ("a", "wild", "*.example.com", None),
+            ("b", "named", "API.example.com", None),
+            ("c", "wild-mcp", "*.example.com", Some("/mcp")),
+        ] {
+            snap.passthrough_routes.insert(route_entry(
+                id,
+                serde_json::json!({"name": name, "hosts": [hosts], "path_prefix": prefix,
+                    "target_url": "http://a", "provider_key_id": "pk"}),
+            ));
+        }
+        for (host, path, served) in [
+            ("api.example.com", "/v1/x", "named"),
+            ("web.example.com", "/v1/x", "wild"),
+            ("api.example.com", "/mcp/x", "wild-mcp"),
+        ] {
+            let matched = match_route(&snap, Some(host), path).unwrap();
+            assert_eq!(matched.entry.value.name, served, "{host}{path}");
+        }
+    }
+
+    #[test]
+    fn a_slash_at_the_end_of_a_path_prefix_is_not_part_of_it() {
+        let snap = AisixSnapshot::new();
+        for (id, name, hosts, prefix) in [
+            ("a", "short", None, "/p"),
+            ("b", "slashed", None, "/p/openai/"),
+            ("c", "whole-host", Some(["h.example"]), "/"),
+        ] {
+            snap.passthrough_routes.insert(route_entry(
+                id,
+                serde_json::json!({"name": name, "hosts": hosts, "path_prefix": prefix,
+                    "target_url": "http://a/v1", "provider_key_id": "pk"}),
+            ));
+        }
+        for (host, path, served, remainder) in [
+            (None, "/p/openai/files", "slashed", "/files"),
+            (None, "/p/openai/v1/files", "slashed", "/v1/files"),
+            (None, "/p/openai", "slashed", ""),
+            (None, "/p/openaix", "short", "/openaix"),
+            (Some("h.example"), "/v1/files", "whole-host", "/v1/files"),
+        ] {
+            let matched = match_route(&snap, host, path).unwrap();
+            assert_eq!(matched.entry.value.name, served, "{path}");
+            assert_eq!(matched.remainder, remainder, "{path}");
+        }
+        assert!(match_route(&snap, None, "/elsewhere").is_none());
+    }
+
+    /// Several upstreams name the tool in every argument delta: the name is
+    /// scanned once, however many frames repeat it.
+    #[test]
+    fn a_tool_name_repeated_in_every_delta_is_kept_once() {
+        let mut kept = Vec::new();
+        for i in 0..50 {
+            let frame = format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "function": {"name": "lookup", "arguments": i.to_string()}}
+                ]}}]})
+            );
+            let text = stream_guardrail_text(
+                PassthroughProtocol::OpenaiChat,
+                frame.as_bytes(),
+                String::new(),
+            );
+            append_stream_guardrail_text(
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut kept,
+                &mut Vec::new(),
+                &text,
+            );
+        }
+        assert_eq!(kept, ["lookup"]);
+    }
+
+    #[test]
     fn sse_splitter_emits_complete_frames_and_keeps_partials() {
-        let mut s = SseFrameSplitter::with_max_frame_bytes(MAX_HELD_STREAM_BYTES);
+        let mut s = SseFrameSplitter::with_max_frame_bytes(TEST_FRAME_BYTES);
         let frames = s.push(b"data: a\n\ndata: b\n\ndata: par");
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].bytes, b"data: a\n\n");
@@ -9368,7 +10024,7 @@ mod tests {
         assert!(!frames[0].overflowed);
         assert!(s.take_rest().is_empty());
         // CRLF boundaries too.
-        let mut s = SseFrameSplitter::with_max_frame_bytes(MAX_HELD_STREAM_BYTES);
+        let mut s = SseFrameSplitter::with_max_frame_bytes(TEST_FRAME_BYTES);
         let frames = s.push(b"data: x\r\n\r\nrest");
         assert_eq!(frames.len(), 1);
         assert_eq!(s.take_rest(), b"rest");
@@ -9377,7 +10033,7 @@ mod tests {
     #[test]
     fn sse_splitter_and_usage_label_read_cr_framing() {
         let frame = b"event: token_usage\rdata: {\"prompt_tokens\":3,\"completion_tokens\":4}\r\r";
-        let mut s = SseFrameSplitter::with_max_frame_bytes(MAX_HELD_STREAM_BYTES);
+        let mut s = SseFrameSplitter::with_max_frame_bytes(TEST_FRAME_BYTES);
         let frames = s.push(&[&frame[..], b"data: next"].concat());
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].bytes, frame);
@@ -9390,32 +10046,36 @@ mod tests {
 
     #[test]
     fn frame_in_band_error_reads_the_protocol_s_own_failure_events() {
+        let in_band = |protocol, frame: &[u8]| {
+            let event = frame_event(PassthroughProtocol::OpenaiChat, Metering::Chat, frame);
+            frame_in_band_error(protocol, &event.unwrap())
+        };
         let anthropic = b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n";
-        let err = frame_in_band_error(PassthroughProtocol::OpenaiChat, anthropic).unwrap();
+        let err = in_band(PassthroughProtocol::OpenaiChat, anthropic).unwrap();
         // Anthropic documents 529 for overloaded; not a 4xx, so it maps to 502.
         assert_eq!(err.http_status(), 502);
         let openai =
             br#"data: {"error":{"message":"slow down","type":"rate_limit_error","code":429}}
 
 "#;
-        let err = frame_in_band_error(PassthroughProtocol::OpenaiCompletions, openai).unwrap();
+        let err = in_band(PassthroughProtocol::OpenaiCompletions, openai).unwrap();
         assert_eq!(err.http_status(), 429);
         let responses = br#"data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"x"}}}
 
 "#;
-        assert!(frame_in_band_error(PassthroughProtocol::OpenaiResponses, responses).is_some());
+        assert!(in_band(PassthroughProtocol::OpenaiResponses, responses).is_some());
         let nested = br#"event: error
 data: {"type":"error","error":{"type":"server_error","code":null,"message":"nested boom","param":null}}
 
 "#;
-        let err = frame_in_band_error(PassthroughProtocol::OpenaiResponses, nested).unwrap();
+        let err = in_band(PassthroughProtocol::OpenaiResponses, nested).unwrap();
         assert!(err.to_string().contains("nested boom"), "{err}");
         // An opaque stream is never read for one, and ordinary frames are not one.
-        assert!(frame_in_band_error(PassthroughProtocol::Raw, openai).is_none());
+        assert!(in_band(PassthroughProtocol::Raw, openai).is_none());
         let delta = br#"data: {"choices":[{"delta":{"content":"hel"}}]}
 
 "#;
-        assert!(frame_in_band_error(PassthroughProtocol::OpenaiChat, delta).is_none());
+        assert!(in_band(PassthroughProtocol::OpenaiChat, delta).is_none());
     }
 
     /// A passthrough route records the served tier under the metered
@@ -9481,12 +10141,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
 
         let frame_tier = |p: PassthroughProtocol, m: Metering, payload: serde_json::Value| {
             let mut record = StreamRecord::new(m, "", &Bytes::new());
-            read_frame(
-                p,
-                m,
-                format!("data: {payload}\n\n").as_bytes(),
-                record.as_mut(),
-            );
+            let frame = format!("data: {payload}\n\n");
+            read_frame(p, m, frame.as_bytes(), Some(&payload), record.as_mut());
             record.unwrap().reader.settle(true, false).service_tier
         };
         let chat = PassthroughProtocol::OpenaiChat;
@@ -9777,7 +10433,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             Some(usage_dims(26, 4)),
         );
         // …and the frame splitter agrees about where such a frame ends.
-        let mut splitter = SseFrameSplitter::with_max_frame_bytes(MAX_HELD_STREAM_BYTES);
+        let mut splitter = SseFrameSplitter::with_max_frame_bytes(TEST_FRAME_BYTES);
         let frames = splitter.push(crlf);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].bytes, crlf);
@@ -10068,10 +10724,6 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
     fn buffered_typed_output_without_one_response_envelope_is_unevaluable() {
         for (request_protocol, body) in [
             (
-                PassthroughProtocol::OpenaiChat,
-                br#"{"result":{"text":"BLOCKME"}}"#.as_slice(),
-            ),
-            (
                 PassthroughProtocol::OpenaiCompletions,
                 br#"{"object":"chat.completion","result":{"text":"BLOCKME"}}"#.as_slice(),
             ),
@@ -10101,17 +10753,31 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             assert!(error.is_unevaluable(), "{error}");
         }
 
-        let raw = try_buffered_response_guardrail_text(
-            PassthroughProtocol::Raw,
-            br#"{"result":{"text":"BLOCKME"}}"#,
-        )
-        .expect("Raw requests retain their broad decoded-string scan");
-        assert!(raw.contains("BLOCKME"), "{raw:?}");
+        // An answer that is no generation envelope at all is read as any
+        // other body, whatever the request looked like.
+        for request_protocol in [PassthroughProtocol::Raw, PassthroughProtocol::OpenaiChat] {
+            for body in [
+                br#"{"result":{"text":"BLOCKME"}}"#.as_slice(),
+                br#"[{"text":"BLOCKME"}]"#,
+                b"BLOCKME, as plain text",
+            ] {
+                let text = try_buffered_response_guardrail_text(request_protocol, body)
+                    .expect("an ordinary body is read by its decoded strings");
+                assert!(text.contains("BLOCKME"), "{text:?}");
+            }
+        }
+        for unreadable in [
+            br#"{"result":"BLOCKME""#.as_slice(),
+            b"data: {\"choices\":[]}\n\n",
+        ] {
+            try_buffered_response_guardrail_text(PassthroughProtocol::OpenaiChat, unreadable)
+                .expect_err("a cut-off object or an unlabelled event stream stays unevaluable");
+        }
     }
 
     #[test]
     fn buffered_response_envelope_ignores_opaque_sibling_size() {
-        let opaque = "x".repeat(MAX_RAW_SELECTOR_BYTES + 1);
+        let opaque = "x".repeat(LARGE_TEXT_BYTES);
         let body = format!(r#"{{"choices":[{{"text":"BLOCKME","opaque":"{opaque}"}}]}}"#);
         let text =
             try_buffered_response_guardrail_text(PassthroughProtocol::OpenaiChat, body.as_bytes())
@@ -10241,7 +10907,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 {"type": "mcp_approval_response", "approval_request_id": "mcpr_APPROVALID",
                  "approve": true, "reason": "APPROVEREASON"},
                 {"type": "reasoning", "id": "rs_REASONID", "encrypted_content": "CIPHERTEXT",
-                 "summary": [{"type": "summary_text", "text": "REASONSUMMARY"}]}
+                 "summary": [{"type": "summary_text", "text": "REASONSUMMARY"}]},
+                {"type": "compaction", "encrypted_content": "CIPHERTEXT"}
             ]
         })
         .to_string();
@@ -10268,6 +10935,34 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             "CUSTOMINPUT",
         ] {
             assert!(scanned.contains(text), "{text} missing from {scanned:?}");
+        }
+    }
+
+    /// The ciphertext a Chat upstream returns beside its reasoning and tool
+    /// calls is not scan text when the turn is replayed; what sits beside it is.
+    #[test]
+    fn replayed_chat_ciphertext_is_not_scan_text() {
+        let body = serde_json::json!({"messages": [{
+            "role": "assistant",
+            "reasoning_details": [
+                {"type": "reasoning.text", "text": "SAIDTEXT", "signature": "CIPHERTEXT"},
+                {"type": "reasoning.encrypted", "data": "CIPHERTEXT"},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "SAIDBLOCK", "signature": "CIPHERTEXT"}],
+            "tool_calls": [{
+                "id": "c", "type": "function",
+                "function": {
+                    "name": "f", "arguments": "{\"thought_signature\":\"SAIDARGUMENT\"}",
+                    "provider_specific_fields": {"thought_signature": "CIPHERTEXT"},
+                },
+                "extra_content": {"google": {"thought_signature": "CIPHERTEXT", "note": "SAIDNOTE"}},
+            }],
+        }]});
+        let scanned =
+            request_guardrail_text(PassthroughProtocol::OpenaiChat, body.to_string().as_bytes());
+        assert!(!scanned.contains("CIPHERTEXT"), "{scanned}");
+        for said in ["SAIDTEXT", "SAIDBLOCK", "SAIDARGUMENT", "SAIDNOTE"] {
+            assert!(scanned.contains(said), "{said} missing from {scanned}");
         }
     }
 
@@ -10365,7 +11060,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             ),
             (
                 PassthroughProtocol::OpenaiResponses,
-                br#"{"input":["junk",{"type":"message","content":[{"type":"input_image","image_url":"\u0042LOCKME"},{"type":"input_text","text":"clean"}]}]}"#.as_slice(),
+                br#"{"input":[true,{"type":"message","content":[{"type":"input_image","image_url":"\u0042LOCKME"},{"type":"input_text","text":"clean"}]}]}"#.as_slice(),
             ),
             (
                 PassthroughProtocol::OpenaiResponses,
@@ -10409,7 +11104,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             assert!(scanned.contains(text), "{text} missing from {scanned:?}");
         }
         assert_eq!(
-            response_capture_text(PassthroughProtocol::Raw, response),
+            response_capture_text(PassthroughProtocol::Raw, response, usize::MAX),
             r#"{"state":"\u0042LOCKME","state":"clean"}"#
         );
 
@@ -10582,24 +11277,13 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 "a malformed completions response must not fall back to opaque source text"
             );
         }
-
-        let oversized = format!(
-            r#"{{"choices":[{{"text":"{}"}}],"opaque":"BLOCKME"}}"#,
-            "x".repeat(MAX_RAW_SELECTOR_BYTES + 1),
-        );
-        assert!(try_response_guardrail_text(
-            PassthroughProtocol::OpenaiCompletions,
-            oversized.as_bytes()
-        )
-        .expect_err("an oversized selected completions value must fail closed")
-        .is_unevaluable());
     }
 
     #[test]
     fn streamed_completions_select_only_choice_text_and_reject_bad_carriers() {
         let frame = format!(
             "data: {{\"choices\":[{{\"index\":0,\"text\":\"clean\",\"opaque\":\"{}\"}}],\"opaque\":\"{}\"}}\n\n",
-            "BLOCKME".repeat(MAX_RAW_SELECTOR_BYTES / "BLOCKME".len() + 1),
+            "BLOCKME".repeat(LARGE_TEXT_BYTES / "BLOCKME".len()),
             "BLOCKME",
         );
         let typed = frame_parts(
@@ -10639,33 +11323,12 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 SourceContinuations::Unevaluable
             ));
         }
-
-        let oversized = format!(
-            r#"{{"choices":[{{"index":0,"text":"{}"}}]}}"#,
-            "x".repeat(MAX_RAW_SELECTOR_BYTES + 1),
-        );
-        assert!(matches!(
-            stream_source_continuations(
-                PassthroughProtocol::OpenaiCompletions,
-                oversized.as_bytes()
-            ),
-            SourceContinuations::Unevaluable
-        ));
     }
 
     #[test]
-    fn malformed_or_capped_stream_supplemental_is_marked_separately() {
-        let supplemental_failure = |name_fields: String| {
-            format!(
-                "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"input\":\"clean\",{name_fields}}}}}\n\n"
-            )
-        };
-        let malformed = supplemental_failure("\"name\":1".to_owned());
-        let capped = supplemental_failure(format!(
-            "{}\"name\":\"last\"",
-            "\"name\":\"n\",".repeat(MAX_RAW_SELECTOR_ITEMS),
-        ));
-        for frame in [&malformed, &capped] {
+    fn malformed_stream_supplemental_is_marked_separately() {
+        let frame = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"input\":\"clean\",\"name\":1}}\n\n";
+        {
             let typed = frame_parts(
                 PassthroughProtocol::OpenaiChat,
                 Metering::Chat,
@@ -11102,7 +11765,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             stream_source_continuations(PassthroughProtocol::OpenaiResponses, over_cap),
             SourceContinuations::Unevaluable
         ));
-        let missing_id = br#"{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"FOR"}"#;
+        let missing_id =
+            br#"{"type":"response.output_text.delta","content_index":0,"delta":"FOR"}"#;
         assert!(matches!(
             stream_source_continuations(PassthroughProtocol::OpenaiResponses, missing_id),
             SourceContinuations::Unevaluable
@@ -11121,28 +11785,6 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             ),
             SourceContinuations::Unevaluable
         ));
-        let oversized_id = "x".repeat(MAX_STREAM_GUARDRAIL_SOURCE_ID_BYTES + 1);
-        let oversized_delta = format!(
-            "{{\"type\":\"response.output_text.delta\",\"item_id\":\"{oversized_id}\",\"output_index\":0,\"content_index\":0,\"delta\":\"safe\"}}"
-        );
-        assert!(matches!(
-            stream_source_continuations(
-                PassthroughProtocol::OpenaiResponses,
-                oversized_delta.as_bytes()
-            ),
-            SourceContinuations::Unevaluable
-        ));
-        let oversized_done = format!(
-            "data: {{\"type\":\"response.output_item.done\",\"item\":{{\"id\":\"{oversized_id}\"}}}}\n\n"
-        );
-        assert!(
-            stream_guardrail_text(
-                PassthroughProtocol::OpenaiResponses,
-                oversized_done.as_bytes(),
-                String::new(),
-            )
-            .unevaluable
-        );
         assert!(matches!(
             stream_source_continuations(PassthroughProtocol::Raw, br#"{"state":"FOR"}"#),
             SourceContinuations::Unevaluable
@@ -11150,149 +11792,6 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         assert!(matches!(
             stream_source_continuations(PassthroughProtocol::Raw, br#""FOR""#),
             SourceContinuations::Ready(_)
-        ));
-
-        let continuations = (0..MAX_STREAM_GUARDRAIL_CHANNELS)
-            .map(|index| StreamContinuation {
-                key: format!("responses:\"{index}\":text:first"),
-                family: format!("responses:\"{index}\""),
-                identity: "text".to_owned(),
-                identity_is_ambiguous: false,
-                text: "safe".to_owned(),
-            })
-            .collect::<Vec<_>>();
-        let incoming = StreamGuardrailText {
-            continuations: vec![StreamContinuation {
-                key: "responses:\"next\":text:first".to_owned(),
-                family: "responses:\"next\"".to_owned(),
-                identity: "text".to_owned(),
-                identity_is_ambiguous: false,
-                text: "safe".to_owned(),
-            }],
-            supplemental: Vec::new(),
-            unevaluable: false,
-            supplemental_unevaluable: false,
-            closed_prefixes: Vec::new(),
-        };
-        assert!(stream_continuation_would_exceed_cap(
-            &continuations,
-            &[],
-            &[],
-            &incoming,
-        ));
-
-        let incoming_supplemental = StreamGuardrailText {
-            continuations: vec![StreamContinuation {
-                key: "chat:0:content:first".to_owned(),
-                family: "chat:0".to_owned(),
-                identity: "content".to_owned(),
-                identity_is_ambiguous: false,
-                text: "safe".to_owned(),
-            }],
-            supplemental: (0..MAX_STREAM_GUARDRAIL_CHANNELS)
-                .map(|index| format!("metadata-{index}"))
-                .collect(),
-            unevaluable: false,
-            supplemental_unevaluable: false,
-            closed_prefixes: Vec::new(),
-        };
-        assert!(stream_continuation_would_exceed_cap(
-            &[],
-            &[],
-            &[],
-            &incoming_supplemental,
-        ));
-    }
-
-    #[test]
-    fn stream_guardrail_epoch_queue_is_bounded() {
-        let mut candidate_epochs = Vec::new();
-        let mut queued_candidates = 0;
-        for index in 0..MAX_STREAM_GUARDRAIL_CHANNELS {
-            assert!(try_queue_stream_guardrail_epoch(
-                &mut candidate_epochs,
-                &mut queued_candidates,
-                vec![format!("candidate-{index}")],
-            ));
-        }
-        assert!(!try_queue_stream_guardrail_epoch(
-            &mut candidate_epochs,
-            &mut queued_candidates,
-            vec!["one-too-many".to_owned()],
-        ));
-
-        let mut empty_epochs = Vec::new();
-        let mut queued_candidates = 0;
-        for _ in 0..MAX_STREAM_GUARDRAIL_EPOCHS {
-            assert!(try_queue_stream_guardrail_epoch(
-                &mut empty_epochs,
-                &mut queued_candidates,
-                Vec::new(),
-            ));
-        }
-        assert!(!try_queue_stream_guardrail_epoch(
-            &mut empty_epochs,
-            &mut queued_candidates,
-            Vec::new(),
-        ));
-    }
-
-    #[test]
-    fn closed_response_items_still_count_until_a_successful_window_scan() {
-        let mut continuations = Vec::new();
-        let mut tails = Vec::new();
-        let mut supplemental = Vec::new();
-        let mut closed_prefixes = Vec::new();
-        for index in 0..(MAX_STREAM_GUARDRAIL_CHANNELS / 2) {
-            let delta = format!(
-                "data: {{\"type\":\"response.output_text.delta\",\"item_id\":\"{index}\",\"output_index\":0,\"content_index\":0,\"delta\":\"safe\"}}\n\n"
-            );
-            let delta = stream_guardrail_text(
-                PassthroughProtocol::OpenaiResponses,
-                delta.as_bytes(),
-                frame_parts(
-                    PassthroughProtocol::OpenaiResponses,
-                    Metering::Responses,
-                    delta.as_bytes(),
-                )
-                .0
-                .scan,
-            );
-            append_stream_guardrail_text(
-                &mut continuations,
-                &mut tails,
-                &mut supplemental,
-                &mut closed_prefixes,
-                &delta,
-            );
-            let done = format!(
-                "data: {{\"type\":\"response.output_item.done\",\"item\":{{\"id\":\"{index}\"}}}}\n\n"
-            );
-            let done = stream_guardrail_text(
-                PassthroughProtocol::OpenaiResponses,
-                done.as_bytes(),
-                String::new(),
-            );
-            append_stream_guardrail_text(
-                &mut continuations,
-                &mut tails,
-                &mut supplemental,
-                &mut closed_prefixes,
-                &done,
-            );
-        }
-        assert_eq!(continuations.len(), MAX_STREAM_GUARDRAIL_CHANNELS);
-        assert_eq!(closed_prefixes.len(), MAX_STREAM_GUARDRAIL_CHANNELS / 2);
-        let next = stream_guardrail_text(
-            PassthroughProtocol::OpenaiResponses,
-            b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"next\",\"output_index\":0,\"content_index\":0,\"delta\":\"safe\"}\n\n",
-            "safe".to_owned(),
-        );
-        assert!(stream_continuation_would_exceed_cap(
-            &continuations,
-            &supplemental,
-            &closed_prefixes,
-            &next,
         ));
     }
 
@@ -11314,6 +11813,21 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"TOOL_ARGS\"}}],\"content\":\"CHAT_TEXT\"}}]}\n\n".as_slice(),
                 "TOOL_ARGS",
             ),
+            (
+                PassthroughProtocol::OpenaiChat,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"NO_ID\"}]}}]}\n\n".as_slice(),
+                "NO_ID",
+            ),
+            (
+                PassthroughProtocol::OpenaiChat,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"arguments\":\"ID_ARGS\",\"name\":\"f\"}}]}}]}\n\n".as_slice(),
+                "ID_ARGS",
+            ),
+            (
+                PassthroughProtocol::OpenaiChat,
+                b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":null,\"content\":null,\"reasoning_content\":null,\"tool_calls\":[{\"id\":null,\"index\":0,\"type\":null,\"function\":{\"name\":null,\"arguments\":\"NULL_ARGS\"},\"custom\":null}]}}]}\n\n".as_slice(),
+                "NULL_ARGS",
+            ),
         ];
         for (protocol, frame, expected) in cases {
             let typed = frame_parts(protocol, metering_protocol(protocol, None, ""), frame)
@@ -11325,18 +11839,13 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             assert!(scan_candidates_contain(&scanned, expected), "{scanned:?}");
         }
 
-        let identityless_part = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"NO_ID\"}]}}]}\n\n";
-        let typed = frame_parts(
-            PassthroughProtocol::OpenaiChat,
-            Metering::Chat,
-            identityless_part,
-        )
-        .0
-        .scan;
-        assert!(
-            stream_guardrail_text(PassthroughProtocol::OpenaiChat, identityless_part, typed)
-                .unevaluable
-        );
+        // Neither an index nor an id: nothing says which call this continues.
+        let unkeyed =
+            br#"{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"X"}}]}}]}"#;
+        assert!(matches!(
+            stream_source_continuations(PassthroughProtocol::OpenaiChat, unkeyed),
+            SourceContinuations::Unevaluable
+        ));
     }
 
     #[test]
@@ -11397,7 +11906,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         );
         let second = stream_guardrail_text(
             PassthroughProtocol::OpenaiResponses,
-            b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"two\",\"output_index\":0,\"content_index\":0,\"delta\":\"BIDDEN\"}\n\n",
+            b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"two\",\"output_index\":1,\"content_index\":0,\"delta\":\"BIDDEN\"}\n\n",
             "BIDDEN".to_owned(),
         );
         let mut continuations = Vec::new();
@@ -11444,7 +11953,6 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         );
         assert!(stream_continuation_identity_conflicts(
             &scalar_continuations,
-            &scalar_closed_prefixes,
             &indexed_part,
         ));
     }
@@ -11518,7 +12026,6 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         let mut supplemental = Vec::new();
         let mut closed_prefixes = Vec::new();
         let mut sealed_epochs = Vec::new();
-        let mut queued_candidates = 0;
         append_stream_guardrail_text(
             &mut continuations,
             &mut tails,
@@ -11526,14 +12033,13 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             &mut closed_prefixes,
             &first,
         );
-        assert!(seal_stream_guardrail_epoch(
+        seal_stream_guardrail_epoch(
             &mut sealed_epochs,
-            &mut queued_candidates,
             &mut continuations,
             &mut tails,
             &mut supplemental,
             &mut closed_prefixes,
-        ));
+        );
         append_stream_guardrail_text(
             &mut continuations,
             &mut tails,
@@ -11567,7 +12073,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         );
         let done = stream_guardrail_text(PassthroughProtocol::OpenaiResponses, done, String::new());
         assert!(!done.unevaluable);
-        assert_eq!(done.closed_prefixes, vec!["responses:\"one\":".to_owned()]);
+        assert_eq!(done.closed_prefixes, vec!["responses:0:".to_owned()]);
 
         let mut continuations = Vec::new();
         let mut tails = Vec::new();
@@ -11591,7 +12097,12 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             &stream_guardrail_scan_text(&tails, &continuations, &supplemental),
             "FORBIDDEN",
         ));
-        retire_scanned_stream_continuations(&mut continuations, &mut tails, &mut closed_prefixes);
+        retire_scanned_stream_continuations(
+            &mut continuations,
+            &mut tails,
+            &mut closed_prefixes,
+            |_| false,
+        );
         assert!(continuations.is_empty());
         assert!(tails.is_empty());
         assert!(closed_prefixes.is_empty());
@@ -11632,15 +12143,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             .scan,
         );
         assert!(!standalone.unevaluable);
-        assert_eq!(
-            standalone.closed_prefixes,
-            vec!["responses:\"standalone\":".to_owned()]
-        );
-        assert!(!stream_continuation_identity_conflicts(
-            &[],
-            &[],
-            &standalone,
-        ));
+        assert_eq!(standalone.closed_prefixes, vec!["responses:0:".to_owned()]);
+        assert!(!stream_continuation_identity_conflicts(&[], &standalone));
         let mut standalone_continuations = Vec::new();
         let mut standalone_tails = Vec::new();
         let mut standalone_supplemental = Vec::new();
@@ -11664,6 +12168,7 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             &mut standalone_continuations,
             &mut standalone_tails,
             &mut standalone_closures,
+            |_| false,
         );
         assert!(standalone_continuations.is_empty());
         assert!(standalone_tails.is_empty());
@@ -12073,6 +12578,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         // Newly recognised among Raw bodies.
         let rerank = br#"{"model":"m","query":"q","documents":["a"]}"#;
         assert_eq!(shape(rerank), Some(RawUsageShape::Rerank));
+        let one = br#"{"model":"m","query":"q","documents":"a"}"#;
+        assert_eq!(shape(one), Some(RawUsageShape::Rerank));
         let nvidia = br#"{"model":"m","query":{"text":"q"},"passages":[{"text":"a"}]}"#;
         assert_eq!(shape(nvidia), Some(RawUsageShape::Rerank));
         let native = br#"{"model":"m","input":{"contents":[{"text":"hi"}]}}"#;
@@ -12117,6 +12624,10 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         let no_total =
             br#"{"usage":{"duration":0,"image_count":1,"image_tokens":128,"input_tokens":5}}"#;
         assert_eq!(usage(no_total), Some(usage_dims(133, 0)));
+        // No total on a generation answer: images are inside the input.
+        let generated =
+            br#"{"usage":{"input_tokens":1271,"image_tokens":1247,"output_tokens":55}}"#;
+        assert_eq!(usage(generated), Some(usage_dims(1271, 55)));
         let total_only = br#"{"output":{"results":[]},"usage":{"total_tokens":29}}"#;
         assert_eq!(usage(total_only), Some(totalled(29, 0, 29)));
         // The generic dimensions ride along.
@@ -12544,8 +13055,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
 
     #[test]
     fn sse_splitter_bounds_an_unterminated_frame() {
-        let mut s = SseFrameSplitter::with_max_frame_bytes(MAX_HELD_STREAM_BYTES);
-        // Feed > MAX_HELD_STREAM_BYTES without a frame terminator: the
+        let mut s = SseFrameSplitter::with_max_frame_bytes(TEST_FRAME_BYTES);
+        // Feed > TEST_FRAME_BYTES without a frame terminator: the
         // splitter must hand the oversized run on instead of buffering
         // without bound.
         let chunk = vec![b'x'; 256 * 1024];
@@ -12558,10 +13069,10 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 .sum::<usize>();
         }
         assert!(
-            emitted >= MAX_HELD_STREAM_BYTES,
+            emitted >= TEST_FRAME_BYTES,
             "oversized unterminated run must be flushed ({emitted} emitted)"
         );
-        assert!(s.take_rest().len() <= MAX_HELD_STREAM_BYTES);
+        assert!(s.take_rest().len() <= TEST_FRAME_BYTES);
     }
 
     #[test]
@@ -12699,16 +13210,17 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             PassthroughProtocol::OpenaiChat,
             PassthroughProtocol::OpenaiResponses,
         ] {
-            let captured = response_capture_text(protocol, body);
+            let captured = response_capture_text(protocol, body, usize::MAX);
             assert!(!captured.contains("QUJD"), "{captured}");
             assert!(captured.contains("a cat"), "{captured}");
         }
         let replay = br#"{"output":[{"type":"image_generation_call","result":"QUJD"}]}"#;
-        let captured = response_capture_text(PassthroughProtocol::OpenaiResponses, replay);
+        let captured =
+            response_capture_text(PassthroughProtocol::OpenaiResponses, replay, usize::MAX);
         assert!(!captured.contains("QUJD"), "{captured}");
         // A model's answer is text, whatever it looks like.
         let answer = br#"{"choices":[{"message":{"content":"{\"b64_json\":\"QUJD\"}"}}]}"#;
-        let captured = response_capture_text(PassthroughProtocol::OpenaiChat, answer);
+        let captured = response_capture_text(PassthroughProtocol::OpenaiChat, answer, usize::MAX);
         assert!(captured.contains("QUJD"), "{captured}");
         let frame = b"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"QUJD\"}\n\n";
         let captured = frame_capture_text(PassthroughProtocol::Raw, frame, "");
@@ -12974,113 +13486,63 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         );
     }
 
+    /// A coding agent's long conversation, or one long document, is read whole.
     #[test]
-    fn wide_typed_carriers_exceeding_selector_budgets_are_unevaluable() {
-        let assert_unevaluable = |body: &[u8]| {
-            assert_eq!(detect_protocol(body), PassthroughProtocol::OpenaiChat);
-            let error = try_request_guardrail_text(PassthroughProtocol::OpenaiChat, body)
-                .expect_err("a bounded typed selector must fail closed");
-            assert!(error.is_unevaluable(), "{error}");
-        };
-
-        let repeated_messages = format!(
-            "{{{}\"messages\":[]}}",
-            "\"messages\":[],".repeat(MAX_RAW_SELECTOR_ITEMS),
-        );
-        assert_unevaluable(repeated_messages.as_bytes());
-
+    fn large_and_wide_bodies_are_read_whole() {
+        let wide = |item: &str, last: &str| format!("{item},").repeat(5_000) + last;
         let message = r#"{"role":"user","content":"safe"}"#;
-        let wide_messages = format!(
-            r#"{{"messages":[{}]}}"#,
-            format!("{message},").repeat(MAX_RAW_SELECTOR_ITEMS) + message,
-        );
-        assert_unevaluable(wide_messages.as_bytes());
-
         let part = r#"{"type":"text","text":"safe"}"#;
-        let wide_content = format!(
-            r#"{{"messages":[{{"role":"user","content":[{}]}}]}}"#,
-            format!("{part},").repeat(MAX_RAW_SELECTOR_ITEMS) + part,
-        );
-        assert_unevaluable(wide_content.as_bytes());
-
-        let sibling = r#"{"type":"text","text":"safe"}"#;
-        let nested_work = format!(
-            r#"{{"messages":[{{"role":"user","content":[{{"type":"tool_result","content":"safe","content":"safe"}},{}]}}]}}"#,
-            format!("{sibling},").repeat(MAX_RAW_SELECTOR_ITEMS - 2) + sibling,
-        );
-        assert_unevaluable(nested_work.as_bytes());
-
-        let large_text = "x".repeat(MAX_RAW_SELECTOR_BYTES + 1);
-        let wide_bytes = format!(r#"{{"messages":[{{"role":"user","content":"{large_text}"}}]}}"#);
-        assert_unevaluable(wide_bytes.as_bytes());
-    }
-
-    #[test]
-    fn json_text_and_typed_output_selector_caps_are_unevaluable() {
-        let raw = format!(
-            r#"{{"state":"{}"}}"#,
-            "x".repeat(MAX_RAW_SELECTOR_BYTES + 1),
-        );
-        assert!(matches!(probe_json(raw.as_bytes()), JsonProbe::Raw));
-        let error = try_request_guardrail_text(PassthroughProtocol::Raw, raw.as_bytes())
-            .expect_err("JSON-like Raw text over the cap must not fall back to source bytes");
-        assert!(error.is_unevaluable(), "{error}");
-        let raw_stream = format!(r#""{}""#, "x".repeat(MAX_RAW_SELECTOR_BYTES + 1));
-        assert!(matches!(
-            stream_source_continuations(PassthroughProtocol::Raw, raw_stream.as_bytes()),
-            SourceContinuations::Unevaluable
-        ));
-
-        let assert_output_unevaluable = |protocol, body: &str| {
-            let error = try_response_guardrail_text(protocol, body.as_bytes())
-                .expect_err("a capped typed output selector must fail closed");
-            assert!(error.is_unevaluable(), "{protocol:?}: {error}");
-            assert!(
-                !response_guardrail_text(protocol, body.as_bytes()).contains("BLOCKME"),
-                "{protocol:?} output must not fall back to opaque source",
+        let long = "x".repeat(LARGE_TEXT_BYTES);
+        for messages in [
+            wide(message, r#"{"role":"user","content":"LAST"}"#),
+            format!(
+                r#"{{"role":"user","content":[{}]}}"#,
+                wide(part, r#"{"type":"text","text":"LAST"}"#)
+            ),
+            format!(
+                r#"{{"role":"user","content":[{{"type":"tool_result","content":[{}]}}]}}"#,
+                wide(part, r#"{"type":"text","text":"LAST"}"#)
+            ),
+            format!(r#"{{"role":"user","content":"{long}LAST"}}"#),
+        ] {
+            let body = format!(r#"{{"messages":[{messages}]}}"#);
+            assert_eq!(
+                detect_protocol(body.as_bytes()),
+                PassthroughProtocol::OpenaiChat
             );
-        };
+            let scanned = request_guardrail_text(PassthroughProtocol::OpenaiChat, body.as_bytes());
+            assert!(scanned.ends_with("LAST"));
+        }
 
-        let choice = r#"{"message":{"content":"safe"}}"#;
-        let wide_choices = format!(
-            r#"{{"choices":[{}]}}"#,
-            format!("{choice},").repeat(MAX_RAW_SELECTOR_ITEMS) + choice,
-        );
-        assert_output_unevaluable(PassthroughProtocol::OpenaiChat, &wide_choices);
-
-        let part = r#"{"type":"text","text":"safe"}"#;
-        let wide_content = format!(
-            r#"{{"choices":[{{"message":{{"content":[{}]}}}}]}}"#,
-            format!("{part},").repeat(MAX_RAW_SELECTOR_ITEMS) + part,
-        );
-        assert_output_unevaluable(PassthroughProtocol::OpenaiChat, &wide_content);
-
-        let item = r#"{"type":"message","content":"safe"}"#;
-        let wide_output = format!(
-            r#"{{"output":[{}]}}"#,
-            format!("{item},").repeat(MAX_RAW_SELECTOR_ITEMS) + item,
-        );
-        assert_output_unevaluable(PassthroughProtocol::OpenaiResponses, &wide_output);
-
-        let overflowing_type_part = format!(
-            r#"{{{}"text":"BLOCKME"}}"#,
-            r#""type":"text","#.repeat(MAX_RAW_SELECTOR_ITEMS + 1),
-        );
-        let chat =
-            format!(r#"{{"choices":[{{"message":{{"content":[{overflowing_type_part}]}}}}]}}"#);
-        assert_output_unevaluable(PassthroughProtocol::OpenaiChat, &chat);
-        let responses =
-            format!(r#"{{"output":[{{"type":"message","content":[{overflowing_type_part}]}}]}}"#);
-        assert_output_unevaluable(PassthroughProtocol::OpenaiResponses, &responses);
-
-        let request =
-            format!(r#"{{"input":[{{"type":"message","content":[{overflowing_type_part}]}}]}}"#);
-        let error =
-            try_request_guardrail_text(PassthroughProtocol::OpenaiResponses, request.as_bytes())
-                .expect_err(
-                    "a strict typed input part cannot treat a capped type selector as absent",
-                );
-        assert!(error.is_unevaluable(), "{error}");
+        for (protocol, body) in [
+            (
+                PassthroughProtocol::Raw,
+                format!(r#"{{"state":"{long}LAST"}}"#),
+            ),
+            (
+                PassthroughProtocol::OpenaiChat,
+                format!(
+                    r#"{{"choices":[{}]}}"#,
+                    wide(
+                        r#"{"message":{"content":"safe"}}"#,
+                        r#"{"message":{"content":"LAST"}}"#
+                    )
+                ),
+            ),
+            (
+                PassthroughProtocol::OpenaiResponses,
+                format!(
+                    r#"{{"output":[{}]}}"#,
+                    wide(
+                        r#"{"type":"message","content":"safe"}"#,
+                        r#"{"type":"message","content":"LAST"}"#
+                    )
+                ),
+            ),
+        ] {
+            let scanned = response_guardrail_text(protocol, body.as_bytes());
+            assert!(scanned.ends_with("LAST"), "{protocol:?}");
+        }
     }
 
     /// Buffered Anthropic and Responses replies are read slot by slot:
@@ -13340,7 +13802,13 @@ data: [DONE]\n\n";
                     Metering::Anthropic => PassthroughProtocol::AnthropicMessages,
                     _ => PassthroughProtocol::OpenaiChat,
                 };
-                read_frame(protocol, metering, frame.as_bytes(), record.as_mut());
+                read_frame(
+                    protocol,
+                    metering,
+                    frame.as_bytes(),
+                    Some(event),
+                    record.as_mut(),
+                );
             }
             let record = record.unwrap();
             assert!(record.estimable());

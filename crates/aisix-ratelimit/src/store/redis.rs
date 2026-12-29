@@ -244,7 +244,6 @@ fn spawn_release_worker_on(
                 // no log at all — nothing awaits them, so the counter
                 // is their only trace.
                 record_failure(&metrics, "release");
-                conn.note_error().await;
             }
             tokio::task::coop::consume_budget().await;
         }
@@ -1035,7 +1034,6 @@ impl RateStore for RedisStore {
             }
             Err(e) => {
                 self.note_failure("acquire", &e);
-                self.conn.note_error().await;
                 let acquired = self.local.acquire(key, limits, member).await;
                 if acquired.is_ok() && limits.concurrency.is_some() {
                     // A reply can be lost after Redis has already applied the
@@ -1101,7 +1099,6 @@ impl RateStore for RedisStore {
             }
             Err(e) => {
                 self.note_failure("commit", &e);
-                self.conn.note_error().await;
                 self.local.commit(key, tokens, member, window_type).await;
             }
         }
@@ -1148,7 +1145,6 @@ impl RateStore for RedisStore {
             Ok(_) => self.mark_ok(),
             Err(e) => {
                 self.note_failure("refund", &e);
-                self.conn.note_error().await;
                 if may_hold_remote_slot {
                     self.spawn_shared_release(key, member);
                 }
@@ -1204,7 +1200,6 @@ impl RateStore for RedisStore {
                     .await;
                 if res.is_err() {
                     record_failure(&metrics, "add_tokens");
-                    conn.note_error().await;
                 }
             });
         }
@@ -1285,7 +1280,6 @@ impl RateStore for RedisStore {
             Ok(_) => StreamLeaseRefresh::Unavailable,
             Err(e) => {
                 self.note_failure("refresh", &e);
-                self.conn.note_error().await;
                 StreamLeaseRefresh::Unavailable
             }
         }
@@ -1326,7 +1320,6 @@ impl RateStore for RedisStore {
             }
             Err(e) => {
                 self.note_failure("peek", &e);
-                self.conn.note_error().await;
                 self.local.peek(key, limits).await
             }
         }

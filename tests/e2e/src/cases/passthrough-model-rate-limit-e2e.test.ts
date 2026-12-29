@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -45,6 +46,7 @@ const CALLER_KEY_HASH = createHash("sha256")
   .digest("hex");
 
 const VIDEO_MODEL = "pt-rl-video-model";
+const GZIP_MODEL = "pt-rl-gzip-model";
 const SYNTH_PATH = "api/v1/services/aigc/video-generation/video-synthesis";
 
 describe("passthrough e2e: body-model rate limiting on the raw tunnel", () => {
@@ -94,13 +96,15 @@ describe("passthrough e2e: body-model rate limiting on the raw tunnel", () => {
       api_base: upstream.baseUrl,
       provider: "alibaba",
     });
-    await seed.createModel({
-      display_name: VIDEO_MODEL,
-      provider: "alibaba",
-      model_name: VIDEO_MODEL,
-      provider_key_id: pk.id,
-      rate_limit: { rpm: 1 },
-    });
+    for (const name of [VIDEO_MODEL, GZIP_MODEL]) {
+      await seed.createModel({
+        display_name: name,
+        provider: "alibaba",
+        model_name: name,
+        provider_key_id: pk.id,
+        rate_limit: { rpm: 1 },
+      });
+    }
     // The explicit route serving the old alibaba tunnel prefix: the body
     // model probe is scoped to the route's ProviderKey provider.
     await seed.createPassthroughRoute({
@@ -186,6 +190,24 @@ describe("passthrough e2e: body-model rate limiting on the raw tunnel", () => {
       expect(poll.status).toBe(200);
       await poll.text();
     }
+  });
+
+  test("a compressed body names its model like any other", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const call = async () => {
+      const res = await fetch(`${app!.proxyUrl}/passthrough/alibaba/${SYNTH_PATH}`, {
+        method: "POST",
+        headers: { ...headers, "content-encoding": "gzip" },
+        body: gzipSync(synthBody(GZIP_MODEL)),
+      });
+      await res.arrayBuffer();
+      return res.status;
+    };
+    await awaitWindowHeadroom();
+    expect([await call(), await call()]).toEqual([200, 429]);
   });
 
   test("unregistered body model: repeated calls keep flowing (no model-layer cap)", async (ctx) => {

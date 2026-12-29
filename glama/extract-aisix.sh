@@ -2,8 +2,8 @@
 # Fetch the aisix binary for the latest release out of the published GHCR
 # image layers. Runs inside Glama's build sandbox, which has no Docker.
 set -euo pipefail
-VERSION=$(git -C /app describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
-VERSION=${VERSION:-0.10.0}
+VERSION=$(git -C /app describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)
+VERSION=${VERSION:-latest}
 echo "extracting aisix ${VERSION} from ghcr.io/api7/aisix"
 TOKEN=$(curl -fsSL "https://ghcr.io/token?scope=repository:api7/aisix:pull&service=ghcr.io" | python -c 'import sys,json;print(json.load(sys.stdin)["token"])')
 ACCEPT="application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.v2+json"
