@@ -120,8 +120,11 @@ impl PromptShieldGuardrail {
 
     /// Check `text` against Prompt Shield, splitting it into ≤10 000-char
     /// chunks. Returns `Block` on the first chunk where
-    /// `attackDetected=true`; returns `Allow` when all chunks pass.
+    /// `attackDetected=true`; returns `Allow` when all chunks pass. Failing
+    /// open, the chunks after a failed one are still checked, unless it timed
+    /// out: a service that does not answer costs one timeout.
     async fn shield(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
+        let mut verdict = GuardrailVerdict::Allow;
         for chunk in chunk_text(text, MAX_PROMPT_CHARS) {
             if crate::chunk::is_blank(chunk) {
                 continue;
@@ -134,10 +137,20 @@ impl PromptShieldGuardrail {
                     ));
                 }
                 Ok(false) => {} // clean — continue to next chunk
-                Err(failure) => return self.handle_failure(failure, fail_open),
+                Err(failure) => {
+                    let timed_out = matches!(failure.failure, AcsFailure::Timeout);
+                    let failed = self.handle_failure(failure, fail_open);
+                    if failed.is_block() {
+                        return failed;
+                    }
+                    verdict = verdict.merged_with(failed);
+                    if timed_out {
+                        break;
+                    }
+                }
             }
         }
-        GuardrailVerdict::Allow
+        verdict
     }
 
     /// POST to the Prompt Shield endpoint. Returns `Ok(true)` if any
@@ -151,8 +164,7 @@ impl PromptShieldGuardrail {
         };
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(&url)
             // Auth header: <https://learn.microsoft.com/en-us/azure/ai-services/content-safety/reference>
             .header("Ocp-Apim-Subscription-Key", &self.api_key)
@@ -944,5 +956,37 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "azure content safety call failed", 200);
+    }
+
+    /// Failing open, one chunk the service could not judge does not let the
+    /// rest of the text through unread; one it did not answer in time does,
+    /// so a hung service costs one timeout.
+    #[tokio::test]
+    async fn a_chunk_after_a_failed_one_is_still_checked() {
+        for (failed, want_block) in [
+            (ResponseTemplate::new(503), true),
+            (
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
+                false,
+            ),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_string_contains("LATER"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "userPromptAnalysis": { "attackDetected": true } })),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(failed)
+                .mount(&server)
+                .await;
+            let mut g = build(&server.uri(), true);
+            g.timeout = Duration::from_millis(300);
+            let text = format!("{}LATER", "a".repeat(MAX_PROMPT_CHARS));
+            assert_eq!(g.check_input(&req(&text)).await.is_block(), want_block);
+        }
     }
 }

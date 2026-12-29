@@ -87,6 +87,15 @@ pub(crate) fn is_blank(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
 }
 
+/// The window a kind scans a streamed response in, `configured` chars, kept
+/// short of the `cap` of one call: a window is due once it is full, so it ends
+/// with the delta that filled it, and at the cap those few chars over it would
+/// cost a call of their own every time.
+pub(crate) fn stream_window(configured: usize, cap: usize) -> usize {
+    const DELTA_CHARS: usize = 128;
+    configured.min(cap - DELTA_CHARS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

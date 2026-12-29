@@ -239,7 +239,10 @@ impl PresidioGuardrail {
         body: &B,
     ) -> Result<T, CallFailure<PresidioFailure>> {
         let mut clock = CallClock::start(self.timeout);
-        let future = self.client.post(url).json(body).send();
+        let future = crate::request_client(&self.client)
+            .post(url)
+            .json(body)
+            .send();
         let resp = match clock.within(future).await {
             Err(_elapsed) => return Err(clock.fail(PresidioFailure::Timeout)),
             Ok(Err(e)) => return Err(clock.fail_with(PresidioFailure::IoError, &e)),

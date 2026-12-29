@@ -531,8 +531,7 @@ impl AliyunAiGuardrail {
         body.push_str(&percent_encode(&signature));
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(format!("{}/", self.endpoint))
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header("Accept", "application/json")
@@ -577,7 +576,7 @@ impl AliyunAiGuardrail {
             // is a symbolic error class from a closed vocabulary and
             // structurally cannot carry request content (#153).
             let mut resp = resp;
-            let Ok(response_body) = clock
+            let Ok((response_body, _)) = clock
                 .within(crate::read_body_capped(
                     &mut resp,
                     MAX_ERROR_BODY_PARSE_BYTES,
@@ -588,6 +587,11 @@ impl AliyunAiGuardrail {
                 return (Err(clock.fail(AliyunFailure::Timeout)), diag);
             };
             diag.code = extract_error_code(&response_body);
+            // The OpenAPI gateway in front of the service answers a rate over
+            // its limit with HTTP 400 and a `Throttling…` code.
+            if diag.code.starts_with("Throttling") {
+                return (Err(clock.fail(AliyunFailure::Throttled)), diag);
+            }
             tracing::error!(
                 guardrail_name = %self.row_name,
                 aliyun_request_id = %diag.request_id,
@@ -1317,7 +1321,10 @@ impl Guardrail for AliyunAiGuardrail {
             },
             // "window" (default) and any unexpected value → sliding window.
             _ => StreamOutputPolicy::Window {
-                size_chars: self.window_size as usize,
+                size_chars: crate::chunk::stream_window(
+                    self.window_size as usize,
+                    MAX_CONTENT_CHARS,
+                ),
                 overlap_chars: self.window_overlap_size as usize,
                 max_buffer_bytes: self.max_buffer_bytes as usize,
                 on_exceeded_fail_open: self.on_buffer_exceeded == "fail_open",
@@ -2868,7 +2875,7 @@ mod tests {
         assert_eq!(
             g.stream_output_policy(),
             StreamOutputPolicy::Window {
-                size_chars: 2_000,
+                size_chars: 1_872,
                 overlap_chars: 128,
                 max_buffer_bytes: 262_144,
                 on_exceeded_fail_open: false,
@@ -3226,5 +3233,37 @@ mod tests {
         assert!(masked[0].starts_with("[X]x"));
         assert_eq!(masked[1], texts[1]);
         assert_eq!(out.counts, [("1814".to_owned(), 1)].into());
+    }
+
+    /// A rate over the limit of the gateway in front of the service is HTTP
+    /// 400, which is not a misconfiguration.
+    #[tokio::test]
+    async fn a_throttled_call_answered_400_is_throttled() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({ "Code": "Throttling.User", "Message": "x", "RequestId": "r" }),
+            ))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), true);
+        assert_eq!(
+            g.check_input(&req("x")).await,
+            GuardrailVerdict::Bypass {
+                reason: "aliyun_throttled".into()
+            },
+        );
+    }
+
+    /// A window the length of one call ends with the delta that filled it, so
+    /// it would take two.
+    #[test]
+    fn a_stream_window_leaves_room_for_its_last_delta() {
+        let StreamOutputPolicy::Window { size_chars, .. } =
+            build("http://unused", true).stream_output_policy()
+        else {
+            panic!("the default is a window");
+        };
+        assert!(size_chars + 100 < MAX_CONTENT_CHARS, "{size_chars}");
     }
 }

@@ -90,13 +90,13 @@ pub(crate) fn truncate_error_body_for_log(body: &str) -> &str {
     feature = "presidio",
 ))]
 pub(crate) async fn read_error_body_capped(mut resp: reqwest::Response, row: &str) -> String {
-    truncate_error_body_for_log(&read_body_capped(&mut resp, MAX_ERROR_BODY_LOG_BYTES, row).await)
-        .to_owned()
+    let (body, _) = read_body_capped(&mut resp, MAX_ERROR_BODY_LOG_BYTES, row).await;
+    truncate_error_body_for_log(&body).to_owned()
 }
 
 /// Read at most `cap` bytes of a response body, chunk by chunk, giving up on
-/// the first read error. The error is logged rather than returned: callers
-/// carry on with the bytes read so far.
+/// the first read error, which it logs. Returns the bytes read so far, and
+/// whether no error cut them short.
 ///
 /// Split out from [`read_error_body_capped`] because a caller that PARSES the
 /// body needs a different budget from one that logs a snippet of it: a snippet
@@ -106,8 +106,9 @@ pub(crate) async fn read_body_capped(
     resp: &mut reqwest::Response,
     cap: usize,
     row: &str,
-) -> String {
+) -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
+    let mut complete = true;
     while buf.len() < cap {
         match resp.chunk().await {
             Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
@@ -121,11 +122,12 @@ pub(crate) async fn read_body_capped(
                     bytes_read = buf.len(),
                     "guardrail response body read failed",
                 );
+                complete = false;
                 break;
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    (String::from_utf8_lossy(&buf).into_owned(), complete)
 }
 
 /// The text a guardrail should scan for one message.
@@ -526,6 +528,13 @@ pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
         client.get("").build()?;
     }
     Ok(client)
+}
+
+/// The client to send one request on: on a gateway worker thread that
+/// worker's own, so the connection is read by the runtime that waits for the
+/// answer and not by one that may be busy; `shared` anywhere else.
+pub(crate) fn request_client(shared: &reqwest::Client) -> reqwest::Client {
+    aisix_gateway::upstream_tls::client_for_provider_key(shared, None)
 }
 
 #[cfg(test)]
@@ -1690,7 +1699,8 @@ mod tests {
         });
         let logged = crate::call_error::testing::capture_logs(|| async {
             let mut resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
-            assert_eq!(read_body_capped(&mut resp, 1024, "row-x").await, "partial");
+            let (body, complete) = read_body_capped(&mut resp, 1024, "row-x").await;
+            assert_eq!((body.as_str(), complete), ("partial", false));
         })
         .await;
         server.join().unwrap();

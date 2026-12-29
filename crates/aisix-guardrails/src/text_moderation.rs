@@ -131,8 +131,11 @@ impl TextModerationGuardrail {
 
     /// Scan `text` in ≤10 000-char chunks. Returns `Block` on the first
     /// chunk that crosses a category threshold or hits a blocklist;
-    /// `Allow` when every chunk is clean; the fail-open mapping on error.
+    /// `Allow` when every chunk is clean; the fail-open mapping on error,
+    /// with the chunks after a failed one still checked unless it timed out:
+    /// a service that does not answer costs one timeout.
     async fn scan(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
+        let mut verdict = GuardrailVerdict::Allow;
         for chunk in chunk_text(text, MAX_TEXT_CHARS) {
             if crate::chunk::is_blank(chunk) {
                 continue;
@@ -143,10 +146,20 @@ impl TextModerationGuardrail {
                         return GuardrailVerdict::block(reason);
                     }
                 }
-                Err(failure) => return self.handle_failure(failure, fail_open),
+                Err(failure) => {
+                    let timed_out = matches!(failure.failure, AcsFailure::Timeout);
+                    let failed = self.handle_failure(failure, fail_open);
+                    if failed.is_block() {
+                        return failed;
+                    }
+                    verdict = verdict.merged_with(failed);
+                    if timed_out {
+                        break;
+                    }
+                }
             }
         }
-        GuardrailVerdict::Allow
+        verdict
     }
 
     /// POST one chunk to `text:analyze` and return the parsed result.
@@ -161,8 +174,7 @@ impl TextModerationGuardrail {
         };
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(&url)
             .header("Ocp-Apim-Subscription-Key", &self.api_key)
             .json(&body)
@@ -390,7 +402,7 @@ impl Guardrail for TextModerationGuardrail {
             },
             // "window" (default) and any unexpected value → sliding window.
             _ => StreamOutputPolicy::Window {
-                size_chars: self.window_size as usize,
+                size_chars: crate::chunk::stream_window(self.window_size as usize, MAX_TEXT_CHARS),
                 overlap_chars: self.window_overlap_size as usize,
                 max_buffer_bytes: self.max_buffer_bytes as usize,
                 on_exceeded_fail_open: self.on_buffer_exceeded == "fail_open",
@@ -546,7 +558,7 @@ mod tests {
         assert_eq!(
             g.stream_output_policy(),
             StreamOutputPolicy::Window {
-                size_chars: 10_000,
+                size_chars: 9_872,
                 overlap_chars: 256,
                 max_buffer_bytes: 262_144,
                 on_exceeded_fail_open: false,
@@ -862,5 +874,37 @@ mod tests {
             "azure content safety text moderation call failed",
             200,
         );
+    }
+
+    /// Failing open, one chunk the service could not judge does not let the
+    /// rest of the text through unread; one it did not answer in time does,
+    /// so a hung service costs one timeout.
+    #[tokio::test]
+    async fn a_chunk_after_a_failed_one_is_still_checked() {
+        for (failed, want_block) in [
+            (ResponseTemplate::new(503), true),
+            (
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
+                false,
+            ),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_string_contains("LATER"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "categoriesAnalysis": [{ "category": "Hate", "severity": 6 }],
+                    "blocklistsMatch": []
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(failed)
+                .mount(&server)
+                .await;
+            let mut g = build(&server.uri(), true);
+            g.timeout = Duration::from_millis(300);
+            let text = format!("{}LATER", "a".repeat(MAX_TEXT_CHARS));
+            assert_eq!(g.check_input(&req(&text)).await.is_block(), want_block);
+        }
     }
 }

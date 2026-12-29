@@ -137,7 +137,10 @@ impl AliyunTextModerationGuardrail {
     ///
     /// Aliyun caps content per call, so text over the cap is split and
     /// EVERY chunk is submitted — the first one that reaches the risk
-    /// threshold blocks the request. It is deliberately not truncated:
+    /// threshold blocks the request, and so does the first that fails when
+    /// failing closed. Failing open, the chunks after a failed one are still
+    /// checked, unless it timed out: a service that does not answer costs one
+    /// timeout. It is deliberately not truncated:
     /// the text is assembled oldest-message-first, so clipping to the cap
     /// dropped the newest turn — the one actually being screened — and
     /// released it under a clean verdict (AISIX-Cloud#1381).
@@ -148,21 +151,25 @@ impl AliyunTextModerationGuardrail {
         session_id: Option<&str>,
         fail_open: bool,
     ) -> GuardrailVerdict {
+        let mut verdict = GuardrailVerdict::Allow;
         for content in chunk_text(text, MAX_CONTENT_CHARS) {
             if crate::chunk::is_blank(content) {
                 continue;
             }
-            match self
+            let chunk = self
                 .moderate_chunk(service, content, session_id, fail_open)
-                .await
-            {
-                GuardrailVerdict::Allow => continue,
-                // Block or Bypass: strictest-wins, and there is no point
-                // burning provider calls on the rest of the request.
-                verdict => return verdict,
+                .await;
+            if chunk.is_block() {
+                return chunk;
+            }
+            let timed_out = matches!(&chunk, GuardrailVerdict::Bypass { reason }
+                if reason == AliyunFailure::Timeout.bypass_tag());
+            verdict = verdict.merged_with(chunk);
+            if timed_out {
+                break;
             }
         }
-        GuardrailVerdict::Allow
+        verdict
     }
 
     /// One provider call over one already-bounded chunk.
@@ -286,8 +293,7 @@ impl AliyunTextModerationGuardrail {
         body.push_str(&percent_encode(&signature));
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(format!("{}/", self.endpoint))
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header("Accept", "application/json")
@@ -341,7 +347,7 @@ impl AliyunTextModerationGuardrail {
             // The body is still read (capped) rather than skipped, since the code
             // lives in it; it is just never logged verbatim.
             let mut resp = resp;
-            let Ok(response_body) = clock
+            let Ok((response_body, _)) = clock
                 .within(crate::read_body_capped(
                     &mut resp,
                     MAX_ERROR_BODY_PARSE_BYTES,
@@ -352,6 +358,11 @@ impl AliyunTextModerationGuardrail {
                 return (Err(clock.fail(AliyunFailure::Timeout)), diag);
             };
             diag.code = extract_error_code(&response_body);
+            // The OpenAPI gateway in front of the service answers a rate over
+            // its limit with HTTP 400 and a `Throttling…` code.
+            if diag.code.starts_with("Throttling") {
+                return (Err(clock.fail(AliyunFailure::Throttled)), diag);
+            }
             tracing::error!(
                 guardrail_name = %self.row_name,
                 aliyun_request_id = %diag.request_id,
@@ -613,8 +624,9 @@ pub(crate) fn http_4xx_meaning(status: reqwest::StatusCode) -> &'static str {
 ///
 /// Aliyun's RPC API reports throttling and its own timeouts as HTTP 200
 /// with a body `Code`, not as an HTTP status, so these never reach the
-/// HTTP-429 / transport-timeout arms. Both MultiModalGuard and
-/// TextModerationPlus document the same table:
+/// HTTP-429 / transport-timeout arms. A rate over the quota is 588 in the
+/// documentation of TextModerationPlus and 429 in that of MultiModalGuard;
+/// 581 is a timeout in both:
 /// <https://help.aliyun.com/zh/document_detail/2937221.html>,
 /// <https://help.aliyun.com/zh/document_detail/2671445.html>.
 ///
@@ -622,9 +634,9 @@ pub(crate) fn http_4xx_meaning(status: reqwest::StatusCode) -> &'static str {
 /// meaning string is what tells the two apart in the log.
 pub(crate) fn classify_body_error_code(code: i32) -> (AliyunFailure, &'static str) {
     match code {
-        588 => (
+        429 | 588 => (
             AliyunFailure::Throttled,
-            "request rate exceeded the Aliyun quota (Code 588 EXCEED_QUOTA)",
+            "request rate exceeded the Aliyun quota (Code 429 TOO_MANY_REQUESTS or 588 EXCEED_QUOTA)",
         ),
         581 => (
             AliyunFailure::Timeout,
@@ -790,7 +802,10 @@ impl Guardrail for AliyunTextModerationGuardrail {
             },
             // "window" (default) and any unexpected value → sliding window.
             _ => StreamOutputPolicy::Window {
-                size_chars: self.window_size as usize,
+                size_chars: crate::chunk::stream_window(
+                    self.window_size as usize,
+                    MAX_CONTENT_CHARS,
+                ),
                 overlap_chars: self.window_overlap_size as usize,
                 max_buffer_bytes: self.max_buffer_bytes as usize,
                 on_exceeded_fail_open: self.on_buffer_exceeded == "fail_open",
@@ -1142,6 +1157,7 @@ mod tests {
     async fn body_code_588_and_581_classify_as_throttled_and_timeout() {
         for (code, want) in [
             (588, "aliyun_throttled"),
+            (429, "aliyun_throttled"),
             (581, "aliyun_timeout"),
             (500, "aliyun_5xx"),
         ] {
@@ -1679,7 +1695,7 @@ mod tests {
         assert_eq!(
             g.stream_output_policy(),
             StreamOutputPolicy::Window {
-                size_chars: 2_000,
+                size_chars: 1_872,
                 overlap_chars: 128,
                 max_buffer_bytes: 262_144,
                 on_exceeded_fail_open: false,
@@ -1852,5 +1868,63 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "aliyun text moderation call failed", 200);
+    }
+
+    /// Failing open, one chunk the service could not judge does not let the
+    /// rest of the text through unread.
+    #[tokio::test]
+    async fn a_chunk_after_a_failed_one_is_still_checked() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(body_string_contains("LATER"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(risk_body("high")))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), "high", true);
+        let text = format!("{}LATER", "a".repeat(MAX_CONTENT_CHARS));
+        assert!(g.check_input(&req(&text)).await.is_block());
+        let clean = "a".repeat(MAX_CONTENT_CHARS + 1);
+        assert_eq!(
+            g.check_input(&req(&clean)).await,
+            GuardrailVerdict::Bypass {
+                reason: "aliyun_5xx".into()
+            },
+        );
+    }
+
+    /// A rate over the limit of the gateway in front of the service is HTTP
+    /// 400, which is not a misconfiguration.
+    #[tokio::test]
+    async fn a_throttled_call_answered_400_is_throttled() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                json!({ "Code": "Throttling.User", "Message": "x", "RequestId": "r" }),
+            ))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), "high", true);
+        assert_eq!(
+            g.check_input(&req("x")).await,
+            GuardrailVerdict::Bypass {
+                reason: "aliyun_throttled".into()
+            },
+        );
+    }
+
+    /// A window the length of one call ends with the delta that filled it, so
+    /// it would take two.
+    #[test]
+    fn a_stream_window_leaves_room_for_its_last_delta() {
+        let StreamOutputPolicy::Window { size_chars, .. } =
+            build("http://unused", "high", true).stream_output_policy()
+        else {
+            panic!("the default is a window");
+        };
+        assert!(size_chars + 100 < MAX_CONTENT_CHARS, "{size_chars}");
     }
 }
