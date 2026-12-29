@@ -409,9 +409,9 @@ fn build_request_headers(
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
     let mut headers = HeaderMap::new();
-    // Suppressed when the operator forwards the caller's own credential
-    // into this slot: two `x-api-key` values would let the upstream pick.
-    if !aisix_gateway::ForwardedClientHeaders::resolve(hdr).claims("x-api-key") {
+    // Not sent beside a credential of the caller's own that the operator
+    // forwards.
+    if !aisix_gateway::ForwardedClientHeaders::resolve(hdr).brings_credential() {
         let key = HeaderValue::from_str(api_key_str).map_err(|e| {
             BridgeError::InvalidUpstreamCredentials(format!(
                 "api key contains invalid header chars: {e}"
@@ -437,7 +437,7 @@ fn build_request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    aisix_gateway::apply_request_headers(&mut headers, hdr).note_auth_source("x-api-key");
+    aisix_gateway::apply_request_headers(&mut headers, hdr, "x-api-key");
     Ok(headers)
 }
 

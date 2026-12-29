@@ -1190,7 +1190,7 @@ fn classifier_headers(
     if let Ok(id) = HeaderValue::from_str(request_id) {
         headers.insert(HeaderName::from_static("x-aisix-request-id"), id);
     }
-    aisix_gateway::apply_request_headers(&mut headers, &ctx).note_auth_source("authorization");
+    aisix_gateway::apply_request_headers(&mut headers, &ctx, "authorization");
     Ok(headers)
 }
 

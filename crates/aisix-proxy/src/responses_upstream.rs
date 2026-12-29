@@ -242,8 +242,7 @@ fn request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx())
-        .note_auth_source(auth_name.as_str());
+    aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx(), auth_name.as_str());
     Ok(headers)
 }
 

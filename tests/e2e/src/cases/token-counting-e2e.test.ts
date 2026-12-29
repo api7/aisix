@@ -252,7 +252,7 @@ describe("token counting on three ingresses", () => {
       ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"), ...forwarding,
     });
     await model("tc-deepseek-forwarding", "deepseek", "deepseek-chat", { ...vendor("api.deepseek.com", "/v1"), ...forwarding });
-    // One forwarded header more, which generation sends beside the credential.
+    // A credential forwarded in another slot than generation's, sent in place of the key's.
     await model("tc-deepseek-forwarding-slot", "deepseek", "deepseek-chat", {
       ...vendor("api.deepseek.com", "/v1"), request: { forward_client_headers: ["x-api-key"] },
     });
@@ -566,13 +566,14 @@ describe("token counting on three ingresses", () => {
     });
   }
 
-  test("a forwarded header named like the count's credential does not replace the key's secret", async (ctx) => {
+  test("a caller's forwarded x-api-key authenticates the count as it does generation", async (ctx) => {
     if (!app) return ctx.skip();
     for (const ingress of INGRESSES) {
       const { path, body } = REQUESTS[ingress]("tc-deepseek-forwarding-slot");
       const r = await post(path, body, CALLER, { "x-api-key": "caller-value" });
       expect(r.status, r.text).toBe(200);
-      expect(r.sent[0].headers["x-api-key"], ingress).toBe("key-of-tc-deepseek-forwarding-slot");
+      expect(r.sent[0].headers["x-api-key"], ingress).toBe("caller-value");
+      expect(JSON.stringify(r.sent[0].headers), ingress).not.toContain("key-of-tc");
     }
   });
 
@@ -580,11 +581,14 @@ describe("token counting on three ingresses", () => {
     if (!app) return ctx.skip();
     for (const ingress of INGRESSES) {
       const { path, body } = REQUESTS[ingress]("tc-declared-messages");
-      for (const [caller, authorization] of [["", "Bearer static-operator-value"], ["caller-key", "Bearer caller-key"]]) {
+      for (const [caller, authorization, key] of [
+        ["", "Bearer static-operator-value", "key-of-tc-declared-messages"],
+        ["caller-key", "Bearer caller-key", undefined],
+      ] as const) {
         const r = await post(path, body, caller, { "x-aisix-api-key": CALLER });
         expect(r.status, r.text).toBe(200);
         const { headers } = r.sent[0];
-        expect([headers.authorization, headers["x-api-key"]], ingress).toEqual([authorization, "key-of-tc-declared-messages"]);
+        expect([headers.authorization, headers["x-api-key"]], ingress).toEqual([authorization, key]);
       }
     }
   });

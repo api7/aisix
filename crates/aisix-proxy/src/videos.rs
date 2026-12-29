@@ -1107,7 +1107,7 @@ impl<'a> VideoFollowup<'a> {
         auth: &'a AuthenticatedKey,
         target: &'a VideoTarget,
     ) -> Self {
-        let provider_key = if target.forwarded_client.claims("authorization") {
+        let provider_key = if target.forwarded_client.brings_credential() {
             None
         } else {
             snapshot.provider_keys.get_by_id(&target.pk_id)
@@ -1229,8 +1229,8 @@ fn provider_call_once<'a>(
         }
     }
     // Last, and overwriting — see the field's doc comment.
-    target.forwarded_client.apply(&mut headers);
-    target.forwarded_client.note_auth_source("authorization");
+    target.forwarded_client.apply(&mut headers, "authorization");
+    target.forwarded_client.note_auth_source();
 
     let mut builder = client.request(method, url).headers(headers);
     if let Some(b) = body {
@@ -1383,7 +1383,7 @@ async fn proxy_content(
         }
     }
     // Last, and overwriting — see the field's doc comment.
-    target.forwarded_client.apply(&mut headers);
+    target.forwarded_client.apply(&mut headers, "authorization");
 
     let builder = client.get(url).headers(headers);
 

@@ -888,9 +888,9 @@ async fn prepare(
     // `apply` documents and every other face follows. It leaves any other
     // header the arms above set alone: those select how the exchange
     // works, not who it is from.
-    forwarded.apply(upstream_request.headers_mut());
+    forwarded.apply(upstream_request.headers_mut(), auth_name.as_str());
 
-    let caller_credential = forwarded.claims(auth_name.as_str());
+    let caller_credential = forwarded.brings_credential();
     let reservation = crate::quota::enforce_single_attempt(
         state,
         snapshot,

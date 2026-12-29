@@ -562,8 +562,8 @@ async fn dispatch(
                         client_ctx,
                     )
                     .with_forwarded_prefixes(forwarded_prefixes),
-                )
-                .note_auth_source(auth_name.as_str());
+                    auth_name.as_str(),
+                );
 
                 let mut request_timeout = timeouts.request;
                 let mut fetched = None;

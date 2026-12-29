@@ -344,7 +344,7 @@ impl Task {
         }
         let mut forwarded = aisix_gateway::ForwardedClientHeaders::resolve(&header_ctx);
         forwarded.drop_non_ascii_values();
-        forwarded.apply(request.headers_mut());
+        forwarded.apply(request.headers_mut(), "authorization");
         let chain = state.resolve_guardrails(&aisix_guardrails::RequestContext {
             passthrough_route_id: "",
             model_id: &entry.id,
@@ -368,7 +368,7 @@ impl Task {
                 model,
             )),
             Some(&model.tags),
-            (!forwarded.claims("authorization")).then_some(pk.as_ref()),
+            (!forwarded.brings_credential()).then_some(pk.as_ref()),
             None,
         )
         .await?
@@ -378,7 +378,7 @@ impl Task {
         let dial_started = Instant::now();
         self.dial_started = Some(dial_started);
         crate::attribution::note_upstream_wait_begin();
-        forwarded.note_auth_source("authorization");
+        forwarded.note_auth_source();
         let dial = connect_upstream(request);
         tokio::pin!(dial);
         let connected = loop {

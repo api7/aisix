@@ -646,7 +646,7 @@ fn build_request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    apply_request_headers(&mut headers, hdr).note_auth_source("authorization");
+    apply_request_headers(&mut headers, hdr, "authorization");
     Ok(headers)
 }
 

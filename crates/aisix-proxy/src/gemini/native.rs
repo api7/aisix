@@ -137,7 +137,7 @@ pub(crate) fn request_headers(
         HeaderValue::from_str(request_id)
             .map_err(|e| BridgeError::Config(format!("invalid request id: {e}")))?,
     );
-    aisix_gateway::apply_request_headers(&mut headers, ctx).note_auth_source("x-goog-api-key");
+    aisix_gateway::apply_request_headers(&mut headers, ctx, "x-goog-api-key");
     forward_client_headers(&mut headers, ctx);
     Ok(headers)
 }

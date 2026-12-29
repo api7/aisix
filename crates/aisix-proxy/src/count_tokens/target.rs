@@ -464,19 +464,18 @@ impl Attempt<'_> {
             return None;
         }
         let request = counted.request.get_or_insert_default();
-        // In generation the credential shadows a static header of its name,
-        // and a forwarded header named `slot` is not the credential.
+        // In generation the credential shadows a static header of its name.
         request
             .default_headers
             .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-        request
-            .forward_client_headers
-            .retain(|name| !name.eq_ignore_ascii_case(slot));
         let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.request.as_ref())
             .with_client_headers(&self.client.headers);
         if !aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims("authorization") {
             return None;
         }
+        request
+            .forward_client_headers
+            .retain(|name| !name.eq_ignore_ascii_case(slot));
         let mut client = self.client.clone();
         let headers = Arc::make_mut(&mut client.headers);
         let sent = headers.remove(axum::http::header::AUTHORIZATION)?;
@@ -665,8 +664,8 @@ impl Attempt<'_> {
                 self.model_id,
                 self.client,
             ),
-        )
-        .note_auth_source("x-api-key");
+            "x-api-key",
+        );
         if messages {
             crate::messages::forward_client_anthropic_beta(&mut headers, self.client);
         }

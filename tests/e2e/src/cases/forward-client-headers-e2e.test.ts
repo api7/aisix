@@ -4,6 +4,7 @@ import {
   EtcdClient,
   ProxyClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startA2aUpstream,
   startMcpUpstream,
@@ -110,6 +111,13 @@ function systemServerSpec(): Record<string, unknown> {
     },
   };
 }
+
+/** Model, provider, and the slot forwarded: never the one the key's credential takes. */
+const CROSS_SLOT = [
+  ["cross-openai", "openai", "x-api-key"],
+  ["cross-anthropic", "anthropic", "authorization"],
+  ["cross-gemini", "gemini", "authorization"],
+] as const;
 
 describe("forward_client_headers e2e: one capability across every proxy face", () => {
   let app: SpawnedApp | undefined;
@@ -374,6 +382,49 @@ describe("forward_client_headers e2e: one capability across every proxy face", (
       enabled: true,
     });
 
+    // Upstreams whose own credential rides in another slot than the one
+    // forwarded, on each surface that rebuilds the outbound message.
+    for (const [name, provider, slot] of CROSS_SLOT) {
+      const pk = await seed.createProviderKey({
+        display_name: `${name}-pk`,
+        api_key: GATEWAY_SECRET,
+        api_base: `${upstream.baseUrl}/v1`,
+        provider,
+        ...(provider === "gemini"
+          ? { adapter: "openai", apis: { gemini: { api_base: upstream.baseUrl } } }
+          : { adapter: provider }),
+        request: { forward_client_headers: [slot], default_headers: { "api-key": "static-extra" } },
+      });
+      await seed.createModel({
+        display_name: name,
+        provider,
+        model_name: "upstream-model",
+        provider_key_id: pk.id,
+      });
+    }
+    const forwarding = { auth_type: "api_key", secret: GATEWAY_SECRET, forward_client_headers: ["authorization"] };
+    await seed.update("mcp_servers", randomUUID(), {
+      name: "crossrest",
+      type: "openapi",
+      url: `${upstream.baseUrl}/v1`,
+      spec: systemServerSpec(),
+      api_key_header: "x-rest-token",
+      ...forwarding,
+    });
+    await seed.update("mcp_servers", randomUUID(), {
+      name: "crossnative",
+      type: "mcp",
+      url: mcpUpstream.url,
+      ...forwarding,
+    });
+    await seed.update("a2a_agents", randomUUID(), {
+      name: "cross-agent",
+      url: a2aUpstream.url,
+      protocol_version: "1.0",
+      enabled: true,
+      ...forwarding,
+    });
+
     callerKeyId = randomUUID();
 
     // Credential slots on `inject` hold whatever the ProviderKey lists, so
@@ -600,6 +651,83 @@ describe("forward_client_headers e2e: one capability across every proxy face", (
     expect(seen.headers["x-api-key"]).toBe("callers-own-api-key");
     // The bridge still selects the wire format it decodes.
     expect(seen.headers["anthropic-version"]).toBeDefined();
+  });
+
+  test.each([
+    ["/v1/chat/completions", "cross-openai"],
+    ["/v1/responses", "cross-openai"],
+    ["/v1/embeddings", "cross-openai"],
+    ["/v1/rerank", "cross-openai"],
+    ["/v1/audio/speech", "cross-openai"],
+    ["/v1/batches", "cross-openai"],
+    ["/v1/chat/completions", "cross-anthropic"],
+    ["/v1/messages", "cross-anthropic"],
+    ["/v1/messages/count_tokens", "cross-anthropic"],
+    ["/v1beta/models/cross-gemini:generateContent", "cross-gemini"],
+  ])("%s to %s sends the forwarded credential alone, whichever slot it is in", async (path, model) => {
+    if (!etcdReachable) return;
+    const slot = CROSS_SLOT.find(([name]) => name === model)![2];
+    const caller = slot === "authorization" ? `Bearer ${CALLER_KEY}` : "callers-own-api-key";
+    const mark = upstream!.receivedRequests.length;
+    await fetch(`${app!.proxyUrl}${path}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${CALLER_KEY}`,
+        "content-type": "application/json",
+        ...(slot === "x-api-key" ? { [slot]: caller } : {}),
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: "probe" }],
+        contents: [{ role: "user", parts: [{ text: "probe" }] }],
+        max_tokens: 8,
+        input: "probe",
+        voice: "alloy",
+        query: "probe",
+        documents: ["probe"],
+        input_file_id: signedJobId("file-1", model, callerKeyId),
+        endpoint: "/v1/chat/completions",
+        completion_window: "24h",
+      }),
+    }).then((r) => r.arrayBuffer());
+
+    const seen = since(mark);
+    expect(seen.length, "the request must reach the upstream").toBeGreaterThan(0);
+    for (const req of seen) {
+      expect(req.headers[slot]).toBe(caller);
+      expect(JSON.stringify(req.headers)).not.toContain(GATEWAY_SECRET);
+      // A static header of the operator's is not the key's credential.
+      expect(req.headers["api-key"]).toBe("static-extra");
+    }
+  });
+
+  test("the key's credential still authenticates a caller that sends none to forward", async () => {
+    if (!etcdReachable) return;
+    const mark = upstream!.receivedRequests.length;
+    await chat("cross-openai").then((r) => r.arrayBuffer());
+    expect(since(mark).at(-1)!.headers.authorization).toBe(`Bearer ${GATEWAY_SECRET}`);
+  });
+
+  test("an MCP server or A2A agent gets the forwarded credential alone, whichever slot it is in", async () => {
+    if (!etcdReachable) return;
+    const rest = upstream!.receivedRequests.length;
+    const native = mcpUpstream!.receivedHeaders.length;
+    const agent = a2aUpstream!.requests.length;
+    await callTool("crossrest__listmodels");
+    await callTool("crossnative__echo");
+    await a2aCall("cross-agent", "message/send").then((r) => bodyOf(r, "/a2a/cross-agent"));
+
+    for (const seen of [
+      since(rest).map((r) => r.headers),
+      mcpUpstream!.receivedHeaders.slice(native),
+      a2aUpstream!.requests.slice(agent).map((r) => r.headers),
+    ]) {
+      expect(seen.length).toBeGreaterThan(0);
+      for (const headers of seen) {
+        expect(headers.authorization).toBe(`Bearer ${CALLER_KEY}`);
+        expect(JSON.stringify(headers)).not.toContain(GATEWAY_SECRET);
+      }
+    }
   });
 
   test("a passthrough route's list overrides its strip set", async () => {

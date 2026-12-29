@@ -236,10 +236,10 @@ pub(crate) fn selected_provider_key(
     let key = snapshot
         .provider_keys
         .get_by_id(model.provider_key_id.as_deref()?)?;
-    if let (Some(client), Some(slot)) = (client, surface.slot(model, &key.value)) {
+    if let (Some(client), Some(_)) = (client, surface.slot(model, &key.value)) {
         let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.value.request.as_ref())
             .with_client_headers(&client.headers);
-        if aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims(slot) {
+        if aisix_gateway::ForwardedClientHeaders::resolve(&ctx).brings_credential() {
             return None;
         }
     }

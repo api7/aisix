@@ -2351,8 +2351,8 @@ async fn multipart_dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source(auth.0.as_str());
+                    auth.0.as_str(),
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -3304,8 +3304,8 @@ async fn speech_dispatch(
                     &target.id,
                     client_ctx,
                 ),
-            )
-            .note_auth_source(auth.0.as_str());
+                auth.0.as_str(),
+            );
 
             let client =
                 crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());

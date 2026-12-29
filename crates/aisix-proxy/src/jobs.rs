@@ -142,14 +142,7 @@ impl JobTarget {
     }
 
     fn configured_credential(&self) -> Option<&ResourceEntry<ProviderKey>> {
-        let slot = if self.adapter == Adapter::AzureOpenai
-            && !aisix_provider_azure_openai::uses_entra_credentials(&self.secret)
-        {
-            "api-key"
-        } else {
-            "authorization"
-        };
-        (!self.forwarded_client.claims(slot)).then_some(self.pk_entry.as_ref())
+        (!self.forwarded_client.brings_credential()).then_some(self.pk_entry.as_ref())
     }
 }
 
@@ -484,7 +477,9 @@ async fn open_upstream(
     // Last, and overwriting: an operator who forwards the caller's own
     // credential into the slot the gateway just filled is choosing it over
     // the gateway's, and the upstream must receive exactly one.
-    target.forwarded_client.apply(&mut headers);
+    target
+        .forwarded_client
+        .apply(&mut headers, auth_header.as_str());
 
     builder = builder.headers(headers);
 
@@ -512,7 +507,7 @@ async fn open_upstream(
     };
 
     crate::attribution::note_upstream_wait_begin();
-    let caller_credential = target.forwarded_client.claims(auth_header.as_str());
+    let caller_credential = target.forwarded_client.brings_credential();
     aisix_gateway::response_tap::note_upstream_credential(caller_credential);
     let send_started = Instant::now();
     let sent = async {

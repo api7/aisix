@@ -808,7 +808,7 @@ fn build_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    apply_request_headers(&mut headers, hdr).note_auth_source(auth_name.as_str());
+    apply_request_headers(&mut headers, hdr, auth_name.as_str());
     Ok(headers)
 }
 
