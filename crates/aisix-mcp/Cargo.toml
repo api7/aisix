@@ -38,6 +38,7 @@ url.workspace = true
 # 401-invalidation integration test fails loudly if the versions ever stop
 # unifying.
 rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["http2"] }
+webpki-root-certs.workspace = true
 # Named by rmcp's HTTP client trait (`crate::upstream_client`), which does not
 # re-export it.
 sse-stream = "0.2.4"

@@ -123,7 +123,7 @@ fn connect_error(err: reqwest::Error) -> A2aError {
     } else {
         "failed to send request to upstream A2A agent"
     };
-    A2aError::Connect(transport_detail(&err, phase))
+    A2aError::Connect(transport_detail(&err, phase).never_connected(err.is_connect()))
 }
 
 fn read_error(err: reqwest::Error) -> A2aError {

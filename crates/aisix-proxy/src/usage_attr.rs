@@ -791,7 +791,7 @@ fn failure_row_content(
         // A failed stream may have delivered parts without a finish reason.
         let delivered = row
             .output
-            .as_ref()
+            .as_deref()
             .and_then(aisix_obs::OutputCapture::parts_json)
             .map(|parts| serde_json::Value::Array(parts).to_string());
         let response = delivered
@@ -901,7 +901,18 @@ pub(crate) fn emit_error_usage_event(
     // the field answerable only for the requests that succeeded.
     bypass: String,
 ) {
-    let event = build_error_usage_event(
+    // The failed request's own attribution, off the same cell
+    // `request_metrics::LastTarget` reads — so the usage-event counters and
+    // the request counters agree on which key a failure belongs to
+    // (AISIX-Cloud#1317 / #1325).
+    let attributed = crate::attribution::current().unwrap_or_default();
+    // Some surfaces read the caller's `model` only inside dispatch.
+    let requested_model = if requested_model.is_empty() && error.model.is_none() {
+        attributed.requested_model.as_str()
+    } else {
+        requested_model
+    };
+    let mut event = build_error_usage_event(
         inbound_protocol,
         request_id,
         requested_model,
@@ -916,13 +927,9 @@ pub(crate) fn emit_error_usage_event(
         scores,
         bypass,
     );
-    // The failed request's own attribution, off the same cell
-    // `request_metrics::LastTarget` reads — so the usage-event counters and
-    // the request counters agree on which key a failure belongs to
-    // (AISIX-Cloud#1317 / #1325).
-    let attributed = crate::attribution::current().unwrap_or_default();
     let pk = ResolvedPk::resolve(snap, &attributed.provider_key_id)
         .with_egress_protocol(attributed.upstream_protocol);
+    apply_pk_telemetry(&mut event, &pk);
     let model = usage_event_model_label(snap, requested_model);
     emit_prepared_usage_event(
         state,

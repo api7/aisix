@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { request } from "node:http";
 import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -92,6 +93,30 @@ describe("tag/metadata conditional routing e2e", () => {
     return completion.choices[0]?.message.content ?? null;
   }
 
+  // `fetch` joins repeated headers into one line; node's client sends them apart.
+  async function postTagLines(tags: string[]): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const req = request(
+        `${app!.proxyUrl}/v1/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${CALLER_PLAINTEXT}`,
+            "content-type": "application/json",
+            "x-aisix-routing-tags": tags,
+          },
+        },
+        (res) => {
+          let body = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk) => (body += chunk));
+          res.on("end", () => resolve(body));
+        },
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify({ model: "tag-router", messages: [{ role: "user", content: "hi" }] }));
+    });
+  }
 
   // Seed a throwaway canary key AFTER the resources under test — watch
   // events apply in revision order, so once this bearer authenticates
@@ -148,6 +173,9 @@ describe("tag/metadata conditional routing e2e", () => {
     expect(await askWithTags(undefined)).toBe("default-served");
     // A tag matching no target also falls back to default.
     expect(await askWithTags("apac")).toBe("default-served");
+    // Tags may be spread over several header lines.
+    const split = await postTagLines(["apac", "us"]);
+    expect(split).toContain("us-served");
     // The routing header is out-of-band and must never reach the upstream body.
     const lastEu = JSON.parse(eu.receivedRequests[eu.receivedRequests.length - 1]!.body);
     expect(lastEu.metadata).toBeUndefined();

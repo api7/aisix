@@ -405,6 +405,10 @@ pub enum ProxyError {
     /// when the inbound `Content-Length` exceeds the configured cap.
     #[error("request body exceeds {limit_bytes}-byte limit")]
     RequestTooLarge { limit_bytes: usize },
+    /// The client stopped sending the request body part-way for longer than
+    /// `downstream.request_body_stall_timeout_secs` (RFC 9110 §15.5.9).
+    #[error("no request body data arrived for {timeout_secs} seconds")]
+    RequestBodyStalled { timeout_secs: u64 },
     #[error(transparent)]
     RateLimit(#[from] RateLimitError),
     /// A policy-layer rate-limit rejection carrying the offending
@@ -566,6 +570,7 @@ impl ProxyError {
             ProxyError::BudgetExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::BudgetUnverified => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            ProxyError::RequestBodyStalled { .. } => StatusCode::REQUEST_TIMEOUT,
             ProxyError::RateLimit(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::PolicyRateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::Bridge(b) => {
@@ -621,6 +626,7 @@ impl ProxyError {
             ProxyError::InvalidRequest(_) => "invalid_request_error",
             ProxyError::WebSocketUpgradeRequired { .. } => "websocket_upgrade_required",
             ProxyError::RequestTooLarge { .. } => "invalid_request_error",
+            ProxyError::RequestBodyStalled { .. } => "invalid_request_error",
             ProxyError::ProviderUnavailable => "provider_unavailable",
             // A gateway-side dependency failed, like `JwksUnavailable`;
             // `error.code` carries the distinction.
@@ -1204,6 +1210,12 @@ impl ProxyError {
     /// and upstream-message logic so the two envelope
     /// renderers can't drift on those rules.
     pub fn into_anthropic_response(self) -> Response {
+        self.anthropic_response()
+    }
+
+    /// [`Self::into_anthropic_response`] for a caller that still records the
+    /// error.
+    pub(crate) fn anthropic_response(&self) -> Response {
         let status = self.status();
         let retry_after = self.retry_after_secs();
         let rate_limit_detail = self.rate_limit_detail();

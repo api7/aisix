@@ -120,7 +120,7 @@ use crate::state::ProxyState;
 /// Bounded `model` metric label for passthrough-route requests. Route
 /// traffic resolves no Model; per-route attribution lives on the usage
 /// event (`passthrough_route_name`), not in Prometheus label space.
-const PASSTHROUGH_MODEL_LABEL: &str = "passthrough";
+pub(crate) const PASSTHROUGH_MODEL_LABEL: &str = "passthrough";
 
 /// `provider` metric label for `forward_client` routes, which have no
 /// ProviderKey to take a provider name from.
@@ -431,13 +431,25 @@ pub async fn entry(
     // — where an input-guardrail block lands — stamps the enforced hits
     // too (AISIX-Cloud#1330 / #1024).
     let mut audit = crate::usage_attr::GuardrailAudit::default();
+    let mut facts = RequestFacts::default();
     match dispatch(
-        &state, &snapshot, &matched, req, &client, started, &mut audit,
+        &state,
+        &snapshot,
+        &matched,
+        req,
+        &mut client,
+        started,
+        &mut audit,
+        &mut facts,
     )
     .await
     {
         Ok(resp) => resp,
-        Err(RouteError { error, auth }) => {
+        Err(RouteError {
+            error,
+            auth,
+            anonymous,
+        }) => {
             let status = error.status().as_u16();
             let elapsed = started.elapsed();
             let api_key_id = auth.as_deref().unwrap_or("");
@@ -455,13 +467,43 @@ pub async fn entry(
                 None,
                 Some((error_kind, error_message.as_str())),
             );
-            crate::request_metrics::record(
+            let route = &matched.entry.value;
+            let pk = match &route.provider_key_id {
+                Some(id)
+                    if auth.is_some()
+                        && route.credential_mode == PassthroughCredentialMode::Inject =>
+                {
+                    crate::usage_attr::ResolvedPk::resolve(&snapshot, id)
+                }
+                _ => crate::usage_attr::ResolvedPk::unresolved(),
+            };
+            let caller = auth
+                .as_deref()
+                .map(|id| crate::request_metrics::Caller::from_api_key_id(&snapshot, id));
+            let usage_model =
+                crate::usage_attr::usage_event_model_label(&snapshot, &facts.requested_model);
+            let llm_tier = facts.metering.llm_tier();
+            let attributed = crate::attribution::current().unwrap_or_default();
+            crate::request_metrics::record_in_tier(
                 &state,
                 ENDPOINT_LABEL,
-                crate::request_metrics::Caller::unattributed(auth.as_deref()),
+                llm_tier,
+                caller.as_ref().map_or_else(
+                    || crate::request_metrics::Caller::unattributed(None),
+                    |caller| caller.as_caller(),
+                ),
                 crate::request_metrics::Upstream {
-                    provider: BYO_PROVIDER_LABEL,
-                    model: PASSTHROUGH_MODEL_LABEL,
+                    provider: if attributed.provider.is_empty() {
+                        BYO_PROVIDER_LABEL
+                    } else {
+                        &attributed.provider
+                    },
+                    model: if llm_tier {
+                        &usage_model
+                    } else {
+                        PASSTHROUGH_MODEL_LABEL
+                    },
+                    pk: pk.labels(),
                     ..Default::default()
                 },
                 status,
@@ -472,7 +514,7 @@ pub async fn entry(
             let mut event = crate::usage_attr::build_error_usage_event(
                 "passthrough",
                 &request_id,
-                "",
+                &facts.requested_model,
                 api_key_id,
                 status,
                 crate::usage_attr::EventError::of(&error),
@@ -488,18 +530,17 @@ pub async fn entry(
             // request still attributes to it — an operator triaging 401s
             // per route needs the name on the event, not just in the log.
             event.passthrough_route_name = route_name.clone();
-            let usage_model =
-                crate::usage_attr::usage_event_model_label(&snapshot, &event.requested_model)
-                    .into_owned();
+            event.client_identity = std::mem::take(&mut facts.client_identity);
+            if anonymous {
+                event.auth_type = "anonymous".to_string();
+            }
+            crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
             crate::usage_attr::emit_prepared_usage_event(
                 &state,
                 &snapshot,
                 crate::operation::PASSTHROUGH,
                 event,
-                crate::usage_attr::usage_attribution(
-                    &usage_model,
-                    &crate::usage_attr::ResolvedPk::unresolved(),
-                ),
+                crate::usage_attr::usage_attribution(&usage_model, &pk),
                 client.trace.as_ref(),
             );
             error.into_response()
@@ -512,16 +553,30 @@ pub async fn entry(
 struct RouteError {
     error: ProxyError,
     auth: Option<String>,
+    anonymous: bool,
+}
+
+/// What was read off the request before the pipeline failed.
+#[derive(Default)]
+struct RequestFacts {
+    client_identity: String,
+    requested_model: String,
+    metering: Metering,
 }
 
 impl RouteError {
     fn pre_auth(error: ProxyError) -> Self {
-        Self { error, auth: None }
+        Self {
+            error,
+            auth: None,
+            anonymous: false,
+        }
     }
     fn of(error: ProxyError, auth: &AuthenticatedKey) -> Self {
         Self {
             error,
             auth: Some(auth.entry.id.clone()),
+            anonymous: auth.anonymous,
         }
     }
 }
@@ -576,9 +631,10 @@ async fn dispatch(
     snapshot: &aisix_core::AisixSnapshot,
     matched: &MatchedRoute,
     req: Request,
-    client: &crate::client_ip::ClientContext,
+    client: &mut crate::client_ip::ClientContext,
     started: Instant,
     audit_out: &mut crate::usage_attr::GuardrailAudit,
+    facts: &mut RequestFacts,
 ) -> Result<Response, RouteError> {
     let route = &matched.entry.value;
     let route_id: &str = &matched.entry.id;
@@ -622,6 +678,9 @@ async fn dispatch(
     )
     .await
     .map_err(RouteError::pre_auth)?;
+    client.caller = auth.caller();
+    client.jwt = auth.jwt.clone();
+    let client = &*client;
 
     // Route ACL: explicit grant, mirroring allowed_agents.
     if !auth.key().can_access_route(&route.name) {
@@ -705,6 +764,8 @@ async fn dispatch(
                 .collect::<String>()
         })
         .unwrap_or_default();
+    facts.client_identity.clone_from(&client_identity);
+    crate::attribution::note_client_identity(&client_identity);
 
     // Buffer the request body under the configured cap (guardrails and
     // the protocol probe need the whole thing; the tunnel forwards it
@@ -887,6 +948,10 @@ async fn dispatch(
     crate::usage_attr::note_failure_request(snapshot, || capture(&readable_body));
     let raw_shape = detect_raw_usage_shape(protocol, &readable_body);
     let metering = metering_protocol(protocol, raw_shape, &path);
+    // The alias the caller addressed, for the usage event's attribution.
+    let requested_model = body_model_name(&readable_body);
+    facts.metering = metering;
+    facts.requested_model.clone_from(&requested_model);
 
     // INPUT guardrails on the (envelope-extracted) request text.
     if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
@@ -967,9 +1032,6 @@ async fn dispatch(
     // and the capture truncator is JSON-aware, so it reduces the body
     // rather than cutting it mid-token.
     let captured_prompt = content_cap.map(|cap| capture_source(&readable_body, cap));
-
-    // The alias the caller addressed, for the usage event's attribution.
-    let requested_model = body_model_name(&readable_body);
 
     // Rate limits AFTER the input guardrail so a content block doesn't burn
     // an RPM slot (matching the typed endpoints). The body's `model` field
@@ -1180,6 +1242,15 @@ async fn dispatch(
         .as_ref()
         .map(|pk| pk.id.as_str())
         .unwrap_or_default();
+    let provider_label = pk_entry
+        .as_ref()
+        .map(|pk| pk.value.provider.to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| BYO_PROVIDER_LABEL.to_string());
+    crate::attribution::note_passthrough_target(
+        &provider_label,
+        if caller_credential { "" } else { pk_id },
+    );
     let send_fut = builder.send();
     let sent = match exchange_timeout {
         Some(d) => match tokio::time::timeout(d, send_fut).await {
@@ -1223,15 +1294,12 @@ async fn dispatch(
     let bypass_uninspectable_output = success_response_is_encoded
         && !aisix_guardrails::Guardrail::refuses_unevaluable_output(&resolved_chain);
 
+    crate::attribution::note_passthrough_answered(attempt_started);
     let mut telemetry = RouteTelemetry {
         state: state.clone(),
         route_name: route.name.clone(),
         trace: client.trace.clone(),
-        provider_label: pk_entry
-            .as_ref()
-            .map(|pk| pk.value.provider.to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| BYO_PROVIDER_LABEL.to_string()),
+        provider_label,
         pk_id: pk_id.to_owned(),
         method: method.clone(),
         path: path.clone(),
@@ -1362,7 +1430,9 @@ async fn dispatch(
         None => body_fut.await,
     };
     crate::attribution::note_upstream_wait_end(read.is_ok());
-    telemetry.upstream_latency = Some(attempt_started.elapsed());
+    let took = attempt_started.elapsed();
+    crate::attribution::note_passthrough_read(took);
+    telemetry.upstream_latency = Some(took);
     let resp_body = match read {
         Ok(body) => body,
         Err(e) => {
@@ -2228,10 +2298,11 @@ fn detect_raw_usage_shape(protocol: PassthroughProtocol, body: &[u8]) -> Option<
 /// image request the Completions `prompt` key, but their usage is read the
 /// way `/v1/embeddings` and `/v1/images/*` read it. Identified by
 /// [`metering_protocol`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Metering {
     /// Nothing identified: no usage is read, except an agent backend's
     /// server-labelled token frame ([`agent_token_usage`]).
+    #[default]
     Opaque,
     /// Nothing identified, behind a JSON request: as [`Metering::Opaque`],
     /// and a buffered response's [`unidentified_usage`].
@@ -8901,6 +8972,11 @@ impl RouteTelemetry {
 impl Drop for RouteTelemetry {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            return;
+        }
+        // The caller left before the response head, with the upstream's answer
+        // unread: the cancel guard records that, as it does for every endpoint.
+        if !self.streaming && self.usage.is_none() && self.failure_status.is_none() {
             return;
         }
         self.emit();
