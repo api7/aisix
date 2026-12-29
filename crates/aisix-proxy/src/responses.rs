@@ -4119,6 +4119,22 @@ fn sse_has_terminal_event(raw: &[u8]) -> bool {
     })
 }
 
+/// The window channel of the message part whose `ty` deltas frame `v` is of.
+pub(crate) fn text_channel(ty: &str, v: &Value) -> String {
+    let item = v
+        .get("item_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            v.get("output_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .to_string()
+        });
+    let part = v.get("content_index").and_then(Value::as_u64).unwrap_or(0);
+    format!("{ty}/{item}/{part}")
+}
+
 /// How a window hold reads a Responses frame: each message part's text and
 /// refusal is a channel; reasoning is never scanned; a tool call's
 /// arguments (and a custom tool's input) are scanned whole with every
@@ -4165,22 +4181,9 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         })
     };
     match ty {
-        "response.output_text.delta" | "response.refusal.delta" => FrameClass::text(
-            format!(
-                "{ty}/{}/{}",
-                v.get("item_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        .to_string()),
-                v.get("content_index").and_then(Value::as_u64).unwrap_or(0)
-            ),
-            delta(),
-            &["delta"],
-        ),
+        "response.output_text.delta" | "response.refusal.delta" => {
+            FrameClass::text(text_channel(ty, v), delta(), &["delta"])
+        }
         t if t.starts_with("response.reasoning") => reasoning(),
         "response.output_item.added" | "response.output_item.done"
             if item_type == Some("reasoning") =>

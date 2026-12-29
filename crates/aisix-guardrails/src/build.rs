@@ -1159,6 +1159,12 @@ impl Guardrail for MonitorGuardrail {
         self.inner.is_empty()
     }
 
+    /// Where a stream's text can be judged, not held: what follows may be a
+    /// value cut short.
+    fn stream_release_point(&self, text: &str, upto: usize) -> usize {
+        self.inner.stream_release_point(text, upto)
+    }
+
     async fn check_input(&self, req: &ChatFormat) -> GuardrailVerdict {
         self.observe("input", self.inner.check_input(req).await)
     }

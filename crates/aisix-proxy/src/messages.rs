@@ -4925,16 +4925,20 @@ fn capture_text(usage: &mut AnthropicStreamUsage, cap: Option<u32>, text: &str) 
     }
 }
 
+/// The window channel of the content block frame `v` belongs to.
+pub(crate) fn block_channel(v: &Value) -> String {
+    v.get("index")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .to_string()
+}
+
 /// How a window hold reads an Anthropic-native frame: each content block's
 /// text is a channel; thinking is reasoning, never scanned; a tool call's
 /// name and arguments are scanned whole with every window.
 fn anthropic_frame_class(v: &Value) -> crate::sse_window::FrameClass {
     use crate::sse_window::{FrameClass, ToolPiece};
-    let key = v
-        .get("index")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .to_string();
+    let key = block_channel(v);
     let str_at = |v: Option<&Value>, k: &str| {
         v.and_then(|v| v.get(k))
             .and_then(Value::as_str)

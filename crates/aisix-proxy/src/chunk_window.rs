@@ -6,7 +6,7 @@
 //! refuses and passes reasoning the same way; the relay renders what it is
 //! handed and owns its wire's frames.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use aisix_core::models::GuardrailMonitorHit;
@@ -58,10 +58,13 @@ impl ChoiceTexts {
         }
         if !name.is_empty() {
             let text = self.texts.entry((choice, channel)).or_default();
-            if !text.is_empty() {
-                text.push('\n');
+            // Some upstreams name the call in every delta.
+            if text.lines().next_back() != Some(name) {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(name);
             }
-            text.push_str(name);
         }
         if !args.is_empty() {
             self.arguments
@@ -260,7 +263,7 @@ pub(crate) fn push_tool_call_text(buf: &mut crate::sse_window::ScanText, tool_ca
         let call = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
         if let Some(function) = tc.get("function") {
             if let Some(name) = function.get("name").and_then(Value::as_str) {
-                buf.push(Some(&format!("{call}/name")), name);
+                buf.push_call_name(&format!("{call}/name"), name);
             }
             if let Some(args) = function.get("arguments").and_then(Value::as_str) {
                 buf.push_arguments(Some(&call.to_string()), args);
@@ -268,7 +271,7 @@ pub(crate) fn push_tool_call_text(buf: &mut crate::sse_window::ScanText, tool_ca
         }
         if let Some(custom) = tc.get("custom") {
             if let Some(name) = custom.get("name").and_then(Value::as_str) {
-                buf.push(Some(&format!("{call}/name")), name);
+                buf.push_call_name(&format!("{call}/name"), name);
             }
             if let Some(input) = custom.get("input").and_then(Value::as_str) {
                 buf.push(Some(&format!("{call}/input")), input);
@@ -330,10 +333,16 @@ pub(crate) fn capture_held(
 
 /// Whether a chunk carries nothing an output guardrail reads (text, a refusal,
 /// a tool call and the log probabilities that repeat them), and no finish or
-/// usage, which must follow the answer. Reasoning, audio and images qualify.
+/// usage, which must follow the answer. Reasoning, audio and images qualify,
+/// reasoning also beside the running usage some upstreams put on every chunk.
 pub(crate) fn carries_no_scanned_output(chunk: &ChatChunk) -> bool {
     chunk.finish_reason.is_none()
-        && chunk.usage.is_none()
+        && (chunk.usage.is_none()
+            || chunk
+                .delta
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|r| !r.is_empty()))
         && chunk.logprobs.is_none()
         && window_channels(chunk).iter().all(|(_, t)| t.is_empty())
         && !carries_tool_call(chunk)
@@ -342,7 +351,11 @@ pub(crate) fn carries_no_scanned_output(chunk: &ChatChunk) -> bool {
 /// Whether a held chunk carries a tool call, which a `hold_tail` window holds
 /// until the response ends so its arguments are masked whole.
 fn carries_tool_call(chunk: &ChatChunk) -> bool {
-    chunk.delta.tool_calls.is_some()
+    chunk
+        .delta
+        .tool_calls
+        .as_ref()
+        .is_some_and(|calls| !calls.is_empty())
         || chunk
             .delta
             .extra
@@ -380,9 +393,13 @@ fn walk_window_release(
     (pending.len(), None)
 }
 
+/// The names other upstreams give reasoning in a delta.
+const REASONING_FIELDS: [&str; 3] = ["reasoning", "reasoning_details", "reasoning_text"];
+
 /// Take what a window release gives out from the front of `pending`: the
 /// chunks it covers whole, then the front part of the chunk it splits. A
-/// masked channel's text goes on its first released chunk, empty on the rest.
+/// masked channel's text is written over the released chunks
+/// ([`place_channel_texts`]).
 fn take_window_release(
     pending: &mut Vec<ChatChunk>,
     release: &BTreeMap<WindowKey, Released>,
@@ -400,6 +417,13 @@ fn take_window_release(
             choice_index: rest.choice_index,
             delta: aisix_gateway::ChatDelta {
                 role: rest.delta.role.take(),
+                // Reasoning comes before the text beside it.
+                reasoning_content: rest.delta.reasoning_content.take(),
+                reasoning_blocks: std::mem::take(&mut rest.delta.reasoning_blocks),
+                extra: REASONING_FIELDS
+                    .iter()
+                    .filter_map(|field| rest.delta.extra.remove_entry(*field))
+                    .collect(),
                 ..Default::default()
             },
             finish_reason: None,
@@ -440,28 +464,32 @@ fn take_window_release(
     out
 }
 
-/// Put each channel's `texts` entry on its first chunk in `chunks` that
-/// carries text on it, and empty its text on the rest.
+/// Write each channel's `texts` entry, the rewrite of its text in `chunks`,
+/// over the chunks carrying that text, each keeping its share
+/// ([`crate::sse_window::distribute`]), so it stays in place among what else
+/// they carry.
 pub(crate) fn place_channel_texts(chunks: &mut [ChatChunk], texts: &BTreeMap<WindowKey, String>) {
-    let mut placed = BTreeSet::new();
-    for chunk in chunks {
-        for (key, new) in texts {
-            let slot = if key.1 == ChoiceTexts::CONTENT {
-                chunk.delta.content.as_mut()
+    for (key, new) in texts {
+        let mut slots: Vec<(usize, &str)> = Vec::new();
+        for (at, chunk) in chunks.iter().enumerate() {
+            let on_key = window_channels(chunk).into_iter().find(|(k, _)| k == key);
+            slots.extend(on_key.filter(|(_, t)| !t.is_empty()).map(|(_, t)| (at, t)));
+        }
+        let old: Vec<&str> = slots.iter().map(|(_, t)| *t).collect();
+        let shares: Vec<(usize, String)> = crate::sse_window::distribute(&old, new)
+            .into_iter()
+            .zip(&slots)
+            .filter(|(share, (_, old))| share != old)
+            .map(|(share, (at, _))| (*at, share))
+            .collect();
+        for (at, share) in shares {
+            let chunk = &mut chunks[at];
+            if key.1 == ChoiceTexts::CONTENT {
+                chunk.delta.content = Some(share);
             } else {
-                match chunk.delta.extra.get_mut("refusal") {
-                    Some(serde_json::Value::String(s)) => Some(s),
-                    _ => None,
-                }
-            };
-            if let Some(text) = slot.filter(|t| chunk.choice_index == key.0 && !t.is_empty()) {
-                *text = if placed.insert(*key) {
-                    new.clone()
-                } else {
-                    String::new()
-                };
-                crate::redact::drop_chunk_logprobs(chunk);
+                chunk.delta.extra.insert("refusal".into(), share.into());
             }
+            crate::redact::drop_chunk_logprobs(chunk);
         }
     }
 }
@@ -605,6 +633,12 @@ impl ChunkWindow {
     pub(crate) fn push_text(&mut self, chunk: &ChatChunk) {
         for (key, text) in window_channels(chunk) {
             self.hold.push(key, text);
+        }
+        // Some servers put a finish reason on every chunk: one that adds text
+        // ends nothing.
+        let adds = window_channels(chunk).iter().any(|(_, t)| !t.is_empty());
+        if chunk.finish_reason.is_some() && !adds {
+            self.hold.end(|(choice, _)| *choice == chunk.choice_index);
         }
     }
 
@@ -889,6 +923,7 @@ mod tests {
             serde_json::json!({"reasoning_content": "think", "content": null, "refusal": null, "function_call": null}),
             serde_json::json!({"images": [{"type": "image_url"}]}),
             serde_json::json!({"audio": {"data": "AAAA"}}),
+            serde_json::json!({"reasoning_content": "think", "tool_calls": []}),
         ] {
             assert!(carries_no_scanned_output(&chunk(delta.clone())), "{delta}");
         }
@@ -901,5 +936,69 @@ mod tests {
         ] {
             assert!(!carries_no_scanned_output(&chunk(delta.clone())), "{delta}");
         }
+    }
+
+    /// Some upstreams count their tokens on every chunk; on one that carries
+    /// nothing else the count follows the answer.
+    #[test]
+    fn reasoning_beside_running_usage_goes_ahead_of_a_window() {
+        for (delta, passes) in [
+            (serde_json::json!({"reasoning_content": "think"}), true),
+            (serde_json::json!({}), false),
+        ] {
+            let mut chunk = chunk(delta);
+            chunk.usage = Some(aisix_gateway::UsageStats::new(1, 2));
+            assert_eq!(carries_no_scanned_output(&chunk), passes);
+        }
+    }
+
+    fn released(bytes: usize, masked: Option<&str>) -> BTreeMap<WindowKey, Released> {
+        let masked = masked.map(str::to_owned);
+        [((0, ChoiceTexts::CONTENT), Released { bytes, masked })].into()
+    }
+
+    #[test]
+    fn a_chunk_released_in_part_gives_its_reasoning_first() {
+        let mut pending = vec![chunk(serde_json::json!({
+            "reasoning_content": "think", "reasoning": "think", "content": "one two",
+        }))];
+        let out = take_window_release(&mut pending, &released(4, None), true);
+        let (front, rest) = (&out[0].delta, &pending[0].delta);
+        assert_eq!(front.content.as_deref(), Some("one "));
+        assert_eq!(front.reasoning_content.as_deref(), Some("think"));
+        assert!(front.extra.contains_key("reasoning"));
+        assert_eq!(rest.content.as_deref(), Some("two"));
+        assert!(rest.reasoning_content.is_none() && rest.extra.is_empty());
+    }
+
+    #[test]
+    fn masked_text_stays_around_what_came_between() {
+        let mut pending = vec![
+            chunk(serde_json::json!({"content": "ask jane@"})),
+            chunk(serde_json::json!({"content": "x.io or"})),
+            chunk(serde_json::json!({"reasoning_content": "think"})),
+            chunk(serde_json::json!({"content": " Bob"})),
+        ];
+        let out = take_window_release(&mut pending, &released(20, Some("ask [MAIL] or Bob")), true);
+        let content: Vec<_> = out
+            .iter()
+            .filter_map(|c| c.delta.content.as_deref())
+            .collect();
+        assert_eq!(content, ["ask [MAIL]", " or", " Bob"]);
+    }
+
+    /// A name repeated in every delta is one name.
+    #[test]
+    fn a_repeated_tool_name_counts_once() {
+        let mut texts = ChoiceTexts::default();
+        let mut buf = crate::sse_window::ScanText::default();
+        for args in ["{\"q\":", "\"x\"}"] {
+            let call =
+                serde_json::json!({"index": 0, "function": {"name": "look_up", "arguments": args}});
+            texts.push_call(0, 2, tool_call_parts(&call));
+            push_tool_call_text(&mut buf, &[call]);
+        }
+        let len = "look_up".len() + "{\"q\":\"x\"}".len();
+        assert_eq!((texts.len(), buf.len()), (len, len));
     }
 }

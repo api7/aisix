@@ -66,6 +66,23 @@ impl ScanText {
         self.text.push_str(piece);
     }
 
+    /// [`Self::push`] the name of the call `key`; one that repeats what it was
+    /// named is no more of the name: some upstreams name the call in every
+    /// delta.
+    pub(crate) fn push_call_name(&mut self, key: &str, name: &str) {
+        let run = self
+            .runs
+            .iter()
+            .rposition(|(k, _)| k.as_deref() == Some(key));
+        let named = run.map(|at| {
+            let end = self.runs.get(at + 1).map_or(self.text.len(), |r| r.1 - 1);
+            &self.text[self.runs[at].1..end]
+        });
+        if named != Some(name) {
+            self.push(Some(key), name);
+        }
+    }
+
     /// A tool call's name, whole.
     pub(crate) fn push_name(&mut self, name: &str) {
         if !name.is_empty() {
@@ -499,6 +516,19 @@ pub(crate) enum FrameClass {
     },
     /// Anything else: no text, goes out in order.
     Other,
+}
+
+/// The text channel that frame `v` ends, as the protocol's [`Classify`] keys
+/// it: an Anthropic content block, or a part of a Responses message.
+fn ended_channel(v: &serde_json::Value) -> Option<String> {
+    let ty = v.get("type")?.as_str()?;
+    if ty == "content_block_stop" {
+        return Some(crate::messages::block_channel(v));
+    }
+    let part = ty
+        .strip_suffix(".done")
+        .filter(|t| matches!(*t, "response.output_text" | "response.refusal"))?;
+    Some(crate::responses::text_channel(&format!("{part}.delta"), v))
 }
 
 impl FrameClass {
@@ -1079,6 +1109,7 @@ impl FrameWindow {
             self.hold.note_upstream_id(id);
         }
         let class = self.classify_new(&raw, parsed.as_ref());
+        let ended = parsed.as_ref().and_then(ended_channel);
         let passes = self.pending.is_empty()
             && match &class {
                 FrameClass::Reasoning(_) | FrameClass::Other => true,
@@ -1090,6 +1121,9 @@ impl FrameWindow {
         for slot in class.slots() {
             self.hold.push(slot.key.clone(), &slot.text);
             self.note_upstream(slot);
+        }
+        if let Some(ended) = ended {
+            self.hold.end(|key| *key == ended);
         }
         for piece in class.tool() {
             if let Some(over) = self.push_tool_text(piece, bypass) {
