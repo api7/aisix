@@ -255,8 +255,7 @@ impl CapturedContent {
         self
     }
 
-    /// Set the response of a failure row, under the same cap and cut rule as
-    /// [`Self::new`].
+    /// Set the response, under the same cap and cut rule as [`Self::new`].
     pub fn with_response(self, response: &str, max_bytes: usize) -> Self {
         self.with_response_format(response, max_bytes, ResponseFormat::Text)
     }

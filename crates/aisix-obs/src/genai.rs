@@ -200,16 +200,19 @@ impl UpstreamFacts {
     }
 }
 
+type Server = Option<(String, Option<u16>)>;
+
+/// Far more upstreams than a worker serves at a time. Past it the thread
+/// starts over, so URLs that left the configuration do not pile up.
+const KEPT_SERVERS: usize = 256;
+
+thread_local! {
+    static PARSED: RefCell<HashMap<String, Server>> = RefCell::default();
+}
+
 /// Address and port of a configured upstream base URL. Every request asks for
 /// the same few, so each thread keeps the ones it has parsed.
-fn server_of(base: &str) -> Option<(String, Option<u16>)> {
-    type Server = Option<(String, Option<u16>)>;
-    /// Far more upstreams than a worker serves at a time. Past it the thread
-    /// starts over, so URLs that left the configuration do not pile up.
-    const KEPT: usize = 256;
-    thread_local! {
-        static PARSED: RefCell<HashMap<String, Server>> = RefCell::default();
-    }
+fn server_of(base: &str) -> Server {
     PARSED.with_borrow_mut(|parsed| {
         if let Some(server) = parsed.get(base) {
             return server.clone();
@@ -219,7 +222,7 @@ fn server_of(base: &str) -> Option<(String, Option<u16>)> {
             let address = url.host_str()?.trim_matches(['[', ']']).to_string();
             Some((address, url.port_or_known_default()))
         });
-        if parsed.len() == KEPT {
+        if parsed.len() == KEPT_SERVERS {
             parsed.clear();
         }
         parsed.insert(base.to_owned(), server.clone());
@@ -1605,6 +1608,23 @@ mod tests {
         assert_eq!(odd.method, "_OTHER");
         assert_eq!(odd.method_original.as_deref(), Some("BREW"));
         assert_eq!(odd.span_name(), "HTTP");
+    }
+
+    #[test]
+    fn a_thread_keeps_a_bounded_number_of_parsed_base_urls() {
+        for _ in 0..2 {
+            for i in 0..=KEPT_SERVERS {
+                for _ in 0..2 {
+                    let url = format!("http://h{i}:81/v1");
+                    let f = UpstreamFacts::default().with_base_url(&url);
+                    assert_eq!(f.server_address, format!("h{i}"));
+                    assert_eq!(f.server_port, Some(81));
+                    let f = UpstreamFacts::default().with_base_url("not a url");
+                    assert_eq!((f.server_address.as_str(), f.server_port), ("", None));
+                    PARSED.with_borrow(|parsed| assert!(parsed.len() <= KEPT_SERVERS));
+                }
+            }
+        }
     }
 
     #[test]

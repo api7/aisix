@@ -141,7 +141,7 @@ impl<T: Resource> Clone for ResourceTable<T> {
             by_name: self.by_name.clone(),
             count,
             generation: AtomicU64::new(self.generation.load(Ordering::Acquire)),
-            rows: ArcSwapOption::empty(),
+            rows: ArcSwapOption::new(self.rows.load_full()),
         }
     }
 }
@@ -634,6 +634,7 @@ mod tests {
         assert!(std::ptr::eq(&*first, &*t.rows()));
 
         let copy = t.clone();
+        assert!(std::ptr::eq(&*first, &*copy.rows()));
         copy.insert(entry("b-2", "beta"));
         assert_eq!(ids(&copy.rows()), ["a-1", "b-2"]);
         assert_eq!(ids(&t.rows()), ["a-1"]);

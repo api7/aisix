@@ -2287,8 +2287,12 @@ mod tests {
         let spans = build_otlp_spans(&record, "exp-1");
         assert_eq!(spans.len(), 3);
 
-        for span in &spans {
+        let recorded = &record.trace.as_ref().unwrap().spans;
+        for (span, recorded) in spans.iter().zip(recorded) {
             assert_eq!(span["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+            let (start, end) = (recorded.start_unix_nano, recorded.end_unix_nano);
+            assert_eq!(span["startTimeUnixNano"], start.to_string());
+            assert_eq!(span["endTimeUnixNano"], end.to_string());
         }
         let server = &spans[0];
         let logical = &spans[1];
