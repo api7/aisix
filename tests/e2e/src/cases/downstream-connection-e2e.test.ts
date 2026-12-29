@@ -370,7 +370,7 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
 
   // Google's Python and Go SDKs fail the stream on an SSE comment, so the
   // heartbeat there is a response with no candidates.
-  test.for(["hb-gemini-model", "hb-chat-model"])("Gemini streamGenerateContent (%s) heartbeats in data events only", async (model, ctx) => {
+  test.for(["hb-gemini-model", "hb-chat-model"])("Gemini streamGenerateContent (%s) heartbeats in data events only", { timeout: 30_000 }, async (model, ctx) => {
     if (!etcdReachable || !app) {
       ctx.skip();
       return;
@@ -387,7 +387,7 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
     expect(events[0]).toEqual({ candidates: [] });
     const answer = events.flatMap((e) => e.candidates).flatMap((c) => c.content?.parts ?? []).map((p) => p.text ?? "").join("");
     expect(answer).toBe("late reply");
-  }, 30_000);
+  });
 
   test("bridged /v1/messages heartbeats while the model is silent", async (ctx) => {
     if (!etcdReachable || !app) {

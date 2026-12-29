@@ -2305,9 +2305,8 @@ pub(crate) fn take_stream_output() -> Option<aisix_obs::OutputCapture> {
 
 /// Note the model a Responses request asks its image tool for.
 pub(crate) fn note_image_tool_request(body: &serde_json::Value) {
-    if let Some(model) = crate::hosted_tools::image_tool_model(body) {
-        let _ = CURRENT.try_with(|a| a.lock().requested_image_model = Some(model.to_owned()));
-    }
+    let model = crate::hosted_tools::image_tool_model(body).map(str::to_owned);
+    let _ = CURRENT.try_with(|a| a.lock().requested_image_model = model);
 }
 
 /// Note what the image tool spent on `answer`, a Response object, for the

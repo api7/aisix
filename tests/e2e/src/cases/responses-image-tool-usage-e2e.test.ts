@@ -56,6 +56,12 @@ const UPSTREAMS: Record<string, OpenAiUpstreamOptions> = {
   "tool-buffered": { nonStreamBody: answer(SPENT, []) },
   "tool-streamed": { streamEvents: events(answer(SPENT)) },
   "tool-unused": { nonStreamBody: answer(UNUSED) },
+  // Answers a chat request over the Responses API; the last event is large
+  // enough to be read in part.
+  "tool-chat-buffered": { nonStreamBody: answer(SPENT, []) },
+  "tool-chat-streamed": {
+    streamEvents: events({ ...answer(SPENT), instructions: "x".repeat(20_000) } as ReturnType<typeof answer>),
+  },
 };
 
 describe("the hosted image tool of a Responses answer", () => {
@@ -88,6 +94,9 @@ describe("the hosted image tool of a Responses answer", () => {
         display_name: `${name}-pk`,
         api_key: "sk-mock",
         api_base: `${upstream.baseUrl}/v1`,
+        ...(name.startsWith("tool-chat")
+          ? { apis: { chat_completions: { enabled: false }, responses: {} } }
+          : {}),
       });
       keys[name] = pk.id;
       await seed.createModel({
@@ -128,8 +137,10 @@ describe("the hosted image tool of a Responses answer", () => {
       headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
       body: JSON.stringify({
         model: name,
-        input: "Draw a red dot.",
-        stream: name === "tool-streamed",
+        ...(path.endsWith("/chat/completions")
+          ? { messages: [{ role: "user", content: "Draw a red dot." }] }
+          : { input: "Draw a red dot." }),
+        stream: name.endsWith("streamed"),
         tools: [{ type: "image_generation", model: IMAGE_MODEL }],
       }),
     });
@@ -155,6 +166,8 @@ describe("the hosted image tool of a Responses answer", () => {
     ["/v1/responses", "tool-streamed"],
     ["/tool-buffered/v1/responses", "tool-buffered"],
     ["/tool-streamed/v1/responses", "tool-streamed"],
+    ["/v1/chat/completions", "tool-chat-buffered"],
+    ["/v1/chat/completions", "tool-chat-streamed"],
   ])("is recorded beside the request on %s: %s", async ([path, name], ctx) => {
     if (!app || !sls) return ctx.skip();
     const { own, children } = await rows(path, name);

@@ -141,6 +141,7 @@ impl ResponsesChatBridge {
         if let Some(r) = pk.request.as_ref() {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
         }
+        crate::attribution::note_image_tool_request(&body);
         let bytes =
             aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;
         drop(body);
@@ -1208,6 +1209,7 @@ fn response_into_chat(
     }
     message.reasoning_blocks = items;
     let usage = usage(&raw)?.unwrap_or_default();
+    crate::attribution::note_image_tool_usage(&raw);
     Ok(ChatResponse {
         provider_fields: Default::default(),
         id: raw
@@ -1470,6 +1472,7 @@ impl StreamState {
                 // Only here: `response.created` may name the requested tier.
                 self.service_tier = service_tier(response);
                 self.finished = true;
+                crate::attribution::note_image_tool_usage(response);
                 let mut last = self.chunk(ChatDelta::default());
                 last.finish_reason = Some(finish_reason(response, !self.calls.is_empty()));
                 last.usage = usage(response)?;
@@ -1529,6 +1532,9 @@ fn read_event(payload: &str) -> Result<Value, BridgeError> {
         ("type", Keep::All),
         ("item", Keep::Only(&[("type", Keep::All)])),
     ]);
+    // What `crate::hosted_tools` reads.
+    const TOOL: Keep = Keep::Only(&[("type", Keep::All), ("model", Keep::All)]);
+    const CALL: Keep = Keep::Only(&[("svg_usage", Keep::All)]);
     const TERMINAL: Keep = Keep::Only(&[
         ("type", Keep::All),
         (
@@ -1538,6 +1544,9 @@ fn read_event(payload: &str) -> Result<Value, BridgeError> {
                 ("incomplete_details", Keep::All),
                 ("usage", Keep::All),
                 ("service_tier", Keep::All),
+                ("tools", Keep::Each(&TOOL)),
+                ("tool_usage", Keep::All),
+                ("output", Keep::Each(&CALL)),
             ]),
         ),
     ]);
