@@ -3738,6 +3738,13 @@ pub fn build_responses_bridge_stream(
                     let mut release: Vec<ChatChunk> = Vec::new();
                     let mut window_end = None;
                     let mut chunk = chunk;
+                    if let Some(chain) = output_guardrail.as_ref().filter(|_| (windowed || buffering) && !released) {
+                        crate::redact::redact_chunk_fields(
+                            chain.as_ref(),
+                            &mut chunk,
+                            &mut guard.comp().redacted_entity_counts,
+                        );
+                    }
                     match window.as_mut().filter(|_| !released) {
                         None => release.push(chunk),
                         Some(w) => {

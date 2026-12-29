@@ -4518,13 +4518,14 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
 
 /// The whole arguments (or custom tool input) a tool call item carries.
 fn whole_call(item: &Value) -> Option<ToolPiece> {
-    match item.get("type").and_then(Value::as_str)? {
-        "function_call" | "tool_search_call" | "mcp_call" => {
-            whole_arguments(item_arguments(item).as_deref())
-        }
-        "custom_tool_call" => whole_input(item.get("input").and_then(Value::as_str)),
-        _ => None,
+    if matches!(
+        item.get("type").and_then(Value::as_str)?,
+        "message" | "reasoning"
+    ) {
+        return None;
     }
+    whole_arguments(item_arguments(item).as_deref())
+        .or_else(|| whole_input(item.get("input").and_then(Value::as_str)))
 }
 
 fn whole_arguments(arguments: Option<&str>) -> Option<ToolPiece> {

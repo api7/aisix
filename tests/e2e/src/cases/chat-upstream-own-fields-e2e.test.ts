@@ -30,6 +30,7 @@ const BODY = {
   usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
 };
 const chunk = (rest: Json) => JSON.stringify({ ...META, object: "chat.completion.chunk", system_fingerprint: "fp_e2e", ...rest });
+const EMAIL = "jane.doe@example.com";
 const EVENTS = [
   chunk({ choices: [], prompt_filter_results: [{ prompt_index: 0, content_filter_results: FILTER }] }),
   chunk({ choices: [{ index: 0, delta: { role: "assistant", content: "one" }, finish_reason: null, content_filter_results: FILTER }], citations: TOP.citations }),
@@ -52,6 +53,18 @@ describe("an OpenAI-compatible upstream's own response fields", () => {
       upstreams.push(upstream);
       const pk = await seed.createProviderKey({ display_name: name, provider: "perplexity", adapter: "openai", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
       await seed.createModel({ display_name: name, provider: "perplexity", model_name: "sonar", provider_key_id: pk.id });
+    }
+    // Its first chunk quotes the answer in a field of its own.
+    const quoting = await startOpenAiUpstream({ streamEvents: [chunk({ choices: [], trace: { quote: `Mail ${EMAIL}` } }), ...EVENTS] });
+    upstreams.push(quoting);
+    const quotingKey = await seed.createProviderKey({ display_name: "quoting", provider: "perplexity", adapter: "openai", api_key: "sk-mock", api_base: `${quoting.baseUrl}/v1` });
+    for (const stream_processing_mode of ["window", "buffer_full"]) {
+      const guard = await seed.createGuardrail(
+        { name: `own-${stream_processing_mode}`, enabled: true, kind: "pii", hook_point: "output", stream_processing_mode, detectors: [{ type: "email", action: "mask" }] },
+        { attach: false },
+      );
+      const model = await seed.createModel({ display_name: `own-${stream_processing_mode}`, provider: "perplexity", model_name: "sonar", provider_key_id: quotingKey.id });
+      await seed.attachGuardrailToModel(guard.id, model.id);
     }
     await seed.createCachePolicy({ name: "own-fields", enabled: true, applies_to: "all" });
     await seed.createApiKey({ key_hash: createHash("sha256").update(CALLER).digest("hex"), allowed_models: ["*"] });
@@ -97,6 +110,18 @@ describe("an OpenAI-compatible upstream's own response fields", () => {
     expect(chunks).toHaveLength(include_usage ? 4 : 3);
     if (include_usage) expect(chunks[3]).toMatchObject({ choices: [], usage: { total_tokens: 5 }, moderation: TOP.moderation });
     for (const c of chunks) expect(c.system_fingerprint).toBe("fp_e2e");
+  });
+
+  test.for(["window", "buffer_full"])("are masked with the answer they quote (%s)", async (mode, ctx) => {
+    if (!app) return ctx.skip();
+    for (const [path, input] of [
+      ["/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] }],
+      ["/v1/responses", { input: "hi" }],
+    ] as const) {
+      const raw = await (await post(path, { model: `own-${mode}`, stream: true, ...input })).text();
+      expect(raw, path).toContain("Mail [EMAIL_REDACTED]");
+      expect(raw, path).not.toContain(EMAIL);
+    }
   });
 
   test.for([false, true])("sit beside the Responses fields without replacing one (stream %s)", async (stream, ctx) => {

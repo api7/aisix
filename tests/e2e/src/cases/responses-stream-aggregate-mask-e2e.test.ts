@@ -115,6 +115,7 @@ const WHOLE_CALLS: Record<string, string[]> = {
     { type: "response.mcp_call_arguments.done", arguments: MAIL_ARGS },
   ),
   "mcp_call-item-only": wholeCallFrames({ type: "mcp_call", server_label: "mail", name: "send_mail", arguments: MAIL_ARGS }),
+  mcp_approval_request: wholeCallFrames({ type: "mcp_approval_request", server_label: "mail", name: "send_mail", arguments: MAIL_ARGS }),
   tool_search_call: wholeCallFrames({ type: "tool_search_call", execution: "client", arguments: { query: EMAIL } }),
 };
 
