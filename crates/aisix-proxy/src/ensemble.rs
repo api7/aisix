@@ -356,6 +356,11 @@ impl ModelCaller for ProxyModelCaller<'_> {
                 effective.estimated,
             ))
             .await;
+        if let Some(failure) = response.failure() {
+            let mut error = CallError::from(failure);
+            error.provider_key_id.clone_from(&pk_entry.id);
+            return Err(error);
+        }
         Ok(ModelCallOutcome {
             provider_key_id: pk_entry.id.clone(),
             response,

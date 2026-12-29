@@ -170,6 +170,7 @@ pub async fn messages(
             captured_content,
             output_redactions,
             output_monitor_hits,
+            failure,
         }) => {
             // #932: fold the non-streaming response-side mask counts into
             // the per-request total before the terminal emit below.
@@ -239,7 +240,10 @@ pub async fn messages(
                     crate::request_metrics::Caller::new(&auth),
                     request_upstream,
                     status,
-                    crate::attempt::answered_error_source(false, &routing),
+                    failure.as_ref().map_or_else(
+                        || crate::attempt::answered_error_source(false, &routing),
+                        |failure| crate::attempt::error_source_of_class(failure.error_class),
+                    ),
                     elapsed,
                 );
             }
@@ -278,7 +282,10 @@ pub async fn messages(
                 let event_model_id = winner
                     .map(|w| w.target_model_id.as_str())
                     .unwrap_or(&model_id);
-                let attempt = winner.map(AttemptInfo::from_record).unwrap_or_default();
+                let mut attempt = winner.map(AttemptInfo::from_record).unwrap_or_default();
+                if let Some(failure) = &failure {
+                    failure.apply_to(&mut attempt);
+                }
                 // `latency_ms` is scoped to the winning attempt: the failed
                 // attempts before it emitted their own events above, so
                 // `elapsed` (whole request) would double-count them. The
@@ -1802,6 +1809,7 @@ async fn anthropic_passthrough_dispatch(
             // Streaming: the end-of-stream closure owns the counts.
             output_redactions: crate::redact::RedactionCounts::new(),
             output_monitor_hits: Vec::new(),
+            failure: None,
         })
     } else {
         // Non-streaming: deserialise and re-serialise as JSON. Decode
@@ -1992,6 +2000,7 @@ async fn anthropic_passthrough_dispatch(
             captured_content,
             output_redactions,
             output_monitor_hits,
+            failure: None,
         })
     }
 }
@@ -2779,6 +2788,7 @@ async fn cross_provider_dispatch(
             // Streaming: the end-of-stream closure owns the counts.
             output_redactions: crate::redact::RedactionCounts::new(),
             output_monitor_hits: Vec::new(),
+            failure: None,
         });
     }
 
@@ -2853,6 +2863,31 @@ async fn cross_provider_dispatch(
         messages_metrics_charge(&metrics),
     )
     .await;
+
+    // The provider broke off mid-answer. Not retried or failed over: the
+    // upstream answered, and billed it.
+    if let Some(failure) = resp.failure() {
+        let failed = Some(crate::attempt::StreamFailure::from_bridge(&failure));
+        let error = ProxyError::Bridge(failure);
+        crate::usage_attr::note_failure_request(snapshot, || {
+            serde_json::to_string(body).unwrap_or_default()
+        });
+        crate::usage_attr::note_client_error_body(snapshot, || error.anthropic_body());
+        return Ok(DispatchOutcome {
+            response: error.into_anthropic_response(),
+            provider_label,
+            upstream_protocol: bridge.wire_protocol(),
+            provider_key_id: provider_key_id.to_string(),
+            upstream_model,
+            metrics,
+            usage_handled_by_stream: false,
+            routing: RoutingTelemetry::default(),
+            captured_content: None,
+            output_redactions: crate::redact::RedactionCounts::new(),
+            output_monitor_hits: Vec::new(),
+            failure: failed,
+        });
+    }
 
     // #448 (#22): run output guardrails on the cross-provider response
     // before rendering it back as Anthropic JSON — the response is
@@ -2945,6 +2980,7 @@ async fn cross_provider_dispatch(
         captured_content,
         output_redactions,
         output_monitor_hits,
+        failure: None,
     })
 }
 
@@ -3580,6 +3616,7 @@ fn finish_reason_label(reason: &aisix_gateway::FinishReason) -> String {
         FinishReason::ContentFilter => "content_filter".into(),
         FinishReason::ToolCalls => "tool_calls".into(),
         FinishReason::Other(s) => s.clone(),
+        FinishReason::Failed(_) => "error".into(),
     }
 }
 
@@ -3796,6 +3833,9 @@ struct DispatchOutcome {
     /// Monitor-mode guardrail observations on the response side
     /// (AISIX-Cloud#562), same lifecycle as `output_redactions`.
     output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
+    /// The upstream failure a buffered answer reported in place of finishing.
+    /// `response` is then the error, and `metrics` what the upstream billed.
+    failure: Option<crate::attempt::StreamFailure>,
 }
 
 /// Dispatch error carrying the per-attempt telemetry accumulated before

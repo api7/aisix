@@ -2993,6 +2993,35 @@ async fn responses_cross_provider_to_target(
     )
     .await;
 
+    // The provider broke off mid-answer. Not retried or failed over: the
+    // upstream answered, and billed it.
+    if let Some(failure) = resp.failure() {
+        let failed = Some(crate::attempt::StreamFailure::from_bridge(&failure));
+        let error = ProxyError::Bridge(failure);
+        crate::usage_attr::note_failure_request(snapshot, || {
+            captured_prompt.clone().unwrap_or_default()
+        });
+        crate::usage_attr::note_client_error(snapshot, &error);
+        return Ok(ResponseDispatchSuccess {
+            response: error.into_response(),
+            provider: provider_label,
+            usage: Some(ResponseUsage {
+                failure: failed,
+                ..usage
+            }),
+            model_id: model_id.to_string(),
+            provider_key_id,
+            upstream_model: model.upstream_model().unwrap_or("unknown").to_string(),
+            routing: RoutingTelemetry::default(),
+            guardrail_blocked: false,
+            guardrail_block_message: String::new(),
+            usage_handled_by_stream: false,
+            output_redactions: crate::redact::RedactionCounts::new(),
+            output_monitor_hits: Vec::new(),
+            captured_content: None,
+        });
+    }
+
     // #719: run output guardrails on the bridged response before re-encoding
     // it as Responses JSON — the assistant text + tool calls are
     // client-visible output, scanned the same way /v1/chat/completions does.

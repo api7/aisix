@@ -154,8 +154,8 @@ async fn check_direct_model(
     )
     .with_deadline(timeout(cfg));
 
-    let _ = bridge.chat(&req, &ctx).await?;
-    Ok(())
+    let answer = bridge.chat(&req, &ctx).await?;
+    answer.failure().map_or(Ok(()), Err)
 }
 
 fn timeout(cfg: &BackgroundModelCheck) -> Duration {

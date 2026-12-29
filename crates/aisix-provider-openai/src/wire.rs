@@ -562,6 +562,10 @@ pub struct OpenAiChoice {
     pub finish_reason: Option<String>,
     #[serde(default)]
     pub logprobs: Option<serde_json::Value>,
+    /// The failure an aggregator (OpenRouter) reports on a choice when the
+    /// provider behind it broke off, beside `finish_reason: "error"`.
+    #[serde(default)]
+    pub error: Option<serde_json::Value>,
 }
 
 /// A message `content`: OpenAI's string, or the array of content parts
@@ -821,7 +825,13 @@ fn choice_into_parts(
     (
         c.index.unwrap_or(position as u32),
         message,
-        turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
+        match c.error.filter(aisix_gateway::in_band_error_reported) {
+            Some(error) => FinishReason::Failed(error),
+            None if c.finish_reason.as_deref() == Some("error") => {
+                FinishReason::Failed(serde_json::Value::Null)
+            }
+            None => turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
+        },
         c.logprobs.filter(|l| !l.is_null()),
     )
 }

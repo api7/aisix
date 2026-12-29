@@ -2297,7 +2297,7 @@ fn anthropic_stop_reason(reason: &FinishReason, refused: bool) -> &'static str {
         FinishReason::ContentFilter => "refusal",
         _ if refused => "refusal",
         FinishReason::ToolCalls => "tool_use",
-        FinishReason::Stop | FinishReason::Other(_) => "end_turn",
+        FinishReason::Stop | FinishReason::Other(_) | FinishReason::Failed(_) => "end_turn",
     }
 }
 

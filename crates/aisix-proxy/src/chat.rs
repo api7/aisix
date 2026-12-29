@@ -3744,6 +3744,40 @@ async fn dispatch(
         .commit_tokens(aisix_ratelimit::TokenCharge::new(total, usage_estimated))
         .await;
 
+    // What the upstream billed for an answer the caller does not get.
+    let charge = |bypass_reason: Option<String>, routing: RoutingTelemetry| UpstreamCharge {
+        provider_key_id: provider_key_id.clone(),
+        prompt_tokens: prompt_tokens_u32,
+        completion_tokens: completion_tokens_u32,
+        usage_estimated,
+        estimated_counts,
+        cached_prompt_tokens,
+        cache_write_tokens,
+        modality,
+        cache_creation_ttl,
+        reasoning_tokens,
+        upstream_total_tokens,
+        reasoning_folded_into_completion,
+        cache_creation_tokens,
+        cache_read_tokens,
+        provider_request_id: provider_request_id.clone(),
+        provider_model_version: provider_model_version.clone(),
+        service_tier: service_tier.clone(),
+        finish_reason: finish_reason.clone(),
+        bypass_reason: bypass_reason.unwrap_or_default(),
+        cache_status,
+        routing,
+    };
+    // Not retried or failed over: the upstream answered, and billed it.
+    if let Some(failure) = upstream.failure() {
+        return Err(DispatchFailure::new(
+            Some(model_id.clone()),
+            Some(charge(bypass_reason, routing.clone())),
+            ProxyError::Bridge(failure),
+        )
+        .with_routing(routing));
+    }
+
     let (output_verdict, hits) = resolved_chain
         .check_output_non_segment_observed(&upstream)
         .await;
@@ -3778,29 +3812,7 @@ async fn dispatch(
             // cache-status filters. Without these, an operator
             // auditing input-bypass would never see them on
             // output-blocked requests.
-            let charge = UpstreamCharge {
-                provider_key_id: provider_key_id.clone(),
-                prompt_tokens: prompt_tokens_u32,
-                completion_tokens: completion_tokens_u32,
-                usage_estimated,
-                estimated_counts,
-                cached_prompt_tokens,
-                cache_write_tokens,
-                modality,
-                cache_creation_ttl,
-                reasoning_tokens,
-                upstream_total_tokens,
-                reasoning_folded_into_completion,
-                cache_creation_tokens,
-                cache_read_tokens,
-                provider_request_id: provider_request_id.clone(),
-                provider_model_version: provider_model_version.clone(),
-                service_tier: service_tier.clone(),
-                finish_reason: finish_reason.clone(),
-                bypass_reason: bypass_reason.clone().unwrap_or_default(),
-                cache_status,
-                routing: routing.clone(),
-            };
+            let charge = charge(bypass_reason.clone(), routing.clone());
             // Per #153, the verdict's `reason` carries the matched-
             // pattern detail (the actual forbidden text from the
             // model's response). Echoing that back to the caller is
@@ -5113,6 +5125,7 @@ fn finish_reason_label(reason: &aisix_gateway::FinishReason) -> String {
         FinishReason::ContentFilter => "content_filter".into(),
         FinishReason::ToolCalls => "tool_calls".into(),
         FinishReason::Other(s) => s.clone(),
+        FinishReason::Failed(_) => "error".into(),
     }
 }
 

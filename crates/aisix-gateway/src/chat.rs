@@ -669,6 +669,9 @@ pub enum FinishReason {
     ContentFilter,
     ToolCalls,
     Other(String),
+    /// The provider failed while generating and said so on the choice. Holds
+    /// the `error` it reported there, `null` when it gave none.
+    Failed(Value),
 }
 
 /// Token usage stats from one upstream chat completion. The four
@@ -1638,6 +1641,29 @@ pub struct ChatResponse {
     pub service_tier: Option<ServiceTier>,
 }
 
+impl ChatResponse {
+    /// The failure a choice reports in place of finishing. The upstream
+    /// answered and billed the tokens in `usage`, but what the choice holds
+    /// is no answer.
+    pub fn failure(&self) -> Option<crate::BridgeError> {
+        let mut reasons = std::iter::once(&self.finish_reason)
+            .chain(self.more_choices.iter().map(|c| &c.finish_reason));
+        let error = reasons.find_map(|reason| match reason {
+            FinishReason::Failed(error) => Some(error),
+            _ => None,
+        })?;
+        let wire = crate::UpstreamWire::OpenAI;
+        crate::capture_in_band_error_value(&serde_json::json!({ "error": error }), wire).or(Some(
+            crate::BridgeError::UpstreamInBand {
+                status: None,
+                message: "the provider failed during generation".into(),
+                parsed: None,
+                wire,
+            },
+        ))
+    }
+}
+
 /// One choice of a multi-choice response, past the first.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1798,6 +1824,7 @@ impl FinishReason {
         match self {
             Self::Stop | Self::Length | Self::ContentFilter | Self::ToolCalls => 0,
             Self::Other(s) => s.capacity(),
+            Self::Failed(error) => json_value_heap_bytes(error),
         }
     }
 }
