@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import OpenAI from "openai";
+import OpenAI, { APIError } from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
   spawnApp,
+  startMockSls,
   waitConfigPropagation,
+  waitForSlsLog,
+  type MockSls,
   type SpawnedApp,
 } from "../harness/index.js";
 
@@ -21,7 +24,8 @@ import {
 //      `statistics.token_count` sums into OpenAI-shape usage.
 //   2. Bedrock Titan: one SigV4-signed InvokeModel per input text
 //      (`{"inputText": …}`), vectors reassembled in input order. Text V2
-//      takes `normalize` and `embedding_types`; G1 takes neither.
+//      takes `normalize` and `embedding_types`; G1 takes neither. A batch
+//      that fails part-way is accounted for the texts already embedded.
 
 const CALLER_PLAINTEXT = "sk-nembed-e2e-caller";
 const CALLER_KEY_HASH = createHash("sha256")
@@ -36,6 +40,7 @@ interface RecordingUpstream {
 
 async function startJsonUpstream(
   reply: (path: string, body: string) => unknown,
+  status: () => number = () => 200,
 ): Promise<RecordingUpstream> {
   const received: RecordingUpstream["received"] = [];
   const server: Server = createServer((req, res) => {
@@ -57,7 +62,7 @@ async function startJsonUpstream(
         ),
       });
       const answer = reply(path, body);
-      res.statusCode = 200;
+      res.statusCode = status();
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify(answer));
     });
@@ -83,6 +88,7 @@ describe("native-provider embeddings e2e (#723)", () => {
   let etcdReachable = false;
   const upstreams: RecordingUpstream[] = [];
   let client: OpenAI;
+  let sls: MockSls | undefined;
 
   const modelListed = (name: string) => async () => {
     const res = await fetch(`${app!.proxyUrl}/v1/models`, {
@@ -98,8 +104,21 @@ describe("native-provider embeddings e2e (#723)", () => {
     etcdReachable = await etcd.ping();
     if (!etcdReachable) return;
 
-    app = await spawnApp();
+    sls = await startMockSls();
+    app = await spawnApp({
+      extraEnv: { SLS_CRED_MOCK_AK_ID: "mock-akid", SLS_CRED_MOCK_AK_SECRET: "mock-secret" },
+    });
     seed = new SeedClient(etcd, app.etcdPrefix);
+    await seed.createObservabilityExporter({
+      name: "sls-nembed",
+      enabled: true,
+      kind: "aliyun_sls",
+      endpoint: sls.url,
+      project: "aisix-e2e-obs",
+      logstore: "nembed",
+      credential_ref: "mock",
+      content_mode: "metadata_only",
+    });
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
       allowed_models: ["*"],
@@ -112,6 +131,7 @@ describe("native-provider embeddings e2e (#723)", () => {
 
   afterAll(async () => {
     await app?.exit();
+    await sls?.close();
     await Promise.all(upstreams.map((u) => u.close()));
   });
 
@@ -281,5 +301,47 @@ describe("native-provider embeddings e2e (#723)", () => {
       { inputText: "a", normalize: false, embeddingTypes: ["binary"] },
       { inputText: "a" },
     ]);
+  });
+
+  test("a titan batch that fails part-way records and limits the tokens already spent", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    let calls = 0;
+    const upstream = await startJsonUpstream(
+      () => {
+        calls += 1;
+        return calls === 3
+          ? { message: "the third text is refused" }
+          : { embedding: [0.5], inputTextTokenCount: 40 };
+      },
+      () => (calls === 3 ? 400 : 200),
+    );
+    upstreams.push(upstream);
+    const pk = await bedrockKey("titan-partial-pk", upstream.baseUrl);
+    await seed.createModel({
+      display_name: "titan-partial",
+      provider: "bedrock",
+      model_name: "amazon.titan-embed-text-v2:0",
+      provider_key_id: pk.id,
+      rate_limit: { tpm: 50 },
+    });
+    await waitConfigPropagation(modelListed("titan-partial"));
+
+    const embed = (input: string[]) =>
+      client.embeddings
+        .create({ model: "titan-partial", input }, { maxRetries: 0 })
+        .then(() => 200, (e: APIError) => e.status);
+    expect(await embed(["a", "b", "c", "d"])).toBe(400);
+    // Failed at the third text, and not retried from the first one.
+    expect(calls).toBe(3);
+    const row = await waitForSlsLog(
+      sls!,
+      "nembed",
+      (l) => l.get("requested_model") === "titan-partial" && l.get("status_code") === "400",
+      "the failed batch's usage event",
+    );
+    expect(row.get("prompt_tokens")).toBe("80");
+    // Those 80 tokens are over the model's 50 per minute.
+    expect(await embed(["a"])).toBe(429);
+    expect(calls).toBe(3);
   });
 });

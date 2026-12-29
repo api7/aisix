@@ -815,6 +815,16 @@ where
                             member.refund_resource().await;
                         }
                     }
+                    // Several upstream calls can make one attempt; what the
+                    // ones before the failure cost counts as any usage does.
+                    let billed = aisix_gateway::response_tap::billed_prompt_tokens();
+                    if billed > 0 {
+                        let charge = aisix_ratelimit::TokenCharge::reported(u64::from(billed));
+                        request_reservation.add_tokens(charge);
+                        if let Some(member) = member_reservation.take() {
+                            member.into_combined().commit_tokens(charge).await;
+                        }
+                    }
                     let (retryable, budget_covers) = match &e {
                         ProxyError::Bridge(be) => (
                             is_retryable(be, retry_on_429, fallback_statuses) && permit(be),

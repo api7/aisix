@@ -1519,7 +1519,12 @@ impl Bridge for BedrockBridge {
                     })?;
                     parsed.into_parts()
                 };
-                let (embedding, token_count) = embedded.await?;
+                let (embedding, token_count) = embedded.await.inspect_err(|_| {
+                    // The texts before this one were embedded and charged.
+                    aisix_gateway::response_tap::note_billed_prompt_tokens(
+                        prompt_tokens.min(u64::from(u32::MAX)) as u32,
+                    );
+                })?;
                 if let Some(token_count) = token_count {
                     prompt_tokens += token_count;
                 } else {
