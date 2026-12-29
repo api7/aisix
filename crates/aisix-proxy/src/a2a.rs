@@ -572,6 +572,15 @@ async fn dispatch(
                     &mut found,
                 )
                 .await
+            if call.operation == "agent/getAuthenticatedExtendedCard" {
+                if let Some(card) = response_value
+                    .get_mut("result")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    let base = gateway_base(&parts.uri, &parts.headers).unwrap_or_default();
+                    rewrite_card_fields(card, &format!("{base}/a2a/{agent}"));
+                }
+            }
                 .err();
                 call.record(found);
                 call.applied_guardrails = guardrail_chain.applied().to_vec();
@@ -1130,14 +1139,27 @@ async fn agent_card(
 fn rewrite_card_urls(card: &mut aisix_a2a::AgentCard, gateway_url: &str) {
     card.url = gateway_url.to_string();
     for key in ["supportedInterfaces", "additionalInterfaces"] {
-        let Some(serde_json::Value::Array(interfaces)) = card.rest.get_mut(key) else {
+        let Some(serde_json::Value::Array(interfaces)) = card.get_mut(key) else {
             continue;
         };
         for interface in interfaces {
             if let Some(url) = interface.get_mut("url") {
                 *url = serde_json::Value::String(gateway_url.to_string());
+///
+/// `signatures` cover the addresses, so none of them still holds: the card is
+/// served unsigned rather than with a signature that reads as tampering.
             }
         }
+    rewrite_card_fields(&mut card.rest, gateway_url);
+}
+
+/// [`rewrite_card_urls`] over a card's JSON object, for the extended card an
+/// agent answers a call with. A 1.0 one has no top-level `url`.
+fn rewrite_card_fields(card: &mut serde_json::Map<String, serde_json::Value>, gateway_url: &str) {
+    card.remove("signatures");
+    if let Some(url) = card.get_mut("url") {
+        *url = serde_json::Value::String(gateway_url.to_string());
+    }
     }
 }
 
