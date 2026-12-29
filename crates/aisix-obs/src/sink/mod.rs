@@ -124,7 +124,8 @@ impl SinkError {
 /// Whether a receiver's HTTP status is worth retrying: 5xx, 408 and 429.
 /// Every other failure status is a config / auth / payload error that the
 /// same batch meets again on retry. Shared by every HTTP-speaking sink so
-/// the family cannot drift apart again.
+/// the family cannot drift apart again; OTLP, whose protocol names the
+/// retryable statuses, allows fewer.
 pub(crate) fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     status.is_server_error()
         || status == reqwest::StatusCode::REQUEST_TIMEOUT

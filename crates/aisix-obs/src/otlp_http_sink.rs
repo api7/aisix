@@ -916,9 +916,14 @@ impl ObservabilitySink for OtlpSink {
                     status,
                     text.chars().take(200).collect::<String>()
                 );
-                // 5xx / 408 / 429 are worth retrying; other 4xx are
-                // config/auth/payload errors that will fail identically.
-                Err(crate::sink::http_status_error(status, retry_after, detail))
+                // The statuses OTLP/HTTP lets a client retry; it must drop
+                // the data on any other.
+                match status.as_u16() {
+                    429 | 502 | 503 | 504 => {
+                        Err(crate::sink::http_status_error(status, retry_after, detail))
+                    }
+                    _ => Err(SinkError::Permanent(detail)),
+                }
             }
             // Connect / DNS / timeout — transient by nature. reqwest's
             // Display hides the cause in `source()` — chain it.
@@ -3858,33 +3863,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn otlp_sink_classifies_5xx_as_transient() {
-        let server = wiremock::MockServer::builder().start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(wiremock::ResponseTemplate::new(503))
-            .mount(&server)
-            .await;
-        let sink = OtlpSink::new("e", server.uri(), BTreeMap::new(), otlp_test_client());
-        let err = sink
-            .append_batch(&batch_of(1), &IdempotencyMarker::None)
-            .await
-            .unwrap_err();
-        assert!(err.is_transient(), "5xx must be retryable: {err}");
-    }
-
-    #[tokio::test]
-    async fn otlp_sink_classifies_4xx_as_permanent() {
-        let server = wiremock::MockServer::builder().start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(wiremock::ResponseTemplate::new(400))
-            .mount(&server)
-            .await;
-        let sink = OtlpSink::new("e", server.uri(), BTreeMap::new(), otlp_test_client());
-        let err = sink
-            .append_batch(&batch_of(1), &IdempotencyMarker::None)
-            .await
-            .unwrap_err();
-        assert!(!err.is_transient(), "4xx must be permanent: {err}");
+    async fn only_the_statuses_otlp_names_are_retried() {
+        for (status, retried) in [
+            (400, false),
+            (408, false),
+            (429, true),
+            (500, false),
+            (501, false),
+            (502, true),
+            (503, true),
+            (504, true),
+        ] {
+            let server = wiremock::MockServer::builder().start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let sink = OtlpSink::new("e", server.uri(), BTreeMap::new(), otlp_test_client());
+            let err = sink
+                .append_batch(&batch_of(1), &IdempotencyMarker::None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.is_transient(), retried, "{status}: {err}");
+        }
     }
 
     /// The `last_error` a pipeline records for `sink`'s first failed
