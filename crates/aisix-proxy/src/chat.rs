@@ -266,6 +266,33 @@ impl Upstream {
         }
     }
 
+    /// See [`crate::stream_timeout::feed_first_chunk_latency`].
+    fn feed_first_chunk_latency(
+        self,
+        state: &ProxyState,
+        model_id: &str,
+        attempt_started: Instant,
+    ) -> Self {
+        use crate::stream_timeout::feed_first_chunk_latency;
+        let status = &state.runtime_status;
+        match self {
+            Self::Chunks(s) => Self::Chunks(feed_first_chunk_latency(
+                s,
+                status,
+                model_id,
+                attempt_started,
+                |_| true,
+            )),
+            Self::Native(s) => Self::Native(feed_first_chunk_latency(
+                s,
+                status,
+                model_id,
+                attempt_started,
+                |frame| !frame.chunks.is_empty(),
+            )),
+        }
+    }
+
     /// Wait for the first chunk (a native stream's first frame with data),
     /// so a failure there fails over before the response is committed.
     /// What was read goes back in front of the rest.
@@ -2233,6 +2260,7 @@ async fn dispatch(
             /// this attempt alone, matching the failed-attempt events and
             /// the non-streaming winner (#655 contract in `usage.rs`).
             attempt_started: Instant,
+            in_flight: crate::health::InFlightGuard,
         }
         let mut won: Option<StreamWin> = None;
         // The winning target's own model-layer reservation (routing dispatch
@@ -2367,6 +2395,11 @@ async fn dispatch(
                     }
                 };
                 let attempt_started = Instant::now();
+                // least_busy: this target counts as in-flight from here on. The
+                // winner's guard moves into the on_complete closure, like
+                // `stream_concurrency_hold`, so the count stays raised until
+                // the stream completes or is cancelled.
+                let in_flight = state.runtime_status.begin_in_flight(&attempt.id);
                 // Connect, then — only when a streaming budget is configured
                 // ON THE RESOURCES — peek the first chunk so a slow or
                 // erroring first token fails over before the 200 is
@@ -2406,7 +2439,7 @@ async fn dispatch(
                                 // timeout on the rest.
                                 up.peek().await
                             } else {
-                                Ok(up)
+                                Ok(up.feed_first_chunk_latency(state, &attempt.id, attempt_started))
                             }
                         }
                     };
@@ -2415,10 +2448,12 @@ async fn dispatch(
                     Ok(upstream) => {
                         state.health.record_success(&model.display_name);
                         state.runtime_status.mark_healthy(&attempt.id);
-                        // Feed the least_latency EWMA. For streaming this is
-                        // time-to-first-response (upstream stream established) —
-                        // the routing-relevant latency signal.
-                        state.runtime_status.record_latency(&attempt.id, latency_ms);
+                        // Feed the least_latency EWMA with the time to the
+                        // first chunk, awaited above; a stream that was not
+                        // peeked feeds it itself.
+                        if timeouts.stream_configured {
+                            state.runtime_status.record_latency(&attempt.id, latency_ms);
+                        }
                         stream_routing.record(
                             state,
                             AttemptRecord {
@@ -2446,11 +2481,21 @@ async fn dispatch(
                             idx,
                             kind,
                             attempt_started,
+                            in_flight,
                         });
                         won_member_reservation = member_reservation;
                         break 'targets;
                     }
                     Err(err) => {
+                        // Released before the backoff, which has no request
+                        // at the target.
+                        drop(in_flight);
+                        target_gate
+                            .settle_failed(
+                                member_reservation,
+                                crate::attempt::spent_a_request(&err),
+                            )
+                            .await;
                         stream_routing.record(
                             state,
                             AttemptRecord {
@@ -2541,6 +2586,7 @@ async fn dispatch(
             idx: winner_idx,
             kind: winner_kind,
             attempt_started: winner_attempt_started,
+            in_flight: in_flight_hold,
         } = won;
         let model = &model;
         // Hold concurrency for the stream's full lifetime instead of
@@ -2562,12 +2608,6 @@ async fn dispatch(
         }
         let post_stream_keys = reservation.keys();
         let stream_concurrency_hold = reservation.into_stream_hold();
-        // least_busy: keep this target counted as in-flight for the stream's
-        // full lifetime. Like `stream_concurrency_hold`, the guard is moved
-        // into the on_complete closure (dropped there), so the count stays
-        // raised until the stream completes or is cancelled — the window a
-        // concurrent routing decision must see this target as loaded.
-        let in_flight_hold = state.runtime_status.begin_in_flight(&winner_target_id);
         // Capture everything the stream-completion callback needs so
         // it can fire `emit_usage_event` once the terminal SSE chunk
         // has yielded its `usage` block. Telemetry emission has to
@@ -3631,9 +3671,8 @@ async fn dispatch(
             let attempt_started = Instant::now();
             // least_busy: count this target as in-flight for the upstream
             // call. The response is fully buffered, so the target is done
-            // once `bridge.chat` returns; the guard drops at the end of this
-            // attempt's scope on both the success-break and failure paths.
-            let _in_flight = state.runtime_status.begin_in_flight(&attempt.id);
+            // once `bridge.chat` returns.
+            let in_flight = state.runtime_status.begin_in_flight(&attempt.id);
             // Mapped per attempt and handed over by value: a rewritten request
             // is a whole-request copy, which the bridge drops once it has
             // built the wire body rather than keeping it for the upstream wait.
@@ -3655,6 +3694,7 @@ async fn dispatch(
             )
             .await;
             let attempt_latency_ms = crate::attempt::measured_ms(attempt_started.elapsed());
+            drop(in_flight);
             match result {
                 Ok((resp, raw)) => {
                     native_raw = raw;
@@ -3693,6 +3733,9 @@ async fn dispatch(
                     break;
                 }
                 Err(err) => {
+                    target_gate
+                        .settle_failed(member_reservation, crate::attempt::spent_a_request(&err))
+                        .await;
                     routing.record(
                         state,
                         AttemptRecord {

@@ -924,8 +924,11 @@ async fn dispatch(
             {
                 Ok(mut outcome) => {
                     let latency_ms = crate::attribution::answered_attempt_ms(attempt_started);
-                    // Feed the least_latency EWMA for this target.
-                    state.runtime_status.record_latency(&target.id, latency_ms);
+                    // Feed the least_latency EWMA for this target. A stream
+                    // whose first chunk was not awaited here feeds it itself.
+                    if timeouts.stream_configured || !outcome.usage_handled_by_stream {
+                        state.runtime_status.record_latency(&target.id, latency_ms);
+                    }
                     let refusal = outcome.response.as_ref().err();
                     let (error_class, error_message) =
                         refusal.map(attempt_error_from_proxy).unwrap_or_default();
@@ -973,6 +976,12 @@ async fn dispatch(
                     return Ok(outcome);
                 }
                 Err(e) => {
+                    target_gate
+                        .settle_failed(
+                            member_reservation.take(),
+                            crate::attempt::spent_a_request_from_proxy(&e),
+                        )
+                        .await;
                     let retryable = matches!(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
@@ -1559,7 +1568,13 @@ async fn anthropic_passthrough_dispatch(
                     .chain(wrapped),
                 )
             } else {
-                wrapped
+                crate::stream_timeout::feed_first_chunk_latency(
+                    wrapped,
+                    &state.runtime_status,
+                    model_id,
+                    attempt_started,
+                    |_| true,
+                )
             };
 
         // Issue #245: parity with the OpenAI streaming fix (#225 /
@@ -2607,7 +2622,13 @@ async fn cross_provider_dispatch(
                 .chain(upstream),
             )
         } else {
-            upstream
+            crate::stream_timeout::feed_first_chunk_latency(
+                upstream,
+                &state.runtime_status,
+                model_id,
+                attempt_started,
+                |_| true,
+            )
         };
         state.health.record_success(&model.display_name);
         state.runtime_status.mark_healthy(model_id);

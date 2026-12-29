@@ -818,6 +818,21 @@ pub(crate) fn relayed_failure(status: u16, body: &[u8]) -> (&'static str, String
     (routing_error_class(&err), attempt_error_message(&err))
 }
 
+/// Whether a failed attempt used up a request of the limits it was admitted
+/// under: it reached the upstream. A redrive refused by a limit did so in an
+/// earlier turn.
+pub(crate) fn spent_a_request(err: &BridgeError) -> bool {
+    err.reached_upstream() || matches!(err, BridgeError::RedriveRateLimited { .. })
+}
+
+/// [`spent_a_request`] for a failure the handler already wrapped.
+pub(crate) fn spent_a_request_from_proxy(err: &ProxyError) -> bool {
+    match err {
+        ProxyError::Bridge(err) => spent_a_request(err),
+        other => attempt_reached_upstream(other),
+    }
+}
+
 /// Whether a failed attempt actually reached its upstream — the
 /// `AttemptRecord::dispatched` value for the `ProxyError`-typed dispatch
 /// loops (`/v1/messages`, `/v1/responses`), mirroring

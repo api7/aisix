@@ -965,8 +965,11 @@ async fn dispatch(
             match result {
                 Ok(mut success) => {
                     let latency_ms = crate::attribution::answered_attempt_ms(attempt_started);
-                    // Feed the least_latency EWMA for this target.
-                    state.runtime_status.record_latency(&target.id, latency_ms);
+                    // Feed the least_latency EWMA for this target. A stream
+                    // whose first chunk was not awaited here feeds it itself.
+                    if timeouts.stream_configured || !success.usage_handled_by_stream {
+                        state.runtime_status.record_latency(&target.id, latency_ms);
+                    }
                     let (status, failure) = success.telemetry_outcome();
                     let (error_class, error_message) = failure
                         .map(|failure| {
@@ -1026,6 +1029,12 @@ async fn dispatch(
                     return Ok(success);
                 }
                 Err(e) => {
+                    target_gate
+                        .settle_failed(
+                            member_reservation.take(),
+                            crate::attempt::spent_a_request_from_proxy(&e),
+                        )
+                        .await;
                     let retryable = matches!(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
@@ -2150,6 +2159,17 @@ async fn responses_to_target(
         } else {
             wrapped
         };
+        let body_stream = if timeouts.stream_configured {
+            body_stream
+        } else {
+            crate::stream_timeout::feed_first_chunk_latency(
+                body_stream,
+                &state.runtime_status,
+                model_id,
+                attempt_started,
+                |_| true,
+            )
+        };
         // #808: wrap the verbatim byte stream so the terminal
         // `response.completed` SSE event's `usage` block is parsed in-flight
         // and a UsageEvent is emitted from the stream's Drop guard at
@@ -2720,7 +2740,13 @@ async fn responses_cross_provider_to_target(
                 .chain(upstream),
             )
         } else {
-            upstream
+            crate::stream_timeout::feed_first_chunk_latency(
+                upstream,
+                &state.runtime_status,
+                model_id,
+                attempt_started,
+                |_| true,
+            )
         };
         // Health tracks the concrete resolved target, not the (possibly
         // group-alias) requested model — matching the non-streaming branch.

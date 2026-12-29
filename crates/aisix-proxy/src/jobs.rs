@@ -2563,7 +2563,7 @@ async fn relay_file(
     url: &str,
     asked: &Method,
     request_id: &str,
-    reservation: crate::quota::QuotaReservations,
+    reservation: aisix_ratelimit::MultiReservation,
 ) -> Result<Response, ProxyError> {
     let upstream = open_upstream(
         state,
@@ -2592,7 +2592,7 @@ async fn relay_file(
             budget,
             stalled.clone(),
         );
-        let stream_hold = reservation.into_combined().into_stream_hold();
+        let stream_hold = reservation.into_stream_hold();
         let on_end = RelayEnd::default();
         let ended = on_end.clone();
         let chunks = async_stream::stream! {

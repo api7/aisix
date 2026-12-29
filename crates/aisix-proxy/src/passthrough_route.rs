@@ -1192,8 +1192,7 @@ async fn dispatch(
         pk_entry.as_ref().map(|pk| pk.id.as_str()),
     )
     .await
-    .map_err(|e| RouteError::of(e, &auth))?
-    .into_combined();
+    .map_err(|e| RouteError::of(e, &auth))?;
 
     builder = builder.header("x-aisix-request-id", &client.request_id);
 

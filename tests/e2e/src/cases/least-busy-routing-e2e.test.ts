@@ -7,6 +7,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitStatusConfigSynced,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -152,5 +153,45 @@ describe("least-busy (least_busy) routing e2e", () => {
     // A took only the occupy request; B took the diverted one.
     expect(slow.receivedRequests.length - slowBase).toBe(1);
     expect(fast.receivedRequests.length - fastBase).toBe(1);
+  });
+
+  test("counts a stream from the moment it is sent, not from its first chunk", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const event = JSON.stringify({
+      id: "c",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "gpt-4o-mini",
+      choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+    });
+    const targets = await Promise.all(
+      [0, 1].map(() =>
+        startOpenAiUpstream({ streamEvents: [event, "[DONE]"], responseDelayMs: 800 }),
+      ),
+    );
+    upstreams.push(...targets);
+    for (const [i, upstream] of targets.entries()) {
+      await createOpenAiModel(`busy-stream-${i}`, upstream);
+    }
+    await seed.createModel({
+      display_name: "busy-stream",
+      routing: {
+        strategy: "least_busy",
+        targets: [{ model: "busy-stream-0" }, { model: "busy-stream-1" }],
+      },
+    });
+    await waitStatusConfigSynced(app.metricsUrl, seed);
+    const stream = async () => {
+      const chunks = await client().chat.completions.create({
+        model: "busy-stream",
+        messages: [{ role: "user", content: "hi" }],
+        stream: true,
+      });
+      for await (const _ of chunks);
+    };
+    const first = stream();
+    while (targets[0]!.receivedRequests.length === 0) await new Promise((r) => setTimeout(r, 10));
+    await Promise.all([first, stream()]);
+    expect(targets.map((u) => u.receivedRequests.length)).toEqual([1, 1]);
   });
 });

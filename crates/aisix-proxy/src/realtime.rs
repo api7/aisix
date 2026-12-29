@@ -895,8 +895,7 @@ async fn prepare(
         (!caller_credential).then_some(pk_entry.as_ref()),
         Some(&pk_entry.id),
     )
-    .await?
-    .into_combined();
+    .await?;
 
     let provider_label = model.provider.clone().unwrap_or_default();
     Ok(Prepared {
