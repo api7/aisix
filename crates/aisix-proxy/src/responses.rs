@@ -5404,13 +5404,12 @@ fn responses_reasoning_text(resp: &Value) -> String {
 /// What the model generated in a buffered Response object, for the token
 /// estimate.
 fn responses_estimate_text(resp: &Value) -> String {
-    format!(
-        "{}\n{}",
-        responses_reasoning_text(resp),
-        responses_output_text(resp)
-    )
-    .trim_start_matches('\n')
-    .to_owned()
+    let reasoning = responses_reasoning_text(resp);
+    let output = responses_output_text(resp);
+    if reasoning.is_empty() {
+        return output;
+    }
+    format!("{reasoning}\n{output}")
 }
 
 /// [`responses_estimate_text`] of a buffered SSE body.
@@ -6121,6 +6120,16 @@ fn emit_access_log(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_answer_of_newlines_is_estimated_as_generated() {
+        let answer = |text: &str| {
+            serde_json::json!({"output": [{"type": "message",
+                "content": [{"type": "output_text", "text": text}]}]})
+        };
+        assert_eq!(super::responses_estimate_text(&answer("\n")), "\n");
+        assert_eq!(super::responses_estimate_text(&answer("\nhi")), "\nhi");
+    }
+
     /// Serializing the borrowed request with only `model` swapped gives the
     /// same bytes as cloning it, rewriting `model` and serializing the clone.
     #[test]

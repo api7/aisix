@@ -972,15 +972,30 @@ fn redact_call_encoded(
     encoded: &mut String,
     counts: &mut RedactionCounts,
 ) {
-    use crate::responses_bridge::{wrap_custom_tool_input, wrapped_custom_tool_input};
-    let input = wrapped
+    use crate::responses_bridge::{
+        cut_custom_tool_input, wrap_custom_tool_input, wrapped_custom_tool_input,
+    };
+    let whole = wrapped
         .then(|| wrapped_custom_tool_input(encoded))
         .flatten();
-    let Some(mut input) = input else {
+    let cut = || wrapped.then(|| cut_custom_tool_input(encoded)).flatten();
+    let is_whole = whole.is_some();
+    let Some(mut input) = whole.or_else(cut) else {
         return redact_json_encoded(chain, dir, encoded, counts);
     };
     let mut local = RedactionCounts::new();
     apply_to_string(chain, dir, &mut input, &mut local);
+    if !is_whole {
+        // A call that is broken rather than cut short reaches the caller as
+        // it is written. Offered either way: every walk offers the same slots.
+        let mut raw = encoded.clone();
+        let mut echo = RedactionCounts::new();
+        apply_to_string(chain, Direction::OutputEcho, &mut raw, &mut echo);
+        if local.is_empty() && !echo.is_empty() {
+            *encoded = raw;
+            merge_counts(counts, echo);
+        }
+    }
     if !local.is_empty() {
         *encoded = wrap_custom_tool_input(&input);
         merge_counts(counts, local);
@@ -4376,6 +4391,35 @@ mod tests {
         });
         let names = names.iter().filter(|s| s.text == "content").count();
         assert_eq!(names, 2);
+    }
+
+    /// A freeform input cut short is judged as the caller reads it, with its
+    /// escapes decoded, and a mask leaves it a whole wrapper object.
+    #[test]
+    fn a_cut_wrapped_input_is_masked_decoded() {
+        let chain = both();
+        for (arguments, masked) in [
+            (
+                r#"{"content":"ask \u0061@x.com now"#,
+                r#"{"content":"ask [EMAIL_REDACTED] now"}"#,
+            ),
+            (r#"{"content":"ask no one"#, r#"{"content":"ask no one"#),
+            (
+                r#"{"content":"hi","to":"a@x.com"#,
+                r#"{"content":"hi","to":"[EMAIL_REDACTED]"#,
+            ),
+        ] {
+            let mut encoded = arguments.to_owned();
+            let mut counts = RedactionCounts::new();
+            redact_call_encoded(
+                chain.as_ref(),
+                Direction::Output,
+                true,
+                &mut encoded,
+                &mut counts,
+            );
+            assert_eq!(encoded, masked);
+        }
     }
 
     /// The bridged encoder now emits reasoning-summary frames alongside the

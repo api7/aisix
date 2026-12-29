@@ -116,6 +116,14 @@ const REPLIES: Record<string, Reply> = {
       "data: [DONE]\n\n",
     ],
   },
+  "cited-after-refusal": {
+    frames: [
+      chunk({ role: "assistant", refusal: "Not that one." }),
+      chunk({ content: FIRST, annotations: [CITATIONS[0]] }),
+      chunk({}, "stop", CHAT_USAGE),
+      "data: [DONE]\n\n",
+    ],
+  },
   "cited-json": {
     json: {
       id: "chatcmpl-1", object: "chat.completion", created: 1, model: "m",
@@ -216,6 +224,7 @@ describe("events of a Responses or Chat stream beyond plain text", () => {
       ["answer-no-usage", "answer-no-usage", native],
       ["repeated", "repeated", native, remote.id],
       ["cited-stream", "cited-stream", chatOnly],
+      ["cited-after-refusal", "cited-after-refusal", chatOnly],
       ["cited-json", "cited-json", chatOnly],
       ["empty-finish", "empty-finish", chatOnly],
       ["overflow", "overflow", chatOnly, capped.id],
@@ -332,6 +341,17 @@ describe("events of a Responses or Chat stream beyond plain text", () => {
     const output = (ev.at(-1)?.response.output as Json[]).filter((i) => i.type === "message");
     const late = { ...annotation, end_index: 5, url: "https://a.example", title: "https://a.example" };
     expect(output.map((i) => i.content[0].annotations)).toEqual([[late], [annotation]]);
+  });
+
+  test("a refusal before the answer does not move the answer's citations", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const ev = events(await (await respond("cited-after-refusal")).text());
+    const output = ev.at(-1)?.response.output as Json[];
+    expect(output.map((i) => i.content[0])).toMatchObject([
+      { type: "refusal", refusal: "Not that one." },
+      { type: "output_text", text: FIRST, annotations: [{ url: "https://a.example", start_index: 0, end_index: 5 }] },
+    ]);
+    expect(output[0]!.content[0]).not.toHaveProperty("annotations");
   });
 
   test("a bridged JSON answer carries its citations", async (ctx) => {

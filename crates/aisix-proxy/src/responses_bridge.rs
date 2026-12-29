@@ -1249,19 +1249,26 @@ pub(crate) fn wrap_custom_tool_input(input: &str) -> String {
 /// payload. One the answer was `truncated` in yields the input up to the cut,
 /// without the wrapper's opening around it.
 fn custom_tool_input(arguments: &str, truncated: bool) -> String {
-    let opened = || {
+    wrapped_custom_tool_input(arguments)
+        .or_else(|| {
+            truncated
+                .then(|| cut_custom_tool_input(arguments))
+                .flatten()
+        })
+        .unwrap_or_else(|| arguments.to_string())
+}
+
+/// The freeform input so far inside a wrapper object cut short in its string
+/// or right after it.
+pub(crate) fn cut_custom_tool_input(arguments: &str) -> Option<String> {
+    wrapped_custom_tool_input(&format!("{arguments}}}")).or_else(|| {
         // A cut inside an escape sequence leaves up to eleven characters
         // (`\ud83d\ude0`) that say nothing yet.
-        wrapped_custom_tool_input(&format!("{arguments}}}")).or_else(|| {
-            (0..12)
-                .filter_map(|cut| arguments.split_at_checked(arguments.len().checked_sub(cut)?))
-                .filter(|(_, rest)| rest.is_empty() || rest.starts_with('\\'))
-                .find_map(|(whole, _)| wrapped_custom_tool_input(&format!("{whole}\"}}")))
-        })
-    };
-    wrapped_custom_tool_input(arguments)
-        .or_else(|| truncated.then(opened).flatten())
-        .unwrap_or_else(|| arguments.to_string())
+        (0..12)
+            .filter_map(|cut| arguments.split_at_checked(arguments.len().checked_sub(cut)?))
+            .filter(|(_, rest)| rest.is_empty() || rest.starts_with('\\'))
+            .find_map(|(whole, _)| wrapped_custom_tool_input(&format!("{whole}\"}}")))
+    })
 }
 
 /// The freeform input inside `arguments`, when they are the wrapper object.
@@ -3130,7 +3137,12 @@ impl ResponsesSseEncoder {
         };
         let output_index = self.text_output_index;
         let text = std::mem::take(&mut self.text_accum);
-        let len = text.chars().count() as u64;
+        // An annotation's offsets count the answer's text alone.
+        let len = if self.text_refusal {
+            0
+        } else {
+            text.chars().count() as u64
+        };
         let base = self.text_done_chars;
         self.cite_closed_text();
         self.text_done_chars += len;
@@ -3138,9 +3150,10 @@ impl ResponsesSseEncoder {
         let (now, later) = std::mem::take(&mut self.annotations)
             .into_iter()
             .partition(|a| {
-                a.pointer("/url_citation/start_index")
-                    .and_then(Value::as_u64)
-                    .is_none_or(|start| start < base + len)
+                !self.text_refusal
+                    && a.pointer("/url_citation/start_index")
+                        .and_then(Value::as_u64)
+                        .is_none_or(|start| start < base + len)
             });
         self.annotations = later;
         let now: Vec<Value> = now;
@@ -3213,7 +3226,7 @@ impl ResponsesSseEncoder {
         let mut base = 0;
         for (_, item) in &mut self.text_done {
             let part = &mut item["content"][0];
-            let text = part.get("text").or_else(|| part.get("refusal"));
+            let text = part.get("text");
             let len = text.and_then(Value::as_str).unwrap_or("").chars().count() as u64;
             if let Some(cited) = part.get_mut("annotations").and_then(Value::as_array_mut) {
                 cited.extend(

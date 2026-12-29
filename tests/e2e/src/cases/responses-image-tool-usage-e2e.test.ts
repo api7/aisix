@@ -191,7 +191,7 @@ describe("the hosted image tool of a Responses answer", () => {
     return { own, children };
   }
 
-  test.for([
+  test.concurrent.for([
     ["/v1/responses", "tool-buffered"],
     ["/v1/responses", "tool-streamed"],
     ["/tool-buffered/v1/responses", "tool-buffered"],
@@ -219,7 +219,7 @@ describe("the hosted image tool of a Responses answer", () => {
     expect(child.get("completion_image_tokens")).toBe("824");
   });
 
-  test("is recorded for the ensemble member that used it, on its key", async (ctx) => {
+  test.concurrent("is recorded for the ensemble member that used it, on its key", async (ctx) => {
     if (!app || !sls) return ctx.skip();
     const { children } = await rows("/v1/chat/completions", "tool-ensemble");
     const drawn = children.filter((l) => l.get("internal_call_purpose") === "image_generation_tool");
@@ -228,20 +228,20 @@ describe("the hosted image tool of a Responses answer", () => {
     expect(drawn[0].get("completion_tokens")).toBe("824");
   });
 
-  test("names the model of a tool the provider key adds", async (ctx) => {
+  test.concurrent("names the model of a tool the provider key adds", async (ctx) => {
     if (!app || !sls) return ctx.skip();
     const { children } = await rows("/v1/responses", "tool-default");
     expect(children.map((l) => l.get("requested_model"))).toEqual([IMAGE_MODEL]);
   });
 
-  test("names no provider key when the caller's own credential went upstream", async (ctx) => {
+  test.concurrent("names no provider key when the caller's own credential went upstream", async (ctx) => {
     if (!app || !sls) return ctx.skip();
     const { own, children } = await rows("/v1/chat/completions", "tool-chat-forwarded-streamed");
     expect(children).toHaveLength(1);
     expect([own, ...children].map((l) => l.get("provider_key_id") ?? "")).toEqual(["", ""]);
   });
 
-  test("leaves no row when the tool was not used", async (ctx) => {
+  test.concurrent("leaves no row when the tool was not used", async (ctx) => {
     if (!app || !sls) return ctx.skip();
     const { children } = await rows("/v1/responses", "tool-unused");
     expect(children).toEqual([]);
