@@ -2451,6 +2451,14 @@ fn build_converse_inputs(
         pending_tool_results.append(&mut pending_tool_images);
         messages.push(build_message(ConversationRole::User, pending_tool_results)?);
     }
+    if cache == CachePoints::Nova {
+        for message in &mut messages {
+            let kept = without_rejected_nova_points(message.content());
+            if kept.len() < message.content().len() {
+                *message = build_message(message.role().clone(), kept)?;
+            }
+        }
+    }
     if guarded {
         guard_trailing_user_text(&mut messages, &tool_outputs)?;
     }
@@ -2480,7 +2488,8 @@ fn converse_instruction_parts(
 /// Which Converse prompt-cache checkpoints a publisher's models take
 /// (<https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html>):
 /// Claude takes them in `system`, `messages` and `tools`, with a `ttl`;
-/// Amazon Nova in `system` and `messages`, without one. Every other
+/// Amazon Nova in `system` and `messages`, without one, and only where
+/// [`without_rejected_nova_points`] leaves them. Every other
 /// publisher gets none, so a caller's `cache_control` marker is not
 /// forwarded to it — OpenAI models on Bedrock, for one, have no explicit
 /// caching on Converse.
@@ -2533,6 +2542,31 @@ impl CachePoints {
             None
         }
     }
+}
+
+/// `blocks` without the checkpoints Amazon Nova rejects. It takes one only
+/// after text or a plain-text or spreadsheet document; after an image, a
+/// PDF or Word document, a `toolUse` or a `toolResult` it refuses the whole
+/// request.
+fn without_rejected_nova_points(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
+    let mut kept: Vec<ContentBlock> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let accepted = match kept.last() {
+            Some(ContentBlock::Text(t)) => !t.trim().is_empty(),
+            Some(ContentBlock::Document(d)) => matches!(
+                d.format(),
+                DocumentFormat::Txt
+                    | DocumentFormat::Csv
+                    | DocumentFormat::Xlsx
+                    | DocumentFormat::Md
+            ),
+            _ => false,
+        };
+        if accepted || !matches!(block, ContentBlock::CachePoint(_)) {
+            kept.push(block.clone());
+        }
+    }
+    kept
 }
 
 /// A message-level `cache_control` marker as a checkpoint after the turn's

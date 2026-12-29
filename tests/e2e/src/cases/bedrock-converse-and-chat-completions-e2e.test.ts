@@ -818,6 +818,53 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     }
   });
 
+  test("Nova gets a cache point only after text and plain-text or spreadsheet documents", async (ctx) => {
+    if (skip(ctx)) return;
+    const cache_control = { type: "ephemeral" };
+    const file = (mime: string, name: string) => ({
+      type: "file",
+      file: { filename: name, file_data: `data:${mime};base64,${Buffer.from("a,b").toString("base64")}` },
+      cache_control,
+    });
+    const image = { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_1PX}` }, cache_control };
+    const messages = [
+      { role: "system", content: [{ type: "text", text: "rules", cache_control }] },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "look", cache_control },
+          image,
+          file("application/pdf", "a.pdf"),
+          file("text/csv", "a.csv"),
+        ],
+      },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "tooluse_a", type: "function", function: { name: "get_weather", arguments: "{}" } }],
+        cache_control,
+      },
+      { role: "tool", tool_call_id: "tooluse_a", content: "sunny", cache_control },
+      { role: "user", content: [{ type: "text", text: "and" }, { ...image, cache_control: undefined }], cache_control },
+      { role: "assistant", content: "ok", cache_control },
+      { role: "user", content: "go on" },
+    ];
+    for (const stream of [false, true]) {
+      const { result, sent } = await capture(() => chat({ model: "cc-nova2", stream, tools: TOOLS, messages }));
+      expect(result.status, result.text).toBe(200);
+      const { system, messages: turns } = sent[0].body;
+      const kinds = (blocks: any[]) => blocks.map((b) => Object.keys(b)[0]);
+      expect(kinds(system)).toEqual(["text", "cachePoint"]);
+      expect(turns.map((t: any) => kinds(t.content))).toEqual([
+        ["text", "cachePoint", "image", "document", "document", "cachePoint"],
+        ["toolUse"],
+        ["toolResult", "text", "image"],
+        ["text", "cachePoint"],
+        ["text"],
+      ]);
+    }
+  });
+
   test("ARN model ids dispatch: an application inference profile it cannot resolve through Converse, a Claude profile through InvokeModel", async (ctx) => {
     if (skip(ctx)) return;
     const app1 = await capture(() => chat({ model: "cc-arn-app", messages: [{ role: "user", content: "hi" }] }));
