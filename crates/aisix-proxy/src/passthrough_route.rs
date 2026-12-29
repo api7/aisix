@@ -3324,6 +3324,12 @@ fn append_chat_output_message_strings(out: &mut String, message: &RawJson<'_>) -
     Some(())
 }
 
+/// The Anthropic block types that call a tool: the caller's, a hosted one, or
+/// one on an MCP server.
+fn is_anthropic_tool_use(kind: &str) -> bool {
+    matches!(kind, "tool_use" | "server_tool_use" | "mcp_tool_use")
+}
+
 /// Anthropic Messages replies can travel through a Chat passthrough route.
 /// Their generated text and tool-use payloads are visible output; all other
 /// content-block kinds remain opaque.
@@ -3342,7 +3348,7 @@ fn append_anthropic_output_content_strings(
         let block_body = block.get().as_bytes();
         match raw_top_level_unique_type(block_body).ok()?.as_deref() {
             Some("text") => append_raw_top_level_strings(out, block_body, "text")?,
-            Some("tool_use") => {
+            Some(kind) if is_anthropic_tool_use(kind) => {
                 append_raw_top_level_strings(out, block_body, "name")?;
                 for input in raw_top_level_values(block_body, "input")? {
                     append_scan_text(out, &arguments_source_text(&input, scan_error)?)?;
@@ -3555,6 +3561,13 @@ fn append_responses_output_item_strings(out: &mut String, item: &RawJson<'_>) ->
         Some("custom_tool_call") => {
             for key in ["name", "input"] {
                 append_raw_top_level_strings(out, item_body, key)?;
+            }
+        }
+        // Its arguments are a JSON value, not an encoded string.
+        Some("tool_search_call") => {
+            append_raw_top_level_strings(out, item_body, "name")?;
+            for arguments in raw_top_level_values(item_body, "arguments")? {
+                append_scan_text(out, &arguments_source_text(&arguments, &mut None)?)?;
             }
         }
         Some(_) | None => {}
@@ -4875,6 +4888,24 @@ fn decoded_responses_frame_string_values(body: &[u8]) -> Option<String> {
     Some(out)
 }
 
+/// The input a tool block already carries when it starts, as one text: a call
+/// made from code execution sends it whole there, others send `{}` and stream
+/// it as deltas.
+fn anthropic_start_input(block_body: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for input in raw_top_level_values(block_body, "input")? {
+        let text = if input.get().starts_with('"') {
+            serde_json::from_str(input.get()).ok()?
+        } else {
+            arguments_source_text(&input, &mut None)?
+        };
+        if !text.is_empty() {
+            out.push(text);
+        }
+    }
+    Some(out)
+}
+
 fn decoded_chat_frame_continuations(body: &[u8]) -> Option<Vec<String>> {
     match raw_top_level_unique_type(body).ok()?.as_deref() {
         Some("content_block_delta") => {
@@ -4895,19 +4926,7 @@ fn decoded_chat_frame_continuations(body: &[u8]) -> Option<Vec<String>> {
             let block_body = block.get().as_bytes();
             match raw_top_level_unique_type(block_body).ok()?.as_deref() {
                 Some("text") => raw_top_level_string_values(block_body, "text"),
-                Some("tool_use") => {
-                    let mut out = Vec::new();
-                    for input in raw_top_level_values(block_body, "input")? {
-                        out.extend(
-                            crate::json_splice::collect_string_values_where_vec(
-                                input.get().as_bytes(),
-                                |_| true,
-                            )
-                            .ok()?,
-                        );
-                    }
-                    Some(out)
-                }
+                Some(kind) if is_anthropic_tool_use(kind) => anthropic_start_input(block_body),
                 Some(_) | None => Some(Vec::new()),
             }
         }
@@ -5003,7 +5022,9 @@ fn decoded_chat_frame_supplemental_values(body: &[u8]) -> Option<Vec<String>> {
             .ok()?
             .as_deref()
         {
-            Some("tool_use") => raw_top_level_string_values(block.get().as_bytes(), "name"),
+            Some(kind) if is_anthropic_tool_use(kind) => {
+                raw_top_level_string_values(block.get().as_bytes(), "name")
+            }
             Some(_) | None => Some(Vec::new()),
         };
     }
@@ -5435,45 +5456,18 @@ fn anthropic_source_continuations(
                     block_body,
                     "text",
                 ),
-                Some("tool_use") => {
-                    let mut inputs = match raw_top_level_values(block_body, "input") {
-                        Some(inputs) => inputs,
-                        None => return SourceContinuations::Unevaluable,
-                    };
-                    let Some(input) = inputs.pop() else {
-                        return SourceContinuations::Absent;
-                    };
-                    if !inputs.is_empty() {
-                        return SourceContinuations::Unevaluable;
-                    }
-                    if input.get().trim_start().starts_with('"') {
-                        append_raw_string_carrier(
+                Some(kind) if is_anthropic_tool_use(kind) => {
+                    match anthropic_start_input(block_body) {
+                        Some(values) => append_source_branches(
                             &mut out,
                             &mut keys,
                             &mut source_values,
-                            SourceBranchIdentity {
-                                family: family.clone(),
-                                identity: "input".to_owned(),
-                                identity_is_ambiguous: false,
-                            },
-                            block_body,
-                            "input",
-                        )
-                    } else {
-                        // A nested tool input can have many source leaves but no
-                        // durable leaf identity on this envelope. An empty object is
-                        // harmless; a visible value must use the bounded policy.
-                        let text =
-                            match crate::json_splice::collect_string_values(input.get().as_bytes())
-                            {
-                                Ok(text) => text,
-                                Err(_) => return SourceContinuations::Unevaluable,
-                            };
-                        if text.is_empty() {
-                            Ok(())
-                        } else {
-                            Err(())
-                        }
+                            family.clone(),
+                            "input".to_owned(),
+                            false,
+                            values,
+                        ),
+                        None => Err(()),
                     }
                 }
                 Some(_) | None => Ok(()),

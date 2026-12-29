@@ -818,6 +818,22 @@ fn responses_item_parts(parts: &mut Parts, item: &Value) {
             parts.scan_str(item.get("name"));
             parts.scan_str(item.get("input"));
         }
+        Some("tool_search_call") => {
+            parts.scan_str(item.get("name"));
+            match item.get("arguments") {
+                Some(Value::String(arguments)) => parts
+                    .scan
+                    .push_str(&aisix_gateway::tool_calls::arguments_scan_text(arguments)),
+                Some(arguments) => {
+                    parts
+                        .scan
+                        .push_str(&aisix_gateway::tool_calls::arguments_value_scan_text(
+                            arguments,
+                        ))
+                }
+                None => {}
+            }
+        }
         _ => {}
     }
 }
