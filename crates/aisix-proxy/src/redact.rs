@@ -1726,7 +1726,20 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
             *logprobs = Some(Value::Null);
         }
     }
+    redact_provider_fields(chain, &mut resp.provider_fields, &mut counts);
     counts
+}
+
+/// Mask the upstream's own top-level fields: a guardrail trace quotes the
+/// model's text.
+fn redact_provider_fields(
+    chain: &dyn Guardrail,
+    fields: &mut serde_json::Map<String, Value>,
+    counts: &mut RedactionCounts,
+) {
+    for value in fields.values_mut() {
+        redact_value_strings(chain, Direction::Output, value, counts);
+    }
 }
 
 // ─── Response side (streamed, buffered) ──────────────────────────────────────
@@ -1755,6 +1768,10 @@ pub fn redact_chat_chunks(chain: &dyn Guardrail, chunks: &mut [ChatChunk]) -> Re
     let mut counts = RedactionCounts::new();
     if !chain.redacts_output() {
         return counts;
+    }
+
+    for chunk in chunks.iter_mut() {
+        redact_provider_fields(chain, &mut chunk.provider_fields, &mut counts);
     }
 
     // Content channels: each choice streams one assistant message.
@@ -3818,6 +3835,7 @@ mod tests {
     fn input_only_chain_skips_output_and_vice_versa() {
         let input_only = mask_chain(aisix_core::models::GuardrailHookPoint::Input);
         let mut resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),
@@ -3854,6 +3872,7 @@ mod tests {
             }]),
         );
         let mut resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),
@@ -3958,6 +3977,7 @@ mod tests {
 
     fn content_chunk(text: &str) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -4002,6 +4022,7 @@ mod tests {
         let chain = both();
         let mut chunks = vec![
             ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -4019,6 +4040,7 @@ mod tests {
                 accounting_usage: None,
             },
             ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),

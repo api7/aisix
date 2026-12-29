@@ -1623,6 +1623,10 @@ pub struct ChatResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_choices: Vec<ChatChoice>,
     pub usage: UsageStats,
+    /// Top-level fields the upstream reports beside the answer that no
+    /// other member of this struct carries, under the upstream's own names.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, Value>,
     /// Not serialized: a cached response was served by no upstream, so a
     /// cache hit reports no tier.
     #[serde(skip)]
@@ -1722,6 +1726,7 @@ impl ChatResponse {
             logprobs,
             more_choices,
             usage: _,
+            provider_fields,
             service_tier,
         } = self;
         id.capacity()
@@ -1734,6 +1739,7 @@ impl ChatResponse {
                 .iter()
                 .map(ChatChoice::heap_bytes)
                 .sum::<usize>()
+            + json_map_heap_bytes(provider_fields)
             + service_tier.as_ref().map_or(0, ServiceTier::heap_bytes)
     }
 
@@ -1905,6 +1911,10 @@ pub struct ChatChunk {
     pub logprobs: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageStats>,
+    /// See [`ChatResponse::provider_fields`]. Set on the chunk that carries
+    /// the finish reason.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, Value>,
     /// The tier the upstream reported so far on this stream; see
     /// [`ChatResponse::service_tier`] for why it is not serialized.
     #[serde(skip)]
@@ -1939,6 +1949,7 @@ impl ChatChunk {
             && d.reasoning_blocks.is_empty()
             && d.extra.is_empty()
             && self.logprobs.is_none()
+            && self.provider_fields.is_empty()
     }
 
     /// Carries nothing but reasoning state a Chat Completions caller is
@@ -1959,6 +1970,7 @@ impl ChatChunk {
             && d.audio.is_none()
             && d.extra.is_empty()
             && self.logprobs.is_none()
+            && self.provider_fields.is_empty()
     }
 
     /// This chunk as a renderer with one answer per response reads it: a
@@ -1976,6 +1988,7 @@ impl ChatChunk {
             finish_reason: None,
             logprobs: None,
             usage: self.usage.clone(),
+            provider_fields: self.provider_fields.clone(),
             service_tier: self.service_tier.clone(),
             accounting_usage: self.accounting_usage.clone(),
         })
@@ -2178,6 +2191,7 @@ mod tests {
             Publisher, RawWire, ReasoningDelta, ReasoningItem, ReasoningOrigin,
         };
         let with = |item: ReasoningItem| ChatChunk {
+            provider_fields: Default::default(),
             delta: ChatDelta {
                 reasoning_blocks: vec![ReasoningDelta { index: 0, item }],
                 ..ChatDelta::default()
@@ -2231,6 +2245,7 @@ mod tests {
         );
 
         let response = ChatResponse {
+            provider_fields: Default::default(),
             id: "r".into(),
             model: "m".into(),
             message: message.clone(),
@@ -3190,6 +3205,7 @@ mod tests {
     #[test]
     fn chat_chunk_omits_optional_fields_on_wire() {
         let chunk = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -3219,6 +3235,7 @@ mod tests {
         use crate::reasoning_state::{Publisher, RawWire, ReasoningItem, ReasoningOrigin};
 
         let base = ChatResponse {
+            provider_fields: Default::default(),
             id: String::new(),
             model: String::new(),
             message: ChatMessage {

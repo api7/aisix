@@ -7097,7 +7097,7 @@ where
                         let comp = guard.comp();
                         let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
                         let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
-                        move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                        move |text: String| aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                             id: id.clone(),
                             model: model.clone(),
                             message: aisix_gateway::ChatMessage::assistant(text),
@@ -7256,7 +7256,7 @@ where
             }
         };
         if let (Some(final_usage), false) = (final_usage, errored) {
-            let chunk = aisix_gateway::ChatChunk { choice_index: 0, logprobs: None,
+            let chunk = aisix_gateway::ChatChunk { provider_fields: Default::default(), choice_index: 0, logprobs: None,
                 id: std::mem::take(&mut last_chunk_id),
                 model: std::mem::take(&mut last_chunk_model),
                 delta: Default::default(),
@@ -7304,7 +7304,7 @@ where
                         let comp = guard.comp();
                         let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
                         let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
-                        move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                        move |text: String| aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                             id: id.clone(),
                             model: model.clone(),
                             message: aisix_gateway::ChatMessage::assistant(text),
@@ -7426,7 +7426,7 @@ where
                 // EndOfStreamCheck: scan content + tool-call text (#448 parity).
                 let tc_part = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
                 let scan_text = join_lines(&content.joined(), &tc_part);
-                let synthesized = aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                let synthesized = aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                     id: guard.comp().provider_request_id.clone(),
                     model: guard.comp().provider_model_version.clone(),
                     message: aisix_gateway::ChatMessage::assistant(scan_text),
@@ -7545,6 +7545,7 @@ fn stream_scan_response(comp: &StreamCompletion) -> impl Fn(String) -> ChatRespo
     );
     let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
     move |text: String| ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: id.clone(),
@@ -8855,6 +8856,7 @@ mod complete_on_drop_tests {
         usage: UsageStats,
     ) -> aisix_gateway::chat::ChatResponse {
         aisix_gateway::chat::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "id".into(),
@@ -9246,6 +9248,7 @@ mod refusal_capture_tests {
 
     fn chunk(text: &str) -> Result<aisix_gateway::ChatChunk, BridgeError> {
         Ok(aisix_gateway::ChatChunk {
+            provider_fields: Default::default(),
             id: "chatcmpl-x".to_owned(),
             model: "m".to_owned(),
             choice_index: 0,
@@ -9345,6 +9348,7 @@ mod estimation_output_text_tests {
             ]),
         );
         let resp = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),

@@ -1097,6 +1097,7 @@ fn response_into_chat(
     message.reasoning_blocks = items;
     let usage = usage(&raw)?.unwrap_or_default();
     Ok(ChatResponse {
+        provider_fields: Default::default(),
         id: raw
             .get("id")
             .and_then(Value::as_str)
@@ -1136,6 +1137,7 @@ struct StreamState {
 impl StreamState {
     fn chunk(&self, delta: ChatDelta) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             id: self.id.clone(),
             model: self.model.clone(),
             choice_index: 0,

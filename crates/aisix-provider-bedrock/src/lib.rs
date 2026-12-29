@@ -104,6 +104,7 @@ mod json_tool;
 mod native;
 mod openai_compat;
 mod profile;
+mod response_fields;
 mod wire;
 
 pub use bridge::{BedrockBridge, BedrockPublisher};

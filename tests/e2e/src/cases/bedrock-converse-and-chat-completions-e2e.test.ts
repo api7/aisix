@@ -242,6 +242,29 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
         provider_key_id: pk.id,
       });
     }
+    for (const [alias, mode] of [
+      ["cc-llama-window", {}],
+      ["cc-llama-buffered", { stream_processing_mode: "buffer_full" }],
+    ] as const) {
+      const model = await seed.createModel({
+        display_name: alias,
+        provider: "bedrock",
+        model_name: "meta.llama3-3-70b-instruct-v1:0",
+        provider_key_id: pk.id,
+      });
+      const mask = await seed.createGuardrail(
+        {
+          name: `${alias}-pii`,
+          enabled: true,
+          kind: "pii",
+          hook_point: "output",
+          detectors: [{ type: "email", action: "mask" }],
+          ...mode,
+        },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(mask.id, model.id);
+    }
     const azure = await seed.createProviderKey({
       display_name: "bedrock-cc-e2e-azure",
       provider: "azure-openai",
@@ -434,6 +457,107 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     // With a guardrail, the newest user text is what it evaluates.
     expect(sent[0].body.messages.at(-1).content).toEqual([{ guardContent: { text: { text: "hi" } } }]);
     expect(sent[0].body.additionalModelRequestFields).toBeUndefined();
+  });
+
+  test("a requested guardrail trace and response fields come back at the top level, streamed or not", async (ctx) => {
+    if (skip(ctx)) return;
+    const trace = {
+      guardrail: {
+        modelOutput: ["mail a@x.com"],
+        inputAssessment: { "gr-1": { topicPolicy: { topics: [{ name: "t", type: "DENY", action: "BLOCKED" }] } } },
+        // A member no SDK type knows is still the caller's to read.
+        addedLater: { level: 2 },
+      },
+    };
+    const extra = { stop_sequence: "END" };
+    respond = (r) => {
+      if (r.path.endsWith("/converse-stream")) {
+        return {
+          headers: { "content-type": "application/vnd.amazon.eventstream" },
+          body: eventStream([
+            ["messageStart", { role: "assistant" }],
+            ["contentBlockDelta", { contentBlockIndex: 0, delta: { text: "streamed" } }],
+            ["contentBlockStop", { contentBlockIndex: 0 }],
+            ["messageStop", { stopReason: "end_turn", additionalModelResponseFields: extra }],
+            ["metadata", { usage: { inputTokens: 10, outputTokens: 3, totalTokens: 13 }, metrics: { latencyMs: 5 }, trace }],
+          ]),
+        };
+      }
+      if (r.path.endsWith("/converse")) {
+        return { body: { ...CONVERSE_TEXT("answer"), additionalModelResponseFields: extra, trace } };
+      }
+      const reply = defaultReply(r);
+      return {
+        ...reply,
+        body: { ...(reply.body as object), "amazon-bedrock-guardrailAction": "NONE", "amazon-bedrock-trace": trace },
+      };
+    };
+    const guardrailConfig = { guardrailIdentifier: "gr-1", guardrailVersion: "2", trace: "enabled" };
+    const asked = {
+      model: "cc-llama",
+      guardrailConfig,
+      additionalModelResponseFieldPaths: ["/stop_sequence"],
+    };
+    const ask = { messages: [{ role: "user", content: "hi" }] };
+    const frames = (text: string) =>
+      text
+        .split("\n")
+        .filter((l) => l.startsWith("data: {"))
+        .map((l) => JSON.parse(l.slice(6)));
+
+    const whole = JSON.parse((await chat({ ...asked, ...ask })).text);
+    expect(whole.trace).toEqual(trace);
+    expect(whole.additionalModelResponseFields).toEqual(extra);
+    expect(whole.choices[0].message.content).toBe("answer");
+
+    const streamed = frames((await chat({ ...asked, ...ask, stream: true })).text);
+    const carrying = streamed.filter((f) => "trace" in f || "additionalModelResponseFields" in f);
+    expect(carrying).toHaveLength(1);
+    expect(carrying[0]).toEqual(streamed.at(-1));
+    expect(carrying[0].choices[0].finish_reason).toBe("stop");
+    expect(carrying[0].trace).toEqual(trace);
+    expect(carrying[0].additionalModelResponseFields).toEqual(extra);
+
+    // Claude, not streamed, is answered by InvokeModel, whose body names the
+    // trace differently.
+    const claude = JSON.parse((await chat({ model: "cc-claude", guardrailConfig, ...ask })).text);
+    expect(claude["amazon-bedrock-trace"]).toEqual(trace);
+    expect(claude).not.toHaveProperty("amazon-bedrock-guardrailAction");
+
+    const responses = async (stream: boolean) => {
+      const res = await fetch(`${app!.proxyUrl}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ ...asked, input: "hi", stream }),
+      });
+      return res.text();
+    };
+    expect(JSON.parse(await responses(false)).trace).toEqual(trace);
+    const completed = frames(await responses(true)).at(-1);
+    expect(completed.type).toBe("response.completed");
+    expect(completed.response.trace).toEqual(trace);
+    expect(completed.response.additionalModelResponseFields).toEqual(extra);
+
+    // The trace quotes the model's text, so an output mask covers it too.
+    for (const model of ["cc-llama-window", "cc-llama-buffered"]) {
+      for (const stream of [false, true]) {
+        const { text } = await chat({ ...asked, model, ...ask, stream });
+        expect(text, `${model} stream=${stream}`).toContain('"modelOutput":["mail [EMAIL_REDACTED]"]');
+        expect(text).not.toContain("a@x.com");
+      }
+    }
+
+    // Not asked for: nothing of it is added, whatever the upstream sent.
+    for (const body of [
+      { model: "cc-llama" },
+      { model: "cc-llama", stream: true },
+      { model: "cc-claude" },
+      { model: "cc-llama", guardrailConfig: { ...guardrailConfig, trace: "disabled" } },
+    ]) {
+      const { status, text } = await chat({ ...body, ...ask });
+      expect(status, text).toBe(200);
+      expect(text).not.toMatch(/trace|additionalModelResponseFields/);
+    }
   });
 
   test("a guardrail evaluates the user's text, not a tool output beside it that answers no call", async (ctx) => {

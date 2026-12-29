@@ -1881,6 +1881,7 @@ async fn anthropic_passthrough_dispatch(
                 let out_text = aisix_gateway::tool_calls::blocks_scan_text(scannable);
 
                 let synth = aisix_gateway::ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: String::new(),
@@ -3216,7 +3217,7 @@ fn build_anthropic_sse_stream(
                                 let comp = guard.comp();
                                 let id = comp.provider_request_id.clone();
                                 let model = model_label.clone();
-                                move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                                move |text: String| aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                                     id: id.clone(),
                                     model: model.clone(),
                                     message: aisix_gateway::ChatMessage::assistant(text),
@@ -3385,7 +3386,7 @@ fn build_anthropic_sse_stream(
                         serde_json::Value::Array(tool_call_fragments.clone()),
                     );
                 }
-                aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                     id: String::new(),
                     model: model_label.clone(),
                     message,
@@ -5055,6 +5056,7 @@ where
     let window_synth = {
         let model_label = model_label.clone();
         move |text: String| aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),
@@ -5743,7 +5745,7 @@ where
             // An upstream failure with no output is the provider's answer, and
             // reaches the client as such.
             if !text.is_empty() || guard.usage().failure.is_none() {
-                let synth = aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                let synth = aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                     id: String::new(),
                     model: model_label.clone(),
                     message: aisix_gateway::ChatMessage::assistant(text),

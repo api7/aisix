@@ -1493,6 +1493,7 @@ pub fn chat_response_to_responses_json(
             incomplete_reason,
             error: None,
             service_tier: resp.service_tier.as_ref().and_then(|t| t.openai_value()),
+            provider_fields: &resp.provider_fields,
         },
     )
 }
@@ -1514,6 +1515,7 @@ struct ResponseState<'a> {
     /// protocol's tier is not in the Responses vocabulary, so it is never
     /// passed here.
     service_tier: Option<&'a str>,
+    provider_fields: &'a Map<String, Value>,
 }
 
 /// A complete Response object — the full top-level field set the Responses
@@ -1522,6 +1524,7 @@ struct ResponseState<'a> {
 /// validates the object against the API's schema accepts it.
 fn response_resource(reply: &ResponsesReplyContext, state: ResponseState<'_>) -> Value {
     let mut obj = reply.echo.clone();
+    obj.extend(state.provider_fields.clone());
     obj.insert("id".to_string(), json!(state.id));
     obj.insert("object".to_string(), json!("response"));
     obj.insert("created_at".to_string(), json!(state.created_at));
@@ -2162,6 +2165,8 @@ pub struct ResponsesSseEncoder {
     cache_read_tokens: u32,
     /// The last tier an OpenAI-shape upstream reported on this stream.
     service_tier: Option<String>,
+    /// See [`ChatResponse::provider_fields`]; reported with the finish.
+    provider_fields: Map<String, Value>,
     /// The provider key whose upstream is streaming, the origin of the
     /// carried message fields.
     provider_key: String,
@@ -2227,6 +2232,7 @@ impl ResponsesSseEncoder {
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             service_tier: None,
+            provider_fields: Map::new(),
             provider_key: String::new(),
             state_items: Vec::new(),
             state_fields: Map::new(),
@@ -2538,6 +2544,7 @@ impl ResponsesSseEncoder {
                 incomplete_reason,
                 error,
                 service_tier: self.service_tier.as_deref(),
+                provider_fields: &self.provider_fields,
             },
         )
     }
@@ -2598,6 +2605,7 @@ impl ResponsesSseEncoder {
         if let Some(tier) = chunk.service_tier.as_ref().and_then(|t| t.openai_value()) {
             self.service_tier = Some(tier.to_owned());
         }
+        self.provider_fields.extend(chunk.provider_fields.clone());
 
         // Terminal status withheld for the trailing usage-only frame:
         // release it once that lands. Post-finish chunks carry no
@@ -3448,7 +3456,7 @@ pub fn build_responses_bridge_stream(
                                 release.push(chunk);
                             } else {
                                 let model = model_label.clone();
-                                let synth = move |text: String| ChatResponse {
+                                let synth = move |text: String| ChatResponse { provider_fields: Default::default(),
                                     logprobs: None,
                                     more_choices: Vec::new(),
                                     id: String::new(),
@@ -3605,7 +3613,7 @@ pub fn build_responses_bridge_stream(
             guard.comp().reached_end = held_chunks.is_empty();
             let counts = w.held_rewrites(&mut held_chunks);
             crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
-            let synth = |text: String| ChatResponse {
+            let synth = |text: String| ChatResponse { provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),
@@ -3845,7 +3853,7 @@ pub fn build_responses_bridge_stream(
         if !tool_calls.is_empty() {
             message.extra.insert("tool_calls".to_string(), Value::Array(tool_calls));
         }
-        let synth = ChatResponse { logprobs: None, more_choices: Vec::new(),
+        let synth = ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
             id: String::new(),
             model: model_label.clone(),
             message,
@@ -5025,6 +5033,7 @@ mod tests {
             extra.insert("tool_calls".into(), tc);
         }
         ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "id".into(),
@@ -5150,6 +5159,7 @@ mod tests {
 
     fn content_chunk(text: &str) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5187,6 +5197,7 @@ mod tests {
         all.extend(finish(
             &mut enc,
             &ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -5234,6 +5245,7 @@ mod tests {
         let _ = enc.next_events(&content_chunk("hi"));
         // Finish without usage → close items but NOT completed yet.
         let at_finish = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5248,6 +5260,7 @@ mod tests {
         assert!(!enc.is_finished());
         // Trailing usage frame releases completed.
         let usage_frame = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5266,6 +5279,7 @@ mod tests {
     fn streaming_tool_call_emits_function_call_events() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let chunk = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5284,6 +5298,7 @@ mod tests {
         };
         let mut all = enc.next_events(&chunk);
         all.extend(enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5302,6 +5317,7 @@ mod tests {
         all.extend(finish(
             &mut enc,
             &ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -5333,6 +5349,7 @@ mod tests {
     fn streaming_custom_tool_call_emits_one_unwrapped_input_delta() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, custom_tools(&["apply_patch"]));
         let mut all = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5350,6 +5367,7 @@ mod tests {
             accounting_usage: None,
         });
         all.extend(enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5368,6 +5386,7 @@ mod tests {
         all.extend(finish(
             &mut enc,
             &ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -5439,6 +5458,7 @@ mod tests {
         // First fragment carries a PREFIX of the custom tool's name, so the
         // item opens as a plain function call.
         let mut all = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5456,6 +5476,7 @@ mod tests {
             accounting_usage: None,
         });
         all.extend(enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5492,6 +5513,7 @@ mod tests {
     fn streaming_custom_tool_call_emits_no_function_call_argument_events() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, custom_tools(&["apply_patch"]));
         let mut all = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5519,7 +5541,7 @@ mod tests {
     #[test]
     fn streaming_mixed_tool_calls_keep_their_own_event_families() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, custom_tools(&["apply_patch"]));
-        let mut all = enc.next_events(&ChatChunk { choice_index: 0, logprobs: None,
+        let mut all = enc.next_events(&ChatChunk { provider_fields: Default::default(), choice_index: 0, logprobs: None,
             id: "c".into(),
             model: "m".into(),
             delta: ChatDelta {
@@ -5537,6 +5559,7 @@ mod tests {
         all.extend(finish(
             &mut enc,
             &ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -5573,6 +5596,7 @@ mod tests {
     fn only_a_renderable_chunk_counts_as_output() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let usage_only = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5595,6 +5619,7 @@ mod tests {
         // force_finish must NOT re-emit the per-item done events.
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let _ = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5612,6 +5637,7 @@ mod tests {
             accounting_usage: None,
         });
         let at_finish = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5654,6 +5680,7 @@ mod tests {
             let done = finish(
                 &mut enc,
                 &ChatChunk {
+                    provider_fields: Default::default(),
                     choice_index: 0,
                     logprobs: None,
                     id: "c".into(),
@@ -5700,6 +5727,7 @@ mod tests {
         let done = finish(
             &mut enc,
             &ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -5881,6 +5909,7 @@ mod tests {
 
     fn reasoning_chunk(text: &str) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -5993,6 +6022,7 @@ mod tests {
 
     fn finish_chunk(usage: Option<UsageStats>) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -6063,6 +6093,7 @@ mod tests {
         let mut all = enc.next_events(&reasoning_chunk("why"));
         all.extend(enc.next_events(&content_chunk("because")));
         all.extend(enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -6209,6 +6240,7 @@ mod tests {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, no_custom_tools());
         let _ = enc.next_events(&content_chunk("hello"));
         let _ = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -6266,6 +6298,7 @@ mod tests {
 
     fn usage_chunk(usage: UsageStats) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -6948,6 +6981,7 @@ mod tests {
     fn streaming_namespace_call_announces_and_closes_the_sub_tool() {
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, namespace_reply());
         let mut events = enc.next_events(&ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -6967,6 +7001,7 @@ mod tests {
         events.extend(finish(
             &mut enc,
             &ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: "c".into(),
@@ -7222,6 +7257,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_upstream_stream_fails_instead_of_completing() {
         let usage_only = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -7666,6 +7702,7 @@ mod tests {
         let reply = ResponsesReplyContext::from_request(&tool_search_request());
         let mut enc = ResponsesSseEncoder::new("resp_1", "m", 0, reply);
         let tool_chunk = |tc: Value, finish: Option<FinishReason>| ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),

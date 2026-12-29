@@ -1682,6 +1682,7 @@ async fn apply_output_guardrails(
         scanned.join("\n")
     };
     let resp = aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),

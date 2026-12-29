@@ -64,6 +64,7 @@ use std::time::Instant;
 use crate::json_tool::{
     response_into_stream_chunks, unwrap_json_tool_call, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
 };
+use crate::response_fields::ResponseFields;
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, auto_prompt_caching_ttl, build_request,
     claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response_from,
@@ -1889,6 +1890,16 @@ impl BedrockBridge {
         if chat.id.is_empty() {
             chat.id = request_id;
         }
+        if native.traces_guardrail() {
+            const TRACE: &str = "amazon-bedrock-trace";
+            let body = serde_json::from_slice::<serde_json::Value>(resp.body().as_ref());
+            if let Some(trace) = body
+                .ok()
+                .and_then(|mut b| b.get_mut(TRACE).map(|t| t.take()))
+            {
+                chat.provider_fields.insert(TRACE.to_string(), trace);
+            }
+        }
         Ok(chat)
     }
 
@@ -2023,6 +2034,7 @@ impl BedrockBridge {
         let started = Instant::now();
         let deadline = ctx.deadline;
         let interceptor = StableJsonBodyInterceptor::new(parts.sampling, ctx);
+        let fields = ResponseFields::requested(&native);
         let mut call = client.converse().model_id(upstream_id);
         for sb in parts.systems {
             call = call.system(sb);
@@ -2065,9 +2077,11 @@ impl BedrockBridge {
 
         // The owned request is not needed past its wire bytes.
         drop(req);
+        let mut call = call.customize().interceptor(interceptor);
+        if let Some(fields) = &fields {
+            call = call.interceptor(fields.clone());
+        }
         let resp = call
-            .customize()
-            .interceptor(interceptor)
             .send()
             .await
             .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
@@ -2077,6 +2091,9 @@ impl BedrockBridge {
         let mut chat =
             converse_output_into_chat_response(resp, upstream_id, reasoning_origin(publisher, ctx));
         chat.id = request_id;
+        if let Some(fields) = fields {
+            chat.provider_fields = fields.take();
+        }
         if matches!(structured, Some(StructuredOutput::Tool { .. })) {
             unwrap_json_tool_call(&mut chat);
         }
@@ -2121,6 +2138,7 @@ impl BedrockBridge {
         let started = Instant::now();
         let deadline = ctx.deadline;
         let interceptor = StableJsonBodyInterceptor::new(parts.sampling, ctx);
+        let fields = ResponseFields::requested(&native);
         let mut call = client.converse_stream().model_id(upstream_id);
         for sb in parts.systems {
             call = call.system(sb);
@@ -2163,9 +2181,11 @@ impl BedrockBridge {
 
         // The owned request is not needed past its wire bytes.
         drop(req);
+        let mut call = call.customize().interceptor(interceptor);
+        if let Some(fields) = &fields {
+            call = call.interceptor(fields.clone());
+        }
         let mut resp = call
-            .customize()
-            .interceptor(interceptor)
             .send()
             .await
             .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
@@ -2182,12 +2202,29 @@ impl BedrockBridge {
                 origin: Some(origin),
                 ..ConverseStreamState::default()
             };
+            // The trace arrives in the `metadata` event, after the finish
+            // reason: a request that asked for fields gets its finish chunk
+            // once that event, or the end of the stream, is in.
+            let mut finish: Option<ChatChunk> = None;
+            let release = |finish: &mut Option<ChatChunk>| {
+                let mut chunk = finish.take()?;
+                chunk.provider_fields = fields.as_ref().map(ResponseFields::take).unwrap_or_default();
+                Some(chunk)
+            };
             loop {
-                match resp.stream.recv().await {
+                let event = resp.stream.recv().await;
+                if let Some(chunk) = release(&mut finish) {
+                    yield chunk;
+                }
+                match event {
                     Ok(Some(event)) => {
                         for mut chunk in emit_converse_chunk(event, &upstream_id_owned, &mut state) {
                             chunk.id = request_id.clone();
-                            yield chunk;
+                            if fields.is_some() && chunk.finish_reason.is_some() {
+                                finish = Some(chunk);
+                            } else {
+                                yield chunk;
+                            }
                         }
                     }
                     Ok(None) => break,
@@ -3182,6 +3219,7 @@ fn converse_output_into_chat_response(
         })
         .unwrap_or_default();
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
@@ -3357,6 +3395,7 @@ impl ConverseStreamState {
         block: ReasoningBlock,
     ) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: String::new(),
@@ -3399,6 +3438,7 @@ fn emit_converse_chunk(
             if !state.emitted_role {
                 state.emitted_role = true;
                 out.push(ChatChunk {
+                    provider_fields: Default::default(),
                     choice_index: 0,
                     logprobs: None,
                     id: String::new(),
@@ -3436,6 +3476,7 @@ fn emit_converse_chunk(
             match d.delta {
                 Some(ContentBlockDelta::Text(text)) => {
                     out.push(ChatChunk {
+                        provider_fields: Default::default(),
                         choice_index: 0,
                         logprobs: None,
                         id: String::new(),
@@ -3478,6 +3519,7 @@ fn emit_converse_chunk(
                         },
                     );
                     out.push(ChatChunk {
+                        provider_fields: Default::default(),
                         choice_index: 0,
                         logprobs: None,
                         id: String::new(),
@@ -3521,6 +3563,7 @@ fn emit_converse_chunk(
         }
         ConverseStreamOutput::MessageStop(m) => {
             out.push(ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: String::new(),
@@ -3538,6 +3581,7 @@ fn emit_converse_chunk(
             let service_tier = converse_service_tier(m.service_tier());
             if let Some(u) = m.usage {
                 out.push(ChatChunk {
+                    provider_fields: Default::default(),
                     choice_index: 0,
                     logprobs: None,
                     id: String::new(),
@@ -3609,6 +3653,7 @@ fn tool_call_chunk(
     }
     call.insert("function".to_string(), serde_json::Value::Object(function));
     ChatChunk {
+        provider_fields: Default::default(),
         choice_index: 0,
         logprobs: None,
         id: String::new(),

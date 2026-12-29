@@ -1378,6 +1378,7 @@ async fn dispatch(
         };
         if let Some(text) = text {
             let synth = aisix_gateway::ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),
@@ -7892,6 +7893,7 @@ fn release_window_frames(
 /// The response a window scan reads.
 fn route_synth(route_name: &str) -> impl Fn(String) -> aisix_gateway::ChatResponse + '_ {
     move |text| aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
@@ -7912,6 +7914,7 @@ async fn scan_output(
 ) -> aisix_guardrails::GuardrailVerdict {
     use aisix_guardrails::Guardrail as _;
     let synth = aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),

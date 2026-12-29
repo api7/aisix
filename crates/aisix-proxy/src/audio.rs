@@ -1652,6 +1652,7 @@ impl TranscriptWindow {
         let mut bypass = String::new();
         let model = self.model.clone();
         let synth = move |text: String| ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),
@@ -1727,6 +1728,7 @@ impl TranscriptWindow {
         let rest = {
             let model = self.model.clone();
             let synth = move |text: String| ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),
@@ -2837,6 +2839,7 @@ async fn multipart_dispatch(
         }
         if refusal.is_none() {
             let synth = ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),

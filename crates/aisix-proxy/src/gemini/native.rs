@@ -722,6 +722,7 @@ fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
                 )
             });
     Ok(ChatResponse {
+        provider_fields: Default::default(),
         id: raw["responseId"].as_str().unwrap_or_default().to_owned(),
         model: raw["modelVersion"].as_str().unwrap_or_default().to_owned(),
         message,
@@ -1046,6 +1047,7 @@ fn chunks(
 ) -> Result<Vec<ChatChunk>, BridgeError> {
     let (usage, tier) = usage(frame)?;
     let base = ChatChunk {
+        provider_fields: Default::default(),
         id: frame["responseId"].as_str().unwrap_or_default().to_owned(),
         model: frame["modelVersion"]
             .as_str()

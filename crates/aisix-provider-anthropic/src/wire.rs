@@ -2087,6 +2087,7 @@ pub fn response_into_chat_response_from(
         .unwrap_or_default();
 
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: raw.id,
@@ -2634,6 +2635,7 @@ impl StreamState {
 
     fn tool_call_chunk(&self, call: serde_json::Value) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: self.id.clone(),
@@ -2744,6 +2746,7 @@ impl StreamState {
                 delta: AnthropicStreamDelta::TextDelta { text },
                 ..
             } => Some(ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: self.id.clone(),
@@ -2766,6 +2769,7 @@ impl StreamState {
                 index,
                 delta: AnthropicStreamDelta::ThinkingDelta { thinking },
             } if !thinking.is_empty() => Some(ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: self.id.clone(),
@@ -2824,6 +2828,7 @@ impl StreamState {
                     return None;
                 }
                 Some(ChatChunk {
+                    provider_fields: Default::default(),
                     choice_index: 0,
                     logprobs: None,
                     id: self.id.clone(),
@@ -6819,6 +6824,7 @@ mod tests {
             serde_json::json!("I can't help with that."),
         );
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "x".into(),
@@ -8340,6 +8346,7 @@ mod tests {
     #[test]
     fn render_anthropic_response_basic_shape() {
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-1".into(),
@@ -8366,6 +8373,7 @@ mod tests {
     fn render_anthropic_response_finish_reason_mappings() {
         let mk = |fr: FinishReason| {
             let resp = ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: "x".into(),
@@ -8396,6 +8404,7 @@ mod tests {
         // `cache_read_input_tokens` — pre-fix it vanished entirely and
         // an Anthropic client billed the whole prompt at full rate.
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "chatcmpl-cache-test".into(),
@@ -8435,6 +8444,7 @@ mod tests {
         // reports `prompt_tokens` EXCLUDING cache, so the counters ride
         // on top and nothing is subtracted.
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "x".into(),
@@ -8453,6 +8463,7 @@ mod tests {
     #[test]
     fn render_anthropic_response_omits_cache_fields_when_upstream_reports_none() {
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "x".into(),
@@ -8471,6 +8482,7 @@ mod tests {
     #[test]
     fn render_anthropic_response_fully_cached_prompt_reports_zero_input() {
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "x".into(),
@@ -8508,6 +8520,7 @@ mod tests {
             }]),
         );
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-tc".into(),
@@ -8530,6 +8543,7 @@ mod tests {
 
     fn delta_chunk(text: &str) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -8560,6 +8574,7 @@ mod tests {
 
     fn finish_chunk(out_tokens: u32) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -8630,6 +8645,7 @@ mod tests {
 
         // Stop chunk with NO usage — only the content block closes.
         let stop_no_usage = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -8648,6 +8664,7 @@ mod tests {
         // The trailing usage-only frame releases the closing pair,
         // carrying both input and output tokens.
         let usage_only = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -8811,6 +8828,7 @@ mod tests {
         let mut enc = AnthropicSseEncoder::new("msg_01", "tencent-minimax-m3", 0);
         let _ = enc.next_events(&delta_chunk("ok"));
         let stop_no_usage = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "chatcmpl-cache-test".into(),
@@ -8824,6 +8842,7 @@ mod tests {
         let _ = enc.next_events(&stop_no_usage);
 
         let usage_only = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "chatcmpl-cache-test".into(),
@@ -8853,6 +8872,7 @@ mod tests {
         let mut enc = AnthropicSseEncoder::new("msg_01", "m", 0);
         let _ = enc.next_events(&delta_chunk("ok"));
         let stop_with_usage = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -8899,6 +8919,7 @@ mod tests {
         let mut enc = AnthropicSseEncoder::new("msg_01", "alias", 0);
         let _ = enc.next_events(&delta_chunk("hi"));
         let stop_no_usage = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -8987,6 +9008,7 @@ mod tests {
             tc["function"] = serde_json::Value::Object(func);
         }
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -9009,6 +9031,7 @@ mod tests {
 
     fn tool_finish_chunk() -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -9162,6 +9185,7 @@ mod tests {
 
     fn reasoning_chunk(text: &str) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -9204,6 +9228,7 @@ mod tests {
                     "function": {"name": "f", "arguments": arguments}}]),
             );
             let resp = ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: "cmpl".into(),
@@ -9247,6 +9272,7 @@ mod tests {
                 "function": {"name": "f", "arguments": "{}"}}]),
         );
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl".into(),
@@ -9275,6 +9301,7 @@ mod tests {
         let mut msg = ChatMessage::assistant("hi");
         msg.extra.insert("reasoning_content".into(), "".into());
         let resp = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl".into(),
@@ -9493,6 +9520,7 @@ mod tests {
             ReasoningItem::redacted(claude, "opaque".into()),
         ];
         let resp = |message: ChatMessage| ChatResponse {
+            provider_fields: Default::default(),
             id: "r".into(),
             model: "m".into(),
             message,
@@ -9526,6 +9554,7 @@ mod tests {
     fn messages_stream_claude_thinking_with_signature_and_redacted_blocks() {
         let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
         let chunk = |reasoning: Option<&str>, block: ReasoningBlock, index: u32| ChatChunk {
+            provider_fields: Default::default(),
             id: "c".into(),
             model: "m".into(),
             choice_index: 0,
@@ -9604,6 +9633,7 @@ mod tests {
     fn messages_stream_holds_claude_thinking_behind_an_open_tool_block() {
         let claude = ReasoningOrigin::new(Publisher::Claude, "pk");
         let base = |delta: ChatDelta, finish: Option<FinishReason>| ChatChunk {
+            provider_fields: Default::default(),
             id: "c".into(),
             model: "m".into(),
             choice_index: 0,

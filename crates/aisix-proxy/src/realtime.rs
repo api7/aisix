@@ -2244,6 +2244,7 @@ async fn guardrail_block_event(
         aisix_guardrails::Guardrail::check_input_unmaskable_observed(chain, &chat).await
     } else {
         let synth = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),

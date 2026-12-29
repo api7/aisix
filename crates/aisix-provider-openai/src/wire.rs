@@ -692,6 +692,7 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
     let usage = raw.usage.map(into_usage).unwrap_or_default();
 
     ChatResponse {
+        provider_fields: Default::default(),
         id: raw.id,
         model: raw.model,
         message,
@@ -1205,6 +1206,7 @@ pub fn stream_chunk_into_chat_chunks(
             let mut chunks: Vec<ChatChunk> = delta_runs(reasoning_field, c.delta.content)
                 .into_iter()
                 .map(|(reasoning_content, content)| ChatChunk {
+                    provider_fields: Default::default(),
                     id: raw.id.clone(),
                     model: raw.model.clone(),
                     choice_index,
@@ -1250,6 +1252,7 @@ pub fn stream_chunk_into_chat_chunks(
     // relayed as one chunk.
     if chunks.is_empty() {
         chunks.push(ChatChunk {
+            provider_fields: Default::default(),
             id: raw.id,
             model: raw.model,
             choice_index: 0,

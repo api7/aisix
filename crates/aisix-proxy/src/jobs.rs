@@ -707,6 +707,7 @@ async fn scan_output_blob(
         *applied = chain.applied().to_vec();
     }
     let synth = aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
