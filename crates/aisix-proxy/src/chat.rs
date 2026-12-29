@@ -1942,10 +1942,10 @@ async fn dispatch(
             // segment masks — moderate_body's Bedrock pass — are still
             // skipped: the request is dead, don't burn a provider call;
             // those entities were never locally detected.)
-            crate::redact::merge_counts(
-                redactions_out,
-                crate::redact::redact_chat_format(resolved_chain.as_ref(), req),
-            );
+            // Neither recorded nor counted: `masked` means the request went on.
+            if let Some(chain) = capture_chain.as_ref() {
+                crate::redact::redact_chat_format(chain.as_ref(), req);
+            }
             tracing::warn!(
                 guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                 guardrail_hook = "input",

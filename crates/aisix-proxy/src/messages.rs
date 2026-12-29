@@ -690,10 +690,9 @@ async fn dispatch(
         {
             // AISIX-Cloud#1013: mask before returning so the failure
             // content capture exports post-mask text (see chat.rs).
-            crate::redact::merge_counts(
-                redactions_out,
-                crate::redact::redact_anthropic_request(resolved_chain.as_ref(), body),
-            );
+            if crate::usage_attr::content_cap(snapshot).is_some() {
+                crate::redact::redact_anthropic_request(&resolved_chain.without_audit(), body);
+            }
             tracing::warn!(
                 guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                 guardrail_hook = "input",
