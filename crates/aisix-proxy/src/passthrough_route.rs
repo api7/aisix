@@ -1706,10 +1706,14 @@ fn replay_messages_envelopes(
     }
 }
 
+/// The most content a compressed request body is decoded to.
+const MAX_DECODED_BODY_BYTES: usize = 50 * 1024 * 1024;
+
 /// A readable copy of a request body whose bytes are not UTF-8 text as sent:
 /// one in a gzip or zstd content coding, or JSON behind a Unicode byte-order
 /// mark. `None` when the body reads as it is, `Err` when the coding does not
-/// decode or its content is over the request body limit.
+/// decode or its content is over [`MAX_DECODED_BODY_BYTES`] or the request
+/// body limit.
 fn decode_request_body(
     headers: &HeaderMap,
     body: &Bytes,
@@ -1722,42 +1726,42 @@ fn decode_request_body(
         .flat_map(|value| value.split(','))
         .map(|coding| coding.trim().to_ascii_lowercase())
         .filter(|coding| !coding.is_empty() && coding != "identity");
-    let content = match (codings.next().as_deref(), codings.next()) {
+    let cap = crate::error::body_read_cap(limit_bytes).min(MAX_DECODED_BODY_BYTES);
+    let mut content = Vec::new();
+    let decoded = match (codings.next().as_deref(), codings.next()) {
         _ if body.is_empty() => return None,
-        (Some("gzip" | "x-gzip"), None) => {
-            read_within(flate2::read::MultiGzDecoder::new(&body[..]), limit_bytes)
-        }
-        (Some("zstd"), None) => read_zstd_within(body, limit_bytes),
+        (Some("gzip" | "x-gzip"), None) => read_within(
+            flate2::read::MultiGzDecoder::new(&body[..]),
+            &mut content,
+            cap,
+        ),
+        (Some("zstd"), None) => read_zstd_within(body, &mut content, cap),
         _ => return decode_byte_order_mark(body).map(Ok),
     };
-    Some(content.map(|content| decode_byte_order_mark(&content).unwrap_or(Bytes::from(content))))
+    Some(decoded.map(|()| decode_byte_order_mark(&content).unwrap_or(Bytes::from(content))))
 }
 
-/// Everything `reader` yields, unless it fails or yields more than
-/// `limit_bytes` (`0` = no limit, as for the request body itself).
-fn read_within(reader: impl std::io::Read, limit_bytes: usize) -> Result<Vec<u8>, ()> {
+/// Append everything `reader` yields to `out`, unless it fails or takes `out`
+/// over `cap`. Reads no further than one byte past it.
+fn read_within(reader: impl std::io::Read, out: &mut Vec<u8>, cap: usize) -> Result<(), ()> {
     use std::io::Read;
-    let cap = crate::error::body_read_cap(limit_bytes);
-    let mut out = Vec::new();
-    reader
-        .take((cap as u64).saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|_| ())?;
-    (out.len() <= cap).then_some(out).ok_or(())
+    let left = (cap - out.len()) as u64;
+    reader.take(left + 1).read_to_end(out).map_err(|_| ())?;
+    (out.len() <= cap).then_some(()).ok_or(())
 }
 
-fn read_zstd_within(mut body: &[u8], limit_bytes: usize) -> Result<Vec<u8>, ()> {
-    let cap = crate::error::body_read_cap(limit_bytes);
-    let mut out = Vec::new();
-    // The content is one or more frames; the decoder reads one.
+fn read_zstd_within(mut body: &[u8], out: &mut Vec<u8>, cap: usize) -> Result<(), ()> {
+    // The content is one or more frames; the decoder reads one. It yields
+    // nothing until a whole window is decoded, so the window is bounded too.
     while !body.is_empty() {
-        let frame = ruzstd::decoding::StreamingDecoder::new(&mut body).map_err(|_| ())?;
-        out.extend(read_within(frame, limit_bytes)?);
-        if out.len() > cap {
-            return Err(());
-        }
+        let frame = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            &mut body,
+            MAX_DECODED_BODY_BYTES as u64,
+        )
+        .map_err(|_| ())?;
+        read_within(frame, out, cap)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The UTF-8 text of a JSON body that starts with a byte-order mark. Only
@@ -8681,6 +8685,45 @@ mod tests {
     }
 
     const PK_ID: &str = "11111111-1111-1111-1111-111111111111";
+
+    /// A compressed body is decoded up to 50 MB however large a request the
+    /// gateway accepts, and up to the request body limit when that is lower.
+    #[test]
+    fn a_compressed_request_body_is_decoded_up_to_the_cap() {
+        use std::io::Write;
+        let gzip = |len: usize| {
+            let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            out.write_all(&vec![b' '; len]).unwrap();
+            ("gzip", out.finish().unwrap())
+        };
+        // One frame of RLE blocks, each repeating a space up to 128 KiB.
+        let zstd = |len: usize| {
+            let mut out = vec![0x28, 0xB5, 0x2F, 0xFD, 0xA0];
+            out.extend((len as u32).to_le_bytes());
+            let mut left = len;
+            while left > 0 {
+                let block = left.min(128 * 1024);
+                left -= block;
+                let header = (block as u32) << 3 | 1 << 1 | u32::from(left == 0);
+                out.extend(&header.to_le_bytes()[..3]);
+                out.push(b' ');
+            }
+            ("zstd", out)
+        };
+        let decoded = |(coding, body): (&'static str, Vec<u8>), limit: usize| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+            decode_request_body(&headers, &Bytes::from(body), limit)
+                .expect("a coded body")
+                .map(|content| content.len())
+        };
+        for encode in [&gzip as &dyn Fn(usize) -> _, &zstd] {
+            for (limit, cap) in [(0, 50 << 20), (200 << 20, 50 << 20), (1 << 20, 1 << 20)] {
+                assert_eq!(decoded(encode(cap), limit), Ok(cap));
+                assert_eq!(decoded(encode(cap + 1), limit), Err(()));
+            }
+        }
+    }
 
     /// Buffered usage for a request identified from its body alone.
     fn usage_for(
