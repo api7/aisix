@@ -2333,7 +2333,13 @@ impl ConverseParts {
                 json!({"role": row.role().as_str(), "content": content})
             })
             .collect::<Vec<_>>();
-        let projected = json!({"messages": messages});
+        let mut projected = json!({"messages": messages});
+        // Claude places this checkpoint itself, after the final message.
+        if let Some(fields) = self.additional.as_ref().and_then(|d| d.as_object()) {
+            if fields.contains_key("cache_control") {
+                projected["cache_control"] = json!({});
+            }
+        }
         let body = aisix_gateway::json_body(&projected)
             .map_err(|_| BridgeError::Config("could not encode Converse context".into()))?;
         let body = headroom::marker_free_body(headroom::Wire::Converse, model, body).await?;
@@ -2692,8 +2698,8 @@ fn part_text(part: &serde_json::Value) -> Option<&str> {
         .filter(|t| !t.trim().is_empty())
 }
 
-/// Whether the caller's own markers put a checkpoint in the request — in
-/// the system prompt, a message, or (marked tool definitions always become
+/// Whether the caller's own markers put a checkpoint in the request — at
+/// the top level, in the system prompt, a message, or (marked tool definitions always become
 /// one for Claude) the tools. The gateway's `auto_prompt_caching` stands down
 /// for such a request, as it does on every Claude rail; a marker that placed
 /// no checkpoint does not count, matching the rails that look at the body
@@ -2707,9 +2713,12 @@ fn carries_cache_points(
         v.get("cache_control")
             .is_some_and(|marker| !marker.is_null())
     };
-    systems
-        .iter()
-        .any(|b| matches!(b, SystemContentBlock::CachePoint(_)))
+    req.extra
+        .get("cache_control")
+        .is_some_and(|marker| !marker.is_null())
+        || systems
+            .iter()
+            .any(|b| matches!(b, SystemContentBlock::CachePoint(_)))
         || messages.iter().any(|m| {
             m.content()
                 .iter()
@@ -2740,6 +2749,7 @@ fn inject_cache_points(
     let Some(point) = cache.point_at((ttl == "1h").then_some(ttl)) else {
         return Ok(());
     };
+    aisix_gateway::headroom::note_auto_cache_markers();
     if matches!(systems.last(), Some(SystemContentBlock::Text(t)) if !t.trim().is_empty()) {
         systems.push(SystemContentBlock::CachePoint(point.clone()));
     }
@@ -3920,6 +3930,20 @@ fn build_converse_additional_model_request_fields(
                     fields.insert(name.to_string(), value);
                 }
             }
+        }
+        // The request-level marker, which Claude honours here as it does at
+        // the top level of its own body. Bedrock takes `type` and `ttl`.
+        if let Some(marker) = req
+            .extra
+            .get("cache_control")
+            .and_then(serde_json::Value::as_object)
+        {
+            fields.entry("cache_control").or_insert_with(|| {
+                let kept = marker
+                    .iter()
+                    .filter(|(k, _)| matches!(k.as_str(), "type" | "ttl"));
+                serde_json::Value::Object(kept.map(|(k, v)| (k.clone(), v.clone())).collect())
+            });
         }
         aisix_provider_anthropic::platform::retain_bedrock_thinking_display(&mut fields);
         fold_betas(&mut fields, header_betas(ctx));

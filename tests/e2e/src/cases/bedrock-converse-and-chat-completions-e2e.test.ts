@@ -878,7 +878,11 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(body.toolConfig).toBeUndefined();
     const definition = body.outputConfig.textFormat.structure.jsonSchema;
     expect(definition.name).toBe("place");
-    expect(JSON.parse(definition.schema)).toEqual({ type: "object", properties: { city: { type: "string" } } });
+    expect(JSON.parse(definition.schema)).toEqual({
+      type: "object",
+      properties: { city: { type: "string" } },
+      additionalProperties: false,
+    });
     const reply = JSON.parse(result.text);
     expect(JSON.parse(reply.choices[0].message.content)).toEqual({ city: "Paris" });
     expect(reply.choices[0].finish_reason).toBe("stop");

@@ -12,12 +12,20 @@ pub(super) struct Transcript {
     key: &'static str,
     slots: Vec<String>,
     frozen: usize,
+    auto_cache_markers: bool,
 }
 
 impl Transcript {
     /// `question`: the text of the user's latest turn, when the last user
     /// row of the body is not it ([`super::note_question`]).
-    pub(super) fn new(wire: Wire, original: Value, question: Option<&str>) -> Option<Self> {
+    /// `auto_cache_markers`: the breakpoints are the gateway's own
+    /// ([`super::note_auto_cache_markers`]) and freeze nothing.
+    pub(super) fn new(
+        wire: Wire,
+        original: Value,
+        question: Option<&str>,
+        auto_cache_markers: bool,
+    ) -> Option<Self> {
         if original.get("background").and_then(Value::as_bool) == Some(true) {
             return None;
         }
@@ -29,6 +37,8 @@ impl Transcript {
                 .is_some_and(|value| !value.is_null())
         {
             rows.len()
+        } else if auto_cache_markers {
+            0
         } else {
             rows.iter().rposition(has_breakpoint).map_or(0, |i| i + 1)
         };
@@ -104,6 +114,7 @@ impl Transcript {
             key,
             slots,
             frozen,
+            auto_cache_markers,
         })
     }
 
@@ -164,6 +175,9 @@ impl Transcript {
     fn headroom_view(&self) -> Value {
         let mut history = self.original[self.key].clone();
         stub_strings(&mut history);
+        if self.auto_cache_markers {
+            remove_breakpoints(&mut history);
+        }
         let prefix = self.key.len() + 1;
         for path in &self.slots {
             if let (Some(slot), Some(text)) = (
@@ -364,6 +378,21 @@ fn has_breakpoint(value: &Value) -> bool {
         }
         Value::Array(items) => items.iter().any(has_breakpoint),
         _ => false,
+    }
+}
+
+/// Take the breakpoints off, keeping every content item in its place.
+fn remove_breakpoints(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("cache_control");
+            object.remove("cachePoint");
+            if let Some(content) = object.get_mut("content") {
+                remove_breakpoints(content);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_breakpoints),
+        _ => {}
     }
 }
 
@@ -665,7 +694,7 @@ mod tests {
             (Wire::Converse, converse),
             (Wire::Responses, responses),
         ] {
-            let sent = Transcript::new(wire, body, None)
+            let sent = Transcript::new(wire, body, None, false)
                 .unwrap()
                 .payload("model", wire, false)
                 .to_string();
@@ -693,7 +722,7 @@ mod tests {
             {"role": "tool", "tool_call_id": "a", "content": "latest result"},
             {"role": "tool", "tool_call_id": "z", "content": "unrelated result"}
         ]});
-        let sent = Transcript::new(Wire::Chat, body, None)
+        let sent = Transcript::new(Wire::Chat, body, None, false)
             .unwrap()
             .payload("model", Wire::Chat, false)
             .to_string();
@@ -711,7 +740,7 @@ mod tests {
             {"type": "local_shell_call_output", "id": "b", "output": "latest result"},
             {"type": "function_call_output", "id": "b", "output": "unrelated result"}
         ]});
-        let sent = Transcript::new(Wire::Responses, body, None)
+        let sent = Transcript::new(Wire::Responses, body, None, false)
             .unwrap()
             .payload("model", Wire::Responses, false)
             .to_string();
@@ -741,7 +770,7 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}}
             ]}
         ]});
-        let sent = Transcript::new(Wire::Chat, body, None)
+        let sent = Transcript::new(Wire::Chat, body, None, false)
             .unwrap()
             .payload("model", Wire::Chat, false)
             .to_string();
@@ -782,7 +811,7 @@ mod tests {
                 {"role": "user", "content": [{"text": "ide context"}]}]}),
             ),
         ] {
-            let sent = Transcript::new(wire, body, Some(q))
+            let sent = Transcript::new(wire, body, Some(q), false)
                 .unwrap()
                 .payload("model", wire, false)
                 .to_string();
@@ -801,7 +830,7 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e", "content": "edited"}]},
             {"role": "user", "content": "current prompt"}
         ]});
-        let sent = Transcript::new(Wire::Messages, body, None)
+        let sent = Transcript::new(Wire::Messages, body, None, false)
             .unwrap()
             .payload("model", Wire::Messages, false);
         assert_eq!(sent["messages"][1]["content"][0]["input"], json!({}));
@@ -823,7 +852,7 @@ mod tests {
             {"role": "assistant", "content": "done"},
             {"role": "user", "content": "current prompt"}
         ]});
-        let sent = Transcript::new(Wire::Chat, body.clone(), None)
+        let sent = Transcript::new(Wire::Chat, body.clone(), None, false)
             .unwrap()
             .payload("model", Wire::Chat, false);
         assert!(sent.to_string().contains("older question"), "{sent}");
@@ -836,10 +865,9 @@ mod tests {
         cached["messages"][4]["content"] = json!("plain result");
         cached["messages"][4]["role"] = json!("user");
         cached["messages"][5]["content"] = json!("current prompt");
-        let sent =
-            Transcript::new(Wire::Chat, cached, None)
-                .unwrap()
-                .payload("model", Wire::Chat, false);
+        let sent = Transcript::new(Wire::Chat, cached, None, false)
+            .unwrap()
+            .payload("model", Wire::Chat, false);
         assert_eq!(sent["config"]["frozen_message_count"], 4);
         assert!(sent.to_string().contains("plain result"), "{sent}");
         assert!(!sent.to_string().contains("older question"), "{sent}");

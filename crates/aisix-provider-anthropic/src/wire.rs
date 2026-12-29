@@ -1293,6 +1293,7 @@ pub fn inject_cache_breakpoints(req: &mut AnthropicRequest<'_>, ttl: &str) {
     if request_has_cache_control(req) {
         return;
     }
+    aisix_gateway::headroom::note_auto_cache_markers();
     let marker = cache_control_marker(ttl);
     if let Some(system) = req.system.as_mut() {
         system.mark_last_block(marker.clone());

@@ -402,6 +402,25 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
     }
   });
 
+  test("a request-level cache_control reaches Claude on Converse, and no other model", async (ctx) => {
+    if (skip(ctx)) return;
+    const request = {
+      messages: HI,
+      cache_control: { type: "ephemeral", ttl: "1h", scope: "global" },
+      additionalModelResponseFieldPaths: ["/stop_sequence"],
+    };
+    for (const stream of [false, true]) {
+      const { sent } = await capture(() => chat({ model: "pb-claude", stream, ...request }));
+      expect(sent[0].path).toMatch(stream ? /\/converse-stream$/ : /\/converse$/);
+      expect(sent[0].body.additionalModelRequestFields, `stream=${stream}`).toEqual({
+        cache_control: { type: "ephemeral", ttl: "1h" },
+      });
+    }
+    const kimi = await capture(() => chat({ model: "pb-kimi", ...request }));
+    expect(kimi.result.status, kimi.result.text).toBe(200);
+    expect(kimi.sent[0].body.additionalModelRequestFields).toBeUndefined();
+  });
+
   test("Claude on Bedrock takes the dev-full-thinking beta", async (ctx) => {
     if (skip(ctx)) return;
     const { result, sent } = await capture(() =>
