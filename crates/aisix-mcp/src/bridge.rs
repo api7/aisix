@@ -180,11 +180,8 @@ impl rmcp_reqwest::dns::Resolve for CachedResolver {
     fn resolve(&self, name: rmcp_reqwest::dns::Name) -> rmcp_reqwest::dns::Resolving {
         let cache = aisix_gateway::dns_cache::shared();
         Box::pin(async move {
-            let addrs = cache.lookup(name.as_str()).await?;
-            Ok(
-                Box::new(addrs.iter().copied().collect::<Vec<_>>().into_iter())
-                    as rmcp_reqwest::dns::Addrs,
-            )
+            let addrs = cache.addresses(name.as_str()).await?;
+            Ok(Box::new(addrs.into_iter()) as rmcp_reqwest::dns::Addrs)
         })
     }
 }
