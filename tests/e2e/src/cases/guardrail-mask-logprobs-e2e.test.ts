@@ -19,7 +19,7 @@ import {
 // a model with a masking `pii` row, and on the same upstream answer with no
 // guardrail, where the value is in the log probabilities. The fields some
 // upstreams repeat a choice's text in, `raw_output` and `token_ids`, follow
-// the text the same way.
+// the text the same way, and a streamed choice's `message` is left out.
 
 const CALLER = "sk-mask-logprobs-e2e";
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -71,7 +71,11 @@ const chatChunk = (delta: Ev, logprobs: unknown, finish: string | null = null, e
 const CHAT_PIECES = [FILLER, "Mail ", `${EMAIL} now. ${FILLER}${FILLER}`, FILLER];
 const chatFrames = [
   chatChunk({ role: "assistant" }, null),
-  ...CHAT_PIECES.map((p) => chatChunk({ content: p }, { content: [chatToken(p)], refusal: null }, null, p.includes(EMAIL) ? { token_ids: [MASKED_TOKEN] } : {})),
+  // Each chunk's `message` repeats the answer so far.
+  ...CHAT_PIECES.map((p, i) => chatChunk({ content: p }, { content: [chatToken(p)], refusal: null }, null, {
+    message: { role: "assistant", content: CHAT_PIECES.slice(0, i + 1).join("") },
+    ...(p.includes(EMAIL) ? { token_ids: [MASKED_TOKEN] } : {}),
+  })),
   chatChunk({}, null, "stop"),
   "data: [DONE]\n\n",
 ];

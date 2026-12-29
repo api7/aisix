@@ -1810,6 +1810,26 @@ fn redact_provider_fields(
     }
 }
 
+/// Mask the upstream's own fields on one stream chunk, before the chunk is
+/// held or sent. The `message` or `text` some upstreams put on a streamed
+/// choice repeats the answer so far, cut wherever the chunk ends, where a
+/// value to mask may not read as one yet; it is left out.
+pub(crate) fn redact_chunk_fields(
+    chain: &dyn Guardrail,
+    chunk: &mut ChatChunk,
+    counts: &mut RedactionCounts,
+) {
+    if !chain.redacts_output() {
+        return;
+    }
+    let fields = &mut chunk.provider_fields;
+    for key in ["message", "text"] {
+        fields.choice.shift_remove(key);
+    }
+    redact_provider_fields(chain, &mut fields.choice, counts);
+    redact_provider_fields(chain, &mut fields.response, counts);
+}
+
 // ─── Response side (streamed, buffered) ──────────────────────────────────────
 
 /// A chunk whose text an output rewrite changed loses the log probabilities

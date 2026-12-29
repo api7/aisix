@@ -3129,6 +3129,7 @@ impl ResponsesSseEncoder {
         let text = std::mem::take(&mut self.text_accum);
         let len = text.chars().count() as u64;
         let base = self.text_done_chars;
+        self.cite_closed_text();
         self.text_done_chars += len;
         // One that cites later text waits for the item carrying it.
         let (now, later) = std::mem::take(&mut self.annotations)
@@ -3194,6 +3195,33 @@ impl ResponsesSseEncoder {
         events
     }
 
+    /// Move the annotations citing text of an item already closed onto that
+    /// item, for the final `output`: its own events are out.
+    fn cite_closed_text(&mut self) {
+        let closed = self.text_done_chars;
+        let start = |a: &Value| a.pointer("/url_citation/start_index")?.as_u64();
+        let (late, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.annotations)
+            .into_iter()
+            .partition(|a| start(a).is_some_and(|start| start < closed));
+        self.annotations = rest;
+        if late.is_empty() {
+            return;
+        }
+        let mut base = 0;
+        for (_, item) in &mut self.text_done {
+            let part = &mut item["content"][0];
+            let text = part.get("text").or_else(|| part.get("refusal"));
+            let len = text.and_then(Value::as_str).unwrap_or("").chars().count() as u64;
+            if let Some(cited) = part.get_mut("annotations").and_then(Value::as_array_mut) {
+                cited.extend(
+                    late.iter()
+                        .filter_map(|a| responses_annotation(a, base, len)),
+                );
+            }
+            base += len;
+        }
+    }
+
     /// Emit the per-item `*.done` closing events for the open text + tool
     /// items. Idempotent: a no-op after the first call, so the finish chunk
     /// and a later `force_finish` (when the completed event was withheld for
@@ -3209,6 +3237,7 @@ impl ResponsesSseEncoder {
         events.extend(self.release_carrier());
         events.extend(self.late_carrier_events());
         events.extend(self.close_text());
+        self.cite_closed_text();
         let pending: Vec<u64> = self
             .tool_calls
             .iter()

@@ -110,6 +110,11 @@ const WHOLE_CALLS: Record<string, string[]> = {
     { type: "custom_tool_call", name: "mail", input: `to ${EMAIL}` },
     { type: "response.custom_tool_call_input.done", input: `to ${EMAIL}` },
   ),
+  mcp_call: wholeCallFrames(
+    { type: "mcp_call", server_label: "mail", name: "send_mail", arguments: MAIL_ARGS },
+    { type: "response.mcp_call_arguments.done", arguments: MAIL_ARGS },
+  ),
+  "mcp_call-item-only": wholeCallFrames({ type: "mcp_call", server_label: "mail", name: "send_mail", arguments: MAIL_ARGS }),
   tool_search_call: wholeCallFrames({ type: "tool_search_call", execution: "client", arguments: { query: EMAIL } }),
 };
 

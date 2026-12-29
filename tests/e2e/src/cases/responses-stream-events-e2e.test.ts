@@ -318,8 +318,8 @@ describe("events of a Responses or Chat stream beyond plain text", () => {
     const ev = events(await res.text());
     const texts = ev.filter((e) => e.type === "response.output_text.done");
     expect(texts.map((e) => e.text)).toEqual([FIRST, SECOND]);
-    // The first message had closed before its citation arrived; the second
-    // is cited from its own start.
+    // The first message had closed before its citation arrived, so only the
+    // final output carries it; the second is cited from its own start.
     const annotation = { type: "url_citation", start_index: 0, end_index: 4, url: "https://b.example", title: "https://b.example" };
     const added = ev.filter((e) => e.type === "response.output_text.annotation.added");
     expect(added).toHaveLength(1);
@@ -330,7 +330,8 @@ describe("events of a Responses or Chat stream beyond plain text", () => {
     const parts = ev.filter((e) => e.type === "response.content_part.done").map((e) => e.part.annotations);
     expect(parts).toEqual([[], [annotation]]);
     const output = (ev.at(-1)?.response.output as Json[]).filter((i) => i.type === "message");
-    expect(output.map((i) => i.content[0].annotations)).toEqual([[], [annotation]]);
+    const late = { ...annotation, end_index: 5, url: "https://a.example", title: "https://a.example" };
+    expect(output.map((i) => i.content[0].annotations)).toEqual([[late], [annotation]]);
   });
 
   test("a bridged JSON answer carries its citations", async (ctx) => {

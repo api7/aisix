@@ -7238,6 +7238,13 @@ where
                     // usage-only chunk the gateway asked the upstream for
                     // (#790); the client sees the last report.
                     let mut chunk = chunk;
+                    if let Some(ctx) = output_guardrail.as_ref().filter(|_| hold_back && !cap_released) {
+                        crate::redact::redact_chunk_fields(
+                            ctx.chain.as_ref(),
+                            &mut chunk,
+                            &mut guard.comp().redacted_entity_counts,
+                        );
+                    }
                     let reported = chunk.accounting_usage.take().is_some();
                     let reported = match chunk.usage.take() {
                         Some(u) => {

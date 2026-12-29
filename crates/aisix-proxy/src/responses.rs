@@ -4476,12 +4476,14 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
             Vec::new(),
             v.get("item").and_then(whole_call).into_iter().collect(),
         ),
-        "response.function_call_arguments.done" => FrameClass::summaries_and_calls(
-            Vec::new(),
-            whole_arguments(v.get("arguments").and_then(Value::as_str))
-                .into_iter()
-                .collect(),
-        ),
+        "response.function_call_arguments.done" | "response.mcp_call_arguments.done" => {
+            FrameClass::summaries_and_calls(
+                Vec::new(),
+                whole_arguments(v.get("arguments").and_then(Value::as_str))
+                    .into_iter()
+                    .collect(),
+            )
+        }
         "response.custom_tool_call_input.done" => FrameClass::summaries_and_calls(
             Vec::new(),
             whole_input(v.get("input").and_then(Value::as_str))
@@ -4514,7 +4516,9 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
 /// The whole arguments (or custom tool input) a tool call item carries.
 fn whole_call(item: &Value) -> Option<ToolPiece> {
     match item.get("type").and_then(Value::as_str)? {
-        "function_call" | "tool_search_call" => whole_arguments(item_arguments(item).as_deref()),
+        "function_call" | "tool_search_call" | "mcp_call" => {
+            whole_arguments(item_arguments(item).as_deref())
+        }
         "custom_tool_call" => whole_input(item.get("input").and_then(Value::as_str)),
         _ => None,
     }
