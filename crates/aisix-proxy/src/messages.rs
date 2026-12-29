@@ -772,7 +772,7 @@ async fn dispatch(
         },
     )
     .await;
-    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation).await?;
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await?;
     // The winning streaming attempt takes the reservation into its
@@ -846,7 +846,7 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &target.id,
             };
-            let (idx, kind) = routing.begin_attempt(attempt_target);
+            let (idx, kind) = routing.begin_attempt(&state.runtime_status, attempt_target);
             // Reserve THIS target's own model rate-limit layers before
             // dispatching to it (AISIX-Cloud#1087). Over-limit → record a
             // 429 attempt and move on to the remaining targets in strategy
@@ -874,7 +874,7 @@ async fn dispatch(
                         &pk_id,
                         &e,
                     );
-                    last_err = Some(e);
+                    last_err = Some(crate::quota::sooner_refusal(last_err, e));
                     continue 'targets;
                 }
             };
@@ -943,6 +943,7 @@ async fn dispatch(
                             error_message,
                             latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
                     outcome.routing = routing;
@@ -976,6 +977,9 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    if retryable && !crate::attempt::is_request_error(&e) {
+                        state.health.record_failure(&target.model.display_name);
+                    }
                     let moves_on =
                         retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
@@ -1001,6 +1005,7 @@ async fn dispatch(
                             error_message,
                             latency_ms: ms_since(attempt_started),
                             dispatched: attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     // See `RetryBudget::covers`: a default budget skips
@@ -1471,10 +1476,7 @@ async fn anthropic_passthrough_dispatch(
 
     // Update health trackers on success — both the display-name-keyed
     // observational signal AND the id-keyed runtime status that
-    // routing filters consult. Without `mark_healthy` here, a target
-    // that recovered via the Anthropic passthrough would stay in
-    // `cooldown` on /admin/v1/models/status until its TTL naturally
-    // expired (round-2 audit MEDIUM on PR #268).
+    // routing filters consult.
     state.health.record_success(&model.display_name);
     state.runtime_status.mark_healthy(model_id);
 
@@ -1517,7 +1519,7 @@ async fn anthropic_passthrough_dispatch(
         let stream_budget = timeouts.stream;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
         let wrapped: std::pin::Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>> =
-            Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+            Box::pin(crate::stream_timeout::with_read_timeout_bytes(
                 upstream_bytes,
                 stream_budget,
                 read_timeout.clone(),
@@ -1536,11 +1538,12 @@ async fn anthropic_passthrough_dispatch(
                         }
                         return Err(ProxyError::Bridge(err));
                     }
-                    // Read timeout before the first byte (or an upstream that
-                    // closed immediately): retryable stream-abort so the
-                    // caller fails over.
+                    // Read timeout before the first byte, or an upstream that
+                    // closed immediately: either way the caller fails over.
                     None => {
-                        let err = aisix_gateway::BridgeError::StreamAborted;
+                        let err = read_timeout
+                            .fired()
+                            .unwrap_or(aisix_gateway::BridgeError::StreamAborted);
                         if let Some((ttl, reason)) =
                             crate::cooldown::decide_cooldown(&err, model.cooldown.as_ref())
                         {
@@ -1676,6 +1679,9 @@ async fn anthropic_passthrough_dispatch(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &usage.failure {
+                    failure.count_against(&state_c, &model_id_c, attempt_started);
+                }
 
                 let metrics = AnthropicUsageMetrics {
                     prompt_tokens: usage.prompt_tokens,
@@ -2707,6 +2713,13 @@ async fn cross_provider_dispatch(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &comp.failure {
+                    failure.count_against(
+                        &state_for_telem,
+                        &model_id_for_telem,
+                        attempt_started_for_telem,
+                    );
+                }
 
                 let metrics = AnthropicUsageMetrics {
                     prompt_tokens: comp.prompt_tokens,
@@ -5190,7 +5203,7 @@ fn build_anthropic_passthrough_stream<S, F>(
     // data reach the client sealed for this provider key.
     sealer: Option<ReasoningSealer>,
     on_complete: F,
-) -> AnthropicDeliveryCounter<reqwest::Result<Bytes>>
+) -> AnthropicDeliveryCounter<Result<Bytes, axum::BoxError>>
 where
     S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     F: FnOnce(AnthropicStreamUsage) + Send + 'static,
@@ -5524,17 +5537,21 @@ where
             }
             mask_held_capture!();
             guard.count_ahead(true).await;
-            yield item;
+            yield item.map_err(Into::into);
             if hold.is_some() {
                 return;
             }
         }
         crate::attribution::note_upstream_stream_ended();
+        // An answer the upstream stopped part-way through ends as a transport
+        // failure does, once what it did send has gone out.
+        let mut cut_short: Option<axum::BoxError> = None;
         if let Some(e) = read_timeout.fired() {
             if finish.completes_despite(&e) {
                 late_failure = true;
             } else {
                 crate::attempt::StreamFailure::record(&mut guard.usage().failure, &e);
+                cut_short = Some(e.into());
             }
         }
         // An `error` event the upstream did not terminate is one all the same.
@@ -5723,6 +5740,9 @@ where
             }
             guard.count_ahead(false).await;
             guard.complete();
+            if let Some(err) = cut_short {
+                yield Err(crate::passthrough_route::abort_relay(err).await);
+            }
             return;
         }
         // A non-conformant upstream can end without terminating its last
@@ -6084,6 +6104,9 @@ where
         // disconnect leaves it to the guard's Drop.
         guard.count_ahead(false).await;
         guard.complete();
+        if let Some(err) = cut_short {
+            yield Err(crate::passthrough_route::abort_relay(err).await);
+        }
     };
     AnthropicDeliveryCounter {
         // Re-attach the request span: the body is polled after the

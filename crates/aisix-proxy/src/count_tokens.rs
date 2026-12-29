@@ -786,7 +786,7 @@ async fn dispatch(
     let fallback_statuses: &[u16] = plan.fallback_statuses(&model_entry.value);
 
     let is_routing_request = crate::dispatch_plan::is_routing_request(&model_entry.value);
-    *routing = crate::attempt::RoutingTelemetry::for_request(&model_entry.value.display_name)
+    *routing = crate::attempt::RoutingTelemetry::for_token_count(&model_entry.value.display_name)
         .with_trace(client.trace.clone());
     let mut last_err: Option<ProxyError> = None;
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
@@ -833,7 +833,7 @@ async fn dispatch(
                 });
                 tokio::time::sleep(crate::routing::retry_backoff(attempt_idx as u32, hint)).await;
             }
-            let (index, kind) = routing.begin_attempt(attempt_target);
+            let (index, kind) = routing.begin_attempt(&state.runtime_status, attempt_target);
             // An over-budget target is skipped for the remaining ones, as
             // the generation endpoints do. Its rate limits do not apply.
             if let Err(e) = crate::quota::check_attempt_budget(
@@ -880,6 +880,7 @@ async fn dispatch(
                                 crate::attempt::ms_since(attempt_started)
                             },
                             dispatched: !local,
+                            request_error: false,
                         },
                     );
                     // Only when it parses: an empty value would hurt log
@@ -925,6 +926,7 @@ async fn dispatch(
                             error_message,
                             latency_ms: crate::attempt::ms_since(attempt_started),
                             dispatched: crate::attempt::attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     let retryable = matches!(

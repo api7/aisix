@@ -1072,12 +1072,21 @@ fn finish(
                 );
                 let (state, auth, client) = (state.clone(), auth.clone(), client.clone());
                 let record: OnRelayEnd = Box::new(move |reached_end, failure| {
+                    if let Some(cause) = failure.as_ref().and_then(|f| f.cause.as_deref()) {
+                        crate::cooldown::note_failure(
+                            &state.runtime_status,
+                            &target.model_entry.id,
+                            target.model_entry.value.cooldown.as_ref(),
+                            cause.clone(),
+                        );
+                    }
                     let ended = crate::attempt::stream_status(reached_end, failure.as_ref());
                     let failure = failure.or_else(|| {
                         (!reached_end).then(|| crate::attempt::StreamFailure {
                             status: ended,
                             error_class: crate::CLIENT_DISCONNECTED_KIND,
                             error_message: crate::cancel::CANCELLED_MID_STREAM.to_string(),
+                            cause: None,
                         })
                     });
                     emit_job_usage_event(
@@ -1412,7 +1421,7 @@ pub(crate) async fn create_file(
             snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                wanted.as_deref().unwrap_or(target.display_name()),
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -1624,7 +1633,7 @@ async fn check_input_models(
     };
     let status = resp.status().as_u16();
     let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
-    let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
+    let chunks = crate::stream_timeout::with_read_timeout_bytes(
         aisix_gateway::upstream_body_stream(resp),
         budget,
         stalled.clone(),
@@ -2302,12 +2311,8 @@ async fn list_owned(
 
     let result = async {
         let signer = IdSigner::resolve(&state, &snapshot)?;
-        let target = resolve_target(
-            &snapshot,
-            &auth,
-            explicit_model(&params, &headers).as_deref(),
-            &client,
-        )?;
+        let wanted = explicit_model(&params, &headers);
+        let target = resolve_target(&snapshot, &auth, wanted.as_deref(), &client)?;
         if !carries_owner_metadata(&target, surface) {
             return Err(ProxyError::JobListForbidden(
                 "listing is not supported for this model's provider: it keeps no metadata on \
@@ -2351,7 +2356,7 @@ async fn list_owned(
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                wanted.as_deref().unwrap_or(target.display_name()),
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -2582,7 +2587,7 @@ async fn relay_file(
         let length = upstream.headers().get(header::CONTENT_LENGTH).cloned();
         let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
         let stalled = crate::stream_timeout::ReadTimeoutSignal::default();
-        let chunks = crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let chunks = crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream),
             budget,
             stalled.clone(),
@@ -2601,9 +2606,7 @@ async fn relay_file(
             .as_ref()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        // A stall always breaks the body: a short file must not pass for a
-        // complete one.
-        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, true, move |outcome| {
+        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, move |outcome| {
             let on_end = ended.0.lock().ok().and_then(|mut slot| slot.take());
             if let Some(f) = on_end {
                 f(outcome.reached_end, outcome.failure);

@@ -340,8 +340,9 @@ cache:
   #
   # Cache policies with a `semantic` block additionally need vector
   # search on this Redis (Redis 8+, or the search module) in `single`
-  # or `sentinel` mode; without it, `backend: redis` policies serve
-  # exact matches only (probed and logged at boot).
+  # or `sentinel` mode, on database 0, the only one it indexes; without
+  # it, `backend: redis` policies serve exact matches only (probed and
+  # logged at boot).
   backend: "memory"   # memory | redis
   # redis:
   #   # mode picks the topology. Credentials can travel inside the URLs,

@@ -599,6 +599,7 @@ async fn dispatch(
         input_type: body.input_type,
         embedding_types: body.embedding_types,
         extra: body.extra,
+        reject_truncation: false,
     };
 
     // A Model Group walks its targets (AISIX-Cloud#1111); every per-target
@@ -1144,6 +1145,7 @@ mod tests {
                 input_type: body.input_type,
                 embedding_types: body.embedding_types,
                 extra: body.extra,
+                reject_truncation: false,
             };
             assert_eq!(super::captured_embeddings_prompt(&req), expected, "{raw}");
         }

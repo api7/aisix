@@ -1451,6 +1451,15 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let proxy_protocol_trust: ProxyProtocolTrust = proxy_state.real_ip.trusted.clone().into();
     let proxy_router = aisix_proxy::build_router(proxy_state);
 
+    let deployment_state_task =
+        tokio::spawn(run_periodic(cancel_rx.clone(), Duration::from_secs(5), {
+            let tracker = runtime_status_tracker.clone();
+            move || {
+                tracker.refresh_deployment_states();
+                std::future::ready(())
+            }
+        }));
+
     let background_check_task = tokio::spawn(async move {
         let mut cancel = background_cancel_rx;
         loop {
@@ -1458,13 +1467,17 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 break;
             }
             let snapshot = background_snapshot.load();
-            run_background_model_check_once(
+            let round = run_background_model_check_once(
                 snapshot.clone(),
                 background_hub.clone(),
                 background_runtime_status_tracker.clone(),
                 "background-model-check",
-            )
-            .await;
+            );
+            // Shutdown does not wait for an upstream that is not answering.
+            tokio::select! {
+                () = round => {}
+                _ = cancel.wait_for(|cancelled| *cancelled) => break,
+            }
             let sleep_for = background_check_interval(snapshot.as_ref());
             tokio::select! {
                 changed = cancel.changed() => {
@@ -1786,6 +1799,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     }
     let _ = exporters_drained.await;
     let _ = metrics_upkeep_task.await;
+    let _ = deployment_state_task.await;
     let _ = background_check_task.await;
     tracing::info!("aisix shut down cleanly");
     Ok(())

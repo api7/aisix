@@ -64,20 +64,7 @@ pub(crate) fn with_read_timeout<T: Send + 'static>(
     })
 }
 
-/// Wrap a raw byte stream (`reqwest::Response::bytes_stream()`) so each
-/// `next()` is bounded by `per_chunk`. On elapse, end the stream (the
-/// forwarded client response is truncated). `None` returns a pass-through.
-pub(crate) fn with_read_timeout_bytes<S>(
-    upstream: S,
-    per_chunk: Option<Duration>,
-) -> impl Stream<Item = reqwest::Result<Bytes>> + Send
-where
-    S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
-{
-    with_read_timeout_bytes_signalled(upstream, per_chunk, ReadTimeoutSignal::default())
-}
-
-/// Whether [`with_read_timeout_bytes_signalled`] ended its stream on a read
+/// Whether [`with_read_timeout_bytes`] ended its stream on a read
 /// timeout. The truncated byte stream looks like a clean end to whoever
 /// relays it, so this is how the relay's usage record learns the upstream
 /// stalled.
@@ -103,9 +90,11 @@ impl ReadTimeoutSignal {
     }
 }
 
-/// [`with_read_timeout_bytes`], recording an elapsed read timeout on
-/// `signal`.
-pub(crate) fn with_read_timeout_bytes_signalled<S>(
+/// Wrap a raw byte stream (`reqwest::Response::bytes_stream()`) so each
+/// `next()` is bounded by `per_chunk`. On elapse, end the stream and record
+/// it on `signal`, from which the relay breaks the client's body off. `None`
+/// is a pass-through.
+pub(crate) fn with_read_timeout_bytes<S>(
     upstream: S,
     per_chunk: Option<Duration>,
     signal: ReadTimeoutSignal,
@@ -200,13 +189,10 @@ mod tests {
         let signal = ReadTimeoutSignal::default();
         let stalled = futures::stream::once(async { Ok::<_, reqwest::Error>(Bytes::from("a")) })
             .chain(futures::stream::pending());
-        let out: Vec<_> = with_read_timeout_bytes_signalled(
-            stalled,
-            Some(Duration::from_millis(20)),
-            signal.clone(),
-        )
-        .collect()
-        .await;
+        let out: Vec<_> =
+            with_read_timeout_bytes(stalled, Some(Duration::from_millis(20)), signal.clone())
+                .collect()
+                .await;
         assert_eq!(out.len(), 1);
         match signal.fired() {
             Some(BridgeError::Timeout { elapsed_ms, .. }) => assert_eq!(elapsed_ms, 20),
@@ -219,10 +205,9 @@ mod tests {
     async fn a_clean_end_is_not_a_read_timeout() {
         let signal = ReadTimeoutSignal::default();
         let done = futures::stream::iter([Ok::<_, reqwest::Error>(Bytes::from("a"))]);
-        let _: Vec<_> =
-            with_read_timeout_bytes_signalled(done, Some(Duration::from_secs(5)), signal.clone())
-                .collect()
-                .await;
+        let _: Vec<_> = with_read_timeout_bytes(done, Some(Duration::from_secs(5)), signal.clone())
+            .collect()
+            .await;
         assert!(signal.fired().is_none());
     }
 }

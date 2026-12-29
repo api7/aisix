@@ -8765,9 +8765,9 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
-    async fn routing_to_missing_target_returns_400() {
-        // Routing references a Model that isn't in the snapshot — this
-        // is a misconfiguration and should surface as a clean 400.
+    async fn routing_to_only_a_missing_target_is_a_configuration_error() {
+        // The group's only target isn't in the snapshot, which the caller
+        // can do nothing about.
         let hub = Arc::new(Hub::new());
         hub.register_specialized("openai", Arc::new(openai_test_bridge()));
 
@@ -8798,7 +8798,7 @@ data: [DONE]\n\n";
             .unwrap();
 
         let resp = run(app, req).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]

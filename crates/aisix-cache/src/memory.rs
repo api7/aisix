@@ -59,9 +59,9 @@ pub struct MemoryCache {
 }
 
 /// Per-entry expiry that defers to the value's stashed `ttl`.
-/// `expire_after_read` / `expire_after_update` return `None` so reads
-/// don't extend an entry's life (semantic is "expires N seconds from
-/// insert", not "expires N seconds from last access").
+/// A write over an existing entry starts its life again; a read does not
+/// extend it (semantic is "expires N seconds from insert", not "expires N
+/// seconds from last access").
 struct PerEntryExpiry;
 
 impl Expiry<String, Entry> for PerEntryExpiry {
@@ -70,6 +70,16 @@ impl Expiry<String, Entry> for PerEntryExpiry {
         _key: &String,
         value: &Entry,
         _current_time: Instant,
+    ) -> Option<Duration> {
+        Some(value.ttl)
+    }
+
+    fn expire_after_update(
+        &self,
+        _key: &String,
+        value: &Entry,
+        _updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
     ) -> Option<Duration> {
         Some(value.ttl)
     }
@@ -282,6 +292,21 @@ mod tests {
     /// `Expiry` impl moka would use one global TTL and either both
     /// entries survive or both die — this test catches that
     /// regression.
+    #[tokio::test]
+    async fn overwriting_an_entry_starts_its_ttl_again() {
+        let cache = MemoryCache::new(Duration::from_secs(300), 100);
+        for (first, second) in [(100, 60_000), (60_000, 100)] {
+            for ttl in [first, second] {
+                cache
+                    .put_with_ttl("k", sample_response(), Duration::from_millis(ttl))
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(cache.get("k").await.unwrap().is_some(), second > first);
+        }
+    }
+
     #[tokio::test]
     async fn put_with_ttl_uses_per_entry_expiry() {
         // Long-fallback cache so a regression that ignores the
