@@ -191,6 +191,9 @@ fn upstream_base(
             }
             ChatUpstream::Unavailable => return None,
             ChatUpstream::DefaultBridge => {
+                if crate::dispatch::served_by_anthropic_bridge(pk) {
+                    return crate::dispatch::configured_base_url(pk, Some(ApiSurface::Messages));
+                }
                 if let Some(base) = pk.openai_chat_endpoint().and_then(|api| api.enabled_base()) {
                     return Some(base.to_owned());
                 }
@@ -291,6 +294,33 @@ mod tests {
             upstream_base(&model, &pk, "chat", "openai", false).as_deref(),
             Some("https://chat.example/v2")
         );
+    }
+
+    /// The Anthropic bridge dials `apis.messages.base` for every surface it
+    /// serves. An `openai` key goes to the OpenAI bridge whatever its adapter.
+    #[test]
+    fn reports_the_address_the_anthropic_bridge_dials() {
+        let model: Model = serde_json::from_str(
+            r#"{"display_name":"m","provider":"byo","model_name":"x","provider_key_id":"pk"}"#,
+        )
+        .unwrap();
+        for (provider, base) in [
+            ("anthropic", "https://messages.example"),
+            ("byo", "https://messages.example"),
+            ("openai", "https://shared.example"),
+        ] {
+            let pk: ProviderKey = serde_json::from_value(serde_json::json!({
+                "display_name": "k", "api_key": "k", "provider": provider,
+                "adapter": "anthropic", "api_base": "https://shared.example",
+                "apis": {"messages": {"base": "https://messages.example"}}
+            }))
+            .unwrap();
+            assert_eq!(
+                upstream_base(&model, &pk, "chat", "openai", false).as_deref(),
+                Some(base),
+                "{provider}"
+            );
+        }
     }
 
     /// A Responses attempt rerouted to the bridge because the request

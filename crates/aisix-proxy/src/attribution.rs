@@ -101,6 +101,9 @@ pub(crate) struct Resolved {
     /// which holds a `ProxyError` and no cache verdict at all
     /// (AISIX-Cloud#1571).
     pub cache_hit_layer: Option<&'static str>,
+    /// The caller asked for a streamed response, on a surface that reads the
+    /// request only inside its dispatch.
+    pub stream_requested: bool,
 }
 
 /// One upstream attempt that has begun and not yet settled.
@@ -1113,7 +1116,11 @@ impl RequestAttribution {
     /// this, once, from `Drop` — taking rather than cloning keeps the
     /// `Vec<AttemptRecord>` off every other read of this cell.
     pub(crate) fn take_cancel_context(&self) -> CancelContext {
-        std::mem::take(&mut self.lock().cancel)
+        let mut cell = self.lock();
+        let cancel = std::mem::take(&mut cell.cancel);
+        // The row the guard writes reads that attempt's response by its index.
+        cell.cancel.in_flight.clone_from(&cancel.in_flight);
+        cancel
     }
 
     /// Whether this request still has a parked line — i.e. whether a
@@ -1619,6 +1626,11 @@ pub(crate) fn note_authenticated(auth: &crate::auth::AuthenticatedKey) {
     });
 }
 
+/// See [`Resolved::stream_requested`].
+pub(crate) fn note_stream_requested() {
+    with(|r| r.stream_requested = true);
+}
+
 /// Note that this route files no usage row whatever the outcome. See
 /// [`CancelContext::unmetered`]; the census in [`crate::operation`] is where
 /// the routes that need it are named.
@@ -2103,7 +2115,11 @@ pub(crate) fn take_attempt_upstream_response(
             let mut cell = a.lock();
             let mut response = match cell.attempt_responses.remove(&attempt_index) {
                 Some(stored) => stored,
-                None if cell.attempts_settled || cell.upstream_unmeasured => {
+                None if cell.upstream_unmeasured
+                    || (cell.attempts_settled
+                        && cell.cancel.in_flight.as_ref().map(|a| a.index)
+                            != Some(attempt_index)) =>
+                {
                     return Default::default()
                 }
                 None => {

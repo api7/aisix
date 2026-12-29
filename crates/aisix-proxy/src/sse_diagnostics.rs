@@ -148,7 +148,7 @@ impl SseRequest {
                 }
             }
             for token in cookie_values(headers) {
-                redactor = redactor.secret(token);
+                redactor = redactor.cookie_value(token);
             }
         }
         Some(Arc::new(Self {
@@ -175,6 +175,7 @@ impl SseRequest {
         *redactor = match credential {
             SseCredential::Header(value) => updated.header_value(value),
             SseCredential::Secret(value) => updated.secret(value),
+            SseCredential::Cookie(value) => updated.cookie_value(value),
             SseCredential::Url(url) => redact_upstream_url(updated, url),
         };
     }

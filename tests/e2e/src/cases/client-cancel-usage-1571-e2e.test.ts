@@ -39,6 +39,7 @@ const SLS_PROJECT = "aisix-e2e-obs";
 const LOGSTORE = "cancel-events";
 const USER_AGENT = "cancel-client/1.0";
 
+const TEAM = "0c1571aa-0000-4000-8000-000000000001";
 const GROUP = "c1571-group";
 /** A passthrough route onto the same slow upstream: a surface with no model. */
 const ROUTE = "c1571-tunnel";
@@ -198,6 +199,7 @@ describe("client cancel before the response head (AISIX-Cloud#1571)", () => {
     // snapshot (tests/e2e/AGENTS.md).
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
+      team_id: TEAM,
       allowed_models: ["*"],
       allowed_routes: ["*"],
     });
@@ -347,6 +349,7 @@ describe("client cancel before the response head (AISIX-Cloud#1571)", () => {
       expect(row.get("model_id") ?? "").toBe("");
       // Attributable all the same: the key is resolved before any of this.
       expect(row.get("api_key_id") ?? "").not.toBe("");
+      expect(row.get("team_id")).toBe(TEAM);
     },
     60_000,
   );

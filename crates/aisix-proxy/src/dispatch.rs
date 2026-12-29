@@ -68,6 +68,13 @@ pub(crate) fn resolve_bridge(hub: &Hub, provider_key: &ProviderKey) -> Option<Ar
     hub.dispatch_two_tier(provider_key)
 }
 
+/// Whether [`resolve_bridge`] hands the key to the Anthropic bridge: the
+/// provider's own bridge comes first, the adapter's after it.
+pub(crate) fn served_by_anthropic_bridge(key: &ProviderKey) -> bool {
+    key.provider == "anthropic"
+        || (key.adapter == Some(aisix_core::Adapter::Anthropic) && key.provider != "openai")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChatUpstream {
     DefaultBridge,
@@ -138,18 +145,18 @@ pub(crate) fn resolve_provider_key(
             model.display_name
         ))
     })?;
+    // The request has now committed to a concrete target. Everything that
+    // can still go wrong from here — a missing or unusable credential, the
+    // upstream itself — produces an error that carries no upstream identity,
+    // so the attribution is recorded at the last point that has it
+    // (AISIX-Cloud#1325).
+    crate::attribution::note_target(model, pk_id);
     let entry = snapshot.provider_keys.get_by_id(pk_id).ok_or_else(|| {
         ProxyError::InvalidRequest(format!(
             "model {:?} references unknown provider_key_id {pk_id:?}",
             model.display_name
         ))
     })?;
-    // The request has now committed to a concrete target. Everything that
-    // can still go wrong from here — an unusable credential, the upstream
-    // itself — produces an error that carries no upstream identity, so the
-    // attribution is recorded at the last point that has it
-    // (AISIX-Cloud#1325).
-    crate::attribution::note_target(model, &entry.id);
     if let Some(sse) = crate::attribution::sse_request() {
         sse.note_provider_key(&entry.value);
     }

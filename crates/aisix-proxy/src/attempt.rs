@@ -146,12 +146,21 @@ impl RoutingTelemetry {
     /// functions existed on `Metrics` from the start and simply had no
     /// caller.
     pub fn record(&mut self, state: &crate::state::ProxyState, rec: AttemptRecord) {
+        // An output guardrail's refusal of the answer (`content_filter`, or a
+        // success with no class of its own) says nothing against the upstream
+        // that gave it.
+        let upstream_ok = if rec.success {
+            rec.error_class.is_empty()
+        } else {
+            rec.dispatched && rec.error_class == GUARDRAIL_BLOCK_CLASS
+        };
         if rec.dispatched {
-            Self::record_deployment(state, &rec.target_model_id, rec.status);
+            let status = if upstream_ok { 200 } else { rec.status };
+            Self::record_deployment(state, &rec.target_model_id, status);
         }
         if rec.kind == "fallback" {
             state.metrics.record_routing_fallback(
-                rec.success && rec.error_class.is_empty(),
+                upstream_ok,
                 &self.requested_model,
                 &rec.target_model,
             );
@@ -654,11 +663,7 @@ pub(crate) fn relayed_failure(status: u16, body: &[u8]) -> (&'static str, String
 ///
 /// `ContentFiltered` is `true` because only the **output** hook can fire
 /// inside a dispatch call — the input hook runs once, before the loop — so
-/// the provider had already answered when we blocked it. (That attempt is
-/// therefore counted as a deployment *failure* by
-/// `RequestOutcome::from_status`, even though the upstream was healthy;
-/// that is a defect in the outcome mapping, not in this predicate, and
-/// fixing it needs the error to carry which hook fired.) Every remaining
+/// the provider had already answered when we blocked it. Every remaining
 /// variant is a gateway-side decision — auth, ACL, budget, rate limit,
 /// unknown model — taken without contacting any provider. Exhaustive so a
 /// new variant has to declare its side of the network boundary.

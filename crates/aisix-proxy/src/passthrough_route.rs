@@ -432,7 +432,13 @@ pub async fn entry(
     // too (AISIX-Cloud#1330 / #1024).
     let mut audit = crate::usage_attr::GuardrailAudit::default();
     match dispatch(
-        &state, &snapshot, &matched, req, &client, started, &mut audit,
+        &state,
+        &snapshot,
+        &matched,
+        req,
+        &mut client,
+        started,
+        &mut audit,
     )
     .await
     {
@@ -488,6 +494,17 @@ pub async fn entry(
             // request still attributes to it — an operator triaging 401s
             // per route needs the name on the event, not just in the log.
             event.passthrough_route_name = route_name.clone();
+            let route = &matched.entry.value;
+            let pk = match &route.provider_key_id {
+                Some(id)
+                    if auth.is_some()
+                        && route.credential_mode == PassthroughCredentialMode::Inject =>
+                {
+                    crate::usage_attr::ResolvedPk::resolve(&snapshot, id)
+                }
+                _ => crate::usage_attr::ResolvedPk::unresolved(),
+            };
+            crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
             let usage_model =
                 crate::usage_attr::usage_event_model_label(&snapshot, &event.requested_model);
             crate::usage_attr::emit_prepared_usage_event(
@@ -495,10 +512,7 @@ pub async fn entry(
                 &snapshot,
                 crate::operation::PASSTHROUGH,
                 event.clone(),
-                crate::usage_attr::usage_attribution(
-                    &usage_model,
-                    &crate::usage_attr::ResolvedPk::unresolved(),
-                ),
+                crate::usage_attr::usage_attribution(&usage_model, &pk),
                 client.trace.as_ref(),
             );
             error.into_response()
@@ -575,7 +589,7 @@ async fn dispatch(
     snapshot: &aisix_core::AisixSnapshot,
     matched: &MatchedRoute,
     req: Request,
-    client: &crate::client_ip::ClientContext,
+    client: &mut crate::client_ip::ClientContext,
     started: Instant,
     audit_out: &mut crate::usage_attr::GuardrailAudit,
 ) -> Result<Response, RouteError> {
@@ -621,6 +635,9 @@ async fn dispatch(
     )
     .await
     .map_err(RouteError::pre_auth)?;
+    client.caller = auth.caller();
+    client.jwt = auth.jwt.clone();
+    let client = &*client;
 
     // Route ACL: explicit grant, mirroring allowed_agents.
     if !auth.key().can_access_route(&route.name) {

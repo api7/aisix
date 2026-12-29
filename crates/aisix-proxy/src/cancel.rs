@@ -400,20 +400,16 @@ fn base_event(
             .unwrap_or_default(),
         ..Default::default()
     };
-    // The caller's identity, from the [`ClientContext`] the client-facing
-    // families resolve, or from the auth extractor alone on `/mcp` and
-    // `/a2a`, which never build one. Both read the same `api_key` row.
-    match ctx.client.as_ref() {
-        Some(client) => {
-            usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller)
-        }
-        None => {
-            event.client_source_ip.clone_from(&ctx.origin.source_ip);
-            event.client_user_agent.clone_from(&ctx.origin.user_agent);
-            if let Some(auth) = ctx.auth.as_ref() {
-                usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
-            }
-        }
+    if ctx.client.is_none() {
+        event.client_source_ip.clone_from(&ctx.origin.source_ip);
+        event.client_user_agent.clone_from(&ctx.origin.user_agent);
+    }
+    // From the key itself where there is one: a handler that authenticates
+    // on its own registers its [`ClientContext`] before it knows the caller.
+    if let Some(auth) = ctx.auth.as_ref() {
+        usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+    } else if let Some(client) = ctx.client.as_ref() {
+        usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
     }
     // Anonymous traffic must not read as the principal's own here either
     // (see `AuthenticatedKey::anonymous`).

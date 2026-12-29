@@ -226,6 +226,7 @@ pub(crate) fn resolve_target(
                 )
             })?,
     };
+    crate::attribution::note_requested_model(&model_entry.value.display_name, &model_entry.id);
 
     let model = &model_entry.value;
     crate::dispatch::check_ip_access(model, &client_ctx.source_ip)?;
@@ -1040,6 +1041,8 @@ fn finish(
     let elapsed = started.elapsed();
     // `path` carries the real job/file id — bounded route template only.
     let endpoint = crate::normalize_endpoint_label(&path);
+    let attributed = crate::attribution::current().unwrap_or_default();
+    let last_target = crate::request_metrics::LastTarget::new(snapshot, &attributed);
     match result {
         Ok((mut resp, target)) => {
             let status = resp.status().as_u16();
@@ -1062,11 +1065,7 @@ fn finish(
                         state,
                         endpoint,
                         crate::request_metrics::Caller::new(auth),
-                        crate::request_metrics::Upstream {
-                            provider: target.provider_label(),
-                            model: target.display_name(),
-                            ..Default::default()
-                        },
+                        last_target.upstream(target.display_name(), false, false),
                         started,
                     ),
                 );
@@ -1118,11 +1117,7 @@ fn finish(
                 state,
                 endpoint,
                 crate::request_metrics::Caller::new(auth),
-                crate::request_metrics::Upstream {
-                    provider: target.provider_label(),
-                    model: target.display_name(),
-                    ..Default::default()
-                },
+                last_target.upstream(target.display_name(), false, false),
                 status,
                 crate::attempt::relayed_error_source(status),
                 elapsed,
@@ -1163,11 +1158,11 @@ fn finish(
                 state,
                 endpoint,
                 crate::request_metrics::Caller::new(auth),
-                crate::request_metrics::Upstream {
-                    provider: "",
-                    model: surface.handler,
-                    ..Default::default()
-                },
+                last_target.upstream(
+                    &crate::request_metrics::LastTarget::requested_model(snapshot, &attributed),
+                    false,
+                    false,
+                ),
                 status,
                 crate::attempt::error_source(&err),
                 elapsed,
