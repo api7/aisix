@@ -9,3 +9,12 @@ fn the_request_being_served_is_declared_through_the_hook() {
     ));
     assert!(!source.contains("tokio::task_local!"));
 }
+
+#[test]
+fn every_guardrail_chain_is_resolved_through_the_hook() {
+    let source = include_str!("../../aisix-proxy/src/state.rs");
+    assert!(source.contains(
+        "\n        let chain = aisix_hooks::guardrail_chain!(self, self.guardrail_index.resolve(context));\n"
+    ));
+    assert_eq!(source.matches("guardrail_index.resolve(").count(), 1);
+}

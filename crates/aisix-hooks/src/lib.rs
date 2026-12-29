@@ -13,3 +13,12 @@ macro_rules! request_local {
         ::tokio::task_local! { $($declaration)* }
     };
 }
+
+/// Resolves the guardrails that a request goes by. `$state` is the
+/// `ProxyState` that they belong to.
+#[macro_export]
+macro_rules! guardrail_chain {
+    ($state:expr, $chain:expr) => {
+        $chain
+    };
+}

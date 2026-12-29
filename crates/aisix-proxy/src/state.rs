@@ -419,7 +419,7 @@ impl ProxyState {
         &self,
         context: &aisix_guardrails::RequestContext<'_>,
     ) -> aisix_guardrails::GuardrailChain {
-        let chain = self.guardrail_index.resolve(context);
+        let chain = aisix_hooks::guardrail_chain!(self, self.guardrail_index.resolve(context));
         crate::attribution::note_guardrail_audit(chain.audit_log());
         chain
     }
