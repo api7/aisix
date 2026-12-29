@@ -598,6 +598,10 @@ pub struct ChatFormat {
     /// leaves them out.
     #[serde(skip)]
     pub tool_output_turns: Vec<usize>,
+    /// Indices of the `tool` messages whose tool failed (`is_error` on a
+    /// `/v1/messages` tool result), which Chat has no field for.
+    #[serde(skip)]
+    pub failed_tool_results: Vec<usize>,
     /// The `store` a `/v1/responses` caller set, kept off the chat wire.
     /// Only a Responses-API chat upstream sends it; Chat has no `store`
     /// with that meaning, so every other bridge ignores it.
@@ -633,6 +637,7 @@ impl ChatFormat {
             thoughts_requested: false,
             translated_from_other_api: false,
             tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
         }
@@ -2357,6 +2362,7 @@ mod tests {
         let f = ChatFormat {
             translated_from_other_api: true,
             tool_output_turns: vec![0],
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,

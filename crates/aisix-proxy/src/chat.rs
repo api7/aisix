@@ -2566,14 +2566,12 @@ async fn dispatch(
         // client only when the client itself asked for usage.
         let client_requested_usage = req.include_usage();
         // Token-estimation fallback context (AISIX-Cloud#1074): the
-        // request is cloned here because the stream owns it until an
+        // request is copied here because the stream owns it until an
         // end-of-stream Drop — where the borrow is long gone. Tokenized
         // only if the upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model_for_metrics,
-            crate::headroom::final_prompt(|| {
-                crate::token_estimate::PromptInput::Chat(Box::new(req.clone()))
-            }),
+            crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::chat_text(req)),
         );
         let on_complete = move |comp: StreamCompletion| {
             // Rate-limit accounting (TPM cap) for all layers.
@@ -4627,7 +4625,7 @@ async fn dispatch_ensemble(
         // their usage separately).
         let judge_estimator = crate::token_estimate::Estimator::new(
             judge_model.upstream_model().unwrap_or("unknown"),
-            crate::token_estimate::PromptInput::Chat(Box::new(build_judge_req())),
+            crate::token_estimate::PromptInput::chat_text(&build_judge_req()),
         );
         let sse_stream = build_sse_stream(
             Wire::for_target(client, false),
