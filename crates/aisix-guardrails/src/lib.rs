@@ -133,10 +133,10 @@ pub(crate) async fn read_body_capped(
 /// a caller can't hide a payload in one field while a benign value sits in
 /// another. These are independent wire fields and the bridges forward
 /// whichever is present:
-///   * flat `content`;
-///   * the `text`-type entries of `content_blocks` (empty `content` with
-///     the text only in blocks is the round-trip shape, #465; a benign
-///     `content` plus a payload in blocks is the split-field bypass);
+///   * flat `content`, and the `text`-type entries of `content_blocks`. An
+///     array `content` is read once, its blocks joined as the model reads
+///     them; a `content` that says something else than the blocks beside it
+///     is read as well as each block, so neither hides the other;
 ///   * `extra["tool_calls"]` — history-replay tool calls travel upstream
 ///     verbatim through `extra` (the OpenAI bridge flattens them, the
 ///     Anthropic bridge translates them into `tool_use` blocks). The whole
@@ -165,19 +165,35 @@ pub(crate) async fn read_body_capped(
 /// unmasked. The local kinds (`keyword`, `pii`) read that walker instead of
 /// this blob wherever a call site walks the body (#1027).
 pub(crate) fn message_scan_text(m: &ChatMessage) -> String {
+    scan_text(m, false)
+}
+
+/// [`message_scan_text`] for the local rule kinds, which pay nothing for a
+/// second reading: an array `content` of several text blocks is read joined
+/// and block by block, so a rule sees a word split across blocks as well as
+/// one that ends where its block does.
+pub(crate) fn message_rule_text(m: &ChatMessage) -> String {
+    scan_text(m, true)
+}
+
+fn scan_text(m: &ChatMessage, each_block: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
-    let content = m.content_str();
+    let blocks: Vec<&str> = m
+        .content_blocks
+        .iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+        .filter(|text| !text.is_empty())
+        .collect();
+    let joined = blocks.concat();
+    let own_content = m.content.as_deref().filter(|content| *content != joined);
+    let content = own_content.unwrap_or(&joined);
     if !content.is_empty() {
         parts.push(content.to_string());
     }
-    if let Some(blocks) = m.content_blocks.as_ref() {
-        parts.extend(
-            blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
-                .map(str::to_string),
-        );
+    if own_content.is_some() || (each_block && blocks.len() > 1) {
+        parts.extend(blocks.into_iter().map(str::to_string));
     }
     if let Some(tool_calls) = m.extra.get("tool_calls") {
         if !tool_calls.is_null() {
@@ -1780,6 +1796,25 @@ mod tests {
             scanned.contains("benign cover text") && scanned.contains("hidden payload"),
             "scan must cover both content and content_blocks, got {scanned:?}"
         );
+    }
+
+    #[test]
+    fn array_content_is_scanned_once_and_read_both_ways_by_local_rules() {
+        let message = |content: serde_json::Value| -> ChatMessage {
+            serde_json::from_value(serde_json::json!({"role": "user", "content": content})).unwrap()
+        };
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": "http://x"}});
+        let one = message(serde_json::json!([{"type": "text", "text": "hello"}, image]));
+        assert_eq!(message_scan_text(&one), "hello");
+        assert_eq!(message_rule_text(&one), "hello");
+
+        let two = message(serde_json::json!([
+            {"type": "text", "text": "for"},
+            image,
+            {"type": "text", "text": "bidden"}
+        ]));
+        assert_eq!(message_scan_text(&two), "forbidden");
+        assert_eq!(message_rule_text(&two), "forbidden\nfor\nbidden");
     }
 
     /// Same bypass class again, via `extra["reasoning_content"]`: an

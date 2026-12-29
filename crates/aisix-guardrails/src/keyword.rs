@@ -146,7 +146,7 @@ impl Guardrail for KeywordBlocklist {
         let combined: String = req
             .messages
             .iter()
-            .map(crate::message_scan_text)
+            .map(crate::message_rule_text)
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
