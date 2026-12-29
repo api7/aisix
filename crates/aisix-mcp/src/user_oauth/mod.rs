@@ -96,7 +96,6 @@ const UNRELATED_REFRESH_ERRORS: &[&str] = &[
     "temporarily_unavailable",
     "slow_down",
     "invalid_request",
-    "invalid_scope",
     "invalid_client",
     "unsupported_grant_type",
     "invalid_target",
@@ -2020,7 +2019,9 @@ mod tests {
             ("server_error", 400, false),
             ("slow_down", 400, false),
             ("invalid_request", 400, false),
-            ("invalid_scope", 400, false),
+            // A refresh names no scope, so this is about the grant: Keycloak
+            // answers it once the user has withdrawn consent.
+            ("invalid_scope", 400, true),
             ("unsupported_grant_type", 400, false),
             ("invalid_client", 401, false),
             ("incorrect_client_credentials", 200, false),
