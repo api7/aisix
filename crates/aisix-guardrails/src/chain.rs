@@ -749,6 +749,10 @@ fn record_execution(
         };
         audit.record(&member.name, phase, action, error_type, elapsed, counts);
     }
+    // A member that could not check one text still masks the others.
+    if let (Some(audit), "bypassed", true, Some(counts)) = (to.audit, result, masked, counts) {
+        audit.record(&member.name, phase, "masked", None, elapsed, counts);
+    }
 }
 
 /// What the sync mask rules of `guardrail` match in the segments that are
