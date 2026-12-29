@@ -11,7 +11,6 @@ use aisix_core::resource::ResourceEntry;
 use aisix_core::ApiKey;
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
-use axum::http::{header, Version};
 use axum::response::Response;
 use std::sync::Arc;
 
@@ -265,9 +264,7 @@ where
 ///
 /// A handler takes this rather than a `Result<AuthenticatedKey, _>` it
 /// unwraps itself: a `Result` never rejects, so the body extractor after it
-/// would still read the whole request before the refusal is answered. What
-/// is left of the upload is drained behind the answer, so that an HTTP/1.1
-/// client still sending it reads the refusal and not a closed connection.
+/// would still read the whole request before the refusal is answered.
 pub(crate) struct AnthropicAuth(pub(crate) AuthenticatedKey);
 
 #[axum::async_trait]
@@ -278,17 +275,10 @@ impl FromRequestParts<ProxyState> for AnthropicAuth {
         parts: &mut Parts,
         state: &ProxyState,
     ) -> Result<Self, Self::Rejection> {
-        match AuthenticatedKey::from_request_parts(parts, state).await {
-            Ok(auth) => Ok(Self(auth)),
-            Err(err) => {
-                // HTTP/2 tells the client to stop sending, and one that sent
-                // `Expect: 100-continue` has not started.
-                if parts.version < Version::HTTP_2 && !parts.headers.contains_key(header::EXPECT) {
-                    crate::attribution::drain_unread_request_body();
-                }
-                Err(err.into_anthropic_response())
-            }
-        }
+        AuthenticatedKey::from_request_parts(parts, state)
+            .await
+            .map(Self)
+            .map_err(|err| err.into_anthropic_response())
     }
 }
 
@@ -876,24 +866,30 @@ mod tests {
         assert!(logs.contains("source_ip=203.0.113.7"), "got: {logs}");
     }
 
-    /// Send `request` with a body that records being read, and return the
-    /// answer, whether the body had been read by then, and that record.
-    async fn send_recording_reads(
-        request: axum::http::request::Builder,
-    ) -> (Response, bool, Arc<AtomicBool>) {
+    /// Send `request` with an upload that is still under way: its second
+    /// half comes only after the answer. Returns the answer, and whether
+    /// that half was then read.
+    async fn answer_during_upload(request: axum::http::request::Builder) -> (Response, bool) {
+        use futures::StreamExt;
         use tower::ServiceExt;
+
+        let (send_rest, rest) = tokio::sync::oneshot::channel::<()>();
         let read = Arc::new(AtomicBool::new(false));
         let flag = read.clone();
-        let body = axum::body::Body::from_stream(futures::stream::once(async move {
+        let first = futures::stream::once(async { Ok::<_, std::io::Error>(r#"{"model":"m","#) });
+        let second = futures::stream::once(async move {
+            rest.await.expect("the answer came");
             flag.store(true, Ordering::Relaxed);
-            Ok::<_, std::io::Error>(r#"{"model":"m","messages":[]}"#)
-        }));
+            Ok(r#""messages":[]}"#)
+        });
+        let body = axum::body::Body::from_stream(first.chain(second));
         let response = router_with_key(false)
             .oneshot(request.body(body).unwrap())
             .await
             .expect("router responds");
-        let read_by_then = read.load(Ordering::Relaxed);
-        (response, read_by_then, read)
+        let _ = send_rest.send(());
+        tokio::task::yield_now().await;
+        (response, read.load(Ordering::Relaxed))
     }
 
     /// The Anthropic routes refuse a credential in their own envelope (#336)
@@ -908,9 +904,8 @@ mod tests {
                     request = request.header("authorization", format!("Bearer {b}"));
                 }
 
-                let (response, read, _) = send_recording_reads(request).await;
+                let (response, _) = answer_during_upload(request).await;
 
-                assert!(!read, "{case}: the body was read before the answer");
                 assert_eq!(
                     response.status(),
                     axum::http::StatusCode::UNAUTHORIZED,
@@ -929,31 +924,30 @@ mod tests {
         }
     }
 
-    /// The upload a refusal leaves unread is drained once it is answered,
-    /// except where the client is told not to send it: HTTP/2 resets the
-    /// stream, and `Expect: 100-continue` has not started.
+    /// What an answer leaves unread of an upload is drained behind it, on a
+    /// connection the answer says will close. HTTP/2 resets the stream
+    /// instead, and `Expect: 100-continue` has not started.
     #[tokio::test]
-    async fn a_refused_upload_is_drained_behind_the_answer() {
-        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
-            for (version, expect, drained) in [
-                (Version::HTTP_11, None, true),
-                (Version::HTTP_11, Some("100-continue"), false),
-                (Version::HTTP_2, None, false),
+    async fn an_upload_answered_early_is_drained_behind_the_answer() {
+        use axum::http::{header, Version};
+
+        for path in ["/v1/messages", "/v1/chat/completions", "/no/such/route"] {
+            for (version, expect, closes, drained) in [
+                (Version::HTTP_11, None, true, true),
+                (Version::HTTP_11, Some("100-continue"), true, false),
+                (Version::HTTP_2, None, false, false),
             ] {
                 let mut request = Request::post(path).version(version);
                 if let Some(e) = expect {
                     request = request.header(header::EXPECT, e);
                 }
 
-                let (_, read, record) = send_recording_reads(request).await;
-                assert!(!read, "{path}: the body was read before the answer");
-                tokio::task::yield_now().await;
+                let (response, read) = answer_during_upload(request).await;
 
-                assert_eq!(
-                    record.load(Ordering::Relaxed),
-                    drained,
-                    "{path}, {version:?}, expect {expect:?}"
-                );
+                let case = format!("{path}, {version:?}, expect {expect:?}");
+                assert_eq!(read, drained, "{case}");
+                let connection = response.headers().get(header::CONNECTION);
+                assert_eq!(connection.is_some_and(|c| c == "close"), closes, "{case}");
             }
         }
     }

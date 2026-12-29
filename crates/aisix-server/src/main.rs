@@ -74,12 +74,15 @@ fn enable_jemalloc_background_thread() -> Result<bool, tikv_jemalloc_ctl::Error>
 }
 
 mod cert_bundle;
+mod downstream_io;
 mod dp_store;
 mod export;
 mod heartbeat;
 mod managed_bundle;
 mod proxy_protocol;
 mod telemetry;
+
+use downstream_io::{DownstreamIo, StreamBody, StreamExecutor};
 
 use aisix_admin::{AdminState, ConfigStore, EtcdConfigStore, FileManagedStore};
 use aisix_cache::{Cache, MemoryCache};
@@ -576,10 +579,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     if cfg.resources_file.is_none() {
         ignore_sighup();
     }
-    // Applied to every listener. `0` (the default) keeps idle client
-    // connections open until the peer closes them.
-    let downstream_idle_timeout = (cfg.downstream.idle_timeout_secs > 0)
-        .then(|| Duration::from_secs(cfg.downstream.idle_timeout_secs));
+    // Applied to every listener; `0` turns a timeout off.
+    let downstream_timeouts = DownstreamTimeouts::from(&cfg.downstream);
     // Here rather than in `main` so anything that drives `run` directly —
     // the integration tests — gets the configured interval instead of
     // silently falling back to the default.
@@ -1290,6 +1291,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!(e))?;
     proxy_state = proxy_state.with_client_classifier(Arc::new(client_classifier));
     proxy_state = proxy_state.with_default_retries(cfg.upstream.retries);
+    let body_stall = cfg.downstream.request_body_stall_timeout_secs;
+    proxy_state = proxy_state
+        .with_request_body_stall_timeout((body_stall > 0).then(|| Duration::from_secs(body_stall)));
     proxy_state =
         proxy_state.with_default_timeouts(cfg.upstream.timeout_ms, cfg.upstream.stream_timeout_ms);
     // Heartbeat worker — spawned after proxy_state exists so it can read
@@ -1496,7 +1500,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             admin_addr,
             admin_router,
             cfg.admin.tls.clone(),
-            downstream_idle_timeout,
+            downstream_timeouts,
             shutdown.clone(),
             "admin",
         )))
@@ -1540,7 +1544,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 metrics_addr,
                 metrics_router,
                 None,
-                downstream_idle_timeout,
+                downstream_timeouts,
                 shutdown.clone(),
                 "metrics",
             )))
@@ -1643,7 +1647,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                     debug_addr,
                     router,
                     None,
-                    downstream_idle_timeout,
+                    downstream_timeouts,
                     shutdown.clone(),
                     "debug",
                 ));
@@ -1680,7 +1684,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         serve_listeners(
             proxy_binds,
             proxy_router,
-            downstream_idle_timeout,
+            downstream_timeouts,
             shutdown,
             "proxy",
             proxy_workers,
@@ -2448,6 +2452,24 @@ impl ShutdownWatch {
     }
 }
 
+/// The `downstream.*` timeouts an accepted connection is served under;
+/// `None` is off.
+#[derive(Clone, Copy, Default)]
+struct DownstreamTimeouts {
+    idle: Option<Duration>,
+    write_stall: Option<Duration>,
+}
+
+impl From<&aisix_core::DownstreamConfig> for DownstreamTimeouts {
+    fn from(cfg: &aisix_core::DownstreamConfig) -> Self {
+        let secs = |s: u64| (s > 0).then(|| Duration::from_secs(s));
+        Self {
+            idle: secs(cfg.idle_timeout_secs),
+            write_stall: secs(cfg.write_stall_timeout_secs),
+        }
+    }
+}
+
 /// Which HTTP version an accepted connection settled on.
 ///
 /// The gateway decides this itself rather than leaving it to
@@ -2555,24 +2577,50 @@ impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Rewind<I> {
     }
 }
 
+/// RFC 9113 §3.4: what every HTTP/2 client sends first.
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
 /// Read enough of a plaintext connection to tell HTTP/2 from HTTP/1.1,
 /// and hand back a stream that still starts at byte zero.
 ///
 /// Four bytes settle it: RFC 9113 §3.4 reserves the `PRI` method for the
 /// client connection preface precisely so that no HTTP/1 request can
 /// begin with it. `hyper_util` reads the same bytes one layer down and
-/// keeps the answer to itself.
+/// keeps the answer to itself. An HTTP/2 connection then owes the rest of
+/// the preface within the same deadline.
 ///
 /// A TLS listener never reaches here — ALPN has already answered.
 async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
-    mut stream: I,
-    first_bytes_timeout: Duration,
+    stream: I,
+    deadline: tokio::time::Instant,
 ) -> std::io::Result<(Downstream, Rewind<I>)> {
-    use tokio::io::AsyncReadExt;
-
     const PREFACE_HEAD: &[u8] = b"PRI ";
 
-    let mut head = [0u8; PREFACE_HEAD.len()];
+    let stream = first_bytes(stream, PREFACE_HEAD.len(), deadline).await?;
+    if stream.prefix != PREFACE_HEAD {
+        return Ok((Downstream::Http1, stream));
+    }
+    let Rewind { prefix, inner, .. } = stream;
+    let mut stream = first_bytes(inner, HTTP2_PREFACE.len() - prefix.len(), deadline).await?;
+    stream.prefix.splice(..0, prefix);
+    Ok((Downstream::Http2, stream))
+}
+
+/// Wait until `deadline` for the first `len` bytes of a connection, or its
+/// end, and hand back a stream that still starts at them.
+///
+/// Bounded because this read happens BEFORE hyper has a connection to arm
+/// its own timer on, and hyper's version read has no timer of its own:
+/// without it a peer that connects and then says nothing holds its slot
+/// until the platform reclaims the socket (AISIX-Cloud#1126).
+async fn first_bytes<I: tokio::io::AsyncRead + Unpin>(
+    mut stream: I,
+    len: usize,
+    deadline: tokio::time::Instant,
+) -> std::io::Result<Rewind<I>> {
+    use tokio::io::AsyncReadExt;
+
+    let mut head = vec![0u8; len];
     let mut filled = 0;
     let read = async {
         while filled < head.len() {
@@ -2583,46 +2631,16 @@ async fn sniff_downstream_version<I: tokio::io::AsyncRead + Unpin>(
         }
         Ok::<(), std::io::Error>(())
     };
-
-    // Bounded because this read happens BEFORE hyper has a connection to
-    // arm its own timer on, and hyper's version read has no timer of its
-    // own: without it a peer that connects and then says nothing holds its
-    // slot until the platform reclaims the socket (AISIX-Cloud#1126).
-    tokio::time::timeout(first_bytes_timeout, read)
+    tokio::time::timeout_at(deadline, read)
         .await
         .map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "downstream opened a connection and sent nothing",
+                "downstream opened a connection and did not start a request",
             )
         })??;
-
-    let version = if head[..filled] == *PREFACE_HEAD {
-        Downstream::Http2
-    } else {
-        Downstream::Http1
-    };
-    Ok((version, Rewind::new(head[..filled].to_vec(), stream)))
-}
-
-/// Wait up to `window` for the first bytes of a connection whose protocol
-/// is already known, and hand back a stream that still starts at them.
-async fn first_bytes<I: tokio::io::AsyncRead + Unpin>(
-    mut stream: I,
-    window: Duration,
-) -> std::io::Result<Rewind<I>> {
-    use tokio::io::AsyncReadExt;
-
-    let mut head = [0u8; 1];
-    let n = tokio::time::timeout(window, stream.read(&mut head))
-        .await
-        .map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "downstream opened a connection and sent nothing",
-            )
-        })??;
-    Ok(Rewind::new(head[..n].to_vec(), stream))
+    head.truncate(filled);
+    Ok(Rewind::new(head, stream))
 }
 
 /// A dual-stack (`[::]`) listener reports an IPv4 client as
@@ -2644,12 +2662,12 @@ type ProxyProtocolTrust = std::sync::Arc<[ipnet::IpNet]>;
 /// the connection to and the stream positioned at the byte after the
 /// header, or `None` once the connection has been refused and logged.
 async fn read_proxy_header(
-    mut stream: tokio::net::TcpStream,
+    mut stream: DownstreamIo,
     socket_peer: std::net::SocketAddr,
     trusted: &[ipnet::IpNet],
     timeout: Option<Duration>,
     label: &'static str,
-) -> Option<(std::net::SocketAddr, Rewind<tokio::net::TcpStream>)> {
+) -> Option<(std::net::SocketAddr, Rewind<DownstreamIo>)> {
     let read = proxy_protocol::read(&mut stream, socket_peer, trusted, timeout).await;
     match read {
         Ok((peer, replay)) => Some((peer, Rewind::new(replay, stream))),
@@ -2784,7 +2802,7 @@ async fn serve_http(
     addr: std::net::SocketAddr,
     router: axum::Router,
     tls: Option<aisix_core::TlsConfig>,
-    idle_timeout: Option<Duration>,
+    timeouts: DownstreamTimeouts,
     shutdown: ShutdownWatch,
     label: &'static str,
 ) -> anyhow::Result<()> {
@@ -2794,17 +2812,7 @@ async fn serve_http(
             None => None,
         };
         log_listening(addr, label, tls.is_some());
-        accept_loop(
-            listener,
-            router,
-            tls,
-            idle_timeout,
-            shutdown,
-            label,
-            None,
-            None,
-        )
-        .await
+        accept_loop(listener, router, tls, timeouts, shutdown, label, None, None).await
     }
     .await;
     if let Err(error) = &served {
@@ -2852,7 +2860,7 @@ struct ListenerBind {
 async fn serve_listeners(
     binds: Vec<ListenerBind>,
     router: axum::Router,
-    idle_timeout: Option<Duration>,
+    timeouts: DownstreamTimeouts,
     shutdown: ShutdownWatch,
     label: &'static str,
     workers: usize,
@@ -2931,7 +2939,7 @@ async fn serve_listeners(
                 exit.outcome = Some(run_tpc_worker(
                     listeners,
                     router,
-                    idle_timeout,
+                    timeouts,
                     shutdown,
                     label,
                     worker,
@@ -3099,16 +3107,24 @@ fn downstream_tls_info(conn: &rustls::ServerConnection) -> Option<aisix_proxy::D
     Some(aisix_proxy::DownstreamTlsInfo { protocol, group })
 }
 
-/// How long a newly accepted connection may take to send its first bytes
-/// (the PROXY header, if any, and the start of its first request), or
-/// `downstream.idle_timeout_secs` when that is shorter. A connection that has not started
-/// a request holds a slot and nothing else; the bound is the common server
-/// default for a request head. Once a request has started, nothing here
-/// applies: an established connection stays the client's to close.
-const FIRST_BYTES_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a newly accepted connection may take to send its first request
+/// head (the PROXY header included, if any) or HTTP/2 preface, or
+/// `downstream.idle_timeout_secs` when that is shorter. A connection that
+/// has not made a request holds a slot and nothing else; the bound is the
+/// common server default for a request head. Nothing here applies after the
+/// first request: an established connection stays the client's to close.
+const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a TLS listener waits for a client to complete its handshake.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a listener that has stopped accepting waits for connections
+/// with no request in flight. It covers the longest a new connection can
+/// legitimately take to its first request (the ClientHello, the TLS
+/// handshake and the first request each have their own bound), so what is
+/// left after it is a connection that has been told to close and whose
+/// client does not.
+const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Accept and serve on `listener` until the drain ends, then wait for
 /// the connections still open to finish.
@@ -3121,7 +3137,7 @@ async fn accept_loop(
     listener: std::net::TcpListener,
     router: axum::Router,
     tls: Option<tokio_rustls::TlsAcceptor>,
-    idle_timeout: Option<Duration>,
+    timeouts: DownstreamTimeouts,
     mut shutdown: ShutdownWatch,
     label: &'static str,
     drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
@@ -3153,17 +3169,24 @@ async fn accept_loop(
     // installed, and axum does not install one — which is why the gateway
     // held idle connections forever before AISIX-Cloud#1126.
     //
-    // HTTP/2 has no equivalent knob in hyper; h2 connections are
-    // unaffected. The first-bytes window (`sniff_downstream_version` on a
-    // plaintext listener, `first_bytes` after a TLS handshake) covers the
-    // one window that precedes either builder.
+    // An idle HTTP/2 connection is not closed by it: the client is asked
+    // with a PING instead, and only one that is gone is closed
+    // (`DownstreamIo::close_when_http2_peer_is_lost`). A connection's
+    // first request is bounded separately, before either builder
+    // (`first_bytes`) and in `serve_connection`.
     let mut http1 = hyper::server::conn::http1::Builder::new();
-    if let Some(d) = idle_timeout {
+    if let Some(d) = timeouts.idle {
         http1
             .timer(hyper_util::rt::TokioTimer::new())
             .header_read_timeout(d);
     }
-    let http2 = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+    let mut http2 = hyper::server::conn::http2::Builder::new(StreamExecutor {
+        write_stall: timeouts.write_stall,
+    });
+    http2
+        .timer(hyper_util::rt::TokioTimer::new())
+        .keep_alive_interval(downstream_io::HTTP2_PING_INTERVAL)
+        .keep_alive_timeout(downstream_io::HTTP2_PING_TIMEOUT_UNUSED);
 
     // Every connection task holds a clone of the sender; the receiver
     // below completes once the last one is dropped. Cheaper than keeping
@@ -3241,6 +3264,7 @@ async fn accept_loop(
             ConnectionGuard(drain.clone())
         });
 
+        let stream = DownstreamIo::new(stream, timeouts.write_stall);
         let alive = alive.clone();
         let shutdown = shutdown.clone();
         let http1 = http1.clone();
@@ -3255,19 +3279,18 @@ async fn accept_loop(
             // wait on the peer, so they belong to the connection's own
             // task: a client that stalls in any must not hold up the
             // accept loop.
-            // One first-bytes window covers the PROXY header and the
-            // version sniff (or the ClientHello) together, not one each. On
-            // a TLS listener the handshake then has its own timeout, and the
-            // first request bytes after it a fresh window.
-            let first_bytes_window =
-                idle_timeout.map_or(FIRST_BYTES_TIMEOUT, |d| d.min(FIRST_BYTES_TIMEOUT));
-            let first_bytes_deadline = tokio::time::Instant::now() + first_bytes_window;
+            // One window covers the PROXY header and the first request head
+            // (or the ClientHello) together, not one each. On a TLS listener
+            // the handshake then has its own timeout, and the first request
+            // after it a fresh window.
+            let window = timeouts
+                .idle
+                .map_or(FIRST_REQUEST_TIMEOUT, |d| d.min(FIRST_REQUEST_TIMEOUT));
+            let deadline = tokio::time::Instant::now() + window;
             let (peer, stream) = match proxy_protocol {
                 None => (peer, Rewind::new(Vec::new(), stream)),
                 Some(trusted) => {
-                    match read_proxy_header(stream, peer, &trusted, Some(first_bytes_window), label)
-                        .await
-                    {
+                    match read_proxy_header(stream, peer, &trusted, Some(window), label).await {
                         Some((peer, stream)) => (canonical_peer(peer), stream),
                         None => return,
                     }
@@ -3290,19 +3313,14 @@ async fn accept_loop(
                     // The ClientHello is the connection's first bytes, so it
                     // owes them within the same window as a plaintext one;
                     // the handshake that follows has its own timeout.
-                    let stream = match first_bytes(
-                        stream,
-                        first_bytes_deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    )
-                    .await
-                    {
+                    let stream = match first_bytes(stream, 1, deadline).await {
                         Ok(stream) => stream,
                         Err(e) => {
                             tracing::debug!(label, error = %e, "reading the TLS handshake failed");
                             return;
                         }
                     };
-                    let stream =
+                    let mut stream =
                         match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls.accept(stream)).await
                         {
                             Ok(Ok(stream)) => stream,
@@ -3323,13 +3341,23 @@ async fn accept_loop(
                     let tls_info = downstream_tls_info(conn);
                     // ALPN has settled the version. A client that completes
                     // the handshake and then says nothing gets a fresh
-                    // first-bytes window for its first request, which hyper's
-                    // own timer does not cover while `idle_timeout` is unset
-                    // (and h2 never does).
-                    match first_bytes(stream, first_bytes_window).await {
+                    // window for its first request, which hyper's own timer
+                    // does not cover while `idle_timeout_secs` is unset (and
+                    // h2 never does).
+                    let first = match version {
+                        Downstream::Http1 => 1,
+                        Downstream::Http2 => {
+                            let socket = &mut stream.get_mut().0.inner.inner;
+                            socket.close_when_http2_peer_is_lost();
+                            HTTP2_PREFACE.len()
+                        }
+                    };
+                    let deadline = tokio::time::Instant::now() + window;
+                    match first_bytes(stream, first, deadline).await {
                         Ok(stream) => {
                             serve_connection(
-                                stream, version, service, tls_info, &http1, &http2, shutdown, label,
+                                stream, version, service, tls_info, &http1, &http2, deadline,
+                                shutdown, label,
                             )
                             .await;
                         }
@@ -3338,15 +3366,14 @@ async fn accept_loop(
                         }
                     }
                 }
-                None => match sniff_downstream_version(
-                    stream,
-                    first_bytes_deadline.saturating_duration_since(tokio::time::Instant::now()),
-                )
-                .await
-                {
-                    Ok((version, stream)) => {
+                None => match sniff_downstream_version(stream, deadline).await {
+                    Ok((version, mut stream)) => {
+                        if version == Downstream::Http2 {
+                            stream.inner.inner.close_when_http2_peer_is_lost();
+                        }
                         serve_connection(
-                            stream, version, service, None, &http1, &http2, shutdown, label,
+                            stream, version, service, None, &http1, &http2, deadline, shutdown,
+                            label,
                         )
                         .await;
                     }
@@ -3367,19 +3394,36 @@ async fn accept_loop(
     // what is left here is idle pooled connections, which end as soon as
     // `serve_connection` hands them the cancel signal, and connections that
     // have not sent a request yet, which are served first and so are held
-    // until their first-bytes window (or TLS handshake timeout) runs out.
+    // until their first-request window (or TLS handshake timeout) runs out.
+    // A client that neither finishes nor goes away does not hold the exit
+    // past `CONNECTION_DRAIN_TIMEOUT`; one with a request in flight does.
     drop(alive);
-    let _ = all_connections_ended.recv().await;
+    let in_flight = || drain.as_ref().map_or(0, |drain| drain.in_flight());
+    let mut waited = Duration::ZERO;
+    while waited < CONNECTION_DRAIN_TIMEOUT {
+        tokio::select! {
+            _ = all_connections_ended.recv() => break,
+            () = tokio::time::sleep(DRAIN_POLL_INTERVAL) => {}
+        }
+        if in_flight() == 0 {
+            waited += DRAIN_POLL_INTERVAL;
+        }
+    }
+    if waited >= CONNECTION_DRAIN_TIMEOUT {
+        tracing::warn!(
+            label,
+            "connections with no request in flight did not close before the shutdown bound; \
+             closing them"
+        );
+    }
     // A connection that upgraded ends its task at the 101, but its session
     // is still in flight (a Realtime WebSocket holds a drain guard until
     // it closes). The drain's own wait is over by now, so this one is what
     // keeps the listener — and, on the proxy, the worker runtime the
     // session runs on — up until such a session opened after the
     // drain ended has finished.
-    if let Some(drain) = drain {
-        while drain.in_flight() > 0 {
-            tokio::time::sleep(DRAIN_POLL_INTERVAL).await;
-        }
+    while in_flight() > 0 {
+        tokio::time::sleep(DRAIN_POLL_INTERVAL).await;
     }
     Ok(())
 }
@@ -3409,6 +3453,9 @@ async fn accept_loop(
 ///   that same instant loses the request. AISIX-Cloud#1394 ruled that
 ///   out: a long connection is the client's to close, and the server's
 ///   job is only to say so.
+///
+/// `first_request_by` bounds an HTTP/1.1 connection's first request head;
+/// hyper's own timer for it is the idle timeout, which is off by default.
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection<I, S>(
     io: I,
@@ -3416,7 +3463,8 @@ async fn serve_connection<I, S>(
     service: S,
     tls_info: Option<aisix_proxy::DownstreamTlsInfo>,
     http1: &hyper::server::conn::http1::Builder,
-    http2: &hyper::server::conn::http2::Builder<hyper_util::rt::TokioExecutor>,
+    http2: &hyper::server::conn::http2::Builder<StreamExecutor>,
+    first_request_by: tokio::time::Instant,
     mut shutdown: ShutdownWatch,
     label: &'static str,
 ) where
@@ -3452,9 +3500,9 @@ async fn serve_connection<I, S>(
             // connection is retired only between requests, once it has
             // answered one: the request that arrives is served with
             // `Connection: close`. A connection that sends nothing never
-            // gets here — the first-bytes window closes it in the accept
-            // loop — and one whose request head stalls is bounded by
-            // `downstream.idle_timeout_secs`. A pooled connection
+            // gets here — `first_bytes` closes it in the accept loop — and
+            // one whose first request head stalls is closed at
+            // `first_request_by`. A pooled connection
             // idle when the drain ends is retired then, as before.
             //
             // Waiting for the answer is also what keeps an upgrade intact:
@@ -3465,7 +3513,10 @@ async fn serve_connection<I, S>(
             // longer HTTP once upgraded.
             let (retirable_tx, mut retirable) = watch::channel(false);
             let retirable_tx = std::sync::Arc::new(retirable_tx);
+            let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = requested.clone();
             let service = hyper::service::service_fn(move |req| {
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
                 retirable_tx.send_if_modified(|r| std::mem::replace(r, false));
                 let call = hyper::service::Service::call(&service, req);
                 let retirable_tx = retirable_tx.clone();
@@ -3482,6 +3533,7 @@ async fn serve_connection<I, S>(
             let conn = http1.serve_connection(io, service).with_upgrades();
             tokio::pin!(conn);
             let mut retired = false;
+            let mut first_request_due = true;
             loop {
                 tokio::select! {
                     // A pooled connection whose next request is already
@@ -3494,6 +3546,12 @@ async fn serve_connection<I, S>(
                     }, if !retired => {
                         conn.as_mut().graceful_shutdown();
                         retired = true;
+                    }
+                    () = tokio::time::sleep_until(first_request_by), if first_request_due => {
+                        if !requested.load(std::sync::atomic::Ordering::Relaxed) {
+                            break Err("the first request head did not arrive in time".into());
+                        }
+                        first_request_due = false;
                     }
                 }
             }
@@ -3509,6 +3567,10 @@ async fn serve_connection<I, S>(
             // kill exactly the in-flight work it exists to protect.
             // Pinned by the `graceful-drain-h2` e2e spec, which fails
             // against 0.4.13.
+            let service = hyper::service::service_fn(move |req| {
+                let call = hyper::service::Service::call(&service, req);
+                async move { call.await.map(|response| response.map(StreamBody::new)) }
+            });
             let conn = http2.serve_connection(io, service);
             tokio::pin!(conn);
             let mut retired = false;
@@ -3560,7 +3622,7 @@ impl Drop for WorkerExit {
 fn run_tpc_worker(
     listeners: Vec<WorkerListener>,
     router: axum::Router,
-    idle_timeout: Option<Duration>,
+    timeouts: DownstreamTimeouts,
     shutdown: ShutdownWatch,
     label: &'static str,
     worker: usize,
@@ -3598,7 +3660,7 @@ fn run_tpc_worker(
                 listener,
                 router.clone(),
                 tls,
-                idle_timeout,
+                timeouts,
                 shutdown.clone(),
                 label,
                 drain.clone(),
@@ -4713,9 +4775,12 @@ managed:
         client.write_all(PREFACE).await.expect("write preface");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let (version, mut stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
-            .await
-            .expect("sniff");
+        let (version, mut stream) = sniff_downstream_version(
+            accepted,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("sniff");
         assert_eq!(version, Downstream::Http2);
 
         let mut seen = vec![0u8; PREFACE.len()];
@@ -4814,9 +4879,12 @@ managed:
         client.write_all(HEAD).await.expect("write head");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let (version, mut stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
-            .await
-            .expect("sniff");
+        let (version, mut stream) = sniff_downstream_version(
+            accepted,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("sniff");
         assert_eq!(version, Downstream::Http1);
 
         let mut seen = vec![0u8; HEAD.len()];
@@ -4836,9 +4904,12 @@ managed:
         let (accepted, _peer) = listener.accept().await.expect("accept");
         drop(client);
 
-        let (version, _stream) = sniff_downstream_version(accepted, Duration::from_secs(5))
-            .await
-            .expect("sniff");
+        let (version, _stream) = sniff_downstream_version(
+            accepted,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("sniff");
         assert_eq!(version, Downstream::Http1);
     }
 
@@ -4855,7 +4926,12 @@ managed:
         let _client = tokio::net::TcpStream::connect(addr).await.expect("connect");
         let (accepted, _peer) = listener.accept().await.expect("accept");
 
-        let err = match sniff_downstream_version(accepted, Duration::from_millis(50)).await {
+        let err = match sniff_downstream_version(
+            accepted,
+            tokio::time::Instant::now() + Duration::from_millis(50),
+        )
+        .await
+        {
             Ok(_) => panic!("a silent peer must not be waited on forever"),
             Err(e) => e,
         };
@@ -4926,7 +5002,7 @@ managed:
             listener,
             router,
             None,
-            None,
+            DownstreamTimeouts::default(),
             ShutdownWatch {
                 retire: retire_rx,
                 cancel: cancel_rx,
@@ -5130,6 +5206,211 @@ managed:
         let _ = tokio::time::timeout(Duration::from_secs(5), harness.serving).await;
     }
 
+    /// The real `accept_loop` over `router`.
+    fn serve(
+        router: axum::Router,
+        timeouts: DownstreamTimeouts,
+        drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
+    ) -> DrainHarness {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let (retire, retire_rx) = watch::channel(false);
+        let (cancel, cancel_rx) = watch::channel(false);
+        let shutdown = ShutdownWatch {
+            retire: retire_rx,
+            cancel: cancel_rx,
+        };
+        let serving = tokio::spawn(accept_loop(
+            listener, router, None, timeouts, shutdown, "test", drain, None,
+        ));
+        DrainHarness {
+            addr,
+            retire,
+            cancel,
+            serving,
+        }
+    }
+
+    /// Send `opening` and report how many seconds later the gateway closes
+    /// the connection.
+    async fn closed_after(addr: std::net::SocketAddr, opening: &[u8]) -> u64 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let opened = tokio::time::Instant::now();
+        tcp.write_all(opening).await.expect("write");
+        let mut answer = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3600), tcp.read_to_end(&mut answer))
+            .await
+            .expect("the connection must be closed")
+            .ok();
+        opened.elapsed().as_secs()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_request_that_does_not_arrive_whole_is_not_waited_for() {
+        let harness = serve(axum::Router::new(), DownstreamTimeouts::default(), None);
+        for opening in [&b"GET / HTTP/1.1\r\nHost: x\r\n"[..], b"PRI * HTTP/2.0\r\n"] {
+            let closed = closed_after(harness.addr, opening).await;
+            assert!((60..62).contains(&closed), "closed after {closed}s");
+        }
+    }
+
+    type Http2Sender = hyper::client::conn::http2::SendRequest<axum::body::Body>;
+
+    /// An HTTP/2 client that lets the gateway send `window` bytes of each
+    /// response before it reads them.
+    async fn http2_client(
+        addr: std::net::SocketAddr,
+        window: u32,
+    ) -> (Http2Sender, tokio::task::JoinHandle<hyper::Result<()>>) {
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        // Nagle would hold a PING's answer back for real milliseconds, which
+        // are minutes on a paused clock.
+        tcp.set_nodelay(true).expect("nodelay");
+        let (sender, conn) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .initial_stream_window_size(window)
+                .handshake(hyper_util::rt::TokioIo::new(tcp))
+                .await
+                .expect("h2 handshake");
+        (sender, tokio::spawn(conn))
+    }
+
+    async fn http2_get(sender: &mut Http2Sender, path: &str) -> hyper::body::Incoming {
+        let response = sender
+            .send_request(
+                axum::http::Request::builder()
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response head");
+        assert_eq!(response.status(), 200);
+        response.into_body()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_http2_client_is_closed_when_it_is_gone_and_not_when_it_is_idle() {
+        use http_body_util::BodyExt;
+
+        let router = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+        let harness = serve(router, DownstreamTimeouts::default(), None);
+
+        // The preface and an empty SETTINGS frame, and never another byte.
+        let mut opening = HTTP2_PREFACE.to_vec();
+        opening.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        let closed = closed_after(harness.addr, &opening).await;
+        assert!((120..=182).contains(&closed), "closed after {closed}s");
+
+        let (mut sender, conn) = http2_client(harness.addr, 65_535).await;
+        tokio::time::sleep(Duration::from_secs(1800)).await;
+        assert!(
+            !conn.is_finished(),
+            "an idle client that answers was closed"
+        );
+        let body = http2_get(&mut sender, "/").await;
+        assert_eq!(body.collect().await.expect("body").to_bytes(), "ok");
+    }
+
+    /// Only the stream the client stopped reading ends; neither its
+    /// neighbours nor a stream whose own upstream is silent do.
+    #[tokio::test]
+    async fn an_http2_stream_nobody_reads_is_reset_alone() {
+        use http_body_util::BodyExt;
+
+        const LARGE: usize = 512 * 1024;
+        let router = axum::Router::new()
+            .route("/large", axum::routing::get(|| async { vec![b'x'; LARGE] }))
+            .route(
+                "/silent",
+                axum::routing::get(|| async {
+                    axum::body::Body::from_stream(one_late_chunk(Duration::from_secs(4), "late"))
+                }),
+            );
+        let timeouts = DownstreamTimeouts {
+            write_stall: Some(Duration::from_secs(1)),
+            ..Default::default()
+        };
+        let harness = serve(router, timeouts, None);
+        let (mut sender, conn) = http2_client(harness.addr, 32 * 1024).await;
+
+        let mut unread = http2_get(&mut sender, "/large").await;
+        let silent = http2_get(&mut sender, "/silent").await;
+        let mut slow = http2_get(&mut sender, "/large").await;
+        let mut read = 0;
+        while let Some(frame) = slow.frame().await {
+            let frame = frame.expect("a slow reader is not cut");
+            read += frame.into_data().unwrap().len();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(read, LARGE);
+        assert_eq!(silent.collect().await.expect("silent").to_bytes(), "late");
+
+        // Reading only now shows that the gateway had already reset the
+        // stream: the rest never comes. (hyper's client reports a CANCEL as
+        // the end of the body.)
+        let mut got = 0;
+        while let Some(Ok(frame)) = unread.frame().await {
+            got += frame.into_data().unwrap().len();
+        }
+        assert!(got < LARGE, "{got} bytes arrived");
+        assert!(!conn.is_finished());
+    }
+
+    fn one_late_chunk(
+        after: Duration,
+        data: &'static str,
+    ) -> impl futures::Stream<Item = std::io::Result<&'static str>> {
+        futures::stream::once(async move {
+            tokio::time::sleep(after).await;
+            Ok(data)
+        })
+    }
+
+    /// A connection whose request never ends holds a listener that counts
+    /// requests, and one that does not only for the fixed bound.
+    #[tokio::test(start_paused = true)]
+    async fn the_drain_waits_for_requests_and_not_for_connections() {
+        use tokio::io::AsyncWriteExt;
+
+        let router = || {
+            axum::Router::new().route(
+                "/",
+                axum::routing::get(std::future::pending::<&'static str>),
+            )
+        };
+        let livez = std::sync::Arc::new(aisix_proxy::LivezState::new());
+        livez.enter();
+        let counting = serve(router(), DownstreamTimeouts::default(), Some(livez.clone()));
+        let other = serve(router(), DownstreamTimeouts::default(), None);
+        let mut clients = Vec::new();
+        for harness in [&counting, &other] {
+            let mut tcp = tokio::net::TcpStream::connect(harness.addr)
+                .await
+                .expect("connect");
+            tcp.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .expect("write");
+            clients.push(tcp);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let cancelled = tokio::time::Instant::now();
+        counting.cancel.send(true).expect("cancel");
+        other.cancel.send(true).expect("cancel");
+        other.serving.await.expect("join").expect("serve");
+        assert_eq!(cancelled.elapsed().as_secs(), 180);
+
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(!counting.serving.is_finished(), "a request was in flight");
+        livez.leave();
+        let left = tokio::time::Instant::now();
+        counting.serving.await.expect("join").expect("serve");
+        assert!(left.elapsed().as_secs() <= 181);
+    }
+
     /// The other half of the same decision. An HTTP/1.1 connection is
     /// retired in band, by `Connection: close` on the responses it
     /// carries — never by the server closing it. Disabling keep-alive
@@ -5297,7 +5578,7 @@ managed:
             listener,
             router,
             None,
-            None,
+            DownstreamTimeouts::default(),
             ShutdownWatch {
                 retire: retire_rx,
                 cancel: cancel_rx,
@@ -5538,7 +5819,7 @@ managed:
                         listener,
                         make_proxy_router(),
                         Some(acceptor),
-                        None,
+                        DownstreamTimeouts::default(),
                         ShutdownWatch {
                             retire: retire_rx,
                             cancel: cancel_rx,
@@ -5589,7 +5870,7 @@ managed:
                         listener,
                         make_proxy_router(),
                         Some(acceptor),
-                        None,
+                        DownstreamTimeouts::default(),
                         ShutdownWatch {
                             retire: retire_rx,
                             cancel: cancel_rx,
@@ -5629,7 +5910,7 @@ managed:
                         listener,
                         make_proxy_router(),
                         None,
-                        None,
+                        DownstreamTimeouts::default(),
                         ShutdownWatch {
                             retire: retire_rx,
                             cancel: cancel_rx,

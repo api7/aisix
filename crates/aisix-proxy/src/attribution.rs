@@ -637,6 +637,14 @@ struct ReadyLine {
     duration_from: Option<Instant>,
 }
 
+/// What is left of a request body nobody read to its end.
+pub(crate) struct UnreadRequestBody {
+    pub(crate) body: axum::body::Body,
+    /// Reading had begun, which is also what invites a client that sent
+    /// `Expect: 100-continue` to start sending.
+    pub(crate) begun: bool,
+}
+
 /// Body sizes, counted where the bytes cross the gateway's outermost
 /// layer. Atomics rather than the cell's lock because the request body is
 /// read on whatever task consumes it, possibly a client's connection task.
@@ -648,8 +656,10 @@ struct BodyCounters {
     /// The request body was read only to be thrown away, by a refusal that
     /// decided before the body was read.
     request_discarded: AtomicBool,
-    /// See [`drain_unread_request_body`].
-    drain_unread_request: AtomicBool,
+    /// The handler has returned.
+    handled: AtomicBool,
+    /// The request body the handler let go of before its end.
+    unread_request: Mutex<Option<UnreadRequestBody>>,
     response_bytes: AtomicU64,
     /// A streamed output capture is armed, so body frames are worth the
     /// cell's lock ([`RequestAttribution::observe_response_output`]).
@@ -982,8 +992,26 @@ impl RequestAttribution {
         self.bodies.request_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
-    pub(crate) fn drains_unread_request_body(&self) -> bool {
-        self.bodies.drain_unread_request.load(Ordering::Relaxed)
+    /// Keep a request body that was let go of before its end, for
+    /// [`Self::handler_returned`] to deal with. One dropped later than that
+    /// is just dropped.
+    pub(crate) fn leave_unread(&self, unread: UnreadRequestBody) {
+        if self.bodies.request_complete.load(Ordering::Relaxed)
+            || self.bodies.handled.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        *self.bodies.unread_request.lock().unwrap() = Some(unread);
+    }
+
+    /// The request body the handler left unread, if any.
+    pub(crate) fn handler_returned(&self) -> Option<UnreadRequestBody> {
+        self.bodies.handled.store(true, Ordering::Relaxed);
+        self.bodies.unread_request.lock().unwrap().take()
+    }
+
+    pub(crate) fn request_body_discarded(&self) -> bool {
+        self.bodies.request_discarded.load(Ordering::Relaxed)
     }
 
     pub(crate) fn note_request_complete(&self) {
@@ -1781,13 +1809,6 @@ pub(crate) fn note_semantic_decision(decision: aisix_obs::SemanticAccessLog) {
 /// decided before it was read, so the line reports no request size.
 pub(crate) fn note_request_body_discarded() {
     let _ = CURRENT.try_with(|a| a.bodies.request_discarded.store(true, Ordering::Relaxed));
-}
-
-/// Have a request body that a refusal leaves unread drained behind the
-/// answer (`crate::RequestBodyCounter`), so the connection does not close
-/// under a client that is still sending.
-pub(crate) fn drain_unread_request_body() {
-    let _ = CURRENT.try_with(|a| a.bodies.drain_unread_request.store(true, Ordering::Relaxed));
 }
 
 /// Note the labels of the request's `downstream` end-to-end latency

@@ -91,6 +91,7 @@ mod redact;
 mod reject;
 mod render;
 mod request_body_account;
+mod request_body_stall;
 mod request_file_ids;
 mod request_id;
 mod request_metrics;
@@ -692,6 +693,7 @@ async fn record_request_telemetry(
     // caller mint unbounded Prometheus time series (#451).
     let endpoint = normalize_endpoint_label(request.uri().path());
     let version = request.version();
+    let expects_continue = request.headers().contains_key(header::EXPECT);
     // The cell the handler fills in as it resolves the model and picks a
     // target, so this layer can attribute a cancelled request to them
     // (AISIX-Cloud#1317). Installed here because a cancelled handler
@@ -748,6 +750,7 @@ async fn record_request_telemetry(
         axum::body::Body::new(RequestBodyCounter {
             inner: body,
             cell: attribution.clone(),
+            begun: false,
         })
     });
     let mut guard = ClientCancelGuard {
@@ -801,6 +804,10 @@ async fn record_request_telemetry(
     }
     let mut response = attribution::scope(attribution, next.run(request)).await;
     // The head exists; from here the guard rides the body (see `GuardPhase`).
+    if let Some(unread) = guard.attribution.handler_returned() {
+        let discarded = guard.attribution.request_body_discarded();
+        settle_unread_body(&version, expects_continue, discarded, unread, &mut response).await;
+    }
     guard.attribution.note_head_written();
     capture_streamed_output(&state, endpoint, &response, &guard.attribution);
     guard.attribution.sse_response_head(&response);
@@ -989,6 +996,7 @@ impl axum::body::HttpBody for TelemetryBody {
 struct RequestBodyCounter {
     inner: axum::body::Body,
     cell: std::sync::Arc<attribution::RequestAttribution>,
+    begun: bool,
 }
 
 impl axum::body::HttpBody for RequestBodyCounter {
@@ -1000,6 +1008,7 @@ impl axum::body::HttpBody for RequestBodyCounter {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = &mut *self;
+        this.begun = true;
         let polled = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
         match &polled {
             std::task::Poll::Ready(Some(Ok(frame))) => {
@@ -1026,19 +1035,85 @@ impl axum::body::HttpBody for RequestBodyCounter {
 }
 
 impl Drop for RequestBodyCounter {
-    /// hyper closes an HTTP/1.1 connection whose request body is dropped
-    /// unread, and a client still sending on it may take the failed write as
-    /// fatal and never read the answer. Where the refusal asked for it
-    /// ([`attribution::drain_unread_request_body`]), the rest is read and
-    /// discarded instead, in the bounds of [`drain_body`], and not counted:
-    /// the gateway holds none of it.
+    /// See [`settle_unread_body`].
     fn drop(&mut self) {
-        if self.cell.drains_unread_request_body()
-            && !axum::body::HttpBody::is_end_stream(&self.inner)
-        {
-            tokio::spawn(drain_body(std::mem::take(&mut self.inner)));
+        if !axum::body::HttpBody::is_end_stream(&self.inner) {
+            self.cell.leave_unread(attribution::UnreadRequestBody {
+                body: std::mem::take(&mut self.inner),
+                begun: self.begun,
+            });
         }
     }
+}
+
+/// Deal with a request body the handler answered without reading to its
+/// end: a refused credential, an unknown path, an upload that stalled.
+///
+/// hyper closes an HTTP/1.1 connection whose request body is dropped
+/// unread, without having said so in the response. A proxy in front takes
+/// the connection for reusable and loses the next request it sends on it,
+/// and a client still sending may take the failed write as fatal and never
+/// read the answer. So the response says `Connection: close`, and what is
+/// left of the body is read and discarded behind it, in the bounds of
+/// [`drain_body`]. It is not counted: the gateway holds none of it.
+///
+/// A body that has arrived in full keeps its connection. HTTP/2 needs none
+/// of this: a stream reset tells the client to stop sending.
+async fn settle_unread_body(
+    version: &axum::http::Version,
+    expects_continue: bool,
+    already_drained: bool,
+    unread: attribution::UnreadRequestBody,
+    response: &mut Response,
+) {
+    if *version >= axum::http::Version::HTTP_2 {
+        return;
+    }
+    let attribution::UnreadRequestBody { mut body, begun } = unread;
+    // Reading would invite a client that has not started to start.
+    let uninvited = expects_continue && !begun;
+    if !uninvited && rest_has_arrived(&mut body).await {
+        return;
+    }
+    retire_connection(version, response);
+    if !uninvited && !already_drained {
+        tokio::spawn(drain_body(body));
+    }
+}
+
+/// Whether the rest of `body` is already here, reading it if so. Waits for
+/// nothing but the connection task's own turns: hyper passes on what it has
+/// buffered only when that task runs again.
+async fn rest_has_arrived(body: &mut axum::body::Body) -> bool {
+    use axum::body::HttpBody;
+
+    const TURNS: usize = 2;
+    const MAX_BYTES: usize = 64 * 1024;
+
+    let mut turns = 0;
+    let mut read = 0;
+    while read < MAX_BYTES {
+        let polled = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::pin::Pin::new(&mut *body).poll_frame(cx))
+        })
+        .await;
+        match polled {
+            std::task::Poll::Ready(None) => return true,
+            std::task::Poll::Ready(Some(Err(_))) => return false,
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                read += frame.data_ref().map_or(0, |data| data.len());
+                if body.is_end_stream() {
+                    return true;
+                }
+            }
+            std::task::Poll::Pending if turns == TURNS => return false,
+            std::task::Poll::Pending => {
+                turns += 1;
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    false
 }
 
 /// Ask an HTTP/1.1 client to retire this connection once the response is
@@ -1432,10 +1507,42 @@ async fn enforce_request_body_limit(
             );
         }
     }
+    let method = request.method().clone();
+    let request_id = request_id_of(&request);
     let (mut parts, body) = request.into_parts();
+    let stall_timeout = state
+        .request_body_stall_timeout
+        .filter(|_| !axum::body::HttpBody::is_end_stream(&body));
+    let (body, stalled) = match stall_timeout {
+        Some(limit) => {
+            let (body, stalled) = request_body_stall::watched(body, limit);
+            (body, Some((limit, stalled)))
+        }
+        None => (body, None),
+    };
     let (body, account) = request_body_account::counted(body);
     parts.extensions.insert(account);
-    next.run(Request::from_parts(parts, body)).await
+    let handled = next.run(Request::from_parts(parts, body));
+    let Some((limit, stalled)) = stalled else {
+        return handled.await;
+    };
+    tokio::select! {
+        biased;
+        response = handled => response,
+        // Drops the handler, which is waiting for a body that is not coming.
+        () = stalled => reject::reject_before_dispatch(
+            &state,
+            method.as_str(),
+            endpoint,
+            &request_id,
+            None,
+            started,
+            envelope,
+            ProxyError::RequestBodyStalled {
+                timeout_secs: limit.as_secs(),
+            },
+        ),
+    }
 }
 
 /// The id `ensure_request_id` (the outermost layer) minted for this

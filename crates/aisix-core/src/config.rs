@@ -2255,8 +2255,10 @@ pub struct DownstreamConfig {
     /// this **above** the pool idle timeout of whatever sits in front, and
     /// only when idle connections need reclaiming.
     ///
-    /// An in-flight request is never interrupted, however long it runs: the
-    /// timer only arms once the connection is between requests.
+    /// This timeout never interrupts a request in flight, however long it
+    /// runs: it only arms once the connection is between requests. A client
+    /// that stops sending its body or stops taking the response is bounded by
+    /// the two stall timeouts below.
     ///
     /// A newly accepted connection is bounded either way: one that has not
     /// sent its first bytes within 60 seconds (or within this timeout when it
@@ -2270,6 +2272,21 @@ pub struct DownstreamConfig {
     /// model that is slow to its first token as an abandoned connection.
     /// `0` disables the heartbeat.
     pub sse_keepalive_interval_secs: u64,
+    /// How long a request body may go without delivering another byte while
+    /// the gateway is waiting for it, before the request is answered `408`
+    /// and its HTTP/1.1 connection closed.
+    ///
+    /// Measured between two arrivals, never over the whole upload: a slow
+    /// upload that keeps moving is not affected however long it takes.
+    /// `0` waits forever.
+    pub request_body_stall_timeout_secs: u64,
+    /// How long response bytes may wait for a client that takes none of
+    /// them, before its connection (HTTP/2: that one stream) is closed.
+    ///
+    /// Runs only while the gateway holds data the client is not accepting.
+    /// An upstream that is silent, or the pause between two heartbeats, does
+    /// not count. `0` waits forever.
+    pub write_stall_timeout_secs: u64,
 }
 
 impl Default for DownstreamConfig {
@@ -2277,6 +2294,8 @@ impl Default for DownstreamConfig {
         Self {
             idle_timeout_secs: 0,
             sse_keepalive_interval_secs: 15,
+            request_body_stall_timeout_secs: 60,
+            write_stall_timeout_secs: 300,
         }
     }
 }
@@ -5065,6 +5084,8 @@ admin:
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
         assert_eq!(cfg.downstream.idle_timeout_secs, 0);
         assert_eq!(cfg.downstream.sse_keepalive_interval_secs, 15);
+        assert_eq!(cfg.downstream.request_body_stall_timeout_secs, 60);
+        assert_eq!(cfg.downstream.write_stall_timeout_secs, 300);
     }
 
     #[test]
