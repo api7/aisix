@@ -18,7 +18,7 @@ use std::sync::Arc;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use super::discovery::Endpoints;
+use super::discovery::{Endpoints, TokenEndpointError};
 use super::http::{send, Gate, HttpFailure};
 use super::session::SessionIdentity;
 use super::{
@@ -484,11 +484,18 @@ impl UserOAuthManager {
     ) -> Result<(), RedeemError> {
         let token_endpoint = self
             .discovery
-            .token_endpoint(server)
+            .token_endpoint(server, leg.issuer.as_deref())
             .await
-            .map_err(|failure| match failure {
-                UserOAuthFailure::Unavailable => RedeemError::Unavailable,
-                _ => RedeemError::Misconfigured,
+            .map_err(|error| match error {
+                TokenEndpointError::Discovery(UserOAuthFailure::Unavailable) => {
+                    RedeemError::Unavailable
+                }
+                TokenEndpointError::Discovery(_) => RedeemError::Misconfigured,
+                TokenEndpointError::OtherIssuer => {
+                    tracing::warn!(target: "aisix::mcp_oauth", server = %server.name,
+                        "the server moved to another authorization server during a sign-in");
+                    RedeemError::InvalidGrant
+                }
             })?;
         let mut form = vec![
             ("grant_type", "authorization_code".to_owned()),
@@ -529,6 +536,7 @@ impl UserOAuthManager {
             resource: leg.resource,
             registered_client: leg.registered_client,
             redirect_uri: Some(leg.upstream_redirect_uri),
+            issuer: leg.issuer,
         };
         self.store_signed_in(server, subject, &record).await
     }

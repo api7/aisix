@@ -14,6 +14,8 @@ mod flow;
 mod http;
 mod login;
 mod session;
+#[cfg(test)]
+mod upstream_move_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -23,6 +25,7 @@ use aisix_core::McpServer;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
 
+use self::discovery::TokenEndpointError;
 use crate::error::{UserOAuthError, UserOAuthFailure};
 use crate::shared_store::{PutCondition, SharedStore, StoreError};
 
@@ -265,6 +268,10 @@ struct TokenRecord {
     /// endpoint ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     redirect_uri: Option<String>,
+    /// The authorization server the tokens came from, when discovery named it.
+    /// They are not sent to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
 }
 
 fn unix_now() -> i64 {
@@ -338,6 +345,24 @@ enum Replacing {
 }
 
 impl Replacing {
+    /// Whether `record` still holds what is to be replaced. Someone else's
+    /// refresh may have landed first. A token that lives inside the skew always
+    /// reads as needing one, so a record that moved past the caller's read says
+    /// it just happened.
+    fn applies_to(&self, record: &TokenRecord, version: i64, now: i64) -> bool {
+        match self {
+            Self::Rejected(rejected) => record.access_token == *rejected,
+            Self::Expiring { version: held } => {
+                record.expired(now) || (version == *held && record.needs_refresh(now))
+            }
+        }
+    }
+
+    /// The token to go on using when there will be no other.
+    fn fallback(&self, record: &TokenRecord, now: i64) -> Option<String> {
+        (self.rejected().is_none() && !record.expired(now)).then(|| record.access_token.clone())
+    }
+
     fn rejected(&self) -> Option<&str> {
         match self {
             Self::Expiring { .. } => None,
@@ -639,6 +664,9 @@ impl UserOAuthManager {
         key: &str,
         replacing: Replacing,
     ) -> Result<String, UserOAuthError> {
+        if let Some(outcome) = self.moved_away(server, key, &replacing).await {
+            return outcome;
+        }
         let labels = BTreeMap::from([("mcp_server_id", server.id.as_str())]);
         let lease = self
             .store
@@ -670,6 +698,35 @@ impl UserOAuthManager {
         // Expires on its own if this fails.
         let _ = self.store.delete(NS_LEASE, key, Some(lease)).await;
         outcome
+    }
+
+    /// The outcome of a refresh that must not happen because the upstream has
+    /// moved to another authorization server. Settled ahead of the lease: it
+    /// leaves the record as it is, so whoever waited for this refresh to change
+    /// it would wait for nothing. `None` for everything else, which the refresh
+    /// itself reports.
+    async fn moved_away(
+        &self,
+        server: &UserOAuthServer,
+        key: &str,
+        replacing: &Replacing,
+    ) -> Option<Result<String, UserOAuthError>> {
+        if server.token_url.is_some() {
+            return None;
+        }
+        let stored = self.store.get(NS_TOKEN, key).await.ok()??;
+        let (record, version) = decode_versioned(&stored)?;
+        let issuer = record.issuer.as_deref()?;
+        let now = unix_now();
+        if record.refresh_token.is_none() || !replacing.applies_to(&record, version, now) {
+            return None;
+        }
+        match self.discovery.token_endpoint(server, Some(issuer)).await {
+            Err(TokenEndpointError::OtherIssuer) => {
+                Some(issued_elsewhere(server, replacing.fallback(&record, now)))
+            }
+            _ => None,
+        }
     }
 
     async fn wait_for_refresh(
@@ -746,23 +803,13 @@ impl UserOAuthManager {
             return Err(UserOAuthFailure::AuthorizationRequired.into());
         };
         let now = unix_now();
-        // Someone else's refresh may have landed before this lease was taken.
-        // A token that lives inside the skew always reads as needing one, so
-        // a record that moved past the caller's read says it just happened.
-        let needed = match replacing {
-            Replacing::Rejected(rejected) => record.access_token == *rejected,
-            Replacing::Expiring { version } => {
-                record.expired(now) || (stored.version == *version && record.needs_refresh(now))
-            }
-        };
-        if !needed {
+        if !replacing.applies_to(&record, stored.version, now) {
             self.remember(key, &record);
             return Ok(record.access_token);
         }
         // Past this point a proactive refresh can fall back on the token it
         // was replacing, for what is left of its life.
-        let fallback = (replacing.rejected().is_none() && !record.expired(now))
-            .then(|| record.access_token.clone());
+        let fallback = replacing.fallback(&record, now);
 
         let Some(refresh_token) = record.refresh_token.clone() else {
             if let Some(token) = fallback {
@@ -775,9 +822,14 @@ impl UserOAuthManager {
                 "the caller's stored upstream OAuth token has no refresh token",
             ));
         };
-        let token_endpoint = match self.discovery.token_endpoint(server).await {
+        let token_endpoint = match self
+            .discovery
+            .token_endpoint(server, record.issuer.as_deref())
+            .await
+        {
             Ok(url) => url,
-            Err(failure) => {
+            Err(TokenEndpointError::OtherIssuer) => return issued_elsewhere(server, fallback),
+            Err(TokenEndpointError::Discovery(failure)) => {
                 return fallback.ok_or_else(|| {
                     UserOAuthError::with_diagnostic(
                         failure,
@@ -873,6 +925,7 @@ impl UserOAuthManager {
             resource: record.resource,
             registered_client: record.registered_client,
             redirect_uri: record.redirect_uri,
+            issuer: record.issuer,
         };
         let value = serde_json::to_vec(&refreshed).expect("token record serializes");
         let label_values = TokenLabels::new(server, subject);
@@ -934,6 +987,23 @@ impl UserOAuthManager {
             }
         }
     }
+}
+
+/// The upstream now names another authorization server than the one the tokens
+/// came from. Nothing of them is sent there, and only a new sign-in gets tokens
+/// from it.
+fn issued_elsewhere(
+    server: &UserOAuthServer,
+    fallback: Option<String>,
+) -> Result<String, UserOAuthError> {
+    tracing::warn!(target: "aisix::mcp_oauth", server = %server.name,
+        "the server moved to another authorization server; its users must sign in again");
+    fallback.ok_or_else(|| {
+        UserOAuthError::with_diagnostic(
+            UserOAuthFailure::AuthorizationRequired,
+            "the upstream moved to another authorization server since the caller signed in",
+        )
+    })
 }
 
 fn decode_token(stored: &crate::shared_store::StoredValue) -> Option<TokenRecord> {
@@ -1114,6 +1184,7 @@ mod tests {
                 resource: None,
                 registered_client: None,
                 redirect_uri: None,
+                issuer: None,
             },
         );
     }
@@ -1218,6 +1289,7 @@ mod tests {
             resource: None,
             registered_client: None,
             redirect_uri: None,
+            issuer: None,
         };
         store
             .put(
@@ -1431,6 +1503,7 @@ mod tests {
                 resource: None,
                 registered_client: None,
                 redirect_uri: None,
+                issuer: None,
             };
             store
                 .put(
