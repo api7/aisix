@@ -215,7 +215,7 @@ impl TokenMinter {
         };
         let header = Header::new(Algorithm::RS256);
         let key = EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).map_err(|e| {
-            BridgeError::Config(format!(
+            BridgeError::InvalidUpstreamCredentials(format!(
                 "vertex service_account_json.private_key invalid PEM: {e}"
             ))
         })?;

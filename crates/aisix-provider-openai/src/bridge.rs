@@ -79,7 +79,8 @@ fn developer_role_mode(ctx: &BridgeContext) -> DeveloperRoleMode {
 /// The request with its tool-call thought signatures shaped for the target.
 /// Google's OpenAI-compatible endpoint (a key of the `google` provider)
 /// takes them in `extra_content.google.thought_signature`; every other
-/// target sees base ids only.
+/// target sees base ids only, and Mistral, whose schema refuses unknown
+/// fields, no signature field either.
 fn with_thought_signatures_for_target<'a>(
     req: std::borrow::Cow<'a, ChatFormat>,
     ctx: &BridgeContext,
@@ -91,8 +92,10 @@ fn with_thought_signatures_for_target<'a>(
         .eq_ignore_ascii_case("google")
     {
         aisix_gateway::tool_calls::chat_with_google_thought_signatures(req, &ctx.provider_key_id)
+    } else if crate::wire::is_mistral(&ctx.provider_key.provider) {
+        aisix_gateway::tool_calls::chat_without_google_fields(req)
     } else {
-        aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id)
+        aisix_gateway::tool_calls::chat_without_thought_signatures(req)
     }
 }
 
@@ -997,7 +1000,10 @@ where
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => break 'outer,
+                    SseEvent::Done => {
+                        aisix_gateway::read_out(stream);
+                        break 'outer;
+                    }
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {

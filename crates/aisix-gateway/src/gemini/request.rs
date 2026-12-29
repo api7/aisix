@@ -1277,4 +1277,15 @@ mod tests {
         let body = build_gemini_request(&req).unwrap();
         assert!(body.tool_config.is_none() && body.tools.is_none());
     }
+
+    #[test]
+    fn partial_arguments_are_taken_out_of_a_translated_body() {
+        let mut body = serde_json::json!({"toolConfig": {"functionCallingConfig": {
+            "mode": "AUTO", "streamFunctionCallArguments": true}}});
+        without_partial_arguments(&mut body);
+        assert_eq!(
+            body,
+            serde_json::json!({"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}})
+        );
+    }
 }

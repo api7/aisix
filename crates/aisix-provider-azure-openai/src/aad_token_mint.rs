@@ -48,7 +48,20 @@ use serde::Deserialize;
 /// `.default` suffix tells AAD to issue a token covering every
 /// permission the app registration is configured for — the standard
 /// pattern for non-interactive service-to-service auth.
-pub(crate) const AZURE_OPENAI_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
+const AZURE_OPENAI_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
+/// Azure Government's scope for the same service.
+const AZURE_OPENAI_SCOPE_US_GOV: &str = "https://cognitiveservices.azure.us/.default";
+
+/// The scope a token for Azure OpenAI is requested with from `authority`.
+pub(crate) fn azure_openai_scope(authority: Option<&str>) -> &'static str {
+    let host = authority
+        .and_then(|a| reqwest::Url::parse(a.trim()).ok())
+        .and_then(|url| url.host_str().map(str::to_owned));
+    match host.as_deref() {
+        Some("login.microsoftonline.us") => AZURE_OPENAI_SCOPE_US_GOV,
+        _ => AZURE_OPENAI_SCOPE,
+    }
+}
 
 /// AAD app-registration credentials for the `client_credentials`
 /// grant. Field names match the JSON shape an operator pastes
@@ -274,7 +287,7 @@ impl TokenMinter {
                 ("grant_type", "client_credentials"),
                 ("client_id", &creds.client_id),
                 ("client_secret", &creds.client_secret),
-                ("scope", AZURE_OPENAI_SCOPE),
+                ("scope", azure_openai_scope(creds.authority_host.as_deref())),
             ]),
         )
         .await?;
@@ -875,5 +888,23 @@ mod tests {
         assert!(text.starts_with("azure aad token mint POST"), "{text}");
         assert!(text.to_lowercase().contains("refused"), "{text}");
         assert!(!logged.contains("fake-secret-not-a-real-one"), "{logged}");
+    }
+
+    #[test]
+    fn the_token_scope_follows_the_cloud_that_mints_it() {
+        for (authority, scope) in [
+            (None, AZURE_OPENAI_SCOPE),
+            (
+                Some("https://login.microsoftonline.com"),
+                AZURE_OPENAI_SCOPE,
+            ),
+            (
+                Some(" https://Login.MicrosoftOnline.us:443/ "),
+                AZURE_OPENAI_SCOPE_US_GOV,
+            ),
+            (Some("https://login.chinacloudapi.cn"), AZURE_OPENAI_SCOPE),
+        ] {
+            assert_eq!(azure_openai_scope(authority), scope, "{authority:?}");
+        }
     }
 }

@@ -139,7 +139,7 @@ pub async fn count_tokens_body(
     ctx: &BridgeContext,
     platform: Option<&'static str>,
 ) -> Result<serde_json::Value, BridgeError> {
-    let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
+    let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
     let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
     let upstream = upstream_model(ctx)?;
     let (urls, reads_claude_state, mid_system) = match platform {
@@ -501,8 +501,7 @@ impl Bridge for AnthropicBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req =
-            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
+        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let (req, legacy) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
@@ -581,8 +580,7 @@ impl Bridge for AnthropicBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req =
-            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
+        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
         let (req, legacy) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
@@ -686,6 +684,7 @@ where
                     yield c;
                 }
                 if StreamState::is_terminal(&parsed) {
+                    aisix_gateway::read_out(stream);
                     return;
                 }
             }

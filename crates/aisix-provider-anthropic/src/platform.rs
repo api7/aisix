@@ -252,6 +252,29 @@ pub fn header_betas(headers: Option<&http::HeaderMap>) -> Vec<String> {
         .collect()
 }
 
+/// Take the betas a body carries in `anthropic_beta`: a list, or one string
+/// of comma-separated values.
+pub fn take_body_betas(body: &mut Map<String, Value>) -> Vec<String> {
+    let written = match body.remove("anthropic_beta") {
+        Some(Value::String(betas)) => vec![betas],
+        Some(Value::Array(betas)) => betas
+            .into_iter()
+            .filter_map(|beta| match beta {
+                Value::String(beta) => Some(beta),
+                _ => None,
+            })
+            .collect(),
+        _ => return Vec::new(),
+    };
+    written
+        .iter()
+        .flat_map(|betas| betas.split(','))
+        .map(str::trim)
+        .filter(|beta| !beta.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// The Claude model name inside a platform model id —
 /// `claude-sonnet-4-5-20250929-v1:0` out of
 /// `us.anthropic.claude-sonnet-4-5-20250929-v1:0` or an inference-profile
@@ -303,15 +326,7 @@ pub fn shape_request(
         Platform::Bedrock => {
             // Bedrock's own place for betas: the caller or the provider
             // key's body fields may have written some there.
-            match obj.remove("anthropic_beta") {
-                Some(Value::String(beta)) => {
-                    wanted.insert(beta);
-                }
-                Some(Value::Array(betas)) => {
-                    wanted.extend(betas.iter().filter_map(Value::as_str).map(str::to_string));
-                }
-                _ => {}
-            }
+            wanted.extend(take_body_betas(obj));
             if uses_tool_search(obj) {
                 wanted.insert(TOOL_SEARCH_BETA.to_string());
             }
@@ -649,7 +664,7 @@ fn uses_tool_search(obj: &Map<String, Value>) -> bool {
 
 /// The legacy top-level `output_format` moves into `output_config.format`,
 /// winning over one already there.
-fn fold_output_format(obj: &mut Map<String, Value>) {
+pub fn fold_output_format(obj: &mut Map<String, Value>) {
     let Some(format) = obj.remove("output_format") else {
         return;
     };

@@ -1084,7 +1084,9 @@ fn function_chat_tool(t: &Value, rename: Option<(String, Option<String>)>) -> Op
             }
         }
     }
-    if let Some(p) = t.get("parameters") {
+    // The Responses API takes null for a function without parameters; Chat
+    // Completions leaves them out.
+    if let Some(p) = t.get("parameters").filter(|p| !p.is_null()) {
         func.insert("parameters".to_string(), p.clone());
     }
     if let Some(strict) = t.get("strict").filter(|v| !v.is_null()) {

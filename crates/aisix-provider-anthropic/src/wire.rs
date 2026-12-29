@@ -1413,7 +1413,9 @@ fn request_has_cache_control(req: &AnthropicRequest<'_>) -> bool {
 }
 
 fn block_has_cache_control(block: &serde_json::Value) -> bool {
-    block.get("cache_control").is_some()
+    block
+        .get("cache_control")
+        .is_some_and(|marker| !marker.is_null())
 }
 
 /// Translate the caller's OpenAI-shape `tools` array into
@@ -3861,7 +3863,9 @@ fn system_block_message(system: &serde_json::Value, markers: CacheMarkers) -> Op
 }
 
 fn has_cache_control(block: &serde_json::Value) -> bool {
-    block.get("cache_control").is_some()
+    block
+        .get("cache_control")
+        .is_some_and(|marker| !marker.is_null())
 }
 
 /// `part` with the `cache_control` marker `source` carries, under

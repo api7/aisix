@@ -550,6 +550,24 @@ pub fn claude_tool_call_id(id: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `id` as Mistral's own message schema takes a tool-call id: nine letters or
+/// digits. Another provider's id becomes a digest of itself, so a call and
+/// its result still match.
+pub fn mistral_tool_call_id(id: &str) -> Cow<'_, str> {
+    use sha2::Digest as _;
+    const LENGTH: usize = 9;
+    const CHARS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    if id.len() == LENGTH && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Cow::Borrowed(id);
+    }
+    Cow::Owned(
+        sha2::Sha256::digest(id.as_bytes())[..LENGTH]
+            .iter()
+            .map(|byte| char::from(CHARS[usize::from(*byte) % CHARS.len()]))
+            .collect(),
+    )
+}
+
 /// `id` without a thought-signature suffix.
 pub fn strip_thought_signature(id: &str) -> &str {
     split_thought_signature(id).0
@@ -694,11 +712,11 @@ const REPLAYED_SIGNATURE_SLOTS: [(&str, &str); 3] = [
 
 /// `req` with every tagged thought signature in an assistant tool call
 /// ([`REPLAYED_SIGNATURE_SLOTS`]) resolved for `target_provider_key`: the
-/// original signature when that key issued it, otherwise nothing. The
-/// Gemini routes fill in Google's placeholder themselves; any other target
-/// may refuse the field. Only a gateway hands tagged values out (the Gemini
-/// `generateContent` ingress), and no upstream reads one. Borrowed back
-/// unchanged when nothing is tagged.
+/// original signature when that key issued it; otherwise Google's
+/// placeholder on the turn's first call and nothing on the others. Only a
+/// gateway hands tagged values out (the Gemini `generateContent` ingress),
+/// and no upstream reads one. Borrowed back unchanged when nothing is
+/// tagged.
 pub fn chat_with_tagged_thought_signatures_resolved<'a>(
     req: Cow<'a, ChatFormat>,
     target_provider_key: &str,
@@ -723,27 +741,18 @@ pub fn chat_with_tagged_thought_signatures_resolved<'a>(
     let mut req = req.into_owned();
     for m in &mut req.messages {
         if let Some(calls) = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut) {
-            resolve_tagged_signatures(calls, target_provider_key, false);
+            resolve_tagged_thought_signatures_in_calls(calls, target_provider_key);
         }
     }
     Cow::Owned(req)
 }
 
 /// One assistant turn's tool calls with their tagged thought signatures
-/// resolved for a Gemini target: another key's signature becomes Google's
-/// placeholder on the turn's first call and nothing on the others. Whether
-/// anything changed.
+/// resolved, as [`chat_with_tagged_thought_signatures_resolved`] does.
+/// Whether anything changed.
 pub fn resolve_tagged_thought_signatures_in_calls(
     calls: &mut [Value],
     target_provider_key: &str,
-) -> bool {
-    resolve_tagged_signatures(calls, target_provider_key, true)
-}
-
-fn resolve_tagged_signatures(
-    calls: &mut [Value],
-    target_provider_key: &str,
-    placeholder: bool,
 ) -> bool {
     let mut changed = false;
     for (position, call) in calls.iter_mut().enumerate() {
@@ -759,12 +768,11 @@ fn resolve_tagged_signatures(
                 ReplayedSignature::Restored(signature) => {
                     slot.insert(key.into(), signature.into());
                 }
-                ReplayedSignature::Foreign if placeholder && position == 0 => {
+                ReplayedSignature::Foreign if position == 0 => {
                     slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
                 }
                 ReplayedSignature::Foreign => {
                     slot.remove(key);
-                    drop_empty_signature_slot(call, parent);
                 }
             }
             changed = true;
@@ -947,16 +955,10 @@ fn strip_in_place(v: Option<&mut Value>) {
 }
 
 /// `req` with every tool-call id (assistant `tool_calls[].id`, tool
-/// `tool_call_id`) reduced to its base id. The
-/// `extra_content.google.thought_signature` of a call whose id says another
-/// key than `target_provider_key` issued it goes too: an upstream that did
-/// not hand it out may refuse the field. Borrowed back unchanged when no id
-/// carries a signature, which is every request that never touched a Gemini
-/// model.
-pub fn chat_without_thought_signatures<'a>(
-    req: Cow<'a, ChatFormat>,
-    target_provider_key: &str,
-) -> Cow<'a, ChatFormat> {
+/// `tool_call_id`) reduced to its base id. Borrowed back unchanged when no
+/// id carries a signature, which is every request that never touched a
+/// Gemini model.
+pub fn chat_without_thought_signatures(req: Cow<'_, ChatFormat>) -> Cow<'_, ChatFormat> {
     let signed = req.messages.iter().any(|m| {
         m.tool_call_id.as_deref().is_some_and(is_signed_id)
             || m.extra
@@ -967,7 +969,6 @@ pub fn chat_without_thought_signatures<'a>(
     if !signed {
         return req;
     }
-    let own = thought_signature_origin(target_provider_key);
     let mut req = req.into_owned();
     for m in &mut req.messages {
         if let Some(id) = m.tool_call_id.as_mut() {
@@ -976,22 +977,39 @@ pub fn chat_without_thought_signatures<'a>(
         }
         if let Some(calls) = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut) {
             for call in calls {
-                let issued_elsewhere = call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(|id| split_signed_id(id).1)
-                    .is_some_and(|origin| own.as_deref() != Some(origin));
-                if issued_elsewhere {
-                    if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
-                        google.remove("thought_signature");
-                        drop_empty_signature_slot(call, "/extra_content/google");
-                    }
-                }
                 strip_in_place(call.get_mut("id"));
             }
         }
     }
     Cow::Owned(req)
+}
+
+/// [`chat_without_thought_signatures`] for a target that serves no Gemini
+/// model and may refuse a field its schema lacks: the calls lose their
+/// `extra_content.google.thought_signature` too. Any other
+/// OpenAI-compatible target may be a relay in front of Gemini, which needs
+/// the field.
+pub fn chat_without_google_fields(req: Cow<'_, ChatFormat>) -> Cow<'_, ChatFormat> {
+    let mut req = chat_without_thought_signatures(req);
+    let signed = |m: &crate::ChatMessage| {
+        m.extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| calls.iter().any(|call| google_signature(call).is_some()))
+    };
+    if !req.messages.iter().any(signed) {
+        return req;
+    }
+    for m in &mut req.to_mut().messages {
+        let calls = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut);
+        for call in calls.into_iter().flatten() {
+            if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
+                google.remove("thought_signature");
+                drop_empty_signature_slot(call, "/extra_content/google");
+            }
+        }
+    }
+    req
 }
 
 /// What a raw-body key holds, for the two walkers below: they must agree, or
@@ -1567,13 +1585,13 @@ mod tests {
             ]
         }))
         .unwrap();
-        let stripped = chat_without_thought_signatures(Cow::Borrowed(&req), "");
+        let stripped = chat_without_thought_signatures(Cow::Borrowed(&req));
         assert!(matches!(stripped, Cow::Owned(_)));
         assert_eq!(stripped.messages[0].extra["tool_calls"][0]["id"], "call_a");
         assert_eq!(stripped.messages[0].extra["tool_calls"][1]["id"], "call_b");
         assert_eq!(stripped.messages[1].tool_call_id.as_deref(), Some("call_a"));
         assert!(matches!(
-            chat_without_thought_signatures(Cow::Borrowed(&stripped), ""),
+            chat_without_thought_signatures(Cow::Borrowed(&stripped)),
             Cow::Borrowed(_)
         ));
     }
@@ -1649,12 +1667,11 @@ mod tests {
         ));
     }
 
-    /// A call Gemini signed, moving to an upstream that did not issue the
-    /// signature: the field goes, and what else the client put beside it
-    /// stays. The upstream that issued it (a relay in front of Gemini, whose
-    /// key names no Google provider) gets it back.
+    /// A call Gemini signed, moving to an upstream that has no such field:
+    /// the field goes, and what else the client put beside it stays. A
+    /// target that may be a relay in front of Gemini keeps it.
     #[test]
-    fn an_upstream_that_did_not_issue_a_signature_never_sees_its_field() {
+    fn a_target_that_serves_no_gemini_never_sees_the_signature_field() {
         let id = signed_id("call_1", "AAAA", "gemini-key");
         let req: ChatFormat = serde_json::from_value(json!({"model": "m", "messages": [
         {"role": "assistant", "content": null, "tool_calls": [
@@ -1664,21 +1681,17 @@ mod tests {
              "extra_content": {"google": {"thought_signature": "AAAA"}, "other": 1}}
         ]}]}))
         .unwrap();
-        let calls = |key: &str| {
-            chat_without_thought_signatures(Cow::Borrowed(&req), key).messages[0].extra
-                ["tool_calls"]
-                .clone()
-        };
         assert_eq!(
-            calls("mistral-key"),
+            chat_without_google_fields(Cow::Borrowed(&req)).messages[0].extra["tool_calls"],
             json!([
                 {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
                 {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"},
                  "extra_content": {"other": 1}}
             ])
         );
+        let kept = chat_without_thought_signatures(Cow::Borrowed(&req));
         assert_eq!(
-            calls("gemini-key")[0]["extra_content"]["google"]["thought_signature"],
+            kept.messages[0].extra["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
             "AAAA"
         );
     }
@@ -1747,11 +1760,13 @@ mod tests {
             signature
         );
         let other = calls("vertex");
-        assert!(other[0].get("provider_specific_fields").is_none());
         assert_eq!(
-            other[1]["function"],
-            json!({"name": "f", "arguments": "{}"})
+            other[0]["provider_specific_fields"]["thought_signature"],
+            PLACEHOLDER_THOUGHT_SIGNATURE
         );
+        assert!(other[1]["function"]["provider_specific_fields"]
+            .get("thought_signature")
+            .is_none());
         // A gateway behind this one tagged it: wrapped again, unwrapped one layer.
         let outer = tag_thought_signature(&tagged, "front").unwrap();
         assert_eq!(
@@ -1825,7 +1840,7 @@ mod tests {
         assert_eq!(signature(&same, 0), Some(json!("Y2xpZW50")));
 
         let mut stripped = req.clone();
-        stripped = chat_without_thought_signatures(Cow::Owned(stripped), "").into_owned();
+        stripped = chat_without_thought_signatures(Cow::Owned(stripped)).into_owned();
         assert_eq!(stripped.messages[0].extra["tool_calls"][0]["id"], "call_1");
     }
 

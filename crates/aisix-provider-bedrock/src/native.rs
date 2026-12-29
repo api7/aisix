@@ -121,8 +121,8 @@ impl BedrockBridge {
         }
         let sent_body = SentBodyInterceptor(Arc::clone(&ctx.sent_body));
 
-        let client = self.build_client_from_ctx(ctx).await?;
-        let started = Instant::now();
+        let (client, auth_wait) = self.build_client_from_ctx(ctx).await?;
+        let started = Instant::now() - auth_wait;
         let deadline = ctx.deadline;
         if !stream {
             let resp = client
@@ -237,8 +237,8 @@ impl BedrockBridge {
                 .build()
                 .map_err(|e| BridgeError::Config(e.to_string()))?,
         );
-        let client = self.build_client_from_ctx(ctx).await?;
-        let started = Instant::now();
+        let (client, auth_wait) = self.build_client_from_ctx(ctx).await?;
+        let started = Instant::now() - auth_wait;
         let runtime = client
             .count_tokens()
             .model_id(model_id)
@@ -260,9 +260,14 @@ impl BedrockBridge {
                 },
             ) if model_id.to_ascii_lowercase().contains("claude") => {
                 let runtime_response = aisix_gateway::response_tap::take_upstream_response();
-                match mantle_count_tokens(&body, model_id, ctx).await {
+                match mantle_count_tokens(&body, model_id, ctx, started).await {
                     Ok(count) => Ok(count),
-                    Err(mantle_error) if is_transient(&mantle_error) => Err(mantle_error),
+                    // A host with no address is a region without Mantle.
+                    Err(mantle_error)
+                        if is_transient(&mantle_error) && !is_unresolved_host(&mantle_error) =>
+                    {
+                        Err(mantle_error)
+                    }
                     Err(mantle_error) => {
                         tracing::warn!(
                             model = model_id,
@@ -305,8 +310,8 @@ impl BedrockBridge {
                 .set_tool_config(tool_config)
                 .build(),
         );
-        let client = self.build_client_from_ctx(ctx).await?;
-        let started = Instant::now();
+        let (client, auth_wait) = self.build_client_from_ctx(ctx).await?;
+        let started = Instant::now() - auth_wait;
         let counted = client
             .count_tokens()
             .model_id(model_id)
@@ -330,6 +335,13 @@ fn is_transient(error: &BridgeError) -> bool {
         | BridgeError::TransportWithDiagnostic { .. } => true,
         _ => false,
     }
+}
+
+fn is_unresolved_host(error: &BridgeError) -> bool {
+    matches!(
+        error,
+        BridgeError::Transport(_) | BridgeError::TransportWithDiagnostic { .. }
+    ) && error.to_string().contains("dns error")
 }
 
 static MANTLE_ENDPOINT: OnceLock<Option<String>> = OnceLock::new();
@@ -359,6 +371,30 @@ fn mantle_count_tokens_url(region: &str) -> String {
     format!("{base}/count_tokens")
 }
 
+/// The region a Mantle endpoint is in, from its host:
+/// `bedrock-mantle.<region>.api.aws`, or the interface VPC endpoint
+/// `vpce-….bedrock-mantle.<region>.vpce.amazonaws.com`.
+fn mantle_region(url: &reqwest::Url) -> Option<&str> {
+    let mut labels = url.host_str()?.split('.');
+    labels.find(|label| *label == "bedrock-mantle")?;
+    labels.next().filter(|region| region.contains('-'))
+}
+
+/// The body fields a provider key may name that counting refuses: they only
+/// shape the generation, or belong in the headers.
+const NOT_COUNTED: &[&str] = &[
+    "stream",
+    "metadata",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "top_k",
+    "stop_sequences",
+    "service_tier",
+    "anthropic_beta",
+    "anthropic_version",
+];
+
 /// Count on Bedrock Mantle's Anthropic `count_tokens`: the base model id,
 /// the request's messages, `system` and `tools`, and the options counting
 /// reads (`thinking`, `tool_choice`, `output_config`, `context_management`),
@@ -369,7 +405,10 @@ async fn mantle_count_tokens(
     body: &Value,
     model_id: &str,
     ctx: &BridgeContext,
+    started: Instant,
 ) -> Result<Value, BridgeError> {
+    // CountTokens spent part of the one budget.
+    let deadline = ctx.deadline.map(|d| d.saturating_sub(started.elapsed()));
     let creds = BedrockSecret::parse(&ctx.provider_key.api_key)?;
     let mut count = serde_json::Map::new();
     count.insert("model".to_string(), Value::String(model_id.to_string()));
@@ -386,10 +425,9 @@ async fn mantle_count_tokens(
             count.insert(key.to_string(), v.clone());
         }
     }
-    // The fields the provider key's body overrides name, as on InvokeModel,
-    // where the gateway keeps `stream` and `metadata` to itself.
+    // The fields the provider key's body overrides name, as on InvokeModel.
     for key in platform::override_fields(ctx.provider_key.request.as_ref()) {
-        if matches!(key, "stream" | "metadata") {
+        if NOT_COUNTED.contains(&key) {
             continue;
         }
         if let (false, Some(v)) = (count.contains_key(key), body.get(key)) {
@@ -400,7 +438,15 @@ async fn mantle_count_tokens(
     if let Some(thinking) = count.get_mut("thinking").and_then(Value::as_object_mut) {
         thinking.remove("display");
     }
-    let count = Value::Object(count);
+    if let Some(format) = body.get("output_format") {
+        count.insert("output_format".to_string(), format.clone());
+        platform::fold_output_format(&mut count);
+    }
+    let mut count = Value::Object(count);
+    // As on InvokeModel: Bedrock refuses a marker's `scope`.
+    aisix_provider_anthropic::wire::retain_cache_control_fields(&mut count, |k| {
+        matches!(k, "type" | "ttl")
+    });
     let betas = platform::count_tokens_betas(&count).join(",");
     let bytes = Vec::from(
         aisix_gateway::json_body(&count)
@@ -415,10 +461,7 @@ async fn mantle_count_tokens(
     if !betas.is_empty() {
         unsigned.push(("anthropic-beta".to_string(), betas));
     }
-    let auth = creds.request_auth(ctx.deadline).await?;
-    let signed =
-        crate::bridge::auth_headers(&auth, creds.region(), "POST", &url, &unsigned, &bytes)?;
-
+    let auth = creds.request_auth(deadline).await?;
     let client = aisix_gateway::upstream_tls::raw_client_for_provider_key(
         ctx.provider_key.upstream_connection().as_ref(),
     );
@@ -428,14 +471,23 @@ async fn mantle_count_tokens(
         &[&url],
         || Ok::<_, BridgeError>(url.clone()),
     )?;
+    // Signed for the URL as it is sent and the region that receives it: one
+    // configured endpoint serves the keys of every region.
+    let (url, region) = match &endpoint {
+        aisix_gateway::url_cache::EndpointUrl::Parsed(parsed) => (
+            parsed.as_str(),
+            mantle_region(parsed).unwrap_or(creds.region()),
+        ),
+        aisix_gateway::url_cache::EndpointUrl::Unparsed(raw) => (raw.as_str(), creds.region()),
+    };
+    let signed = crate::bridge::auth_headers(&auth, region, "POST", url, &unsigned, &bytes)?;
     let mut req = endpoint.post_on(&client).body(bytes);
     for (name, value) in unsigned.iter().chain(signed.iter()) {
         req = req.header(name, value);
     }
     if let Some(d) = ctx.deadline {
-        req = req.timeout(d);
+        req = req.timeout(d.saturating_sub(started.elapsed()));
     }
-    let started = Instant::now();
     let resp = req
         .send()
         .await
@@ -617,6 +669,24 @@ mod tests {
             "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abcd1234",
         ] {
             assert!(!serves_anthropic_messages(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_mantle_endpoint_names_its_own_region() {
+        for (url, region) in [
+            (
+                "https://bedrock-mantle.eu-west-1.api.aws/x",
+                Some("eu-west-1"),
+            ),
+            (
+                "https://vpce-1-a.bedrock-mantle.us-east-2.vpce.amazonaws.com/x",
+                Some("us-east-2"),
+            ),
+            ("https://proxy.internal/x", None),
+        ] {
+            let url = reqwest::Url::parse(url).unwrap();
+            assert_eq!(mantle_region(&url), region, "{url}");
         }
     }
 }

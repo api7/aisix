@@ -835,8 +835,7 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req =
-            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -1054,8 +1053,7 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req =
-            aisix_gateway::tool_calls::chat_without_thought_signatures(req, &ctx.provider_key_id);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -1160,9 +1158,15 @@ where
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => break 'outer,
+                    SseEvent::Done => {
+                        aisix_gateway::read_out(stream);
+                        break 'outer;
+                    }
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
+                        if is_prompt_filter_frame(&parsed) {
+                            continue;
+                        }
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
                             yield chunk;
                         }
@@ -1180,6 +1184,19 @@ where
             Some(SseEvent::Done) | None => {}
         }
     }
+}
+
+/// Azure opens a stream with a frame that carries only the prompt's content
+/// filter results: no id, no model, no choices. It is not part of the
+/// answer, and a client that takes the answer's id and model from the first
+/// chunk would take the empty ones.
+fn is_prompt_filter_frame(chunk: &OpenAiStreamChunk) -> bool {
+    chunk.id.is_empty()
+        && chunk.usage.is_none()
+        && chunk
+            .choices
+            .as_ref()
+            .is_some_and(|choices| choices.is_empty())
 }
 
 fn parse_stream_chunk(
@@ -2565,6 +2582,8 @@ mod tests {
         let sse_body = concat!(
             // chunk 1 — top-level prompt_filter_results + empty choices (Azure prelude)
             "data: {\"id\":\"x\",\"model\":\"gpt4o-prod\",\"prompt_filter_results\":[{\"prompt_index\":0,\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}}}],\"choices\":[]}\n\n",
+            // The same prelude as Azure sends it, with no id and no model.
+            "data: {\"id\":\"\",\"model\":\"\",\"prompt_filter_results\":[],\"choices\":[]}\n\n",
             // chunk 2 — content delta with per-choice content_filter_results
             "data: {\"id\":\"x\",\"model\":\"gpt4o-prod\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}},\"finish_reason\":null}]}\n\n",
             // chunk 3 — content delta with finish_reason
@@ -2606,6 +2625,7 @@ mod tests {
             chunks.len() >= 3,
             "expected at least 3 chunks (incl. Azure prelude); got {chunks:?}"
         );
+        assert!(chunks.iter().all(|c| c.id == "x"), "{chunks:?}");
         let content_chunk = chunks
             .iter()
             .find(|c| c.delta.content.as_deref() == Some("hello"))

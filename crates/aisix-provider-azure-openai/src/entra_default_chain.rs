@@ -59,7 +59,7 @@ use aisix_gateway::token_cache::MINT_TIMEOUT;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use serde::Deserialize;
 
-use crate::aad_token_mint::{AadCredentials, TokenMinter, TokenResponse, AZURE_OPENAI_SCOPE};
+use crate::aad_token_mint::{azure_openai_scope, AadCredentials, TokenMinter, TokenResponse};
 
 /// Reads one environment variable; empty values read as unset.
 pub(crate) type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -596,7 +596,7 @@ impl TokenMinter {
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 ),
                 ("client_assertion", assertion.trim()),
-                ("scope", AZURE_OPENAI_SCOPE),
+                ("scope", azure_openai_scope(Some(authority))),
             ]),
         )
         .await?;

@@ -296,6 +296,40 @@ impl NativeBlocks {
         Ok(blocks)
     }
 
+    /// InvokeModel takes these blocks as request headers: a value a header
+    /// cannot hold is refused by name.
+    pub(crate) fn check_header_values(&self) -> Result<(), BridgeError> {
+        let guardrail = |key| {
+            self.guardrail
+                .as_ref()
+                .and_then(|guardrail| string_field(guardrail, key))
+        };
+        for (field, value) in [
+            (
+                "guardrailConfig.guardrailIdentifier",
+                guardrail("guardrailIdentifier"),
+            ),
+            (
+                "guardrailConfig.guardrailVersion",
+                guardrail("guardrailVersion"),
+            ),
+            ("guardrailConfig.trace", guardrail("trace")),
+            (
+                "performanceConfig.latency",
+                self.performance.as_ref().map(|p| p.latency().as_str()),
+            ),
+            (
+                "serviceTier.type",
+                self.service_tier.as_ref().map(|t| t.r#type().as_str()),
+            ),
+        ] {
+            if value.is_some_and(|v| !v.bytes().all(|b| (b' '..=b'~').contains(&b))) {
+                return Err(invalid(field, "must be printable ASCII text"));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the request asked for the guardrail's trace.
     pub(crate) fn traces_guardrail(&self) -> bool {
         self.guardrail
@@ -504,7 +538,7 @@ pub(crate) fn max_tokens(req: &ChatFormat) -> Option<u32> {
 /// rejects `toolUse` / `toolResult` blocks without a `toolConfig`. An
 /// assistant's calls become `[tool call <id>: <name>(<arguments>)]` lines
 /// after its text, and a tool result becomes a user turn
-/// `[tool result for <id>: <text>]`.
+/// `[tool result for <id>: <text>]`, followed by the result's media.
 pub(crate) fn neutralize_tool_history(req: &ChatFormat) -> Option<ChatFormat> {
     use aisix_gateway::{ChatMessage, Role};
     let has_tool_blocks = req.messages.iter().any(|m| {
@@ -571,7 +605,24 @@ pub(crate) fn neutralize_tool_history(req: &ChatFormat) -> Option<ChatFormat> {
                 } else {
                     text
                 };
-                ChatMessage::user(format!("[tool result for {target}: {text}]"))
+                let mut turn = ChatMessage::user(format!("[tool result for {target}: {text}]"));
+                // Its media follows the text, as it would sit beside the
+                // tool result.
+                let media: Vec<Value> = m
+                    .content_blocks
+                    .iter()
+                    .flatten()
+                    .filter(|part| part.get("type").and_then(Value::as_str) != Some("text"))
+                    .cloned()
+                    .collect();
+                if !media.is_empty() {
+                    let mut parts = vec![serde_json::json!({
+                        "type": "text", "text": turn.content_str(),
+                    })];
+                    parts.extend(media);
+                    turn.content_blocks = Some(parts);
+                }
+                turn
             }
             _ => m.clone(),
         })

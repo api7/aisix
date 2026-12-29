@@ -74,8 +74,10 @@ impl OpenAiRequest<'_> {
     /// request.
     pub(crate) fn rename_token_cap(&mut self) {
         let cap = self.max_tokens.take();
-        if !self.extra.fields.contains_key("max_completion_tokens") {
+        let named = self.extra.fields.get("max_completion_tokens");
+        if cap.is_some() && named.is_none_or(serde_json::Value::is_null) {
             self.max_completion_tokens = cap;
+            self.extra.skip_max_completion_tokens = true;
         }
     }
 }
@@ -87,6 +89,7 @@ impl OpenAiRequest<'_> {
 pub struct RequestExtra<'a> {
     pub fields: &'a serde_json::Map<String, serde_json::Value>,
     skip_stream_options: bool,
+    skip_max_completion_tokens: bool,
 }
 
 impl Serialize for RequestExtra<'_> {
@@ -95,6 +98,7 @@ impl Serialize for RequestExtra<'_> {
         let mut map = serializer.serialize_map(None)?;
         for (k, v) in self.fields {
             if (self.skip_stream_options && k == "stream_options")
+                || (self.skip_max_completion_tokens && k == "max_completion_tokens")
                 || aisix_gateway::conversation_fields::is_conversation_field(
                     aisix_gateway::conversation_fields::Wire::OpenAiChat,
                     k,
@@ -133,7 +137,7 @@ pub struct OpenAiMessage<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<&'a str>,
+    pub tool_call_id: Option<Cow<'a, str>>,
     /// Pass-through for OpenAI message-level fields the gateway
     /// doesn't model (`tool_calls`, `refusal`, `audio`, …). Mirrors
     /// `OpenAiRequest::extra` at the message level so conversation
@@ -189,6 +193,7 @@ pub fn build_request<'a>(
         extra: RequestExtra {
             fields: &req.extra,
             skip_stream_options: stream,
+            skip_max_completion_tokens: false,
         },
     }
 }
@@ -369,6 +374,31 @@ pub fn drop_replayed_reasoning(messages: &mut Vec<OpenAiMessage<'_>>) {
     });
 }
 
+/// Give the tool calls of a history and their results ids in the form
+/// Mistral takes.
+pub fn mistral_tool_call_ids(messages: &mut [OpenAiMessage<'_>]) {
+    use aisix_gateway::tool_calls::mistral_tool_call_id;
+    for message in messages {
+        if let Some(Cow::Owned(id)) = message.tool_call_id.as_deref().map(mistral_tool_call_id) {
+            message.tool_call_id = Some(Cow::Owned(id));
+        }
+        let foreign = |call: &Value| {
+            let id = call.get("id").and_then(Value::as_str);
+            id.is_some_and(|id| matches!(mistral_tool_call_id(id), Cow::Owned(_)))
+        };
+        let calls = message.extra.get("tool_calls").and_then(Value::as_array);
+        if !calls.is_some_and(|calls| calls.iter().any(foreign)) {
+            continue;
+        }
+        let calls = message.extra.to_mut().get_mut("tool_calls");
+        for call in calls.and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                call["id"] = mistral_tool_call_id(id).into_owned().into();
+            }
+        }
+    }
+}
+
 /// Inspect the body after request overrides. Chat compression preserves roles
 /// and positions, and a retrieval continuation appends only calls and results.
 pub fn translated_chat_has_mid_instruction(
@@ -439,7 +469,7 @@ fn message_from(
             role: role_str(message.role, developer_role_mode),
             content: Some(content),
             name: message.name.as_deref(),
-            tool_call_id: message.tool_call_id.as_deref(),
+            tool_call_id: message.tool_call_id.as_deref().map(Cow::Borrowed),
             extra: Cow::Borrowed(&message.extra),
         };
     }
@@ -455,7 +485,7 @@ fn message_from(
             (None, None) => Some(OpenAiContent::Text(Cow::Borrowed(""))),
         },
         name: message.name.as_deref(),
-        tool_call_id: message.tool_call_id.as_deref(),
+        tool_call_id: message.tool_call_id.as_deref().map(Cow::Borrowed),
         extra: Cow::Borrowed(&message.extra),
     }
 }
@@ -513,6 +543,14 @@ where
 /// The tier a top-level OpenAI-shape `service_tier` names, verbatim.
 pub fn service_tier_of(raw: Option<&serde_json::Value>) -> Option<aisix_gateway::ServiceTier> {
     aisix_gateway::ServiceTier::openai(raw.and_then(|v| v.as_str()).map(str::to_owned))
+}
+
+fn served_tier(
+    top_level: Option<&serde_json::Value>,
+    usage: Option<&OpenAiUsage>,
+) -> Option<aisix_gateway::ServiceTier> {
+    service_tier_of(top_level)
+        .or_else(|| service_tier_of(usage.and_then(|u| u.service_tier.as_ref())))
 }
 
 #[derive(Debug, Deserialize)]
@@ -612,6 +650,10 @@ pub struct OpenAiUsage {
     /// DeepSeek-native context-cache MISS count (#542).
     #[serde(default)]
     pub prompt_cache_miss_tokens: Option<u32>,
+    /// Where Mistral names the tier it served, which OpenAI puts beside
+    /// `usage`.
+    #[serde(default)]
+    pub service_tier: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -621,6 +663,10 @@ pub struct OpenAiPromptDetails {
     pub cached_tokens: Option<u32>,
     #[serde(default)]
     pub cache_write_tokens: Option<u32>,
+    /// Qwen's name for `cache_write_tokens`. Its newer models send both,
+    /// for the same tokens.
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u32>,
     /// `cache_write_tokens` by cache retention (`ttl_30m_tokens` /
     /// `ttl_12h_tokens`). Kept as raw JSON so an unexpected shape costs only
     /// the split, never the usage it rides on.
@@ -705,6 +751,7 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
         )
         .collect();
 
+    let service_tier = served_tier(raw.service_tier.as_ref(), raw.usage.as_ref());
     let usage = raw.usage.map(into_usage).unwrap_or_default();
 
     ChatResponse {
@@ -716,7 +763,7 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
         logprobs,
         more_choices,
         usage,
-        service_tier: service_tier_of(raw.service_tier.as_ref()),
+        service_tier,
     }
 }
 
@@ -871,7 +918,8 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
             .filter(|&n| n > 0)
             .or(u.prompt_cache_hit_tokens)
             .unwrap_or(0),
-        cache_write_tokens: prompt.and_then(|d| d.cache_write_tokens),
+        cache_write_tokens: prompt
+            .and_then(|d| d.cache_write_tokens.or(d.cache_creation_input_tokens)),
         reasoning_tokens: reasoning.unwrap_or(folded),
         // OpenAI doesn't currently expose Anthropic-style cache
         // creation/read counters; leave at 0 (cp-api falls back to
@@ -1189,7 +1237,7 @@ pub fn stream_chunk_into_chat_chunks(
     if raw.choices.is_none() && raw.usage.is_none() {
         return Vec::new();
     }
-    let service_tier = service_tier_of(raw.service_tier.as_ref());
+    let service_tier = served_tier(raw.service_tier.as_ref(), raw.usage.as_ref());
     let mut chunks: Vec<ChatChunk> = raw
         .choices
         .take()
@@ -2786,6 +2834,17 @@ mod tests {
                 .service_tier,
             Some(ServiceTier::OpenAi("flex".into()))
         );
+        // Mistral names the tier inside `usage`.
+        let raw: OpenAiResponse = serde_json::from_value(serde_json::json!({
+            "id": "x", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2,
+                "service_tier": "flex"}
+        }))
+        .unwrap();
+        assert_eq!(
+            response_into_chat_response(raw).service_tier,
+            Some(ServiceTier::OpenAi("flex".into()))
+        );
         let chunk = stream_chunk(serde_json::json!({"id": "x", "choices": []}));
         assert_eq!(
             first_chunk(chunk, &mut ToolCallIndexer::default())
@@ -3043,5 +3102,52 @@ mod tests {
             s.contains(r#""embedding":"ZAAAANSAAAA=""#),
             "base64 must serialize as JSON string; got {s}"
         );
+    }
+
+    #[test]
+    fn qwens_cache_write_count_is_read_once() {
+        let written = |details: serde_json::Value| {
+            let usage: OpenAiUsage = serde_json::from_value(serde_json::json!({
+                "prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10,
+                "prompt_tokens_details": details,
+            }))
+            .unwrap();
+            into_usage(usage).cache_write_tokens
+        };
+        assert_eq!(
+            written(serde_json::json!({"cache_creation_input_tokens": 5})),
+            Some(5)
+        );
+        assert_eq!(
+            written(serde_json::json!({"cache_creation_input_tokens": 5, "cache_write_tokens": 5})),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn mistral_gets_ids_it_takes_and_each_result_still_names_its_call() {
+        let req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "toolu_01ABCdef", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "abcDEF123", "type": "function", "function": {"name": "g", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "toolu_01ABCdef", "content": "a"},
+                {"role": "tool", "tool_call_id": "abcDEF123", "content": "b"},
+            ],
+        }))
+        .unwrap();
+        let mut messages = messages_from(&req, DeveloperRoleMode::Preserve);
+        mistral_tool_call_ids(&mut messages);
+        let sent = serde_json::to_value(&messages).unwrap();
+        let id = sent[0]["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(
+            id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "{id}"
+        );
+        assert_eq!(sent[1]["tool_call_id"], id);
+        assert_eq!(sent[0]["tool_calls"][1]["id"], "abcDEF123");
+        assert_eq!(sent[2]["tool_call_id"], "abcDEF123");
     }
 }
