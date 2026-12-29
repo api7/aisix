@@ -166,8 +166,17 @@ impl AzureOpenAiBridge {
         self
     }
 
-    async fn resolve_auth(&self, ctx: &BridgeContext) -> Result<AzureCredential, BridgeError> {
-        resolve_credential_with(&ctx.provider_key.api_key, &self.token_minter).await
+    /// The credential for this request, and how long it took to get: the
+    /// upstream call gets what is left of the deadline.
+    async fn resolve_auth(
+        &self,
+        ctx: &BridgeContext,
+    ) -> Result<(AzureCredential, Duration), BridgeError> {
+        let started = Instant::now();
+        let credential =
+            resolve_credential_with(&ctx.provider_key.api_key, &self.token_minter, ctx.deadline)
+                .await?;
+        Ok((credential, started.elapsed()))
     }
 }
 
@@ -570,22 +579,31 @@ static SHARED_TOKEN_MINTER: std::sync::LazyLock<TokenMinter> =
 
 /// Resolve an Azure Provider Key secret into the credential to send, minting
 /// (or reusing a cached) Entra ID token for the client-credentials shape.
-pub async fn resolve_credential(secret: &str) -> Result<AzureCredential, BridgeError> {
-    resolve_credential_with(secret, &SHARED_TOKEN_MINTER).await
+/// Waiting for a token past `deadline` is a [`BridgeError::Timeout`].
+pub async fn resolve_credential(
+    secret: &str,
+    deadline: Option<Duration>,
+) -> Result<AzureCredential, BridgeError> {
+    resolve_credential_with(secret, &SHARED_TOKEN_MINTER, deadline).await
 }
 
 async fn resolve_credential_with(
     secret: &str,
     minter: &TokenMinter,
+    deadline: Option<Duration>,
 ) -> Result<AzureCredential, BridgeError> {
-    match AzureSecret::parse(secret)? {
-        AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
-        AzureSecret::Aad(creds) => minter.get_token(&creds).await.map(AzureCredential::Bearer),
-        AzureSecret::DefaultChain { client_id } => minter
-            .get_default_chain_token(client_id.as_deref())
-            .await
-            .map(AzureCredential::Bearer),
-    }
+    let secret = AzureSecret::parse(secret)?;
+    with_deadline(deadline, Instant::now(), async {
+        match secret {
+            AzureSecret::ApiKey(key) => Ok(AzureCredential::ApiKey(key)),
+            AzureSecret::Aad(creds) => minter.get_token(&creds).await.map(AzureCredential::Bearer),
+            AzureSecret::DefaultChain { client_id } => minter
+                .get_default_chain_token(client_id.as_deref())
+                .await
+                .map(AzureCredential::Bearer),
+        }
+    })
+    .await
 }
 
 /// Pull the upstream deployment name off the BridgeContext. Azure
@@ -806,7 +824,7 @@ impl Bridge for AzureOpenAiBridge {
         // Resolve auth BEFORE entering the request future so AAD
         // mint failures surface as a direct Err return rather than
         // a transport timeout. api-key path is a no-op string copy.
-        let auth = self.resolve_auth(ctx).await?;
+        let (auth, token_wait) = self.resolve_auth(ctx).await?;
         // Azure expects the deployment name in the URL path; the JSON
         // body's `model` field is ignored by Azure (or echoed back).
         // We still set it to the deployment name for log-trace clarity
@@ -841,7 +859,7 @@ impl Bridge for AzureOpenAiBridge {
         )
         .await?;
         let deadline = outbound.separate_provider_deadline(ctx.deadline);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         with_deadline(deadline, started, async move {
             let resp = outbound.send().await?;
@@ -926,7 +944,7 @@ impl Bridge for AzureOpenAiBridge {
         let client = self.client_for(ctx);
         let started = Instant::now();
         with_deadline(ctx.deadline, started, async move {
-            let auth = self.resolve_auth(ctx).await?;
+            let (auth, _) = self.resolve_auth(ctx).await?;
             let auth = if encoding.is_some() {
                 (header::AUTHORIZATION, cohere_auth_header(&auth)?)
             } else {
@@ -973,7 +991,7 @@ impl Bridge for AzureOpenAiBridge {
         let deployment = upstream_model(ctx)?;
         let op = AzureOperation::ImageGenerations;
         let url = self.resolve_url(ctx, deployment, op)?;
-        let auth = self.resolve_auth(ctx).await?;
+        let (auth, token_wait) = self.resolve_auth(ctx).await?;
         let mut outbound = body.clone();
         if let Some(obj) = outbound.as_object_mut() {
             if op.sends_body_model(&ctx.provider_key) {
@@ -993,7 +1011,7 @@ impl Bridge for AzureOpenAiBridge {
             .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         let headers = build_request_headers(&auth, &ctx.request_id, false, &ctx.header_ctx())?;
         let client = self.client_for(ctx);
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
         with_deadline(ctx.deadline, started, async move {
             let resp = url
                 .post_on(&client)
@@ -1029,7 +1047,7 @@ impl Bridge for AzureOpenAiBridge {
         let _ = wire::reserved_auth_headers();
 
         // See chat() — resolve auth before the request future.
-        let auth = self.resolve_auth(ctx).await?;
+        let (auth, token_wait) = self.resolve_auth(ctx).await?;
         let (body, has_mid_instruction) = {
             let messages =
                 messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
@@ -1059,7 +1077,7 @@ impl Bridge for AzureOpenAiBridge {
             deployment,
         )
         .await?;
-        let started = Instant::now();
+        let started = Instant::now() - token_wait;
 
         let resp =
             with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;

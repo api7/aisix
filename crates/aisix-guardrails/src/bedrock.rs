@@ -95,6 +95,8 @@ pub struct BedrockGuardrail {
     /// static credentials. Wrapped in `Arc` so swapping snapshots
     /// doesn't drop a client mid-request.
     client: Arc<Client>,
+    /// Why no call can be made with the configured credentials or endpoint.
+    unusable: Option<String>,
 }
 
 /// The HTTP stack this guardrail's SDK client is built on.
@@ -215,7 +217,17 @@ impl BedrockGuardrail {
         fail_open: bool,
         endpoint_url: Option<String>,
     ) -> Self {
-        let auth = aisix_gateway::aws_auth::resolve(&auth_spec(cfg));
+        let spec = auth_spec(cfg);
+        let unusable = match spec.unsendable_credential() {
+            Some(field) => Some(format!(
+                "`{field}` contains characters an HTTP header cannot carry"
+            )),
+            None => endpoint_url
+                .as_deref()
+                .and_then(aisix_gateway::aws_auth::unusable_endpoint)
+                .map(|reason| format!("`bedrock_endpoint_url` {reason}")),
+        };
+        let auth = aisix_gateway::aws_auth::resolve(&spec);
         // The dial budget the operator configured, exactly as the
         // provider bridge applies it. Without a `TimeoutConfig` the SDK's
         // default plugins substitute their own 3.1s and
@@ -266,6 +278,7 @@ impl BedrockGuardrail {
             fail_open,
             output_fail_open: cfg.output_fail_open,
             client: Arc::new(client),
+            unusable,
         }
     }
 
@@ -287,6 +300,12 @@ impl BedrockGuardrail {
         source: GuardrailContentSource,
         texts: &[String],
     ) -> Result<ApplyGuardrailOutput, BedrockFailure> {
+        if let Some(detail) = &self.unusable {
+            return Err(BedrockFailure::ConfigError {
+                detail: detail.clone(),
+                source: None,
+            });
+        }
         let mut req = self
             .client
             .apply_guardrail()

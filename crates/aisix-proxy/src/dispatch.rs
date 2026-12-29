@@ -557,16 +557,20 @@ pub(crate) fn references_azure_key(snapshot: &AisixSnapshot, model: &Model) -> b
 /// The URL and auth header a direct-upstream route sends `operation` to on
 /// an Azure key: the shared Azure builder's URL, and the key's secret as
 /// `api-key` (or a minted Entra ID token as a bearer), never as a bearer
-/// API key. The error is the bridge's, for the caller to count against the
-/// target's cooldown as the bridge paths do.
+/// API key. A minted token is waited for no longer than `deadline`; the last
+/// element is how long that took, for the caller to take off the deadline of
+/// the request itself. The error is the bridge's, for the caller to count
+/// against the target's cooldown as the bridge paths do.
 pub(crate) async fn azure_upstream(
     pk_entry: &ResourceEntry<ProviderKey>,
     deployment: &str,
     operation: aisix_provider_azure_openai::AzureOperation,
+    deadline: Option<std::time::Duration>,
 ) -> Result<
     (
         aisix_gateway::url_cache::EndpointUrl,
         (axum::http::HeaderName, axum::http::HeaderValue),
+        std::time::Duration,
     ),
     BridgeError,
 > {
@@ -576,10 +580,11 @@ pub(crate) async fn azure_upstream(
         deployment,
         operation,
     )?;
+    let started = std::time::Instant::now();
     let credential =
-        aisix_provider_azure_openai::resolve_credential(&pk_entry.value.api_key).await?;
+        aisix_provider_azure_openai::resolve_credential(&pk_entry.value.api_key, deadline).await?;
     let auth = aisix_provider_azure_openai::auth_header(&credential)?;
-    Ok((url, auth))
+    Ok((url, auth, started.elapsed()))
 }
 
 /// The error of a non-2xx answer on a direct-upstream route, parsed by the
@@ -698,12 +703,22 @@ pub(crate) fn resolve_base_url(provider_key: &ProviderKey) -> Result<String, Pro
                  standalone: directly on the resource). Only the openai \
                  vendor has a built-in default base."
             );
-            Err(ProxyError::InvalidRequest(format!(
-                "provider_key {:?} has no api_base configured",
-                provider_key.display_name
-            )))
+            Err(missing_api_base(provider_key))
         }
     }
+}
+
+/// The refusal of a key without the `api_base` its endpoint needs: the
+/// target's own configuration, so a group moves past it.
+pub(crate) fn missing_api_base(provider_key: &ProviderKey) -> ProxyError {
+    let message = format!(
+        "provider_key {:?} has no api_base configured",
+        provider_key.display_name
+    );
+    ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint {
+        diagnostic: message.clone(),
+        message,
+    })
 }
 
 /// The base URL a request on `surface` (or on the key's default route, for
@@ -1682,13 +1697,13 @@ mod tests {
             serde_json::from_str(r#"{"display_name":"x","api_key":"k"}"#).unwrap();
         let err = resolve_base_url(&pk).unwrap_err();
         match err {
-            ProxyError::InvalidRequest(msg) => {
+            ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint { message, .. }) => {
                 assert!(
-                    msg.contains("api_base"),
-                    "error must mention api_base; got: {msg}"
+                    message.contains("api_base"),
+                    "error must mention api_base; got: {message}"
                 );
             }
-            other => panic!("expected InvalidRequest, got {other:?}"),
+            other => panic!("expected InvalidUpstreamEndpoint, got {other:?}"),
         }
     }
 
@@ -1739,7 +1754,7 @@ mod tests {
             ))
             .unwrap();
             assert!(
-                matches!(resolve_base_url(&pk), Err(ProxyError::InvalidRequest(_))),
+                resolve_base_url(&pk).is_err(),
                 "adapter {adapter:?} must not fall back to the OpenAI default base"
             );
         }
@@ -1927,10 +1942,7 @@ mod tests {
             r#"{"display_name":"x","api_key":"k","provider":"deepseek","adapter":"openai"}"#,
         )
         .unwrap();
-        assert!(matches!(
-            resolve_base_url(&pk).unwrap_err(),
-            ProxyError::InvalidRequest(_)
-        ));
+        assert!(resolve_base_url(&pk).is_err());
     }
 
     fn pk_with_base(api_base: &str) -> ProviderKey {
@@ -2270,6 +2282,7 @@ mod tests {
                 _ctx: &BridgeContext,
             ) -> Result<ChatResponse, BridgeError> {
                 Ok(ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: "stub".into(),

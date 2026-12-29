@@ -1800,6 +1800,7 @@ async fn apply_output_guardrails(
     // The parsed result is not kept while a guardrail answers.
     drop(value);
     let resp = aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),

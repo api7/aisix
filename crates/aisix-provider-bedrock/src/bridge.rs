@@ -64,6 +64,7 @@ use std::time::Instant;
 use crate::json_tool::{
     response_into_stream_chunks, unwrap_json_tool_call, JSON_TOOL_DESCRIPTION, JSON_TOOL_NAME,
 };
+use crate::response_fields::ResponseFields;
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, auto_prompt_caching_ttl, build_request,
     claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response_from,
@@ -509,13 +510,17 @@ impl BedrockSecret {
                 None
             }
         };
-        Ok(Self {
-            auth: AwsAuthSpec {
-                mode,
-                assume_role,
-                region: raw.region,
-            },
-        })
+        let auth = AwsAuthSpec {
+            mode,
+            assume_role,
+            region: raw.region,
+        };
+        if let Some(field) = auth.unsendable_credential() {
+            return Err(secret_error(&format!(
+                "has a `{field}` with characters an HTTP header cannot carry"
+            )));
+        }
+        Ok(Self { auth })
     }
 
     pub(crate) fn region(&self) -> &str {
@@ -567,6 +572,15 @@ impl BedrockSecret {
                 "bedrock provider_key.api_key.region is empty — \
                  AWS Bedrock dispatch is region-keyed and requires e.g. \"us-west-2\""
                     .into(),
+            ));
+        }
+        if !self
+            .region()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(BridgeError::InvalidUpstreamConfig(
+                "bedrock provider_key.api_key.region is not an AWS region name".into(),
             ));
         }
         let provider = match aisix_gateway::aws_auth::resolve(&self.auth) {
@@ -1469,32 +1483,50 @@ impl Bridge for BedrockBridge {
             usage_reported = !req.input.is_empty();
             for (i, text) in req.input.iter().enumerate() {
                 let mut body = serde_json::json!({"inputText": text});
-                // Text V2 takes `dimensions`, Multimodal G1 takes
-                // `embeddingConfig.outputEmbeddingLength`, and Text G1 has
-                // no vector length (and rejects unknown keys).
-                if let Some(dims) = req.dimensions {
-                    if base_id.starts_with("amazon.titan-embed-image") {
+                // Multimodal G1 takes `embeddingConfig.outputEmbeddingLength`;
+                // Text V2 takes `dimensions`, `normalize` and
+                // `embeddingTypes`; Text G1 has none of them and rejects
+                // unknown keys.
+                if base_id.starts_with("amazon.titan-embed-image") {
+                    if let Some(dims) = req.dimensions {
                         body["embeddingConfig"] =
                             serde_json::json!({"outputEmbeddingLength": dims});
-                    } else if base_id.contains("v2") {
+                    }
+                } else if base_id.contains("v2") {
+                    if let Some(dims) = req.dimensions {
                         body["dimensions"] = dims.into();
                     }
+                    if let Some(normalize) = req.extra.get("normalize") {
+                        body["normalize"] = normalize.clone();
+                    }
+                    let types = req.embedding_types.as_ref();
+                    if let Some(types) = types.or_else(|| req.extra.get("embeddingTypes")) {
+                        body["embeddingTypes"] = types.clone();
+                    }
                 }
-                let body_bytes = embed_body(&body, ctx)?;
-                let resp = client
-                    .invoke_model()
-                    .model_id(upstream_id)
-                    .content_type("application/json")
-                    .accept("application/json")
-                    .body(Blob::new(body_bytes))
-                    .send()
-                    .await
-                    .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
-                let parsed: TitanEmbedResponse = serde_json::from_slice(resp.body().as_ref())
-                    .map_err(|e| {
+                let embedded = async {
+                    let resp = client
+                        .invoke_model()
+                        .model_id(upstream_id)
+                        .content_type("application/json")
+                        .accept("application/json")
+                        .body(Blob::new(embed_body(&body, ctx)?))
+                        .send()
+                        .await
+                        .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
+                    let parsed: TitanEmbedResponse = serde_json::from_slice(resp.body().as_ref())
+                        .map_err(|e| {
                         BridgeError::upstream_json_decode("Bedrock Titan embedding response", &e)
                     })?;
-                if let Some(token_count) = parsed.input_text_token_count {
+                    parsed.into_parts()
+                };
+                let (embedding, token_count) = embedded.await.inspect_err(|_| {
+                    // The texts before this one were embedded and charged.
+                    aisix_gateway::response_tap::note_billed_prompt_tokens(
+                        prompt_tokens.min(u64::from(u32::MAX)) as u32,
+                    );
+                })?;
+                if let Some(token_count) = token_count {
                     prompt_tokens += token_count;
                 } else {
                     usage_reported = false;
@@ -1502,7 +1534,7 @@ impl Bridge for BedrockBridge {
                 data.push(EmbeddingObject {
                     index: i as u32,
                     object: "embedding".to_string(),
-                    embedding: EmbeddingVector::Float(parsed.embedding),
+                    embedding: EmbeddingVector::Float(embedding),
                 });
             }
         } else if base_id.starts_with("cohere.embed") {
@@ -1621,13 +1653,33 @@ impl Bridge for BedrockBridge {
     }
 }
 
-/// Titan embed response per the Amazon Titan Embeddings docs
-/// (`embedding` + `inputTextTokenCount`).
+/// Titan embed response per the Amazon Titan Embeddings docs: the vector
+/// and `inputTextTokenCount`. Text V2 names the vector `embedding` unless
+/// only `binary` was requested, when it is in `embeddingsByType` alone.
 #[derive(Debug, Deserialize)]
 struct TitanEmbedResponse {
-    embedding: Vec<f32>,
+    embedding: Option<Vec<f32>>,
+    #[serde(rename = "embeddingsByType", default)]
+    by_type: std::collections::BTreeMap<String, Vec<f32>>,
     #[serde(rename = "inputTextTokenCount")]
     input_text_token_count: Option<u64>,
+}
+
+impl TitanEmbedResponse {
+    /// The vector of the response, `float` when both types came back, and
+    /// its token count.
+    fn into_parts(mut self) -> Result<(Vec<f32>, Option<u64>), BridgeError> {
+        let vector = self
+            .embedding
+            .or_else(|| self.by_type.remove("float"))
+            .or_else(|| self.by_type.into_values().next())
+            .ok_or_else(|| {
+                BridgeError::UpstreamDecode(
+                    "Bedrock Titan embedding response carries no embedding".into(),
+                )
+            })?;
+        Ok((vector, self.input_text_token_count))
+    }
 }
 
 /// Cohere-on-Bedrock embed response: `embeddings` is one vector per text
@@ -1697,9 +1749,12 @@ fn shape_invoke_body(
         obj.remove(key);
     }
     if let Some(serde_json::Value::Object(fields)) = req.extra.get("additionalModelRequestFields") {
-        for (k, v) in fields {
-            obj.insert(k.clone(), v.clone());
-        }
+        let mut fields = fields.clone();
+        aisix_gateway::conversation_fields::drop_conversation_fields(
+            &mut fields,
+            aisix_gateway::conversation_fields::Wire::Anthropic,
+        );
+        obj.extend(fields);
     }
     aisix_provider_anthropic::platform::retain_bedrock_thinking_display(obj);
     fold_betas(obj, header_betas);
@@ -1835,6 +1890,16 @@ impl BedrockBridge {
         if chat.id.is_empty() {
             chat.id = request_id;
         }
+        if native.traces_guardrail() {
+            const TRACE: &str = "amazon-bedrock-trace";
+            let body = serde_json::from_slice::<serde_json::Value>(resp.body().as_ref());
+            if let Some(trace) = body
+                .ok()
+                .and_then(|mut b| b.get_mut(TRACE).map(|t| t.take()))
+            {
+                chat.provider_fields.insert(TRACE.to_string(), trace);
+            }
+        }
         Ok(chat)
     }
 
@@ -1862,6 +1927,25 @@ impl BedrockBridge {
             base,
             extra_headers: filtered_extra_headers(&ctx.header_ctx(), false),
         })
+    }
+
+    /// The provider key's `api_base`, where an empty one is none: that is
+    /// how an override is cleared.
+    fn api_base<'a>(&'a self, ctx: &'a BridgeContext) -> Result<Option<&'a str>, BridgeError> {
+        let configured = ctx.provider_key.api_base.as_deref();
+        #[cfg(test)]
+        let configured = self.endpoint_url_override.as_deref().or(configured);
+        let Some(base) = configured.filter(|b| !b.trim().is_empty()) else {
+            return Ok(None);
+        };
+        match aisix_gateway::aws_auth::unusable_endpoint(base) {
+            Some(reason) => Err(BridgeError::invalid_upstream_endpoint(
+                &format!("bedrock api_base {reason}"),
+                base,
+                None,
+            )),
+            None => Ok(Some(base)),
+        }
     }
 
     /// Resolve credentials + build an SDK client. Pulled out of
@@ -1897,18 +1981,7 @@ impl BedrockBridge {
         // credential rotation lands as soon as the PK snapshot
         // refreshes, no client cache invalidation needed.
         let creds = BedrockSecret::parse(&ctx.provider_key.api_key)?;
-        let endpoint_url = {
-            #[cfg(test)]
-            {
-                self.endpoint_url_override
-                    .as_deref()
-                    .or(ctx.provider_key.api_base.as_deref())
-            }
-            #[cfg(not(test))]
-            {
-                ctx.provider_key.api_base.as_deref()
-            }
-        };
+        let endpoint_url = self.api_base(ctx)?;
         // Converse paths carry no JSON body, but default_headers still apply
         // (header-level, publisher-agnostic) via the signing interceptor.
         let auth = creds.request_auth(ctx.deadline).await?;
@@ -1961,6 +2034,7 @@ impl BedrockBridge {
         let started = Instant::now();
         let deadline = ctx.deadline;
         let interceptor = StableJsonBodyInterceptor::new(parts.sampling, ctx);
+        let fields = ResponseFields::requested(&native);
         let mut call = client.converse().model_id(upstream_id);
         for sb in parts.systems {
             call = call.system(sb);
@@ -2003,9 +2077,11 @@ impl BedrockBridge {
 
         // The owned request is not needed past its wire bytes.
         drop(req);
+        let mut call = call.customize().interceptor(interceptor);
+        if let Some(fields) = &fields {
+            call = call.interceptor(fields.clone());
+        }
         let resp = call
-            .customize()
-            .interceptor(interceptor)
             .send()
             .await
             .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
@@ -2015,6 +2091,9 @@ impl BedrockBridge {
         let mut chat =
             converse_output_into_chat_response(resp, upstream_id, reasoning_origin(publisher, ctx));
         chat.id = request_id;
+        if let Some(fields) = fields {
+            chat.provider_fields = fields.take();
+        }
         if matches!(structured, Some(StructuredOutput::Tool { .. })) {
             unwrap_json_tool_call(&mut chat);
         }
@@ -2059,6 +2138,7 @@ impl BedrockBridge {
         let started = Instant::now();
         let deadline = ctx.deadline;
         let interceptor = StableJsonBodyInterceptor::new(parts.sampling, ctx);
+        let fields = ResponseFields::requested(&native);
         let mut call = client.converse_stream().model_id(upstream_id);
         for sb in parts.systems {
             call = call.system(sb);
@@ -2101,9 +2181,11 @@ impl BedrockBridge {
 
         // The owned request is not needed past its wire bytes.
         drop(req);
+        let mut call = call.customize().interceptor(interceptor);
+        if let Some(fields) = &fields {
+            call = call.interceptor(fields.clone());
+        }
         let mut resp = call
-            .customize()
-            .interceptor(interceptor)
             .send()
             .await
             .map_err(|e| crate::errors::sdk_error(e, started, deadline))?;
@@ -2120,12 +2202,29 @@ impl BedrockBridge {
                 origin: Some(origin),
                 ..ConverseStreamState::default()
             };
+            // The trace arrives in the `metadata` event, after the finish
+            // reason: a request that asked for fields gets its finish chunk
+            // once that event, or the end of the stream, is in.
+            let mut finish: Option<ChatChunk> = None;
+            let release = |finish: &mut Option<ChatChunk>| {
+                let mut chunk = finish.take()?;
+                chunk.provider_fields = fields.as_ref().map(ResponseFields::take).unwrap_or_default();
+                Some(chunk)
+            };
             loop {
-                match resp.stream.recv().await {
+                let event = resp.stream.recv().await;
+                if let Some(chunk) = release(&mut finish) {
+                    yield chunk;
+                }
+                match event {
                     Ok(Some(event)) => {
                         for mut chunk in emit_converse_chunk(event, &upstream_id_owned, &mut state) {
                             chunk.id = request_id.clone();
-                            yield chunk;
+                            if fields.is_some() && chunk.finish_reason.is_some() {
+                                finish = Some(chunk);
+                            } else {
+                                yield chunk;
+                            }
                         }
                     }
                     Ok(None) => break,
@@ -2316,12 +2415,12 @@ fn build_converse_inputs(
     // Where in `messages` a tool output sent as a user turn landed.
     let mut tool_outputs: Vec<usize> = Vec::new();
 
-    // Converse has no slot for replayed reasoning, so skip reasoning-only
-    // turns before grouping adjacent tool results.
+    // Converse rejects a turn with nothing in it, so skip those before
+    // grouping adjacent tool results.
     let conversation = conversation
         .iter()
         .enumerate()
-        .filter(|(_, msg)| !msg.is_reasoning_only());
+        .filter(|(_, msg)| !msg.is_silent_turn());
     for (index, msg) in instructions::tool_results_first(conversation) {
         let index = prefix.len() + index;
         if !matches!(msg.role, Role::Tool | Role::Function) && !pending_tool_results.is_empty() {
@@ -2389,6 +2488,14 @@ fn build_converse_inputs(
         pending_tool_results.append(&mut pending_tool_images);
         messages.push(build_message(ConversationRole::User, pending_tool_results)?);
     }
+    if cache == CachePoints::Nova {
+        for message in &mut messages {
+            let kept = without_rejected_nova_points(message.content());
+            if kept.len() < message.content().len() {
+                *message = build_message(message.role().clone(), kept)?;
+            }
+        }
+    }
     if guarded {
         guard_trailing_user_text(&mut messages, &tool_outputs)?;
     }
@@ -2418,7 +2525,8 @@ fn converse_instruction_parts(
 /// Which Converse prompt-cache checkpoints a publisher's models take
 /// (<https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html>):
 /// Claude takes them in `system`, `messages` and `tools`, with a `ttl`;
-/// Amazon Nova in `system` and `messages`, without one. Every other
+/// Amazon Nova in `system` and `messages`, without one, and only where
+/// [`without_rejected_nova_points`] leaves them. Every other
 /// publisher gets none, so a caller's `cache_control` marker is not
 /// forwarded to it — OpenAI models on Bedrock, for one, have no explicit
 /// caching on Converse.
@@ -2471,6 +2579,31 @@ impl CachePoints {
             None
         }
     }
+}
+
+/// `blocks` without the checkpoints Amazon Nova rejects. It takes one only
+/// after text or a plain-text or spreadsheet document; after an image, a
+/// PDF or Word document, a `toolUse` or a `toolResult` it refuses the whole
+/// request.
+fn without_rejected_nova_points(blocks: &[ContentBlock]) -> Vec<ContentBlock> {
+    let mut kept: Vec<ContentBlock> = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let accepted = match kept.last() {
+            Some(ContentBlock::Text(t)) => !t.trim().is_empty(),
+            Some(ContentBlock::Document(d)) => matches!(
+                d.format(),
+                DocumentFormat::Txt
+                    | DocumentFormat::Csv
+                    | DocumentFormat::Xlsx
+                    | DocumentFormat::Md
+            ),
+            _ => false,
+        };
+        if accepted || !matches!(block, ContentBlock::CachePoint(_)) {
+            kept.push(block.clone());
+        }
+    }
+    kept
 }
 
 /// A message-level `cache_control` marker as a checkpoint after the turn's
@@ -2609,6 +2742,7 @@ fn user_content_blocks(
         },
     )
     .map_err(BridgeError::InvalidRequest)?;
+    drop_blank_text(&mut blocks);
     let has_document = blocks
         .iter()
         .any(|b| matches!(b, ContentBlock::Document(_)));
@@ -2617,6 +2751,24 @@ fn user_content_blocks(
         blocks.push(ContentBlock::Text(".".to_string()));
     }
     Ok(blocks)
+}
+
+/// Drop the blank text of a message that also holds something else, with
+/// the checkpoint that marked it: Converse rejects a blank text block. A
+/// message that is blank text alone keeps it, for the upstream to answer.
+fn drop_blank_text(blocks: &mut Vec<ContentBlock>) {
+    fn blank(block: &ContentBlock) -> bool {
+        matches!(block, ContentBlock::Text(t) if t.trim().is_empty())
+    }
+    let says_something = |b: &ContentBlock| !blank(b) && !matches!(b, ContentBlock::CachePoint(_));
+    if !blocks.iter().any(blank) || !blocks.iter().any(says_something) {
+        return;
+    }
+    let mut dropped = false;
+    blocks.retain(|block| {
+        dropped = blank(block) || (dropped && matches!(block, ContentBlock::CachePoint(_)));
+        !dropped
+    });
 }
 
 /// Line-wrapped or unpadded base64 is common in callers' payloads; the
@@ -2829,7 +2981,7 @@ fn tool_result_block(
 }
 
 /// Merge adjacent Converse messages of the same role, keeping their blocks
-/// in order.
+/// in order. A blank turn merged with another adds nothing to it.
 fn merge_consecutive_roles(
     messages: Vec<BedrockMessage>,
 ) -> Result<Vec<BedrockMessage>, BridgeError> {
@@ -2839,6 +2991,7 @@ fn merge_consecutive_roles(
             Some(last) if last.role() == message.role() => {
                 let mut content = last.content().to_vec();
                 content.extend(message.content().iter().cloned());
+                drop_blank_text(&mut content);
                 *last = build_message(last.role().clone(), content)?;
             }
             _ => out.push(message),
@@ -2877,8 +3030,8 @@ fn guard_trailing_user_text(
         let mut content = Vec::with_capacity(message.content().len());
         for block in message.content() {
             match block {
-                ContentBlock::Text(t) => content.push(ContentBlock::GuardContent(
-                    GuardrailConverseContentBlock::Text(
+                ContentBlock::Text(t) if !t.trim().is_empty() => content.push(
+                    ContentBlock::GuardContent(GuardrailConverseContentBlock::Text(
                         GuardrailConverseTextBlock::builder()
                             .text(t.clone())
                             .build()
@@ -2887,8 +3040,8 @@ fn guard_trailing_user_text(
                                     "bedrock converse: build guardContent: {e}"
                                 ))
                             })?,
-                    ),
-                )),
+                    )),
+                ),
                 other => content.push(other.clone()),
             }
         }
@@ -2912,11 +3065,9 @@ fn build_message(
 }
 
 /// Translate an assistant [`ChatMessage`] into Converse content blocks:
-/// the assistant text (when non-empty) followed by a `toolUse` block per
-/// OpenAI `tool_calls` entry (#560, multi-turn history).
-///
-/// When the assistant carried no tool calls this returns a single text
-/// block — byte-identical to the pre-#560 behaviour.
+/// the assistant text (when it has any, see [`ChatMessage::answer_text`])
+/// followed by a `toolUse` block per OpenAI `tool_calls` entry (#560,
+/// multi-turn history).
 fn assistant_content_blocks(
     msg: &ChatMessage,
     cache: CachePoints,
@@ -2938,30 +3089,22 @@ fn assistant_content_blocks(
         .filter_map(ReasoningItem::signed_block)
         .map(converse_reasoning_block)
         .collect::<Result<_, _>>()?;
-    match marked_text_parts(msg, cache) {
-        Some(parts) => {
-            for part in parts {
-                if let Some(text) = part_text(part) {
-                    blocks.push(ContentBlock::Text(text.to_string()));
-                }
-                if let Some(point) = cache.point(part.get("cache_control")) {
-                    if matches!(blocks.last(), Some(ContentBlock::Text(_))) {
-                        blocks.push(ContentBlock::CachePoint(point));
-                    }
-                }
+    let before_text = blocks.len();
+    for part in marked_text_parts(msg, cache).into_iter().flatten() {
+        if let Some(text) = part_text(part) {
+            blocks.push(ContentBlock::Text(text.to_string()));
+        }
+        if let Some(point) = cache.point(part.get("cache_control")) {
+            if matches!(blocks.last(), Some(ContentBlock::Text(_))) {
+                blocks.push(ContentBlock::CachePoint(point));
             }
         }
-        // No tool calls: preserve the original single-text-block shape.
-        None if tool_calls.is_none() => {
-            blocks.push(ContentBlock::Text(msg.content_str().to_string()));
-            return Ok(blocks);
-        }
-        None => {
-            let text = msg.content_str();
-            if !text.is_empty() {
-                blocks.push(ContentBlock::Text(text.to_string()));
-            }
-        }
+    }
+    if blocks.len() == before_text {
+        blocks.extend(
+            msg.answer_text()
+                .map(|text| ContentBlock::Text(text.into_owned())),
+        );
     }
     let Some(tool_calls) = tool_calls else {
         return Ok(blocks);
@@ -3076,6 +3219,7 @@ fn converse_output_into_chat_response(
         })
         .unwrap_or_default();
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
@@ -3251,6 +3395,7 @@ impl ConverseStreamState {
         block: ReasoningBlock,
     ) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: String::new(),
@@ -3293,6 +3438,7 @@ fn emit_converse_chunk(
             if !state.emitted_role {
                 state.emitted_role = true;
                 out.push(ChatChunk {
+                    provider_fields: Default::default(),
                     choice_index: 0,
                     logprobs: None,
                     id: String::new(),
@@ -3330,6 +3476,7 @@ fn emit_converse_chunk(
             match d.delta {
                 Some(ContentBlockDelta::Text(text)) => {
                     out.push(ChatChunk {
+                        provider_fields: Default::default(),
                         choice_index: 0,
                         logprobs: None,
                         id: String::new(),
@@ -3372,6 +3519,7 @@ fn emit_converse_chunk(
                         },
                     );
                     out.push(ChatChunk {
+                        provider_fields: Default::default(),
                         choice_index: 0,
                         logprobs: None,
                         id: String::new(),
@@ -3415,6 +3563,7 @@ fn emit_converse_chunk(
         }
         ConverseStreamOutput::MessageStop(m) => {
             out.push(ChatChunk {
+                provider_fields: Default::default(),
                 choice_index: 0,
                 logprobs: None,
                 id: String::new(),
@@ -3432,6 +3581,7 @@ fn emit_converse_chunk(
             let service_tier = converse_service_tier(m.service_tier());
             if let Some(u) = m.usage {
                 out.push(ChatChunk {
+                    provider_fields: Default::default(),
                     choice_index: 0,
                     logprobs: None,
                     id: String::new(),
@@ -3503,6 +3653,7 @@ fn tool_call_chunk(
     }
     call.insert("function".to_string(), serde_json::Value::Object(function));
     ChatChunk {
+        provider_fields: Default::default(),
         choice_index: 0,
         logprobs: None,
         id: String::new(),
@@ -6816,6 +6967,55 @@ mod tests {
         ));
     }
 
+    /// Converse rejects a blank text block: blank text beside something
+    /// else is dropped, an empty assistant turn is skipped, and a turn that
+    /// only refused is sent as the refusal.
+    #[test]
+    fn build_converse_inputs_sends_no_blank_text() {
+        let req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": " "},
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": "q2"},
+                {"role": "assistant", "content": null, "refusal": "I can't."},
+                {"role": "user", "content": "q3"},
+                {"role": "assistant", "content": "\n\n", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}
+            ]
+        }))
+        .unwrap();
+        let (_systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
+        let texts: Vec<Vec<&str>> = messages
+            .iter()
+            .map(|m| {
+                m.content()
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Text(t) => t.as_str(),
+                        ContentBlock::ToolUse(_) => "<tool use>",
+                        ContentBlock::ToolResult(_) => "<tool result>",
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                vec!["q1", "q2"],
+                vec!["I can't."],
+                vec!["q3"],
+                vec!["<tool use>"],
+                vec!["<tool result>"],
+            ]
+        );
+    }
+
     /// The same skip for a turn whose only payload is reasoning content
     /// parts (Mistral `thinking`, Databricks `reasoning`).
     #[test]
@@ -8143,7 +8343,7 @@ mod tests {
             assert_eq!(
                 results.as_array().unwrap()[2..],
                 serde_json::json!([
-                    {"text": "firstsecond"},
+                    {"text": "first\nsecond"},
                     {"cachePoint": {"type": "default", "ttl": "5m"}},
                     {"text": "third"},
                 ])
@@ -8189,7 +8389,7 @@ mod tests {
             assert!(!body.to_string().contains("cachePoint"), "{model}: {body}");
             assert_eq!(
                 body["system"],
-                serde_json::json!([{"text": "stable rulesbig contextvolatile"}]),
+                serde_json::json!([{"text": "stable rules\nbig context\nvolatile"}]),
                 "{model}"
             );
         }
@@ -8331,6 +8531,54 @@ mod tests {
             body["messages"][0]["content"][0]["cache_control"], marker,
             "{body}"
         );
+    }
+
+    /// A provider key the gateway cannot address a request with is refused
+    /// as configuration, before the request is built from it.
+    #[tokio::test]
+    async fn an_unusable_provider_key_is_refused_as_configuration() {
+        let secret = |field: &str, value: &str| {
+            let mut secret: serde_json::Value = serde_json::from_str(valid_secret_json()).unwrap();
+            if field == "api_key" {
+                secret = serde_json::json!({"auth_type": "api_key", "region": "us-east-1"});
+            }
+            secret[field] = value.into();
+            secret.to_string()
+        };
+        let https = "https://bedrock.example.invalid";
+        let cases = [
+            ("not a url", valid_secret_json().into(), 400),
+            (
+                "ftp://bedrock.example.invalid",
+                valid_secret_json().into(),
+                400,
+            ),
+            (
+                "bedrock.example.invalid:8443",
+                valid_secret_json().into(),
+                400,
+            ),
+            (https, secret("access_key_id", "AKIA\nEXAMPLE"), 401),
+            (https, secret("session_token", "token\u{7f}"), 401),
+            (https, secret("api_key", "key\r\n"), 401),
+            (https, secret("region", "us-east-1 "), 400),
+        ];
+        for (api_base, secret, status) in cases {
+            for model in [
+                "anthropic.claude-3-5-haiku-20241022-v1:0",
+                "amazon.nova-lite-v1:0",
+                "us.openai.gpt-6-luna",
+            ] {
+                let mut key = (*sample_pk_with_secret(&secret)).clone();
+                key.api_base = Some(api_base.into());
+                let ctx = BridgeContext::new("r", sample_model_with(model), key.into());
+                let req = ChatFormat::new("m", vec![ChatMessage::user("the prompt text")]);
+                let bridge = BedrockBridge::new();
+                let err = bridge.chat(&req, &ctx).await.unwrap_err();
+                assert_eq!(err.http_status(), status, "{api_base} {secret}: {err:?}");
+                assert!(!err.to_string().contains("the prompt text"), "{err}");
+            }
+        }
     }
 
     #[test]

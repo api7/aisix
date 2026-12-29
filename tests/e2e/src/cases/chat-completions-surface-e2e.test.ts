@@ -193,8 +193,10 @@ describe("the Provider Key Chat Completions surface", () => {
   test("translates OpenAI Chat into native generation using the configured upstream model", async (ctx) => {
     if (!app) return ctx.skip();
     const offset = seen.length;
+    const safetySettings = [{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" }];
+    // `labels` is Vertex AI's alone.
     const response = await post(CHAT, { model: "gemini-only", max_completion_tokens: 25, temperature: 0.4,
-      messages: [{ role: "system", content: "Be brief." }, ASK] });
+      messages: [{ role: "system", content: "Be brief." }, ASK], safetySettings, labels: { team: "a" } });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
       id: "gemini-1", object: "chat.completion", model: "gemini-only", usage: OPENAI_USAGE,
@@ -203,7 +205,7 @@ describe("the Provider Key Chat Completions surface", () => {
     expect(seen.slice(offset)).toEqual([{
       url: GEMINI + ":generateContent", auth: undefined, geminiKey: UPSTREAM_KEY,
       body: { contents: userParts, systemInstruction: { role: "user", parts: [{ text: "Be brief." }] },
-        generationConfig: { maxOutputTokens: 25, temperature: 0.4 } },
+        generationConfig: { maxOutputTokens: 25, temperature: 0.4 }, safetySettings },
     }]);
   });
 

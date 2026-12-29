@@ -1668,6 +1668,7 @@ mod tests {
             json!([{"id": "t", "type": "function", "function": {"name": "w", "arguments": "{}"}}]),
         );
         let resp = legacy.reply(ChatResponse {
+            provider_fields: Default::default(),
             id: "r".into(),
             model: "m".into(),
             message,

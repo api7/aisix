@@ -43,6 +43,9 @@ pub struct ChatCompletion {
     /// OpenAI-shape upstream and omitted when it sent none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// See [`aisix_gateway::ChatResponse::provider_fields`].
+    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -275,6 +278,9 @@ pub struct ChatCompletionChunk {
     /// See [`ChatCompletion::service_tier`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// See [`aisix_gateway::ChatResponse::provider_fields`].
+    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -374,6 +380,7 @@ pub fn render_response(
         .collect(),
         usage: Usage::from_stats(&resp.usage),
         service_tier: openai_service_tier(resp.service_tier.as_ref()),
+        provider_fields: resp.provider_fields,
     }
 }
 
@@ -432,6 +439,7 @@ pub fn render_chunk(
         choices,
         usage: chunk.usage.as_ref().map(Usage::from_stats),
         service_tier: openai_service_tier(chunk.service_tier.as_ref()),
+        provider_fields: chunk.provider_fields,
     }
 }
 
@@ -523,6 +531,7 @@ mod tests {
     #[test]
     fn render_response_matches_openai_shape() {
         let r = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-1".into(),
@@ -556,6 +565,7 @@ mod tests {
     fn service_tier_passes_through_only_from_an_openai_shape_upstream() {
         use aisix_gateway::ServiceTier;
         let resp = |tier| ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "c".into(),
@@ -577,6 +587,7 @@ mod tests {
             .is_none());
 
         let chunk = |tier| ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -622,6 +633,7 @@ mod tests {
             extra,
         };
         let r = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-1".into(),
@@ -665,6 +677,7 @@ mod tests {
             ..UsageStats::default()
         };
         let r = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-1".into(),
@@ -703,6 +716,7 @@ mod tests {
             ..UsageStats::default()
         };
         let r = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-ds".into(),
@@ -737,6 +751,7 @@ mod tests {
             ..UsageStats::default()
         };
         let chunk = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -768,6 +783,7 @@ mod tests {
     #[test]
     fn render_response_uses_client_facing_model_not_upstream_raw() {
         let r = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl-1".into(),
@@ -790,6 +806,7 @@ mod tests {
     #[test]
     fn render_chunk_omits_finish_reason_when_absent() {
         let chunk = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -822,6 +839,7 @@ mod tests {
     #[test]
     fn render_chunk_uses_client_facing_model_not_upstream_raw() {
         let chunk = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "c".into(),
@@ -848,6 +866,7 @@ mod tests {
     #[test]
     fn finish_reason_other_serialises_verbatim() {
         let r = ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "cmpl".into(),
