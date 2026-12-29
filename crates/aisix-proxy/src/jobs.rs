@@ -1736,6 +1736,8 @@ pub(crate) async fn create_batch(
             )?;
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
+        // Several times the size of the body, and nothing below reads it.
+        drop(req_json);
 
         scan_input_blob(
             &state,
@@ -2107,6 +2109,8 @@ pub(crate) async fn create_ft_job(
             )?;
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
+        // Several times the size of the body, and nothing below reads it.
+        drop(req_json);
 
         scan_input_blob(
             &state,
