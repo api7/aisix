@@ -1285,7 +1285,10 @@ struct SpeechSseDecoder {
     buf: Vec<u8>,
     skipping_oversized: bool,
     line_start: bool,
-    trailing_cr: Option<bool>,
+    // The previous chunk ended in CR within a frame: a following LF belongs to that line ending.
+    trailing_cr: bool,
+    // A completed frame ended in CR at a chunk boundary; discard an optional following LF.
+    frame_ended_in_cr: bool,
 }
 
 impl SpeechSseDecoder {
@@ -1295,17 +1298,15 @@ impl SpeechSseDecoder {
             buf: Vec::new(),
             skipping_oversized: false,
             line_start: true,
-            trailing_cr: None,
+            trailing_cr: false,
+            frame_ended_in_cr: false,
         }
     }
 
     fn next_frame_end(&mut self, bytes: &[u8]) -> Option<usize> {
         let mut from = 0;
-        if let Some(blank) = self.trailing_cr.take() {
+        if std::mem::take(&mut self.trailing_cr) {
             from = usize::from(bytes.first() == Some(&b'\n'));
-            if blank {
-                return Some(from);
-            }
         }
         while let Some(at) = bytes[from..].iter().position(|&b| b == b'\r' || b == b'\n') {
             let blank = self.line_start && at == 0;
@@ -1313,7 +1314,13 @@ impl SpeechSseDecoder {
             from += at + 1;
             if bytes[from - 1] == b'\r' {
                 if from == bytes.len() {
-                    self.trailing_cr = Some(blank);
+                    // A CR already ends the line. Complete a blank-line frame
+                    // now so its usage is recorded before the bytes are relayed.
+                    if blank {
+                        self.frame_ended_in_cr = true;
+                        return Some(from);
+                    }
+                    self.trailing_cr = true;
                     return None;
                 }
                 from += usize::from(bytes[from] == b'\n');
@@ -1331,12 +1338,15 @@ impl SpeechSseDecoder {
     fn feed(&mut self, mut bytes: &[u8]) -> Vec<aisix_gateway::SseEvent> {
         let mut events = Vec::new();
         while !bytes.is_empty() {
+            if std::mem::take(&mut self.frame_ended_in_cr) && bytes[0] == b'\n' {
+                bytes = &bytes[1..];
+                continue;
+            }
             match self.next_frame_end(bytes) {
                 Some(end) => {
                     let part = &bytes[..end];
                     bytes = &bytes[end..];
                     self.line_start = true;
-                    self.trailing_cr = None;
                     if self.skipping_oversized {
                         self.skipping_oversized = false;
                         continue;
@@ -5561,6 +5571,107 @@ event: speech.audio.done\ndata: {{\"type\":\"speech.audio.done\",\"usage\":{{\"i
         assert_eq!(usage.completion_tokens, 38);
         assert_eq!(usage.upstream_total_tokens, 41);
         assert_eq!(usage.modality.completion_audio_tokens, Some(38));
+    }
+
+    #[tokio::test]
+    async fn speech_sse_records_terminal_usage_when_relay_drops_after_cr_or_crlf() {
+        use futures::StreamExt as _;
+
+        let event = "event: speech.audio.done\rdata: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}";
+        let data = "data: {\"type\":\"speech.audio.done\",\"usage\":{\"input_tokens\":3,\"output_tokens\":38,\"total_tokens\":41}}";
+        let cases: Vec<Vec<String>> = vec![
+            vec![format!("{event}\r\r")],
+            vec![format!("{data}\r\n\r\n")],
+            vec![format!("{data}\r"), "\n".into(), "\r".into(), "\n".into()],
+            vec![format!("{data}\n"), "\r".into(), "\n".into()],
+        ];
+        for chunks in cases {
+            let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = recorded.clone();
+            let upstream = futures::stream::iter(
+                chunks
+                    .clone()
+                    .into_iter()
+                    .map(|chunk| Ok(super::Bytes::from(chunk))),
+            )
+            // Keep the upstream open: dropping the client must not depend on
+            // end-of-stream finalization to record usage.
+            .chain(futures::stream::pending());
+            let mut relay = Box::pin(super::relay_bytes_inner(
+                upstream,
+                Default::default(),
+                None,
+                false,
+                true,
+                move |observed| sink.lock().unwrap().push(observed),
+            ));
+            for chunk in &chunks {
+                let received = relay.next().await.expect("relayed chunk").unwrap();
+                assert_eq!(received.as_ref(), chunk.as_bytes());
+            }
+            assert!(recorded.lock().unwrap().is_empty());
+            drop(relay);
+            let recorded = recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert!(!recorded[0].reached_end);
+            let usage = recorded[0]
+                .usage
+                .as_ref()
+                .expect("terminal usage must be recorded before dropping the relay");
+            assert_eq!(usage.prompt_tokens, 3);
+            assert_eq!(usage.completion_tokens, 38);
+            assert_eq!(usage.upstream_total_tokens, 41);
+        }
+    }
+
+    #[test]
+    fn speech_sse_decoder_consumes_split_crlf_without_extra_frames() {
+        use aisix_gateway::SseEvent;
+
+        for first in ["\n", "\r", "\r\n"] {
+            for second in ["\n", "\r", "\r\n"] {
+                if first == "\r" && second == "\n" {
+                    // Together these form a single CRLF, not a blank line.
+                    continue;
+                }
+                let stream = format!("data: one{first}{second}data: two{first}{second}");
+                let terminator_end = "data: one".len() + first.len() + second.len();
+                for split in 0..=stream.len() {
+                    let mut decoder = super::SpeechSseDecoder::new(1024);
+                    let mut events = decoder.feed(&stream.as_bytes()[..split]);
+                    if split >= terminator_end {
+                        assert_eq!(
+                            events.first(),
+                            Some(&SseEvent::Data("one".into())),
+                            "stream {stream:?}, split {split}"
+                        );
+                    }
+                    assert!(decoder.feed(b"").is_empty());
+                    events.extend(decoder.feed(&stream.as_bytes()[split..]));
+                    assert_eq!(
+                        events,
+                        vec![SseEvent::Data("one".into()), SseEvent::Data("two".into()),],
+                        "stream {stream:?}, split {split}"
+                    );
+                    assert!(decoder.finish().is_none());
+                }
+            }
+        }
+
+        let mut decoder = super::SpeechSseDecoder::new(1024);
+        assert_eq!(
+            decoder.feed(b"data: one\r\r"),
+            vec![SseEvent::Data("one".into())]
+        );
+        assert!(decoder.feed(b"").is_empty());
+        assert!(decoder.feed(b"\n").is_empty());
+        assert!(
+            decoder.buf.is_empty(),
+            "the LF of a split CRLF belongs to the previous frame"
+        );
+        assert!(decoder.feed(b"data: two\r").is_empty());
+        assert!(decoder.feed(b"\n").is_empty());
+        assert_eq!(decoder.feed(b"\n"), vec![SseEvent::Data("two".into())]);
     }
 
     #[tokio::test]
