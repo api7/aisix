@@ -103,6 +103,7 @@
 //! | `mask` with a mismatched slot count    | true        | Bypass { "custom_bad_verdict" }    |
 //! | wall-clock budget elapsed              | true        | Bypass { "custom_timeout" }        |
 //! | script threw                           | true        | Bypass { "custom_script_error" }   |
+//! | `max_memory_bytes` was not enough      | true        | Bypass { "custom_out_of_memory" }  |
 //! | returned an action outside the vocabulary | true     | Bypass { "custom_unknown_action" } |
 //! | returned nothing / no `action` field   | true        | Bypass { "custom_no_verdict" }     |
 //! | returned a shape that is not a verdict | true        | Bypass { "custom_bad_verdict" }    |
@@ -303,7 +304,20 @@ impl CustomGuardrail {
         fail_open: bool,
     ) -> SegmentsOutcome {
         let ran = match ctx_json {
-            Ok(json) => self.run_hook(func, json).await,
+            Ok(json) => {
+                let input_bytes = json.len();
+                let ran = self.run_hook(func, json).await;
+                if matches!(ran, Err(ScriptFailure::OutOfMemory)) {
+                    tracing::warn!(
+                        guardrail_name = %self.row_name,
+                        input_bytes,
+                        max_memory_bytes = self.max_memory_bytes,
+                        "custom guardrail ran out of memory; raise max_memory_bytes for \
+                         content of this size",
+                    );
+                }
+                ran
+            }
             Err(_) => Err(ScriptFailure::Engine),
         };
         let segments = match ran {
@@ -1262,7 +1276,14 @@ fn threw(
         tracing::warn!(guardrail_name = %row_name, stage = %stage, "custom guardrail script exceeded its budget");
         return ScriptFailure::Timeout;
     }
+    let err = err.to_string();
     tracing::warn!(guardrail_name = %row_name, stage = %stage, error = %err, "custom guardrail script threw");
+    // The context is JSON the gateway wrote, so only its size can fail it.
+    // Elsewhere the engine says so, or throws `null` when it has no room left
+    // for an error either.
+    if stage == "context" || err.contains("out of memory") || err.contains("Null\"null\"") {
+        return ScriptFailure::OutOfMemory;
+    }
     ScriptFailure::Threw
 }
 
@@ -1372,6 +1393,10 @@ enum ScriptFailure {
     Timeout,
     /// The script raised, or the module body did.
     Threw,
+    /// The content handed to the script, with what the script made of it,
+    /// did not fit in `max_memory_bytes`. Distinct from [`Self::Threw`]
+    /// because the script may be fine: a larger limit is the fix.
+    OutOfMemory,
     /// The hook stated a decision, but not one this kind understands —
     /// `{action: "permit"}`. Almost always a vocabulary slip.
     UnknownAction,
@@ -1393,6 +1418,7 @@ impl ScriptFailure {
         match self {
             Self::Timeout => "custom_timeout",
             Self::Threw => "custom_script_error",
+            Self::OutOfMemory => "custom_out_of_memory",
             Self::UnknownAction => "custom_unknown_action",
             Self::NoVerdict => "custom_no_verdict",
             Self::BadVerdict => "custom_bad_verdict",
@@ -2262,6 +2288,32 @@ mod tests {
             panic!("expected Block, got {verdict:?}");
         };
         assert!(reason.contains("too_large"), "{reason}");
+    }
+
+    /// Content that outgrows the sandbox is told apart from a script that
+    /// threw, whether it does so on its way in or in the script's hands, and
+    /// follows the same failure policy.
+    #[tokio::test]
+    async fn content_that_outgrows_the_memory_limit_has_its_own_tag() {
+        let mut cfg = config(
+            "export function checkInput(ctx) {
+               const seen = ctx.text.split('').join('-');
+               return { action: seen.includes('forbidden') ? 'block' : 'none' };
+             }",
+        );
+        cfg.max_memory_bytes = 2 * 1024 * 1024;
+        let small = guardrail(&cfg, false).check_input(&request("hello")).await;
+        assert_eq!(small, GuardrailVerdict::Allow);
+        for kib in [96, 256, 512, 1024, 4096] {
+            let request = request(&"x".repeat(kib * 1024));
+            let open = guardrail(&cfg, true).check_input(&request).await;
+            assert_eq!(open.bypass_reason(), Some("custom_out_of_memory"), "{kib}");
+            let closed = guardrail(&cfg, false).check_input(&request).await;
+            let GuardrailVerdict::Block { unavailable, .. } = closed else {
+                panic!("expected Block, got {closed:?}");
+            };
+            assert_eq!(unavailable.as_deref(), Some("custom_out_of_memory"));
+        }
     }
 
     #[tokio::test]
