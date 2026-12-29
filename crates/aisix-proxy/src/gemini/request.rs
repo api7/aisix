@@ -252,9 +252,48 @@ fn request_parts(body: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|turn| turn["parts"].as_array().into_iter().flatten())
 }
 
+/// The calls of one function that no result has answered yet. A result names
+/// its call by id, or answers the earliest one.
+#[derive(Default)]
+struct PendingCalls {
+    /// Ids in call order, `None` once answered.
+    calls: Vec<Option<String>>,
+    /// Every call before this one is answered.
+    first: usize,
+    /// Where each id is still pending in `calls`, earliest first.
+    by_id: HashMap<String, VecDeque<usize>>,
+}
+
+impl PendingCalls {
+    fn push(&mut self, id: String) {
+        let at = self.calls.len();
+        self.by_id.entry(id.clone()).or_default().push_back(at);
+        self.calls.push(Some(id));
+    }
+
+    /// Answer the earliest pending call named `id`, if there is one.
+    fn answer(&mut self, id: &str) {
+        if let Some(at) = self.by_id.get_mut(id).and_then(VecDeque::pop_front) {
+            self.calls[at] = None;
+        }
+    }
+
+    /// Answer the earliest pending call and return its id.
+    fn answer_first(&mut self) -> Option<String> {
+        while let Some(call) = self.calls.get_mut(self.first) {
+            self.first += 1;
+            if let Some(id) = call.take() {
+                self.by_id.get_mut(&id).and_then(VecDeque::pop_front);
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct History<'a> {
-    pending: HashMap<String, VecDeque<String>>,
+    pending: HashMap<String, PendingCalls>,
     explicit_ids: HashSet<&'a str>,
     next: usize,
 }
@@ -293,7 +332,7 @@ impl History<'_> {
                 self.pending
                     .entry(name.into())
                     .or_default()
-                    .push_back(id.clone());
+                    .push(id.clone());
                 let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
                 if let Some(signature) = field(part, "thoughtSignature", "thought_signature") {
                     call["extra_content"] = json!({"google":{"thought_signature":signature}});
@@ -310,14 +349,12 @@ impl History<'_> {
                 }
             } else if let Some(result) = field(part, "functionResponse", "function_response") {
                 let name = string(result, "name")?;
-                let queue = self.pending.entry(name.into()).or_default();
+                let calls = self.pending.entry(name.into()).or_default();
                 let id = if let Some(id) = result.get("id").and_then(Value::as_str) {
-                    if let Some(i) = queue.iter().position(|v| v == id) {
-                        queue.remove(i);
-                    }
+                    calls.answer(id);
                     id.to_owned()
                 } else {
-                    queue.pop_front().ok_or_else(|| {
+                    calls.answer_first().ok_or_else(|| {
                         invalid(format!(
                             "functionResponse has no matching functionCall for {name}"
                         ))
@@ -741,5 +778,42 @@ mod tests {
             ]}
         ]}));
         assert!(read.contains("ARGUMENT"), "{read}");
+    }
+
+    /// Any mix of calls, results by id and results without one is matched as
+    /// by a queue that is searched from the front.
+    #[test]
+    fn pending_calls_match_results_in_queue_order() {
+        for seed in 1..200u64 {
+            let mut state = seed;
+            let mut next = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let mut calls = PendingCalls::default();
+            let mut queue = VecDeque::new();
+            for _ in 0..200 {
+                let id = format!("call_{}", next(6));
+                match next(3) {
+                    0 => {
+                        calls.push(id.clone());
+                        queue.push_back(id);
+                    }
+                    1 => {
+                        calls.answer(&id);
+                        if let Some(at) = queue.iter().position(|pending| *pending == id) {
+                            queue.remove(at);
+                        }
+                    }
+                    _ => assert_eq!(calls.answer_first(), queue.pop_front(), "seed {seed}"),
+                }
+            }
+            while let Some(id) = queue.pop_front() {
+                assert_eq!(calls.answer_first(), Some(id), "seed {seed}");
+            }
+            assert_eq!(calls.answer_first(), None);
+        }
     }
 }
