@@ -162,6 +162,13 @@ const STREAM_ENDING_STATES: &[&str] = &[
     "auth-required",
 ];
 
+/// Whether an answer is a Message, an agent's whole answer with no task behind
+/// it, given its `result`.
+pub fn is_message(result: &Value) -> bool {
+    result.get("kind").and_then(Value::as_str) == Some("message")
+        || result.get("message").is_some_and(Value::is_object)
+}
+
 /// Whether a streamed event is the last one its stream will carry.
 ///
 /// A caller stops reading here, which makes this — not the upstream's
@@ -178,9 +185,7 @@ pub fn is_stream_end(event: &Value) -> bool {
     let Some(result) = event.get("result") else {
         return false;
     };
-    if result.get("kind").and_then(Value::as_str) == Some("message")
-        || result.get("message").is_some_and(Value::is_object)
-    {
+    if is_message(result) {
         return true;
     }
     let payload = unwrap_payload(result);
