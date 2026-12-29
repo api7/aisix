@@ -383,6 +383,7 @@ fn base_event(
         // Empty everywhere else, exactly as those families' own events
         // leave the fields they do not fill.
         passthrough_route_name: ctx.route.passthrough_route.clone(),
+        client_identity: ctx.route.client_identity.clone(),
         mcp_server_name: ctx.route.mcp_server.clone(),
         mcp_tool_name: ctx.route.mcp_tool.clone(),
         a2a_agent_name: ctx.route.a2a_agent.clone(),

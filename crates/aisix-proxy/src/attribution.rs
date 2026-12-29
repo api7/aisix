@@ -156,6 +156,8 @@ pub(crate) struct SettledWinner {
 #[derive(Clone, Default)]
 pub(crate) struct RouteIdentity {
     pub passthrough_route: String,
+    /// What the route's `identity_header` carried.
+    pub client_identity: String,
     pub mcp_server: String,
     /// The tool the JSON-RPC body named, once it has been parsed — a cancel
     /// landing before that leaves it empty rather than guessing.
@@ -1648,6 +1650,11 @@ pub(crate) fn note_passthrough_route(route: &str) {
         // says something else entirely.
         c.surface = Some(crate::operation::PASSTHROUGH);
     });
+}
+
+/// Note who a passthrough route's `identity_header` names.
+pub(crate) fn note_client_identity(identity: &str) {
+    with_cancel(|c| c.route.client_identity = identity.to_string());
 }
 
 /// [`note_target`] for a passthrough route, which names no model.

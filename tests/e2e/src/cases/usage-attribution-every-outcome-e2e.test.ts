@@ -41,6 +41,7 @@ describe("usage rows and metrics name the request on every outcome", () => {
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
   let hangingMcp: Server | undefined;
+  let halfBody: Server | undefined;
   let mcpCalls = 0;
   const upstreams: OpenAiUpstream[] = [];
   let stalling: OpenAiUpstream | undefined;
@@ -116,6 +117,41 @@ describe("usage rows and metrics name the request on every outcome", () => {
         event("message_stop", {}),
       ],
     });
+    // Answer whole, then keep the body open.
+    const lingeringMessages = await mock({
+      eventDelayMs: 30_000,
+      rawStreamFrames: [
+        event("message_start", {
+          message: {
+            id: "msg_ueo_whole",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-4-5",
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 3, output_tokens: 1 },
+          },
+        }) +
+          event("message_delta", {
+            delta: { stop_reason: "end_turn" },
+            usage: { output_tokens: 2 },
+          }) +
+          event("message_stop", {}),
+        ": bye\n\n",
+      ],
+    });
+    const lingeringResponses = await mock({
+      eventDelayMs: 30_000,
+      rawStreamFrames: [event("response.completed", { response }), ": bye\n\n"],
+    });
+    halfBody = createServer((req, res) => {
+      req.resume();
+      res.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+      res.write('{"id":');
+    });
+    await new Promise<void>((r) => halfBody!.listen(0, "127.0.0.1", r));
+    const halfAddr = halfBody.address();
+    if (halfAddr === null || typeof halfAddr === "string") throw new Error("no port");
     hangingMcp = createServer((req) => {
       req.resume();
       mcpCalls += 1;
@@ -190,6 +226,16 @@ describe("usage rows and metrics name the request on every outcome", () => {
       key: { provider: "anthropic", adapter: "anthropic" },
       model: { provider: "anthropic", model_name: "claude-sonnet-4-5" },
     });
+    await model("ueo-lingering-messages", lingeringMessages.baseUrl, {
+      key: { provider: "anthropic", adapter: "anthropic" },
+      model: { provider: "anthropic", model_name: "claude-sonnet-4-5" },
+    });
+    await model("ueo-lingering-responses", `${lingeringResponses.baseUrl}/v1`);
+    await model("ueo-ok", `${(await mock({})).baseUrl}/v1`);
+    // A vendor of its own, with no adapter to say what it speaks.
+    await model("ueo-unusable", `${dead}/v1`, {
+      key: { provider: "acme", adapter: undefined },
+    });
     secondKeyId = (
       await model("ueo-limited", `${failing.baseUrl}/v1`, { model: { rate_limit: { rpm: 1 } } })
     ).key;
@@ -205,12 +251,21 @@ describe("usage rows and metrics name the request on every outcome", () => {
     const toLeaky = await group("ueo-to-leaky", ["ueo-failing", "ueo-leaky-chat"]);
     await seed.attachGuardrailToModel(guard.id, toLeaky.id);
     await group("ueo-to-stalling", ["ueo-failing", "ueo-stalling"]);
+    await group("ueo-unusable-first", ["ueo-unusable", "ueo-ok"]);
     await group("ueo-to-limited", ["ueo-failing", "ueo-limited"]);
     await seed.createPassthroughRoute({
       name: "ueo-route",
       path_prefix: "/passthrough/ueo",
       target_url: dead,
       provider_key_id: deadKeyId,
+      identity_header: "x-end-user",
+    });
+    await seed.createPassthroughRoute({
+      name: "ueo-half-body",
+      path_prefix: "/passthrough/ueo-half",
+      target_url: `http://127.0.0.1:${halfAddr.port}`,
+      provider_key_id: deadKeyId,
+      identity_header: "x-end-user",
     });
     await seed.update("a2a_agents", randomUUID(), {
       name: "ueo-agent",
@@ -244,6 +299,8 @@ describe("usage rows and metrics name the request on every outcome", () => {
     await Promise.all(upstreams.map((u) => u.close()));
     hangingMcp?.closeAllConnections();
     await new Promise<void>((r) => (hangingMcp ? hangingMcp.close(() => r()) : r()));
+    halfBody?.closeAllConnections();
+    await new Promise<void>((r) => (halfBody ? halfBody.close(() => r()) : r()));
     await sls?.close();
   });
 
@@ -316,12 +373,30 @@ describe("usage rows and metrics name the request on every outcome", () => {
   test("a failed passthrough request and realtime session name their caller", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const before = await scrape();
-    const passthrough = await post("/passthrough/ueo/x", {});
+    const passthrough = await post(
+      "/passthrough/ueo/v1/chat/completions",
+      { model: "ueo-dead", messages: [{ role: "user", content: "hi" }] },
+      { "x-end-user": "badge-7" },
+    );
     expect(passthrough.status).toBe(502);
+    const failed = await scrape();
+    for (const name of ["aisix_proxy_requests_total", "aisix_llm_requests_total"]) {
+      expect(
+        metricDelta(before, failed, name, {
+          endpoint: "/passthrough_route",
+          model: "ueo-dead",
+          provider: "openai",
+          provider_key_id: deadKeyId,
+          team_id: TEAM,
+        }),
+        name,
+      ).toBe(1);
+    }
     const route = await rowOf(passthrough.requestId);
     expect(route.get("team_id")).toBe(TEAM);
     expect(route.get("tags.department")).toBe("rnd");
     expect(route.get("pk_label")).toBe("ueo-dead-label");
+    expect(route.get("client_identity")).toBe("badge-7");
     expect(
       metricDelta(before, await scrape(), "aisix_usage_events_emitted_total", {
         provider_key_id: deadKeyId,
@@ -348,6 +423,101 @@ describe("usage rows and metrics name the request on every outcome", () => {
     );
     expect(session.get("team_id")).toBe(TEAM);
     expect(session.get("tags.department")).toBe("rnd");
+  });
+
+  test("a caller that leaves while a passthrough body arrives is recorded once", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const before = await scrape();
+    const controller = new AbortController();
+    const requestId = randomUUID();
+    const leaving = fetch(`${app!.proxyUrl}/passthrough/ueo-half/x`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${CALLER}`,
+        "content-type": "application/json",
+        "x-aisix-request-id": requestId,
+        "x-end-user": "badge-8",
+      },
+      body: "{}",
+      signal: controller.signal,
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    controller.abort();
+    await expect(leaving).rejects.toThrow();
+    const row = await rowOf(requestId);
+    expect(row.get("status_code")).toBe("499");
+    expect(row.get("passthrough_route_name")).toBe("ueo-half-body");
+    expect(row.get("client_identity")).toBe("badge-8");
+    await waitForLogLine(
+      app!,
+      (l) => l.includes("proxy request completed") && l.includes(requestId),
+      "its access-log line",
+    );
+    const lines = app!
+      .output()
+      .split("\n")
+      .filter((l) => l.includes("proxy request completed") && l.includes(requestId));
+    expect(lines.length, lines.join("\n")).toBe(1);
+    const labels = { endpoint: "/passthrough_route" };
+    const after = await scrape();
+    expect(metricDelta(before, after, "aisix_proxy_client_cancelled_requests_total", labels)).toBe(1);
+    expect(metricDelta(before, after, "aisix_proxy_requests_total", labels)).toBe(0);
+  });
+
+  test("a caller that closes on the stream's last event received the whole answer", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    for (const [path, body, last] of [
+      [
+        "/v1/messages",
+        {
+          model: "ueo-lingering-messages",
+          max_tokens: 16,
+          messages: [{ role: "user", content: "hi" }],
+        },
+        "message_stop",
+      ],
+      ["/v1/responses", { model: "ueo-lingering-responses", input: "hi" }, "response.completed"],
+    ] as const) {
+      const res = await fetch(`${app!.proxyUrl}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ ...body, stream: true }),
+      });
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = "";
+      while (!text.includes(last)) {
+        const { value, done } = await reader.read();
+        expect(done, text).toBe(false);
+        text += decoder.decode(value, { stream: true });
+      }
+      await reader.cancel();
+      const row = await rowOf(res.headers.get("x-aisix-request-id") ?? "");
+      expect(row.get("status_code"), path).toBe("200");
+    }
+  });
+
+  test("a target its configuration keeps from being called is a failed attempt", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    for (const stream of [false, true]) {
+      const { status, requestId } = await post("/v1/chat/completions", {
+        model: "ueo-unusable-first",
+        messages: [{ role: "user", content: "hi" }],
+        stream,
+      });
+      expect(status).toBe(200);
+      const rowsOf = () =>
+        slsLogsFor(sls!, LOGSTORE).filter((l) => l.get("request_id") === requestId);
+      await expect.poll(() => rowsOf().length).toBe(2);
+      const [skipped, served] = rowsOf().sort(
+        (a, b) => Number(a.get("attempt_index")) - Number(b.get("attempt_index")),
+      );
+      expect(skipped.get("error_class")).toBe("config");
+      expect(skipped.get("error_message")).toContain("acme");
+      expect(skipped.get("attempt_model")).toBe("ueo-unusable");
+      expect(served.get("attempt_kind")).toBe("fallback");
+      expect(served.get("status_code")).toBe("200");
+    }
   });
 
   test("a failed upload names its model and key, in the row and in the metrics", async (ctx) => {

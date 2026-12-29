@@ -4809,6 +4809,10 @@ where
                             if let Some(filled) = guard.counted_ahead().await {
                                 out = estimated_usage_into_sse(&out, &filled);
                             }
+                            // Some clients close the connection right here.
+                            let (usage_acc, _) = guard.parts();
+                            usage_acc.get_or_insert_with(Default::default).reached_end =
+                                refusal.is_none();
                         }
                         yield Ok(bytes::Bytes::from(out));
                     }
@@ -4844,6 +4848,9 @@ where
                     if let Some(filled) = guard.counted_ahead().await {
                         forward = estimated_usage_into_sse(&forward, &filled);
                     }
+                    // Some clients close the connection right here.
+                    let (usage_acc, _) = guard.parts();
+                    usage_acc.get_or_insert_with(Default::default).reached_end = true;
                 }
                 crate::messages::keep_live_copy(&mut live_copy, &forward);
                 yield Ok(bytes::Bytes::from(forward));

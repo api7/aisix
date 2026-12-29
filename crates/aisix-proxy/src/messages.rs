@@ -5328,6 +5328,9 @@ where
                         }
                         if message_stop_seen {
                             guard.count_ahead(true).await;
+                            // Some clients close the connection right here.
+                            guard.usage().reached_end = refusal.is_none()
+                                && window.as_ref().is_none_or(|w| !w.holds_frames());
                         }
                         yield Ok(Bytes::from(out));
                     }
@@ -5381,6 +5384,8 @@ where
                 keep_live_copy(&mut live_copy, &forward);
                 if message_stop_seen {
                     guard.count_ahead(true).await;
+                    // Some clients close the connection right here.
+                    guard.usage().reached_end = true;
                 }
                 yield Ok(Bytes::from(forward));
                 continue;

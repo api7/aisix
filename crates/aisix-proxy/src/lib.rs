@@ -1356,7 +1356,9 @@ impl ClientCancelGuard {
         // and an open-ended body does not tell the two apart, because a
         // family may relay one while metering at its own tail, before the
         // bytes flow.
-        if matches!(phase, cancel::Phase::BeforeBody) && cancel_ctx.emitted_terminal {
+        // The same goes for one whose handler was still awaiting something
+        // after it.
+        if cancel_ctx.emitted_terminal {
             return;
         }
         // The head phase builds its OWN line, because the handler normally
