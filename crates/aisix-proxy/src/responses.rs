@@ -650,7 +650,7 @@ async fn dispatch(
         .then(|| crate::headroom::policy(&resolved_chain, client))
         .flatten();
     *audit_out = resolved_chain.audit_log();
-    if !resolved_chain.is_empty() {
+    if aisix_guardrails::Guardrail::runs_on_input(resolved_chain.as_ref()) {
         let chat = responses_input_to_chat(&model_name, body);
         let (verdict, hits) = aisix_guardrails::Guardrail::check_input_non_segment_observed(
             resolved_chain.as_ref(),

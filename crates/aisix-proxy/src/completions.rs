@@ -440,7 +440,7 @@ async fn dispatch(
     *audit_out = resolved_chain.audit_log();
     let mut input_seg_counts = crate::redact::RedactionCounts::new();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
-    if !resolved_chain.is_empty() {
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
         let chat = completions_input_to_chat(model_name, &body);
         let (verdict, hits) =
             aisix_guardrails::Guardrail::check_input_non_segment_observed(&resolved_chain, &chat)

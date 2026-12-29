@@ -537,6 +537,14 @@ async fn moderate_body_inner(
 ) -> aisix_guardrails::GuardrailVerdict {
     use aisix_guardrails::{ScanSegment, SegmentMark, SegmentRole};
 
+    let runs = if dir.is_input() {
+        chain.runs_on_input()
+    } else {
+        chain.runs_on_output()
+    };
+    if !runs {
+        return non_segment_verdict;
+    }
     let joined = matches!(local, LocalSegments::Joined);
     let has_local = !joined && chain.checks_local_segments();
     let remote = chain.moderates_segments();
@@ -552,7 +560,7 @@ async fn moderate_body_inner(
     // Every member that needs a remote call short-circuits empty input
     // itself (bedrock/lakera/presidio/aliyun all refuse empty content), so
     // consulting the chain here costs no provider round-trip.
-    let (collected, local_extra) = match local {
+    let (mut collected, local_extra) = match local {
         LocalSegments::Given(segments) => (segments, None),
         LocalSegments::Walk(extra) => (collect_segments(|g| drop(walk(g))), Some(extra)),
         LocalSegments::Joined => (collect_segments(|g| drop(walk(g))), Some(Vec::new())),
@@ -560,19 +568,20 @@ async fn moderate_body_inner(
     // Given segments describe a body already sent, which no mask reaches.
     let writes_back = local_extra.is_some();
     if has_local {
-        let segments = match local_extra {
-            None => collected.clone(),
-            Some(extra) => {
-                let mut segments = collected.clone();
-                segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
-                    text: text.clone(),
-                    role: SegmentRole::Unwritable,
-                    in_latest_turn: *in_latest_turn,
-                }));
-                segments.extend(extra);
-                segments
-            }
+        // The remote pass below is the only other reader.
+        let mut segments = if remote {
+            collected.clone()
+        } else {
+            std::mem::take(&mut collected)
         };
+        if let Some(extra) = local_extra {
+            segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
+                text: text.clone(),
+                role: SegmentRole::Unwritable,
+                in_latest_turn: *in_latest_turn,
+            }));
+            segments.extend(extra);
+        }
         let (local_verdict, mut hits) = chain.check_local_segments(&segments, dir.is_input());
         monitor_hits_out.append(&mut hits);
         verdict = verdict.merged_with(local_verdict);
