@@ -7147,7 +7147,7 @@ where
                                     yield Ok::<_, Infallible>(ev);
                                 }
                             }
-                            pending_bytes.set(pending.iter().map(crate::held_content::chat_chunk_raw).sum());
+                            pending_bytes.set(w.held_raw());
                         }
                     }
                 } else if let aisix_guardrails::StreamOutputPolicy::BufferFull {

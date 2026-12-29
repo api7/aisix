@@ -549,6 +549,19 @@ describe("window mode on every streaming relay", () => {
     const firstText = all.findIndex((f) => f.includes("text_delta") || f.includes("output_text.delta"));
     cases[`${r}-e`] = { relay: r, frames: [all.slice(0, firstText + 3).join(""), ...all.slice(firstText + 3)], rows: [pii], gated: true };
   }
+  // (f) generated audio and an image, neither of which a guardrail reads,
+  // then a sentence.
+  const media = [
+    chatEvent({ role: "assistant", content: null, audio: { id: "audio_1", transcript: "Hel" } }),
+    ...["AAAA", "BBBB", "CCCC"].map((data) => chatEvent({ audio: { data } })),
+    chatEvent({ images: [{ type: "image_url", image_url: { url: "data:image/png;base64,DDDD" } }] }),
+  ];
+  cases["chat-f"] = {
+    relay: "chat",
+    frames: [media.join(""), ...RELAYS.chat!.frames(pieces(CLEAN_TEXT, 30)).slice(1)],
+    rows: [pii],
+    gated: true,
+  };
   // (g) a passthrough route: an Azure row on its own 1,000-char window and a
   // monitor-mode Azure row on a 10,000-char one.
   const LONG = FILLER.repeat(40).slice(0, 3_000);
@@ -710,6 +723,22 @@ describe("window mode on every streaming relay", () => {
     env.gates[`${r}-e`]!.open();
     await sse.rest();
     expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+  });
+
+  test("(f) chat: generated audio and images reach the caller as they arrive", async (ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS.chat!;
+    const res = await send(env.app, "chat-f", relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const audio = (s: Reader) => s.events().map((e) => at(e, "choices", "0", "delta", "audio", "data") ?? "").join("");
+    const early = await sse.until((s) => audio(s) === "AAAABBBBCCCC" && s.raw.includes("DDDD"), 5_000);
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    env.gates["chat-f"]!.open();
+    await sse.rest();
+    expect(audio(sse)).toBe("AAAABBBBCCCC");
+    expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+    expect(relay.done(sse.events())).toBe(true);
   });
 
   test("(g) a passthrough route calls each row at its own window cadence", async (ctx) => {

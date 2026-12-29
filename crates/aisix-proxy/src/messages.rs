@@ -3255,7 +3255,7 @@ fn build_anthropic_sse_stream(
                                     return;
                                 }
                                 crate::chunk_window::WindowStep::Released(chunks) => {
-                                    held_chunk_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
+                                    held_chunk_bytes.set(w.held_raw());
                                     for chunk in chunks {
                                         capture_chunk!(&chunk);
                                         let mut events = encoder.next_events(&chunk);

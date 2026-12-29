@@ -31,8 +31,8 @@
 //! for. Each member keeps its trailing `overlap` chars as context for its
 //! next scan. Under `hold_tail` the relay caps what its events still hold by
 //! the policy's `max_buffer_bytes` (`crate::held_content::HeldBuffer`), as
-//! for `BufferFull`. An event carrying only reasoning, which no output
-//! guardrail reads, need not wait for a window ([`WindowHold::passes_reasoning`]).
+//! for `BufferFull`. An event carrying only what no output
+//! guardrail reads (reasoning, audio, images) need not wait for a window ([`WindowHold::passes_unscanned`]).
 //!
 //! A [`WindowVouch::Rewrites`] member (a remote kind that masks) vouches short
 //! of its trailing `overlap` chars as well, so all it scans is still held,
@@ -411,11 +411,11 @@ impl<K: Ord + Clone> WindowHold<K> {
         self.hold_tail
     }
 
-    /// Whether an event carrying only reasoning goes out as it arrives.
-    /// Output guardrails neither scan nor mask reasoning, so holding it
-    /// protects nothing; it waits only behind text of its own choice (or
+    /// Whether an event carrying only reasoning, audio or images goes out as
+    /// it arrives. Output guardrails neither scan nor mask those, so holding
+    /// it protects nothing; it waits only behind text of its own choice (or
     /// message) still held, `held_ahead`, so the order within it holds.
-    pub(crate) fn passes_reasoning(&self, held_ahead: bool) -> bool {
+    pub(crate) fn passes_unscanned(&self, held_ahead: bool) -> bool {
         !held_ahead
     }
 
