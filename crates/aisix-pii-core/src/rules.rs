@@ -487,15 +487,18 @@ pub const BUILTIN_DETECTORS: &[BuiltinDetector] = &[
         r"(?-u:\b)\d{17}[0-9Xx](?-u:\b)",
         china_id_checksum,
     ),
-    // 13–19 digit PAN (bank/credit card), Luhn-verified: an unbroken run of any
-    // prefix, or the 4-4-4-4(-3), 4-6-5 and 4-6-4 groups separated by spaces or
-    // hyphens. A grouped number must start like a card (2[2-7]xx or 3, 4, 5, 6,
-    // 8, 9), because the match cannot be retried from a later group: a leading
+    // 13–19 digit PAN (bank/credit card), Luhn-verified: an unbroken run, or the
+    // 4-4-4-4(-3), 4-6-5 and 4-6-4 groups separated by spaces or hyphens. No
+    // card network issues numbers starting with 0, and those starting with 1
+    // are UATP's (airline travel accounts) only: a run starting with either is
+    // left alone, because a millisecond timestamp starts with 1 and one in ten
+    // passes Luhn. A grouped number must start like a card (2[2-7]xx or 3, 4,
+    // 5, 6, 8, 9), because the match cannot be retried from a later group: a leading
     // 4-digit number such as a year would otherwise swallow the card after it
     // and fail Luhn. A leading number with a card's prefix still does.
     checked(
         "bank_card",
-        r"(?-u:\b)(?:\d{13,19}|(?:2[2-7]\d{2}|[3-689]\d{3})(?:[ -]\d{4}){3}(?:[ -]\d{3})?|(?:2[2-7]\d{2}|[3-689]\d{3})[ -]\d{6}[ -]\d{4,5})(?-u:\b)",
+        r"(?-u:\b)(?:[2-9]\d{12,18}|(?:2[2-7]\d{2}|[3-689]\d{3})(?:[ -]\d{4}){3}(?:[ -]\d{3})?|(?:2[2-7]\d{2}|[3-689]\d{3})[ -]\d{6}[ -]\d{4,5})(?-u:\b)",
         bank_card_checksum,
     ),
     d("us_ssn", r"(?-u:\b)\d{3}-\d{2}-\d{4}(?-u:\b)"),

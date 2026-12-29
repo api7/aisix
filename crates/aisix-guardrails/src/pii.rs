@@ -508,6 +508,10 @@ mod tests {
             // A partial number and other groupings stay out of the shape.
             "4111 1111 1111",
             "411 1111 1111 1111",
+            // No card starts with 0; one in ten millisecond timestamps, which
+            // start with 1, passes Luhn.
+            "1798502400003",
+            "0000001798502405",
             // Other separators are not card groupings.
             "4111.1111.1111.1111",
             "4111\n1111\n1111\n1111",
