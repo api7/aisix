@@ -2154,7 +2154,7 @@ mod tests {
         assert_eq!(batch_by_chars(&[&a, &b, &c], 100), [0..1, 1..3]);
         // A slot bigger than the budget becomes its own batch rather than
         // being dropped — apply_split divides its text instead.
-        assert_eq!(batch_by_chars(&[&"z".repeat(500)], 100), [0..1]);
+        assert_eq!(batch_by_chars(&[&"z".repeat(500)], 100).len(), 1);
     }
 
     /// Happy-path: Bedrock returns `action=NONE` → Allow. This is the

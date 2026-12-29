@@ -159,6 +159,9 @@ fn open_private_key(text: &str) -> usize {
 /// The runtime guardrail for `kind: "pii"`.
 pub struct PiiGuardrail {
     rules: PiiRules,
+    /// Whether a rule matches private keys: only then does one still open hold
+    /// a stream back.
+    finds_private_keys: bool,
     check_input_enabled: bool,
     check_output_enabled: bool,
     max_buffer_bytes: usize,
@@ -194,7 +197,9 @@ impl PiiGuardrail {
         on_buffer_exceeded_fail_open: bool,
     ) -> Self {
         use aisix_core::models::GuardrailHookPoint as HP;
+        let finds_private_keys = rules.iter().any(|r| r.name() == "private_key");
         Self {
+            finds_private_keys,
             rules,
             check_input_enabled: matches!(hook_point, HP::Input | HP::Both),
             check_output_enabled: matches!(hook_point, HP::Output | HP::Both),
@@ -298,9 +303,11 @@ impl Guardrail for PiiGuardrail {
         };
         let mut cut = upto
             .min(tail_start(text, overlap))
-            .min(open_private_key(text))
             .min(open_grouped_value(text))
             .min(open_phone_number(text));
+        if self.finds_private_keys {
+            cut = cut.min(open_private_key(text));
+        }
         let mut holds = Vec::new();
         self.rules.hold_ranges(text, &mut holds);
         loop {
@@ -871,6 +878,10 @@ mod tests {
         assert_eq!(released(rules(), 0, closed), closed);
         let cert = "c -----BEGIN CERTIFICATE-----\nAAA ";
         assert_eq!(released(rules(), 0, cert), cert);
+        // Nor does it hold back a stream no rule reads for keys.
+        let guide = "it starts with -----BEGIN PRIVATE KEY----- and then ";
+        let email = vec![builtin("email", PiiAction::Mask)];
+        assert_eq!(released(email, 0, guide), guide);
     }
 
     #[test]
@@ -2206,6 +2217,27 @@ mod tests {
         let g = guardrail(vec![rule]);
         let r = g.redact_input_text("1111-2222-3333-4444").unwrap();
         assert_eq!(r.text, "[BLK_REDACTED]-2222-3333-4444");
+    }
+
+    /// Values one delimiter apart share it, for a pattern that reads the
+    /// delimiter on both sides.
+    #[test]
+    fn a_custom_group_pattern_finds_values_one_delimiter_apart() {
+        let rule = |pattern| PiiRule::new("staff", pattern, PiiAction::Mask, None).unwrap();
+        let mask = |pattern, text| {
+            guardrail(vec![rule(pattern)])
+                .redact_input_text(text)
+                .unwrap()
+        };
+        let r = mask(r"(?:^|\D)(\d{6})(?:\D|$)", "123456,234567,345678 9");
+        assert_eq!(
+            r.text,
+            "[STAFF_REDACTED],[STAFF_REDACTED],[STAFF_REDACTED] 9"
+        );
+        assert_eq!(r.counts["staff"], 3);
+        // Text a pattern matched after the value is text it leaves.
+        let r = mask(r"(\d{6})\d+", "123456789012345 1234567");
+        assert_eq!(r.text, "[STAFF_REDACTED]789012345 [STAFF_REDACTED]7");
     }
 
     #[test]
