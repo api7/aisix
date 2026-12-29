@@ -112,6 +112,9 @@ pub struct BudgetErrorFields {
     pub spent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub period: Option<String>,
+    /// Window length; present only for `period: "hour"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub period_hours: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub period_resets_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,6 +159,7 @@ impl ErrorEnvelope {
             limit: r.limit.clone(),
             spent: r.spent.clone(),
             period: r.period.clone(),
+            period_hours: r.period_hours,
             period_resets_at: r.period_resets_at.clone(),
             retry_after_seconds: r.retry_after_seconds,
         });

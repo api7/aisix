@@ -2351,7 +2351,8 @@ pub fn pricing_root_schema() -> Value {
 /// Canonical JSON Schema for the `budget` resource, derived from the
 /// [`Budget`](crate::models::Budget) struct. The write contract adds the
 /// per-scope shape — `tag` only and always for scope `tag`, `scope_ref`
-/// for every other scope, and member exhaustion only for `team_member`.
+/// for every other scope, and member exhaustion only for `team_member` — and
+/// requires `period_hours` for an `hour` period.
 /// The read contract leaves out these rules so existing documents still load.
 pub fn budget_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::Budget>(false);
@@ -2403,7 +2404,12 @@ pub fn budget_root_schema(strict: bool) -> Value {
                     {
                         "if": { "required": ["conditional"] },
                         "then": { "not": { "required": ["resource_tag"] } }
-                    }
+                    },
+                    {
+                        "if": { "properties": { "period": { "const": "hour" } } },
+                        "then": { "required": ["period_hours"] }
+                    },
+                    { "not": { "required": ["period_hours", "quarterly"] } }
                 ]),
             );
     }

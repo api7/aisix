@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeDelta, TimeZone, Utc};
 use chrono_tz::{GapInfo, Tz};
 use serde::{Deserialize, Serialize};
 
@@ -67,8 +67,17 @@ pub struct Budget {
     /// Accounting period. Calendar boundaries follow `budget_policy.timezone`
     /// when configured, or UTC when omitted: a day starts at 00:00, a week on
     /// Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00
-    /// on January 1, April 1, July 1, or October 1.
+    /// on January 1, April 1, July 1, or October 1. An `hour` period is a
+    /// window of `period_hours` hours that starts at any instant.
     pub period: BudgetPeriod,
+
+    /// Window length in hours. When present, the budget uses an hour-based
+    /// window of this length whatever `period` says. Each exhaustion mark
+    /// carries the start and end of its own window, so members of a
+    /// `team_member` budget can have different windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub period_hours: Option<u64>,
 
     /// When present, selects a calendar quarter and supplies the current
     /// exhaustion state in place of the top-level marks. Conditional and
@@ -94,8 +103,22 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// Length of the budget's hour-based window, or `None` for a calendar
+    /// period. The strict schema requires `period_hours` beside `period: hour`;
+    /// a stored row without it still loads and falls back to one hour.
+    pub fn window(&self) -> Option<TimeDelta> {
+        self.period_hours
+            .or((self.period == BudgetPeriod::Hour).then_some(1))
+            // No upper bound is refused, so a longer window than any control
+            // plane writes today still loads; the cap (over a century) only
+            // keeps the timestamp arithmetic in range.
+            .map(|hours| TimeDelta::hours(hours.min(1_000_000) as i64))
+    }
+
     pub fn effective_period(&self) -> BudgetPeriod {
-        if self.quarterly.is_some() {
+        if self.window().is_some() {
+            BudgetPeriod::Hour
+        } else if self.quarterly.is_some() {
             BudgetPeriod::Quarter
         } else {
             self.period
@@ -332,6 +355,7 @@ pub enum BudgetPeriod {
     Week,
     Month,
     Quarter,
+    Hour,
 }
 
 impl BudgetPeriod {
@@ -341,6 +365,7 @@ impl BudgetPeriod {
             Self::Week => "week",
             Self::Month => "month",
             Self::Quarter => "quarter",
+            Self::Hour => "hour",
         }
     }
 }
@@ -356,7 +381,8 @@ pub struct BudgetExhausted {
     /// With both boundaries set, the block applies throughout that interval
     /// even if the policy timezone changes. Without an end, the gateway
     /// matches the start against the current period in the policy timezone.
-    /// For day, week, and month budgets in managed mode it uses UTC instead.
+    /// For day, week, and month budgets in managed mode it uses UTC instead,
+    /// and an hour-based window ends `period_hours` after its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period_end: Option<String>,
     /// What a rejected request is told.
@@ -372,7 +398,8 @@ pub struct BudgetMemberExhausted {
     /// With both boundaries set, the block applies throughout that interval
     /// even if the policy timezone changes. Without an end, the gateway
     /// matches the start against the current period in the policy timezone.
-    /// For day, week, and month budgets in managed mode it uses UTC instead.
+    /// For day, week, and month budgets in managed mode it uses UTC instead,
+    /// and an hour-based window ends `period_hours` after its start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub period_end: Option<String>,
     /// What a rejected request is told.
@@ -527,17 +554,19 @@ fn budget_period_dates(now: DateTime<Utc>, period: BudgetPeriod, tz: Tz) -> (Nai
                 .expect("the 1st exists in every quarter's starting month");
             (start, start + chrono::Months::new(3))
         }
+        BudgetPeriod::Hour => unreachable!("an hour window has no calendar boundaries"),
     }
 }
 
-/// Start of the calendar budget period containing `now` in `tz`.
+/// Start of the calendar budget period containing `now` in `tz`. Panics for
+/// `Hour`, whose windows are not on the calendar: use [`Budget::window`].
 pub fn budget_period_start(now: DateTime<Utc>, period: BudgetPeriod, tz: Tz) -> DateTime<Tz> {
     let (start_date, _) = budget_period_dates(now, period, tz);
     local_day_start(start_date, tz)
 }
 
 /// Start of the calendar budget period immediately following the one containing
-/// `now` in `tz`.
+/// `now` in `tz`. Panics for `Hour`, like [`budget_period_start`].
 pub fn budget_next_period_start(now: DateTime<Utc>, period: BudgetPeriod, tz: Tz) -> DateTime<Tz> {
     let (_, next_date) = budget_period_dates(now, period, tz);
     local_day_start(next_date, tz)
@@ -681,6 +710,8 @@ mod tests {
                    "quarterly": {"exhausted_members": {}}}),
             json!({"scope": "team", "scope_ref": "t", "period": "month",
                    "quarterly": {"exhausted": {"period_end": "2027-01-01T00:00:00Z", "reason": {}}}}),
+            json!({"scope": "team", "scope_ref": "t", "period": "hour"}),
+            json!({"scope": "team", "scope_ref": "t", "period": "day", "period_hours": 5, "quarterly": {}}),
         ] {
             assert!(validate_budget(&doc).is_err(), "strict accepted {doc}");
             assert!(
@@ -695,6 +726,8 @@ mod tests {
             json!({"scope": "provider_key", "scope_ref": "pk", "period": "day",
                    "exhausted": {"reason": {"message": "m", "limit": "0.00"}}}),
             json!({"scope": "team", "scope_ref": "t", "period": "quarter"}),
+            json!({"scope": "team", "scope_ref": "t", "period": "day", "period_hours": 1}),
+            json!({"scope": "team", "scope_ref": "t", "period": "hour", "period_hours": 168}),
             json!({"scope": "team_member", "scope_ref": "t", "period": "month",
                    "quarterly": {"exhausted_members": {"u": {"period_start": "2026-10-01T00:00:00Z", "reason": {}}}}}),
         ] {
@@ -703,6 +736,33 @@ mod tests {
                 validate_budget_lenient(&doc).is_ok(),
                 "lenient rejected {doc}"
             );
+        }
+    }
+
+    #[test]
+    fn the_window_length_is_a_positive_integer_without_an_upper_bound() {
+        for hours in [json!(0), json!(1.5), json!("5")] {
+            let doc =
+                json!({"scope": "team", "scope_ref": "t", "period": "day", "period_hours": hours});
+            assert!(validate_budget(&doc).is_err(), "strict accepted {doc}");
+            assert!(
+                validate_budget_lenient(&doc).is_err(),
+                "lenient accepted {doc}"
+            );
+        }
+        for hours in [169, u64::MAX] {
+            let doc =
+                json!({"scope": "team", "scope_ref": "t", "period": "day", "period_hours": hours});
+            assert!(validate_budget(&doc).is_ok(), "strict rejected {doc}");
+            assert!(
+                validate_budget_lenient(&doc).is_ok(),
+                "lenient rejected {doc}"
+            );
+            let budget: Budget = serde_json::from_value(doc).unwrap();
+            assert_eq!(budget.period_hours, Some(hours));
+            assert!(Utc::now()
+                .checked_add_signed(budget.window().unwrap())
+                .is_some());
         }
     }
 
