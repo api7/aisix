@@ -203,6 +203,20 @@ describe("mcp guardrails e2e: /mcp", () => {
     expect(blocked.json?.result?.structuredContent).toBeUndefined();
   });
 
+  test("arguments are scanned as the tool receives them", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    // The MCP service reads an object under this key as the JSON it holds.
+    const text = { "$serde_json::private::RawValue": JSON.stringify(EVERYWHERE_PATTERN) };
+    const reply = await post({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "beta__echo", arguments: { text } },
+    });
+    expect(reply.json?.result?.isError).toBe(true);
+    expect(reply.json?.result?.content?.[0]?.text).toContain("mcp-everywhere");
+  });
+
   test("a result larger than the request limit is scanned and returned", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const reply = await callTool("beta__large", "hi");

@@ -159,12 +159,28 @@ impl<'de> Deserialize<'de> for ParsesAsValue {
                 self,
                 mut map: A,
             ) -> Result<ParsesAsValue, A::Error> {
+                let Some(first) = map.next_key::<std::borrow::Cow<'_, str>>()? else {
+                    return Ok(ParsesAsValue);
+                };
+                // `Value` reads an object under this key as the JSON text it
+                // holds.
+                if first == "$serde_json::private::RawValue" {
+                    let text = map.next_value::<String>()?;
+                    return serde_json::from_str(&text).map_err(serde::de::Error::custom);
+                }
+                map.next_value::<ParsesAsValue>()?;
                 while map.next_entry::<ParsesAsValue, ParsesAsValue>()?.is_some() {}
                 Ok(ParsesAsValue)
             }
         }
         deserializer.deserialize_any(Visitor)
     }
+}
+
+/// `body` as a [`serde_json::Value`] reads it.
+fn plain_json(body: &[u8]) -> Option<Vec<u8>> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    serde_json::to_vec(&value).ok()
 }
 
 /// The arguments of the `tools/call` in `body`, parsed.
@@ -478,7 +494,7 @@ async fn dispatch(
     // `parts` is mutable so the input mask write-back below can refresh
     // Content-Length when it changes the body.
     let (mut parts, body) = request.into_parts();
-    let bytes = match to_bytes(
+    let mut bytes = match to_bytes(
         body,
         crate::error::body_read_cap(state.request_body_limit_bytes),
     )
@@ -497,7 +513,20 @@ async fn dispatch(
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
     };
 
-    let peek = serde_json::from_slice::<JsonRpcPeek<'_>>(&bytes).ok();
+    let mut peek = serde_json::from_slice::<JsonRpcPeek<'_>>(&bytes).ok();
+    if peek.is_none() {
+        // Read plainly, a body can still be a call the MCP service takes: a
+        // [`RawValue`] refuses one object key that a `Value` reads. Written
+        // back, both read the same request.
+        if let Some(plain) = plain_json(&bytes) {
+            parts.headers.insert(
+                axum::http::header::CONTENT_LENGTH,
+                axum::http::HeaderValue::from(plain.len()),
+            );
+            bytes = plain.into();
+            peek = serde_json::from_slice(&bytes).ok();
+        }
+    }
 
     let is_tool_call = peek.as_ref().and_then(|p| p.method.as_deref()) == Some("tools/call");
     // Recorded from the SAME parse the gates below use, and BEFORE the first
@@ -4120,6 +4149,11 @@ mod tests {
     #[test]
     fn unparsed_json_accepts_what_a_value_accepts() {
         let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        // What the endpoint goes on with.
+        let readable = |body: String| match serde_json::from_str::<JsonRpcPeek<'_>>(&body) {
+            Ok(_) => body.into_bytes(),
+            Err(_) => plain_json(body.as_bytes()).unwrap_or(body.into_bytes()),
+        };
         for (json, parses) in [
             (
                 r#"{"a":[1,-2.5e3,true,null,"x\u00e9\ud83d\ude00"],"a":{}}"#,
@@ -4128,6 +4162,14 @@ mod tests {
             (r#""\ud83d""#, false),
             (r#"{"\ud83d":1}"#, false),
             ("[1e999]", false),
+            (r#"{"$serde_json::private::RawValue":1}"#, false),
+            (r#"{"$serde_json::private::RawValue":"[1e999]"}"#, false),
+            (r#"{"$serde_json::private::RawValue":"[1]","a":1}"#, false),
+            (
+                r#"[{"$serde_json::private::RawValue":"{\"a\":[1]}"}]"#,
+                true,
+            ),
+            (r#"{"a":1,"$serde_json::private::RawValue":1}"#, true),
             (&deep(100), true),
             (&deep(200), false),
         ] {
@@ -4138,13 +4180,13 @@ mod tests {
                 format!(r#"{{"method":"tools/call","id":{json}}}"#),
             ] {
                 assert_eq!(
-                    serde_json::from_str::<JsonRpcPeek<'_>>(&body).is_ok(),
+                    serde_json::from_slice::<JsonRpcPeek<'_>>(&readable(body.clone())).is_ok(),
                     parses,
                     "{body}"
                 );
             }
-            let body = format!(r#"{{"params":{{"arguments":{json}}}}}"#);
-            assert_eq!(tool_call_arguments(body.as_bytes()), value.ok(), "{json}");
+            let body = readable(format!(r#"{{"params":{{"arguments":{json}}}}}"#));
+            assert_eq!(tool_call_arguments(&body), value.ok(), "{json}");
         }
     }
 
