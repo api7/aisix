@@ -62,9 +62,14 @@ async fn tcp(host: &str, port: u16) -> io::Result<TcpStream> {
     tcp_resolved(GaiResolver::new(), budget, host, port).await
 }
 
+/// How long sent data may stay unacknowledged; reqwest's own default.
+#[cfg(target_os = "linux")]
+const UNACKNOWLEDGED_LIMIT: Duration = Duration::from_secs(30);
+
 /// Connect the way the HTTP clients do: the IPv6 and IPv4 addresses of a name
 /// race, and each address gets its share of `budget`, so one that never answers
-/// leaves time for the others.
+/// leaves time for the others. The socket options are theirs too: small frames
+/// go out at once, and sent data nobody acknowledges ends the connection.
 async fn tcp_resolved<R, A>(
     resolver: R,
     budget: Option<Duration>,
@@ -88,6 +93,9 @@ where
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut connector = HttpConnector::new_with_resolver(resolver);
     connector.set_connect_timeout(budget);
+    connector.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    connector.set_tcp_user_timeout(Some(UNACKNOWLEDGED_LIMIT));
     let stream = connector.call(target).await.map_err(|e| {
         let kind = std::error::Error::source(&e)
             .and_then(|cause| cause.downcast_ref::<io::Error>())
@@ -206,6 +214,7 @@ mod tests {
         .expect("the second address was never tried")
         .unwrap();
         assert_eq!(connected.peer_addr().unwrap(), answering_addr);
+        assert!(connected.nodelay().unwrap());
     }
 
     #[tokio::test]
