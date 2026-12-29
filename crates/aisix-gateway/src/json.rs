@@ -7,19 +7,9 @@
 //! here takes eight bytes at once. Numbers are still `serde_json`'s own, and
 //! so is every value this writer does not take.
 
-use std::cell::Cell;
-
-use bytes::Bytes;
 use serde::de::DeserializeOwned;
 use serde::ser::{self, Error as _, Impossible, Serialize};
 use serde_json::{Error, Result};
-
-/// How much buffer a worker keeps for the next body.
-const KEPT_BUFFER: usize = 256 * 1024;
-
-thread_local! {
-    static BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
-}
 
 /// `serde_json::from_slice`, which checks each string of the body for UTF-8
 /// by itself. Here the body is checked once.
@@ -32,30 +22,21 @@ pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 
 /// `value.to_string()`, which writes through `core::fmt`.
 pub fn to_string(value: &serde_json::Value) -> String {
-    let mut buf = Vec::new();
-    let written = value.serialize(Writer(&mut buf));
-    let text = written.ok().and_then(|()| String::from_utf8(buf).ok());
+    let text = to_vec(value)
+        .ok()
+        .and_then(|buf| String::from_utf8(buf).ok());
     text.unwrap_or_else(|| value.to_string())
 }
 
-/// The bytes of `serde_json::to_vec(value)`, in a buffer of exactly their
-/// size.
-pub(crate) fn to_bytes<T: Serialize + ?Sized>(value: &T) -> Result<Bytes> {
-    // Growing a new buffer would copy the text again at each doubling.
-    let mut buf = BUFFER.take();
-    buf.clear();
+/// `serde_json::to_vec(value)`.
+pub(crate) fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(128);
     if value.serialize(Writer(&mut buf)).is_err() {
         // A value that cannot be written gets `serde_json`'s error.
         buf.clear();
         serde_json::to_writer(&mut buf, value)?;
     }
-    if buf.capacity() > KEPT_BUFFER {
-        buf.shrink_to_fit();
-        return Ok(Bytes::from(buf));
-    }
-    let bytes = Bytes::copy_from_slice(&buf);
-    BUFFER.set(buf);
-    Ok(bytes)
+    Ok(buf)
 }
 
 /// Compact JSON at the end of a buffer. A map key that is no string, an enum
@@ -397,7 +378,7 @@ mod tests {
 
     #[track_caller]
     fn same<T: Serialize + ?Sized>(value: &T) {
-        let ours = to_bytes(value).map(|b| b.to_vec());
+        let ours = to_vec(value);
         let theirs = serde_json::to_vec(value);
         match (ours, theirs) {
             (Ok(ours), Ok(theirs)) => assert_eq!(
@@ -502,17 +483,7 @@ mod tests {
         same(&BTreeMap::from([(1, "a"), (2, "b")]));
         same(&BTreeMap::from([('c', 1)]));
         same(&BTreeMap::from([(vec!["no key"], 1)]));
-        assert!(to_bytes(&BTreeMap::from([(vec!["no key"], 1)])).is_err());
-    }
-
-    #[test]
-    fn a_large_body_does_not_stay_with_the_worker() {
-        for size in [KEPT_BUFFER / 2, KEPT_BUFFER * 5, 3] {
-            same(&"x\n".repeat(size / 2));
-            let kept = BUFFER.take();
-            assert!(kept.capacity() <= KEPT_BUFFER, "{}", kept.capacity());
-            BUFFER.set(kept);
-        }
+        assert!(to_vec(&BTreeMap::from([(vec!["no key"], 1)])).is_err());
     }
 
     #[test]
