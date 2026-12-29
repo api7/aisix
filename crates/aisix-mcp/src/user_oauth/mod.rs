@@ -51,6 +51,15 @@ const LEASE_TTL: Duration = Duration::from_secs(60);
 /// to store what it got.
 const LEASE_MARGIN: Duration = Duration::from_secs(5);
 
+/// How long to wait before each further attempt to store a refreshed token.
+/// The upstream may have ended the previous one, so losing this write signs
+/// the user out.
+const STORE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(200),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+];
+
 /// A token with less than this left is refreshed before it is used.
 const REFRESH_SKEW_SECS: i64 = 60;
 /// How long a stored token is reused here without reading the store, so a
@@ -757,10 +766,11 @@ impl UserOAuthManager {
         }
         flow::add_client(&mut form, server, record.registered_client.as_ref());
         // A refresh outliving its lease would let another gateway spend the
-        // same rotating token, so the request ends before the lease does.
-        let Some(budget) = (lease_taken + LEASE_TTL - LEASE_MARGIN)
-            .checked_duration_since(Instant::now())
-            .map(|left| left.min(server.timeout))
+        // same rotating token, so the request ends before the lease does. Not
+        // sooner: once it is sent, the upstream may already have ended the old
+        // token, and giving up on the answer loses the new one.
+        let Some(budget) =
+            (lease_taken + LEASE_TTL - LEASE_MARGIN).checked_duration_since(Instant::now())
         else {
             return fallback.ok_or_else(|| {
                 UserOAuthError::with_diagnostic(
@@ -824,18 +834,32 @@ impl UserOAuthManager {
         };
         let value = serde_json::to_vec(&refreshed).expect("token record serializes");
         let label_values = TokenLabels::new(server, subject);
-        match self
-            .store
-            .put(
-                NS_TOKEN,
-                key,
-                value,
-                TOKEN_TTL,
-                &label_values.map(),
-                PutCondition::IfVersion(stored.version),
-            )
-            .await
-        {
+        let mut delays = STORE_RETRY_DELAYS.iter();
+        let written = loop {
+            let written = self
+                .store
+                .put(
+                    NS_TOKEN,
+                    key,
+                    value.clone(),
+                    TOKEN_TTL,
+                    &label_values.map(),
+                    PutCondition::IfVersion(stored.version),
+                )
+                .await;
+            // A write whose answer was lost may have landed, in which case the
+            // next one fails its precondition and reads this very record back.
+            let (Err(StoreError::Unavailable), Some(delay)) = (&written, delays.next()) else {
+                break written;
+            };
+            if lease_taken.elapsed() + *delay >= LEASE_TTL {
+                break written;
+            }
+            // Nobody has to wait for the store to use the new token.
+            self.remember(key, &refreshed);
+            tokio::time::sleep(*delay).await;
+        };
+        match written {
             Ok(_) => {
                 self.remember(key, &refreshed);
                 Ok(refreshed.access_token)
@@ -1443,6 +1467,102 @@ mod tests {
 
         assert_eq!(token.as_deref(), Ok("landed"));
         assert_eq!(upstream.refreshes(), 0);
+    }
+
+    /// A store that loses the next few writes of a token record.
+    #[derive(Default)]
+    struct FlakyStore {
+        inner: MemoryStore,
+        failures: std::sync::atomic::AtomicUsize,
+        /// Whether a write reported as failed landed all the same.
+        lands: bool,
+    }
+
+    #[async_trait]
+    impl SharedStore for FlakyStore {
+        async fn get(&self, ns: &str, key: &str) -> Result<Option<StoredValue>, StoreError> {
+            self.inner.get(ns, key).await
+        }
+        async fn put(
+            &self,
+            ns: &str,
+            key: &str,
+            value: Vec<u8>,
+            ttl: Duration,
+            labels: &BTreeMap<&str, &str>,
+            condition: PutCondition,
+        ) -> Result<i64, StoreError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let fails = ns == NS_TOKEN
+                && self
+                    .failures
+                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+            if fails && !self.lands {
+                return Err(StoreError::Unavailable);
+            }
+            let written = self.inner.put(ns, key, value, ttl, labels, condition).await;
+            if fails {
+                return Err(StoreError::Unavailable);
+            }
+            written
+        }
+        async fn delete(&self, ns: &str, key: &str, v: Option<i64>) -> Result<(), StoreError> {
+            self.inner.delete(ns, key, v).await
+        }
+    }
+
+    /// The upstream has ended the old tokens by then, so only the stored copy
+    /// keeps the user signed in past this process.
+    #[tokio::test]
+    async fn a_refreshed_token_is_stored_past_a_store_that_failed_the_write() {
+        for (failures, lands) in [(2, false), (1, true)] {
+            let upstream = RotatingUpstream::start("old", Duration::ZERO, 3600).await;
+            let server = server_at(&upstream.token_url, Duration::from_secs(30));
+            let store = Arc::new(FlakyStore {
+                lands,
+                ..Default::default()
+            });
+            store_token(store.as_ref(), &server, "old", 45).await;
+            store
+                .failures
+                .store(failures, std::sync::atomic::Ordering::SeqCst);
+            let subject = UserSubject::member("u");
+
+            let token = Arc::new(UserOAuthManager::new(store.clone()))
+                .access_token(&server, &subject)
+                .await;
+
+            assert_eq!(token.as_deref(), Ok("new-1"), "lands: {lands}");
+            assert_eq!(upstream.refreshes(), 1);
+            let stored = store.get(NS_TOKEN, &token_key(&server, &subject)).await;
+            let record = decode_token(&stored.unwrap().unwrap()).unwrap();
+            assert_eq!(record.access_token, "new-1", "lands: {lands}");
+            assert_eq!(record.refresh_token.as_deref(), Some("r-1"));
+        }
+    }
+
+    /// The caller gives up at the server's timeout; the refresh does not.
+    #[tokio::test]
+    async fn a_refresh_slower_than_the_server_timeout_still_lands() {
+        let upstream = RotatingUpstream::start("old", Duration::from_millis(600), 3600).await;
+        let server = server_at(&upstream.token_url, Duration::from_millis(200));
+        let store = Arc::new(MemoryStore::default());
+        store_token(store.as_ref(), &server, "old", -1).await;
+        let subject = UserSubject::member("u");
+        let manager = Arc::new(UserOAuthManager::new(store));
+
+        assert_eq!(
+            manager.access_token(&server, &subject).await,
+            Err(UserOAuthFailure::Unavailable)
+        );
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(
+            manager.access_token(&server, &subject).await.as_deref(),
+            Ok("new-1")
+        );
+        assert_eq!(upstream.refreshes(), 1);
     }
 
     /// The copy kept for an outage must not stay the token the refresh ended.
