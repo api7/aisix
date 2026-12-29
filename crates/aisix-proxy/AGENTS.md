@@ -101,7 +101,8 @@ is only justified when something would have read that side of the exchange.
 Gate the refusal on `Guardrail::refuses_unevaluable_input(&chain)` for a
 request-side one and `refuses_unevaluable_output(&chain)` for a response-side
 one. Those fold two conditions per member — the member reads that side, and its
-failure policy is fail-closed — and a chain is `any` over its members. Both
+failure policy is fail-closed, which a monitor row's never is — and a chain is
+`any` over its members. Both
 halves must hold on the same member, which is why there is a combined predicate
 rather than two you could `&&` together: a chain of [output-only fail-closed,
 input-only fail-open] reads the request and contains a fail-closed row, yet

@@ -512,7 +512,7 @@ describe("passthrough guardrails read what providers and clients send", () => {
   });
 });
 
-describe("passthrough streams under a rule that only observes", () => {
+describe("passthrough under a rule that only observes", () => {
   const LOGSTORE = "pt-shapes";
   const CREDENTIAL_REF = "pt_shapes";
   let app: SpawnedApp | undefined;
@@ -546,10 +546,16 @@ describe("passthrough streams under a rule that only observes", () => {
     ]),
   };
 
+  // Names both a Chat and a Messages answer, so which text the client shows is
+  // not known.
+  const AMBIGUOUS = json({ type: "message", role: "assistant", content: [], choices: [] });
+
   beforeAll(async () => {
     const etcd = new EtcdClient();
     if (!(await etcd.ping())) return;
-    upstream = await startUpstream((name) => ["text/event-stream", STREAMS[name]!]);
+    upstream = await startUpstream((name) =>
+      STREAMS[name] ? ["text/event-stream", STREAMS[name]!] : ["application/json", AMBIGUOUS],
+    );
     sls = await startMockSls();
     app = await spawnApp({
       extraEnv: {
@@ -572,7 +578,7 @@ describe("passthrough streams under a rule that only observes", () => {
       name: "shapes-observe",
       enabled: true,
       enforcement_mode: "monitor",
-      hook_point: "output",
+      hook_point: "both",
       kind: "keyword",
       patterns: [{ kind: "literal", value: BLOCK }],
     });
@@ -611,6 +617,23 @@ describe("passthrough streams under a rule that only observes", () => {
     const row = await relay(name);
     expect(row.get("guardrail_blocked") ?? "false").not.toBe("true");
     expect(row.get("guardrail_bypassed_reason")).toBe("unscannable_body");
+  });
+
+  test("a request and a buffered answer that cannot be read go through, recorded as unchecked", async (ctx) => {
+    if (!app || !upstream) return ctx.skip();
+    const ask = Buffer.from(json({ model: "m", messages: [{ role: "user", content: "hi" }] }));
+    for (const [body, headers] of [
+      [Buffer.from("not gzip"), { "content-encoding": "gzip" }],
+      [ask, {}],
+    ] as const) {
+      const res = await post(app, "v1/ambiguous", body, headers);
+      expect(await res.text()).toBe(AMBIGUOUS);
+      expect(res.status).toBe(200);
+      expect(upstream.bodies.at(-1)!.equals(body)).toBe(true);
+      const id = res.headers.get("x-aisix-request-id")!;
+      const row = await waitForSlsLog(sls!, LOGSTORE, (log) => log.get("request_id") === id, "usage");
+      expect(row.get("guardrail_bypassed_reason")).toBe("unscannable_body");
+    }
   });
 });
 
@@ -767,6 +790,9 @@ test("a path is served by the route that claims it as forwarded", async (ctx) =>
       expect(await status(path), path).toBe(200);
     }
     expect(paths).toEqual(["/v1/chat", "/v1/chat", "/v1/chat", "/v1/v1/files", "/v1/filesystem//x/"]);
+    // With no rule to read it, a body the gateway cannot decode is relayed.
+    const unreadable = await post(app, "chat", "not gzip", { "content-encoding": "gzip" });
+    expect(unreadable.status, await unreadable.text()).toBe(200);
   } finally {
     await app.exit();
     server.close();
