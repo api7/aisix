@@ -105,7 +105,7 @@ fn record_unusable_target(
         target_model: if is_routing_request { name } else { "" },
         model_id: &attempt.id,
     };
-    let (index, kind) = routing.begin_attempt(target);
+    let (index, kind) = routing.begin_attempt(&state.runtime_status, target);
     routing.record(
         state,
         AttemptRecord {
@@ -120,6 +120,7 @@ fn record_unusable_target(
             error_message: attempt_error_message(err),
             latency_ms: 0,
             dispatched: false,
+            request_error: false,
         },
     );
     crate::routing::log_attempt_failure(request_id, name, 1, err, true, fallback_statuses);
