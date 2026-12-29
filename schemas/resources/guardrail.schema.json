@@ -475,7 +475,7 @@
       "description": "In-process literal/regex blocklist. Always available.",
       "properties": {
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -556,7 +556,7 @@
           "description": "IAM credentials for Bedrock requests."
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -581,8 +581,8 @@
           "type": "boolean"
         },
         "guardrail_id": {
-          "description": "Guardrail identifier issued by the AWS console.",
-          "maxLength": 64,
+          "description": "Guardrail identifier issued by the AWS console, or its ARN.",
+          "maxLength": 2048,
           "minLength": 1,
           "type": "string"
         },
@@ -661,7 +661,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -780,7 +780,7 @@
           "type": "array"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -953,7 +953,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -968,7 +968,6 @@
           "type": "boolean"
         },
         "endpoint": {
-          "default": null,
           "description": "Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.",
           "minLength": 1,
           "type": "string"
@@ -1101,7 +1100,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1116,7 +1115,6 @@
           "type": "boolean"
         },
         "endpoint": {
-          "default": null,
           "description": "Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.",
           "minLength": 1,
           "type": "string"
@@ -1230,7 +1228,7 @@
       "description": "Built-in sensitive-data detection and redaction inside AISIX. Built-in detectors and custom regex patterns can mask matched spans or block traffic on input, output, or both, including streaming output. Always available and does not call an external service.",
       "properties": {
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1360,7 +1358,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1375,7 +1373,6 @@
           "type": "boolean"
         },
         "endpoint": {
-          "default": null,
           "description": "Endpoint override, e.g. a regional or self-hosted Lakera deployment. The gateway appends `/v2/guard`. Defaults to `https://api.lakera.ai`.",
           "minLength": 1,
           "type": "string"
@@ -1477,7 +1474,7 @@
           "type": "object"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1492,7 +1489,6 @@
           "type": "boolean"
         },
         "endpoint": {
-          "default": null,
           "description": "Endpoint override, such as an Azure OpenAI deployment. AISIX appends `/moderations`. Defaults to `https://api.openai.com/v1`.",
           "minLength": 1,
           "type": "string"
@@ -1578,7 +1574,7 @@
           "type": "string"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1774,6 +1770,7 @@
           "default": [],
           "description": "Example texts whose meaning is PERMITTED. When non-empty, a screened text that clears none of them blocks — an allow-list narrows traffic to the listed topics. Empty (the default) means \"no allow-list\": only `deny_examples` can block.",
           "items": {
+            "minLength": 1,
             "type": "string"
           },
           "maxItems": 100,
@@ -1787,7 +1784,7 @@
           "type": "number"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -1795,6 +1792,7 @@
           "default": [],
           "description": "Example texts whose meaning must be REFUSED. A screened text scoring at or above `deny_threshold` against any of them blocks.",
           "items": {
+            "minLength": 1,
             "type": "string"
           },
           "maxItems": 100,
@@ -1813,7 +1811,6 @@
           "type": "string"
         },
         "embedding_model": {
-          "default": "",
           "description": "Alias of an `embedding`-kind Model used to embed both the examples and the screened text. Must resolve in the same environment as this guardrail.\n\nDefaulted at the TYPE level and required by the strict write schema instead: a row the loader cannot deserialize is skipped whole, and a screening row that vanishes is a guardrail that stopped screening. Empty resolves to nothing, so the row degrades per `fail_open` — fail-closed by default — rather than disappearing.",
           "minLength": 1,
           "type": "string"
@@ -1927,7 +1924,7 @@
       "description": "Screening by an operator-supplied script the gateway runs in a sandboxed engine, for a screening service that speaks its own protocol. The script can allow, block, or rewrite content. Applies on input, output, or both, including streaming output.",
       "properties": {
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -2082,7 +2079,7 @@
           "type": "boolean"
         },
         "created_at": {
-          "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+          "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
           "format": "date-time",
           "type": "string"
         },
@@ -2146,7 +2143,7 @@
   ],
   "properties": {
     "created_at": {
-      "description": "RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.",
+      "description": "RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.",
       "format": "date-time",
       "type": "string"
     },

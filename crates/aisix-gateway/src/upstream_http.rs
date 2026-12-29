@@ -41,13 +41,16 @@ pub struct UpstreamHttpConfig {
     /// The Realtime dial — the one outbound stack with no deadline of its
     /// own — spends it on the WebSocket handshake exchange too.
     pub connect_timeout: Option<Duration>,
-    /// Idle time before the kernel sends the first TCP keepalive probe.
+    /// Idle time before the kernel sends the first TCP keepalive probe;
+    /// `None` turns keepalive off, whatever the two fields below say.
     /// Keeps a long wait for a slow first token from being reaped by a NAT
     /// or LB idle timer.
     pub tcp_keepalive: Option<Duration>,
-    /// Interval between subsequent keepalive probes.
+    /// Interval between subsequent keepalive probes; `None` is the
+    /// kernel's own.
     pub tcp_keepalive_interval: Option<Duration>,
-    /// Unacknowledged probes before the kernel drops the connection.
+    /// Unacknowledged probes before the kernel drops the connection; `None`
+    /// is the kernel's own.
     pub tcp_keepalive_retries: Option<u32>,
     /// How long an idle connection may sit in the pool before it is
     /// discarded. Must stay below the shortest idle timeout on the path to
@@ -171,7 +174,7 @@ pub fn caller_chosen_peer_client_builder_for(
 
 pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
     let cfg = config();
-    let mut b = reqwest::Client::builder()
+    let b = reqwest::Client::builder()
         .user_agent(format!("aisix/{}", &*aisix_core::BUILD_VERSION))
         // Every client in the process resolves through the one cache, so
         // a burst of new connections to a host costs one lookup however
@@ -179,17 +182,24 @@ pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
         // and per-guardrail ones rebuilt on each configuration snapshot.
         // Per-name overrides (`resolve_to_addrs`, the private-link
         // address pin) still apply on top and never reach it.
-        .dns_resolver(crate::dns_cache::shared())
+        .dns_resolver(crate::dns_cache::shared());
+    connection_settings(b, cfg)
+}
+
+fn connection_settings(
+    b: reqwest::ClientBuilder,
+    cfg: &UpstreamHttpConfig,
+) -> reqwest::ClientBuilder {
+    // reqwest fills in 15 seconds and 3 probes for whatever is not passed,
+    // and any one of the three turns keepalive on.
+    let keepalive = cfg.tcp_keepalive.is_some();
+    let mut b = b
         .pool_idle_timeout(cfg.pool_idle_timeout)
-        .tcp_keepalive(cfg.tcp_keepalive);
+        .tcp_keepalive(cfg.tcp_keepalive)
+        .tcp_keepalive_interval(cfg.tcp_keepalive_interval.filter(|_| keepalive))
+        .tcp_keepalive_retries(cfg.tcp_keepalive_retries.filter(|_| keepalive));
     if let Some(d) = cfg.connect_timeout {
         b = b.connect_timeout(d);
-    }
-    if let Some(d) = cfg.tcp_keepalive_interval {
-        b = b.tcp_keepalive_interval(d);
-    }
-    if let Some(n) = cfg.tcp_keepalive_retries {
-        b = b.tcp_keepalive_retries(n);
     }
     if let Some(n) = cfg.pool_max_idle_per_host {
         b = b.pool_max_idle_per_host(n);
@@ -557,6 +567,50 @@ mod tests {
         // reqwest's own default is 90s; anything at or above that reopens
         // the stale-pooled-connection window this config exists to close.
         assert!(cfg.pool_idle_timeout.unwrap() < Duration::from_secs(90));
+    }
+
+    /// The keepalive timer of a pooled connection, as the kernel shows it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn keepalive_is_on_by_default_and_a_zero_idle_time_turns_it_off() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn keepalive_armed(cfg: &UpstreamHttpConfig) -> bool {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, peer) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0; 1024]).await.unwrap();
+                sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                (sock, peer)
+            });
+            let client = connection_settings(reqwest::Client::builder().no_proxy(), cfg)
+                .build()
+                .unwrap();
+            client.get(format!("http://{addr}/")).send().await.unwrap();
+            let (_sock, peer) = server.await.unwrap();
+            // The client end's line: its own port, the server's, and the
+            // active timer (02 is keepalive).
+            let local = format!("0100007F:{:04X}", peer.port());
+            let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+            let line = table
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>())
+                .find(|f| f.get(1) == Some(&local.as_str()))
+                .expect("the pooled connection is open");
+            line[5].starts_with("02:")
+        }
+
+        assert!(keepalive_armed(&UpstreamHttpConfig::default()).await);
+        assert!(
+            !keepalive_armed(&UpstreamHttpConfig {
+                tcp_keepalive: None,
+                ..UpstreamHttpConfig::default()
+            })
+            .await
+        );
     }
 
     #[test]

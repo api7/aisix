@@ -594,7 +594,7 @@
           "type": "string"
         },
         "prefix": {
-          "description": "Key prefix the partition path is appended to, e.g. `ai-gateway`. The full key is `<prefix>/org=…/env=…/table=…/dt=…/hh=…/<file>`.",
+          "description": "Key prefix the partition path is appended to, e.g. `ai-gateway`. The full key is `<prefix>/dt=…/hh=…/<file>`, so give each deployment sharing a bucket its own prefix.",
           "minLength": 1,
           "type": "string"
         },

@@ -691,9 +691,9 @@ impl McpGateway {
     /// snapshot: a `type: mcp` server is reached through an [`EphemeralBridge`]
     /// (connect per request), a `type: openapi` server through an
     /// [`OpenApiBridge`] that serves tools generated from its spec. Disabled
-    /// servers are skipped. Registration order follows the snapshot's
-    /// iteration order; duplicate names are deduped (first wins) by
-    /// [`McpGateway::new`], though the Admin API already enforces uniqueness.
+    /// servers are skipped, and so is a row whose name currently resolves to
+    /// another row. Registration order follows the snapshot's iteration
+    /// order.
     pub fn from_snapshot(snapshot: &AisixSnapshot) -> Self {
         Self::from_snapshot_for_request(
             snapshot,
@@ -727,7 +727,15 @@ impl McpGateway {
             .mcp_servers
             .entries()
             .into_iter()
-            .filter(|entry| entry.value.enabled)
+            .filter(|entry| {
+                // Access, limits and guardrails resolve a name to one row, so
+                // a second row under the same name is never dispatched to.
+                entry.value.enabled
+                    && snapshot
+                        .mcp_servers
+                        .get_by_name(&entry.value.name)
+                        .is_some_and(|current| current.id == entry.id)
+            })
             .map(|entry| {
                 // Here, not inside one bridge constructor: `type: mcp` and
                 // `type: openapi` rows share the credential fields, so the

@@ -193,7 +193,8 @@ pub struct ObjectStoreConfig {
     pub bucket: String,
 
     /// Key prefix the partition path is appended to, e.g. `ai-gateway`.
-    /// The full key is `<prefix>/org=…/env=…/table=…/dt=…/hh=…/<file>`.
+    /// The full key is `<prefix>/dt=…/hh=…/<file>`, so give each deployment
+    /// sharing a bucket its own prefix.
     #[schemars(length(min = 1))]
     pub prefix: String,
 
@@ -401,11 +402,19 @@ pub struct ObservabilityExporter {
     pub kind: ExporterKind,
 
     /// Request headers whose values this exporter records, by lowercase name. A header the request did not send is left out; a header sent more than once is joined with `, `. Values are stripped of control characters and capped at 256 characters. Credential headers (such as `authorization`, `x-api-key` and `cookie`) and duplicate names are refused. Recording a header never changes what is forwarded upstream. When omitted, no request header is recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "header_names",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub request_headers: Vec<String>,
 
     /// Upstream response headers whose values this exporter records for each attempt, by lowercase name, read off that attempt's upstream response. Values follow the same rules as `request_headers`. Credential headers, `set-cookie` and duplicate names are refused. When omitted, no upstream response header is recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "header_names",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub upstream_response_headers: Vec<String>,
 
     /// Optional rolling capture of the SSE response frames.
@@ -423,6 +432,19 @@ pub struct ObservabilityExporter {
 
 const fn default_true() -> bool {
     true
+}
+
+/// Header names are matched in lowercase, so that is how they are held,
+/// whatever case the document spells them in.
+fn header_names<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let mut names: Vec<String> = Vec::new();
+    for name in Vec::<String>::deserialize(d)? {
+        let name = name.to_ascii_lowercase();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 impl Resource for ObservabilityExporter {
@@ -647,6 +669,21 @@ mod tests {
         ] {
             assert_eq!(both(&doc), (accepted, accepted), "{doc}");
         }
+    }
+
+    /// A stored name is held in the lowercase form it is matched in, once.
+    #[test]
+    fn header_names_are_held_in_lowercase_without_repeats() {
+        let e: ObservabilityExporter = serde_json::from_value(serde_json::json!({
+            "name": "x",
+            "kind": "otlp_http",
+            "endpoint": "https://x",
+            "request_headers": ["X-Sub-User", "x-sub-user", "Authorization"],
+            "upstream_response_headers": ["X-Region", "Set-Cookie"],
+        }))
+        .unwrap();
+        assert_eq!(e.request_headers, ["x-sub-user", "authorization"]);
+        assert_eq!(e.upstream_response_headers, ["x-region", "set-cookie"]);
     }
 
     /// Both header lists on every kind: lowercase token names only, no

@@ -4229,8 +4229,8 @@ mod tests {
             ),
         ));
         let mut snap = AisixSnapshot::new();
-        snap.guardrails = guardrails;
-        snap.guardrail_attachments = attachments;
+        snap.guardrails = guardrails.into();
+        snap.guardrail_attachments = attachments.into();
         LiveGuardrailIndex::new_with_sink(
             SnapshotHandle::new(snap),
             None,
@@ -4659,8 +4659,8 @@ mod tests {
         handle.prepare_with(&preparer);
 
         let publish = || {
-            let next = handle.load().as_ref().clone();
-            next.guardrails.insert(entry(
+            let mut next = handle.load().as_ref().clone();
+            Arc::make_mut(&mut next.guardrails).insert(entry(
                 "kw",
                 "g-1",
                 parse(r#"{"name":"kw","kind":"keyword","patterns":[]}"#),
@@ -4724,16 +4724,15 @@ mod tests {
         // structural clone shares the guardrail rows, so their table's
         // generation rides along unchanged.
         for _ in 0..5 {
-            let next = handle.load().as_ref().clone();
-            next.apikeys
-                .insert(aisix_core::resource::ResourceEntry::new(
-                    "k-1",
-                    serde_json::from_str::<aisix_core::models::ApiKey>(
-                        r#"{"key_hash":"abc","allowed_models":["m"]}"#,
-                    )
-                    .unwrap(),
-                    1,
-                ));
+            let mut next = handle.load().as_ref().clone();
+            Arc::make_mut(&mut next.apikeys).insert(aisix_core::resource::ResourceEntry::new(
+                "k-1",
+                serde_json::from_str::<aisix_core::models::ApiKey>(
+                    r#"{"key_hash":"abc","allowed_models":["m"]}"#,
+                )
+                .unwrap(),
+                1,
+            ));
             handle.store(next);
         }
 
@@ -4768,8 +4767,8 @@ mod tests {
 
         // A fourth attachment onto an existing guardrail: the index has
         // to change, the three instances behind it must not.
-        let next = handle.load().as_ref().clone();
-        next.guardrail_attachments.insert(attachment_entry(
+        let mut next = handle.load().as_ref().clone();
+        Arc::make_mut(&mut next.guardrail_attachments).insert(attachment_entry(
             "a-4",
             parse_attachment(r#"{"guardrail_id":"g-1","scope_type":"env","priority":1}"#),
         ));
@@ -4788,8 +4787,8 @@ mod tests {
 
         // Now change one row's content: that one — and only that one —
         // is reconstructed.
-        let next = handle.load().as_ref().clone();
-        next.guardrails.insert(entry(
+        let mut next = handle.load().as_ref().clone();
+        Arc::make_mut(&mut next.guardrails).insert(entry(
             "kw-2",
             "g-2",
             parse(r#"{"name":"kw-2","kind":"keyword","patterns":[{"kind":"literal","value":"SECRET"}]}"#),

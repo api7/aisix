@@ -20,6 +20,7 @@ mod reclaim;
 use crate::resource::{Resource, ResourceEntry};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
@@ -39,15 +40,54 @@ pub fn pending_reclaim() -> usize {
 /// coincide with the value a cache is holding.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// The ids of every row carrying one name. A set rather than a list for the
+/// kinds whose rows all share a name (`budgets`), where adding a row must
+/// not cost the number of rows already there.
+#[derive(Debug, Clone)]
+enum NameOwners {
+    One(Arc<str>),
+    Many(Arc<HashSet<Arc<str>>>),
+}
+
+impl NameOwners {
+    fn add(&mut self, id: Arc<str>) {
+        match self {
+            Self::One(only) if *only == id => {}
+            Self::One(only) => *self = Self::Many(Arc::new(HashSet::from([only.clone(), id]))),
+            Self::Many(ids) => {
+                Arc::make_mut(ids).insert(id);
+            }
+        }
+    }
+
+    /// Returns whether no owner is left.
+    fn remove(&mut self, id: &str) -> bool {
+        match self {
+            Self::One(only) => only.as_ref() == id,
+            Self::Many(ids) => {
+                Arc::make_mut(ids).remove(id);
+                ids.is_empty()
+            }
+        }
+    }
+}
+
 /// Per-kind table with primary id-index and secondary name-index.
 ///
 /// Both indices point at the same `Arc<ResourceEntry<T>>` so there is no
 /// duplicate storage — the name map just holds ids.
+///
+/// Nothing makes a name unique in etcd: replacing a resource by writing the
+/// new one before deleting the old puts two rows under one name. The name
+/// map keeps the id of every row carrying a name, and
+/// [`ResourceTable::get_by_name`] picks the latest write among them, so
+/// removing or renaming one row leaves the name with the others, and the
+/// answer does not depend on the order the rows were inserted in.
 #[derive(Debug)]
 pub struct ResourceTable<T: Resource> {
     // Index strings are immutable and shared across copy-on-write snapshots.
     by_id: DashMap<Arc<str>, Arc<ResourceEntry<T>>>,
-    by_name: DashMap<Arc<str>, Arc<str>>,
+    by_name: DashMap<Arc<str>, NameOwners>,
     /// Cached entry count, maintained by [`ResourceTable::insert`] /
     /// [`ResourceTable::remove`]. DashMap's own `len()` / `is_empty()`
     /// visit every shard (a CAS pair per shard), so per-request
@@ -148,15 +188,17 @@ impl<T: Resource> ResourceTable<T> {
         let id: Arc<str> = Arc::from(entry.id.as_str());
         let name: Arc<str> = Arc::from(entry.value.name());
 
-        if let Some(old) = self.by_id.get(id.as_ref()) {
+        if let Some(old) = self.get_by_id(&id) {
             let old_name = old.value.name();
             if old_name != name.as_ref() {
-                // Only clear the old mapping if it still points at us.
-                self.by_name.remove_if(old_name, |_, v| v == &id);
+                self.unindex_name(old_name, &id);
             }
         }
 
-        self.by_name.insert(name, id.clone());
+        self.by_name
+            .entry(name)
+            .and_modify(|owners| owners.add(id.clone()))
+            .or_insert_with(|| NameOwners::One(id.clone()));
         // Provisional increment BEFORE the map insert, corrected after a
         // replace. Orders the count so it can only ever read high during
         // a mutation window, never low: the empty fast paths may take
@@ -169,12 +211,17 @@ impl<T: Resource> ResourceTable<T> {
         self.bump_generation();
     }
 
+    /// Take `id` off `name`, dropping the name once no row carries it.
+    fn unindex_name(&self, name: &str, id: &str) {
+        self.by_name
+            .remove_if_mut(name, |_, owners| owners.remove(id));
+    }
+
     /// Remove by id; also removes the matching name index entry.
     pub fn remove(&self, id: &str) -> Option<Arc<ResourceEntry<T>>> {
         let (_, entry) = self.by_id.remove(id)?;
         self.count.fetch_sub(1, Ordering::Relaxed);
-        let name = entry.value.name();
-        self.by_name.remove_if(name, |_, v| v.as_ref() == id);
+        self.unindex_name(entry.value.name(), id);
         self.bump_generation();
         Some(entry)
     }
@@ -183,24 +230,31 @@ impl<T: Resource> ResourceTable<T> {
         self.by_id.get(id).map(|r| r.clone())
     }
 
+    /// The row carrying `name`; among several, the one with the highest
+    /// revision, then the highest id (rows written by one etcd transaction
+    /// share a revision).
     pub fn get_by_name(&self, name: &str) -> Option<Arc<ResourceEntry<T>>> {
-        // Release the name shard before taking the id shard, since updates
-        // acquire them in the opposite order.
-        let id = self.by_name.get(name)?.clone();
-        self.get_by_id(&id)
+        // The id shard is taken under the name shard here, so no update may
+        // take them in the opposite order.
+        match self.by_name.get(name)?.value() {
+            NameOwners::One(id) => self.get_by_id(id),
+            NameOwners::Many(ids) => ids
+                .iter()
+                .filter_map(|id| self.get_by_id(id))
+                .max_by(|a, b| (a.revision, &a.id).cmp(&(b.revision, &b.id))),
+        }
     }
 
     /// True if a different id already owns `name`. Used for duplicate-name
     /// detection on admin create/update (`self_id` = the id being updated,
     /// None for create).
     pub fn name_conflicts(&self, name: &str, self_id: Option<&str>) -> bool {
-        match self.by_name.get(name) {
-            Some(existing_id) => match self_id {
-                Some(me) => existing_id.as_ref() != me,
-                None => true,
-            },
-            None => false,
-        }
+        self.by_name
+            .get(name)
+            .is_some_and(|owners| match owners.value() {
+                NameOwners::One(id) => Some(id.as_ref()) != self_id,
+                NameOwners::Many(ids) => ids.iter().any(|id| Some(id.as_ref()) != self_id),
+            })
     }
 
     /// Snapshot of all entries. Callers get owned `Arc` clones, so iteration
@@ -531,6 +585,40 @@ mod tests {
         assert!(t.name_conflicts("alpha", None));
         assert!(!t.name_conflicts("alpha", Some("a-1"))); // updating self is fine
         assert!(t.name_conflicts("alpha", Some("other")));
+    }
+
+    /// Every order of arrival ends on the same row, and the name follows
+    /// the rows that still carry it.
+    #[test]
+    fn a_shared_name_resolves_to_the_latest_write() {
+        let row = |id: &str, name: &str, revision| {
+            let mut e = entry(id, name);
+            e.revision = revision;
+            e
+        };
+        let owner = |t: &ResourceTable<Item>| t.get_by_name("n").map(|e| e.id.clone());
+        let rows = [("a", 7), ("c", 5), ("b", 7)];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let t = ResourceTable::<Item>::new();
+            for i in order {
+                t.insert(row(rows[i].0, "n", rows[i].1));
+            }
+            // Revision first, id on a tie.
+            assert_eq!(owner(&t).as_deref(), Some("b"), "{order:?}");
+            t.remove("b");
+            assert_eq!(owner(&t).as_deref(), Some("a"));
+            // A rename away, on a copy: the original keeps its answer.
+            let copy = t.clone();
+            copy.insert(row("a", "m", 8));
+            assert_eq!(owner(&copy).as_deref(), Some("c"));
+            assert_eq!(owner(&t).as_deref(), Some("a"));
+            // A rewrite in place counts as the latest write.
+            t.insert(row("c", "n", 9));
+            assert_eq!(owner(&t).as_deref(), Some("c"));
+            t.remove("c");
+            t.remove("a");
+            assert_eq!(owner(&t), None);
+        }
     }
 
     #[test]
