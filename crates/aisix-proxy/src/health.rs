@@ -1010,6 +1010,14 @@ impl ModelRuntimeStatusTracker {
         );
     }
 
+    /// Drop the result of a failed background check for a model that is no
+    /// longer checked. Leaves every other model untouched.
+    pub(crate) fn forget_failed_check(&self, model_id: &str) {
+        if self.entries.get(model_id).is_some_and(|e| e.unhealthy) {
+            self.clear_unhealthy(model_id);
+        }
+    }
+
     pub fn clear_unhealthy(&self, model_id: &str) {
         if let Some(mut entry) = self.entries.get_mut(model_id) {
             entry.unhealthy = false;

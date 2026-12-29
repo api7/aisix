@@ -25,6 +25,11 @@ use crate::health::ModelRuntimeStatusTracker;
 /// accounts) is dampened.
 const MAX_CONCURRENT_BACKGROUND_CHECKS: usize = 4;
 
+/// Whether the chat probe can say anything about this model.
+fn is_probeable(model: &Model) -> bool {
+    !model.is_routing() && !model.is_embedding() && upstream_template_is_probeable(model)
+}
+
 /// Whether a direct model's upstream id is a concrete string the prober
 /// can send. A wildcard alias row whose `model_name` template is itself a
 /// glob (`openai/*` → `"*"`) or absent has no concrete id — probing would
@@ -48,18 +53,16 @@ pub async fn run_background_model_check_once(
     let mut tasks = Vec::new();
     for entry in snapshot.models.entries() {
         let model = &entry.value;
-        if model.is_routing() {
-            continue;
-        }
-        if !upstream_template_is_probeable(model) {
-            continue;
-        }
-        let Some(cfg) = model.background_model_check.as_ref() else {
+        let Some(cfg) = model
+            .background_model_check
+            .as_ref()
+            .filter(|cfg| cfg.enabled && is_probeable(model))
+        else {
+            // Nothing checks this model any more, so what an earlier check
+            // found no longer applies.
+            tracker.forget_failed_check(&entry.id);
             continue;
         };
-        if !cfg.enabled {
-            continue;
-        }
         let id = entry.id.clone();
         let model = model.clone();
         let cfg = cfg.clone();
@@ -101,7 +104,7 @@ async fn run_one(
             if let Some(ignored) = status.filter(|s| cfg.ignore_statuses.contains(s)) {
                 tracker.record_ignored_check(id, ignored, crate::health::IGNORED_TRANSIENT_ERROR);
             } else {
-                tracker.mark_unhealthy(id, status, "background_check_failed");
+                tracker.mark_unhealthy(id, status, crate::health::BACKGROUND_CHECK_FAILED);
             }
         }
     }

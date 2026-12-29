@@ -273,4 +273,51 @@ describe("background health e2e", () => {
     const row = rows.find((item) => item.display_name === "bg-stale-short")!;
     expect(row.status).toBe("unhealthy");
   });
+
+  test("a model that is no longer checked, or that a chat probe cannot check, is not unhealthy", async (ctx) => {
+    if (!etcdReachable || !app || !admin || !seed || !unhealthyUpstream) {
+      ctx.skip();
+      return;
+    }
+
+    const pk = await seed.createProviderKey({
+      display_name: "bg-dropped-pk",
+      api_key: "sk-mock",
+      api_base: `${unhealthyUpstream.baseUrl}/v1`,
+    });
+    const base = {
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+    };
+    const background_model_check = {
+      enabled: true,
+      interval_seconds: 5,
+      timeout_seconds: 10,
+      prompt: "Respond with OK",
+      max_tokens: 8,
+      ignore_statuses: [],
+      stale_after_seconds: 90,
+    };
+    const embedding = await seed.createModel({
+      ...base,
+      display_name: "bg-embedding",
+      embedding: { dimensions: 3, normalize: true },
+      background_model_check,
+    });
+    const dropped = await seed.createModel({
+      ...base,
+      display_name: "bg-dropped",
+      background_model_check,
+    });
+    const status = async (id: string) =>
+      (await admin!.listModelStatuses()).find((row) => row.id === id)?.status;
+
+    await waitConfigPropagation(async () => (await status(dropped.id)) === "unhealthy");
+    // Seeded first, so the round that checked `bg-dropped` covered it too.
+    expect(await status(embedding.id)).toBe("healthy");
+
+    await seed.update("models", dropped.id, { ...base, display_name: "bg-dropped" });
+    await waitConfigPropagation(async () => (await status(dropped.id)) === "healthy");
+  });
 });
