@@ -299,6 +299,11 @@ pub(crate) fn emit(
     };
     let mut event = event;
     let mut dispatched = attempt.as_ref().is_some_and(|a| a.dispatched);
+    if let Some(call) = &ctx.route.answered_call {
+        dispatched = true;
+        event.upstream_latency_ms =
+            crate::attempt::measured_ms(call.took.unwrap_or_else(|| call.started.elapsed()));
+    }
     if let Some(usage) = cancelled_usage {
         dispatched |= usage.answered_after_ms.is_some();
         usage.apply(&mut event);
@@ -383,6 +388,7 @@ fn base_event(
         // Empty everywhere else, exactly as those families' own events
         // leave the fields they do not fill.
         passthrough_route_name: ctx.route.passthrough_route.clone(),
+        client_identity: ctx.route.client_identity.clone(),
         mcp_server_name: ctx.route.mcp_server.clone(),
         mcp_tool_name: ctx.route.mcp_tool.clone(),
         a2a_agent_name: ctx.route.a2a_agent.clone(),
@@ -400,20 +406,16 @@ fn base_event(
             .unwrap_or_default(),
         ..Default::default()
     };
-    // The caller's identity, from the [`ClientContext`] the client-facing
-    // families resolve, or from the auth extractor alone on `/mcp` and
-    // `/a2a`, which never build one. Both read the same `api_key` row.
-    match ctx.client.as_ref() {
-        Some(client) => {
-            usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller)
-        }
-        None => {
-            event.client_source_ip.clone_from(&ctx.origin.source_ip);
-            event.client_user_agent.clone_from(&ctx.origin.user_agent);
-            if let Some(auth) = ctx.auth.as_ref() {
-                usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
-            }
-        }
+    if ctx.client.is_none() {
+        event.client_source_ip.clone_from(&ctx.origin.source_ip);
+        event.client_user_agent.clone_from(&ctx.origin.user_agent);
+    }
+    // From the key itself where there is one: a handler that authenticates
+    // on its own registers its [`ClientContext`] before it knows the caller.
+    if let Some(auth) = ctx.auth.as_ref() {
+        usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+    } else if let Some(client) = ctx.client.as_ref() {
+        usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
     }
     // Anonymous traffic must not read as the principal's own here either
     // (see `AuthenticatedKey::anonymous`).

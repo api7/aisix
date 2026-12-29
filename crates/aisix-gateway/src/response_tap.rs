@@ -651,6 +651,7 @@ pub type SseObserver =
 pub enum SseCredential<'a> {
     Header(&'a str),
     Secret(&'a str),
+    Cookie(&'a str),
     Url(&'a str),
 }
 
@@ -679,7 +680,7 @@ pub fn note_sse_credential_headers<'a>(
                     observe(SseCredential::Header(value));
                     if name == header::COOKIE {
                         for (_, token) in value.split(';').filter_map(|pair| pair.split_once('=')) {
-                            observe(SseCredential::Secret(token.trim()));
+                            observe(SseCredential::Cookie(token.trim()));
                         }
                     }
                 }
@@ -914,7 +915,7 @@ impl SseRead {
 
 impl Drop for SseRead {
     fn drop(&mut self) {
-        self.observe(|recorder| recorder.finish(SseEnd::Dropped));
+        self.observe(SseRecorder::stop_reading);
     }
 }
 

@@ -59,6 +59,72 @@ pub const CACHE_LAYER_HEADER: &str = "x-aisix-cache-layer";
 /// and the stored entry (4 decimal places). Absent otherwise.
 pub const CACHE_SIMILARITY_HEADER: &str = "x-aisix-cache-similarity";
 
+/// The provider, credential and bridge that serve `model`.
+fn resolve_target<'m, 'b>(
+    state: &ProxyState,
+    snapshot: &AisixSnapshot,
+    model: &'m aisix_core::Model,
+    native_body: Option<&'b serde_json::Value>,
+) -> Result<
+    (
+        &'m str,
+        Arc<aisix_core::ResourceEntry<aisix_core::ProviderKey>>,
+        ChatTarget<'b>,
+    ),
+    BridgeError,
+> {
+    let provider = crate::dispatch::require_provider(model)
+        .map_err(|_| BridgeError::Config("model has no provider".into()))?;
+    let pk = crate::dispatch::resolve_provider_key(snapshot, model)
+        .map_err(|_| BridgeError::Config("model references unknown provider_key_id".into()))?;
+    // Two-tier dispatch: specialized vendor (ProviderKey.provider) first,
+    // then adapter family (ProviderKey.adapter).
+    let target = ChatTarget::resolve(state, model, &pk.value, native_body).ok_or_else(|| {
+        BridgeError::Config(format!(
+            "no bridge registered for provider_key provider={:?} adapter={:?}",
+            pk.value.provider, pk.value.adapter
+        ))
+    })?;
+    Ok((provider, pk, target))
+}
+
+/// A target its own configuration keeps from being called is a failed
+/// attempt like any other, so the row and the log say why it never serves.
+fn record_unusable_target(
+    state: &ProxyState,
+    routing: &mut RoutingTelemetry,
+    request_id: &str,
+    attempt: &crate::routing::AttemptModel,
+    is_routing_request: bool,
+    fallback_statuses: &[u16],
+    err: &BridgeError,
+) {
+    let name = attempt.model.display_name.as_str();
+    let target = crate::attempt::AttemptTarget {
+        display_name: name,
+        target_model: if is_routing_request { name } else { "" },
+        model_id: &attempt.id,
+    };
+    let (index, kind) = routing.begin_attempt(target);
+    routing.record(
+        state,
+        AttemptRecord {
+            index,
+            kind,
+            target_model: target.target_model.to_owned(),
+            target_model_id: attempt.id.clone(),
+            provider_key_id: attempt.model.provider_key_id.clone().unwrap_or_default(),
+            status: err.http_status(),
+            success: false,
+            error_class: routing_error_class(err).to_string(),
+            error_message: attempt_error_message(err),
+            latency_ms: 0,
+            dispatched: false,
+        },
+    );
+    crate::routing::log_attempt_failure(request_id, name, 1, err, true, fallback_statuses);
+}
+
 struct DispatchFailure {
     model_id: Option<String>,
     charge: Option<UpstreamCharge>,
@@ -2149,27 +2215,24 @@ async fn dispatch(
 
         'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
             let model = &attempt.model;
-            let Ok(provider) = crate::dispatch::require_provider(model) else {
-                last_reserve_reject = None;
-                last_err = Some(BridgeError::Config("model has no provider".into()));
-                continue 'targets;
-            };
-            let Ok(pk_entry) = crate::dispatch::resolve_provider_key(snapshot, model) else {
-                last_reserve_reject = None;
-                last_err = Some(BridgeError::Config(
-                    "model references unknown provider_key_id".into(),
-                ));
-                continue 'targets;
-            };
-            let Some(target) =
-                ChatTarget::resolve(state, model, &pk_entry.value, native_body.as_ref())
-            else {
-                last_reserve_reject = None;
-                last_err = Some(BridgeError::Config(
-                    "no bridge registered for provider_key".into(),
-                ));
-                continue 'targets;
-            };
+            let (provider, pk_entry, target) =
+                match resolve_target(state, snapshot, model, native_body.as_ref()) {
+                    Ok(resolved) => resolved,
+                    Err(err) => {
+                        record_unusable_target(
+                            state,
+                            &mut stream_routing,
+                            request_id,
+                            attempt,
+                            is_routing_request,
+                            fallback_statuses,
+                            &err,
+                        );
+                        last_reserve_reject = None;
+                        last_err = Some(err);
+                        continue 'targets;
+                    }
+                };
 
             // Streaming deadline (#554): bound the connect by the effective
             // stream timeout; the read-timeout wrapper below enforces the
@@ -3413,35 +3476,24 @@ async fn dispatch(
 
     'targets: for (target_idx, attempt) in attempt_models.iter().enumerate() {
         let model = &attempt.model;
-        let Some(provider) = model.provider.as_deref() else {
-            last_reserve_reject = None;
-            last_err = Some(BridgeError::Config("model has no provider".into()));
-            continue;
-        };
-        let pk_entry = match crate::dispatch::resolve_provider_key(snapshot, model) {
-            Ok(pk) => pk,
-            Err(_) => {
-                last_reserve_reject = None;
-                last_err = Some(BridgeError::Config(
-                    "model references unknown provider_key_id".into(),
-                ));
-                continue;
-            }
-        };
-        // Two-tier dispatch via `Hub::dispatch_two_tier`: specialized
-        // vendor (ProviderKey.provider) first, then adapter family
-        // (ProviderKey.adapter). The legacy `Provider`-keyed registry
-        // is gone after #302 Phase A; a PK that matches neither tier is
-        // a misconfiguration and surfaces as 503.
-        let Some(target) = ChatTarget::resolve(state, model, &pk_entry.value, native_body.as_ref())
-        else {
-            last_reserve_reject = None;
-            last_err = Some(BridgeError::Config(format!(
-                "no bridge registered for provider_key provider={:?} adapter={:?}",
-                pk_entry.value.provider, pk_entry.value.adapter
-            )));
-            continue;
-        };
+        let (provider, pk_entry, target) =
+            match resolve_target(state, snapshot, model, native_body.as_ref()) {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    record_unusable_target(
+                        state,
+                        &mut routing,
+                        request_id,
+                        attempt,
+                        is_routing_request,
+                        fallback_statuses,
+                        &err,
+                    );
+                    last_reserve_reject = None;
+                    last_err = Some(err);
+                    continue;
+                }
+            };
 
         // Per-attempt non-streaming deadline (#554): an elapsed `timeout`
         // surfaces as a retryable `BridgeError::Timeout`, so a slow target

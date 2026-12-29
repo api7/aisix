@@ -14,6 +14,16 @@ const SENSITIVE_PARAM_SUFFIXES: &[&str] = &[
 
 /// Mask credential query values while preserving the rest of the URL verbatim.
 pub fn redact_url_query(url: &str) -> String {
+    replace_credential_query_values(url, |_, _| Some("REDACTED".to_owned()))
+}
+
+/// Replace each credential query value of `url` with what `replace` returns
+/// for its name and value; `None` keeps the pair. The rest of the URL stays
+/// verbatim.
+pub fn replace_credential_query_values(
+    url: &str,
+    mut replace: impl FnMut(&str, &str) -> Option<String>,
+) -> String {
     let Some((base, query, fragment)) = split_url_query(url) else {
         return url.to_owned();
     };
@@ -22,11 +32,15 @@ pub fn redact_url_query(url: &str) -> String {
         if index != 0 {
             result.push('&');
         }
-        if let Some((key, _)) = credential_query_pair(pair) {
-            result.push_str(key);
-            result.push_str("=REDACTED");
-        } else {
-            result.push_str(pair);
+        match credential_query_pair(pair)
+            .and_then(|(key, value)| replace(key, value).map(|new| (key, new)))
+        {
+            Some((key, new)) => {
+                result.push_str(key);
+                result.push('=');
+                result.push_str(&new);
+            }
+            None => result.push_str(pair),
         }
     }
     result.push_str(fragment);
@@ -68,7 +82,19 @@ pub struct ErrorRedactor {
     rules: Vec<(String, &'static str)>,
 }
 
+/// A shorter fragment taken out of a header value is no likely credential,
+/// and would blank every occurrence of an ordinary word.
+const MIN_LIKELY_CREDENTIAL: usize = 8;
+
 impl ErrorRedactor {
+    /// Redact one cookie's value, when it is long enough to be a credential.
+    pub fn cookie_value(self, value: &str) -> Self {
+        if value.len() < MIN_LIKELY_CREDENTIAL {
+            return self;
+        }
+        self.secret(value)
+    }
+
     /// Redact a configured secret value (a key, a token, a header value)
     /// wherever it appears.
     pub fn secret(mut self, value: &str) -> Self {
@@ -80,7 +106,7 @@ impl ErrorRedactor {
     pub fn header_value(self, value: &str) -> Self {
         let credential = value.trim().rsplit_once(' ').map_or("", |(_, c)| c).trim();
         // A value such as `team a` must not make every `a` a secret.
-        let credential = if credential.len() >= 8 {
+        let credential = if credential.len() >= MIN_LIKELY_CREDENTIAL {
             credential
         } else {
             ""
@@ -189,6 +215,17 @@ mod tests {
         );
         assert_eq!(r.redact("HTTP 401: rejected"), "HTTP 401: rejected");
         assert_eq!(r.redact("HTTP 401: invalid o"), "HTTP 401: invalid o");
+    }
+
+    #[test]
+    fn a_short_cookie_value_is_not_a_secret() {
+        let r = ErrorRedactor::default()
+            .cookie_value("en")
+            .cookie_value("session-value");
+        assert_eq!(
+            r.redact(r#"{"content":"session-value"}"#),
+            r#"{"content":"***"}"#
+        );
     }
 
     #[test]

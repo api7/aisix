@@ -548,9 +548,17 @@ impl Model {
         };
         ranges
             .iter()
-            .filter_map(|cidr| cidr.parse::<ipnet::IpNet>().ok())
+            .filter_map(|range| parse_ip_range(range))
             .any(|net| net.contains(&ip))
     }
+}
+
+/// An entry of an address allow-list: a CIDR, or one address on its own.
+pub fn parse_ip_range(range: &str) -> Option<ipnet::IpNet> {
+    range
+        .parse()
+        .or_else(|_| range.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+        .ok()
 }
 
 /// The one cross-field invariant the runtime schema enforces that

@@ -1364,10 +1364,70 @@ fn log_provider_call(handler: &'static str, event: &UsageEvent) {
         },
         handler,
         status = event.status_code,
-        requested_model = event.requested_model.as_str(),
+        requested_model = clip_model_name(&event.requested_model),
         provider_model_version = event.provider_model_version.as_str(),
         "provider call completed",
     );
+}
+
+/// What the control plane stores of `requested_model`, in characters
+/// (`MaxRequestedModelLen` on its side). Logs and exporters write no more.
+const MODEL_NAME_MAX_CHARS: usize = 256;
+
+/// Ceiling, in UTF-8 bytes, on each string of an event sent to the control
+/// plane. The control plane keeps at most 8 KiB of each string's JSON-escaped
+/// form, so an escape-heavy string may be clipped further there.
+pub const FREE_TEXT_MAX_BYTES: usize = 8 << 10;
+
+/// `name` cut to the length a model name is recorded at. A caller can write
+/// one of any length, and matching, billing and limits use it whole.
+pub fn clip_model_name(name: &str) -> &str {
+    match name.char_indices().nth(MODEL_NAME_MAX_CHARS) {
+        Some((end, _)) => &name[..end],
+        None => name,
+    }
+}
+
+impl UsageEvent {
+    /// Cut the texts a caller or an upstream wrote to what the control plane
+    /// is sent, and free what the event does not send. An event can wait in the
+    /// queue for as long as the control plane is unreachable.
+    fn clip_for_control_plane(&mut self) {
+        self.request_headers.clear();
+        self.upstream_response_headers.clear();
+        let end = clip_model_name(&self.requested_model).len();
+        clip(&mut self.requested_model, end);
+        for text in [
+            &mut self.request_id,
+            &mut self.provider_request_id,
+            &mut self.provider_model_version,
+            &mut self.finish_reason,
+            &mut self.error_message,
+            &mut self.client_user_agent,
+            &mut self.mcp_tool_name,
+            &mut self.a2a_method,
+            &mut self.a2a_protocol_version,
+            &mut self.a2a_task_id,
+            &mut self.a2a_context_id,
+            &mut self.a2a_task_state,
+            &mut self.client_identity,
+            &mut self.jwt_subject,
+        ]
+        .into_iter()
+        .chain(&mut self.service_tier)
+        .chain(self.tags.values_mut())
+        {
+            let end = text.floor_char_boundary(FREE_TEXT_MAX_BYTES);
+            clip(text, end);
+        }
+    }
+}
+
+fn clip(text: &mut String, end: usize) {
+    if end < text.len() {
+        text.truncate(end);
+        text.shrink_to_fit();
+    }
 }
 
 impl UsageSink {
@@ -1508,6 +1568,7 @@ impl UsageSink {
             .get_or_insert_with(Default::default)
             .occurred_at
             .get_or_init(|| event.occurred_at.clone());
+        event.clip_for_control_plane();
         if let Err(err) = tx.try_send(event) {
             // `Full` = worker is overloaded; `Closed` = worker shut
             // down cleanly. Either way the event is gone — record the
