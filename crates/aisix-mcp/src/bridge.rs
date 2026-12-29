@@ -904,6 +904,7 @@ impl RmcpBridge {
         deadline: tokio::time::Instant,
     ) -> Result<Vec<McpTool>, McpError> {
         let mut tools = Vec::new();
+        let mut names = HashSet::new();
         let mut asked: HashSet<String> = HashSet::new();
         let mut cursor: Option<String> = None;
         loop {
@@ -918,7 +919,10 @@ impl RmcpBridge {
                 });
             let page = match page {
                 Ok(page) => page,
-                Err(error) if asked.is_empty() => return Err(error),
+                // A refused token is replaced and the list asked for again.
+                Err(error) if asked.is_empty() || matches!(error, McpError::Unauthorized(_)) => {
+                    return Err(error)
+                }
                 // The pages before this one hold tools that can be used.
                 Err(error) => {
                     tracing::warn!(
@@ -929,10 +933,17 @@ impl RmcpBridge {
                     return Ok(tools);
                 }
             };
-            tools.extend(page.tools.into_iter().map(into_mcp_tool));
+            // A server that ignores the cursor sends the same page again.
+            tools.extend(
+                page.tools
+                    .into_iter()
+                    .filter(|tool| names.insert(tool.name.clone()))
+                    .map(into_mcp_tool),
+            );
             match page.next_cursor {
-                // A server that hands out a cursor twice would never end.
-                Some(next) if asked.insert(next.clone()) => cursor = Some(next),
+                // A server that hands out a cursor twice would never end, and
+                // some end their list with an empty one.
+                Some(next) if !next.is_empty() && asked.insert(next.clone()) => cursor = Some(next),
                 _ => return Ok(tools),
             }
         }
@@ -1306,22 +1317,27 @@ impl McpBridge for RmcpBridge {
         let response = tokio::time::timeout_at(deadline, async {
             crate::gateway::note_tool_dispatch();
             let response = self.running.call_tool_once(params).await;
-            match (response, again) {
+            let response = match (response, again) {
                 (Err(ServiceError::McpError(refused)), Some(params))
-                    if refused.code == ErrorCode::HEADER_MISMATCH
-                        && self.list_tools_by(deadline).await.is_ok() =>
+                    if refused.code == ErrorCode::HEADER_MISMATCH =>
                 {
-                    self.running.call_tool_once(params).await
+                    match self.list_tools_by(deadline).await {
+                        Ok(_) => self.running.call_tool_once(params).await,
+                        // No tool has run, so the call can start over with a
+                        // fresh token.
+                        Err(error @ McpError::Unauthorized(_)) => return Err(error),
+                        Err(_) => Err(ServiceError::McpError(refused)),
+                    }
                 }
                 (response, _) => response,
-            }
+            };
+            response.map_err(|error| request_error(error, "tools/call", &self.redactor))
         })
         .await
         .map_err(|_| McpError::Upstream {
             failure: ToolCallFailure::Timeout("upstream MCP tools/call timed out".to_string()),
             detail: "upstream MCP request failed: upstream tools/call timed out".to_string(),
-        })?
-        .map_err(|error| request_error(error, "tools/call", &self.redactor))?;
+        })??;
         let result = match response {
             CallToolResponse::Complete(result) => result,
             CallToolResponse::InputRequired(_) => {

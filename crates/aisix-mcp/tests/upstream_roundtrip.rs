@@ -397,17 +397,20 @@ async fn spawn_echo_server_rejecting_tokens(
 }
 
 fn oauth2_bridge(addr: SocketAddr, token_url: String) -> EphemeralBridge {
+    EphemeralBridge::new(oauth2_upstream(addr, token_url))
+}
+
+fn oauth2_upstream(addr: SocketAddr, token_url: String) -> McpUpstream {
     // The token cache is process-global and a port may be reused.
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let upstream = McpUpstream::new(format!("http://{addr}/mcp")).with_oauth2(OAuthClientConfig {
+    McpUpstream::new(format!("http://{addr}/mcp")).with_oauth2(OAuthClientConfig {
         client_id: format!("cid-rejected-{id}"),
         client_secret: "cs".to_string(),
         token_url,
         token_endpoint_auth_method: McpTokenEndpointAuthMethod::ClientSecretPost,
         scopes: Vec::new(),
-    });
-    EphemeralBridge::new(upstream)
+    })
 }
 
 /// The upstream has revoked the first minted token, whether it says so at the
@@ -446,6 +449,90 @@ async fn a_rejected_minted_token_is_replaced_within_the_operation() {
             }
         }
     }
+}
+
+/// The first token is refused on the second page of a list, or, on a server that
+/// wants an argument repeated in a header, on the listing that says so.
+#[tokio::test]
+async fn a_token_rejected_while_listing_is_replaced_within_the_operation() {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+            let message: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let fresh = headers["authorization"] == "Bearer tok-2";
+            let modern = headers
+                .get("mcp-protocol-version")
+                .is_some_and(|version| version == "2026-07-28");
+            let paged = message["params"]["cursor"].is_string();
+            let (status, answer) = match message["method"].as_str().unwrap() {
+                "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+                "initialize" => (
+                    StatusCode::OK,
+                    serde_json::json!({ "result": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "stub", "version": "0" },
+                    } }),
+                ),
+                "server/discover" => (
+                    StatusCode::OK,
+                    serde_json::json!({ "result": {
+                        "resultType": "complete",
+                        "supportedVersions": ["2026-07-28"],
+                        "capabilities": { "tools": {} },
+                        "ttlMs": 0,
+                        "cacheScope": "private",
+                    } }),
+                ),
+                "tools/list" if !fresh && (modern || paged) => {
+                    return (StatusCode::UNAUTHORIZED, "token rejected").into_response()
+                }
+                "tools/list" => {
+                    let mut result = serde_json::json!({ "tools": [{
+                        "name": if paged { "second" } else { "first" },
+                        "inputSchema": { "type": "object", "properties": {
+                            "region": { "type": "string", "x-mcp-header": "Region" },
+                        } },
+                    }] });
+                    if !paged {
+                        result["nextCursor"] = "2".into();
+                    }
+                    (StatusCode::OK, serde_json::json!({ "result": result }))
+                }
+                _ if headers.contains_key("mcp-param-region") => (
+                    StatusCode::OK,
+                    serde_json::json!({ "result": { "content": [], "isError": false } }),
+                ),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": { "code": -32020, "message": "header" } }),
+                ),
+            };
+            let mut answer = answer;
+            answer["jsonrpc"] = "2.0".into();
+            answer["id"] = message["id"].clone();
+            (status, axum::Json(answer)).into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let (token_url, mints) = spawn_token_endpoint().await;
+    let tools = oauth2_bridge(addr, token_url).list_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["first", "second"]);
+    assert_eq!(mints.load(Ordering::SeqCst), 2);
+
+    let (token_url, mints) = spawn_token_endpoint().await;
+    let modern = oauth2_upstream(addr, token_url).with_protocol(aisix_mcp::McpProtocol::V20260728);
+    EphemeralBridge::new(modern)
+        .call_tool("first", serde_json::json!({ "region": "eu" }))
+        .await
+        .unwrap();
+    assert_eq!(mints.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

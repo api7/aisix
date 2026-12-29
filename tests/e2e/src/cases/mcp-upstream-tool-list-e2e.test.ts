@@ -41,6 +41,7 @@ interface Upstream {
 /**
  * Lists `t1`..`t6`, two a page. By path:
  * - `/broken` fails after the first page;
+ * - `/stuck` always sends its first page, and an empty cursor the second time;
  * - `/loop` always hands out the same cursor;
  * - `/moved` and `/away` redirect with 307, to `/mcp` here and to `awayTo`;
  * - `/found` redirects with 302 to `/mcp`.
@@ -56,7 +57,7 @@ async function startUpstream(awayTo = ""): Promise<Upstream> {
       seen.push({ path, method: message.method, headers: req.headers });
       const redirects: Record<string, [number, string]> = {
         "/moved": [307, "/mcp"],
-        "/found": [302, "/mcp"],
+        "/found": [302, "/mcp?found"],
         "/away": [307, awayTo],
       };
       if (redirects[path]) {
@@ -75,7 +76,8 @@ async function startUpstream(awayTo = ""): Promise<Upstream> {
             serverInfo: { name: "paged", version: "0" },
           });
         case "tools/list": {
-          const from = Number(message.params?.cursor ?? 0);
+          const cursor = message.params?.cursor;
+          const from = path === "/stuck" ? 0 : Number(cursor ?? 0);
           if (path === "/broken" && from > 0) {
             res.writeHead(500).end("no");
             return;
@@ -88,7 +90,11 @@ async function startUpstream(awayTo = ""): Promise<Upstream> {
           });
           return answer({
             tools: [tool(from + 1), tool(from + 2)],
-            ...(path === "/loop" ? { nextCursor: "2" } : from < 4 ? { nextCursor: `${from + 2}` } : {}),
+            ...(path === "/loop"
+              ? { nextCursor: "2" }
+              : path === "/stuck"
+                ? { nextCursor: cursor === undefined ? "more" : "" }
+                : from < 4 ? { nextCursor: `${from + 2}` } : {}),
           });
         }
         case "tools/call":
@@ -122,7 +128,7 @@ describe("tools of upstream MCP servers", () => {
     upstream = await startUpstream(`${elsewhere.url}/mcp`);
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
-    const servers = ["mcp", "broken", "loop", "moved", "found", "away"];
+    const servers = ["mcp", "broken", "loop", "stuck", "moved", "found", "away"];
     for (const path of servers) {
       await seed.update("mcp_servers", randomUUID(), {
         name: path,
@@ -184,6 +190,8 @@ describe("tools of upstream MCP servers", () => {
       "loop__t4",
       ...six.map((tool) => `mcp__${tool}`),
       ...six.map((tool) => `moved__${tool}`),
+      "stuck__t1",
+      "stuck__t2",
     ]);
     await waitForLogLine(
       app!,
@@ -214,12 +222,16 @@ describe("tools of upstream MCP servers", () => {
       expect(answer.error?.message, server).toContain(`'${server}'`);
     }
     expect(elsewhere!.seen).toEqual([]);
+    expect(upstream!.seen.map(({ path }) => path)).not.toContain("/mcp?found");
   });
 
   test("the gateway names itself to the upstream", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
-    await rpc("tools/call", { name: "mcp__t1", arguments: {} });
-    const calls = upstream!.seen.filter(({ method }) => method === "tools/call");
-    expect(calls.at(-1)?.headers["user-agent"]).toMatch(/^aisix\//);
+    const calls = () => upstream!.seen.filter(({ method }) => method === "tools/call");
+    const before = calls().length;
+    const { result } = await rpc("tools/call", { name: "mcp__t1", arguments: {} });
+    expect(result?.content?.[0]?.text).toBe("ran");
+    expect(calls()).toHaveLength(before + 1);
+    expect(calls().at(-1)!.headers["user-agent"]).toMatch(/^aisix\//);
   });
 });
