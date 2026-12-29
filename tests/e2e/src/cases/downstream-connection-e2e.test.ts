@@ -123,14 +123,15 @@ function idleUntilClose(port: number, waitMs: number): Promise<number | null> {
   });
 }
 
-/** Read a streaming response body to completion as text. */
-async function readStream(res: Response): Promise<string> {
+/** Read a streaming response body to completion as text; `onFirst` runs on its first bytes. */
+async function readStream(res: Response, onFirst?: () => void): Promise<string> {
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   let text = "";
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (!text) onFirst?.();
     text += decoder.decode(value, { stream: true });
   }
   return text;
@@ -381,7 +382,10 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
     });
     expect(res.status).toBe(200);
-    const lines = (await readStream(res)).split(/\r?\n/).filter(Boolean);
+    let firstAt = 0;
+    const lines = (await readStream(res, () => (firstAt = Date.now()))).split(/\r?\n/).filter(Boolean);
+    // The heartbeat went out while the model was silent, not with its answer.
+    expect(Date.now() - firstAt).toBeGreaterThan(500);
     expect(lines.filter((l) => !l.startsWith("data:"))).toEqual([]);
     const events = lines.map((l) => JSON.parse(l.slice(5)) as { candidates: Array<{ content?: { parts?: Array<{ text?: string }> } }> });
     expect(events[0]).toEqual({ candidates: [] });
