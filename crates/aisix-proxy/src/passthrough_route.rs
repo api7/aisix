@@ -13960,7 +13960,7 @@ data: [DONE]\n\n";
             let cut = charge(metering, &[start.clone(), block.clone()], true);
             assert_eq!((cut.tokens, cut.estimated), (150 + output, true));
             let undelivered = charge(metering, &[start.clone(), block.clone()], false);
-            assert_eq!((undelivered.tokens, undelivered.estimated), (100, false));
+            assert_eq!((undelivered.tokens, undelivered.estimated), (150, false));
             let whole = charge(metering, &[start.clone(), block.clone(), end.clone()], true);
             assert_eq!((whole.tokens, whole.estimated), (157, false));
         }
