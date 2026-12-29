@@ -10,6 +10,7 @@
 //! verdict carries the matching pattern text in `reason` so operators
 //! can debug from the access log.
 
+use aho_corasick::AhoCorasick;
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 use regex::Regex;
@@ -33,17 +34,6 @@ impl KeywordRule {
         Regex::new(pattern).map(Self::Regex)
     }
 
-    fn matches(&self, haystack: &str) -> bool {
-        match self {
-            KeywordRule::Literal(needle) => {
-                let h = haystack.to_lowercase();
-                let n = needle.to_lowercase();
-                !needle.is_empty() && h.contains(&n)
-            }
-            KeywordRule::Regex(re) => re.is_match(haystack),
-        }
-    }
-
     fn description(&self) -> String {
         match self {
             KeywordRule::Literal(s) => format!("literal {s:?}"),
@@ -52,9 +42,52 @@ impl KeywordRule {
     }
 }
 
+/// The literal rules of a list, looked for in one pass over the lowercased
+/// text however many there are.
+#[derive(Debug, Clone)]
+struct Literals {
+    matcher: AhoCorasick,
+    /// The rule each pattern is, in list order.
+    rules: Vec<usize>,
+}
+
+impl Literals {
+    /// `None` without a literal to look for; an empty one matches nothing.
+    fn of(rules: &[KeywordRule]) -> Option<Self> {
+        let (rules, needles): (Vec<usize>, Vec<String>) = rules
+            .iter()
+            .enumerate()
+            .filter_map(|(i, rule)| match rule {
+                KeywordRule::Literal(s) if !s.is_empty() => Some((i, s.to_lowercase())),
+                _ => None,
+            })
+            .unzip();
+        (!needles.is_empty()).then(|| Self {
+            matcher: AhoCorasick::new(needles).expect("literals of a keyword list compile"),
+            rules,
+        })
+    }
+
+    /// The first rule in list order whose literal `text` has.
+    fn first_match(&self, text: &str) -> Option<usize> {
+        let mut first: Option<usize> = None;
+        for found in self.matcher.find_overlapping_iter(&text.to_lowercase()) {
+            let pattern = found.pattern().as_usize();
+            if first.is_none_or(|f| pattern < f) {
+                first = Some(pattern);
+            }
+            if first == Some(0) {
+                break;
+            }
+        }
+        first.map(|pattern| self.rules[pattern])
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KeywordBlocklist {
     rules: Vec<KeywordRule>,
+    literals: Option<Literals>,
     /// Apply on input messages.
     pub check_input_enabled: bool,
     /// Apply on output content.
@@ -71,6 +104,7 @@ pub struct KeywordBlocklist {
 impl KeywordBlocklist {
     pub fn new(rules: Vec<KeywordRule>) -> Self {
         Self {
+            literals: Literals::of(&rules),
             rules,
             check_input_enabled: true,
             check_output_enabled: true,
@@ -87,6 +121,7 @@ impl KeywordBlocklist {
 
     pub fn input_only(rules: Vec<KeywordRule>) -> Self {
         Self {
+            literals: Literals::of(&rules),
             rules,
             check_input_enabled: true,
             check_output_enabled: false,
@@ -96,6 +131,7 @@ impl KeywordBlocklist {
 
     pub fn output_only(rules: Vec<KeywordRule>) -> Self {
         Self {
+            literals: Literals::of(&rules),
             rules,
             check_input_enabled: false,
             check_output_enabled: true,
@@ -104,7 +140,13 @@ impl KeywordBlocklist {
     }
 
     fn first_match<'a>(&'a self, text: &str) -> Option<&'a KeywordRule> {
-        self.rules.iter().find(|r| r.matches(text))
+        let literal = self.literals.as_ref().and_then(|l| l.first_match(text));
+        // The first in list order decides, so only the regexes listed before
+        // that literal are still open.
+        let regex = self.rules[..literal.unwrap_or(self.rules.len())]
+            .iter()
+            .position(|rule| matches!(rule, KeywordRule::Regex(re) if re.is_match(text)));
+        regex.or(literal).map(|i| &self.rules[i])
     }
 }
 
@@ -377,5 +419,30 @@ mod tests {
     #[test]
     fn invalid_regex_is_a_clean_error_not_a_panic() {
         assert!(KeywordRule::regex("[unclosed").is_err());
+    }
+
+    /// Overlapping, nested and mixed rules: the first in list order is the
+    /// one reported, wherever in the text it is.
+    #[test]
+    fn the_first_rule_in_list_order_is_reported() {
+        let list = KeywordBlocklist::new(vec![
+            KeywordRule::literal(""),
+            KeywordRule::literal("Forbidden Fruit"),
+            KeywordRule::regex(r"\d{4}").unwrap(),
+            KeywordRule::literal("bidden"),
+            KeywordRule::literal("违禁词"),
+            KeywordRule::regex("FRUIT").unwrap(),
+        ]);
+        let first = |text: &str| list.first_match(text).map(KeywordRule::description);
+        for (text, rule) in [
+            ("1234 bidden, forbidden FRUIT", r#"literal "Forbidden Fruit""#),
+            ("forBIDDEN 违禁词 1234", r"regex /\d{4}/"),
+            ("违禁词 forBIDDEN", r#"literal "bidden""#),
+            ("FRUIT 违禁词", r#"literal "违禁词""#),
+            ("a FRUIT", "regex /FRUIT/"),
+        ] {
+            assert_eq!(first(text).as_deref(), Some(rule), "{text}");
+        }
+        assert_eq!(first("a fruit 违 禁词"), None);
     }
 }

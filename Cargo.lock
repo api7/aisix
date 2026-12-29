@@ -217,6 +217,7 @@ dependencies = [
 name = "aisix-guardrails"
 version = "0.0.0"
 dependencies = [
+ "aho-corasick",
  "aisix-core",
  "aisix-gateway",
  "aisix-pii-core",

@@ -20,6 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 regex.workspace = true
+aho-corasick.workspace = true
 
 # kind=bedrock guardrail (PRD-09c §6 Phase 2). Behind a default
 # feature so a build that never touches Bedrock can opt out via
