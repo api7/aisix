@@ -20,14 +20,14 @@
 //! `thinking_blocks` ([`seal_message`], [`open_replayed`]).
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use aisix_core::ApiSurface;
 use aisix_gateway::conversation_fields::{is_conversation_field, Wire};
 use aisix_gateway::json_keep::{self, Keep};
-use aisix_gateway::reasoning_envelope::{is_envelope, EnvelopeKey, TurnState};
+use aisix_gateway::reasoning_envelope::{holds_nothing, is_envelope, EnvelopeKey, TurnState};
 use aisix_gateway::reasoning_state::{
     Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
 };
@@ -388,6 +388,12 @@ fn upstream_model(ctx: &BridgeContext) -> Result<&str, BridgeError> {
 
 // ─── Request ────────────────────────────────────────────────────────────────
 
+/// The smallest `max_output_tokens` the Responses API takes.
+const MIN_OUTPUT_TOKENS: u64 = 16;
+
+/// The longest `call_id` the Responses API takes.
+const MAX_CALL_ID_CHARS: usize = 64;
+
 /// Chat request fields the Responses API has no place for.
 const DROPPED_FIELDS: &[&str] = &[
     "n",
@@ -441,6 +447,12 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
         .cloned()
         .or_else(|| req.max_tokens.map(Value::from));
     if let Some(cap) = cap {
+        // The Responses API refuses a cap below 16, which the other two
+        // protocols take (Claude Code probes a model with 1).
+        let cap = match cap.as_u64() {
+            Some(1..MIN_OUTPUT_TOKENS) => MIN_OUTPUT_TOKENS.into(),
+            _ => cap,
+        };
         body.insert("max_output_tokens".into(), cap);
     }
     if let Some(t) = req.temperature {
@@ -584,6 +596,13 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
                 if let Some(text) = m.text().filter(|t| !t.is_empty()) {
                     items.push(json!({"type": "message", "role": "assistant", "content": text}));
                 }
+                if let Some(refusal) = refusal(m) {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "refusal", "refusal": refusal}],
+                    }));
+                }
                 for call in m
                     .extra
                     .get("tool_calls")
@@ -610,7 +629,9 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
                 } else {
                     "function_call_output"
                 };
-                items.push(json!({"type": kind, "call_id": call_id, "output": output}));
+                items.push(
+                    json!({"type": kind, "call_id": self::call_id(&call_id), "output": output}),
+                );
             }
             role => {
                 let role = match role {
@@ -634,6 +655,34 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
     items
 }
 
+/// What an assistant turn refused with: its `refusal` field, else its
+/// `refusal` content parts.
+fn refusal(m: &ChatMessage) -> Option<String> {
+    let field = m.extra.get("refusal").and_then(Value::as_str);
+    let text = match field.filter(|r| !r.is_empty()) {
+        Some(refusal) => refusal.to_owned(),
+        None => m
+            .content_blocks
+            .iter()
+            .flatten()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("refusal"))
+            .filter_map(|p| p.get("refusal").and_then(Value::as_str))
+            .collect(),
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// `id` as a `call_id`: one longer than the API takes, from an upstream that
+/// writes the function's name into it, becomes a digest of itself, so a call
+/// and its result still match.
+fn call_id(id: &str) -> Cow<'_, str> {
+    use sha2::Digest as _;
+    if id.chars().nth(MAX_CALL_ID_CHARS).is_none() {
+        return Cow::Borrowed(id);
+    }
+    Cow::Owned(hex::encode(sha2::Sha256::digest(id.as_bytes())))
+}
+
 /// The `reasoning` items `provider_key`'s upstream returned on this turn.
 fn restored_reasoning<'a>(
     m: &'a ChatMessage,
@@ -655,7 +704,10 @@ fn restored_reasoning<'a>(
 }
 
 fn function_call_item(call: &Value) -> Value {
-    let id = call.get("id").cloned().unwrap_or_default();
+    let id = match call.get("id") {
+        Some(Value::String(id)) => call_id(id).into(),
+        id => id.cloned().unwrap_or_default(),
+    };
     if call.get("type").and_then(Value::as_str) == Some("custom") {
         let custom = call.get("custom");
         return json!({
@@ -678,6 +730,14 @@ fn function_call_item(call: &Value) -> Value {
 /// part has no input slot (the turn's reasoning state travels as reasoning
 /// items); a part this translation does not know is sent as it is.
 fn content_part(part: &Value, role: Role) -> Option<Value> {
+    let mut out = translated_part(part, role)?;
+    if let Some(breakpoint) = part.get("prompt_cache_breakpoint") {
+        out["prompt_cache_breakpoint"] = breakpoint.clone();
+    }
+    Some(out)
+}
+
+fn translated_part(part: &Value, role: Role) -> Option<Value> {
     match part.get("type").and_then(Value::as_str).unwrap_or_default() {
         "text" => Some(json!({
             "type": "input_text",
@@ -842,8 +902,9 @@ fn text_format(format: &Value, gateway_strict_schema: bool) -> Option<Value> {
 
 /// The input item a returned `reasoning` item goes back as on a later turn:
 /// its id, which the upstream resolves, its summary, and its
-/// `encrypted_content` when the upstream returned one. An item with
-/// neither an id nor encrypted content is not replayed.
+/// `encrypted_content` and raw reasoning text (`content`) when the upstream
+/// returned them. An item with neither an id nor encrypted content is not
+/// replayed.
 fn replayable(item: &Value) -> Option<Value> {
     let encrypted = item
         .get("encrypted_content")
@@ -862,6 +923,9 @@ fn replayable(item: &Value) -> Option<Value> {
     );
     if let Some(encrypted) = encrypted {
         out.insert("encrypted_content".into(), encrypted.clone());
+    }
+    if let Some(content) = item.get("content").filter(|c| !holds_nothing(c)) {
+        out.insert("content".into(), content.clone());
     }
     Some(Value::Object(out))
 }
@@ -927,13 +991,33 @@ fn chat_logprobs(entries: &str) -> Option<Logprobs> {
 }
 
 /// A Responses `url_citation` annotation in the Chat Completions shape.
-fn chat_annotation(annotation: &Value) -> Option<Value> {
+/// Responses counts its positions from the start of the text part, which is
+/// `offset` characters into the message Chat Completions counts from.
+fn chat_annotation(annotation: &Value, offset: u64) -> Option<Value> {
     if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
         return None;
     }
     let mut citation = annotation.as_object()?.clone();
     citation.shift_remove("type");
+    for position in ["start_index", "end_index"] {
+        if let Some(at) = citation.get(position).and_then(Value::as_u64) {
+            citation.insert(position.into(), (at + offset).into());
+        }
+    }
     Some(json!({"type": "url_citation", "url_citation": citation}))
+}
+
+/// An `image_generation_call` item's image as an element of the message's
+/// `images`, the shape a Gemini upstream's images are returned in.
+fn chat_image(item: &Value, index: usize) -> Option<Value> {
+    let data = item.get("result")?.as_str().filter(|d| !d.is_empty())?;
+    let format = item.get("output_format").and_then(Value::as_str);
+    let url = format!("data:image/{};base64,{data}", format.unwrap_or("png"));
+    Some(json!({
+        "type": "image_url",
+        "image_url": {"url": url, "detail": "auto"},
+        "index": index,
+    }))
 }
 
 fn chat_tool_call(item: &Value) -> Option<Value> {
@@ -1042,6 +1126,7 @@ fn response_into_chat(
     let mut reasoning = Vec::new();
     let mut calls = Vec::new();
     let mut items = Vec::new();
+    let mut images = Vec::new();
     for item in raw
         .get("output")
         .and_then(Value::as_array)
@@ -1058,6 +1143,7 @@ fn response_into_chat(
                 {
                     match part.get("type").and_then(Value::as_str) {
                         Some("output_text") => {
+                            let offset = text.chars().count() as u64;
                             text.push_str(
                                 part.get("text").and_then(Value::as_str).unwrap_or_default(),
                             );
@@ -1072,7 +1158,7 @@ fn response_into_chat(
                                     .and_then(Value::as_array)
                                     .into_iter()
                                     .flatten()
-                                    .filter_map(chat_annotation),
+                                    .filter_map(|a| chat_annotation(a, offset)),
                             );
                         }
                         Some("refusal") => refusal.push_str(
@@ -1093,6 +1179,7 @@ fn response_into_chat(
                     ReasoningItem::raw(origin(provider_key), RawWire::Responses, item)
                 }));
             }
+            Some("image_generation_call") => images.extend(chat_image(item, images.len())),
             _ => calls.extend(chat_tool_call(item)),
         }
     }
@@ -1111,6 +1198,9 @@ fn response_into_chat(
         message
             .extra
             .insert("annotations".into(), annotations.into());
+    }
+    if !images.is_empty() {
+        message.extra.insert("images".into(), images.into());
     }
     let finish_reason = finish_reason(&raw, !calls.is_empty());
     if !calls.is_empty() {
@@ -1152,6 +1242,12 @@ struct StreamState {
     reasoning_items: u32,
     reasoning_streamed: bool,
     pending_separator: bool,
+    /// Characters of answer text streamed so far.
+    text_chars: u64,
+    /// Where each text part, by its item and part index, starts in the
+    /// message.
+    part_starts: HashMap<(u64, u64), u64>,
+    images: usize,
     /// A terminal `response.completed` / `response.incomplete` arrived.
     finished: bool,
 }
@@ -1220,7 +1316,6 @@ impl StreamState {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .into();
-                self.service_tier = service_tier(response);
                 out.push(self.chunk(ChatDelta {
                     role: Some(Role::Assistant),
                     ..Default::default()
@@ -1284,6 +1379,15 @@ impl StreamState {
                             }));
                         }
                     }
+                    Some("image_generation_call") => {
+                        if let Some(image) = chat_image(item, self.images) {
+                            self.images += 1;
+                            out.push(self.chunk(ChatDelta {
+                                extra: Map::from_iter([("images".into(), json!([image]))]),
+                                ..Default::default()
+                            }));
+                        }
+                    }
                     Some("function_call" | "custom_tool_call") => {
                         let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
                         match self.call(id) {
@@ -1325,6 +1429,10 @@ impl StreamState {
             }
             "response.output_text.delta" => {
                 let delta = str_of("delta");
+                self.part_starts
+                    .entry(part_key(event))
+                    .or_insert(self.text_chars);
+                self.text_chars += delta.chars().count() as u64;
                 let logprobs = token_logprobs(event).and_then(chat_logprobs);
                 if !delta.is_empty() || logprobs.is_some() {
                     let mut chunk = self.chunk(ChatDelta {
@@ -1345,7 +1453,12 @@ impl StreamState {
                 }
             }
             "response.output_text.annotation.added" => {
-                if let Some(annotation) = event.get("annotation").and_then(chat_annotation) {
+                let offset = self.part_starts.get(&part_key(event)).copied();
+                let offset = offset.unwrap_or(self.text_chars);
+                if let Some(annotation) = event
+                    .get("annotation")
+                    .and_then(|a| chat_annotation(a, offset))
+                {
                     out.push(self.chunk(ChatDelta {
                         extra: Map::from_iter([("annotations".into(), json!([annotation]))]),
                         ..Default::default()
@@ -1354,9 +1467,8 @@ impl StreamState {
             }
             "response.completed" | "response.incomplete" => {
                 let response = event.get("response").unwrap_or(&Value::Null);
-                if let Some(tier) = service_tier(response) {
-                    self.service_tier = Some(tier);
-                }
+                // Only here: `response.created` may name the requested tier.
+                self.service_tier = service_tier(response);
                 self.finished = true;
                 let mut last = self.chunk(ChatDelta::default());
                 last.finish_reason = Some(finish_reason(response, !self.calls.is_empty()));
@@ -1370,6 +1482,11 @@ impl StreamState {
                 ));
             }
             "error" => {
+                // OpenAI documents the fields on the event itself, and sends
+                // them, as Azure does, under `error`.
+                if let Some(error) = event.get("error").filter(|e| !holds_nothing(e)) {
+                    return Err(reported_error(Some(error), wire));
+                }
                 let mut error = event.clone();
                 if let Some(e) = error.as_object_mut() {
                     e.shift_remove("type");
@@ -1381,6 +1498,12 @@ impl StreamState {
         }
         Ok(out)
     }
+}
+
+/// The text part a stream event belongs to.
+fn part_key(event: &Value) -> (u64, u64) {
+    let index = |key| event.get(key).and_then(Value::as_u64).unwrap_or(0);
+    (index("output_index"), index("content_index"))
 }
 
 fn strip_nulls(value: &mut Value) {
@@ -2010,6 +2133,46 @@ mod tests {
                 .logprobs
                 .map(|l| l.as_str().to_owned()),
             None
+        );
+    }
+
+    /// The item a later turn hands back must keep what the upstream needs:
+    /// one that stores nothing returns the reasoning text itself.
+    #[test]
+    fn a_reasoning_item_keeps_the_text_an_upstream_wrote_into_it() {
+        let content = json!([{"type": "reasoning_text", "text": "because"}]);
+        let item = json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": content});
+        assert_eq!(replayable(&item), Some(item));
+        let empty = json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": []});
+        assert_eq!(replayable(&empty).unwrap().get("content"), None);
+    }
+
+    fn stream_chunks(
+        events: Vec<Value>,
+        wire: UpstreamWire,
+    ) -> Vec<Result<ChatChunk, BridgeError>> {
+        let wire_bytes: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        let reads = futures::stream::iter([Ok(bytes::Bytes::from(wire_bytes))]);
+        futures::executor::block_on(event_stream(reads, "pk".into(), wire).collect())
+    }
+
+    /// `response.created` may name the requested tier, so a stream that
+    /// never ended names none.
+    #[test]
+    fn only_the_terminal_event_names_the_service_tier() {
+        let created = json!({"type": "response.created",
+            "response": {"id": "r", "model": "m", "service_tier": "priority"}});
+        let delta = json!({"type": "response.output_text.delta", "delta": "hi"});
+        let done = json!({"type": "response.completed",
+            "response": {"status": "completed", "service_tier": "default"}});
+        let cut = stream_chunks(vec![created.clone(), delta.clone()], UpstreamWire::OpenAI);
+        assert!(matches!(cut.last(), Some(Err(BridgeError::StreamAborted))));
+        assert!(cut.iter().flatten().all(|c| c.service_tier.is_none()));
+        let whole = stream_chunks(vec![created, delta, done], UpstreamWire::OpenAI);
+        let last = whole.last().unwrap().as_ref().unwrap();
+        assert_eq!(
+            last.service_tier,
+            ServiceTier::openai(Some("default".into()))
         );
     }
 
