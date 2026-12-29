@@ -36,6 +36,8 @@
 //! `AZURE_AUTHORITY_HOST` moves the token endpoint of sources 1 and 2 (a
 //! national cloud) and `AZURE_POD_IDENTITY_AUTHORITY_HOST` the instance
 //! metadata endpoint, as in the Azure Identity libraries.
+//! An Azure Government `AZURE_AUTHORITY_HOST` also picks that cloud's token
+//! audience for every source.
 //!
 //! # References
 //!
@@ -70,8 +72,6 @@ pub(crate) fn process_env() -> EnvReader {
 
 const DEFAULT_AUTHORITY: &str = "https://login.microsoftonline.com";
 const DEFAULT_IMDS: &str = "http://169.254.169.254";
-/// The managed-identity token resource is the scope without `/.default`.
-const AZURE_OPENAI_RESOURCE: &str = "https://cognitiveservices.azure.com";
 /// The only directory an Azure Arc agent's challenge may name.
 pub(crate) const ARC_KEY_DIR: &str = "/var/opt/azcmagent/tokens";
 /// The largest Azure Arc challenge key file read.
@@ -383,6 +383,13 @@ impl TokenMinter {
         }
     }
 
+    /// The managed-identity token resource: the scope of the cloud
+    /// `AZURE_AUTHORITY_HOST` names, without `/.default`.
+    fn managed_identity_resource(&self) -> &'static str {
+        azure_openai_scope((self.env)("AZURE_AUTHORITY_HOST").as_deref())
+            .trim_end_matches("/.default")
+    }
+
     async fn mint_service_fabric_identity(
         &self,
         endpoint: &str,
@@ -415,7 +422,7 @@ impl TokenMinter {
             PHASE,
             client.get(endpoint).header("Secret", secret).query(&[
                 ("api-version", "2019-07-01-preview"),
-                ("resource", AZURE_OPENAI_RESOURCE),
+                ("resource", self.managed_identity_resource()),
             ]),
         )
         .await?;
@@ -439,7 +446,7 @@ impl TokenMinter {
         const PHASE: &str = ISSUER.mint_phase();
         let mut query = vec![
             ("api-version", "2020-06-01"),
-            ("resource", AZURE_OPENAI_RESOURCE),
+            ("resource", self.managed_identity_resource()),
         ];
         if let Some(id) = client_id {
             query.push(("client_id", id));
@@ -536,7 +543,7 @@ impl TokenMinter {
         const PHASE: &str = ISSUER.mint_phase();
         let mut query = vec![
             ("api-version", "2019-08-01"),
-            ("resource", AZURE_OPENAI_RESOURCE),
+            ("resource", self.managed_identity_resource()),
         ];
         if let Some(id) = client_id {
             query.push(("client_id", id));
@@ -620,7 +627,7 @@ impl TokenMinter {
         );
         let mut query = vec![
             ("api-version", "2018-02-01"),
-            ("resource", AZURE_OPENAI_RESOURCE),
+            ("resource", self.managed_identity_resource()),
         ];
         if let Some(id) = client_id {
             query.push(("client_id", id));
@@ -647,6 +654,7 @@ impl TokenMinter {
 
 #[cfg(test)]
 mod tests {
+    const AZURE_OPENAI_RESOURCE: &str = "https://cognitiveservices.azure.com";
     use super::*;
     use std::collections::HashMap;
     use wiremock::matchers::{body_string_contains, header, method, path, query_param};
@@ -809,6 +817,36 @@ mod tests {
                 m.get_default_chain_token(Some("uami-1")).await.unwrap(),
                 "mi-token"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_identity_in_azure_government_asks_for_that_clouds_resource() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("GET"))
+            .and(query_param(
+                "resource",
+                "https://cognitiveservices.azure.us",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "gov-token",
+                "expires_in": "3599",
+                "expires_on": "4102444800",
+            })))
+            .mount(&server)
+            .await;
+        let (imds, app) = (server.uri(), format!("{}/msi/token", server.uri()));
+        let government = ("AZURE_AUTHORITY_HOST", "https://login.microsoftonline.us/");
+        for vars in [
+            vec![government, ("AZURE_POD_IDENTITY_AUTHORITY_HOST", &imds)],
+            vec![
+                government,
+                ("IDENTITY_ENDPOINT", &app),
+                ("IDENTITY_HEADER", "app-secret"),
+            ],
+        ] {
+            let token = minter(env_of(&vars)).get_default_chain_token(None).await;
+            assert_eq!(token.unwrap(), "gov-token");
         }
     }
 

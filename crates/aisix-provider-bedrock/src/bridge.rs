@@ -1308,7 +1308,7 @@ impl Bridge for BedrockBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<u64, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
@@ -1341,7 +1341,7 @@ impl Bridge for BedrockBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
@@ -1390,7 +1390,7 @@ impl Bridge for BedrockBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let upstream_id = upstream_model(ctx)?;
         validate_model_id_chars(upstream_id)?;
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
