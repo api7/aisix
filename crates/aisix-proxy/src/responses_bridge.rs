@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use aisix_gateway::chat::TextJoin;
 use aisix_gateway::reasoning_envelope::{CarriedFields, EnvelopeKey, TurnState};
 use aisix_gateway::tool_calls::{
     client_tool_search_arguments, client_tool_search_function, client_tool_search_item_call_id,
@@ -309,9 +310,9 @@ fn next_result_of_turn(items: &[Value], from: usize, calls: &HashSet<&str>) -> O
         }
         // An assistant message without content sends nothing.
         let speaks = item.get("role").and_then(Value::as_str) == Some("assistant")
-            && item
-                .get("content")
-                .is_some_and(|content| !responses_content_to_chat(content, false).is_empty());
+            && item.get("content").is_some_and(|content| {
+                !responses_content_to_chat(content, TextJoin::Continuous, false).is_empty()
+            });
         if speaks || tool_call_item_id(item).is_some() {
             return None;
         }
@@ -527,7 +528,9 @@ fn append_input_item(
             };
             let content = item
                 .get("content")
-                .map(|content| responses_content_to_chat(content, role.is_instruction()))
+                .map(|content| {
+                    responses_content_to_chat(content, TextJoin::of(role), role.is_instruction())
+                })
                 .unwrap_or_else(|| ChatContent {
                     text: String::new(),
                     blocks: None,
@@ -715,7 +718,7 @@ fn is_replayed_reasoning(m: &ChatMessage) -> bool {
 }
 
 /// A Responses-API content slot rendered for a chat message: the
-/// concatenated text of its text parts, plus the OpenAI chat content-block
+/// joined text of its text parts ([`TextJoin`]), plus the OpenAI chat content-block
 /// array when the slot carried anything a chat message can only express as
 /// blocks (an image, a file, audio).
 ///
@@ -761,7 +764,7 @@ impl ChatContent {
 ///   * `input_audio` → `{type:"input_audio", input_audio:{data, format}}`
 ///
 /// Parts that carry none of the above are skipped.
-fn responses_content_to_chat(v: &Value, preserve_text_parts: bool) -> ChatContent {
+fn responses_content_to_chat(v: &Value, join: TextJoin, preserve_text_parts: bool) -> ChatContent {
     match v {
         Value::String(s) => ChatContent {
             text: s.clone(),
@@ -774,7 +777,7 @@ fn responses_content_to_chat(v: &Value, preserve_text_parts: bool) -> ChatConten
             for part in parts {
                 // A bare string element is text, as it is at the top level.
                 if let Some(s) = part.as_str() {
-                    text.push_str(s);
+                    join.push(&mut text, s);
                     blocks.push(json!({"type": "text", "text": s}));
                     continue;
                 }
@@ -801,7 +804,7 @@ fn responses_content_to_chat(v: &Value, preserve_text_parts: bool) -> ChatConten
                     // part that carries a `text` member.
                     _ => {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
-                            text.push_str(t);
+                            join.push(&mut text, t);
                             blocks.push(json!({"type": "text", "text": t}));
                         }
                     }
@@ -915,7 +918,7 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
             }
         }
         Value::Array(items) => items,
-        _ => return responses_content_to_chat(output, false),
+        _ => return responses_content_to_chat(output, TextJoin::Lines, false),
     };
     // A mixed array is rendered element by element: every element the
     // model would otherwise never see arrives as its own JSON, in the
@@ -924,7 +927,7 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
     let mut blocks: Vec<Value> = Vec::new();
     let mut has_media = false;
     fn push_text(text: &mut String, blocks: &mut Vec<Value>, t: &str) {
-        text.push_str(t);
+        TextJoin::Lines.push(text, t);
         blocks.push(json!({"type": "text", "text": t}));
     }
     for item in items {
@@ -4275,7 +4278,7 @@ mod tests {
         let chat = responses_request_to_chat("m", &body);
         assert_eq!(chat.messages.len(), 2);
         assert!(matches!(chat.messages[0].role, Role::User));
-        assert_eq!(chat.messages[0].content_str(), "part1part2");
+        assert_eq!(chat.messages[0].content_str(), "part1\npart2");
         assert!(matches!(chat.messages[1].role, Role::Assistant));
     }
 
@@ -4980,7 +4983,7 @@ mod tests {
                 "type": "function_call_output",
                 "call_id": "c1",
                 "output": [
-                    {"type": "text", "text": "rows: "},
+                    {"type": "text", "text": "rows:"},
                     42,
                     {"total": 3},
                     "plain",
@@ -4990,7 +4993,7 @@ mod tests {
         let chat = responses_request_to_chat("m", &body);
         assert_eq!(
             chat.messages.last().unwrap().content.as_deref(),
-            Some(r#"rows: 42{"total":3}plain"#)
+            Some("rows:\n42\n{\"total\":3}\nplain")
         );
 
         // An empty array is not a value worth serialising as "[]".
@@ -6795,7 +6798,7 @@ mod tests {
         );
         assert!(matches!(chat.messages[2].role, Role::User));
         // Bridges with no slot for it skip exactly this message.
-        assert!(chat.messages[1].is_reasoning_only());
+        assert!(chat.messages[1].is_silent_turn());
     }
 
     // ── Namespace tools ──────────────────────────────────────────

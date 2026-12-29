@@ -3077,14 +3077,21 @@ mod tests {
         let sent = body.to_string();
         assert_eq!(sent.matches("@corp.example").count(), 1, "{sent}");
         assert!(sent.contains("left@corp.example"));
-        // What a conversion drops stays dropped.
+        // A conversion forwards the text of documents and search results,
+        // and drops a replayed MCP call.
         let dispatched = serde_json::to_string(
             &aisix_provider_anthropic::parse_inbound_request(&document_request()).unwrap(),
         )
         .unwrap();
-        for n in [1, 5, 7, 8] {
-            assert!(!dispatched.contains(&format!("data{n}@")), "{dispatched}");
+        for n in [1, 2, 3, 6, 7, 8] {
+            for field in ["title", "data"] {
+                assert!(
+                    dispatched.contains(&format!("{field}{n}@")),
+                    "{field}{n}: {dispatched}"
+                );
+            }
         }
+        assert!(!dispatched.contains("data5@"), "{dispatched}");
     }
 
     #[test]
@@ -3757,7 +3764,7 @@ mod tests {
         let mut req: ChatFormat = serde_json::from_value(json!({
             "model": "m",
             "messages": [{"role": "user", "content": [
-                {"type": "text", "text": "mail a@x.com "},
+                {"type": "text", "text": "mail a@x.com"},
                 {"type": "text", "text": "call 138001"},
                 {"type": "text", "text": "38000"}
             ]}]
@@ -3768,7 +3775,7 @@ mod tests {
         assert_eq!(counts.get("china_mobile"), None);
         assert_eq!(
             req.messages[0].content_str(),
-            "mail [EMAIL_REDACTED] call 13800138000"
+            "mail [EMAIL_REDACTED]\ncall 138001\n38000"
         );
     }
 
@@ -3779,7 +3786,7 @@ mod tests {
             "model": "m",
             "messages": [
                 {"role": "user", "content": "mail a@x.com"},
-                {"role": "user", "content": "", "content_blocks": [
+                {"role": "user", "content": [
                     {"type": "text", "text": "call 13800138000"},
                     {"type": "image_url", "image_url": {"url": "http://x"}}
                 ]},
@@ -5293,7 +5300,7 @@ mod tests {
             "model": "m",
             "messages": [
                 {"role": "user", "content": "first slot"},
-                {"role": "user", "content": "", "content_blocks": [
+                {"role": "user", "content": [
                     {"type": "text", "text": "second slot"}
                 ]},
                 {"role": "assistant", "content": null, "tool_calls": [

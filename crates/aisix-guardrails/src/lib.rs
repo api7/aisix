@@ -131,12 +131,9 @@ pub(crate) async fn read_body_capped(
 ///
 /// Scans every text surface the provider bridges can forward upstream, so
 /// a caller can't hide a payload in one field while a benign value sits in
-/// another. These are independent wire fields and the bridges forward
-/// whichever is present:
-///   * flat `content`;
-///   * the `text`-type entries of `content_blocks` (empty `content` with
-///     the text only in blocks is the round-trip shape, #465; a benign
-///     `content` plus a payload in blocks is the split-field bypass);
+/// another:
+///   * the message text (`ChatMessage::content_str`);
+///   * each `text`-type entry of an array `content`, on its own (#465);
 ///   * `extra["tool_calls"]` — history-replay tool calls travel upstream
 ///     verbatim through `extra` (the OpenAI bridge flattens them, the
 ///     Anthropic bridge translates them into `tool_use` blocks). The whole
@@ -1714,33 +1711,30 @@ mod tests {
     }
 
     #[test]
-    fn message_scan_text_falls_back_to_content_blocks() {
+    fn message_scan_text_reads_an_array_content() {
         // Flat content present → used verbatim.
         let flat: ChatMessage =
             serde_json::from_value(serde_json::json!({"role": "user", "content": "hello"}))
                 .unwrap();
         assert_eq!(message_scan_text(&flat), "hello");
 
-        // The #465 bypass shape: empty top-level content with the text
-        // in an explicit content_blocks array (round-trip form). Must
-        // be scanned, not skipped.
+        // #465: text held only by content parts must be scanned, not skipped.
         let blocks_only: ChatMessage = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": "",
-            "content_blocks": [
+            "content": [
                 {"type": "text", "text": "first"},
                 {"type": "image_url", "image_url": {"url": "http://x"}},
                 {"type": "text", "text": "second"}
             ]
         }))
         .unwrap();
-        assert_eq!(message_scan_text(&blocks_only), "first\nsecond");
+        let scanned = message_scan_text(&blocks_only);
+        assert!(scanned.contains("first") && scanned.contains("second"));
 
-        // Empty content, only a non-text block → nothing to scan.
+        // Only a non-text block → nothing to scan.
         let image_only: ChatMessage = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": "",
-            "content_blocks": [{"type": "image_url", "image_url": {"url": "http://x"}}]
+            "content": [{"type": "image_url", "image_url": {"url": "http://x"}}]
         }))
         .unwrap();
         assert_eq!(message_scan_text(&image_only), "");
@@ -1749,27 +1743,6 @@ mod tests {
         let empty: ChatMessage =
             serde_json::from_value(serde_json::json!({"role": "user", "content": ""})).unwrap();
         assert_eq!(message_scan_text(&empty), "");
-    }
-
-    #[test]
-    fn message_scan_text_scans_content_blocks_even_when_flat_content_is_nonempty() {
-        // Guardrail bypass: `content` and `content_blocks` are independent
-        // wire fields, and the provider bridges forward `content_blocks`
-        // when present. A caller that puts benign text in `content` and a
-        // payload in `content_blocks` would slip the payload past a scan
-        // that only reads `content`. The scanned text must be the UNION so
-        // it is a superset of everything a bridge can forward upstream.
-        let split: ChatMessage = serde_json::from_value(serde_json::json!({
-            "role": "user",
-            "content": "benign cover text",
-            "content_blocks": [{"type": "text", "text": "hidden payload"}]
-        }))
-        .unwrap();
-        let scanned = message_scan_text(&split);
-        assert!(
-            scanned.contains("benign cover text") && scanned.contains("hidden payload"),
-            "scan must cover both content and content_blocks, got {scanned:?}"
-        );
     }
 
     /// Same bypass class again, via `extra["reasoning_content"]`: an

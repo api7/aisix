@@ -124,8 +124,8 @@ pub struct OpenAiMessage<'a> {
     /// `OpenAiRequest::extra` at the message level so conversation
     /// history with tool_call rounds round-trips to the upstream
     /// without the gateway having to model every OpenAI field.
-    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: &'a serde_json::Map<String, serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: Cow<'a, serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Wire-shape of an OpenAI message's `content` field. OpenAI accepts
@@ -294,11 +294,7 @@ fn hoist_tool_media(message: &ChatMessage, media: &mut Vec<serde_json::Value>) -
         return None;
     }
     media.extend(blocks.iter().filter(|part| is_media(part)).cloned());
-    let text: String = blocks
-        .iter()
-        .filter(|part| part["type"] == "text")
-        .filter_map(|part| part["text"].as_str())
-        .collect();
+    let text = message.content_str().into_owned();
     Some(if text.is_empty() {
         TOOL_RESULT_MEDIA_PLACEHOLDER.to_string()
     } else {
@@ -320,14 +316,41 @@ fn push_tool_media<'a>(messages: &mut Vec<OpenAiMessage<'a>>, media: &mut Vec<se
         content: Some(OpenAiContent::OwnedBlocks(content)),
         name: None,
         tool_call_id: None,
-        extra: empty_extra(),
+        extra: Cow::Owned(serde_json::Map::new()),
     });
 }
 
-fn empty_extra() -> &'static serde_json::Map<String, serde_json::Value> {
-    static EMPTY: std::sync::LazyLock<serde_json::Map<String, serde_json::Value>> =
-        std::sync::LazyLock::new(serde_json::Map::new);
-    &EMPTY
+/// Whether `provider` names Mistral, whose assistant message is a closed
+/// schema without `reasoning_content`
+/// (<https://docs.mistral.ai/api/endpoint/chat>): a replayed one is refused.
+pub fn is_mistral(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("mistral")
+}
+
+/// Drop the `reasoning_content` replayed on assistant turns, for an
+/// upstream whose message schema has no such field, and with it a turn that
+/// held nothing else.
+pub fn drop_replayed_reasoning(messages: &mut Vec<OpenAiMessage<'_>>) {
+    messages.retain_mut(|message| {
+        if message.role != "assistant" || !message.extra.contains_key("reasoning_content") {
+            return true;
+        }
+        message.extra.to_mut().remove("reasoning_content");
+        let has_content = match &message.content {
+            None => false,
+            Some(OpenAiContent::Text(text)) => !text.is_empty(),
+            Some(OpenAiContent::Blocks(parts) | OpenAiContent::AnnotatedBlocks(parts)) => {
+                !parts.is_empty()
+            }
+            Some(OpenAiContent::OwnedBlocks(parts)) => !parts.is_empty(),
+        };
+        has_content
+            || message
+                .extra
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    });
 }
 
 /// Inspect the body after request overrides. Chat compression preserves roles
@@ -401,7 +424,7 @@ fn message_from(
             content: Some(content),
             name: message.name.as_deref(),
             tool_call_id: message.tool_call_id.as_deref(),
-            extra: &message.extra,
+            extra: Cow::Borrowed(&message.extra),
         };
     }
     OpenAiMessage {
@@ -417,7 +440,7 @@ fn message_from(
         },
         name: message.name.as_deref(),
         tool_call_id: message.tool_call_id.as_deref(),
-        extra: &message.extra,
+        extra: Cow::Borrowed(&message.extra),
     }
 }
 

@@ -2316,12 +2316,12 @@ fn build_converse_inputs(
     // Where in `messages` a tool output sent as a user turn landed.
     let mut tool_outputs: Vec<usize> = Vec::new();
 
-    // Converse has no slot for replayed reasoning, so skip reasoning-only
-    // turns before grouping adjacent tool results.
+    // Converse rejects a turn with nothing in it, so skip those before
+    // grouping adjacent tool results.
     let conversation = conversation
         .iter()
         .enumerate()
-        .filter(|(_, msg)| !msg.is_reasoning_only());
+        .filter(|(_, msg)| !msg.is_silent_turn());
     for (index, msg) in instructions::tool_results_first(conversation) {
         let index = prefix.len() + index;
         if !matches!(msg.role, Role::Tool | Role::Function) && !pending_tool_results.is_empty() {
@@ -2609,6 +2609,7 @@ fn user_content_blocks(
         },
     )
     .map_err(BridgeError::InvalidRequest)?;
+    drop_blank_text(&mut blocks);
     let has_document = blocks
         .iter()
         .any(|b| matches!(b, ContentBlock::Document(_)));
@@ -2617,6 +2618,24 @@ fn user_content_blocks(
         blocks.push(ContentBlock::Text(".".to_string()));
     }
     Ok(blocks)
+}
+
+/// Drop the blank text of a message that also holds something else, with
+/// the checkpoint that marked it: Converse rejects a blank text block. A
+/// message that is blank text alone keeps it, for the upstream to answer.
+fn drop_blank_text(blocks: &mut Vec<ContentBlock>) {
+    fn blank(block: &ContentBlock) -> bool {
+        matches!(block, ContentBlock::Text(t) if t.trim().is_empty())
+    }
+    let says_something = |b: &ContentBlock| !blank(b) && !matches!(b, ContentBlock::CachePoint(_));
+    if !blocks.iter().any(blank) || !blocks.iter().any(says_something) {
+        return;
+    }
+    let mut dropped = false;
+    blocks.retain(|block| {
+        dropped = blank(block) || (dropped && matches!(block, ContentBlock::CachePoint(_)));
+        !dropped
+    });
 }
 
 /// Line-wrapped or unpadded base64 is common in callers' payloads; the
@@ -2829,7 +2848,7 @@ fn tool_result_block(
 }
 
 /// Merge adjacent Converse messages of the same role, keeping their blocks
-/// in order.
+/// in order. A blank turn merged with another adds nothing to it.
 fn merge_consecutive_roles(
     messages: Vec<BedrockMessage>,
 ) -> Result<Vec<BedrockMessage>, BridgeError> {
@@ -2839,6 +2858,7 @@ fn merge_consecutive_roles(
             Some(last) if last.role() == message.role() => {
                 let mut content = last.content().to_vec();
                 content.extend(message.content().iter().cloned());
+                drop_blank_text(&mut content);
                 *last = build_message(last.role().clone(), content)?;
             }
             _ => out.push(message),
@@ -2877,8 +2897,8 @@ fn guard_trailing_user_text(
         let mut content = Vec::with_capacity(message.content().len());
         for block in message.content() {
             match block {
-                ContentBlock::Text(t) => content.push(ContentBlock::GuardContent(
-                    GuardrailConverseContentBlock::Text(
+                ContentBlock::Text(t) if !t.trim().is_empty() => content.push(
+                    ContentBlock::GuardContent(GuardrailConverseContentBlock::Text(
                         GuardrailConverseTextBlock::builder()
                             .text(t.clone())
                             .build()
@@ -2887,8 +2907,8 @@ fn guard_trailing_user_text(
                                     "bedrock converse: build guardContent: {e}"
                                 ))
                             })?,
-                    ),
-                )),
+                    )),
+                ),
                 other => content.push(other.clone()),
             }
         }
@@ -2912,11 +2932,9 @@ fn build_message(
 }
 
 /// Translate an assistant [`ChatMessage`] into Converse content blocks:
-/// the assistant text (when non-empty) followed by a `toolUse` block per
-/// OpenAI `tool_calls` entry (#560, multi-turn history).
-///
-/// When the assistant carried no tool calls this returns a single text
-/// block — byte-identical to the pre-#560 behaviour.
+/// the assistant text (when it has any, see [`ChatMessage::answer_text`])
+/// followed by a `toolUse` block per OpenAI `tool_calls` entry (#560,
+/// multi-turn history).
 fn assistant_content_blocks(
     msg: &ChatMessage,
     cache: CachePoints,
@@ -2938,30 +2956,22 @@ fn assistant_content_blocks(
         .filter_map(ReasoningItem::signed_block)
         .map(converse_reasoning_block)
         .collect::<Result<_, _>>()?;
-    match marked_text_parts(msg, cache) {
-        Some(parts) => {
-            for part in parts {
-                if let Some(text) = part_text(part) {
-                    blocks.push(ContentBlock::Text(text.to_string()));
-                }
-                if let Some(point) = cache.point(part.get("cache_control")) {
-                    if matches!(blocks.last(), Some(ContentBlock::Text(_))) {
-                        blocks.push(ContentBlock::CachePoint(point));
-                    }
-                }
+    let before_text = blocks.len();
+    for part in marked_text_parts(msg, cache).into_iter().flatten() {
+        if let Some(text) = part_text(part) {
+            blocks.push(ContentBlock::Text(text.to_string()));
+        }
+        if let Some(point) = cache.point(part.get("cache_control")) {
+            if matches!(blocks.last(), Some(ContentBlock::Text(_))) {
+                blocks.push(ContentBlock::CachePoint(point));
             }
         }
-        // No tool calls: preserve the original single-text-block shape.
-        None if tool_calls.is_none() => {
-            blocks.push(ContentBlock::Text(msg.content_str().to_string()));
-            return Ok(blocks);
-        }
-        None => {
-            let text = msg.content_str();
-            if !text.is_empty() {
-                blocks.push(ContentBlock::Text(text.to_string()));
-            }
-        }
+    }
+    if blocks.len() == before_text {
+        blocks.extend(
+            msg.answer_text()
+                .map(|text| ContentBlock::Text(text.into_owned())),
+        );
     }
     let Some(tool_calls) = tool_calls else {
         return Ok(blocks);
@@ -6816,6 +6826,55 @@ mod tests {
         ));
     }
 
+    /// Converse rejects a blank text block: blank text beside something
+    /// else is dropped, an empty assistant turn is skipped, and a turn that
+    /// only refused is sent as the refusal.
+    #[test]
+    fn build_converse_inputs_sends_no_blank_text() {
+        let req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": " "},
+                {"role": "user", "content": "q1"},
+                {"role": "assistant", "content": ""},
+                {"role": "user", "content": "q2"},
+                {"role": "assistant", "content": null, "refusal": "I can't."},
+                {"role": "user", "content": "q3"},
+                {"role": "assistant", "content": "\n\n", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "done"}
+            ]
+        }))
+        .unwrap();
+        let (_systems, messages) =
+            build_converse_inputs(&req, None, &FetchedMedia::default(), None, false).unwrap();
+        let texts: Vec<Vec<&str>> = messages
+            .iter()
+            .map(|m| {
+                m.content()
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Text(t) => t.as_str(),
+                        ContentBlock::ToolUse(_) => "<tool use>",
+                        ContentBlock::ToolResult(_) => "<tool result>",
+                        other => panic!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                vec!["q1", "q2"],
+                vec!["I can't."],
+                vec!["q3"],
+                vec!["<tool use>"],
+                vec!["<tool result>"],
+            ]
+        );
+    }
+
     /// The same skip for a turn whose only payload is reasoning content
     /// parts (Mistral `thinking`, Databricks `reasoning`).
     #[test]
@@ -8143,7 +8202,7 @@ mod tests {
             assert_eq!(
                 results.as_array().unwrap()[2..],
                 serde_json::json!([
-                    {"text": "firstsecond"},
+                    {"text": "first\nsecond"},
                     {"cachePoint": {"type": "default", "ttl": "5m"}},
                     {"text": "third"},
                 ])
@@ -8189,7 +8248,7 @@ mod tests {
             assert!(!body.to_string().contains("cachePoint"), "{model}: {body}");
             assert_eq!(
                 body["system"],
-                serde_json::json!([{"text": "stable rulesbig contextvolatile"}]),
+                serde_json::json!([{"text": "stable rules\nbig context\nvolatile"}]),
                 "{model}"
             );
         }

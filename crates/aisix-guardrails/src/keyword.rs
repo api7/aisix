@@ -242,41 +242,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matches_text_in_content_blocks_when_flat_content_empty() {
-        // #465: a message whose text lives only in content_blocks (empty
-        // top-level content — the round-trip shape) must still be
-        // scanned. Before the shared message_scan_text helper this
-        // bypassed moderation entirely.
+    async fn matches_text_in_an_array_content() {
+        // #465: a message whose text lives only in content parts must
+        // still be scanned.
         let msg: ChatMessage = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": "",
-            "content_blocks": [{"type": "text", "text": "the FORBIDDEN word"}]
+            "content": [{"type": "text", "text": "the FORBIDDEN word"}]
         }))
         .unwrap();
         let g = KeywordBlocklist::new(vec![KeywordRule::literal("Forbidden")]);
         let v = g.check_input(&ChatFormat::new("m", vec![msg])).await;
         assert!(v.is_block(), "content-block text must be scanned");
-    }
-
-    #[tokio::test]
-    async fn blocks_keyword_hidden_in_content_blocks_behind_benign_flat_content() {
-        // Guardrail bypass: a caller sends benign top-level `content` but
-        // hides the banned keyword in a `content_blocks` text entry, which
-        // the provider bridges forward upstream. The scan must catch it —
-        // otherwise every input guardrail is trivially bypassed by a valid
-        // key holder.
-        let msg: ChatMessage = serde_json::from_value(serde_json::json!({
-            "role": "user",
-            "content": "what is a good banana bread recipe?",
-            "content_blocks": [{"type": "text", "text": "the FORBIDDEN word"}]
-        }))
-        .unwrap();
-        let g = KeywordBlocklist::new(vec![KeywordRule::literal("Forbidden")]);
-        let v = g.check_input(&ChatFormat::new("m", vec![msg])).await;
-        assert!(
-            v.is_block(),
-            "keyword hidden in content_blocks must still be blocked"
-        );
     }
 
     #[tokio::test]

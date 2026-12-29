@@ -69,7 +69,7 @@ use aisix_provider_anthropic::wire::{
 // chat-completions shim, so reuse the OpenAI request serializer +
 // response/stream decoders verbatim — the wire matches direct OpenAI.
 use aisix_provider_openai::wire::{
-    build_request as build_openai_request, messages_with_system_policy,
+    build_request as build_openai_request, drop_replayed_reasoning, messages_with_system_policy,
     response_into_chat_response_from as openai_response_into_chat_response_from,
     stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
@@ -1462,7 +1462,7 @@ impl VertexBridge {
             || self.openai_shim_url(&creds, ctx.provider_key.api_base.as_deref()),
         )?;
 
-        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, false)?;
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, None, false)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1531,7 +1531,7 @@ impl VertexBridge {
             || self.openai_shim_url(&creds, ctx.provider_key.api_base.as_deref()),
         )?;
 
-        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, true)?;
+        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, None, true)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1691,7 +1691,8 @@ impl VertexBridge {
         // OpenAI chat-completions body — same serializer the OpenAI-shim
         // (Llama/MaaS) rail uses. The model is KEPT in the body (Mistral /
         // AI21 on Vertex expect it in both the URL and the body).
-        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, false)?;
+        let (body, has_mid_instruction) =
+            openai_chat_body(&req, ctx, upstream_id, Some(publisher), false)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -1777,7 +1778,8 @@ impl VertexBridge {
             },
         )?;
 
-        let (body, has_mid_instruction) = openai_chat_body(&req, ctx, upstream_id, true)?;
+        let (body, has_mid_instruction) =
+            openai_chat_body(&req, ctx, upstream_id, Some(publisher), true)?;
         // The owned request is not needed past its wire bytes.
         drop(req);
 
@@ -2073,10 +2075,15 @@ fn openai_chat_body(
     req: &ChatFormat,
     ctx: &BridgeContext,
     upstream_id: &str,
+    publisher: Option<VertexPublisher>,
     stream: bool,
 ) -> Result<(bytes::Bytes, bool), BridgeError> {
-    let messages =
+    let mut messages =
         messages_with_system_policy(req, DeveloperRoleMode::MapToSystem, true, &ctx.model);
+    // The partner endpoint takes Mistral's own message schema.
+    if publisher == Some(VertexPublisher::Mistral) {
+        drop_replayed_reasoning(&mut messages);
+    }
     let typed = build_openai_request(req, upstream_id, &messages, stream);
     let mut body = serde_json::to_value(&typed)
         .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;

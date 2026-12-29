@@ -22,6 +22,7 @@ use std::borrow::Cow;
 
 use aisix_core::models::{MidConversationSystem, Model};
 use aisix_core::MappedEffort;
+use aisix_gateway::chat::{blocks_text, TextJoin};
 use aisix_gateway::content_part::{
     display_uri, parse_part, part_error, ContentPart, Media, MediaKind, MediaSource,
 };
@@ -198,9 +199,8 @@ impl<'a> AnthropicMessage<'a> {
     /// reference a `tool_use` the upstream never saw and 400. When the
     /// caller sent typed content blocks, their text blocks map 1:1
     /// (preserving `cache_control` markers) instead of the
-    /// flattened text. Empty content with no tool calls degrades to an
-    /// empty text block so the message isn't dropped (Anthropic rejects
-    /// an empty `content` array).
+    /// flattened text. The caller skips a turn that carries neither text
+    /// nor tool calls ([`ChatMessage::is_silent_turn`]).
     ///
     /// `reasoning` is the turn's replayable Claude thinking, which leads
     /// the turn as Claude produced it.
@@ -220,9 +220,6 @@ impl<'a> AnthropicMessage<'a> {
         }
         if let Some(tcs) = tool_calls {
             content.extend(tool_use_blocks_from_openai(tcs));
-        }
-        if content.is_empty() {
-            content.push(serde_json::json!({"type": "text", "text": ""}));
         }
         Self {
             role: "assistant",
@@ -478,12 +475,18 @@ fn tool_use_blocks_from_openai(tool_calls: &[serde_json::Value]) -> Vec<serde_js
 /// turns; a multi-turn tool loop (or parallel tool calls) produces
 /// consecutive same-role turns — e.g. several `tool_result` replies, each
 /// a `user` turn — that the upstream rejects with "messages: roles must
-/// alternate" unless folded into one message.
+/// alternate" unless folded into one message. A blank turn folded into
+/// another adds nothing to it, and the upstream rejects its empty text.
 fn merge_consecutive_roles(messages: Vec<AnthropicMessage<'_>>) -> Vec<AnthropicMessage<'_>> {
     let mut merged: Vec<AnthropicMessage<'_>> = Vec::with_capacity(messages.len());
     for msg in messages {
         match merged.last_mut() {
-            Some(last) if last.role == msg.role => last.content.extend(msg.content),
+            Some(last) if last.role == msg.role => {
+                last.content.extend(msg.content);
+                if !last.content.iter().all(is_empty_text_block) {
+                    last.content.retain(|block| !is_empty_text_block(block));
+                }
+            }
             _ => merged.push(msg),
         }
     }
@@ -528,11 +531,11 @@ pub fn split_system_with<'a>(
     let (prefix, conversation) = instructions::split_leading(&req.messages);
     let mut messages = Vec::with_capacity(conversation.len());
 
-    // This wire skips assistant turns that contain replayed reasoning alone.
+    // This wire rejects an assistant turn with nothing in it.
     let conversation = conversation
         .iter()
         .enumerate()
-        .filter(|(_, m)| !m.is_reasoning_only());
+        .filter(|(_, m)| !m.is_silent_turn());
     for (index, m) in instructions::tool_results_first(conversation) {
         let index = prefix.len() + index;
         match m.role {
@@ -554,7 +557,7 @@ pub fn split_system_with<'a>(
                 }
                 messages.push(marked_turn(
                     AnthropicMessage::assistant(
-                        &m.content_str(),
+                        &m.answer_text().unwrap_or_default(),
                         m.content_blocks.as_deref(),
                         tool_calls,
                         claude_reasoning_blocks(m, claude),
@@ -3403,8 +3406,9 @@ fn parse_inbound(
             ("system", Some(Value::Array(blocks))) => {
                 let content = m.get("content").unwrap_or(&Value::Null);
                 messages.push(
-                    system_block_message(content, markers)
-                        .unwrap_or_else(|| ChatMessage::system(concat_text_blocks(blocks))),
+                    system_block_message(content, markers).unwrap_or_else(|| {
+                        ChatMessage::system(blocks_text(blocks, TextJoin::Lines))
+                    }),
                 );
             }
             ("user" | "assistant" | "system", _) => {
@@ -3553,16 +3557,6 @@ fn with_marker_of(
     part
 }
 
-fn concat_text_blocks(blocks: &[serde_json::Value]) -> String {
-    let mut out = String::new();
-    for block in blocks {
-        if let Some(text) = block.get("text").and_then(serde_json::Value::as_str) {
-            out.push_str(text);
-        }
-    }
-    out
-}
-
 /// Translate one Anthropic `image` or `document` block into an OpenAI
 /// content part. A document becomes a `file` part, the only Chat part that
 /// carries a PDF: its bytes in `file_data`, or its URL in `file_id` for the
@@ -3610,9 +3604,9 @@ fn openai_media_part_from_anthropic(block: &serde_json::Value) -> Option<serde_j
     Some(serde_json::json!({"type": "image_url", "image_url": {"url": url}}))
 }
 
-/// The text of a `document` block, for the scan: its `title` and `context`,
-/// then what a `text` or `content` source holds inline.
-fn document_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+/// The text of a `document` block: its `title` and `context`, then what a
+/// `text` or `content` source holds inline.
+fn document_texts(block: &serde_json::Value) -> Vec<&str> {
     use serde_json::Value;
     fn string(v: Option<&Value>) -> Option<&str> {
         v.and_then(Value::as_str)
@@ -3624,25 +3618,24 @@ fn document_scan_texts(block: &serde_json::Value) -> Vec<&str> {
     if let Some(source) = block.get("source") {
         match string(source.get("type")) {
             Some("text") => texts.extend(string(source.get("data"))),
-            Some("content") => texts.extend(content_scan_texts(source.get("content"))),
+            Some("content") => texts.extend(content_texts(source.get("content"))),
             _ => {}
         }
     }
     texts
 }
 
-/// The text of a `search_result` block, for the scan: its `title` and its
-/// content's.
-fn search_result_scan_texts(block: &serde_json::Value) -> Vec<&str> {
+/// The text of a `search_result` block: its `title` and its content's.
+fn search_result_texts(block: &serde_json::Value) -> Vec<&str> {
     let title = block.get("title").and_then(serde_json::Value::as_str);
     let mut texts: Vec<&str> = title.into_iter().collect();
-    texts.extend(content_scan_texts(block.get("content")));
+    texts.extend(content_texts(block.get("content")));
     texts
 }
 
-/// The texts of a content value the scan reads: a bare string, or its
-/// `text`, `document` and `search_result` blocks.
-fn content_scan_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
+/// The texts of a content value: a bare string, or its `text`, `document`
+/// and `search_result` blocks.
+fn content_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
     use serde_json::Value;
     match content {
         Some(Value::String(s)) => vec![s],
@@ -3654,13 +3647,68 @@ fn content_scan_texts(content: Option<&serde_json::Value>) -> Vec<&str> {
                     .and_then(Value::as_str)
                     .into_iter()
                     .collect(),
-                Some("document") => document_scan_texts(block),
-                Some("search_result") => search_result_scan_texts(block),
+                Some("document") => document_texts(block),
+                Some("search_result") => search_result_texts(block),
                 _ => Vec::new(),
             })
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// One `text`, `image`, `document` or `search_result` block of a user turn
+/// or tool result as OpenAI content parts. A document that holds its text
+/// inline and a search result, which have no part of their own there, are
+/// text parts (then the document's images); the scan reads every document
+/// that way. `None` for a block with no part to become.
+fn content_parts(block: &serde_json::Value, purpose: InboundUse) -> Option<Vec<serde_json::Value>> {
+    use serde_json::Value;
+    let text_parts = |texts: Vec<&str>| {
+        texts
+            .into_iter()
+            .map(|t| serde_json::json!({"type": "text", "text": t}))
+            .collect::<Vec<_>>()
+    };
+    match block.get("type").and_then(Value::as_str)? {
+        "text" => Some(text_parts(
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .into_iter()
+                .collect(),
+        )),
+        "search_result" => Some(text_parts(search_result_texts(block))),
+        "document" if purpose == InboundUse::Scan => Some(text_parts(document_texts(block))),
+        "document"
+            if matches!(
+                block.pointer("/source/type").and_then(Value::as_str),
+                Some("text" | "content")
+            ) =>
+        {
+            let mut parts = text_parts(document_texts(block));
+            let nested = block.pointer("/source/content").and_then(Value::as_array);
+            parts.extend(
+                nested
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+                    .filter_map(openai_media_part_from_anthropic),
+            );
+            Some(parts)
+        }
+        "image" | "document" => openai_media_part_from_anthropic(block).map(|part| vec![part]),
+        _ => None,
+    }
+}
+
+/// Whether the scan keeps `block`'s text as parts of its own beside the
+/// message's joined text.
+fn scanned_apart(block: &serde_json::Value, purpose: InboundUse) -> bool {
+    purpose == InboundUse::Scan
+        && matches!(
+            block.get("type").and_then(serde_json::Value::as_str),
+            Some("document" | "search_result")
+        )
 }
 
 /// Translate one Anthropic assistant `tool_use` block into an OpenAI
@@ -3699,9 +3747,10 @@ fn tool_call_from_tool_use(
 
 /// Translate one Anthropic `tool_result` block into the OpenAI
 /// `role:"tool"` message. Content forms: absent → "", string → string,
-/// text-only array → its concatenated text; an array carrying images or
-/// documents keeps them as content parts — mapped the way a user turn's
-/// are — beside its text parts, for each provider bridge to place.
+/// text-only array → its text, one line per block; an array carrying images
+/// or files keeps them as content parts — mapped the way a user turn's
+/// are ([`content_parts`]) — beside its text parts, for each provider
+/// bridge to place.
 fn tool_message_from_tool_result(
     block: &serde_json::Value,
     purpose: InboundUse,
@@ -3721,44 +3770,20 @@ fn tool_message_from_tool_result(
             let mut parts: Vec<Value> = Vec::new();
             let mut has_media = false;
             for item in items {
-                match item.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(t) = item.get("text").and_then(Value::as_str) {
-                            text.push_str(t);
-                            parts.push(serde_json::json!({"type": "text", "text": t}));
-                        }
+                let Some(converted) = content_parts(item, purpose) else {
+                    tracing::debug!(
+                        block_type = ?item.get("type"),
+                        "dropping unsupported tool_result item on cross-provider dispatch",
+                    );
+                    continue;
+                };
+                for part in converted {
+                    match part.get("text").and_then(Value::as_str) {
+                        Some(t) => TextJoin::Lines.push(&mut text, t),
+                        None => has_media = true,
                     }
-                    Some("document") if purpose == InboundUse::Scan => {
-                        for t in document_scan_texts(item) {
-                            text.push_str(t);
-                            parts.push(serde_json::json!({"type": "text", "text": t}));
-                            has_media = true;
-                        }
-                    }
-                    Some("search_result") if purpose == InboundUse::Scan => {
-                        for t in search_result_scan_texts(item) {
-                            text.push_str(t);
-                            parts.push(serde_json::json!({"type": "text", "text": t}));
-                            has_media = true;
-                        }
-                    }
-                    Some("image") | Some("document") => {
-                        if let Some(p) = openai_media_part_from_anthropic(item) {
-                            parts.push(p);
-                            has_media = true;
-                        } else {
-                            tracing::debug!(
-                                "dropping image/document block with unsupported source on \
-                                 cross-provider dispatch",
-                            );
-                        }
-                    }
-                    other => {
-                        tracing::debug!(
-                            block_type = ?other,
-                            "dropping unsupported tool_result item on cross-provider dispatch",
-                        );
-                    }
+                    has_media |= scanned_apart(item, purpose);
+                    parts.push(part);
                 }
             }
             (Some(text), has_media.then_some(parts))
@@ -3814,42 +3839,6 @@ fn translate_user_blocks(
     for block in blocks {
         let marked = markers == CacheMarkers::Keep && has_cache_control(block);
         match block.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                    text.push_str(t);
-                    parts.push(with_marker_of(
-                        serde_json::json!({"type": "text", "text": t}),
-                        block,
-                        markers,
-                    ));
-                    non_text |= marked;
-                }
-            }
-            Some("document") if purpose == InboundUse::Scan => {
-                for t in document_scan_texts(block) {
-                    text.push_str(t);
-                    parts.push(serde_json::json!({"type": "text", "text": t}));
-                    non_text = true;
-                }
-            }
-            Some("search_result") if purpose == InboundUse::Scan => {
-                for t in search_result_scan_texts(block) {
-                    text.push_str(t);
-                    parts.push(serde_json::json!({"type": "text", "text": t}));
-                    non_text = true;
-                }
-            }
-            Some("image") | Some("document") => {
-                if let Some(p) = openai_media_part_from_anthropic(block) {
-                    parts.push(with_marker_of(p, block, markers));
-                    non_text = true;
-                } else {
-                    tracing::debug!(
-                        "dropping image/document block with unsupported source on \
-                         cross-provider dispatch",
-                    );
-                }
-            }
             Some("tool_result") => {
                 tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
             }
@@ -3857,10 +3846,25 @@ fn translate_user_blocks(
                 tool_messages.push(tool_message_from_tool_result(block, purpose, markers))
             }
             other => {
-                tracing::debug!(
-                    block_type = ?other,
-                    "dropping unsupported Anthropic content block on cross-provider dispatch",
-                );
+                let Some(mut converted) = content_parts(block, purpose) else {
+                    tracing::debug!(
+                        block_type = ?other,
+                        "dropping unsupported Anthropic content block on cross-provider dispatch",
+                    );
+                    continue;
+                };
+                // The marker covers the block, so it follows its last part.
+                if let Some(last) = converted.pop() {
+                    converted.push(with_marker_of(last, block, markers));
+                    non_text |= marked || scanned_apart(block, purpose);
+                }
+                for part in converted {
+                    match part.get("text").and_then(Value::as_str) {
+                        Some(t) => TextJoin::Lines.push(&mut text, t),
+                        None => non_text = true,
+                    }
+                    parts.push(part);
+                }
             }
         }
     }
@@ -3872,7 +3876,7 @@ fn translate_user_blocks(
         let mut msg = ChatMessage::user(text);
         if non_text {
             // Mixed/multimodal content rides the raw OpenAI parts array;
-            // `content` keeps the concatenated text for guardrail scans
+            // `content` keeps the joined text for guardrail scans
             // and non-block bridges.
             msg.content_blocks = Some(parts);
             // The text is the text blocks' own; hold it once.
@@ -3888,7 +3892,8 @@ fn translate_user_blocks(
 }
 
 /// Collapse one Anthropic assistant message's content blocks into a
-/// ChatMessage: text concatenates, `tool_use` becomes OpenAI
+/// ChatMessage: text concatenates, a `compaction` block's summary is text
+/// on a line of its own (dispatch only), `tool_use` becomes OpenAI
 /// `tool_calls`. `thinking` blocks become the turn's `reasoning_content`
 /// for [`InboundUse::Dispatch`] and contribute to its text for
 /// [`InboundUse::Scan`]. For dispatch, a signed `thinking` block and a
@@ -3904,6 +3909,8 @@ fn translate_assistant_blocks(
     let mut text = String::new();
     let mut text_parts: Vec<Value> = Vec::new();
     let mut marked_text = false;
+    // A `compaction` summary is a passage of its own beside the answer.
+    let mut after_summary = false;
     let mut tool_calls: Vec<Value> = Vec::new();
     let mut reasoning: Vec<&str> = Vec::new();
     let mut reasoning_blocks: Vec<ReasoningItem> = Vec::new();
@@ -3918,9 +3925,24 @@ fn translate_assistant_blocks(
 
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                    text.push_str(t);
+            Some(kind @ ("text" | "compaction"))
+                if kind == "text" || purpose == InboundUse::Dispatch =>
+            {
+                let summary = kind == "compaction";
+                let key = if summary { "content" } else { "text" };
+                if let Some(t) = block
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|t| !summary || !t.is_empty())
+                {
+                    let apart = (summary || after_summary) && !text.is_empty() && !t.is_empty();
+                    let t = if apart {
+                        std::borrow::Cow::Owned(format!("\n{t}"))
+                    } else {
+                        std::borrow::Cow::Borrowed(t)
+                    };
+                    after_summary = summary || (after_summary && t.is_empty());
+                    text.push_str(&t);
                     marked_text |= markers == CacheMarkers::Keep && has_cache_control(block);
                     text_parts.push(with_marker_of(
                         serde_json::json!({"type": "text", "text": t}),
@@ -3945,7 +3967,7 @@ fn translate_assistant_blocks(
             // Its own line of the scanned text, so it neither joins nor
             // splits the turn's.
             Some("mcp_tool_result") if purpose == InboundUse::Scan => {
-                for t in content_scan_texts(block.get("content")) {
+                for t in content_texts(block.get("content")) {
                     text.push('\n');
                     text.push_str(t);
                     text.push('\n');
@@ -5562,13 +5584,18 @@ mod tests {
             msgs[1].content,
             vec![serde_json::json!({"type": "text", "text": "done"})]
         );
-        // An empty assistant turn with no reasoning is untouched.
+        // Blank text says nothing either: Anthropic rejects the block.
         let req = ChatFormat::new(
             "m",
-            vec![ChatMessage::user("q"), ChatMessage::assistant("")],
+            vec![
+                ChatMessage::user("q1"),
+                ChatMessage::assistant(" "),
+                ChatMessage::user("q2"),
+            ],
         );
         let (_system, msgs) = split_system(&req).unwrap();
-        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content.len(), 2);
     }
 
     /// The same skip for a turn whose only payload is reasoning content
@@ -7505,15 +7532,15 @@ mod tests {
             "messages": [{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "hello "},
+                    {"type": "text", "text": "hello"},
                     {"type": "image", "source": {"type": "base64", "data": "xx"}},
                     {"type": "text", "text": "world"},
                 ],
             }],
         });
         let chat = parse_inbound_request(&body).unwrap();
-        // Text still concatenates into `content` (guardrail scans read it)…
-        assert_eq!(chat.messages[0].content_str(), "hello world");
+        // The text blocks still make up `content` (guardrail scans read it)…
+        assert_eq!(chat.messages[0].content_str(), "hello\nworld");
         // …and since #722 the image block is preserved as an OpenAI
         // `image_url` part instead of being silently dropped.
         let blocks = chat.messages[0].content_blocks.as_ref().unwrap();
@@ -10021,12 +10048,9 @@ mod tests {
         system.extra.insert("cache_control".into(), ec.clone());
         let mut user = ChatMessage::user("q".to_string());
         user.extra.insert("cache_control".into(), ec.clone());
-        let mut blank = ChatMessage::assistant(String::new());
+        let mut blank = ChatMessage::user(String::new());
         blank.extra.insert("cache_control".into(), ec.clone());
-        let chat = ChatFormat::new(
-            "m",
-            vec![system, user, blank, ChatMessage::user("again".to_string())],
-        );
+        let chat = ChatFormat::new("m", vec![system, user, ChatMessage::assistant("a"), blank]);
         let (system, messages) = split_system(&chat).unwrap();
         assert_eq!(
             serde_json::to_value(system).unwrap(),
@@ -10034,7 +10058,7 @@ mod tests {
         );
         assert_eq!(messages[0].content[0]["cache_control"], ec);
         // A blank text block takes no marker: Anthropic rejects one there.
-        assert!(messages[1].content[0].get("cache_control").is_none());
+        assert!(messages[2].content[0].get("cache_control").is_none());
     }
 
     #[test]

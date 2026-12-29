@@ -295,14 +295,12 @@ fn gemini_replayed_image_parts(
 }
 
 /// The turn's answer text as one part, signed with `signature` when one
-/// covers it; none for an empty text, unless only a signature remains.
+/// covers it; none for a blank text, unless only a signature remains.
 fn answer_text_part(m: &ChatMessage, signature: Option<&str>) -> Vec<GeminiPart> {
-    let text = m.text().filter(|text| !text.is_empty());
-    match (text, signature) {
-        (None, None) => Vec::new(),
-        (text, None) => vec![GeminiPart::text(text.unwrap_or_default())],
-        (text, Some(signature)) => vec![GeminiPart::Raw(serde_json::json!({
-            "text": text.unwrap_or_default(),
+    match signature {
+        None => m.answer_text().map(GeminiPart::text).into_iter().collect(),
+        Some(signature) => vec![GeminiPart::Raw(serde_json::json!({
+            "text": m.content_str(),
             "thoughtSignature": signature,
         }))],
     }
@@ -450,8 +448,8 @@ fn build_gemini_request_with(
     let mut previous_role: Option<Role> = None;
     let mut prior_tool_calls: Vec<&serde_json::Value> = Vec::new();
     let conversation = conversation.iter().enumerate().filter(|(_, m)| {
-        // Replayed reasoning alone has no wire slot, but generated images do.
-        !m.is_reasoning_only()
+        // Generated images have a wire slot of their own.
+        !m.is_silent_turn()
             || m.extra.get("images").is_some_and(|images| {
                 !images.is_null() && !images.as_array().is_some_and(Vec::is_empty)
             })
@@ -468,6 +466,14 @@ fn build_gemini_request_with(
         match m.role {
             Role::User | Role::System | Role::Developer => {
                 let is_instruction = m.role.is_instruction();
+                // A tool result's turn needs no blank text after it, and
+                // Gemini takes none.
+                if m.content_blocks.is_none()
+                    && m.content_str().trim().is_empty()
+                    && matches!(previous_role, Some(Role::Tool | Role::Function))
+                {
+                    continue;
+                }
                 let parts = if is_instruction {
                     let mut parts: Vec<_> = instructions::text_parts(m)
                         .map(|(text, _)| GeminiPart::text(text))
@@ -519,9 +525,6 @@ fn build_gemini_request_with(
                     .filter(|part| image_data(part).is_none_or(|data| !restored.contains(&data)))
                     .collect();
                 let parts = match tool_calls {
-                    None if replayed_images.is_empty() && state.is_none() => {
-                        vec![GeminiPart::text(m.content_str())]
-                    }
                     None => state
                         .unwrap_or_else(|| answer_text_part(m, None))
                         .into_iter()
