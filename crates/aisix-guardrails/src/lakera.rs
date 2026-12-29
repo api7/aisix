@@ -51,7 +51,7 @@
 //! | 4xx (non-429, e.g. 401/400)     | true        | Bypass { "lakera_config_error" } |
 //! | any failure                     | false       | Block { "lakera unavailable …" } |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -472,13 +472,16 @@ fn count_unplaced(unplaced: &mut SlotCounts, detector_type: Option<&str>) {
 
 /// What the breakdown detected and no payload item places.
 fn unlocated(resp: &GuardResponse) -> SlotCounts {
+    // Per detector, in one message and in any (`None`).
+    let mut located: HashSet<(Option<&str>, Option<usize>)> = HashSet::new();
+    for p in &resp.payload {
+        let detector = p.detector_type.as_deref();
+        located.insert((detector, p.message_id));
+        located.insert((detector, None));
+    }
     let mut unplaced = SlotCounts::new();
     for b in resp.detected() {
-        let located = resp.payload.iter().any(|p| {
-            p.detector_type == b.detector_type
-                && (b.message_id.is_none() || p.message_id == b.message_id)
-        });
-        if !located {
+        if !located.contains(&(b.detector_type.as_deref(), b.message_id)) {
             count_unplaced(&mut unplaced, b.detector_type.as_deref());
         }
     }
@@ -499,7 +502,7 @@ fn mask_slots(
     payload: &[PayloadItem],
     unplaced: &mut SlotCounts,
 ) -> Option<(Vec<String>, Vec<SlotCounts>)> {
-    let mut chars: Vec<Vec<char>> = texts.iter().map(|t| t.chars().collect()).collect();
+    let lengths: Vec<usize> = texts.iter().map(|t| t.chars().count()).collect();
     let mut counts = vec![SlotCounts::new(); texts.len()];
     let mut spans: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(payload.len());
     for item in payload {
@@ -507,7 +510,7 @@ fn mask_slots(
         let span = || {
             let slot = *slot_of_message.get(item.message_id?)?;
             let (start, end) = (item.start?, item.end?);
-            (start < end && end <= chars[slot].len()).then_some((slot, start, end, detector?))
+            (start < end && end <= lengths[slot]).then_some((slot, start, end, detector?))
         };
         match span() {
             Some(span) => spans.push(span),
@@ -527,11 +530,24 @@ fn mask_slots(
             _ => merged.push((slot, start, end, token)),
         }
     }
-    // Back to front, so earlier offsets stay valid.
-    for (slot, start, end, token) in merged.into_iter().rev() {
-        chars[slot].splice(start..end, token.chars());
-    }
-    let masked = chars.into_iter().map(|c| c.into_iter().collect()).collect();
+    let mut merged = merged.into_iter().peekable();
+    let masked = texts
+        .iter()
+        .enumerate()
+        .map(|(slot, text)| {
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text.chars();
+            let mut at = 0;
+            while let Some((_, start, end, token)) = merged.next_if(|(s, ..)| *s == slot) {
+                out.extend(rest.by_ref().take(start - at));
+                out.push_str(&token);
+                rest.nth(end - start - 1);
+                at = end;
+            }
+            out.push_str(rest.as_str());
+            out
+        })
+        .collect();
     Some((masked, counts))
 }
 
