@@ -905,14 +905,50 @@ impl Bridge for VertexBridge {
         )?;
 
         let body = {
+            // `input_type` is the name other embedding providers give the
+            // same setting.
+            let task_type = req
+                .extra
+                .get("task_type")
+                .cloned()
+                .or_else(|| req.input_type.clone().map(Into::into));
             let instances: Vec<serde_json::Value> = req
                 .input
                 .iter()
-                .map(|text| serde_json::json!({"content": text}))
+                .map(|text| {
+                    let mut instance = serde_json::json!({"content": text});
+                    if let Some(task_type) = &task_type {
+                        instance["task_type"] = task_type.clone();
+                    }
+                    if let Some(title) = req.extra.get("title") {
+                        instance["title"] = title.clone();
+                    }
+                    instance
+                })
                 .collect();
             let mut body = serde_json::json!({"instances": instances});
+            let mut parameters = serde_json::Map::new();
             if let Some(dims) = req.dimensions {
-                body["parameters"] = serde_json::json!({"outputDimensionality": dims});
+                parameters.insert("outputDimensionality".into(), dims.into());
+            }
+            let auto_truncate = req.extra.get("auto_truncate");
+            if let Some(v) = auto_truncate.or_else(|| req.extra.get("autoTruncate")) {
+                parameters.insert("autoTruncate".into(), v.clone());
+            }
+            if !parameters.is_empty() {
+                // The key's defaults fill whole top-level fields only, so its
+                // `parameters` would otherwise be lost to this object.
+                let defaults = ctx
+                    .provider_key
+                    .request
+                    .as_ref()
+                    .and_then(|r| r.default_body_fields.get("parameters")?.as_object());
+                for (key, value) in defaults.into_iter().flatten() {
+                    parameters
+                        .entry(key.clone())
+                        .or_insert_with(|| value.clone());
+                }
+                body["parameters"] = parameters.into();
             }
             apply_body_overrides(&mut body, ctx);
             outbound_bytes(&body)?

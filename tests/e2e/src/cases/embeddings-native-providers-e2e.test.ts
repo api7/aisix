@@ -22,6 +22,8 @@ import {
 //   1. Vertex/Gemini: google-publisher `:predict` with the
 //      `instances[{content}]` body and OAuth bearer; per-prediction
 //      `statistics.token_count` sums into OpenAI-shape usage.
+//      `task_type` / `title` go on every instance and `auto_truncate`
+//      into `parameters`, merged with the key's default `parameters`.
 //   2. Bedrock Titan: one SigV4-signed InvokeModel per input text
 //      (`{"inputText": …}`), vectors reassembled in input order. Text V2
 //      takes `normalize` and `embedding_types`; G1 takes neither. A batch
@@ -343,5 +345,43 @@ describe("native-provider embeddings e2e (#723)", () => {
     // Those 80 tokens are over the model's 50 per minute.
     expect(await embed(["a"])).toBe(429);
     expect(calls).toBe(3);
+  });
+
+  test("vertex embeddings carry task_type, title and auto_truncate, beside the key's default parameters", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const upstream = await startJsonUpstream(() => ({
+      predictions: [{ embeddings: { values: [0.1], statistics: { token_count: 3 } } }],
+    }));
+    upstreams.push(upstream);
+    const pk = await seed.createProviderKey({
+      display_name: "vertex-task-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.e2e", project: "proj-e2e", region: "us-central1" }),
+      api_base: upstream.baseUrl,
+      request: { default_body_fields: { parameters: { autoTruncate: true, outputDimensionality: 64 } } },
+    });
+    await seed.createModel({
+      display_name: "vertex-task-model",
+      provider: "google",
+      model_name: "text-embedding-005",
+      provider_key_id: pk.id,
+    });
+    await waitConfigPropagation(modelListed("vertex-task-model"));
+
+    const embed = (options: Record<string, unknown>) =>
+      client.embeddings.create({ model: "vertex-task-model", input: ["a"], ...options });
+    await embed({ task_type: "RETRIEVAL_DOCUMENT", title: "Doc", auto_truncate: false });
+    await embed({ input_type: "CLASSIFICATION" });
+    expect(upstream.received.map((r) => JSON.parse(r.body))).toEqual([
+      {
+        instances: [{ content: "a", task_type: "RETRIEVAL_DOCUMENT", title: "Doc" }],
+        parameters: { autoTruncate: false, outputDimensionality: 64 },
+      },
+      {
+        instances: [{ content: "a", task_type: "CLASSIFICATION" }],
+        parameters: { autoTruncate: true, outputDimensionality: 64 },
+      },
+    ]);
   });
 });
