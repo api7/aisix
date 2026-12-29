@@ -891,7 +891,7 @@ impl SseRead {
 
 impl Drop for SseRead {
     fn drop(&mut self) {
-        self.observe(|recorder| recorder.finish(SseEnd::Dropped));
+        self.observe(SseRecorder::stop_reading);
     }
 }
 

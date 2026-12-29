@@ -11,7 +11,7 @@
 //!
 //! - Gemini: ordered text, thought text, and `functionCall` parts of candidate zero.
 //! - OpenAI Chat: `reasoning_content` (or `reasoning`), `content`, and
-//!   `tool_calls`.
+//!   `tool_calls` (or the legacy `function_call`).
 //! - Anthropic Messages: `text`, `thinking` and `tool_use` blocks.
 //!   `redacted_thinking` carries no readable text and is left out.
 //! - OpenAI Responses: `message` text, the readable summary and text of a
@@ -90,6 +90,11 @@ pub struct OutputCapture {
 }
 
 impl OutputCapture {
+    /// Whether it holds anything the flat response text does not.
+    pub(crate) fn is_more_than_text(&self) -> bool {
+        self.parts.iter().any(|part| !matches!(part, Part::Text(_)))
+    }
+
     pub(crate) fn text_bytes(&self) -> usize {
         self.parts.iter().map(Part::len).sum()
     }
@@ -297,6 +302,11 @@ impl OutputCollector {
                 }
             }
             if let Some(call) = part.get("functionCall") {
+                // Arguments streamed piece by piece are not put together here.
+                if !array(call.get("partialArgs")).is_empty() {
+                    self.truncated = true;
+                    return;
+                }
                 if let Some(name) = call["name"].as_str() {
                     self.text_run = None;
                     let key = SlotKey {
@@ -360,7 +370,16 @@ impl OutputCollector {
             }
             _ => {}
         }
-        for (position, call) in array(m.get("tool_calls")).iter().enumerate() {
+        // The legacy form is one call, written without a wrapper or an id.
+        let legacy = m
+            .get("function_call")
+            .filter(|call| call.is_object())
+            .map(|call| json!({"index": u64::MAX, "function": call}));
+        for (position, call) in array(m.get("tool_calls"))
+            .iter()
+            .chain(legacy.as_ref())
+            .enumerate()
+        {
             let index = call
                 .get("index")
                 .and_then(Value::as_u64)
@@ -478,7 +497,7 @@ impl OutputCollector {
                     Some("input_json_delta") => delta.get("partial_json"),
                     _ => None,
                 };
-                if let Some(text) = fragment.and_then(Value::as_str) {
+                if let Some(text) = fragment.and_then(Value::as_str).filter(|t| !t.is_empty()) {
                     if self.placeholder_args.remove(&key) {
                         if let Some(Part::ToolCall { arguments, .. }) = self.slots.get_mut(&key) {
                             arguments.clear();
@@ -674,12 +693,14 @@ const EVENT_FIELDS: &[&str] = &[
     "execution",
     "function",
     "functionCall",
+    "function_call",
     "id",
     "index",
     "input",
     "item",
     "name",
     "output_index",
+    "partialArgs",
     "partial_json",
     "parts",
     "reasoning",
@@ -1063,6 +1084,45 @@ mod tests {
             json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"custom":{"input":"-la"}}]}}]}),
         ]));
         assert_eq!(parts(&c.finish()), expected);
+    }
+
+    #[test]
+    fn a_tool_called_without_arguments_streams_as_an_empty_object() {
+        let mut c = OutputCollector::new(OutputWire::AnthropicMessages, 4096);
+        c.feed_sse(&sse(&[
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"now","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}),
+        ]));
+        assert_eq!(
+            parts(&c.finish()),
+            json!([{"type":"tool_call","id":"t","name":"now","arguments":{}}])
+        );
+    }
+
+    #[test]
+    fn a_chat_legacy_function_call_is_a_tool_call() {
+        let expected = json!([{"type":"tool_call","name":"f","arguments":{"a":1}}]);
+        let body = json!({"choices":[{"message":{"role":"assistant","content":null,
+            "function_call":{"name":"f","arguments":"{\"a\":1}"}}}]});
+        let out = OutputCollector::from_body(OutputWire::OpenAiChat, 4096, &body);
+        assert_eq!(parts(&out), expected);
+        let mut c = OutputCollector::new(OutputWire::OpenAiChat, 4096);
+        c.feed_sse(&sse(&[
+            json!({"choices":[{"index":0,"delta":{"function_call":{"name":"f","arguments":"{\"a\""}}}]}),
+            json!({"choices":[{"index":0,"delta":{"function_call":{"arguments":":1}"}}}]}),
+        ]));
+        assert_eq!(parts(&c.finish()), expected);
+    }
+
+    #[test]
+    fn gemini_arguments_streamed_in_pieces_are_reported_as_incomplete() {
+        let mut c = OutputCollector::new(OutputWire::Gemini, 4096);
+        c.feed_sse(&sse(&[
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","willContinue":true}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"willContinue":true,
+                "partialArgs":[{"jsonPath":"$.city","stringValue":"Os"}]}}]}}]}),
+        ]));
+        assert!(c.finish().truncated);
     }
 
     /// A freeform tool's call is a tool call whose arguments are its input

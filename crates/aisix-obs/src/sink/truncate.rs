@@ -25,6 +25,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -622,16 +623,23 @@ pub fn omit_base64_media_in_response_json(s: &str) -> Cow<'_, str> {
     omit_base64_media_in_serialized(s, true)
 }
 
+/// One case-insensitive expression for every needle, so a long prompt is read
+/// once instead of once per needle.
+fn any_of(needles: &[&str]) -> regex::bytes::Regex {
+    let alternatives: Vec<String> = needles.iter().map(|n| regex::escape(n)).collect();
+    regex::bytes::RegexBuilder::new(&alternatives.join("|"))
+        .case_insensitive(true)
+        .unicode(false)
+        .build()
+        .expect("escaped literals")
+}
+
 fn contains_media_marker(s: &str, response: bool) -> bool {
-    let response_markers = if response {
-        RESPONSE_MEDIA_MARKERS.as_slice()
-    } else {
-        &[]
-    };
-    MEDIA_NEEDLES
-        .iter()
-        .chain(response_markers)
-        .any(|needle| find_ignore_ascii_case(s, needle).is_some())
+    static REQUEST: LazyLock<regex::bytes::Regex> = LazyLock::new(|| any_of(&MEDIA_NEEDLES));
+    static RESPONSE: LazyLock<regex::bytes::Regex> =
+        LazyLock::new(|| any_of(&[MEDIA_NEEDLES.as_slice(), &RESPONSE_MEDIA_MARKERS].concat()));
+    let markers = if response { &RESPONSE } else { &REQUEST };
+    markers.is_match(s.as_bytes())
 }
 
 /// Where text that does not parse as a response's JSON may already be inside a

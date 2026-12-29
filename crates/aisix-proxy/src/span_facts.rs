@@ -247,6 +247,9 @@ pub(crate) fn chat_params(req: &aisix_gateway::ChatFormat) -> aisix_obs::GenAiRe
     if let Some(v) = req.top_p {
         body.insert("top_p".into(), Value::from(v));
     }
+    if let Some(v) = req.top_k {
+        body.insert("top_k".into(), Value::from(v));
+    }
     if let Some(v) = req.max_tokens {
         body.insert("max_tokens".into(), Value::from(v));
     }
@@ -259,6 +262,17 @@ pub(crate) fn chat_params(req: &aisix_gateway::ChatFormat) -> aisix_obs::GenAiRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_params_read_top_k_from_the_typed_field_and_the_extras() {
+        let request = |body| serde_json::from_value::<aisix_gateway::ChatFormat>(body).unwrap();
+        let mut req = request(serde_json::json!({"model": "m", "messages": []}));
+        assert_eq!(chat_params(&req).top_k, None);
+        req.top_k = Some(40);
+        assert_eq!(chat_params(&req).top_k, Some(40.0));
+        let extra = serde_json::json!({"model": "m", "messages": [], "top_k": 7});
+        assert_eq!(chat_params(&request(extra)).top_k, Some(7.0));
+    }
 
     #[test]
     fn reports_the_selected_chat_surface_address() {

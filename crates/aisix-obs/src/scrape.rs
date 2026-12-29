@@ -331,7 +331,12 @@ mod tests {
             .expect("the second scrape must not wait on the first reader");
         assert_eq!(body, "series 2\n");
 
-        tokio::time::sleep(PIECE_TIMEOUT).await;
+        // Read again only once the render has given up.
+        let deadline = tokio::time::Instant::now() + PIECE_TIMEOUT * 30;
+        while !stalled.is_closed() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let mut last = None;
         while let Some(piece) = stalled.recv().await {
             last = Some(piece);

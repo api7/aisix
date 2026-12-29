@@ -99,18 +99,9 @@ impl ObservabilitySink for DatadogSink {
             idempotency: IdempotencyScheme::None,
             // Independent posts; Datadog does not require cross-record ordering.
             ordering: OrderingScope::None,
-            // Count-bounded today (parity with the SLS / OTLP sinks). Datadog
-            // caps the intake body (1000 logs and 5 MB uncompressed per
-            // request, 1 MB per log), but byte-aware chunking is only needed
-            // once full prompt/response content rides these records; on the
-            // metadata-only path the pipeline's per-batch record cap keeps
-            // bodies far under the limit. Declaring a byte ceiling the sink
-            // does not yet self-enforce would be a false promise (and a
-            // silent-drop bug under content) — so it stays `None` until the
-            // chunking lands (api7/ai-gateway#556), matching the SLS sink's
-            // resolved shape.
-            batch_unit: BatchUnit::Records,
-            max_batch_bytes: None,
+            // Datadog takes 1000 logs and 5 MB uncompressed per request.
+            batch_unit: BatchUnit::Both,
+            max_batch_bytes: Some(super::HTTP_BATCH_MAX_BYTES),
             // The intake accepts or rejects the whole request.
             supports_partial_batch: false,
             supports_streaming_ingest: false,
@@ -282,7 +273,7 @@ impl DatadogSink {
                     obj.insert(key.into(), json!(value));
                 }
             }
-            if content.truncated {
+            if enc.truncated {
                 obj.insert("content_truncated".into(), json!(true));
             }
         }

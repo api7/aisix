@@ -76,6 +76,11 @@ impl Default for PipelineConfig {
     }
 }
 
+/// The encoded size a batch of one HTTP request is kept under. Datadog takes
+/// 5 MB, SLS 5 MB per log group; an OTLP receiver has a limit of its own,
+/// and one request also has to be sent within its timeout.
+pub(crate) const HTTP_BATCH_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 /// How much captured content one exporter's undelivered records may hold: five
 /// full batches at the default `content_max_bytes`, both sides at the cap. A
 /// record past it is still queued, without its content.
@@ -93,6 +98,8 @@ const CONTENT_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 pub struct SinkStats {
     sent: AtomicU64,
     dropped: AtomicU64,
+    /// Records taken from producers and neither delivered nor dropped yet.
+    pending: AtomicU64,
     retries: AtomicU64,
     delivered_batches: AtomicU64,
     failed_batches: AtomicU64,
@@ -100,7 +107,14 @@ pub struct SinkStats {
     last_success_unix: AtomicI64,
     last_failure_unix: AtomicI64,
     last_error: Mutex<Option<String>>,
+    /// Unix seconds of the last warning about a full queue, and the records
+    /// it dropped since.
+    queue_full_warned_unix: AtomicI64,
+    queue_full_unreported: AtomicU64,
 }
+
+/// How often a queue that stays full is warned about.
+const QUEUE_FULL_WARN_SECS: i64 = 60;
 
 /// A point-in-time read of [`SinkStats`] for health / dashboard surfaces.
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -123,7 +137,7 @@ pub struct SinkStatsSnapshot {
     pub last_error: Option<String>,
     /// Unix seconds of the most recent successful batch delivery.
     pub last_success_unix: Option<i64>,
-    /// Unix seconds of the most recent dropped batch. Unlike
+    /// Unix seconds of the most recent dropped batch or record. Unlike
     /// `last_error` this persists across later successes — it answers
     /// "when did this exporter last lose data".
     pub last_failure_unix: Option<i64>,
@@ -152,6 +166,13 @@ fn now_unix_secs() -> i64 {
 }
 
 impl SinkStats {
+    /// Records taken from producers and neither delivered nor dropped yet.
+    pub(super) fn pending(&self) -> u64 {
+        self.pending.load(Ordering::Relaxed)
+    }
+    fn settle(&self, n: usize) {
+        self.pending.fetch_sub(n as u64, Ordering::Relaxed);
+    }
     fn add_sent(&self, n: u64) {
         self.sent.fetch_add(n, Ordering::Relaxed);
     }
@@ -170,6 +191,26 @@ impl SinkStats {
         self.failed_batches.fetch_add(1, Ordering::Relaxed);
         self.last_failure_unix
             .store(now_unix_secs(), Ordering::Relaxed);
+    }
+    /// A full queue is lost data like a failed batch is, and it can go on for
+    /// as long as records arrive faster than the receiver takes them.
+    fn note_queue_full(&self, sink: &str) {
+        let now = now_unix_secs();
+        self.last_failure_unix.store(now, Ordering::Relaxed);
+        self.queue_full_unreported.fetch_add(1, Ordering::Relaxed);
+        let last = self.queue_full_warned_unix.load(Ordering::Relaxed);
+        if now - last >= QUEUE_FULL_WARN_SECS
+            && self
+                .queue_full_warned_unix
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(
+                sink = %sink,
+                dropped = self.queue_full_unreported.swap(0, Ordering::Relaxed),
+                "sink queue full; records dropped",
+            );
+        }
     }
     fn set_error(&self, detail: String) {
         *self.last_error.lock() = Some(detail);
@@ -221,7 +262,12 @@ impl SinkHandle {
     /// request hot path.
     pub fn try_enqueue(&self, mut record: Arc<SinkRecord>) -> bool {
         let whole = record.reserve_content(&self.content_quota, CONTENT_QUEUE_MAX_BYTES);
-        match self.tx.try_send(record) {
+        self.stats.pending.fetch_add(1, Ordering::Relaxed);
+        let sent = self.tx.try_send(record);
+        if sent.is_err() {
+            self.stats.settle(1);
+        }
+        match sent {
             Ok(()) => {
                 if let (false, Some(m)) = (whole, &self.metrics) {
                     m.record_otlp_fanout_content_omitted(&self.name);
@@ -231,7 +277,7 @@ impl SinkHandle {
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.stats.add_dropped(1);
                 self.record_drop("queue_full");
-                tracing::debug!(sink = %self.name, "sink queue full; record dropped");
+                self.stats.note_queue_full(&self.name);
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -246,6 +292,10 @@ impl SinkHandle {
         if let Some(m) = &self.metrics {
             m.record_otlp_fanout_drop(&self.name, reason, 1);
         }
+    }
+
+    pub(super) fn shared_stats(&self) -> Arc<SinkStats> {
+        Arc::clone(&self.stats)
     }
 
     /// Snapshot of this sink's delivery counters.
@@ -423,18 +473,18 @@ impl SinkPipeline {
         deadline: Option<Instant>,
         shutdown: &mut watch::Receiver<bool>,
     ) {
-        if !buffer.is_empty()
-            && (record.sse_wire_bytes() > 0 || buffer.iter().any(|r| r.sse_wire_bytes() > 0))
-        {
-            let cost = |r: &SinkRecord| {
-                let content = r
-                    .content
-                    .as_ref()
-                    .map_or(0, |c| c.prompt.len() + c.response.len());
-                8 * 1024 + 2 * r.sse_wire_bytes() + 6 * content
+        if !buffer.is_empty() {
+            let captures_sse =
+                record.sse_wire_bytes() > 0 || buffer.iter().any(|r| r.sse_wire_bytes() > 0);
+            let limit = match self.sink.capabilities().max_batch_bytes {
+                Some(limit) if captures_sse => limit.min(HTTP_BATCH_MAX_BYTES),
+                Some(limit) => limit,
+                None if captures_sse => HTTP_BATCH_MAX_BYTES,
+                None => u64::MAX,
             };
-            let bytes = cost(&record) + buffer.iter().map(|r| cost(r)).sum::<usize>();
-            if bytes >= 4 * 1024 * 1024 && deadline.is_none_or(|limit| Instant::now() < limit) {
+            let bytes =
+                record.encoded_bytes() + buffer.iter().map(|r| r.encoded_bytes()).sum::<usize>();
+            if bytes as u64 >= limit && deadline.is_none_or(|at| Instant::now() < at) {
                 self.flush(buffer, deadline, shutdown).await;
             }
         }
@@ -475,7 +525,7 @@ impl SinkPipeline {
         &self,
         batch: &EventBatch,
         count: usize,
-        deadline: Option<Instant>,
+        mut deadline: Option<Instant>,
         shutdown: &mut watch::Receiver<bool>,
     ) {
         let marker = IdempotencyMarker::None;
@@ -506,9 +556,24 @@ impl SinkPipeline {
             };
             match self.append_batch(batch, &marker).await {
                 Ok(ack) => {
+                    self.stats.settle(count);
                     self.stats.add_sent(ack.accepted as u64);
                     self.stats.record_batch_delivered();
-                    self.stats.clear_error();
+                    match ack.partly_rejected {
+                        Some(reason) => {
+                            let detail = masked(&SinkError::Permanent(reason), &self.redactor);
+                            tracing::warn!(
+                                sink = %self.sink.name(),
+                                error = %detail,
+                                "the receiver refused part of an accepted batch",
+                            );
+                            self.stats
+                                .last_failure_unix
+                                .store(now_unix_secs(), Ordering::Relaxed);
+                            self.stats.set_error(detail);
+                        }
+                        None => self.stats.clear_error(),
+                    }
                     return;
                 }
                 Err(err) => {
@@ -522,11 +587,9 @@ impl SinkPipeline {
                     // The drain's deadline is shared by every batch it
                     // still has to send, so a batch that is not the first
                     // may find little or none of it left.
-                    let deadline = deadline.or_else(|| {
-                        shutdown
-                            .borrow()
-                            .then(|| Instant::now() + DRAIN_RETRY_BUDGET)
-                    });
+                    if deadline.is_none() && *shutdown.borrow() {
+                        deadline = Some(Instant::now() + DRAIN_RETRY_BUDGET);
+                    }
                     if let Some(delay) = self.next_delay(&err, attempt, started, deadline) {
                         attempt += 1;
                         self.stats.add_retries(1);
@@ -630,6 +693,7 @@ impl SinkPipeline {
     }
 
     fn record_drop(&self, count: usize, detail: &str, reason: &str) {
+        self.stats.settle(count);
         self.stats.record_batch_failed();
         self.stats.add_dropped(count as u64);
         if let Some(m) = &self.metrics {
@@ -706,7 +770,8 @@ mod tests {
     use super::{backoff, PipelineConfig, SinkPipeline, DRAIN_RETRY_BUDGET};
     use crate::sink::{
         BatchUnit, EventBatch, IdempotencyMarker, IdempotencyScheme, ObservabilitySink,
-        OrderingScope, SinkAck, SinkCapabilities, SinkError, SinkHealth, SinkRecord, SinkResult,
+        OrderingScope, SinkAck, SinkCapabilities, SinkContent, SinkError, SinkHealth, SinkRecord,
+        SinkResult,
     };
     use crate::usage::UsageEvent;
     use parking_lot::Mutex;
@@ -724,6 +789,8 @@ mod tests {
         AlwaysThrottled(Duration),
         /// Throttled once, asking for this delay, then succeed.
         ThrottledThenOk(Duration, AtomicU32),
+        /// Accept the batch but report part of it refused.
+        PartlyRejected,
         Permanent,
         /// Permanent failure carrying a caller-chosen detail string.
         PermanentDetail(String),
@@ -734,6 +801,7 @@ mod tests {
     struct FakeSink {
         mode: Mode,
         batch_sizes: Mutex<Vec<usize>>,
+        max_batch_bytes: Option<u64>,
         attempts: Mutex<Vec<tokio::time::Instant>>,
         /// Request ids of delivered records, in delivery order.
         ids: Mutex<Vec<String>>,
@@ -741,8 +809,12 @@ mod tests {
 
     impl FakeSink {
         fn new(mode: Mode) -> Arc<Self> {
+            Self::limited(mode, None)
+        }
+        fn limited(mode: Mode, max_batch_bytes: Option<u64>) -> Arc<Self> {
             Arc::new(Self {
                 mode,
+                max_batch_bytes,
                 batch_sizes: Mutex::new(Vec::new()),
                 attempts: Mutex::new(Vec::new()),
                 ids: Mutex::new(Vec::new()),
@@ -775,7 +847,7 @@ mod tests {
                 idempotency: IdempotencyScheme::None,
                 ordering: OrderingScope::None,
                 batch_unit: BatchUnit::Records,
-                max_batch_bytes: None,
+                max_batch_bytes: self.max_batch_bytes,
                 supports_partial_batch: false,
                 supports_streaming_ingest: false,
             }
@@ -830,6 +902,11 @@ mod tests {
                         })
                     }
                 }
+                Mode::PartlyRejected => Ok(SinkAck {
+                    accepted: batch.len(),
+                    partly_rejected: Some("rejected 1 span: too large".into()),
+                    ..SinkAck::default()
+                }),
                 Mode::Permanent => Err(SinkError::Permanent("bad credentials".into())),
                 Mode::PermanentDetail(detail) => Err(SinkError::Permanent(detail.clone())),
             }
@@ -1360,6 +1437,63 @@ mod tests {
             .await;
         assert_eq!(sink.attempts(), 0);
         assert_eq!(buffer.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_large_records_is_cut_at_the_size_the_receiver_takes() {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let sink = FakeSink::limited(Mode::Ok, Some(LIMIT as u64));
+        let (handle, worker) = SinkPipeline::new(sink.clone(), cfg());
+        let large =
+            Arc::new(
+                SinkRecord::metadata_only(UsageEvent::default()).with_content(
+                    SinkContent::capture(&"p".repeat(500_000), &"r".repeat(500_000), 1024 * 1024),
+                ),
+            );
+        for i in 0..12 {
+            assert!(handle.try_enqueue(Arc::clone(&large)));
+            assert!(handle.try_enqueue(rec(i)));
+        }
+        drop(handle);
+        let (_keep_alive, cancel) = watch::channel(false);
+        worker.run(cancel).await;
+        assert_eq!(*sink.batch_sizes.lock(), [8, 8, 8]);
+    }
+
+    /// A batch already retrying when the pipeline is told to stop gets one
+    /// drain budget, not a new one per failure.
+    #[tokio::test]
+    async fn a_batch_being_retried_stops_soon_after_the_signal() {
+        tokio::time::pause();
+        let sink = FakeSink::new(Mode::AlwaysTransient);
+        let (handle, worker) = SinkPipeline::new(sink.clone(), PipelineConfig::default());
+        assert!(handle.try_enqueue(rec(0)));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let run = tokio::spawn(worker.run(cancel_rx));
+        assert!(wait_for(|| sink.attempts() > 3, Duration::from_secs(60)).await);
+        let stopped = tokio::time::Instant::now();
+        cancel_tx.send(true).unwrap();
+        run.await.unwrap();
+        assert!(
+            stopped.elapsed() <= DRAIN_RETRY_BUDGET + TICK,
+            "{:?}",
+            stopped.elapsed()
+        );
+        assert_eq!(handle.stats().dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn a_partly_rejected_batch_is_reported_and_not_sent_again() {
+        let sink = FakeSink::new(Mode::PartlyRejected);
+        let (handle, worker) = SinkPipeline::new(sink.clone(), cfg());
+        assert!(handle.try_enqueue(rec(0)));
+        let (cancel_tx, cancel) = watch::channel(false);
+        cancel_tx.send(true).unwrap();
+        worker.run(cancel).await;
+        let stats = handle.stats();
+        assert_eq!((sink.attempts(), stats.sent, stats.dropped), (1, 1, 0));
+        assert!(stats.last_error.unwrap().contains("too large"));
+        assert!(stats.last_failure_unix.is_some());
     }
 
     /// The budget is minutes now, so a shutdown that waited on it would

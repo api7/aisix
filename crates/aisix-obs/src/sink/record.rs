@@ -107,6 +107,8 @@ pub(crate) struct ContentEncoding<'a> {
     pub tool_call_result: Option<&'a str>,
     pub raw_prompt: Option<&'a str>,
     pub raw_response: Option<&'a str>,
+    /// Something the caller sent or received is missing from the fields above.
+    pub truncated: bool,
 }
 
 impl ContentEncoding<'_> {
@@ -132,7 +134,14 @@ impl ContentEncoding<'_> {
 }
 
 pub(crate) fn is_mcp(event: &UsageEvent) -> bool {
-    event.operation == "mcp" || event.inbound_protocol == "mcp"
+    speaks(event, "mcp")
+}
+
+/// Whether the event is a call over `protocol`. A model call the gateway made
+/// on such a request's behalf only shares the request's inbound protocol.
+pub(crate) fn speaks(event: &UsageEvent, protocol: &str) -> bool {
+    event.internal_call_purpose.is_none()
+        && (event.operation == protocol || event.inbound_protocol == protocol)
 }
 
 impl SinkContent {
@@ -148,6 +157,7 @@ impl SinkContent {
         let mut enc = ContentEncoding {
             raw_prompt: (!self.prompt.is_empty()).then_some(self.prompt.as_str()),
             raw_response: (!self.response.is_empty()).then_some(self.response.as_str()),
+            truncated: self.truncated,
             ..Default::default()
         };
         if is_mcp(event) {
@@ -184,6 +194,13 @@ impl SinkContent {
             if let Some(output) = structured.output_messages.filter(|v| fits(v)) {
                 enc.structured.output_messages = Some(output);
                 enc.raw_response = None;
+            }
+            // The flat text has no tool calls and no reasoning, and neither do
+            // messages made from it because the output was cut.
+            if let (true, Some(output)) = (include_output, &self.output) {
+                let left_out =
+                    enc.structured.output_messages.is_none() && output.is_more_than_text();
+                enc.truncated |= output.truncated || left_out;
             }
         }
         enc
@@ -399,6 +416,27 @@ impl SinkRecord {
                 false
             }
         }
+    }
+
+    /// About how large this record is once encoded: the event itself, and the
+    /// captured content escaped into JSON inside a JSON value.
+    pub(crate) fn encoded_bytes(&self) -> usize {
+        fn escaped(text: &str) -> usize {
+            text.len()
+                + 3 * text
+                    .bytes()
+                    .filter(|b| matches!(b, b'"' | b'\\' | 0..0x20))
+                    .count()
+        }
+        let content = self.content.as_ref().map_or(0, |content| {
+            let output = content
+                .output
+                .as_ref()
+                .map_or(0, |output| output.text_bytes() * 3 / 2);
+            // The structured output carries the same text as the flat one.
+            escaped(&content.prompt) + escaped(&content.response).max(output)
+        });
+        8 * 1024 + 2 * self.sse_wire_bytes() + content
     }
 
     pub(crate) fn sse_wire_bytes(&self) -> usize {
