@@ -174,14 +174,7 @@ describe("native-provider embeddings e2e (#723)", () => {
     // Gate on the DP snapshot via /v1/models — authenticates only once the
     // caller key has propagated, lists the model only once the snapshot has
     // it, and touches no upstream.
-    await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
-        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
-      });
-      if (res.status !== 200) return false;
-      const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      return (body.data ?? []).some((m) => m.id === "vertex-embed-model");
-    });
+    await waitConfigPropagation(modelListed("vertex-embed-model"));
 
     const resp = await client.embeddings.create({
       model: "vertex-embed-model",
@@ -233,14 +226,7 @@ describe("native-provider embeddings e2e (#723)", () => {
     });
 
     // Same DP-snapshot gate as the vertex case above.
-    await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
-        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
-      });
-      if (res.status !== 200) return false;
-      const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      return (body.data ?? []).some((m) => m.id === "bedrock-embed-model");
-    });
+    await waitConfigPropagation(modelListed("bedrock-embed-model"));
 
     const resp = await client.embeddings.create({
       model: "bedrock-embed-model",

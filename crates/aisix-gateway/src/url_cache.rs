@@ -583,8 +583,9 @@ mod tests {
         rust_sources(crates_dir, &mut files);
         let mut offenders = Vec::new();
         for file in files {
-            let path = file.to_string_lossy().replace('\\', "/");
-            if !(path.contains("/aisix-provider-") || path.contains("/aisix-proxy/")) {
+            let relative = file.strip_prefix(crates_dir).expect("under crates");
+            let path = relative.to_string_lossy().replace('\\', "/");
+            if !(path.starts_with("aisix-provider-") || path.starts_with("aisix-proxy/")) {
                 continue;
             }
             let src = std::fs::read_to_string(&file).expect("read source");

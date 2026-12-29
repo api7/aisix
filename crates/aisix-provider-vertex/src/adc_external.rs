@@ -622,10 +622,7 @@ fn impersonated_email(url: &str) -> Option<&str> {
 }
 
 async fn fetch_text(req: reqwest::RequestBuilder) -> Result<String, BridgeError> {
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+    let resp = BridgeError::send_token_exchange(PHASE, req).await?;
     if !resp.status().is_success() {
         return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
     }

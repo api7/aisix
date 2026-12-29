@@ -1084,7 +1084,9 @@ fn function_chat_tool(t: &Value, rename: Option<(String, Option<String>)>) -> Op
             }
         }
     }
-    if let Some(p) = t.get("parameters") {
+    // The Responses API takes null for a function without parameters; Chat
+    // Completions leaves them out.
+    if let Some(p) = t.get("parameters").filter(|p| !p.is_null()) {
         func.insert("parameters".to_string(), p.clone());
     }
     if let Some(strict) = t.get("strict").filter(|v| !v.is_null()) {
@@ -2265,20 +2267,14 @@ impl ResponsesSseEncoder {
 
     /// The envelope for the state not yet sent, marking it sent.
     fn take_envelope(&mut self) -> Option<String> {
-        let envelope = self.envelope();
+        let items = self.state_items[self.items_sent.min(self.state_items.len())..].to_vec();
         self.items_sent = self.state_items.len();
-        self.state_fields.clear();
-        envelope
-    }
-
-    fn envelope(&self) -> Option<String> {
+        let fields = std::mem::take(&mut self.state_fields);
         TurnState {
-            items: self.state_items[self.items_sent.min(self.state_items.len())..].to_vec(),
-            fields: (!self.state_fields.is_empty() && !self.provider_key.is_empty()).then(|| {
-                CarriedFields {
-                    provider_key: self.provider_key.clone(),
-                    fields: self.state_fields.clone(),
-                }
+            items,
+            fields: (!fields.is_empty() && !self.provider_key.is_empty()).then(|| CarriedFields {
+                provider_key: self.provider_key.clone(),
+                fields,
             }),
         }
         .seal(self.envelope_key.as_ref()?)

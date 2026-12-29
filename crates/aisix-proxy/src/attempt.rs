@@ -352,7 +352,8 @@ pub(crate) fn routing_error_class(err: &BridgeError) -> &'static str {
         BridgeError::RedriveRateLimited { .. } => "rate_limit_exceeded",
         BridgeError::UpstreamStatus { .. }
         | BridgeError::TokenExchangeStatus {
-            status: 500..=599, ..
+            status: 429 | 500..=599,
+            ..
         } => "upstream_status",
         BridgeError::UpstreamDecode(_)
         | BridgeError::UpstreamDecodeWithPublicMessage(_)
@@ -893,7 +894,8 @@ mod tests {
                 BridgeError::Timeout { .. } => (true, "timeout"),
                 BridgeError::UpstreamStatus { .. }
                 | BridgeError::TokenExchangeStatus {
-                    status: 500..=599, ..
+                    status: 429 | 500..=599,
+                    ..
                 } => (true, "upstream_status"),
                 BridgeError::UpstreamDecode(_)
                 | BridgeError::UpstreamDecodeWithPublicMessage(_)
