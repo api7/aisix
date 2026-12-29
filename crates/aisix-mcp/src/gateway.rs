@@ -32,7 +32,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, CompleteRequestParams,
@@ -539,6 +539,8 @@ pub struct McpGateway {
     /// like `tools_list`. Only the request's telemetry reads it; the caller's
     /// answer is whatever the handler returned.
     tool_call: Arc<ToolCallTelemetry>,
+    /// See [`McpGateway::held_during_tool_call`].
+    tool_call_hold: Arc<Mutex<Option<ToolCallHold>>>,
     /// When set, this gateway serves exactly one upstream under its **original**
     /// tool names: `tools/list` strips the `<server>__` namespace prefix and
     /// `tools/call` accepts both the bare and the prefixed form. ACL decisions
@@ -546,6 +548,8 @@ pub struct McpGateway {
     /// across the aggregated and the scoped endpoint.
     scoped: Option<Arc<ScopedServer>>,
 }
+
+type ToolCallHold = Arc<dyn std::any::Any + Send + Sync>;
 
 /// The single-server scope of a gateway built by
 /// [`McpGateway::from_snapshot_scoped`].
@@ -601,7 +605,20 @@ impl McpGateway {
             auth_failure: Arc::new(OnceLock::new()),
             user_oauth_failure: Arc::new(OnceLock::new()),
             tool_call: Arc::new(ToolCallTelemetry::default()),
+            tool_call_hold: Arc::default(),
         }
+    }
+
+    /// Keep `hold` until the one `tools/call` this gateway serves has ended
+    /// upstream. The transport runs a call on its own task, which outlives a
+    /// caller that hangs up, so whatever the caller's request holds for the
+    /// call would otherwise be released while the call is still going on.
+    pub fn held_during_tool_call(self, hold: ToolCallHold) -> Self {
+        *self
+            .tool_call_hold
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(hold);
+        self
     }
 
     /// Scope this gateway to a per-tool [`ToolAcl`]: `tools/list` returns only
@@ -926,6 +943,13 @@ impl ServerHandler for McpGateway {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // Taken, so that it ends with the call and not with the last clone of
+        // the gateway, which the transport may keep a little longer.
+        let _hold = self
+            .tool_call_hold
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         // Resolve `(server, tool, namespaced)` from the caller's tool name.
         // Scoped: the name is the upstream's original one, but a caller that
         // sends the namespaced form anyway (an aggregated-endpoint client

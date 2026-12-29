@@ -518,15 +518,16 @@ async fn dispatch(
     // the key's own limit for the MCP server this tool belongs to
     // (AISIX-Cloud#1079). The reservation is held for the duration of the call
     // and dropped after (no tokens to commit — a tool call carries no token
-    // cost), which releases the concurrency slot. On 429 / budget-exceeded this
-    // returns before any upstream is contacted — and the rejected call is still
-    // recorded.
+    // cost), which releases the concurrency slot. The gateway shares it: a call
+    // under way upstream goes on when the caller hangs up, and so does its
+    // slot. On 429 / budget-exceeded this returns before any upstream is
+    // contacted — and the rejected call is still recorded.
     if is_tool_call {
         crate::usage_attr::note_failure_request(&snapshot, || tool_call_prompt(&bytes));
     }
-    let _reservation = if is_tool_call {
+    let reservation = if is_tool_call {
         match crate::quota::enforce_mcp(state, &snapshot, &auth, &mcp_server).await {
-            Ok(reservation) => Some(reservation),
+            Ok(reservation) => Some(std::sync::Arc::new(reservation)),
             Err(err) => {
                 crate::usage_attr::note_client_error(&snapshot, &err);
                 emit_tool_call_usage(
@@ -943,6 +944,10 @@ async fn dispatch(
             }
         }
     }
+    let gateway = match &reservation {
+        Some(reservation) => gateway.held_during_tool_call(reservation.clone()),
+        None => gateway,
+    };
     // Cloned out before the gateway is handed to the transport, which clones
     // it per session; the slot itself is shared, so this handle sees what the
     // handler writes.
