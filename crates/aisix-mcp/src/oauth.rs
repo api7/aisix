@@ -23,16 +23,20 @@ use url::form_urlencoded;
 
 use crate::bridge::{OAuthClientConfig, DEFAULT_UPSTREAM_TIMEOUT};
 use crate::error::{McpError, ToolCallFailure};
-use crate::token_cache::{token_lifetime, TokenCache};
+use crate::token_cache::{expires_in_secs, token_lifetime, Flights, TokenCache};
 
-/// Process-global token cache. Concurrent misses for the same key may fetch
-/// in parallel (each minted token is valid — last insert wins). Entries are
-/// evicted only by 401-invalidation or key rotation, so tokens for deleted
-/// servers linger until restart — the map is bounded by the set of distinct
-/// configs ever seen (~100 bytes each), which is acceptable.
+/// Process-global token cache. Entries are evicted only by 401-invalidation or
+/// key rotation, so tokens for deleted servers linger until restart — the map
+/// is bounded by the set of distinct configs ever seen (~100 bytes each), which
+/// is acceptable.
 fn cache() -> &'static TokenCache {
     static CACHE: OnceLock<TokenCache> = OnceLock::new();
     CACHE.get_or_init(|| TokenCache::new(None))
+}
+
+fn flights() -> &'static Flights<McpError> {
+    static FLIGHTS: OnceLock<Flights<McpError>> = OnceLock::new();
+    FLIGHTS.get_or_init(Flights::new)
 }
 
 /// Shared HTTP client for token fetches, bounded per request by the same
@@ -113,14 +117,15 @@ async fn get_or_fetch(cfg: &OAuthClientConfig) -> Result<String, McpError> {
         )));
     }
 
-    let key = cache_key(cfg);
-    if let Some(token) = cache().get(&key) {
-        return Ok(token);
-    }
-
-    let (access_token, lifetime) = fetch_token(cfg).await?;
-    cache().insert(key, &access_token, lifetime);
-    Ok(access_token)
+    let fetch = || {
+        let cfg = cfg.clone();
+        async move { fetch_token(&cfg).await }
+    };
+    flights()
+        .get_or_fetch(cache(), cache_key(cfg), fetch, || {
+            McpError::credential_failure("the upstream OAuth token request was interrupted")
+        })
+        .await
 }
 
 /// Drop the cached token for `cfg`, forcing the next [`get_or_fetch`] to
@@ -136,8 +141,9 @@ pub(crate) fn invalidate(cfg: &OAuthClientConfig) {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: Option<String>,
+    /// A number or a numeric string, as [`expires_in_secs`] reads it.
     #[serde(default)]
-    expires_in: Option<u64>,
+    expires_in: Option<serde_json::Value>,
 }
 
 /// Read a credential response outside upstream body capture.
@@ -233,7 +239,8 @@ async fn fetch_token(cfg: &OAuthClientConfig) -> Result<(String, Duration), McpE
             "upstream OAuth token endpoint returned an empty access_token",
         ));
     }
-    Ok((access_token, token_lifetime(token.expires_in)))
+    let expires_in = token.expires_in.as_ref().and_then(expires_in_secs);
+    Ok((access_token, token_lifetime(expires_in)))
 }
 
 #[cfg(test)]
@@ -250,7 +257,9 @@ mod tests {
     enum TokenEndpointBehavior {
         /// `200` with `access_token: "tok-<n>"` (`n` = 1-based request count)
         /// and this `expires_in` (`None` → field omitted).
-        Mint { expires_in: Option<u64> },
+        Mint {
+            expires_in: Option<serde_json::Value>,
+        },
         /// A fixed status + fixed body.
         Static {
             status: axum::http::StatusCode,
@@ -300,7 +309,7 @@ mod tests {
                     "token_type": "Bearer",
                 });
                 if let Some(expires_in) = expires_in {
-                    body["expires_in"] = (*expires_in).into();
+                    body["expires_in"] = expires_in.clone();
                 }
                 axum::Json(body).into_response()
             }
@@ -359,7 +368,7 @@ mod tests {
     #[tokio::test]
     async fn mints_token_with_client_credentials_form() {
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(3600),
+            expires_in: Some(3600.into()),
         })
         .await;
         let cfg = config(endpoint.url());
@@ -391,7 +400,7 @@ mod tests {
     #[tokio::test]
     async fn second_call_within_expiry_hits_the_cache() {
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(3600),
+            expires_in: Some(3600.into()),
         })
         .await;
         let cfg = config(endpoint.url());
@@ -412,11 +421,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expires_in_sent_as_a_string_is_read_as_seconds() {
+        for (expires_in, mints) in [("3600", 1), ("10", 2)] {
+            let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
+                expires_in: Some(expires_in.into()),
+            })
+            .await;
+            let cfg = config(endpoint.url());
+
+            assert_eq!(get_or_fetch(&cfg).await.expect("first"), "tok-1");
+            get_or_fetch(&cfg).await.expect("second");
+            assert_eq!(endpoint.hits(), mints, "expires_in: {expires_in:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn token_expiring_within_the_skew_is_refetched() {
         // `expires_in` below EXPIRY_SKEW: valid to hand out now, but stale
         // for reuse — the second call must mint a fresh token (no sleeping).
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(10),
+            expires_in: Some(10.into()),
         })
         .await;
         let cfg = config(endpoint.url());
@@ -429,7 +453,7 @@ mod tests {
     #[tokio::test]
     async fn rotated_client_secret_never_reuses_the_old_token() {
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(3600),
+            expires_in: Some(3600.into()),
         })
         .await;
         let cfg = config(endpoint.url());
@@ -454,7 +478,7 @@ mod tests {
     #[tokio::test]
     async fn invalidate_forces_a_refetch() {
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(3600),
+            expires_in: Some(3600.into()),
         })
         .await;
         let cfg = config(endpoint.url());
@@ -468,7 +492,7 @@ mod tests {
     #[tokio::test]
     async fn token_endpoint_auth_methods_have_separate_cache_entries() {
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(3600),
+            expires_in: Some(3600.into()),
         })
         .await;
         let post = config(endpoint.url());
@@ -506,7 +530,7 @@ mod tests {
     #[tokio::test]
     async fn scopes_are_joined_with_spaces() {
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(3600),
+            expires_in: Some(3600.into()),
         })
         .await;
         let cfg = OAuthClientConfig {
@@ -581,7 +605,7 @@ mod tests {
         // but requesting different scopes must never share a cached token —
         // one would be presented a token minted for the other's scopes.
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(3600),
+            expires_in: Some(3600.into()),
         })
         .await;
         // One base config, cloned: the test's subject is SAME client id +
@@ -615,7 +639,7 @@ mod tests {
         // `Instant::now() + Duration::from_secs(u64::MAX)` overflows and
         // panics the connect task.
         let endpoint = spawn_token_endpoint(TokenEndpointBehavior::Mint {
-            expires_in: Some(u64::MAX),
+            expires_in: Some(u64::MAX.into()),
         })
         .await;
         let cfg = config(endpoint.url());

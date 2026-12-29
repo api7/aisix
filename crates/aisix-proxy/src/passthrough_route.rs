@@ -1474,6 +1474,7 @@ async fn dispatch(
         };
         if let Some(text) = text {
             let synth = aisix_gateway::ChatResponse {
+                provider_fields: Default::default(),
                 logprobs: None,
                 more_choices: Vec::new(),
                 id: String::new(),
@@ -4382,6 +4383,8 @@ struct PassthroughUsage {
     /// carried none. Never a sum computed here — see
     /// `UsageStats::upstream_total_tokens`.
     upstream_total_tokens: Option<u32>,
+    /// See `UsageStats::reasoning_folded_into_completion`.
+    reasoning_folded_into_completion: u32,
 }
 
 impl PassthroughUsage {
@@ -4391,15 +4394,13 @@ impl PassthroughUsage {
     fn charged_tokens(self, metering: Metering) -> u64 {
         let reported_total = match metering {
             Metering::Chat
+            | Metering::Anthropic
+            | Metering::Responses
             | Metering::Embeddings
             | Metering::DashscopeNative
             | Metering::OpaqueJson
             | Metering::Opaque => self.upstream_total_tokens.unwrap_or(0),
-            Metering::Anthropic
-            | Metering::Responses
-            | Metering::Completions
-            | Metering::Images
-            | Metering::Rerank => 0,
+            Metering::Completions | Metering::Images | Metering::Rerank => 0,
         };
         crate::chat::cache_inclusive_total(
             u64::from(reported_total),
@@ -4423,7 +4424,20 @@ impl PassthroughUsage {
             cache_creation_tokens: u.cache_creation_tokens,
             cache_read_tokens: u.cache_read_tokens,
             upstream_total_tokens: (u.upstream_total_tokens > 0).then_some(u.upstream_total_tokens),
+            reasoning_folded_into_completion: u.reasoning_folded_into_completion,
         }
+    }
+
+    /// The completion count the usage event records (see
+    /// `aisix_gateway::chat::recorded_completion_tokens`).
+    fn recorded_completion_tokens(&self) -> u32 {
+        aisix_gateway::chat::recorded_completion_tokens(
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.reasoning_tokens,
+            self.reasoning_folded_into_completion,
+            self.upstream_total_tokens.unwrap_or(0),
+        )
     }
 
     /// The usage a typed endpoint recorded; `None` when the upstream
@@ -4457,6 +4471,7 @@ impl PassthroughUsage {
             .upstream_total_tokens
             .zip(other.upstream_total_tokens)
             .map(|(a, b)| a.max(b));
+        self.reasoning_folded_into_completion = other.reasoning_folded_into_completion;
     }
 }
 
@@ -8273,6 +8288,7 @@ fn release_window_frames(
 /// The response a window scan reads.
 fn route_synth(route_name: &str) -> impl Fn(String) -> aisix_gateway::ChatResponse + '_ {
     move |text| aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
@@ -8293,6 +8309,7 @@ async fn scan_output(
 ) -> aisix_guardrails::GuardrailVerdict {
     use aisix_guardrails::Guardrail as _;
     let synth = aisix_gateway::ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
@@ -8763,7 +8780,7 @@ impl RouteTelemetry {
             status_code: self.status,
             requested_model: self.requested_model.clone(),
             prompt_tokens: usage.prompt_tokens,
-            completion_tokens: usage.completion_tokens,
+            completion_tokens: usage.recorded_completion_tokens(),
             cached_prompt_tokens: usage.cached_prompt_tokens,
             cache_write_tokens: usage.cache_write_tokens,
             modality_tokens: usage.modality,
@@ -8810,6 +8827,9 @@ impl RouteTelemetry {
             guardrail_bypassed_reason: crate::usage_attr::bypass_reason(&self.audit),
             ..Default::default()
         };
+        event.reasoning_unfolded_from_completion = usage
+            .completion_tokens
+            .saturating_sub(event.completion_tokens);
         crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
         crate::usage_attr::apply_caller_identity(&mut event, self.jwt.as_ref(), &self.caller);
         crate::usage_attr::report_findings(&mut event, true, &self.audit);
@@ -9203,6 +9223,24 @@ mod tests {
             prompt_tokens: prompt,
             completion_tokens: completion,
             ..Default::default()
+        }
+    }
+
+    /// A relay records and charges reasoning counted beside the completion
+    /// as the typed endpoints do: raw counters on the record, the upstream's
+    /// own total on the limits.
+    #[test]
+    fn reasoning_beside_the_completion_is_recorded_raw_and_charged_once() {
+        let usage = usage_for(
+            PassthroughProtocol::OpenaiChat,
+            None,
+            br#"{"usage":{"prompt_tokens":32,"completion_tokens":9,"total_tokens":135,"completion_tokens_details":{"reasoning_tokens":94}}}"#,
+        )
+        .unwrap();
+        assert_eq!(usage.completion_tokens, 103);
+        assert_eq!(usage.recorded_completion_tokens(), 9);
+        for metering in [Metering::Chat, Metering::Anthropic, Metering::Responses] {
+            assert_eq!(usage.charged_tokens(metering), 135);
         }
     }
 

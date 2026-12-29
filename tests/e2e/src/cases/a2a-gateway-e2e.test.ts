@@ -239,6 +239,21 @@ describe("a2a gateway e2e: /a2a/{agent}", () => {
     // Everything the gateway does not own survives the rewrite.
     expect(card.json?.skills?.[0]?.id).toBe("invoice");
     expect(card.json?.version).toBe("2.1.0");
+    // The agent signed the addresses that were just replaced.
+    expect(card.json).not.toHaveProperty("signatures");
+
+    // The extended card is the same document, answered over JSON-RPC.
+    const extended = await call("/a2a/invoices", KEY_ALLOWED, {
+      jsonrpc: "2.0",
+      id: "ext-1",
+      method: "GetExtendedAgentCard",
+    });
+    expect(extended.json?.result?.name).toBe("Invoice Processor (extended)");
+    expect(extended.json?.result?.supportedInterfaces[0].url).toBe(
+      card.json?.supportedInterfaces[0].url,
+    );
+    expect(extended.json?.result).not.toHaveProperty("url");
+    expect(extended.json?.result).not.toHaveProperty("signatures");
   });
 
   test("the gateway holds the upstream credential and the caller never sees it", async (ctx) => {

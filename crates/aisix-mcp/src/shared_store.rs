@@ -149,8 +149,40 @@ pub struct MemoryStore {
 
 #[derive(Default)]
 struct MemoryState {
-    namespaces: HashMap<String, HashMap<String, MemoryEntry>>,
+    namespaces: HashMap<String, Namespace>,
     next_version: i64,
+}
+
+#[derive(Default)]
+struct Namespace {
+    entries: HashMap<String, MemoryEntry>,
+    /// The key of every entry by when it expires, with its version to tell
+    /// apart those that expire together.
+    by_expiry: BTreeMap<(Instant, i64), String>,
+}
+
+impl Namespace {
+    fn insert(&mut self, key: &str, entry: MemoryEntry) {
+        self.remove(key);
+        self.by_expiry
+            .insert((entry.expires_at, entry.version), key.to_owned());
+        self.entries.insert(key.to_owned(), entry);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.by_expiry.remove(&(entry.expires_at, entry.version));
+        }
+    }
+
+    fn drop_expired(&mut self, now: Instant) {
+        while let Some(first) = self.by_expiry.first_entry() {
+            if first.key().0 > now {
+                break;
+            }
+            self.entries.remove(&first.remove());
+        }
+    }
 }
 
 struct MemoryEntry {
@@ -172,7 +204,7 @@ impl SharedStore for MemoryStore {
         Ok(state
             .namespaces
             .get(namespace)
-            .and_then(|entries| entries.get(key))
+            .and_then(|namespace| namespace.entries.get(key))
             .filter(|entry| entry.expires_at > Instant::now())
             .map(|entry| StoredValue {
                 value: entry.value.clone(),
@@ -204,11 +236,12 @@ impl SharedStore for MemoryStore {
             next_version,
         } = &mut *state;
         let now = Instant::now();
-        let entries = namespaces.entry(namespace.to_owned()).or_default();
-        let live = entries
-            .get(key)
-            .filter(|entry| entry.expires_at > now)
-            .map(|entry| entry.version);
+        // Whatever is written, so that a kind nobody writes any more goes too.
+        for namespace in namespaces.values_mut() {
+            namespace.drop_expired(now);
+        }
+        let namespace = namespaces.entry(namespace.to_owned()).or_default();
+        let live = namespace.entries.get(key).map(|entry| entry.version);
         let holds = match condition {
             PutCondition::CreateOnly => live.is_none(),
             PutCondition::IfVersion(version) => live == Some(version),
@@ -216,15 +249,12 @@ impl SharedStore for MemoryStore {
         if !holds {
             return Err(StoreError::PreconditionFailed);
         }
-        if live.is_none() && entries.len() >= MEMORY_STORE_MAX_ENTRIES_PER_NAMESPACE {
-            entries.retain(|_, entry| entry.expires_at > now);
-            if entries.len() >= MEMORY_STORE_MAX_ENTRIES_PER_NAMESPACE {
-                return Err(StoreError::OverQuota);
-            }
+        if live.is_none() && namespace.entries.len() >= MEMORY_STORE_MAX_ENTRIES_PER_NAMESPACE {
+            return Err(StoreError::OverQuota);
         }
         *next_version += 1;
-        entries.insert(
-            key.to_owned(),
+        namespace.insert(
+            key,
             MemoryEntry {
                 value,
                 version: *next_version,
@@ -241,10 +271,11 @@ impl SharedStore for MemoryStore {
         if_version: Option<i64>,
     ) -> Result<(), StoreError> {
         let mut state = self.state();
-        if let Some(entries) = state.namespaces.get_mut(namespace) {
-            let matches = if_version.is_none_or(|v| entries.get(key).map(|e| e.version) == Some(v));
+        if let Some(namespace) = state.namespaces.get_mut(namespace) {
+            let matches =
+                if_version.is_none_or(|v| namespace.entries.get(key).map(|e| e.version) == Some(v));
             if matches {
-                entries.remove(key);
+                namespace.remove(key);
             }
         }
         Ok(())
@@ -321,6 +352,54 @@ mod tests {
             .unwrap();
         assert!(store.get("ns", "k").await.unwrap().is_none());
         create(&store, "k", "b").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_write_drops_every_expired_record_and_nothing_else() {
+        let store = MemoryStore::default();
+        let put = |ns: &'static str, key: &'static str, ttl, condition| {
+            let store = &store;
+            async move {
+                let labels = BTreeMap::new();
+                store
+                    .put(ns, key, Vec::new(), ttl, &labels, condition)
+                    .await
+                    .unwrap()
+            }
+        };
+        let new = PutCondition::CreateOnly;
+        put("codes", "expired", Duration::ZERO, new).await;
+        put("codes", "live", TTL, new).await;
+        // Written again, or gone and back, a record lives by its last write.
+        let version = put("flows", "extended", TTL, new).await;
+        put(
+            "flows",
+            "extended",
+            3 * TTL,
+            PutCondition::IfVersion(version),
+        )
+        .await;
+        put("flows", "back", TTL, new).await;
+        store.delete("flows", "back", None).await.unwrap();
+        put("flows", "back", 3 * TTL, new).await;
+
+        put("tokens", "k", TTL, new).await;
+        let mut state = store.state();
+        let flows = state.namespaces.get_mut("flows").unwrap();
+        flows.drop_expired(Instant::now() + 2 * TTL);
+        let mut kept: Vec<_> = state
+            .namespaces
+            .iter()
+            .flat_map(|(ns, held)| {
+                assert_eq!(held.entries.len(), held.by_expiry.len());
+                held.entries.keys().map(move |key| format!("{ns}/{key}"))
+            })
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            ["codes/live", "flows/back", "flows/extended", "tokens/k"]
+        );
     }
 
     #[tokio::test]

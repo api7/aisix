@@ -2368,12 +2368,13 @@ async fn dispatch(
                             },
                         );
                         let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
+                        let moves_on = retryable || crate::routing::target_misconfigured(&err);
                         crate::routing::log_attempt_failure(
                             request_id,
                             &model.display_name,
                             attempt_idx + 1,
                             &err,
-                            retryable,
+                            moves_on,
                             fallback_statuses,
                         );
                         if retryable {
@@ -2391,10 +2392,10 @@ async fn dispatch(
                         let budget_covers = budget.covers(&err);
                         last_reserve_reject = None;
                         last_err = Some(err);
-                        if !retryable {
+                        if !moves_on {
                             break 'targets;
                         }
-                        if attempt_idx == budget.attempts || !budget_covers {
+                        if !retryable || attempt_idx == budget.attempts || !budget_covers {
                             break;
                         }
                         // Upstream `Retry-After` when it gave one, else
@@ -3369,7 +3370,8 @@ async fn dispatch(
 
     // Walk the target list. Retry the current target first, then fail over
     // to later targets only after retries are exhausted. Non-retryable
-    // (non-429 4xx) errors stop immediately.
+    // (non-429 4xx) errors stop immediately, except a target's own
+    // misconfiguration, which goes straight to the next target.
     let mut last_err: Option<BridgeError> = None;
     // See the streaming loop: latest per-target quota rejection, surfaced
     // un-flattened on exhaustion for `error.policy` attribution (#892).
@@ -3601,12 +3603,13 @@ async fn dispatch(
                         },
                     );
                     let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
+                    let moves_on = retryable || crate::routing::target_misconfigured(&err);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &model.display_name,
                         attempt_idx + 1,
                         &err,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     if retryable {
@@ -3629,10 +3632,10 @@ async fn dispatch(
                     let budget_covers = budget.covers(&err);
                     last_reserve_reject = None;
                     last_err = Some(err);
-                    if !retryable {
-                        break;
+                    if !moves_on {
+                        break 'targets;
                     }
-                    if attempt_idx == budget.attempts || !budget_covers {
+                    if !retryable || attempt_idx == budget.attempts || !budget_covers {
                         break;
                     }
                     // #788 P2: upstream `Retry-After` when supplied, else
@@ -3654,11 +3657,6 @@ async fn dispatch(
         }
         if upstream.is_some() {
             break;
-        }
-        if let Some(err) = last_err.as_ref() {
-            if !is_retryable(err, retry_on_429, fallback_statuses) {
-                break;
-            }
         }
     }
 
@@ -7098,7 +7096,7 @@ where
                         let comp = guard.comp();
                         let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
                         let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
-                        move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                        move |text: String| aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                             id: id.clone(),
                             model: model.clone(),
                             message: aisix_gateway::ChatMessage::assistant(text),
@@ -7257,7 +7255,7 @@ where
             }
         };
         if let (Some(final_usage), false) = (final_usage, errored) {
-            let chunk = aisix_gateway::ChatChunk { choice_index: 0, logprobs: None,
+            let chunk = aisix_gateway::ChatChunk { provider_fields: Default::default(), choice_index: 0, logprobs: None,
                 id: std::mem::take(&mut last_chunk_id),
                 model: std::mem::take(&mut last_chunk_model),
                 delta: Default::default(),
@@ -7305,7 +7303,7 @@ where
                         let comp = guard.comp();
                         let (id, model) = (comp.provider_request_id.clone(), comp.provider_model_version.clone());
                         let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
-                        move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                        move |text: String| aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                             id: id.clone(),
                             model: model.clone(),
                             message: aisix_gateway::ChatMessage::assistant(text),
@@ -7427,7 +7425,7 @@ where
                 // EndOfStreamCheck: scan content + tool-call text (#448 parity).
                 let tc_part = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
                 let scan_text = join_lines(&content.joined(), &tc_part);
-                let synthesized = aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                let synthesized = aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                     id: guard.comp().provider_request_id.clone(),
                     model: guard.comp().provider_model_version.clone(),
                     message: aisix_gateway::ChatMessage::assistant(scan_text),
@@ -7546,6 +7544,7 @@ fn stream_scan_response(comp: &StreamCompletion) -> impl Fn(String) -> ChatRespo
     );
     let usage = aisix_gateway::UsageStats::new(comp.prompt_tokens, comp.completion_tokens);
     move |text: String| ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: id.clone(),
@@ -8856,6 +8855,7 @@ mod complete_on_drop_tests {
         usage: UsageStats,
     ) -> aisix_gateway::chat::ChatResponse {
         aisix_gateway::chat::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "id".into(),
@@ -9247,6 +9247,7 @@ mod refusal_capture_tests {
 
     fn chunk(text: &str) -> Result<aisix_gateway::ChatChunk, BridgeError> {
         Ok(aisix_gateway::ChatChunk {
+            provider_fields: Default::default(),
             id: "chatcmpl-x".to_owned(),
             model: "m".to_owned(),
             choice_index: 0,
@@ -9346,6 +9347,7 @@ mod estimation_output_text_tests {
             ]),
         );
         let resp = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),

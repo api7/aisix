@@ -927,12 +927,14 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    let moves_on =
+                        retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &target.model.display_name,
                         attempt_idx + 1,
                         &e,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     // See `RetryBudget::covers`: a default budget skips
@@ -947,11 +949,12 @@ async fn dispatch(
                     // there moves on to the group's next target rather than
                     // ending the request a target behind it could have
                     // answered.
-                    let moves_on = has_fallback
-                        && matches!(&e, ProxyError::Bridge(_))
-                        && attempt.platform_may_not_count();
+                    let moves_on = moves_on
+                        || (has_fallback
+                            && matches!(&e, ProxyError::Bridge(_))
+                            && attempt.platform_may_not_count());
                     last_err = Some(e);
-                    if !retryable && !moves_on {
+                    if !moves_on {
                         return Err(last_err.unwrap_or(ProxyError::ProviderUnavailable));
                     }
                     if !retryable || !budget_covers {

@@ -853,7 +853,9 @@ async fn prepare(
             })?;
             // A resource key goes out as `api-key`; an Entra ID
             // client-credentials secret is exchanged for a bearer token.
-            let credential = aisix_provider_azure_openai::resolve_credential(&secret)
+            let deadline =
+                crate::routing::effective_timeouts(model, None, state.default_timeouts).request;
+            let credential = aisix_provider_azure_openai::resolve_credential(&secret, deadline)
                 .await
                 .map_err(ProxyError::Bridge)?;
             let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
@@ -2242,6 +2244,7 @@ async fn guardrail_block_event(
         aisix_guardrails::Guardrail::check_input_unmaskable_observed(chain, &chat).await
     } else {
         let synth = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),

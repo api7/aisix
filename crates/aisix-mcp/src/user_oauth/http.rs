@@ -73,7 +73,7 @@ fn blocked(server: &str, url: &Url) -> HttpFailure {
     tracing::warn!(
         target: "aisix::mcp_oauth",
         server,
-        url = %url,
+        url = %aisix_gateway::redact_url(url),
         hint = %Refusal::blocked_hint(Some(url)),
         "outbound.ssrf_protection refused an OAuth endpoint of an MCP server",
     );
@@ -90,18 +90,35 @@ pub(super) async fn send(
     timeout: Duration,
     build: impl FnOnce(&reqwest::Client, Url) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, HttpFailure> {
-    let Ok(parsed) = Url::parse(url) else {
+    let parsed = Url::parse(url)
+        .ok()
+        .filter(|parsed| matches!(parsed.scheme(), "http" | "https"));
+    let Some(parsed) = parsed else {
+        // Not a URL, so only what may hold a credential is cut off.
+        let shown = url.split(['?', '#']).next().unwrap_or_default();
+        let shown = shown.rsplit('@').next().unwrap_or_default();
+        tracing::warn!(
+            target: "aisix::mcp_oauth",
+            server,
+            url = shown,
+            "an OAuth endpoint of an MCP server is not a complete http(s) URL",
+        );
         return Err(HttpFailure::Blocked);
     };
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(HttpFailure::Blocked);
-    }
     let client = match gate {
         Gate::Configured => configured_client()?,
         Gate::Ssrf => match ssrf::settings().route(&parsed).await {
             Ok(route) => client(route)?,
             Err(Refusal::Unresolvable) => {
-                return Err(HttpFailure::Transport("DNS resolution failed"))
+                tracing::warn!(
+                    target: "aisix::mcp_oauth",
+                    server,
+                    url = %aisix_gateway::redact_url(&parsed),
+                    hint = %Refusal::blocked_hint(Some(&parsed)),
+                    "outbound.ssrf_protection could not check an OAuth endpoint of an MCP \
+                     server: this host cannot resolve its name",
+                );
+                return Err(HttpFailure::Transport("DNS resolution failed"));
             }
             Err(_) => return Err(blocked(server, &parsed)),
         },
@@ -156,5 +173,25 @@ mod tests {
         );
         assert!(logged.to_lowercase().contains("refused"), "{logged}");
         assert!(!logged.contains("tok-LEAK"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_no_url_is_named_without_what_may_be_secret() {
+        for url in [
+            "idp.example/token?key=tok-LEAK",
+            "//user:tok-LEAK@idp.example/token",
+        ] {
+            let (result, logged) = crate::token_exchange::test_logs::capture_logs(send(
+                "srv",
+                Gate::Configured,
+                url,
+                Duration::from_secs(5),
+                |client, url| client.get(url),
+            ))
+            .await;
+            assert_eq!(result.err(), Some(HttpFailure::Blocked));
+            assert!(logged.contains("idp.example/token"), "{logged}");
+            assert!(!logged.contains("tok-LEAK"), "{logged}");
+        }
     }
 }

@@ -324,6 +324,15 @@ function frames(text: string): any[] {
     .map((l) => JSON.parse(l.slice(6)));
 }
 
+// A body whose features are behind a beta, and the caller's header: one beta
+// the body uses, one it does not.
+const COUNTED_FEATURES = {
+  context_management: { edits: [{ type: "clear_tool_uses_20250919" }] },
+  tools: [{ type: "computer_20250124", name: "computer", display_width_px: 1024, display_height_px: 768 }],
+  messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+};
+const COUNTED_BETAS = "computer-use-2025-01-24,interleaved-thinking-2025-05-14";
+
 describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", () => {
   let app: SpawnedApp | undefined;
   let upstream: Upstream | undefined;
@@ -758,7 +767,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
         expect(JSON.parse(sent.upstream.body).anthropic_beta, `${model} stream=${stream}`).toEqual(expected);
       }
 
-      // CountTokens takes no beta.
+      // CountTokens gets the betas the body needs, here none.
       const counted = await send("/v1/messages/count_tokens", { model, messages }, callerBetas);
       expect(counted.status, counted.text).toBe(200);
       expect(counted.upstream.headers["anthropic-beta"], model).toBeUndefined();
@@ -926,6 +935,15 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       expect(input).not.toHaveProperty("converse");
       return JSON.parse(Buffer.from(input.invokeModel.body, "base64").toString("utf8"));
     };
+    // The betas the counted body needs go along, the caller's others do not.
+    const withFeatures = await send("/v1/messages/count_tokens", { model: BEDROCK, ...COUNTED_FEATURES }, COUNTED_BETAS);
+    expect(withFeatures.status, withFeatures.text).toBe(200);
+    const featured = JSON.parse(
+      Buffer.from(JSON.parse(withFeatures.upstream.body).input.invokeModel.body, "base64").toString("utf8"),
+    );
+    expect(featured.anthropic_beta).toEqual(["computer-use-2025-01-24", "context-management-2025-06-27"]);
+    expect(featured.context_management).toEqual(COUNTED_FEATURES.context_management);
+
     const plain = await counted((text) => text);
     const blocks = await counted((text) => [{ type: "text", text }]);
     expect(plain.thinking).toEqual({ type: "enabled", budget_tokens: 2048 });
@@ -955,12 +973,28 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     expect(String(mantle.headers.authorization)).toMatch(
       /^AWS4-HMAC-SHA256 Credential=AKIA-native-messages\/\d{8}\/us-west-2\/bedrock\/aws4_request/,
     );
+    expect(mantle.headers["anthropic-beta"]).toBeUndefined();
     expect(JSON.parse(mantle.body)).toEqual({
       model: "anthropic.claude-opus-5-5",
       system: "Be brief.",
       thinking: { type: "enabled", budget_tokens: 2048 },
       messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
     });
+
+    const featured = await fetch(`${app!.proxyUrl}/v1/messages/count_tokens`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${CALLER}`,
+        "content-type": "application/json",
+        "anthropic-beta": COUNTED_BETAS,
+      },
+      body: JSON.stringify({ model: BEDROCK_MANTLE_ONLY, ...COUNTED_FEATURES }),
+    });
+    expect(featured.status, await featured.text()).toBe(200);
+    const counted = upstream!.received.at(-1)!;
+    expect(counted.path).toBe("/anthropic/v1/messages/count_tokens");
+    expect(counted.headers["anthropic-beta"]).toBe("computer-use-2025-01-24,context-management-2025-06-27");
+    expect(JSON.parse(counted.body)).toEqual({ model: "anthropic.claude-opus-5-5", ...COUNTED_FEATURES });
   });
 
   test("a platform that cannot count a model's tokens hands count_tokens to the group's next target", async (ctx) => {
@@ -1115,5 +1149,11 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     expect(body).not.toHaveProperty("gateway_unknown_field");
     expect(body.metadata).toEqual({ user_id: "u-1" });
     expect(body.system[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(sent.upstream.headers["anthropic-beta"]).toBeUndefined();
+
+    // Only the betas the body needs.
+    const featured = await send("/v1/messages/count_tokens", { model: VERTEX, ...COUNTED_FEATURES }, COUNTED_BETAS);
+    expect(featured.status, featured.text).toBe(200);
+    expect(featured.upstream.headers["anthropic-beta"]).toBe("computer-use-2025-01-24,context-management-2025-06-27");
   });
 });

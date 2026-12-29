@@ -59,6 +59,8 @@ export class OAuthMcpUpstream {
   registrations: Record<string, unknown>[] = [];
   /** Answer for a refresh grant: a status + `error`, or normal operation. */
   refreshAnswer: { status: number; error: string } | "ok" = "ok";
+  /** Forget every registered client once it has been through `/authorize`. */
+  forgetClientsAfterAuthorize = false;
   /** Reject every access token, whatever it is. */
   rejectEveryToken = false;
   /** Method and path of every request, in arrival order. */
@@ -88,6 +90,11 @@ export class OAuthMcpUpstream {
     for (const [token, owner] of this.accessTokens) {
       if (owner === user) this.accessTokens.delete(token);
     }
+  }
+
+  /** The upstream drops every registered client, as one that expires them does. */
+  forgetClients(): void {
+    this.clients.clear();
   }
 
   /** Requests that carried a token this server honours as `user`'s. */
@@ -200,6 +207,7 @@ export class OAuthMcpUpstream {
       challenge: q.code_challenge,
       user: this.user,
     });
+    if (this.forgetClientsAfterAuthorize) this.forgetClients();
     const back = new URL(q.redirect_uri);
     back.searchParams.set("code", code);
     back.searchParams.set("state", q.state);
@@ -225,6 +233,9 @@ export class OAuthMcpUpstream {
     this.tokenRequests.push(form);
     const staticClient = this.options.staticClient;
     if (staticClient && form.client_id === staticClient.id && form.client_secret !== staticClient.secret) {
+      return json(401, { error: "invalid_client" });
+    }
+    if (form.client_id !== staticClient?.id && !this.clients.has(form.client_id)) {
       return json(401, { error: "invalid_client" });
     }
     if (form.grant_type === "authorization_code") {

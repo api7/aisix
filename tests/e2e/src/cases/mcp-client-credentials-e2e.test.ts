@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { text } from "node:stream/consumers";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -37,6 +38,10 @@ const cases = [
   { name: "explicitpost", type: "openapi", method: "client_secret_post" },
   { name: "defaultpost", type: "openapi" },
 ] as const;
+
+/** Its token endpoint takes longer than the server's own `timeout_ms`. */
+const slow = { name: "slowtoken", type: "openapi", timeout_ms: 500 } as const;
+const SLOW_TOKEN_MS = 1500;
 
 const rejectedBasic = {
   name: "rejectedbasic",
@@ -90,7 +95,7 @@ describe("MCP OAuth 2.0 client credentials", () => {
         authorization: req.headers.authorization,
       };
       tokenRequests.push(request);
-      const config = cases.find(({ name }) => req.url === `/${name}/token`);
+      const config = [...cases, slow].find(({ name }) => req.url === `/${name}/token`);
       if (
         !config ||
         req.method !== "POST" ||
@@ -124,6 +129,7 @@ describe("MCP OAuth 2.0 client credentials", () => {
         res.writeHead(401).end();
         return;
       }
+      if (config.name === slow.name) await sleep(SLOW_TOKEN_MS);
       res.writeHead(200, { "content-type": "application/json" }).end(
         JSON.stringify({
           access_token: token,
@@ -143,7 +149,7 @@ describe("MCP OAuth 2.0 client credentials", () => {
 
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
-    for (const config of [...cases, rejectedBasic]) {
+    for (const config of [...cases, rejectedBasic, slow]) {
       const endpoint = "tokenEndpoint" in config ? config.tokenEndpoint : config.name;
       await seed.update("mcp_servers", randomUUID(), {
         name: config.name,
@@ -153,6 +159,7 @@ describe("MCP OAuth 2.0 client credentials", () => {
         client_id: CLIENT_ID,
         secret: CLIENT_SECRET,
         token_url: `http://127.0.0.1:${address.port}/${endpoint}/token`,
+        ...("timeout_ms" in config ? { timeout_ms: config.timeout_ms } : {}),
         ...("scopes" in config ? { scopes: config.scopes } : {}),
         ...("method" in config ? { token_endpoint_auth_method: config.method } : {}),
       });
@@ -197,6 +204,21 @@ describe("MCP OAuth 2.0 client credentials", () => {
     } else {
       expect(JSON.parse(text)).toEqual({ id: "42", query: {} });
     }
+  });
+
+  test("a token that arrives after its call gave up serves the next one", async (ctx) => {
+    if (!client) return ctx.skip();
+    const call = () => client!.callTool({ name: `${slow.name}__getitem`, arguments: { id: 7 } });
+    const asked = () => tokenRequests.filter(({ url }) => url === `/${slow.name}/token`).length;
+
+    const [first, second] = await Promise.allSettled([call(), call()]);
+    expect([first.status, second.status]).toEqual(["rejected", "rejected"]);
+    expect(asked()).toBe(1);
+
+    await sleep(SLOW_TOKEN_MS);
+    const result = await call();
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(asked()).toBe(1);
   });
 
   test("rejected Basic credentials fail the tool call without trying body credentials", async (ctx) => {

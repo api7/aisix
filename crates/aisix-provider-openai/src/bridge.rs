@@ -43,10 +43,10 @@ use crate::overrides::{
     apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
 };
 use crate::wire::{
-    build_request, embed_request_body, embed_response_into, messages_from,
-    messages_with_system_policy, response_into_chat_response_from, stream_chunk_into_chat_chunks,
-    translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
-    OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    build_request, drop_replayed_reasoning, embed_request_body, embed_response_into, is_mistral,
+    messages_from, messages_with_system_policy, response_into_chat_response_from,
+    stream_chunk_into_chat_chunks, translated_chat_has_mid_instruction, with_system_placement_hint,
+    DeveloperRoleMode, OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
 /// Whether this dispatch moves `max_tokens` to `max_completion_tokens`.
@@ -240,6 +240,18 @@ impl OpenAiBridge {
 }
 
 fn chat_messages<'a>(
+    req: &'a ChatFormat,
+    ctx: &BridgeContext,
+    url: &EndpointUrl,
+) -> Vec<crate::wire::OpenAiMessage<'a>> {
+    let mut messages = chat_messages_as_sent(req, ctx, url);
+    if is_mistral(&ctx.provider_key.provider) {
+        drop_replayed_reasoning(&mut messages);
+    }
+    messages
+}
+
+fn chat_messages_as_sent<'a>(
     req: &'a ChatFormat,
     ctx: &BridgeContext,
     url: &EndpointUrl,

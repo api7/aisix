@@ -22,14 +22,12 @@
 //!   `gcloud iam service-accounts keys create`.
 
 use aisix_gateway::bridge::TokenIssuer;
+use aisix_gateway::token_cache::{TokenCache, MINT_TIMEOUT};
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default scope for Vertex AI access — same as gcloud + the official
 /// python-aiplatform SDK default. Narrower scopes (e.g.
@@ -40,30 +38,6 @@ pub(crate) const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-pla
 /// JWT validity window per Google's docs: 1 hour. The returned token
 /// has its OWN TTL (also typically 1h); cache uses that, not this.
 const JWT_EXPIRY_SECS: u64 = 3600;
-
-/// Refresh cached tokens at least this many seconds before their
-/// reported expiry. Prevents a request from picking up a token that
-/// expires while the request is mid-flight.
-const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
-
-/// Longest one token mint may take. Requests that miss the cache together
-/// wait for one mint, so a stalled one must give up rather than hold them.
-pub(crate) const MINT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// `mint`, failed when it takes longer than `budget`.
-pub(crate) async fn within(
-    budget: Duration,
-    mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
-) -> Result<(String, u64), BridgeError> {
-    tokio::time::timeout(budget, mint)
-        .await
-        .unwrap_or_else(|_| {
-            Err(BridgeError::Transport(format!(
-                "token mint did not finish within {}s",
-                budget.as_secs()
-            )))
-        })
-}
 
 /// Standard GCP service-account JSON key shape — minimum fields
 /// needed for minting. Field names match the on-disk JSON
@@ -152,25 +126,13 @@ pub(crate) struct TokenResponse {
     pub(crate) expires_in: u64,
 }
 
-/// Serialises the mints of one cache key and counts the failed ones.
-#[derive(Default)]
-struct MintSlot {
-    lock: tokio::sync::Mutex<()>,
-    failures: std::sync::atomic::AtomicU64,
-}
-
-#[derive(Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at: Instant,
-}
-
 /// In-process token cache + minter. One instance per VertexBridge.
 /// Cache is keyed by a fingerprint of the whole SA credential, so
 /// ProviderKeys backed by the same SA share a token slot while a
 /// rotated SA key mints fresh. Keying by `client_email` alone would
 /// pin the pre-rotation token for its full TTL — rotation issues a new
 /// `private_key` under the same email.
+#[derive(Clone)]
 pub(crate) struct TokenMinter {
     pub(crate) client: Client,
     /// Never proxied: the metadata server is link-local, so an egress
@@ -179,11 +141,7 @@ pub(crate) struct TokenMinter {
     /// Reads the gateway's environment for `auth_type: default_chain`;
     /// replaced in tests so they need not mutate the process environment.
     pub(crate) env: crate::adc::EnvReader,
-    cache: Arc<RwLock<HashMap<String, CachedToken>>>,
-    /// One slot per cache key, held while minting, so requests that miss
-    /// the cache together wait for one mint instead of each calling the
-    /// token endpoint.
-    mint_slots: Arc<std::sync::Mutex<HashMap<String, Arc<MintSlot>>>>,
+    pub(crate) cache: TokenCache,
     /// Test-only override for the SA-supplied `token_uri`. In
     /// production we POST directly to the SA's own `token_uri`
     /// (typically `https://oauth2.googleapis.com/token`). Tests
@@ -207,8 +165,7 @@ impl TokenMinter {
                         .expect("a client with default settings builds")
                 }),
             env: crate::adc::process_env(),
-            cache: Arc::new(RwLock::new(HashMap::new())),
-            mint_slots: Arc::default(),
+            cache: TokenCache::default(),
             #[cfg(test)]
             token_endpoint_override: None,
         }
@@ -227,67 +184,12 @@ impl TokenMinter {
     /// when one exists and is unexpired; otherwise mints a fresh one
     /// and caches it.
     pub async fn get_token(&self, sa: &ServiceAccountKey) -> Result<String, BridgeError> {
-        self.cached(sa.cache_key(), self.mint(sa)).await
-    }
-
-    /// The cached token under `key`, or the one `mint` yields — `(token,
-    /// expires_in seconds)` — cached until shortly before it expires.
-    pub(crate) async fn cached(
-        &self,
-        key: String,
-        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
-    ) -> Result<String, BridgeError> {
-        self.cached_within(key, MINT_TIMEOUT, mint).await
-    }
-
-    /// [`Self::cached`] with a mint that may take up to `budget`.
-    pub(crate) async fn cached_within(
-        &self,
-        key: String,
-        budget: Duration,
-        mint: impl std::future::Future<Output = Result<(String, u64), BridgeError>>,
-    ) -> Result<String, BridgeError> {
-        // Read-lock for the common path.
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.get(&key) {
-                if cached.expires_at > Instant::now() {
-                    return Ok(cached.access_token.clone());
-                }
-            }
-        }
-        let slot = Arc::clone(
-            self.mint_slots
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(key.clone())
-                .or_default(),
-        );
-        let failures = slot.failures.load(std::sync::atomic::Ordering::Acquire);
-        let minting = slot.lock.lock().await;
-        if let Some(cached) = self.cache.read().await.get(&key) {
-            if cached.expires_at > Instant::now() {
-                return Ok(cached.access_token.clone());
-            }
-        }
-        // The mint this request waited for failed: mint again without
-        // queueing behind the others, which would each wait a full mint.
-        let _minting = (slot.failures.load(std::sync::atomic::Ordering::Acquire) == failures)
-            .then_some(minting);
-        let minted = within(budget, mint).await;
-        if minted.is_err() {
-            slot.failures
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        }
-        // Cache miss or expired — mint fresh under write-lock.
-        let (access_token, expires_in_secs) = minted?;
-        let cached = CachedToken {
-            access_token: access_token.clone(),
-            expires_at: Instant::now()
-                + Duration::from_secs(expires_in_secs).saturating_sub(TOKEN_REFRESH_SAFETY_MARGIN),
-        };
-        self.cache.write().await.insert(key, cached);
-        Ok(access_token)
+        self.cache
+            .get(sa.cache_key(), MINT_TIMEOUT, || {
+                let (minter, sa) = (self.clone(), sa.clone());
+                async move { minter.mint(&sa).await }
+            })
+            .await
     }
 
     /// Mint a fresh token by signing the JWT and POSTing to the
@@ -352,29 +254,9 @@ impl TokenMinter {
 mod tests {
     use super::*;
     use jsonwebtoken::{decode, DecodingKey, Validation};
+    use std::sync::Arc;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
-
-    #[tokio::test(start_paused = true)]
-    async fn a_stalled_mint_gives_up_and_a_waiting_request_mints_again() {
-        let minter = TokenMinter::new(Client::new());
-        let stalled = minter.cached("k".into(), std::future::pending());
-        let waiting = async {
-            tokio::task::yield_now().await;
-            minter
-                .cached("k".into(), async { Ok(("fresh".to_string(), 3600)) })
-                .await
-        };
-        let (stalled, waiting) =
-            tokio::time::timeout(MINT_TIMEOUT * 2, async { tokio::join!(stalled, waiting) })
-                .await
-                .expect("a stalled mint must not hold the requests waiting for it");
-        assert!(
-            matches!(stalled, Err(BridgeError::Transport(_))),
-            "{stalled:?}"
-        );
-        assert_eq!(waiting.unwrap(), "fresh");
-    }
 
     /// Generate a fresh 2048-bit RSA key pair PEM-encoded for tests.
     /// Returns `(private_pem, public_pem)`. Uses jsonwebtoken's

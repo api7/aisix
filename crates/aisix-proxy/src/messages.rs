@@ -777,8 +777,8 @@ async fn dispatch(
         .with_trace(client.trace.clone());
 
     // Walk targets, failing over to the next only on a retryable upstream
-    // failure. A 4xx / config error is returned as-is — retrying other
-    // targets won't help. Streaming and non-streaming share this loop:
+    // failure or a target unusable as configured. Any other error is
+    // returned as-is. Streaming and non-streaming share this loop:
     // `dispatch_to_target` branches internally and, for streaming, only
     // returns Ok once the first chunk has arrived under `stream_timeout`
     // (#554) — so the 200 is committed to exactly one target and a slow
@@ -956,12 +956,14 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    let moves_on =
+                        retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &target.model.display_name,
                         attempt_idx + 1,
                         &e,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     let (error_class, error_message) = attempt_error_from_proxy(&e);
@@ -988,14 +990,14 @@ async fn dispatch(
                         _ => true,
                     };
                     last_err = Some(e);
-                    // Non-retryable → stop entirely (retrying or failing over
-                    // won't help). Retryable → re-hit the same target until
+                    // Neither retryable nor the target's own configuration →
+                    // stop entirely. Retryable → re-hit the same target until
                     // `retries` is exhausted, then fall over to the next target
                     // if there is one.
-                    if !retryable {
+                    if !moves_on {
                         break 'targets;
                     }
-                    if attempt_idx == budget.attempts || !budget_covers {
+                    if !retryable || attempt_idx == budget.attempts || !budget_covers {
                         if i + 1 >= n {
                             break 'targets;
                         }
@@ -1876,6 +1878,7 @@ async fn anthropic_passthrough_dispatch(
                 let out_text = aisix_gateway::tool_calls::blocks_scan_text(scannable);
 
                 let synth = aisix_gateway::ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: String::new(),
@@ -2634,7 +2637,8 @@ async fn cross_provider_dispatch(
                 // concurrency hold now the stream has ended (sync analog of the
                 // reservation's async `commit_tokens`, which this closure can't
                 // await).
-                let streamed_tokens = total_tokens_with_cache(
+                let streamed_tokens = crate::chat::cache_inclusive_total(
+                    u64::from(comp.upstream_total_tokens.unwrap_or(0)),
                     comp.prompt_tokens,
                     comp.completion_tokens,
                     comp.cache_creation_tokens,
@@ -2899,7 +2903,8 @@ async fn cross_provider_dispatch(
     // `DispatchOutcome`, never to the CP sink.
     let envelope =
         messages_turn_envelope(&resp.message, &state_provider_key, envelope_key.as_ref());
-    let mut json = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref());
+    let mut json = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref())
+        .map_err(ProxyError::Bridge)?;
     if resp.id.is_empty() {
         json["id"] = format!("msg_{}", Uuid::new_v4().simple()).into();
     }
@@ -3209,7 +3214,7 @@ fn build_anthropic_sse_stream(
                                 let comp = guard.comp();
                                 let id = comp.provider_request_id.clone();
                                 let model = model_label.clone();
-                                move |text: String| aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                                move |text: String| aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                                     id: id.clone(),
                                     model: model.clone(),
                                     message: aisix_gateway::ChatMessage::assistant(text),
@@ -3378,7 +3383,7 @@ fn build_anthropic_sse_stream(
                         serde_json::Value::Array(tool_call_fragments.clone()),
                     );
                 }
-                aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                     id: String::new(),
                     model: model_label.clone(),
                     message,
@@ -3860,7 +3865,8 @@ struct AnthropicUsageMetrics {
 /// The token cost a non-streamed `/v1/messages` call commits to its
 /// rate-limit layers for `usage`.
 fn messages_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
-    total_tokens_with_cache(
+    crate::chat::cache_inclusive_total(
+        u64::from(usage.upstream_total_tokens),
         usage.prompt_tokens,
         usage.completion_tokens,
         usage.cache_creation_tokens,
@@ -3871,7 +3877,8 @@ fn messages_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
 /// [`messages_committed_tokens`] for an attempt's recorded metrics.
 fn messages_metrics_charge(metrics: &AnthropicUsageMetrics) -> aisix_ratelimit::TokenCharge {
     aisix_ratelimit::TokenCharge::new(
-        total_tokens_with_cache(
+        crate::chat::cache_inclusive_total(
+            u64::from(metrics.upstream_total_tokens),
             metrics.prompt_tokens,
             metrics.completion_tokens,
             metrics.cache_creation_tokens,
@@ -5046,6 +5053,7 @@ where
     let window_synth = {
         let model_label = model_label.clone();
         move |text: String| aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),
@@ -5734,7 +5742,7 @@ where
             // An upstream failure with no output is the provider's answer, and
             // reaches the client as such.
             if !text.is_empty() || guard.usage().failure.is_none() {
-                let synth = aisix_gateway::ChatResponse { logprobs: None, more_choices: Vec::new(),
+                let synth = aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
                     id: String::new(),
                     model: model_label.clone(),
                     message: aisix_gateway::ChatMessage::assistant(text),

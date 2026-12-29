@@ -7,6 +7,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -343,5 +344,122 @@ describe("fallback edge cases e2e", () => {
     // 0; one that ground every target would inflate bad1 to 3.
     expect(bad1.receivedRequests.length - bad1Baseline).toBe(1);
     expect(bad2.receivedRequests.length - bad2Baseline).toBe(3);
+  });
+
+  test("a target the gateway cannot address as configured is passed over for the next one", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const chat = {
+      id: "cmpl-good",
+      object: "chat.completion",
+      created: 1,
+      model: "gpt-4o-mini",
+      choices: [{ index: 0, message: { role: "assistant", content: "served" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    };
+    const embedding = {
+      object: "list",
+      model: "text-embedding-3-small",
+      data: [{ object: "embedding", index: 0, embedding: [0.5] }],
+      usage: { prompt_tokens: 1, total_tokens: 1 },
+    };
+    const chatUpstream = await startOpenAiUpstream({ nonStreamBody: chat });
+    const embedUpstream = await startOpenAiUpstream({ nonStreamBody: embedding });
+    upstreams.push(chatUpstream, embedUpstream);
+
+    const model = async (name: string, key: Record<string, unknown>, modelName = "gpt-4o-mini") => {
+      const pk = await seed!.createProviderKey({ display_name: `${name}-pk`, api_key: "sk-mock", ...key });
+      await seed!.createModel({
+        display_name: name,
+        provider: (key.provider as string) ?? "openai",
+        model_name: modelName,
+        provider_key_id: pk.id,
+      });
+    };
+    await model("fb-edges-chat-good", { api_base: `${chatUpstream.baseUrl}/v1` });
+    await model("fb-edges-embed-good", { api_base: `${embedUpstream.baseUrl}/v1` }, "text-embedding-3-small");
+    // Each broken in the target's own configuration, and the status that
+    // configuration earns when nothing behind it can serve.
+    const broken: Record<string, number> = {
+      "fb-edges-endpoint": 400,
+      "fb-edges-credentials": 401,
+      "fb-edges-adapter": 503,
+      "fb-edges-no-base": 400,
+    };
+    await model("fb-edges-endpoint", {
+      provider: "azure",
+      adapter: "azure-openai",
+      api_base: "acme.example.invalid",
+    });
+    await model(
+      "fb-edges-credentials",
+      {
+        provider: "amazon-bedrock",
+        adapter: "bedrock",
+        api_key: JSON.stringify({
+          access_key_id: "AKID\nBROKEN",
+          secret_access_key: "s",
+          region: "us-east-1",
+        }),
+      },
+      "amazon.titan-embed-text-v2:0",
+    );
+    await model("fb-edges-adapter", { provider: "no-such-vendor", adapter: undefined });
+    await model("fb-edges-no-base", { provider: "deepseek", adapter: "openai" });
+    for (const name of Object.keys(broken)) {
+      for (const [suffix, good] of [
+        ["chat", "fb-edges-chat-good"],
+        ["embed", "fb-edges-embed-good"],
+        ["alone", name],
+      ]) {
+        await seed.createModel({
+          display_name: `${name}-${suffix}`,
+          routing: {
+            strategy: "failover",
+            targets: good === name ? [{ model: name }] : [{ model: name }, { model: good }],
+          },
+        });
+      }
+    }
+
+    const post = (path: string, body: Record<string, unknown>) =>
+      fetch(`${app!.proxyUrl}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const messages = [{ role: "user", content: "hi" }];
+    const surfaces: [string, string, Record<string, unknown>][] = [
+      ["/v1/chat/completions", "chat", { messages }],
+      ["/v1/chat/completions", "chat", { messages, stream: true }],
+      ["/v1/messages", "chat", { messages, max_tokens: 16 }],
+      ["/v1/messages/count_tokens", "chat", { messages }],
+      ["/v1/responses", "chat", { input: "hi" }],
+      ["/v1/embeddings", "embed", { input: "hi" }],
+    ];
+    // This endpoint builds the upstream URL itself and serves OpenAI-wire
+    // targets only.
+    const speech: (typeof surfaces)[number] = ["/v1/audio/speech", "chat", { input: "hi", voice: "alloy" }];
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
+        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
+      });
+      return (await res.text()).includes("fb-edges-no-base-alone");
+    });
+
+    for (const [name, status] of Object.entries(broken)) {
+      for (const [path, group, body] of name === "fb-edges-no-base" ? [...surfaces, speech] : surfaces) {
+        const served = await post(path, { model: `${name}-${group}`, ...body });
+        expect(served.status, `${name} ${path}: ${await served.text()}`).toBe(200);
+        // The tokens of these targets are counted without calling them.
+        if (path === "/v1/messages/count_tokens" && ["fb-edges-endpoint", "fb-edges-no-base"].includes(name)) continue;
+        const alone = await post(path, { model: `${name}-alone`, ...body });
+        expect(alone.status, `${name} alone ${path}: ${await alone.text()}`).toBe(status);
+      }
+    }
+    // The misconfiguration stays visible once another target serves for it.
+    await waitForLogLine(app, (line) => line.includes("WARN") && line.includes("fb-edges-endpoint"), "the failed attempt's warning");
   });
 });

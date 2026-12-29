@@ -505,6 +505,11 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
         max_fallbacks: 1,
       },
     });
+    await direct("dec-foundry-no-base", "jev-1", { provider: "azure", adapter: "azure-openai", api_key: "az-secret" });
+    await seed.createModel({
+      display_name: "dec-no-base-group",
+      routing: { strategy: "failover", targets: [{ model: "dec-foundry-no-base" }, { model: "dec-typesafe" }] },
+    });
     await seed.createModel({
       display_name: "dec-incomplete-group",
       routing: {
@@ -596,6 +601,15 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     expect(row.get("completion_tokens")).toBe("62");
     expect(row.get("provider_model_version")).toBe("jev-1.13.0");
     expect(row.get("requested_model")).toBe("dec-typesafe");
+  });
+
+  test("a Foundry target without api_base answers 400 alone and is passed over in a group", async (ctx) => {
+    if (!ready(ctx)) return;
+    const alone = await post("/v1/systemone", systemOneBody("dec-foundry-no-base"));
+    expect(alone.status, JSON.stringify(alone.body)).toBe(400);
+    expect(JSON.stringify(alone.body)).toContain("no api_base configured");
+    const served = await post("/v1/systemone", systemOneBody("dec-no-base-group"));
+    expect(served.status, JSON.stringify(served.body)).toBe(200);
   });
 
   test("Decisions to an OpenAI upstream: verbatim both ways but for model", async (ctx) => {

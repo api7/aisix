@@ -124,8 +124,8 @@ pub struct OpenAiMessage<'a> {
     /// `OpenAiRequest::extra` at the message level so conversation
     /// history with tool_call rounds round-trips to the upstream
     /// without the gateway having to model every OpenAI field.
-    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: &'a serde_json::Map<String, serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: Cow<'a, serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Wire-shape of an OpenAI message's `content` field. OpenAI accepts
@@ -294,11 +294,7 @@ fn hoist_tool_media(message: &ChatMessage, media: &mut Vec<serde_json::Value>) -
         return None;
     }
     media.extend(blocks.iter().filter(|part| is_media(part)).cloned());
-    let text: String = blocks
-        .iter()
-        .filter(|part| part["type"] == "text")
-        .filter_map(|part| part["text"].as_str())
-        .collect();
+    let text = message.content_str().into_owned();
     Some(if text.is_empty() {
         TOOL_RESULT_MEDIA_PLACEHOLDER.to_string()
     } else {
@@ -320,14 +316,41 @@ fn push_tool_media<'a>(messages: &mut Vec<OpenAiMessage<'a>>, media: &mut Vec<se
         content: Some(OpenAiContent::OwnedBlocks(content)),
         name: None,
         tool_call_id: None,
-        extra: empty_extra(),
+        extra: Cow::Owned(serde_json::Map::new()),
     });
 }
 
-fn empty_extra() -> &'static serde_json::Map<String, serde_json::Value> {
-    static EMPTY: std::sync::LazyLock<serde_json::Map<String, serde_json::Value>> =
-        std::sync::LazyLock::new(serde_json::Map::new);
-    &EMPTY
+/// Whether `provider` names Mistral, whose assistant message is a closed
+/// schema without `reasoning_content`
+/// (<https://docs.mistral.ai/api/endpoint/chat>): a replayed one is refused.
+pub fn is_mistral(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("mistral")
+}
+
+/// Drop the `reasoning_content` replayed on assistant turns, for an
+/// upstream whose message schema has no such field, and with it a turn that
+/// held nothing else.
+pub fn drop_replayed_reasoning(messages: &mut Vec<OpenAiMessage<'_>>) {
+    messages.retain_mut(|message| {
+        if message.role != "assistant" || !message.extra.contains_key("reasoning_content") {
+            return true;
+        }
+        message.extra.to_mut().remove("reasoning_content");
+        let has_content = match &message.content {
+            None => false,
+            Some(OpenAiContent::Text(text)) => !text.is_empty(),
+            Some(OpenAiContent::Blocks(parts) | OpenAiContent::AnnotatedBlocks(parts)) => {
+                !parts.is_empty()
+            }
+            Some(OpenAiContent::OwnedBlocks(parts)) => !parts.is_empty(),
+        };
+        has_content
+            || message
+                .extra
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    });
 }
 
 /// Inspect the body after request overrides. Chat compression preserves roles
@@ -401,7 +424,7 @@ fn message_from(
             content: Some(content),
             name: message.name.as_deref(),
             tool_call_id: message.tool_call_id.as_deref(),
-            extra: &message.extra,
+            extra: Cow::Borrowed(&message.extra),
         };
     }
     OpenAiMessage {
@@ -417,7 +440,7 @@ fn message_from(
         },
         name: message.name.as_deref(),
         tool_call_id: message.tool_call_id.as_deref(),
-        extra: &message.extra,
+        extra: Cow::Borrowed(&message.extra),
     }
 }
 
@@ -447,6 +470,9 @@ fn role_from_str(s: &str) -> Role {
 /// addressed, so the upstream's echo is never needed to answer.
 #[derive(Debug, Deserialize)]
 pub struct OpenAiResponse {
+    /// Empty when missing or `null`, as Databricks and iFlytek Spark
+    /// answer; the renderer then writes an id of its own.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
     #[serde(default)]
     pub model: String,
@@ -458,6 +484,14 @@ pub struct OpenAiResponse {
     /// cannot fail the whole response decode.
     #[serde(default)]
     pub service_tier: Option<serde_json::Value>,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The tier a top-level OpenAI-shape `service_tier` names, verbatim.
@@ -658,6 +692,7 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
     let usage = raw.usage.map(into_usage).unwrap_or_default();
 
     ChatResponse {
+        provider_fields: Default::default(),
         id: raw.id,
         model: raw.model,
         message,
@@ -679,6 +714,7 @@ fn choice_into_parts(
     if let Some(mut tool_calls) = c.message.tool_calls {
         if !tool_calls.is_empty() {
             tool_calls.iter_mut().for_each(|call| {
+                arguments_as_text(call);
                 aisix_gateway::tool_calls::embed_google_thought_signature(call, provider_key)
             });
             extra.insert(
@@ -727,6 +763,16 @@ fn choice_into_parts(
     )
 }
 
+/// Write a tool call's `arguments` as the JSON text every reader expects:
+/// Mistral defines them as an object or a string.
+fn arguments_as_text(call: &mut Value) {
+    if let Some(arguments) = call.pointer_mut("/function/arguments") {
+        if arguments.is_object() {
+            *arguments = Value::String(arguments.to_string());
+        }
+    }
+}
+
 fn chat_reasoning_text(
     reasoning_content: Option<String>,
     reasoning: Option<String>,
@@ -745,12 +791,47 @@ fn chat_reasoning_text(
         })
 }
 
+/// Reasoning tokens an upstream bills as output but leaves out of
+/// `completion_tokens`, so that its own total exceeds the two counts.
+///
+/// xAI names them in `reasoning_tokens`. Gemini's OpenAI-compatible endpoint
+/// names them nowhere, so the excess itself is the count — unless it is the
+/// audio input, which Mistral also counts apart from `prompt_tokens`. An
+/// upstream that reports a reasoning count of `0` has none.
+fn reasoning_beside_completion(u: &OpenAiUsage) -> u32 {
+    let (Some(prompt), Some(completion)) = (u.prompt_tokens, u.completion_tokens) else {
+        return 0;
+    };
+    let excess = u
+        .total_tokens
+        .saturating_sub(prompt.saturating_add(completion));
+    let audio_input = u
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.audio_tokens);
+    let reported = u
+        .completion_tokens_details
+        .as_ref()
+        .and_then(|d| d.reasoning_tokens);
+    match reported {
+        Some(reasoning) if reasoning == excess => excess,
+        None if audio_input != Some(excess) => excess,
+        _ => 0,
+    }
+}
+
+/// `usage` in the gateway's OpenAI accounting, where `completion_tokens`
+/// includes the reasoning ([`reasoning_beside_completion`]). The record
+/// takes the folded part back out
+/// ([`UsageStats::reasoning_folded_into_completion`]).
 pub fn into_usage(u: OpenAiUsage) -> UsageStats {
+    let folded = reasoning_beside_completion(&u);
     let prompt = u.prompt_tokens_details.as_ref();
     let completion = u.completion_tokens_details.as_ref();
+    let reasoning = completion.and_then(|d| d.reasoning_tokens);
     UsageStats {
         prompt_tokens: u.prompt_tokens.unwrap_or(0),
-        completion_tokens: u.completion_tokens.unwrap_or(0),
+        completion_tokens: u.completion_tokens.unwrap_or(0).saturating_add(folded),
         reported: aisix_gateway::ReportedCounts {
             prompt: u.prompt_tokens.is_some(),
             completion: u.completion_tokens.is_some(),
@@ -775,7 +856,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
             .or(u.prompt_cache_hit_tokens)
             .unwrap_or(0),
         cache_write_tokens: prompt.and_then(|d| d.cache_write_tokens),
-        reasoning_tokens: completion.and_then(|d| d.reasoning_tokens).unwrap_or(0),
+        reasoning_tokens: reasoning.unwrap_or(folded),
         // OpenAI doesn't currently expose Anthropic-style cache
         // creation/read counters; leave at 0 (cp-api falls back to
         // prompt rate for unset cache counters).
@@ -798,7 +879,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
         },
         openai_details: aisix_gateway::OpenAiUsageDetails {
             cached_tokens_reported: prompt.is_some_and(|d| d.cached_tokens.is_some()),
-            reasoning_tokens_reported: completion.is_some_and(|d| d.reasoning_tokens.is_some()),
+            reasoning_tokens_reported: reasoning.is_some() || folded > 0,
             prompt_text_tokens: prompt.and_then(|d| d.text_tokens),
             completion_text_tokens: completion.and_then(|d| d.text_tokens),
             accepted_prediction_tokens: completion.and_then(|d| d.accepted_prediction_tokens),
@@ -807,7 +888,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
         // `total_tokens` decodes to 0 when the upstream omits it, which is
         // exactly "not reported".
         upstream_total_tokens: u.total_tokens,
-        reasoning_folded_into_completion: 0,
+        reasoning_folded_into_completion: folded,
     }
 }
 
@@ -1125,6 +1206,7 @@ pub fn stream_chunk_into_chat_chunks(
             let mut chunks: Vec<ChatChunk> = delta_runs(reasoning_field, c.delta.content)
                 .into_iter()
                 .map(|(reasoning_content, content)| ChatChunk {
+                    provider_fields: Default::default(),
                     id: raw.id.clone(),
                     model: raw.model.clone(),
                     choice_index,
@@ -1148,6 +1230,7 @@ pub fn stream_chunk_into_chat_chunks(
             last.delta.tool_calls = c.delta.tool_calls.map(|mut calls| {
                 indexer.fill(&mut calls);
                 calls.iter_mut().for_each(|call| {
+                    arguments_as_text(call);
                     aisix_gateway::tool_calls::embed_google_thought_signature(
                         call,
                         origin.provider_key.as_deref().unwrap_or_default(),
@@ -1169,6 +1252,7 @@ pub fn stream_chunk_into_chat_chunks(
     // relayed as one chunk.
     if chunks.is_empty() {
         chunks.push(ChatChunk {
+            provider_fields: Default::default(),
             id: raw.id,
             model: raw.model,
             choice_index: 0,
@@ -1449,6 +1533,73 @@ mod tests {
         assert_eq!(u.openai_details.prompt_text_tokens, Some(0));
         assert_eq!(u.openai_details.rejected_prediction_tokens, Some(0));
         assert_eq!(u.openai_details.accepted_prediction_tokens, None);
+    }
+
+    /// Reasoning an upstream counts beside its completion joins it once;
+    /// reasoning already inside it, and a difference that is not
+    /// reasoning, leave it alone.
+    #[test]
+    fn reasoning_counted_beside_the_completion_joins_it() {
+        for (usage, completion, reasoning, folded) in [
+            // xAI: 32 + 9 + 94 == 135.
+            (
+                serde_json::json!({"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 135,
+                    "completion_tokens_details": {"reasoning_tokens": 94}}),
+                103,
+                94,
+                94,
+            ),
+            // Gemini's OpenAI-compatible endpoint names no reasoning count.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 45}),
+                35,
+                30,
+                30,
+            ),
+            // OpenAI: inside the completion.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 50,
+                    "completion_tokens_details": {"reasoning_tokens": 30}}),
+                40,
+                30,
+                0,
+            ),
+            // A difference the reported reasoning does not explain.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 60,
+                    "completion_tokens_details": {"reasoning_tokens": 0}}),
+                40,
+                0,
+                0,
+            ),
+            // Mistral: audio input counted apart from the prompt.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 90,
+                    "prompt_tokens_details": {"audio_tokens": 75}}),
+                5,
+                0,
+                0,
+            ),
+            // No total: nothing says where the reasoning is.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5,
+                    "completion_tokens_details": {"reasoning_tokens": 30}}),
+                5,
+                30,
+                0,
+            ),
+        ] {
+            let u = into_usage(serde_json::from_value(usage.clone()).unwrap());
+            assert_eq!(
+                (
+                    u.completion_tokens,
+                    u.reasoning_tokens,
+                    u.reasoning_folded_into_completion
+                ),
+                (completion, reasoning, folded),
+                "{usage}"
+            );
+        }
     }
 
     #[test]

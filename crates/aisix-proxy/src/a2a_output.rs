@@ -481,7 +481,10 @@ impl OutputRelay {
             Mode::Live => return Step::out(vec![event]),
             Mode::Observe(observed) => {
                 observed.push(&mut event);
-                if ends {
+                // A Message is the whole answer. The check cannot change it, so
+                // the caller has it first and the check runs as the stream
+                // closes.
+                if ends && !event.get("result").is_some_and(aisix_a2a::is_message) {
                     self.observe().await;
                 }
                 return Step::out(vec![event]);
