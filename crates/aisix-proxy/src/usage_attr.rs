@@ -1564,6 +1564,17 @@ pub(crate) fn emit_usage(
         event.upstream_ttft_ms = 0;
     }
     stamp_resource_tags(state, snap, &mut event);
+    // A failure's caller waited until now, for whatever refused or ended the
+    // request. One that left (`499`) was answered nothing.
+    if terminal
+        && event.downstream_latency_ms == 0
+        && event.status_code != 499
+        && is_failure_row(&event)
+    {
+        event.downstream_latency_ms = crate::attribution::request_elapsed()
+            .map(crate::attempt::measured_ms)
+            .unwrap_or_default();
+    }
     // The request's access-log line, for the families that deferred it to
     // their stream (AISIX-Cloud#1571). Here, and after the stamping above,
     // so the line and the event cannot disagree about the outcome: one

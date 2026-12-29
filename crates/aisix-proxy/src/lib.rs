@@ -754,6 +754,7 @@ async fn record_request_telemetry(
             usage_attr::content_cap(&snapshot),
             request_id.clone(),
         )
+        .started_at(started)
         .with_sse(sse)
         .with_downstream_tls(downstream_tls),
     );

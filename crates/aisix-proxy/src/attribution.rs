@@ -844,9 +844,16 @@ pub(crate) struct RequestAttribution {
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
     pub(crate) sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
+    /// When the gateway received the request.
+    started: Option<Instant>,
 }
 
 impl RequestAttribution {
+    pub(crate) fn started_at(mut self, started: Instant) -> Self {
+        self.started = Some(started);
+        self
+    }
+
     pub(crate) fn record_headroom_call(&self, mut call: InternalCall, detail: HeadroomCallUsage) {
         let mut cell = self.lock();
         cell.headroom_usage = Some(match cell.headroom_usage.take() {
@@ -886,6 +893,7 @@ impl RequestAttribution {
             downstream_tls: self.downstream_tls,
             response_tap: Arc::default(),
             sse: None,
+            started: self.started,
         }
     }
 
@@ -2139,6 +2147,11 @@ pub(crate) fn stream_elapsed(started: Instant) -> Duration {
             || started.elapsed(),
             |ended| ended.saturating_duration_since(started),
         )
+}
+
+/// How long the request in scope has been with the gateway.
+pub(crate) fn request_elapsed() -> Option<Duration> {
+    CURRENT.try_with(|a| a.started).ok()?.map(|s| s.elapsed())
 }
 
 /// The time this request has spent waiting on upstreams so far, or `None`

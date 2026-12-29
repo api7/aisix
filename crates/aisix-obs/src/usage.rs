@@ -432,8 +432,8 @@ pub struct UsageEvent {
     /// there — read it together with `attempt_index` before attributing
     /// the difference to anything.
     ///
-    /// Absent (0) on the non-terminal attempts of a request, and on any
-    /// path that never reached response delivery.
+    /// Absent (0) on the non-terminal attempts of a request, and on one the
+    /// client left before anything was delivered.
     ///
     /// `/a2a` is the one exception to the streaming rule above: it records
     /// the WHOLE stream, because an agent's stream of task updates is the
