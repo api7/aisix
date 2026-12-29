@@ -74,7 +74,8 @@ interface RealtimeUpstream {
 }
 
 /** Mock OpenAI Realtime upstream: records the handshake, then answers the
- * first client event with a usage-bearing `response.done` frame. */
+ * client events with a usage-bearing `response.done` frame, or a committed
+ * audio buffer with a transcription billed by its length. */
 async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
   const handshakes: RealtimeUpstream["handshakes"] = [];
   const frames: string[] = [];
@@ -93,6 +94,16 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
     });
     socket.on("message", (data) => {
       frames.push(data.toString());
+      if (data.toString().includes("input_audio_buffer.commit")) {
+        socket.send(
+          JSON.stringify({
+            type: "conversation.item.input_audio_transcription.completed",
+            transcript: "hello",
+            usage: { type: "duration", seconds: 2.5 },
+          }),
+        );
+        return;
+      }
       socket.send(
         JSON.stringify({
           type: "response.done",
@@ -410,6 +421,36 @@ describe("realtime e2e: /v1/realtime WebSocket relay (#721)", () => {
     expect(sessionLine).toContain("prompt_tokens=9");
     expect(sessionLine).toContain("completion_tokens=4");
     expect(sessionLine).toContain("total_tokens=13");
+  });
+
+  test("a transcription session records the audio length its transcriptions report", async (ctx) => {
+    if (!etcdReachable || !app || !otlp) return ctx.skip();
+    const run = async (query: string) => {
+      const ws = new WsClient(
+        `${app!.proxyUrl.replace("http", "ws")}/v1/realtime?model=realtime-e2e-model${query}`,
+        { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } },
+      );
+      let requestId = "";
+      ws.once("upgrade", (res) => (requestId = String(res.headers["x-aisix-request-id"])));
+      await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+      for (let i = 0; i < 2; i += 1) {
+        const answered = new Promise((r) => ws.once("message", r));
+        ws.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+        await answered;
+      }
+      ws.close();
+      const row = () =>
+        otlp!.spans.find(
+          (s) =>
+            s.attributes["aisix.request_id"] === requestId &&
+            s.attributes["gen_ai.usage.input_tokens"] !== undefined,
+        );
+      await expect.poll(row, { timeout: 15_000 }).toBeDefined();
+      return row()!.attributes["aisix.audio.duration_seconds"];
+    };
+    expect(await run("&intent=transcription")).toBe(5);
+    // Elsewhere the transcription is another model's, not the session's.
+    expect(await run("")).toBeUndefined();
   });
 
   test("a caller that did not opt in gets NO openai-beta header upstream", async (ctx) => {

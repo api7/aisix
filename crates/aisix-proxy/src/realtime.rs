@@ -63,7 +63,8 @@
 //! ## Usage
 //!
 //! The relay harvests `response.done` usage frames (and
-//! `conversation.item.input_audio_transcription.completed` token usage)
+//! `conversation.item.input_audio_transcription.completed` usage, in tokens
+//! or, on a transcription session, in seconds of audio)
 //! from the upstream stream and emits ONE aggregated UsageEvent per
 //! session (`inbound_protocol = "realtime"`).
 //!
@@ -1169,6 +1170,8 @@ struct SessionUsage {
     modality: aisix_gateway::ModalityTokens,
     /// The upstream's own `total_tokens` across the usage frames.
     upstream_total: crate::usage_attr::ReportedTotalSum,
+    /// Audio length of the transcriptions reported by length, not tokens.
+    transcribed_seconds: f64,
 }
 
 impl SessionUsage {
@@ -1222,6 +1225,8 @@ impl SessionUsage {
                         ),
                     );
                     self.responses += 1;
+                } else if let Some(seconds) = crate::audio::duration_from_response(&v) {
+                    self.transcribed_seconds += seconds;
                 }
             }
             _ => {}
@@ -1834,6 +1839,12 @@ async fn run_session(
         prompt_tokens: usage.input_tokens.min(u32::MAX as u64) as u32,
         completion_tokens: usage.output_tokens.min(u32::MAX as u64) as u32,
         total_tokens: usage.upstream_total.recorded(),
+        // In any other session a second model, not this one, transcribes.
+        audio_duration_seconds: if transcription {
+            crate::audio::storable_duration(usage.transcribed_seconds, "upstream")
+        } else {
+            0.0
+        },
         cached_prompt_tokens: usage.cached_tokens.min(u32::MAX as u64) as u32,
         modality_tokens: usage.modality,
         status_code: close_status,

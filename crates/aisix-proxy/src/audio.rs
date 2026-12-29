@@ -3503,8 +3503,9 @@ fn upstream_duration_seconds(body: &[u8]) -> Option<f64> {
 }
 
 /// [`upstream_duration_seconds`] over an already-parsed object — a JSON
-/// body or one SSE event of a streamed transcription.
-fn duration_from_response(json: &Value) -> Option<f64> {
+/// body, one SSE event of a streamed transcription, or a Realtime
+/// transcription event.
+pub(crate) fn duration_from_response(json: &Value) -> Option<f64> {
     let from_usage = json
         .get("usage")
         .and_then(|u| u.get("seconds").or_else(|| u.get("prompt_audio_seconds")))
@@ -3532,6 +3533,11 @@ fn duration_cost_basis(reported: Option<f64>, probe: impl FnOnce() -> Option<f64
             None => return 0.0,
         },
     };
+    storable_duration(seconds, source)
+}
+
+/// `seconds`, or 0 when it exceeds [`MAX_AUDIO_DURATION_SECONDS`].
+pub(crate) fn storable_duration(seconds: f64, source: &str) -> f64 {
     if seconds <= MAX_AUDIO_DURATION_SECONDS {
         return seconds;
     }
