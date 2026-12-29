@@ -129,6 +129,27 @@ pub(crate) struct QueueWriter {
     pending: Vec<u8>,
 }
 
+/// The event as a single line: a line break inside a value or a message is
+/// written as `\n` / `\r`, so text a caller chose cannot read as a log line of
+/// its own.
+fn one_line(mut event: Vec<u8>) -> Vec<u8> {
+    let end = event.len() - usize::from(event.ends_with(b"\n"));
+    if !event[..end].iter().any(|b| matches!(b, b'\n' | b'\r')) {
+        return event;
+    }
+    let tail = event.split_off(end);
+    let mut line = Vec::with_capacity(event.len() + 16);
+    for byte in event {
+        match byte {
+            b'\n' => line.extend_from_slice(b"\\n"),
+            b'\r' => line.extend_from_slice(b"\\r"),
+            byte => line.push(byte),
+        }
+    }
+    line.extend(tail);
+    line
+}
+
 impl Write for QueueWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.pending.extend_from_slice(bytes);
@@ -137,7 +158,8 @@ impl Write for QueueWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.pending.is_empty() {
-            self.shared.push(std::mem::take(&mut self.pending));
+            self.shared
+                .push(one_line(std::mem::take(&mut self.pending)));
         }
         Ok(())
     }
@@ -532,5 +554,32 @@ mod tests {
         drop(w);
         writer.shutdown(Duration::from_secs(5));
         assert_eq!(sink.text(), "half an event\n");
+    }
+
+    /// A value logged through its `Display` form is written unquoted, so a line
+    /// break in it would otherwise start a second, caller-written line.
+    #[test]
+    fn a_line_break_inside_an_event_does_not_start_another_line() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let sink = BlockedSink::new();
+        sink.release();
+        let (queue, writer) = LogWriter::start(sink.clone(), 4);
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_writer(queue),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(model = %"gpt-4o\r\n INFO forged", "refused");
+            tracing::info!(model = %"gpt-4o", "served");
+        });
+        writer.shutdown(Duration::from_secs(5));
+        assert_eq!(
+            sink.text(),
+            " INFO refused model=gpt-4o\\r\\n INFO forged\n INFO served model=gpt-4o\n"
+        );
     }
 }
