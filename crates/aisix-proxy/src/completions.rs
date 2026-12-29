@@ -17,9 +17,7 @@
 //! 9. Providers that don't support completions return 501.
 
 use aisix_core::AppliedGuardrail;
-use aisix_gateway::{
-    BridgeCapability, BridgeError, ChatMessage, ChatResponse, FinishReason, UsageStats,
-};
+use aisix_gateway::{BridgeCapability, BridgeError, ChatResponse, FinishReason, UsageStats};
 use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
@@ -441,7 +439,7 @@ async fn dispatch(
     *audit_out = resolved_chain.audit_log();
     let mut input_seg_counts = crate::redact::RedactionCounts::new();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
-    if !resolved_chain.is_empty() {
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
         let chat = completions_input_to_chat(model_name, &body);
         let (verdict, hits) =
             aisix_guardrails::Guardrail::check_input_non_segment_observed(&resolved_chain, &chat)
@@ -664,13 +662,18 @@ async fn dispatch(
                 estimated_usage_into_body(&mut resp_json, u);
             }
             if !resolved_chain.is_empty() {
+                let (message, more_choices) = crate::guardrail_stream::choice_messages(
+                    completion_choice_texts(&resp_json)
+                        .map(str::to_owned)
+                        .collect(),
+                );
                 let synth = ChatResponse {
                     provider_fields: Default::default(),
                     logprobs: None,
-                    more_choices: Vec::new(),
+                    more_choices,
                     id: String::new(),
                     model: model_name.to_string(),
-                    message: ChatMessage::assistant(completion_output_text(&resp_json)),
+                    message,
                     finish_reason: FinishReason::Stop,
                     usage: UsageStats::default(),
                     service_tier: None,
@@ -1144,16 +1147,15 @@ pub(crate) fn count_completion_prompt(model: &str, prompt: Option<&Value>) -> u3
 /// skipped; the result is the client-visible completion text the content/DLP
 /// output hook must inspect.
 fn completion_output_text(body: &Value) -> String {
+    completion_choice_texts(body).collect::<Vec<_>>().join("\n")
+}
+
+fn completion_choice_texts(body: &Value) -> impl Iterator<Item = &str> {
     body.get("choices")
-        .and_then(|c| c.as_array())
-        .map(|choices| {
-            choices
-                .iter()
-                .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.get("text")?.as_str())
 }
 
 /// Issue #403: push one `UsageEvent` onto cp-api's telemetry sink

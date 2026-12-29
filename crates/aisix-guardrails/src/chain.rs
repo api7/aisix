@@ -428,7 +428,7 @@ impl GuardrailChain {
                 let text = input
                     .messages
                     .iter()
-                    .map(crate::message_scan_text)
+                    .map(crate::message_rule_text)
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -760,6 +760,10 @@ fn record_execution(
             _ => result,
         };
         audit.record(&member.name, phase, action, error_type, elapsed, counts);
+    }
+    // A member that could not check one text still masks the others.
+    if let (Some(audit), "bypassed", true, Some(counts)) = (to.audit, result, masked, counts) {
+        audit.record(&member.name, phase, "masked", None, elapsed, counts);
     }
 }
 
@@ -1262,6 +1266,12 @@ impl Guardrail for GuardrailChain {
         (verdict, hits)
     }
 
+    fn refuses_output_without_text(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.guardrail.refuses_output_without_text())
+    }
+
     fn moderates_segments(&self) -> bool {
         self.members
             .iter()
@@ -1281,6 +1291,16 @@ impl Guardrail for GuardrailChain {
     fn check_local_segments(
         &self,
         segments: &[ScanSegment],
+        input: bool,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        self.check_local_segments_besides(segments, &[], input)
+    }
+
+    /// Each member leaves out its own, so what is recorded is what is returned.
+    fn check_local_segments_besides(
+        &self,
+        segments: &[ScanSegment],
+        counted: &[ScanSegment],
         input: bool,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let phase = if input { "input" } else { "output" };
@@ -1304,7 +1324,8 @@ impl Guardrail for GuardrailChain {
                     segments
                 };
             let started = Instant::now();
-            let (verdict, member_hits) = m.guardrail.check_local_segments(view, input);
+            let (verdict, member_hits) =
+                (m.guardrail).check_local_segments_besides(view, counted, input);
             if !verdict.is_block() {
                 if let Some(counts) = unwritable_mask_counts(m.guardrail.as_ref(), view, input) {
                     record_unplaced(self.recorders(), m, phase, started, &counts);

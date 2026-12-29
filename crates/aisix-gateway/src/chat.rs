@@ -2052,23 +2052,31 @@ impl ChatResponse {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&message.content_str());
-            if let Some(refusal) = message.extra.get("refusal").and_then(Value::as_str) {
+            out.push_str(&message.guardrail_output_text());
+        }
+        out
+    }
+}
+
+impl ChatMessage {
+    /// One choice's part of [`ChatResponse::guardrail_output_text`].
+    pub fn guardrail_output_text(&self) -> String {
+        let mut out = self.content_str().into_owned();
+        if let Some(refusal) = self.extra.get("refusal").and_then(Value::as_str) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(refusal);
+        }
+        for key in ["tool_calls", "function_call"] {
+            if let Some(calls) = self.extra.get(key).filter(|v| !v.is_null()) {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(refusal);
-            }
-            for key in ["tool_calls", "function_call"] {
-                if let Some(calls) = message.extra.get(key).filter(|v| !v.is_null()) {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    // Serialize the whole tool-call payload so no function
-                    // name or argument can escape inspection regardless of
-                    // the provider-specific shape (tool-call ids left out).
-                    out.push_str(&crate::tool_calls::tool_calls_scan_text(calls));
-                }
+                // Serialize the whole tool-call payload so no function
+                // name or argument can escape inspection regardless of
+                // the provider-specific shape (tool-call ids left out).
+                out.push_str(&crate::tool_calls::tool_calls_scan_text(calls));
             }
         }
         out
@@ -2323,11 +2331,19 @@ pub struct EmbeddingRequest {
     /// `[[1, 2], [3]]`), verbatim; `input` is then empty. Only an
     /// OpenAI-wire upstream takes it; any other refuses the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_input: Option<serde_json::Value>,
+    pub token_input: Option<TokenInput>,
     /// Every other field the caller sent (`user`, …), forwarded as is to
     /// an OpenAI-wire upstream.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Token ids to embed: one input, or several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TokenInput {
+    One(Vec<u64>),
+    Many(Vec<Vec<u64>>),
 }
 
 impl EmbeddingRequest {

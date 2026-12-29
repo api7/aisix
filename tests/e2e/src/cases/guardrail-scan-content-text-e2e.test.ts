@@ -69,6 +69,14 @@ describe("guardrails scan content text, not wire framing", () => {
             results: [{ flagged: false, categories: {}, category_scores: {} }],
           });
         }
+        if (path === "/v1/chat/completions") {
+          return json({
+            id: "chatcmpl-1",
+            object: "chat.completion",
+            model: "gpt-4o",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          });
+        }
         if (req.method === "POST" && path === "/v1/files") {
           return json({ id: "file-in", object: "file", purpose: "batch", filename: "input.jsonl" });
         }
@@ -189,6 +197,21 @@ describe("guardrails scan content text, not wire framing", () => {
       for (const f of framing) expect(text, `framing ${f} reached the guardrail`).not.toContain(f);
     }
   }
+
+  test("chat: text written as content blocks is sent to the guardrail once", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const image = { type: "image_url" as const, image_url: { url: `data:image/png;base64,${IMAGE_B64}` } };
+    const ask = async (content: OpenAI.ChatCompletionContentPart[]) => {
+      moderated.length = 0;
+      await client.chat.completions.create({ model: "scan-text-jobs", messages: [{ role: "user", content }] });
+      return [...moderated];
+    };
+    expect(await ask([{ type: "text", text: "What is in this picture?" }, image])).toEqual(["What is in this picture?", "ok"]);
+    expect(await ask([{ type: "text", text: "Compare these:" }, image, { type: "text", text: "and explain." }])).toEqual([
+      "Compare these:\nand explain.",
+      "ok",
+    ]);
+  });
 
   test("Realtime: each frame is read by its text, and a value split across deltas is read whole", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();

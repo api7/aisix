@@ -74,7 +74,7 @@ pub use chat::{
     CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
     EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
     FinishReason, Logprobs, ModalityTokens, OpenAiUsageDetails, ReportedCounts, Role, ServiceTier,
-    UsageStats,
+    TokenInput, UsageStats,
 };
 pub use credential::credential_fingerprint;
 pub use hub::{upstream_protocol, Hub, UPSTREAM_PROTOCOL_UNKNOWN};

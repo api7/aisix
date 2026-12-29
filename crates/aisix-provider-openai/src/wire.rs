@@ -36,7 +36,7 @@ use aisix_gateway::tool_calls::{TOOL_RESULT_MEDIA_BOUNDARY, TOOL_RESULT_MEDIA_PL
 use aisix_gateway::{
     ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest,
     EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Role,
-    UsageStats,
+    TokenInput, UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1383,7 +1383,7 @@ pub enum OpenAiEmbedInput<'a> {
     /// signal is missing (round-tripped requests).
     Multi(&'a [String]),
     /// Token ids, as the caller sent them.
-    Tokens(&'a serde_json::Value),
+    Tokens(&'a TokenInput),
 }
 
 /// Request body forwarded to OpenAI `/v1/embeddings`.

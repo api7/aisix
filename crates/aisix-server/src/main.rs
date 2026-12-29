@@ -394,6 +394,18 @@ fn run_validate(resources: &Path) -> anyhow::Result<()> {
             );
         }
     }
+    // Inert as well, and as legitimate: the target may have been deleted.
+    let unmatched = export::attachments_matching_nothing(&snapshot);
+    if !unmatched.is_empty() {
+        eprintln!(
+            "resources file {}: warning: {} guardrail attachment(s) match no traffic:",
+            resources.display(),
+            unmatched.len(),
+        );
+        for (id, why) in &unmatched {
+            eprintln!("  - guardrail_attachments ({id:?}): {why}");
+        }
+    }
     // Operations whose ids collide after tool-name sanitization load and
     // stay callable under a `_2` / `_3` … suffix, so this is not an error —
     // but the suffixed names are not the ones the spec's author wrote.
@@ -1300,6 +1312,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 Some(aisix_hooks::guardrail_metrics_sink!(metrics.clone())),
                 embedder,
                 Some(config_status.clone()),
+                cfg.id_signing_key.clone(),
             )
         },
     );

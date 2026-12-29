@@ -493,6 +493,32 @@ describe("guardrail input_messages: latest_turn (AISIX-Cloud#1558)", () => {
     }
   }
 
+  test(
+    "/v1/messages: signed thinking is in the window only when its message is",
+    async (ctx) => {
+      if (!etcdReachable || !app) {
+        ctx.skip();
+        return;
+      }
+      await waitForLane(scriptLatest.model);
+
+      const thinking = {
+        role: "assistant",
+        content: [{ type: "thinking", thinking: `about ${MARKER}`, signature: "sig" }, { type: "text", text: "So" }],
+      };
+      const question = { role: "user", content: "a clean question" };
+      expect(
+        await blocked(anthropic(scriptLatest.model, [question, thinking])),
+        "a trailing assistant message belongs to the current turn",
+      ).toBe(true);
+      expect(
+        (await anthropic(scriptLatest.model, [question, thinking, question])).status,
+        "an answered turn does not",
+      ).toBe(200);
+    },
+    60_000,
+  );
+
   // ── /v1/responses: the model's turn is a typed item, not a role ───────
 
   test(

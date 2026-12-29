@@ -613,7 +613,8 @@ pub struct UsageEvent {
     pub redacted_entity_counts: std::collections::BTreeMap<String, u32>,
 
     /// What each `enforcement_mode: monitor` guardrail WOULD have done to
-    /// this request (AISIX-Cloud#562): one entry per suppressed Block
+    /// this request (AISIX-Cloud#562), merged to one entry per guardrail,
+    /// hook, action and reason with `counts` summed: a suppressed Block
     /// (`would_block`, with a code-owned kind/outcome summary) or suppressed
     /// mask (`would_mask`, with safe per-detector counts; custom scripts use
     /// the fixed key `custom`), or a mask that would not be applied because
@@ -1376,6 +1377,31 @@ fn log_provider_call(handler: &'static str, event: &UsageEvent) {
     );
 }
 
+/// One entry per guardrail, hook, action and reason, `counts` summed, as for the
+/// enforced hits: a streamed response is checked window by window, and each
+/// window with a hit reports one.
+fn merge_monitor_hits(hits: &mut Vec<GuardrailMonitorHit>) {
+    let mut merged: Vec<GuardrailMonitorHit> = Vec::new();
+    for hit in hits.drain(..) {
+        let same = merged.iter_mut().find(|m| {
+            m.guardrail_name == hit.guardrail_name
+                && m.hook == hit.hook
+                && m.action == hit.action
+                && m.reason == hit.reason
+        });
+        match same {
+            Some(m) => {
+                for (name, n) in hit.counts {
+                    let sum = m.counts.entry(name).or_insert(0);
+                    *sum = sum.saturating_add(n);
+                }
+            }
+            None => merged.push(hit),
+        }
+    }
+    *hits = merged;
+}
+
 /// What the control plane stores of `requested_model`, in characters
 /// (`MaxRequestedModelLen` on its side). Logs and exporters write no more.
 const MODEL_NAME_MAX_CHARS: usize = 256;
@@ -1518,6 +1544,7 @@ impl UsageSink {
         labels: UsageEventLabels<'_>,
     ) {
         event.cache_creation_ttl = event.settled_cache_creation_ttl();
+        merge_monitor_hits(&mut event.guardrail_monitor_hits);
         log_provider_call(handler, &event);
         // Owned because `event` is moved into the channel below while the
         // drop counter still needs the labels.
@@ -1862,6 +1889,25 @@ mod tests {
             )
         });
         assert!(!out.contains("provider call completed"), "{out}");
+    }
+
+    #[test]
+    fn monitor_hits_of_one_kind_are_one_entry() {
+        let hit = |action: &str, n: Option<u32>| GuardrailMonitorHit {
+            guardrail_name: "g".into(),
+            hook: "output".into(),
+            action: action.into(),
+            counts: n.map(|n| ("email".into(), n)).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut hits = vec![
+            hit("would_mask", Some(1)),
+            hit("would_block", None),
+            hit("would_mask", Some(2)),
+            hit("would_block", None),
+        ];
+        merge_monitor_hits(&mut hits);
+        assert_eq!(hits, [hit("would_mask", Some(3)), hit("would_block", None)]);
     }
 
     /// An event that predates `attempt_kind` (or a single-shot endpoint that
