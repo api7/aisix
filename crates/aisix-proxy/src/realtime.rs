@@ -1593,11 +1593,7 @@ async fn run_session(
                     }
                     let mut text =
                         restamp_session_model_in(text, &requested_model, &upstream_model);
-                    text = force_transcription_model(
-                        text,
-                        &upstream_model,
-                        transcription || usage.transcription,
-                    );
+                    text = force_transcription_model(text, &upstream_model, usage.transcription);
                     Message::Text(text)
                 }
                 Some(Ok(Message::Binary(b))) => Message::Binary(b),
@@ -1694,7 +1690,7 @@ async fn run_session(
                         }
                     }
                     let mut text = restamp_session_model_out(text, &requested_model);
-                    if transcription {
+                    if usage.transcription {
                         text = splice_or_keep(text, |bytes| {
                             crate::model_echo::restamp_json_bytes(
                                 bytes,

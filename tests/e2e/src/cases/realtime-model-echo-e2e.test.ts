@@ -83,13 +83,13 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
     socket.on("message", (data) => {
       const text = data.toString();
       frames.push(text);
-      const type = (JSON.parse(text) as { type?: string }).type;
+      const { type, session: sent } = JSON.parse(text) as { type?: string; session?: { type?: string } };
       if (type === "session.update") {
         socket.send(
           JSON.stringify({
             type: "session.updated",
             event_id: "ev_updated",
-            session: sessionObject,
+            session: { ...sessionObject, type: sent?.type },
           }),
         );
         return;
@@ -340,7 +340,8 @@ describe("realtime model echo e2e: session frames name what the caller asked for
       await plain.next(); // session.created
       const baseline = upstream.frames.length;
       plain.send(update({ model: CLIENT_TRANSCRIPTION_MODEL }));
-      await plain.next();
+      const updated = JSON.parse(await plain.next());
+      expect(updated.session.audio.input.transcription.model).toBe(ALIAS);
       expect(JSON.parse(upstream.frames[baseline]!)).toEqual(update({ model: CONFIGURED_MODEL_NAME }));
       plain.close();
     },
