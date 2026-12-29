@@ -1915,17 +1915,20 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     await sse.rest();
   });
 
-  // A converted Messages stream writes the text once the call's block has
-  // ended, which only the upstream's finish tells.
-  test.for(relays.filter((r) => r !== "msg-tr"))("%s: the text after the call goes out before the upstream ends", async (r, ctx) => {
+  test.for(relays)("%s: the text after the call goes out before the upstream ends", async (r, ctx) => {
     if (!env) return ctx.skip();
     const res = await send(env.app, `overcap-${r}`, RELAYS[r]!);
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
-    const early = await sse.until((s) => s.raw.includes(T), 5_000);
+    // A converted Messages stream writes the text once the call's block has
+    // ended, which only the upstream's finish tells.
+    const due = (s: Reader) => (r === "msg-tr" ? deliveredArguments(s.events()) === LONG.join("") : s.raw.includes(T));
+    const early = await sse.until(due, 5_000);
     env.gates[`overcap-${r}`]!.open();
     expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
     await sse.rest();
+    expect(sse.raw).toContain(T);
+    expect(deliveredArguments(sse.events())).toBe([...LONG, '"}'].join(""));
   });
 });
 

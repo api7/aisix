@@ -703,16 +703,22 @@ pub(crate) fn resolve_base_url(provider_key: &ProviderKey) -> Result<String, Pro
                  standalone: directly on the resource). Only the openai \
                  vendor has a built-in default base."
             );
-            let message = format!(
-                "provider_key {:?} has no api_base configured",
-                provider_key.display_name
-            );
-            Err(ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint {
-                diagnostic: message.clone(),
-                message,
-            }))
+            Err(missing_api_base(provider_key))
         }
     }
+}
+
+/// The refusal of a key without the `api_base` its endpoint needs: the
+/// target's own configuration, so a group moves past it.
+pub(crate) fn missing_api_base(provider_key: &ProviderKey) -> ProxyError {
+    let message = format!(
+        "provider_key {:?} has no api_base configured",
+        provider_key.display_name
+    );
+    ProxyError::Bridge(BridgeError::InvalidUpstreamEndpoint {
+        diagnostic: message.clone(),
+        message,
+    })
 }
 
 /// The base URL a request on `surface` (or on the key's default route, for

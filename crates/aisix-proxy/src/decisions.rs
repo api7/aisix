@@ -894,12 +894,7 @@ fn upstream_url(upstream: Upstream, pk: &aisix_core::ProviderKey) -> Result<Stri
     Ok(match upstream {
         Upstream::TypeSafe => typesafe_systemone_url(pk),
         Upstream::Foundry => {
-            let base = configured.ok_or_else(|| {
-                ProxyError::InvalidRequest(format!(
-                    "provider_key {:?} has no api_base configured",
-                    pk.display_name
-                ))
-            })?;
+            let base = configured.ok_or_else(|| crate::dispatch::missing_api_base(pk))?;
             format!("{}/providers/microsoft/v1/systemone", foundry_root(base))
         }
         Upstream::OpenRouter => {
