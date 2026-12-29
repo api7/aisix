@@ -1718,8 +1718,10 @@ pub fn redact_completions_response(chain: &dyn Guardrail, body: &mut Value) -> R
                 Value::Null,
                 &mut counts,
             );
-            if choice.get("text") != text.as_ref() {
-                if let Some(choice) = choice.as_object_mut() {
+            let rewritten = choice.get("text") != text.as_ref();
+            if let Some(choice) = choice.as_object_mut() {
+                redact_raw_output(chain, choice);
+                if rewritten {
                     drop_text_echoes(choice);
                 }
             }
@@ -1778,13 +1780,14 @@ pub fn redact_chat_response(chain: &dyn Guardrail, resp: &mut ChatResponse) -> R
                 *s = owned;
             }
         }
-        if !local.is_empty() {
+        let rewritten = !local.is_empty();
+        redact_provider_fields(chain, fields, &mut local);
+        if rewritten {
             if logprobs.as_ref().is_some_and(|v| !v.is_null()) {
                 *logprobs = Some(Logprobs::null());
             }
             drop_text_echoes(fields);
         }
-        redact_provider_fields(chain, fields, &mut local);
         merge_counts(&mut counts, local);
     }
     redact_provider_fields(chain, &mut resp.provider_fields.response, &mut counts);
@@ -1816,9 +1819,16 @@ fn redact_provider_fields(
             redact_value_strings(chain, Direction::Output, value, counts);
         }
     }
+    redact_raw_output(chain, fields);
+}
+
+/// Drop [`TEXT_ECHOES`] when `raw_output` says something to mask. A walk
+/// that rewrites offers every slot the collecting walk did, so this runs
+/// before anything else drops the field.
+fn redact_raw_output(chain: &dyn Guardrail, fields: &mut serde_json::Map<String, Value>) {
     if let Some(raw) = fields.get("raw_output") {
         let mut found = RedactionCounts::new();
-        redact_value_strings(chain, Direction::Output, &mut raw.clone(), &mut found);
+        redact_value_strings(chain, Direction::OutputEcho, &mut raw.clone(), &mut found);
         if !found.is_empty() {
             drop_text_echoes(fields);
         }
@@ -5455,6 +5465,58 @@ mod tests {
             !counts.keys().any(|k| k.starts_with("__")),
             "the applier's plumbing marker must never leak into telemetry counts",
         );
+    }
+
+    /// A choice that loses its `raw_output` to a mask leaves the texts after
+    /// it on their own masks.
+    #[tokio::test]
+    async fn moderate_body_keeps_its_place_past_a_dropped_raw_output() {
+        let chain = seg_chain(StubSegments::masker());
+        let mut resp = ChatResponse {
+            provider_fields: Default::default(),
+            id: "c".into(),
+            model: "m".into(),
+            message: aisix_gateway::ChatMessage::assistant("one"),
+            finish_reason: aisix_gateway::FinishReason::Stop,
+            usage: Default::default(),
+            logprobs: None,
+            service_tier: None,
+            more_choices: Vec::new(),
+        };
+        let fields = &mut resp.provider_fields;
+        fields.choice.insert("raw_output".into(), json!("one"));
+        fields.response.insert("citations".into(), json!(["two"]));
+        moderate_body(
+            &chain,
+            Direction::Output,
+            None,
+            GuardrailVerdict::Allow,
+            &mut RedactionCounts::new(),
+            &mut Vec::new(),
+            |g| redact_chat_response(g, &mut resp),
+        )
+        .await;
+        assert_eq!(resp.message.content.as_deref(), Some("<M0:ONE>"));
+        assert!(!resp.provider_fields.choice.contains_key("raw_output"));
+        let cited = resp.provider_fields.response["citations"][0].as_str();
+        assert!(cited.unwrap().ends_with(":TWO>"), "{cited:?}");
+
+        let mut body = json!({"choices": [
+            {"text": "one", "raw_output": "one"}, {"text": "two"},
+        ]});
+        moderate_body(
+            &chain,
+            Direction::Output,
+            None,
+            GuardrailVerdict::Allow,
+            &mut RedactionCounts::new(),
+            &mut Vec::new(),
+            |g| redact_completions_response(g, &mut body),
+        )
+        .await;
+        assert_eq!(body["choices"][0], json!({"text": "<M0:ONE>"}));
+        let second = body["choices"][1]["text"].as_str().unwrap();
+        assert!(second.ends_with(":TWO>"), "{second}");
     }
 
     /// A Block from the segment pass leaves the body untouched (no mask

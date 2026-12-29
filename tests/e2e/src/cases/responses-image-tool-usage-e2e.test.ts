@@ -61,6 +61,10 @@ const UPSTREAMS: Record<string, OpenAiUpstreamOptions> = {
   // Answers a chat request over the Responses API; the last event is large
   // enough to be read in part.
   "tool-chat-buffered": { nonStreamBody: answer(SPENT, []) },
+  // The key adds the tool, so only the body sent upstream names the model.
+  "tool-default": { nonStreamBody: answer(SPENT, []) },
+  // The caller's own credential pays.
+  "tool-chat-forwarded-streamed": { streamEvents: events(answer(SPENT)) },
   "tool-chat-plain": { nonStreamBody: { ...answer(UNUSED, []), output: [TEXT] } },
   "tool-chat-streamed": {
     streamEvents: events({ ...answer(SPENT), instructions: "x".repeat(20_000) } as ReturnType<typeof answer>),
@@ -100,9 +104,11 @@ describe("the hosted image tool of a Responses answer", () => {
         ...(name.startsWith("tool-chat")
           ? { apis: { chat_completions: { enabled: false }, responses: {} } }
           : {}),
-        ...(name === "tool-chat-buffered"
+        ...(name === "tool-chat-buffered" || name === "tool-default"
           ? { request: { default_body_fields: { tools: [IMAGE_TOOL] } } }
-          : {}),
+          : name === "tool-chat-forwarded-streamed"
+            ? { request: { forward_client_headers: ["authorization"] } }
+            : {}),
       });
       keys[name] = pk.id;
       await seed.createModel({
@@ -157,7 +163,7 @@ describe("the hosted image tool of a Responses answer", () => {
           : { input: "Draw a red dot." }),
         stream: name.endsWith("streamed"),
         // An ensemble takes no tools of its caller's; its member's key adds one.
-        ...(name === "tool-ensemble" ? {} : { tools: [IMAGE_TOOL] }),
+        ...(name === "tool-ensemble" || name === "tool-default" ? {} : { tools: [IMAGE_TOOL] }),
       }),
     });
     const text = await res.text();
@@ -220,6 +226,19 @@ describe("the hosted image tool of a Responses answer", () => {
     expect(drawn).toHaveLength(1);
     expect(drawn[0].get("provider_key_id")).toBe(keys["tool-chat-buffered"]);
     expect(drawn[0].get("completion_tokens")).toBe("824");
+  });
+
+  test("names the model of a tool the provider key adds", async (ctx) => {
+    if (!app || !sls) return ctx.skip();
+    const { children } = await rows("/v1/responses", "tool-default");
+    expect(children.map((l) => l.get("requested_model"))).toEqual([IMAGE_MODEL]);
+  });
+
+  test("names no provider key when the caller's own credential went upstream", async (ctx) => {
+    if (!app || !sls) return ctx.skip();
+    const { own, children } = await rows("/v1/chat/completions", "tool-chat-forwarded-streamed");
+    expect(children).toHaveLength(1);
+    expect([own, ...children].map((l) => l.get("provider_key_id") ?? "")).toEqual(["", ""]);
   });
 
   test("leaves no row when the tool was not used", async (ctx) => {

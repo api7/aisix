@@ -2325,13 +2325,14 @@ pub(crate) fn record_call_image_tool_usage(
     answer: &serde_json::Value,
     requested: Option<&str>,
     provider_key_id: &str,
+    caller_credential: bool,
     provider_key_tags: &aisix_core::Tags,
 ) {
     let _ = CURRENT.try_with(|a| {
         for usage in crate::hosted_tools::image_tool_usage(answer, requested) {
             a.internal_calls.record(usage.into_call(
                 provider_key_id,
-                a.used_caller_credential(),
+                caller_credential,
                 provider_key_tags.clone(),
             ));
         }

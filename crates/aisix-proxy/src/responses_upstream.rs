@@ -142,8 +142,9 @@ impl ResponsesChatBridge {
         if let Some(r) = pk.request.as_ref() {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
         }
-        let image_tool = ImageToolCall {
+        let mut image_tool = ImageToolCall {
             model: crate::hosted_tools::image_tool_model(&body).map(str::to_owned),
+            caller_credential: false,
             provider_key_id: ctx.provider_key_id.clone(),
             provider_key_tags: pk.tags.clone(),
         };
@@ -169,6 +170,8 @@ impl ResponsesChatBridge {
             .deadline
             .map(|d| d.saturating_sub(token_started.elapsed()));
         let headers = request_headers(ctx, auth, streaming)?;
+        image_tool.caller_credential =
+            aisix_gateway::response_tap::upstream_used_caller_credential();
 
         let client = crate::http_client::client_for(pk.upstream_connection().as_ref());
         let mut request = url.post_on(&client).headers(headers).body(bytes);
@@ -204,6 +207,8 @@ struct ImageToolCall {
     /// The image model the request named.
     model: Option<String>,
     provider_key_id: String,
+    /// The call went out on the caller's own credential.
+    caller_credential: bool,
     provider_key_tags: aisix_core::Tags,
 }
 
@@ -213,6 +218,7 @@ impl ImageToolCall {
             answer,
             self.model.as_deref(),
             &self.provider_key_id,
+            self.caller_credential,
             &self.provider_key_tags,
         );
     }

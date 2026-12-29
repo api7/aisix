@@ -119,6 +119,11 @@ const completionsBody = {
   usage: { prompt_tokens: 5, completion_tokens: 40, total_tokens: 45 },
 };
 
+const completionsRawBody = {
+  ...completionsBody,
+  choices: [{ index: 0, text: CLEAN, finish_reason: "stop", raw_output: TEXT, token_ids: [MASKED_TOKEN] }, completionsBody.choices[0]],
+};
+
 const message = (text: string, tokens: string[]) => ({
   id: "msg_lp",
   type: "message",
@@ -256,6 +261,13 @@ const SURFACES: Record<string, Surface> = {
     masked: (raw) => [at(json(raw), "choices", 0, "logprobs")],
     empty: null,
     kept: (raw) => [at(json(raw), "choices", 1)],
+  },
+  "completions-raw-output": {
+    upstream: { nonStreamBody: completionsRawBody },
+    modelName: "gpt-3.5-turbo-instruct",
+    send: (app, m) => post(app, "/v1/completions", { model: m, prompt: "report", n: 2 }),
+    masked: (raw) => [at(json(raw), "choices", 0, "raw_output"), at(json(raw), "choices", 0, "token_ids")],
+    empty: undefined,
   },
   "responses": {
     upstream: { nonStreamBody: responsesBody },
