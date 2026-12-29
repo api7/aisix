@@ -15,27 +15,62 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // abnormal 1006; an upstream that closes reaches the client with its
 // code and reason, preceded by an `error` event unless the close was
 // normal, and with 1011 where the upstream's code may not be sent on.
+//
+// A session that ends while a response is being produced first cancels it, for
+// the usage that only its `response.done` reports.
 
 const CALLER = "sk-realtime-close-e2e";
+const keyHash = (key: string) => createHash("sha256").update(key).digest("hex");
 
 interface CloseUpstream {
   port: number;
   /** Close codes the upstream received from the gateway. */
   closesSeen: number[];
+  /** What each session received, in order: event types, then `close`. */
+  sessions: string[][];
   close(): Promise<void>;
 }
 
 /** Mock Realtime upstream: greets with `session.created`, then obeys
  * `test.close` / `test.close-empty` / `test.close-raw` / `test.drop` /
- * `test.echo` control events. */
+ * `test.echo` control events. A `response.create` starts a response that says
+ * the joined `say` and ends only when cancelled, or never if `endless`. */
 async function startUpstream(): Promise<CloseUpstream> {
   const closesSeen: number[] = [];
+  const sessions: string[][] = [];
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   wss.on("connection", (socket: WsSocket) => {
     socket.send(JSON.stringify({ type: "session.created", session: {} }));
-    socket.on("close", (code) => closesSeen.push(code));
+    const received: string[] = [];
+    sessions.push(received);
+    socket.on("close", (code) => {
+      closesSeen.push(code);
+      received.push("close");
+    });
+    let endless = false;
     socket.on("message", (data) => {
-      const ev = JSON.parse(data.toString()) as { type: string; code?: number; reason?: string };
+      const ev = JSON.parse(data.toString()) as {
+        type: string;
+        code?: number;
+        reason?: string;
+        say?: string[];
+        endless?: boolean;
+        response_id?: string;
+      };
+      received.push(ev.type);
+      if (ev.type === "response.create") {
+        endless = ev.endless ?? false;
+        socket.send(JSON.stringify({ type: "response.created", response: { id: "resp_1", status: "in_progress" } }));
+        socket.send(JSON.stringify({ type: "response.output_text.delta", response_id: "resp_1", delta: (ev.say ?? ["hello"]).join("") }));
+      }
+      if (ev.type === "response.cancel" && !endless) {
+        setTimeout(() => {
+          const usage = { input_tokens: 9, output_tokens: 4, total_tokens: 13 };
+          socket.send(
+            JSON.stringify({ type: "response.done", response: { id: ev.response_id, status: "cancelled", usage } }),
+          );
+        }, 100);
+      }
       if (ev.type === "test.close") socket.close(ev.code, ev.reason);
       // A Close frame with no status code: reads as 1005, which is reserved.
       if (ev.type === "test.close-empty") socket.close();
@@ -64,6 +99,7 @@ async function startUpstream(): Promise<CloseUpstream> {
   return {
     port: addr.port,
     closesSeen,
+    sessions,
     close: () =>
       new Promise<void>((resolve) => {
         for (const c of wss.clients) c.terminate();
@@ -73,16 +109,16 @@ async function startUpstream(): Promise<CloseUpstream> {
 }
 
 interface Session {
-  events: Array<{ type: string; error?: { type?: string; message?: string } }>;
+  events: Array<{ type: string; error?: { type?: string; code?: string; message?: string } }>;
   closed: Promise<{ code: number; reason: string }>;
   requestId: string;
   ws: WsClient;
 }
 
 /** Open a session and resolve once the upstream's greeting has arrived. */
-async function openSession(app: SpawnedApp): Promise<Session> {
-  const ws = new WsClient(`${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=rt-close-model`, {
-    headers: { authorization: `Bearer ${CALLER}` },
+async function openSession(app: SpawnedApp, key = CALLER, model = "rt-close-model"): Promise<Session> {
+  const ws = new WsClient(`${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=${model}`, {
+    headers: { authorization: `Bearer ${key}` },
   });
   let requestId = "";
   ws.on("upgrade", (res) => {
@@ -107,6 +143,8 @@ describe("/v1/realtime close handshake", () => {
   let app: SpawnedApp | undefined;
   let upstream: CloseUpstream | undefined;
   let otlp: MockOtlp | undefined;
+  let seed: SeedClient;
+  let pkId = "";
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -114,7 +152,7 @@ describe("/v1/realtime close handshake", () => {
     upstream = await startUpstream();
     otlp = await startMockOtlp();
     app = await spawnApp();
-    const seed = new SeedClient(etcd, app.etcdPrefix);
+    seed = new SeedClient(etcd, app.etcdPrefix);
     await seed.createObservabilityExporter({
       name: "rt-close-usage",
       kind: "otlp_http",
@@ -125,14 +163,22 @@ describe("/v1/realtime close handshake", () => {
       api_key: "sk-upstream-realtime",
       api_base: `http://127.0.0.1:${upstream.port}/v1`,
     });
+    pkId = pk.id;
     await seed.createModel({
       display_name: "rt-close-model",
       provider: "openai",
       model_name: "gpt-realtime-mock",
       provider_key_id: pk.id,
     });
+    await seed.createGuardrail({
+      name: "rt-close-guardrail",
+      kind: "keyword",
+      enabled: true,
+      hook_point: "both",
+      patterns: [{ kind: "literal", value: "forbidden-marker" }],
+    });
     await seed.createApiKey({
-      key_hash: createHash("sha256").update(CALLER).digest("hex"),
+      key_hash: keyHash(CALLER),
       allowed_models: ["*"],
     });
     await waitConfigPropagation(async () => {
@@ -222,6 +268,67 @@ describe("/v1/realtime close handshake", () => {
     }
     s.ws.close(1000, "client done");
     expect(await s.closed).toEqual({ code: 1000, reason: "client done" });
+  });
+
+  /** Open a session and start a response in it. */
+  async function responding(create: object = {}, key?: string) {
+    const s = await openSession(app!, key);
+    const received = upstream!.sessions.at(-1)!;
+    s.ws.send(JSON.stringify({ type: "response.create", ...create }));
+    await expect.poll(() => received.length).toBeGreaterThan(0);
+    return { s, received };
+  }
+
+  const delta = (s: Session) =>
+    expect.poll(() => s.events.some((e) => e.type === "response.output_text.delta")).toBe(true);
+
+  // What ends the session, and the status its usage event reports.
+  test.for([
+    ["the client closes", 200, async (s: Session) => s.ws.close(1000)],
+    ["the client disconnects", 200, async (s: Session) => s.ws.terminate()],
+    [
+      "a guardrail blocks the client",
+      400,
+      async (s: Session) => s.ws.send(JSON.stringify({ type: "response.create", say: ["forbidden-marker"] })),
+    ],
+  ] as const)("the usage of an unfinished response is counted when %s", async ([, status, end], ctx) => {
+    if (!ready(ctx)) return;
+    const { s, received } = await responding();
+    await delta(s);
+    await end(s);
+    await s.closed;
+    expect(await usage(s.requestId)).toMatchObject({
+      "http.response.status_code": status,
+      "gen_ai.usage.input_tokens": 9,
+      "gen_ai.usage.output_tokens": 4,
+    });
+    await expect.poll(() => received).toEqual(["response.create", "response.cancel", "close"]);
+  });
+
+  test("the usage of a response a guardrail blocks is counted", async (ctx) => {
+    if (!ready(ctx)) return;
+    const { s, received } = await responding({ say: ["forbidden", "-marker"] });
+    expect(await s.closed).toEqual({ code: 1011, reason: "content policy" });
+    expect(await usage(s.requestId)).toMatchObject({
+      "http.response.status_code": 400,
+      "gen_ai.usage.input_tokens": 9,
+      "gen_ai.usage.output_tokens": 4,
+    });
+    await expect.poll(() => received).toEqual(["response.create", "response.cancel", "close"]);
+  });
+
+  test("a response that never ends does not hold the session's end up", async (ctx) => {
+    if (!ready(ctx)) return;
+    const { s, received } = await responding({ endless: true });
+    await delta(s);
+    s.ws.close(1000);
+    await s.closed;
+    const started = Date.now();
+    const row = await usage(s.requestId);
+    expect(Date.now() - started).toBeLessThan(6_000);
+    expect(row["http.response.status_code"]).toBe(200);
+    expect(row["gen_ai.usage.input_tokens"] ?? 0).toBe(0);
+    await expect.poll(() => received).toEqual(["response.create", "response.cancel", "close"]);
   });
 
   test("a normal upstream close reaches the client as is, with no error event", async (ctx) => {

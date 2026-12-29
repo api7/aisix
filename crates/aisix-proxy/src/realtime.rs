@@ -1463,6 +1463,7 @@ async fn run_session(
     let token_limited = reservation.limits_tokens();
     let mut charged_tokens = 0;
     let mut cancelled = CancelledResponses::default();
+    let mut open = OpenResponses::default();
     let mut captured = crate::usage_attr::content_cap(&state.snapshot.load())
         .filter(|_| {
             use aisix_guardrails::Guardrail;
@@ -1475,7 +1476,9 @@ async fn run_session(
             )
         });
 
-    loop {
+    // `Some` when the upstream's half is still to be closed, with the client's
+    // own close frame where it sent one.
+    let close = loop {
         let next = async {
             tokio::select! {
                 m = client_rx.next() => Dir::FromClient(m),
@@ -1497,7 +1500,7 @@ async fn run_session(
                         elapsed_ms: cap.as_millis() as u64,
                         cause: "no realtime frame within the stream idle budget".into(),
                     }));
-                    break;
+                    break Some(None);
                 }
             },
             None => next.await,
@@ -1526,7 +1529,7 @@ async fn run_session(
                                 .await;
                             close_status = 400;
                             session_error = Some(refusal);
-                            break;
+                            break Some(None);
                         }
                     }
                     if token_limited && starts_response(&text) {
@@ -1538,7 +1541,7 @@ async fn run_session(
                                 .and_then(|v| v.get("event_id")?.as_str().map(str::to_owned));
                             let frame = token_limit_frame(&err, event_id.as_deref());
                             if client_tx.send(Message::Text(frame)).await.is_err() {
-                                break;
+                                break Some(None);
                             }
                             continue;
                         }
@@ -1570,27 +1573,16 @@ async fn run_session(
                             f
                         }
                     });
-                    close_upstream(&mut up_tx, &mut up_rx, frame, |text| {
-                        usage.absorb(text);
-                        opening.observe(Some(text));
-                    })
-                    .await;
-                    break;
+                    break Some(frame);
                 }
                 Some(Ok(_)) => continue, // ping/pong handled by the transports
-                Some(Err(_)) | None => {
-                    close_upstream(&mut up_tx, &mut up_rx, None, |text| {
-                        usage.absorb(text);
-                        opening.observe(Some(text));
-                    })
-                    .await;
-                    break;
-                }
+                Some(Err(_)) | None => break Some(None),
             },
             Dir::FromUpstream(m) => match m {
                 Some(Ok(Message::Text(text))) => {
                     usage.absorb(&text);
                     opening.observe(Some(&text));
+                    let created = open.observe(&text);
                     let uncharged = usage.total_tokens() - charged_tokens;
                     if uncharged > 0 {
                         reservation.add_tokens(aisix_ratelimit::TokenCharge::reported(uncharged));
@@ -1599,15 +1591,16 @@ async fn run_session(
                     if cancelled.withholds(&text) {
                         continue;
                     }
-                    if let Some(id) = created_response_id(&text).filter(|_| token_limited) {
+                    if let Some(id) = created.filter(|_| token_limited) {
                         if let Err(err) =
                             crate::quota::check_session_tokens(&state, &reservation).await
                         {
+                            open.cancelled(&id);
                             // A write failure here also ends the next read.
                             let _ = up_tx.send(Message::Text(cancelled.cancel(id))).await;
                             let frame = token_limit_frame(&err, None);
                             if client_tx.send(Message::Text(frame)).await.is_err() {
-                                break;
+                                break Some(None);
                             }
                             continue;
                         }
@@ -1639,7 +1632,7 @@ async fn run_session(
                                 .await;
                             close_status = 400;
                             session_error = Some(refusal);
-                            break;
+                            break Some(None);
                         }
                     }
                     let mut text = restamp_session_model_out(text, &requested_model);
@@ -1653,14 +1646,14 @@ async fn run_session(
                         });
                     }
                     if client_tx.send(Message::Text(text)).await.is_err() {
-                        break;
+                        break Some(None);
                     }
                     continue;
                 }
                 Some(Ok(Message::Binary(b))) => {
                     opening.observe(None);
                     if client_tx.send(Message::Binary(b)).await.is_err() {
-                        break;
+                        break Some(None);
                     }
                     continue;
                 }
@@ -1690,7 +1683,7 @@ async fn run_session(
                         session_error = Some(error);
                         client_error_frame = frame;
                     }
-                    break;
+                    break None;
                 }
             },
         };
@@ -1705,12 +1698,18 @@ async fn run_session(
                     ),
                 ));
             }
-            break;
+            break None;
         }
-    }
+    };
 
-    // Every other way out of the loop leaves the upstream half open: send
-    // its Close, or flush the reply to the one it sent.
+    if let Some(frame) = close {
+        close_upstream(&mut up_tx, &mut up_rx, frame, &mut open, |text| {
+            usage.absorb(text);
+            opening.observe(Some(text));
+        })
+        .await;
+    }
+    // Flush the reply to the upstream's own Close.
     let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, up_tx.close()).await;
 
     // Whoever hung up first, a session that only ever reported an error failed.
@@ -2022,26 +2021,54 @@ fn session_refusal_error(text: &str) -> Option<BridgeError> {
     Some(error)
 }
 
-/// How long a session that the client closed waits for the upstream to
-/// acknowledge its own close before dropping the connection.
+/// How long the end of a session waits for the upstream: for the usage of the
+/// responses it cuts short, and then for the reply to the Close.
 const UPSTREAM_CLOSE_ACK: Duration = Duration::from_secs(2);
 
 /// Close the upstream socket and wait, briefly, for its acknowledgement,
 /// so the upstream sees a completed handshake rather than a reset. A text frame
 /// that arrives meanwhile (a response finishing) still goes to `on_text`.
+///
+/// An unfinished response reports its usage only on `response.done`, which a
+/// cancellation brings forward, so those are cancelled first and their
+/// `response.done` awaited.
 async fn close_upstream<T, R>(
     up_tx: &mut T,
     up_rx: &mut R,
     frame: Option<CloseFrame<'static>>,
+    open: &mut OpenResponses,
     mut on_text: impl FnMut(&str),
 ) where
     T: futures::Sink<Message> + Unpin,
     R: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    if up_tx.send(Message::Close(frame)).await.is_err() {
+    let deadline = tokio::time::Instant::now() + UPSTREAM_CLOSE_ACK;
+    let cancel = async {
+        while !open.is_empty() {
+            for event in open.cancel_all() {
+                if up_tx.send(Message::Text(event)).await.is_err() {
+                    return;
+                }
+            }
+            match up_rx.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    on_text(&text);
+                    open.observe(&text);
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout_at(deadline, cancel).await;
+    let sent = up_tx.send(Message::Close(frame));
+    if !matches!(
+        tokio::time::timeout(UPSTREAM_CLOSE_ACK, sent).await,
+        Ok(Ok(()))
+    ) {
         return;
     }
-    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
+    let _ = tokio::time::timeout_at(deadline, async {
         while let Some(Ok(m)) = up_rx.next().await {
             match m {
                 Message::Text(text) => on_text(&text),
@@ -2062,6 +2089,18 @@ fn sendable_close_code(code: u16) -> bool {
 /// The longest reason a Close frame carries: 125 payload bytes minus the
 /// two-byte code.
 const CLOSE_REASON_MAX_BYTES: usize = 123;
+
+/// A Close frame, its reason cut to what one carries.
+fn close_frame(code: u16, reason: &str) -> CloseFrame<'static> {
+    let mut cut = reason.len().min(CLOSE_REASON_MAX_BYTES);
+    while !reason.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    CloseFrame {
+        code: code.into(),
+        reason: reason[..cut].to_string().into(),
+    }
+}
 
 /// How the upstream's half of a session ended.
 enum UpstreamEnd<'a> {
@@ -2149,15 +2188,8 @@ where
     } else {
         None
     };
-    let mut cut = reason.len().min(CLOSE_REASON_MAX_BYTES);
-    while !reason.is_char_boundary(cut) {
-        cut -= 1;
-    }
     let _ = client_tx
-        .send(Message::Close(Some(CloseFrame {
-            code: code.into(),
-            reason: reason[..cut].to_string().into(),
-        })))
+        .send(Message::Close(Some(close_frame(code, reason))))
         .await;
     message.map(|message| {
         let error = match end {
@@ -2180,15 +2212,53 @@ fn starts_response(frame: &str) -> bool {
         .is_ok_and(|types| types.lines().any(|t| t == "response.create"))
 }
 
-/// The id of the response an upstream `response.created` event announces.
-fn created_response_id(frame: &str) -> Option<String> {
-    if !frame.contains("\"response.created\"") {
-        return None;
+/// The responses the upstream has started and not reported done, and whether
+/// each was cancelled.
+#[derive(Default)]
+struct OpenResponses(HashMap<String, bool>);
+
+impl OpenResponses {
+    /// Follow one upstream frame; returns the id of a response it starts.
+    fn observe(&mut self, frame: &str) -> Option<String> {
+        if !frame.contains("\"response.created\"") && !frame.contains("\"response.done\"") {
+            return None;
+        }
+        let event = serde_json::from_str::<Value>(frame).ok()?;
+        let id = event.pointer("/response/id")?.as_str()?;
+        match event.get("type")?.as_str()? {
+            "response.created" => {
+                self.0.insert(id.to_owned(), false);
+                Some(id.to_owned())
+            }
+            "response.done" => {
+                self.0.remove(id);
+                None
+            }
+            _ => None,
+        }
     }
-    let event = serde_json::from_str::<Value>(frame).ok()?;
-    (event.get("type")?.as_str()? == "response.created")
-        .then(|| event.pointer("/response/id")?.as_str().map(str::to_owned))
-        .flatten()
+
+    fn cancelled(&mut self, id: &str) {
+        if let Some(cancelled) = self.0.get_mut(id) {
+            *cancelled = true;
+        }
+    }
+
+    /// The events cancelling the responses not cancelled yet.
+    fn cancel_all(&mut self) -> Vec<String> {
+        self.0
+            .iter_mut()
+            .filter(|(_, cancelled)| !**cancelled)
+            .map(|(id, cancelled)| {
+                *cancelled = true;
+                cancel_event(id)
+            })
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// The `error` event for a response refused by a spent token limit: the
@@ -2207,6 +2277,15 @@ fn token_limit_frame(err: &ProxyError, client_event_id: Option<&str>) -> String 
 
 const CANCEL_EVENT_PREFIX: &str = "aisix_cancel_";
 
+fn cancel_event(response_id: &str) -> String {
+    serde_json::json!({
+        "type": "response.cancel",
+        "event_id": format!("{CANCEL_EVENT_PREFIX}{response_id}"),
+        "response_id": response_id,
+    })
+    .to_string()
+}
+
 /// Responses the gateway cancelled at `response.created`, whose events the
 /// client does not see.
 #[derive(Default)]
@@ -2221,12 +2300,7 @@ struct CancelledResponses {
 impl CancelledResponses {
     /// Withhold response `id` from now on; returns the event cancelling it.
     fn cancel(&mut self, id: String) -> String {
-        let event = serde_json::json!({
-            "type": "response.cancel",
-            "event_id": format!("{CANCEL_EVENT_PREFIX}{id}"),
-            "response_id": id,
-        })
-        .to_string();
+        let event = cancel_event(&id);
         self.running.insert(id);
         event
     }
