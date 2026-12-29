@@ -343,7 +343,8 @@ describe("latency-aware (least_latency) routing e2e", () => {
           { status: 500, errorBody: errorBody(500) },
         ],
       },
-      { nonStreamBody: okBody("slow"), responseDelayMs: 300 },
+      // Slower than the first call to a target, which opens the connection.
+      { nonStreamBody: okBody("slow"), responseDelayMs: 1_500 },
     ]);
     // Measure both, then have the fast one fail once: the request fails over.
     expect((await chat("lat-recover")).text).toContain("fast");
