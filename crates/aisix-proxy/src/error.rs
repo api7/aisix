@@ -167,6 +167,19 @@ impl ErrorEnvelope {
     }
 }
 
+/// The longest model name an error message quotes whole, in characters.
+const MAX_QUOTED_NAME_CHARS: usize = 256;
+
+/// A model name the way an error message quotes it: whole when it is short,
+/// else its start. The name is whatever the caller sent, so the length of the
+/// configured names does not bound it.
+fn quoted_name(name: &str) -> String {
+    match name.char_indices().nth(MAX_QUOTED_NAME_CHARS) {
+        Some((end, _)) => format!("{:?}…", &name[..end]),
+        None => format!("{name:?}"),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
     /// No usable gateway credential. Carries the credential header that
@@ -250,7 +263,7 @@ pub enum ProxyError {
         failure: aisix_mcp::UserOAuthFailure,
         server: String,
     },
-    #[error("model {0:?} not found")]
+    #[error("model {} not found", quoted_name(.0))]
     ModelNotFound(String),
     /// A `/v1/videos/{video_id}` id that this gateway could not have
     /// minted — undecodable, or referencing a Model entry that no longer
@@ -301,7 +314,7 @@ pub enum ProxyError {
          configured for this gateway"
     )]
     IdSigningKeyUnavailable,
-    #[error("API key is not allowed to use model {0:?}")]
+    #[error("API key is not allowed to use model {}", quoted_name(.0))]
     ModelForbidden(String),
     /// The resolved client IP is outside the model's `allowed_cidrs`
     /// allowlist (#557). Caller-visible message is intentionally generic and
@@ -1613,6 +1626,31 @@ mod tests {
             retry_after_secs: None,
         };
         assert_eq!(no_hint.retry_after_secs(), None);
+    }
+
+    /// A model name is quoted whole when it is short and by its start when it
+    /// is not, on both errors that name the model the caller asked for.
+    #[test]
+    fn model_names_are_quoted_up_to_a_limit() {
+        assert_eq!(
+            ProxyError::ModelNotFound("gpt-4o".into()).to_string(),
+            "model \"gpt-4o\" not found"
+        );
+        assert_eq!(
+            ProxyError::ModelForbidden("gpt-4o".into()).to_string(),
+            "API key is not allowed to use model \"gpt-4o\""
+        );
+
+        let long = "é".repeat(MAX_QUOTED_NAME_CHARS * 10);
+        let start = "é".repeat(MAX_QUOTED_NAME_CHARS);
+        for err in [
+            ProxyError::ModelNotFound(long.clone()),
+            ProxyError::ModelForbidden(long.clone()),
+        ] {
+            let message = err.envelope().error.message;
+            assert!(message.contains(&format!("\"{start}\"…")), "{message}");
+            assert!(!message.contains(&long));
+        }
     }
 
     #[test]
