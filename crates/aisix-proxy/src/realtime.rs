@@ -1414,7 +1414,7 @@ async fn run_session(
                     if !chain.is_empty() {
                         if let Some(resp) = guardrail_block_event(
                             &chain,
-                            &model_entry.value.display_name,
+                            &requested_model,
                             &realtime_frame_text(&text),
                             true,
                         )
@@ -1526,7 +1526,7 @@ async fn run_session(
                     if !chain.is_empty() {
                         if let Some(resp) = guardrail_block_event(
                             &chain,
-                            &model_entry.value.display_name,
+                            &requested_model,
                             &realtime_frame_text(&text),
                             false,
                         )

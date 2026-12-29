@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { WebSocket as WsClient, WebSocketServer } from "ws";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -35,7 +36,11 @@ const CT_ALLOWED = "csm-ct-open";
 const ROUTER_BLOCKED = "csm-router-restricted";
 const ROUTER_ALLOWED = "csm-router-open";
 
-const RESTRICTED = [BLOCKED, CT_BLOCKED, ROUTER_BLOCKED];
+// Two names one wildcard row serves.
+const WILD_BLOCKED = "csm-wild/restricted";
+const WILD_ALLOWED = "csm-wild/open";
+
+const RESTRICTED = [BLOCKED, CT_BLOCKED, ROUTER_BLOCKED, WILD_BLOCKED];
 
 const SCRIPT = `
 export async function checkInput(ctx) {
@@ -49,6 +54,7 @@ export async function checkInput(ctx) {
 describe("custom guardrail script: ctx.model on the segment pass", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let realtime: WebSocketServer | undefined;
   let etcdReachable = false;
 
   beforeAll(async () => {
@@ -115,6 +121,24 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
       await seed.attachGuardrailToModel(gr.id, model.id);
     }
 
+    realtime = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    realtime.on("connection", (socket) =>
+      socket.on("message", () => socket.send(JSON.stringify({ type: "session.updated" }))),
+    );
+    await new Promise<void>((resolve) => realtime!.on("listening", resolve));
+    const realtimePk = await seed.createProviderKey({
+      display_name: "csm-realtime-pk",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${(realtime.address() as { port: number }).port}/v1`,
+    });
+    const wild = await seed.createModel({
+      display_name: "csm-wild/*",
+      provider: "openai",
+      model_name: "*",
+      provider_key_id: realtimePk.id,
+    });
+    await seed.attachGuardrailToModel(gr.id, wild.id);
+
     // Seeded last: this key authenticating implies everything above it is
     // in the gateway's snapshot.
     await seed.createApiKey({
@@ -126,6 +150,7 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
         CT_ALLOWED,
         ROUTER_BLOCKED,
         ROUTER_ALLOWED,
+        "csm-wild/*",
       ],
     });
   });
@@ -133,6 +158,7 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    await new Promise<void>((resolve) => (realtime ? realtime.close(() => resolve()) : resolve()));
   });
 
   const post = (path: string, body: unknown): Promise<Response> =>
@@ -203,6 +229,25 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
       ).not.toBe(422);
     });
   }
+
+  test("realtime: a script branching on ctx.model sees the name the session asked for", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    await waitForPolicy();
+    const firstReply = async (model: string) => {
+      const ws = new WsClient(`${app!.proxyUrl.replace("http", "ws")}/v1/realtime?model=${encodeURIComponent(model)}`, {
+        headers: { authorization: `Bearer ${CALLER}` },
+      });
+      const reply = await new Promise<string>((resolve, reject) => {
+        ws.on("open", () => ws.send(JSON.stringify({ type: "session.update", session: {} })));
+        ws.on("message", (d) => resolve(d.toString()));
+        ws.on("error", reject);
+      });
+      ws.terminate();
+      return JSON.parse(reply);
+    };
+    expect(await firstReply(WILD_ALLOWED)).toEqual({ type: "session.updated" });
+    expect(await firstReply(WILD_BLOCKED)).toMatchObject({ type: "error", error: { code: "content_filtered" } });
+  });
 
   test("count_tokens: a script branching on ctx.model blocks only the addressed model", async (ctx) => {
     if (!etcdReachable || !app || !upstream) {
