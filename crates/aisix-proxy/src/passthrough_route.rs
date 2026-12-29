@@ -1419,7 +1419,16 @@ async fn dispatch(
         // The error itself is the provider's failure, not an answer: only what
         // stands beside it is scanned.
         let beside_error = || {
-            decoded_json_string_values_except_root_keys(&resp_body, &["error"], &mut None)
+            let mut error = vec!["error"];
+            raw_object_members(&resp_body, |key, value| {
+                // Some providers describe the error beside it.
+                error.extend(
+                    ["message", "code", "type", "status", "request_id"]
+                        .into_iter()
+                        .filter(|name| *name == key && !value.get().starts_with(['{', '['])),
+                );
+            })?;
+            decoded_json_string_values_except_root_keys(&resp_body, &error, &mut None)
                 .filter(|text| !text.is_empty())
         };
         let text = match media_text {
@@ -4467,6 +4476,9 @@ struct StreamRecord {
     ended: bool,
     /// Which of the answers asked for have finished.
     finish: crate::answer_finish::AnswerFinish,
+    /// A choice went on after its finish reason, as it does where a server
+    /// puts one on every chunk: only the stream's own end counts then.
+    went_on: bool,
 }
 
 impl StreamRecord {
@@ -4484,6 +4496,7 @@ impl StreamRecord {
                 model,
                 Self::answers_asked_for(metering, request),
             ),
+            went_on: false,
         })
     }
 
@@ -4554,11 +4567,14 @@ impl StreamRecord {
             .flatten()
         {
             let index = choice.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+            let index = u32::try_from(index).unwrap_or(u32::MAX);
             let reason = choice.get("finish_reason").and_then(|r| r.as_str());
-            self.finish.finished_with(
-                u32::try_from(index).unwrap_or(u32::MAX),
-                reason.unwrap_or_default(),
-            );
+            self.went_on |= self.finish.has_finished(index)
+                && [choice.pointer("/delta/content"), choice.get("text")]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.as_str().is_some_and(|text| !text.is_empty()));
+            self.finish.finished_with(index, reason.unwrap_or_default());
         }
         if let Some(reason) = event.pointer("/delta/stop_reason").and_then(|r| r.as_str()) {
             self.finish.finished_with(0, reason);
@@ -4573,7 +4589,7 @@ impl StreamRecord {
     /// Whether the whole answer arrived, so that a failure of the upstream
     /// after it is none of the request's.
     fn complete(&self) -> bool {
-        self.ended || self.finish.is_complete()
+        self.ended || (self.finish.is_complete() && !self.went_on)
     }
 
     /// Whether missing counts may be estimated: never for a stream that is
@@ -6563,6 +6579,13 @@ fn append_stream_guardrail_text(
     closed_prefixes: &mut Vec<String>,
     text: &StreamGuardrailText,
 ) {
+    // A carrier that goes on after its end has not ended.
+    closed_prefixes.retain(|prefix| {
+        !text
+            .continuations
+            .iter()
+            .any(|c| !c.text.is_empty() && c.key.starts_with(prefix))
+    });
     for prefix in &text.closed_prefixes {
         // Do not retain a terminal with no outstanding carrier: otherwise a
         // stream of empty item.done events could grow the close set without
@@ -9100,6 +9123,44 @@ mod tests {
             r#""delta":{"role":"assistant","content":""},"finish_reason":"length""#,
         ] {
             assert_eq!(closed(choice), ["chat:0:"], "{choice}");
+        }
+    }
+
+    /// A finish reason on every chunk says nothing about the answer's end.
+    #[test]
+    fn an_answer_that_goes_on_after_its_finish_reason_is_not_complete() {
+        let mut record = StreamRecord::new(Metering::Chat, "m", &Bytes::from("{}")).unwrap();
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": "stop"}]
+        });
+        record.observe(&chunk);
+        assert!(record.complete());
+        record.observe(&chunk);
+        assert!(!record.complete());
+    }
+
+    /// A choice that goes on after an empty chunk with a finish reason keeps
+    /// the text a word may be split across.
+    #[test]
+    fn a_choice_that_goes_on_is_open_again() {
+        let mut state = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (content, closed) in [("FORB", 0), ("", 1), ("IDDEN", 0)] {
+            let frame = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":\"stop\"}}]}}\n\n"
+            );
+            let text = stream_guardrail_text(
+                PassthroughProtocol::OpenaiChat,
+                frame.as_bytes(),
+                String::new(),
+            );
+            append_stream_guardrail_text(
+                &mut state.0,
+                &mut state.1,
+                &mut state.2,
+                &mut state.3,
+                &text,
+            );
+            assert_eq!(state.3.len(), closed, "{content}");
         }
     }
 

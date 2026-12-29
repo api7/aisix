@@ -291,7 +291,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
       [
         ROUTE_GUARDED,
         ROUTE_GUARDED_PREFIX,
-        { nonStreamBody: { error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } } },
+        { nonStreamBody: { message: BLOCKED_PHRASE, error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } } },
       ],
       [
         ROUTE_GUARDED_MIXED,
@@ -650,7 +650,10 @@ describe("an upstream 200 that reports a failure in its body", () => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const res = await post(`${ROUTE_GUARDED_PREFIX}/v1/chat/completions`, chat("qwen/qwen-2.5-7b-instruct", false));
     expect(res.status).toBe(200);
-    expect(JSON.parse(res.text)).toEqual({ error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } });
+    expect(JSON.parse(res.text)).toEqual({
+      message: BLOCKED_PHRASE,
+      error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE },
+    });
     const row = await usageRow(res.requestId);
     expectInBandFailure(row, "502", PROVIDER_MESSAGE);
     expect(row.get("guardrail_blocked") ?? "false").toBe("false");

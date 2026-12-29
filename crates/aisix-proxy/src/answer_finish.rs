@@ -58,6 +58,10 @@ impl AnswerFinish {
             !matches!(reason, "" | "null") && !reason.eq_ignore_ascii_case("error");
     }
 
+    pub(crate) fn has_finished(&self, choice: u32) -> bool {
+        self.choices.get(&choice) == Some(&true)
+    }
+
     fn observe(&mut self, chunk: &ChatChunk) {
         match &chunk.finish_reason {
             Some(FinishReason::Other(reason)) => self.finished_with(chunk.choice_index, reason),
