@@ -8,7 +8,7 @@
 //! it here adds drift risk without adding signal.
 //!
 //! Resource shapes (`Model`, `ApiKey`, `ProviderKey`, `Guardrail`,
-//! `CachePolicy`, `ObservabilityExporter`, `RateLimit`, `Routing`) are
+//! `CachePolicy`, `ObservabilityExporter`) are
 //! NOT inlined in the constant below — they live in
 //! `<workspace-root>/schemas/resources/<name>.schema.json`, generated
 //! from the `schemars::JsonSchema` derives on the
@@ -24,6 +24,7 @@
 
 use std::sync::OnceLock;
 
+use aisix_core::version::BUILD_VERSION;
 use axum::http::header;
 use axum::response::{Html, IntoResponse, Response};
 use serde_json::{json, Map, Value};
@@ -1426,7 +1427,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           },
           "kind": {
             "$ref": "#/components/schemas/ModelKind",
-            "description": "Whether the entry describes a direct upstream model or a routing model."
+            "description": "Whether the entry describes a direct upstream model or a virtual model that dispatches to others."
           },
           "status": {
             "$ref": "#/components/schemas/RuntimeStatus",
@@ -1459,9 +1460,11 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "type": "string",
         "enum": [
           "direct",
-          "routing"
+          "routing",
+          "ensemble",
+          "semantic"
         ],
-        "description": "Model resource kind. `direct` models dispatch to one upstream target. `routing` models select from configured routing targets.",
+        "description": "Model resource kind. `direct` models dispatch to one upstream target. `routing` models select from configured routing targets. `ensemble` models combine the answers of several models. `semantic` models pick a target by the meaning of the request.",
         "example": "direct"
       },
       "RuntimeStatus": {
@@ -1472,7 +1475,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
           "cooldown",
           "not_applicable"
         ],
-        "description": "`healthy` indicates that the model can receive traffic. `unhealthy` indicates that recent background checks failed and routing should avoid the model. `cooldown` indicates that recent request-path failures temporarily exclude the model until `cooldown_until`. `not_applicable` is used for routing models because runtime checks apply to their direct targets.",
+        "description": "`healthy` indicates that the model can receive traffic. `unhealthy` indicates that recent background checks failed and routing should avoid the model. `cooldown` indicates that recent request-path failures temporarily exclude the model until `cooldown_until`. `not_applicable` is used for `routing`, `ensemble`, and `semantic` models because runtime checks apply to their direct targets.",
         "example": "healthy"
       },
       "SystemTime": {
@@ -1924,7 +1927,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
               "degraded",
               "unhealthy"
             ],
-            "description": "Aggregate health summary derived from per-model health and config freshness. `ok` = all models healthy and config fresh; `degraded` = at least one model degraded or the config watch is stale/not yet applied; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail.",
+            "description": "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, or no configuration applied yet; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail.",
             "example": "ok"
           },
           "models": {
@@ -2057,14 +2060,21 @@ const RESOURCE_SCHEMAS: &[(&str, &str)] = &[
         "ObservabilityExporter",
         include_str!("../../../schemas/resources/observability_exporter.schema.json"),
     ),
-    (
-        "RateLimit",
-        include_str!("../../../schemas/resources/rate_limit.schema.json"),
-    ),
-    (
-        "Routing",
-        include_str!("../../../schemas/resources/routing.schema.json"),
-    ),
+];
+
+/// `PublicApiKey` fields documented exactly as on `ApiKey`; the others are
+/// spelled out in [`OPENAPI_JSON_BASE`].
+const API_KEY_FIELDS_SHOWN_AS_STORED: &[&str] = &[
+    "allowed_routes",
+    "display_name",
+    "jwt_provider",
+    "jwt_subject",
+    "mcp_rate_limits",
+    "mcp_rate_limits_by_id",
+    "tags",
+    "team_id",
+    "user_id",
+    "user_name",
 ];
 
 /// Build the merged OpenAPI document on first call and cache for the
@@ -2086,10 +2096,9 @@ pub(crate) fn merged_openapi() -> &'static str {
                 .unwrap_or_else(|e| panic!("schema {name} must parse: {e}"));
 
             // Hoist `definitions/*` to top-level `components.schemas/*`.
-            // The first definition wins — `Routing` appears both as a
-            // standalone resource and nested in `Model`; they are
-            // produced from the same Rust type so the content is
-            // identical, but we still guard against double-write.
+            // The first definition wins, which for `RateLimit` and
+            // `Routing` is the one `Model` carries: it refuses the `null`
+            // a stored model with such a value is refused for.
             if let Some(obj) = schema.as_object_mut() {
                 if let Some(Value::Object(defs)) = obj.remove("definitions") {
                     for (def_name, def_value) in defs {
@@ -2110,6 +2119,14 @@ pub(crate) fn merged_openapi() -> &'static str {
 
             doc["components"]["schemas"][*name] = schema;
         }
+
+        for name in API_KEY_FIELDS_SHOWN_AS_STORED {
+            let field = doc["components"]["schemas"]["ApiKey"]["properties"][name].clone();
+            assert!(!field.is_null(), "ApiKey has no field {name}");
+            doc["components"]["schemas"]["PublicApiKey"]["properties"][name] = field;
+        }
+
+        doc["info"]["version"] = BUILD_VERSION.as_str().into();
 
         // Rewrite `$ref: #/definitions/X` → `$ref: #/components/schemas/X`
         // everywhere in the merged doc (covers both the top-level
@@ -2722,6 +2739,28 @@ mod tests {
         }
     }
 
+    /// The document describes the running build, and every model kind the
+    /// status endpoint answers with.
+    #[test]
+    fn openapi_names_the_build_and_every_model_kind() {
+        use crate::models_status_handler::ModelKind;
+
+        let doc: serde_json::Value = serde_json::from_str(super::merged_openapi()).unwrap();
+        assert_eq!(
+            doc["info"]["version"],
+            aisix_core::version::BUILD_VERSION.as_str()
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["ModelKind"]["enum"],
+            serde_json::json!([
+                ModelKind::Direct,
+                ModelKind::Routing,
+                ModelKind::Ensemble,
+                ModelKind::Semantic
+            ])
+        );
+    }
+
     #[tokio::test]
     async fn openapi_documents_exact_admin_path_set() {
         use std::collections::BTreeSet;
@@ -3059,7 +3098,7 @@ mod tests {
 
         assert_eq!(
             schemas["HealthResponse"]["properties"]["status"]["description"],
-            "Aggregate health summary derived from per-model health and config freshness. `ok` = all models healthy and config fresh; `degraded` = at least one model degraded or the config watch is stale/not yet applied; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail."
+            "Aggregate health summary derived from per-model health. `ok` = all models healthy; `degraded` = at least one model degraded, or no configuration applied yet; `unhealthy` = at least one model is down. Use `models[].health` and `config` for the per-dimension detail."
         );
         assert_eq!(
             variant_by_kind(&schemas["ObservabilityExporter"], "otlp_http")["properties"]

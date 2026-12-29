@@ -7,8 +7,7 @@ use axum::Json;
 use serde::Serialize;
 use std::time::Duration;
 
-use aisix_core::resource::ResourceEntry;
-use aisix_core::Model;
+use aisix_core::AisixSnapshot;
 use aisix_proxy::{ModelRuntimeStatusTracker, RuntimeStatus, RuntimeStatusSnapshot};
 
 use crate::auth::AdminAuth;
@@ -37,21 +36,23 @@ pub async fn get_models_status(
     _auth: AdminAuth,
     State(state): State<AdminState>,
 ) -> Result<Json<Vec<ModelStatusView>>, AdminError> {
-    let all_models = state.store.list_models().await?;
     Ok(Json(render_models_status(
-        all_models,
+        &state.snapshot.load(),
         state.runtime_status_tracker.as_deref(),
     )))
 }
 
-/// Render the per-model runtime status view from a resource listing plus
-/// the proxy's runtime tracker. The single render behind both serving
-/// endpoints — admin listener and metrics/status listener — so the two
-/// responses cannot drift while both exist.
+/// Render the per-model runtime status view of the applied configuration:
+/// the models requests are served with, not what the source holds. The
+/// single render behind both serving endpoints — admin listener and
+/// metrics/status listener — so the two responses cannot drift while both
+/// exist.
 pub(crate) fn render_models_status(
-    all_models: Vec<ResourceEntry<Model>>,
+    snapshot: &AisixSnapshot,
     tracker: Option<&ModelRuntimeStatusTracker>,
 ) -> Vec<ModelStatusView> {
+    let mut all_models = snapshot.models.entries();
+    all_models.sort_by(|a, b| a.id.cmp(&b.id));
     all_models
         .into_iter()
         .map(|entry| {
@@ -69,8 +70,8 @@ pub(crate) fn render_models_status(
             };
             if let Some(kind) = virtual_kind {
                 ModelStatusView {
-                    id: entry.id,
-                    display_name: entry.value.display_name,
+                    id: entry.id.clone(),
+                    display_name: entry.value.display_name.clone(),
                     kind,
                     details: RuntimeStatusSnapshot {
                         status: RuntimeStatus::NotApplicable,
@@ -89,8 +90,8 @@ pub(crate) fn render_models_status(
                     })
                     .unwrap_or_default();
                 ModelStatusView {
-                    id: entry.id,
-                    display_name: entry.value.display_name,
+                    id: entry.id.clone(),
+                    display_name: entry.value.display_name.clone(),
                     kind: ModelKind::Direct,
                     details,
                 }

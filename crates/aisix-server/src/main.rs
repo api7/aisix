@@ -1437,16 +1437,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         _ => None,
     };
     // Per-model runtime health as an operational read on the metrics/status
-    // listener (`GET /status/models`). Standalone mode shares the admin
-    // surface's store handle, so the status-listener view and
-    // `GET /admin/v1/models/status` read the very same source; managed mode
-    // has no admin store and serves the applied snapshot through the same
-    // read-only view file mode uses.
+    // listener (`GET /status/models`).
     let status_models_state = aisix_admin::ModelsStatusState {
-        store: match &admin_store {
-            Some(store) => Arc::clone(store),
-            None => Arc::new(FileManagedStore::new(snapshot_handle.clone())),
-        },
+        snapshot: snapshot_handle.clone(),
         runtime_status_tracker: Some(runtime_status_tracker.clone()),
     };
     let admin_serve_handle = if let Some(admin_store) = admin_store.filter(|_| cfg.admin.enabled) {

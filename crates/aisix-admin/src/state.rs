@@ -52,7 +52,12 @@ impl AdminState {
     ) -> Self {
         Self {
             snapshot,
-            admin_keys: Arc::from(cfg.admin_keys.clone()),
+            // A presented key is trimmed before it is compared.
+            admin_keys: cfg
+                .admin_keys
+                .iter()
+                .map(|key| key.trim().to_owned())
+                .collect(),
             store,
             health_tracker: None,
             runtime_status_tracker: None,

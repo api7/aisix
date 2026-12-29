@@ -409,7 +409,7 @@ pub struct AliyunTextModerationConfig {
     #[schemars(length(min = 1))]
     pub region: String,
     /// Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Aliyun AccessKey ID.
@@ -529,7 +529,7 @@ pub struct AliyunAiGuardrailConfig {
     #[schemars(length(min = 1))]
     pub region: String,
     /// Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Aliyun AccessKey ID.
@@ -765,7 +765,7 @@ pub struct LakeraConfig {
     pub api_key: String,
     /// Endpoint override, e.g. a regional or self-hosted Lakera deployment.
     /// The gateway appends `/v2/guard`. Defaults to `https://api.lakera.ai`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Lakera project whose policy applies (`project-...`). Omitted → the
@@ -821,7 +821,7 @@ pub struct OpenaiModerationConfig {
     pub api_key: String,
     /// Endpoint override, such as an Azure OpenAI deployment. AISIX appends
     /// `/moderations`. Defaults to `https://api.openai.com/v1`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Moderation model sent to the provider. The default is
@@ -978,7 +978,7 @@ pub struct SemanticConfig {
     /// stopped screening. Empty resolves to nothing, so the row degrades
     /// per `fail_open` — fail-closed by default — rather than
     /// disappearing.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(length(min = 1))]
     pub embedding_model: String,
     /// Resource id of the `embedding`-kind Model used to embed both the
