@@ -29,6 +29,8 @@ pub(super) struct ClientState {
     // starts to apply, does not leave the sender on the legacy wire.
     legacy_until: Option<Instant>,
     pub(super) failed: bool,
+    /// The last batch of requests ended without any response.
+    pub(super) unanswered: bool,
 }
 
 #[derive(Serialize)]
@@ -144,6 +146,7 @@ async fn decide(
                 Ok(wait) => wait,
                 Err(reason) => {
                     state.failed = true;
+                    state.unanswered = matches!(failure, SendFailure::NoResponse { .. });
                     let undecided: Vec<_> = events
                         .iter()
                         .copied()
@@ -185,6 +188,8 @@ async fn post(
     url: &str,
     request: &AdmissionRequest<'_>,
 ) -> Result<Option<AdmissionAnswer>, SendFailure> {
+    #[cfg(test)]
+    let _on_the_wire = super::tests::OnTheWire::enter();
     let response = client
         .post(url)
         .json(request)

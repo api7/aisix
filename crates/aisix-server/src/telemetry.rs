@@ -329,11 +329,21 @@ async fn run(
             // `Retry::Disabled`: every batch here gets one attempt. Waiting
             // out a backoff would hold the whole shutdown open for a
             // control plane that is already failing.
+            // A control plane that accepts the connection and never answers
+            // costs each batch the whole request timeout, so two of those in
+            // a row end it.
+            let mut unanswered = 0;
             loop {
                 fill_ready_batch(&mut buffer, &mut rx);
                 if buffer.is_empty() {
                     break;
                 }
+                if unanswered == 2 {
+                    abandon_queue(&metrics, &mut buffer, &mut rx);
+                    break;
+                }
+                state.unanswered = false;
+                state.admission.unanswered = false;
                 flush(
                     &client,
                     &cfg,
@@ -344,6 +354,11 @@ async fn run(
                     cancel,
                 )
                 .await;
+                if state.unanswered || state.admission.unanswered {
+                    unanswered += 1;
+                } else {
+                    unanswered = 0;
+                }
             }
             tracing::info!("telemetry sender shutting down");
             return;
@@ -366,6 +381,8 @@ struct SenderState {
     /// proves otherwise, this sender behaves exactly as it did before
     /// re-sending existed.
     dedup_seen: bool,
+    /// The last batch ended without any response.
+    unanswered: bool,
     admission: admission::ClientState,
 }
 
@@ -416,6 +433,31 @@ fn fill_ready_batch(
             Err(_) => break,
         }
     }
+}
+
+/// Drop and count what is still queued when the shutdown drain gives up.
+fn abandon_queue(
+    metrics: &Metrics,
+    buffer: &mut Vec<UsageEvent>,
+    rx: &mut tokio::sync::mpsc::Receiver<UsageEvent>,
+) {
+    let mut count = 0usize;
+    for event in buffer
+        .drain(..)
+        .chain(std::iter::from_fn(|| rx.try_recv().ok()))
+    {
+        if !drop_if_suppressed(metrics, &event) {
+            note_event_drop(metrics, DROP_SEND_FAILED, &event);
+            count += 1;
+        }
+    }
+    tracing::warn!(
+        count,
+        attempts = 0,
+        reason = DROP_SEND_FAILED,
+        error = "the control plane is not answering; not attempted before exiting",
+        "telemetry batch failed (events dropped)",
+    );
 }
 
 /// POST one batch and clear the buffer, re-sending it while that is safe.
@@ -789,6 +831,7 @@ async fn deliver(
         let wait = match schedule.next_delay(&failure, may_resend) {
             Ok(wait) => wait,
             Err(reason) => {
+                state.unanswered = matches!(failure, SendFailure::NoResponse { .. });
                 drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
                 return reached;
             }
@@ -1030,6 +1073,8 @@ async fn send(
     batch_id: Uuid,
     body: &[u8],
 ) -> Attempt {
+    #[cfg(test)]
+    let _on_the_wire = tests::OnTheWire::enter();
     let resp = client
         .post(&cfg.url)
         // Same as /dp/heartbeat — no Authorization header; cp-api
@@ -1120,6 +1165,7 @@ mod tests {
     use super::*;
     use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256};
     use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1529,6 +1575,7 @@ mod tests {
         let server = MockServer::builder().start().await;
         let posts: RecordedPosts = Arc::new(std::sync::Mutex::new(Vec::new()));
         let recorded = Arc::clone(&posts);
+        let stalled = STALLED.with(Arc::clone);
         Mock::given(method("POST"))
             .and(path("/dp/telemetry"))
             .respond_with(move |request: &wiremock::Request| {
@@ -1557,6 +1604,7 @@ mod tests {
                     None => response,
                 };
                 if answer.stalled {
+                    stalled.store(true, Ordering::Release);
                     response.set_delay(BEYOND_THE_REQUEST_TIMEOUT)
                 } else {
                     response
@@ -1754,7 +1802,6 @@ mod tests {
         server: &MockServer,
         answers: Vec<serde_json::Value>,
     ) -> Arc<std::sync::atomic::AtomicUsize> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let recorded_calls = Arc::clone(&calls);
         Mock::given(method("POST"))
@@ -2014,8 +2061,6 @@ mod tests {
 
     #[tokio::test]
     async fn decided_requests_deliver_while_pending_admission_fails() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let (server, posts) = scripted_server(vec![dedups(200), dedups(200), no_dedup(503)]).await;
         let admission_available = Arc::new(AtomicBool::new(false));
         let available = Arc::clone(&admission_available);
@@ -2082,8 +2127,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "admission retries did not finish"
             );
-            tokio::time::advance(STEP_WHILE_SERVING).await;
-            tokio::task::yield_now().await;
+            step_virtual_time(STEP_WHILE_SERVING).await;
         }
         drop(mixed);
         tokio::time::resume();
@@ -2184,11 +2228,33 @@ mod tests {
             .sum()
     }
 
-    /// Virtual-time step for a phase whose control plane is UP: real HTTP is
-    /// on the wire, and the client's own 10s timeout is measured on the same
-    /// paused clock this advances. Small enough that an exchange in flight
-    /// gets ~1000 polls before that timeout could fire, large enough that a
-    /// one-second backoff is crossed in a hundred.
+    thread_local! {
+        static ON_THE_WIRE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Raised by [`scripted_server`] when it received a request it will
+        /// not answer in time.
+        static STALLED: Arc<AtomicBool> = Arc::default();
+    }
+
+    /// Held by the sender while a request of its is waiting for its answer.
+    pub(super) struct OnTheWire;
+
+    impl OnTheWire {
+        pub(super) fn enter() -> Self {
+            ON_THE_WIRE.set(ON_THE_WIRE.get() + 1);
+            STALLED.with(|stalled| stalled.store(false, Ordering::Release));
+            Self
+        }
+    }
+
+    impl Drop for OnTheWire {
+        fn drop(&mut self) {
+            ON_THE_WIRE.set(ON_THE_WIRE.get() - 1);
+        }
+    }
+
+    /// Virtual-time step for a phase whose control plane is UP. Large enough
+    /// that a one-second backoff is crossed in a hundred, and time stands
+    /// still while a request is on the wire (see [`step_virtual_time`]).
     const STEP_WHILE_SERVING: Duration = Duration::from_millis(10);
 
     /// Virtual-time step for a phase whose control plane never answers in
@@ -2199,12 +2265,28 @@ mod tests {
     ///
     /// It does NOT give an attempt time to be DELIVERED. Ten steps cross
     /// the 10s timeout, so the request gets ten polls to reach a real
-    /// socket and a real wiremock thread, against a thousand at
-    /// [`STEP_WHILE_SERVING`] — and those ten pass in microseconds of
-    /// wall clock. A phase that needs the server to have RECEIVED an
+    /// socket and a real wiremock thread — microseconds of wall clock. A
+    /// phase that needs the server to have RECEIVED an
     /// attempt (anything that then reads `posts`) must reach that point
     /// on the small step and only then switch to this one.
     const STEP_WHILE_UNREACHABLE: Duration = Duration::from_secs(1);
+
+    /// Move virtual time forward by `step`.
+    ///
+    /// The client's own 10s timeout runs on this clock while its request
+    /// crosses a real socket to wiremock's threads in real time. On the
+    /// small step the clock therefore stops until the server has answered,
+    /// or has the request and is not going to: a request has no number of
+    /// polls to make it in.
+    async fn step_virtual_time(step: Duration) {
+        if step == STEP_WHILE_UNREACHABLE
+            || ON_THE_WIRE.get() == 0
+            || STALLED.with(|stalled| stalled.load(Ordering::Acquire))
+        {
+            tokio::time::advance(step).await;
+        }
+        tokio::task::yield_now().await;
+    }
 
     /// Poll the worker while virtual time moves forward in `step`s, until
     /// `done` holds.
@@ -2212,32 +2294,8 @@ mod tests {
     /// Time is paused, so a backoff only elapses when this advances it —
     /// which is what keeps a 30-minute retry budget a sub-second test. The
     /// step is the caller's because it is a trade: it has to cross a backoff
-    /// in a reasonable number of iterations without racing the request
-    /// timeout of an exchange that is on the wire right now.
-    ///
-    /// **The step also decides whether an attempt gets DELIVERED.**
-    /// `posts` is pushed by the wiremock responder, on wiremock's own
-    /// runtime, in real time; the client's 10s request timeout runs on
-    /// the clock this advances, in instant steps. At one second a step an
-    /// attempt gets ten polls to cross a real socket — microseconds of
-    /// wall clock — before its own timeout cancels it, and a cancelled
-    /// request is never recorded at all. At ten milliseconds it gets a
-    /// thousand. So a phase that has to end with the server having
-    /// RECEIVED an attempt belongs on the small step, whatever the
-    /// condition is written in terms of; reaching it on the big step and
-    /// then reading `posts` is the shape that flakes.
-    ///
-    /// An attempt the server ANSWERS carries no such race in either
-    /// direction: the response cannot exist unless the responder ran, and
-    /// the responder records the post before it replies.
-    ///
-    /// The small step is MARGIN, not a guarantee. One delivery measured
-    /// 14 to 21 iterations of this loop against a budget of ten at the
-    /// big step and a thousand at the small one — two orders of
-    /// magnitude, which is why one is reliable and the other is a coin
-    /// flip, but neither is an invariant. Making it one would mean
-    /// synchronising on a server-side event rather than on a poll
-    /// budget; nothing here needs that yet.
+    /// in a reasonable number of iterations, and an attempt the server never
+    /// answers only ends when the big step crosses the request timeout.
     async fn drive_until<F: std::future::Future<Output = ()> + ?Sized>(
         mut sender: std::pin::Pin<&mut F>,
         step: Duration,
@@ -2251,8 +2309,7 @@ mod tests {
                 "sender exited before {what}"
             );
             assert!(std::time::Instant::now() < wall_clock_deadline, "{what}");
-            tokio::time::advance(step).await;
-            tokio::task::yield_now().await;
+            step_virtual_time(step).await;
         }
     }
 
@@ -2527,6 +2584,44 @@ mod tests {
         assert!(
             sizes.iter().all(|n| *n <= MAX_BATCH),
             "no POST may carry more than the batch ceiling: {sizes:?}"
+        );
+    }
+
+    /// Each unanswered batch waits out the request timeout, so a full queue
+    /// would hold the exit for minutes. What is given up is counted.
+    #[tokio::test]
+    async fn shutdown_gives_up_on_a_control_plane_that_does_not_answer() {
+        const QUEUED: usize = MAX_BATCH * 6 + 7;
+        let (server, posts) =
+            scripted_server(vec![stalls(), dedups(200), stalls(), stalls(), dedups(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(format!("{}/dp/telemetry", server.uri()), &dir);
+        let metrics = Metrics::new(false);
+        let (tx, rx) = tokio::sync::mpsc::channel(QUEUED);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        tokio::time::pause();
+        let mut sender = Box::pin(run(cfg, metrics.clone(), rx, &mut cancel_rx));
+        assert!(poll_sender(sender.as_mut()).await.is_pending());
+        for event in ordered_events(QUEUED) {
+            tx.try_send(event).unwrap();
+        }
+        cancel_tx.send(true).unwrap();
+        // The unanswered ones end once the server has them and time passes.
+        let wall_clock_deadline = std::time::Instant::now() + Duration::from_secs(60);
+        for received in [1, 3, 4] {
+            while posts.lock().unwrap().len() < received {
+                assert!(poll_sender(sender.as_mut()).await.is_pending());
+                assert!(std::time::Instant::now() < wall_clock_deadline);
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(11)).await;
+        }
+        finish_sender(sender.as_mut()).await;
+
+        assert_eq!(posts.lock().unwrap().len(), 4, "the fifth is not tried");
+        assert_eq!(
+            drops_with_reason(&metrics, DROP_SEND_FAILED) as usize,
+            QUEUED - MAX_BATCH,
         );
     }
 
