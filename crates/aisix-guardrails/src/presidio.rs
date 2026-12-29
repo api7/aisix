@@ -399,10 +399,9 @@ impl PresidioGuardrail {
         let mut hits: Vec<(usize, Vec<AnalyzerResult>)> = Vec::new();
         let mut bypass: Option<GuardrailVerdict> = None;
         let stalled = AtomicBool::new(false);
-        let calls: Vec<_> = texts
-            .iter()
-            .map(|text| unless_stalled(&stalled, self.decide(text)))
-            .collect();
+        // Not collected: a body can have very many slots, and only the calls
+        // that are open are worth their memory.
+        let calls = (0..texts.len()).map(|i| unless_stalled(&stalled, self.decide(&texts[i])));
         let mut answers = futures::stream::iter(calls)
             .buffered(MAX_CONCURRENT_CALLS)
             .enumerate();
@@ -444,10 +443,10 @@ impl PresidioGuardrail {
         let mut unplaced: Option<BTreeMap<String, u32>> = None;
         let mut verdict = GuardrailVerdict::Allow;
         let stalled = AtomicBool::new(false);
-        let calls: Vec<_> = hits
-            .iter()
-            .map(|(i, results)| unless_stalled(&stalled, self.anonymize(&texts[*i], results)))
-            .collect();
+        let calls = (0..hits.len()).map(|n| {
+            let (i, results) = &hits[n];
+            unless_stalled(&stalled, self.anonymize(&texts[*i], results))
+        });
         let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
         for (i, results) in &hits {
             match answers.next().await {
