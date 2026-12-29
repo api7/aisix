@@ -470,6 +470,9 @@ fn role_from_str(s: &str) -> Role {
 /// addressed, so the upstream's echo is never needed to answer.
 #[derive(Debug, Deserialize)]
 pub struct OpenAiResponse {
+    /// Empty when missing or `null`, as Databricks and iFlytek Spark
+    /// answer; the renderer then writes an id of its own.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
     #[serde(default)]
     pub model: String,
@@ -481,6 +484,14 @@ pub struct OpenAiResponse {
     /// cannot fail the whole response decode.
     #[serde(default)]
     pub service_tier: Option<serde_json::Value>,
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The tier a top-level OpenAI-shape `service_tier` names, verbatim.
@@ -702,6 +713,7 @@ fn choice_into_parts(
     if let Some(mut tool_calls) = c.message.tool_calls {
         if !tool_calls.is_empty() {
             tool_calls.iter_mut().for_each(|call| {
+                arguments_as_text(call);
                 aisix_gateway::tool_calls::embed_google_thought_signature(call, provider_key)
             });
             extra.insert(
@@ -748,6 +760,16 @@ fn choice_into_parts(
         turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
         c.logprobs.filter(|l| !l.is_null()),
     )
+}
+
+/// Write a tool call's `arguments` as the JSON text every reader expects:
+/// Mistral defines them as an object or a string.
+fn arguments_as_text(call: &mut Value) {
+    if let Some(arguments) = call.pointer_mut("/function/arguments") {
+        if arguments.is_object() {
+            *arguments = Value::String(arguments.to_string());
+        }
+    }
 }
 
 fn chat_reasoning_text(
@@ -1171,6 +1193,7 @@ pub fn stream_chunk_into_chat_chunks(
             last.delta.tool_calls = c.delta.tool_calls.map(|mut calls| {
                 indexer.fill(&mut calls);
                 calls.iter_mut().for_each(|call| {
+                    arguments_as_text(call);
                     aisix_gateway::tool_calls::embed_google_thought_signature(
                         call,
                         origin.provider_key.as_deref().unwrap_or_default(),

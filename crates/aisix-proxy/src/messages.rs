@@ -2902,7 +2902,8 @@ async fn cross_provider_dispatch(
     // `DispatchOutcome`, never to the CP sink.
     let envelope =
         messages_turn_envelope(&resp.message, &state_provider_key, envelope_key.as_ref());
-    let mut json = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref());
+    let mut json = chat_response_into_anthropic_json_with(&resp, model_name, envelope.as_deref())
+        .map_err(ProxyError::Bridge)?;
     if resp.id.is_empty() {
         json["id"] = format!("msg_{}", Uuid::new_v4().simple()).into();
     }
