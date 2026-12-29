@@ -25,7 +25,7 @@ import {
 //   STS reached through AWS_ENDPOINT_URL_STS), skips the exchange when the
 //   base credentials already are that role, and fetches new credentials
 //   before the old ones expire. Requests waiting for one fetch share its
-//   outcome.
+//   outcome. A shared credentials file is read again for every fetch.
 // - A secret whose fields do not match its auth_type is refused before any
 //   upstream is called, without echoing the secret.
 // - The Bedrock guardrail's `aws_credentials` offers the same modes.
@@ -736,5 +736,82 @@ describe("Bedrock default chain on web identity (IRSA)", () => {
     expect(res.status, text).toBe(200);
     expect(signer(bedrock!.received[bedrock!.received.length - 1])).toBe("ASIA-web-1");
     expect(sts!.calls.map((c) => c.action)).toEqual(["AssumeRoleWithWebIdentity"]);
+  });
+});
+
+describe("Bedrock default chain on a shared credentials file", () => {
+  let app: SpawnedApp | undefined;
+  let bedrock: Awaited<ReturnType<typeof listen>> | undefined;
+  let sts: Awaited<ReturnType<typeof startSts>> | undefined;
+  let etcdReachable = false;
+  const credentialsFile = join(tmpdir(), `aisix-e2e-aws-credentials-${randomUUID()}`);
+  const writeKey = (id: string) =>
+    writeFileSync(credentialsFile, `[default]\naws_access_key_id = ${id}\naws_secret_access_key = secret-${id}\n`);
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    etcdReachable = await etcd.ping();
+    if (!etcdReachable) return;
+    bedrock = await listen(bedrockReply);
+    sts = await startSts();
+    const env = awsEnv(sts.url);
+    delete env.AWS_ACCESS_KEY_ID;
+    delete env.AWS_SECRET_ACCESS_KEY;
+    app = await spawnApp({ extraEnv: { ...env, AWS_SHARED_CREDENTIALS_FILE: credentialsFile } });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "auth-file-pk",
+      provider: "bedrock",
+      adapter: "bedrock",
+      // The role's credentials are always close to expiry, so every request
+      // fetches again, starting from the file's keys.
+      api_key: JSON.stringify({
+        auth_type: "default_chain",
+        role_arn: `arn:aws:iam::${ACCOUNT}:role/ShortLived`,
+        region: "us-east-1",
+      }),
+      api_base: bedrock.url,
+    });
+    await seed.createModel({
+      display_name: "file-llama",
+      provider: "bedrock",
+      model_name: MODELS.llama,
+      provider_key_id: pk.id,
+    });
+    await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["file-llama"] });
+    await waitConfigPropagation(async () => {
+      const r = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
+      await r.text();
+      return r.status === 200;
+    });
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await close(bedrock?.server);
+    await close(sts?.server);
+    rmSync(credentialsFile, { force: true });
+  });
+
+  test("a file added after startup, and one rotated later, take effect without a restart", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const chat = async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "file-llama", messages: [{ role: "user", content: "hello" }] }),
+      });
+      return { status: res.status, text: await res.text() };
+    };
+    expect((await chat()).status).not.toBe(200);
+    for (const key of ["AKIDFROMFILE00000001", "AKIDFROMFILE00000002"]) {
+      writeKey(key);
+      const { status, text } = await chat();
+      expect(status, text).toBe(200);
+      expect(sts!.calls.filter((c) => c.action === "AssumeRole").pop()?.signer).toBe(key);
+    }
   });
 });

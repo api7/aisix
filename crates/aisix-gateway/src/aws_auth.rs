@@ -201,7 +201,7 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
                 source: Arc::new(CredentialSource {
                     spec: spec.clone(),
                     cached: Mutex::new(None),
-                    sdk_config: tokio::sync::OnceCell::new(),
+                    sdk_config: Mutex::new(None),
                 }),
                 fetching: SharedFetch::default(),
             });
@@ -225,7 +225,10 @@ struct CredentialSource {
     spec: AwsAuthSpec,
     /// The last credentials fetched, and when.
     cached: Mutex<Option<(Credentials, SystemTime)>>,
-    sdk_config: tokio::sync::OnceCell<SdkConfig>,
+    /// Kept between fetches while the default chain hands out credentials
+    /// that expire. The chain reads a credentials file once and answers from
+    /// that, so a file's keys, or a failure to find any, need a new one.
+    sdk_config: Mutex<Option<SdkConfig>>,
 }
 
 impl std::fmt::Debug for RefreshingCredentials {
@@ -313,6 +316,7 @@ impl CredentialSource {
                 Ok(c)
             }
             Err(e) => {
+                *self.held_sdk_config() = None;
                 tracing::warn!(
                     auth_type = self.spec.mode_name(),
                     role_arn = self.spec.assume_role.as_ref().map(|r| r.role_arn.as_str()),
@@ -333,63 +337,72 @@ impl CredentialSource {
     /// The SDK configuration the gateway's AWS environment describes:
     /// the default credential chain, and the STS endpoint
     /// (`AWS_ENDPOINT_URL_STS` / `AWS_ENDPOINT_URL` when set).
-    async fn sdk_config(&self) -> &SdkConfig {
+    async fn sdk_config(&self) -> SdkConfig {
+        let held = self.held_sdk_config().clone();
+        if let Some(config) = held {
+            return config;
+        }
+        let mut timeouts = aws_smithy_types::timeout::TimeoutConfig::builder();
+        match crate::upstream_http::config().connect_timeout {
+            Some(d) => timeouts = timeouts.connect_timeout(d),
+            None => timeouts = timeouts.disable_connect_timeout(),
+        }
+        let region = Region::new(self.spec.region.clone());
+        // The chain reaches its own credential endpoints directly
+        // and everything else — its STS calls included — through
+        // the proxy environment; its instance-metadata client is
+        // never proxied, wherever aws-config resolves the endpoint
+        // (the default, the IPv6 endpoint mode, or a configured
+        // one). Building the chain here, rather than letting the
+        // loader do it, is what lets it take that client, so the
+        // FIPS / dual-stack settings the loader would have read for
+        // it are read here the same way.
+        let imds = aws_config::imds::Client::builder()
+            .configure(
+                &ProviderConfig::default()
+                    .with_http_client(crate::upstream_tls::aws_credential_endpoint_http_client()),
+            )
+            .build();
+        let conf = ProviderConfig::default()
+            .with_http_client(crate::upstream_tls::aws_credential_chain_http_client());
+        let use_fips = use_fips::use_fips_provider(&conf).await;
+        let use_dual_stack = use_dual_stack::use_dual_stack_provider(&conf).await;
+        let conf = conf
+            .with_use_fips(use_fips)
+            .with_use_dual_stack(use_dual_stack);
+        // A profile's `credential_source = Ec2InstanceMetadata`
+        // builds an instance-metadata provider of its own; this
+        // one replaces it so that call is direct too.
+        let profile_imds = aws_config::imds::credentials::ImdsCredentialsProvider::builder()
+            .imds_client(imds.clone())
+            .configure(&conf)
+            .build();
+        let chain = DefaultCredentialsChain::builder()
+            .configure(conf)
+            .region(region.clone())
+            .imds_client(imds)
+            .with_custom_credential_source("Ec2InstanceMetadata", profile_imds)
+            .build()
+            .await;
+        let config = aws_config::defaults(BehaviorVersion::latest())
+            .region(region)
+            .http_client(crate::upstream_tls::aws_http_client())
+            .credentials_provider(chain)
+            .timeout_config(timeouts.build())
+            .load()
+            .await;
+        *self.held_sdk_config() = Some(config.clone());
+        config
+    }
+
+    fn held_sdk_config(&self) -> std::sync::MutexGuard<'_, Option<SdkConfig>> {
         self.sdk_config
-            .get_or_init(|| async {
-                let mut timeouts = aws_smithy_types::timeout::TimeoutConfig::builder();
-                match crate::upstream_http::config().connect_timeout {
-                    Some(d) => timeouts = timeouts.connect_timeout(d),
-                    None => timeouts = timeouts.disable_connect_timeout(),
-                }
-                let region = Region::new(self.spec.region.clone());
-                // The chain reaches its own credential endpoints directly
-                // and everything else — its STS calls included — through
-                // the proxy environment; its instance-metadata client is
-                // never proxied, wherever aws-config resolves the endpoint
-                // (the default, the IPv6 endpoint mode, or a configured
-                // one). Building the chain here, rather than letting the
-                // loader do it, is what lets it take that client, so the
-                // FIPS / dual-stack settings the loader would have read for
-                // it are read here the same way.
-                let imds = aws_config::imds::Client::builder()
-                    .configure(&ProviderConfig::default().with_http_client(
-                        crate::upstream_tls::aws_credential_endpoint_http_client(),
-                    ))
-                    .build();
-                let conf = ProviderConfig::default()
-                    .with_http_client(crate::upstream_tls::aws_credential_chain_http_client());
-                let use_fips = use_fips::use_fips_provider(&conf).await;
-                let use_dual_stack = use_dual_stack::use_dual_stack_provider(&conf).await;
-                let conf = conf
-                    .with_use_fips(use_fips)
-                    .with_use_dual_stack(use_dual_stack);
-                // A profile's `credential_source = Ec2InstanceMetadata`
-                // builds an instance-metadata provider of its own; this
-                // one replaces it so that call is direct too.
-                let profile_imds =
-                    aws_config::imds::credentials::ImdsCredentialsProvider::builder()
-                        .imds_client(imds.clone())
-                        .configure(&conf)
-                        .build();
-                let chain = DefaultCredentialsChain::builder()
-                    .configure(conf)
-                    .region(region.clone())
-                    .imds_client(imds)
-                    .with_custom_credential_source("Ec2InstanceMetadata", profile_imds)
-                    .build()
-                    .await;
-                aws_config::defaults(BehaviorVersion::latest())
-                    .region(region)
-                    .http_client(crate::upstream_tls::aws_http_client())
-                    .credentials_provider(chain)
-                    .timeout_config(timeouts.build())
-                    .load()
-                    .await
-            })
-            .await
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn fetch(&self) -> Result<Credentials, CredentialsError> {
+        let sdk_config = self.sdk_config().await;
         let base = match &self.spec.mode {
             AwsAuthMode::AccessKey {
                 access_key_id,
@@ -403,16 +416,14 @@ impl CredentialSource {
                 PROVIDER_NAME,
             ),
             AwsAuthMode::DefaultChain => {
-                let chain = self
-                    .sdk_config()
-                    .await
-                    .credentials_provider()
-                    .ok_or_else(|| {
-                        CredentialsError::not_loaded(
-                            "the default AWS credential chain is unavailable",
-                        )
-                    })?;
-                chain.provide_credentials().await?
+                let chain = sdk_config.credentials_provider().ok_or_else(|| {
+                    CredentialsError::not_loaded("the default AWS credential chain is unavailable")
+                })?;
+                let base = chain.provide_credentials().await?;
+                if base.expiry().is_none() {
+                    *self.held_sdk_config() = None;
+                }
+                base
             }
             AwsAuthMode::ApiKey(_) => {
                 return Err(CredentialsError::invalid_configuration(
@@ -428,7 +439,7 @@ impl CredentialSource {
         let Some(role) = &self.spec.assume_role else {
             return Ok(base);
         };
-        let sts_conf = aws_sdk_sts::config::Builder::from(self.sdk_config().await)
+        let sts_conf = aws_sdk_sts::config::Builder::from(&sdk_config)
             .credentials_provider(SharedCredentialsProvider::new(base.clone()))
             .build();
         let sts = aws_sdk_sts::Client::from_conf(sts_conf);
