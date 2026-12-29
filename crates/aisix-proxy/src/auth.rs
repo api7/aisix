@@ -351,6 +351,11 @@ pub(crate) fn emit_denial_access_log(parts: &Parts, started: std::time::Instant,
     });
 }
 
+/// Request extension: the denial this request is about to get is already
+/// counted, under the reason anonymous access was refused for.
+#[derive(Clone)]
+pub(crate) struct DenialRecorded;
+
 async fn extract_authenticated_key<S>(
     parts: &mut Parts,
     state: &S,
@@ -377,9 +382,11 @@ where
         Err(e) => {
             // No credential at all: the scanner-probe shape, so the
             // `aisix::auth` line stays at debug.
-            proxy_state
-                .metrics
-                .record_auth_decision("none", false, "missing_credentials");
+            if parts.extensions.get::<DenialRecorded>().is_none() {
+                proxy_state
+                    .metrics
+                    .record_auth_decision("none", false, "missing_credentials");
+            }
             tracing::debug!(
                 target: "aisix::auth",
                 method = "none",

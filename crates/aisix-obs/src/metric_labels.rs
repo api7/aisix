@@ -272,6 +272,9 @@ pub static METRIC_DEFINITIONS: &[MetricDefinition] = &[
         M_REQUESTS_TOTAL,
         &["provider", "model", "status", "outcome"]
     ),
+    metric!(M_HEADROOM_TOKENS_BEFORE_TOTAL, &[]),
+    metric!(M_HEADROOM_TOKENS_AFTER_TOTAL, &[]),
+    metric!(M_HEADROOM_TOKENS_SAVED_TOTAL, &[]),
     metric!(M_REQUEST_DURATION, &["provider", "model", "status"]),
     metric!(
         M_RATELIMIT_REJECTIONS,

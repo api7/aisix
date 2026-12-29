@@ -431,10 +431,9 @@ fn openapi_tool_name_collisions(
 /// Is this gauge label set still describing something the configuration
 /// contains?
 ///
-/// The retirement sweep asks this per series: `Gone` when the api key no
-/// longer exists, `Stale` when it exists but the series no longer matches
-/// it (see `Metrics::retire_stale_gauges`). Two rules keep
-/// it from retiring live data:
+/// The retirement sweep asks this per series (see
+/// `Metrics::retire_stale_gauges`). Two rules keep it from retiring live
+/// data:
 ///
 /// Absence has to be POSITIVE: only a label this can resolve, and whose
 /// resource is genuinely gone, counts as dead. Anything undecidable stays
@@ -459,12 +458,14 @@ fn openapi_tool_name_collisions(
 ///   — the first two resolve by name, the third is a placeholder. Were the
 ///   raw caller string still reaching the label, this check would retire
 ///   live series every sweep, because a wildcard alias serves concrete
-///   names that are in no `models` row.
+///   names that are in no `models` row. The key must also still have the
+///   limit the gauge is about, and be usable: nothing refreshes the gauge
+///   once it has not.
 fn gauge_series_is_live(
     snap: &AisixSnapshot,
     series: aisix_obs::LiveGaugeSeries<'_>,
 ) -> aisix_obs::GaugeLiveness {
-    use aisix_obs::GaugeLiveness::{Gone, Live, Stale};
+    use aisix_obs::GaugeLiveness::{Live, Stale};
     let judge = |matches: bool| if matches { Live } else { Stale };
     const UNKNOWN: &str = "unknown";
     // What `metric_model_label` emits when nothing resolved. It names no
@@ -487,7 +488,7 @@ fn gauge_series_is_live(
             team_name,
         } => {
             let Some(entry) = snap.apikeys.get_by_id(api_key_id) else {
-                return Gone;
+                return Stale;
             };
             let key = &entry.value;
             // The resolution the emitter uses (`quota::budget_labels`).
@@ -504,12 +505,24 @@ fn gauge_series_is_live(
             api_key_id,
             model,
             api_key_name,
+            tokens,
         } => {
             let Some(entry) = snap.apikeys.get_by_id(api_key_id) else {
-                return Gone;
+                return Stale;
             };
+            let key = &entry.value;
+            let limited = key.rate_limit.as_ref().is_some_and(|limit| {
+                if tokens {
+                    limit.tpm.is_some()
+                } else {
+                    limit.rpm.is_some()
+                }
+            });
             judge(
-                name_matches(api_key_name, entry.value.telemetry_name())
+                limited
+                    && !key.disabled
+                    && !key.is_expired_at(chrono::Utc::now())
+                    && name_matches(api_key_name, key.telemetry_name())
                     && (model == UNKNOWN
                         || model == UNRESOLVED
                         || snap.models.get_by_name(model).is_some()),
@@ -3909,6 +3922,7 @@ mod tests {
             "team_id": team,
             "user_id": user,
             "user_name": name,
+            "rate_limit": {"rpm": 10},
         }))
         .unwrap();
         let snap = AisixSnapshot::new();
@@ -3988,6 +4002,7 @@ mod tests {
             "team_id": "t-1",
             "user_id": "u-1",
             "user_name": "inline name",
+            "rate_limit": {"rpm": 10},
         }))
         .unwrap();
         snap.apikeys
@@ -4021,20 +4036,54 @@ mod tests {
             api_key_id: "ak-1",
             model: "unknown",
             api_key_name,
+            tokens: false,
         };
         assert!(live(&snap, remaining(Some("Billing key"))));
         assert!(!live(&snap, remaining(Some("Old key name"))));
         assert!(live(&snap, remaining(None)));
-        // A renamed key is stale — watched on, since a name can come back —
-        // and a deleted one is gone.
-        assert_eq!(
-            gauge_series_is_live(&snap, at("Alice", Some("Old key name"), None)),
-            aisix_obs::GaugeLiveness::Stale
-        );
         snap.apikeys.remove("ak-1");
+        assert!(!live(&snap, at("Alice", None, None)));
+    }
+
+    /// Nothing refreshes a remaining-quota gauge once the key has lost the
+    /// limit it counts down, or cannot be used.
+    #[test]
+    fn remaining_quota_is_live_only_while_the_key_has_that_limit() {
+        let judge = |fields: serde_json::Value| {
+            let mut key = serde_json::json!({"key_hash": "h", "allowed_models": []});
+            key.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let snap = AisixSnapshot::new();
+            let key: aisix_core::ApiKey = serde_json::from_value(key).unwrap();
+            snap.apikeys
+                .insert(aisix_core::resource::ResourceEntry::new("ak-1", key, 1));
+            [false, true].map(|tokens| {
+                live(
+                    &snap,
+                    aisix_obs::LiveGaugeSeries::RatelimitRemaining {
+                        api_key_id: "ak-1",
+                        model: "unknown",
+                        api_key_name: None,
+                        tokens,
+                    },
+                )
+            })
+        };
+        let both = serde_json::json!({"rpm": 10, "tpm": 10});
+        assert_eq!(judge(serde_json::json!({"rate_limit": both})), [true, true]);
         assert_eq!(
-            gauge_series_is_live(&snap, at("Alice", None, None)),
-            aisix_obs::GaugeLiveness::Gone
+            judge(serde_json::json!({"rate_limit": {"tpm": 10}})),
+            [false, true]
+        );
+        assert_eq!(judge(serde_json::json!({})), [false, false]);
+        assert_eq!(
+            judge(serde_json::json!({"rate_limit": both, "disabled": true})),
+            [false, false]
+        );
+        assert_eq!(
+            judge(serde_json::json!({"rate_limit": both, "expires_at": "2020-01-01T00:00:00Z"})),
+            [false, false]
         );
     }
 
@@ -4058,6 +4107,7 @@ mod tests {
             api_key_id: key,
             model,
             api_key_name: None,
+            tokens: false,
         };
         // The wildcard ROW name is what the emit site stamps for every
         // concrete name that row serves, and it resolves.

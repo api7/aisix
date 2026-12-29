@@ -227,6 +227,8 @@ impl LogWriter {
                 // queued line reaches the log, and anything waiting on it
                 // is holding memory.
                 let mut unreported = 0_u64;
+                // Lines the sink refused since it last accepted one.
+                let mut failed = 0_u64;
                 loop {
                     // Raised before the pop, so the flag is never false
                     // with a line already taken off the queue.
@@ -234,7 +236,15 @@ impl LogWriter {
                     let mut wrote = false;
                     while let Some(line) = worker.queue.pop() {
                         worker.queued_bytes.fetch_sub(line.len(), Ordering::Relaxed);
-                        let _ = sink.write_all(&line);
+                        match sink.write_all(&line) {
+                            // Reported only once lines get through again:
+                            // before that the report would be lost too.
+                            Ok(()) => unreported += std::mem::take(&mut failed),
+                            Err(_) => {
+                                failed += 1;
+                                DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         wrote = true;
                     }
                     if wrote {
@@ -459,6 +469,57 @@ mod tests {
                 && !text.contains("line-40\n"),
             "the NEW event is the one dropped, got: {text}",
         );
+    }
+
+    /// A disk that is full for a while, then is not.
+    #[test]
+    fn lines_the_sink_refuses_are_counted_and_reported_once_it_accepts_again() {
+        struct FullDisk {
+            full: Arc<AtomicBool>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for FullDisk {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.full.load(Ordering::SeqCst) {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                self.written.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let _counter = owning_the_drop_counter();
+        let (full, written) = (Arc::new(AtomicBool::new(true)), Arc::default());
+        let sink = FullDisk {
+            full: Arc::clone(&full),
+            written: Arc::clone(&written),
+        };
+        let (queue, writer) = LogWriter::start(sink, 64);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(queue.clone())
+            .finish();
+        let before = dropped_total();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for n in 0..5 {
+            queue.make_writer().write_all(&line(n)).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dropped_total() - before < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "the refused lines were not counted"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        full.store(false, Ordering::SeqCst);
+        queue.make_writer().write_all(&line(5)).unwrap();
+        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert_eq!(dropped_total() - before, 5);
+        assert_eq!(*written.lock().unwrap(), line(5));
     }
 
     #[test]
