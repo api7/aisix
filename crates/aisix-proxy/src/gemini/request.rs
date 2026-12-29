@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use aisix_gateway::content_part::{file_name_for, input_audio_format};
 use aisix_gateway::ChatFormat;
 use serde_json::{json, Map, Value};
 
@@ -132,11 +133,16 @@ fn media(part: &Value) -> Result<Option<Value>, ProxyError> {
     let Some(data) = inline.or(file) else {
         return Ok(None);
     };
-    let mime = field(data, "mimeType", "mime_type")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
+    let declared = field(data, "mimeType", "mime_type").and_then(Value::as_str);
+    let mime = declared.unwrap_or("application/octet-stream");
     let url = if inline.is_some() {
-        format!("data:{mime};base64,{}", string(data, "data")?)
+        let bytes = string(data, "data")?;
+        if let Some(format) = input_audio_format(mime) {
+            return Ok(Some(
+                json!({"type":"input_audio","input_audio":{"data":bytes,"format":format}}),
+            ));
+        }
+        format!("data:{mime};base64,{bytes}")
     } else {
         field(data, "fileUri", "file_uri")
             .and_then(Value::as_str)
@@ -146,9 +152,18 @@ fn media(part: &Value) -> Result<Option<Value>, ProxyError> {
     Ok(Some(if mime.starts_with("image/") {
         json!({"type":"image_url","image_url":{"url":url}})
     } else if inline.is_some() {
-        json!({"type":"file","file":{"file_data":url}})
+        let mut file = json!({"file_data":url});
+        if let Some(name) = file_name_for(mime) {
+            file["filename"] = name.into();
+        }
+        json!({"type":"file","file":file})
     } else {
-        json!({"type":"file","file":{"file_id":url}})
+        // The declared type wins over what the URL's server reports.
+        let mut file = json!({"file_id":url});
+        if let Some(mime) = declared {
+            file["format"] = mime.into();
+        }
+        json!({"type":"file","file":file})
     }))
 }
 

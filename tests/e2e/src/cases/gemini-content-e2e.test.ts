@@ -124,6 +124,21 @@ describe("Gemini generation content", () => {
 
   test("constrains quoted temperatures without changing in-range values", async ctx => {
     if (!app) return ctx.skip();
+  test("sends inline audio and files to a Chat upstream in the parts Chat defines", async ctx => {
+    if (!app) return ctx.skip();
+    const inline = (mimeType: string) => ({ inlineData: { mimeType, data: "UklG" } });
+    const req = { contents: [{ parts: [{ text: "Listen." }, inline("audio/wav"), { inline_data: { mime_type: "audio/mpeg", data: "UklG" } },
+      inline("audio/ogg"), inline("application/pdf")] }] };
+    expect((await post("chat", req)).status).toBe(200);
+    expect(JSON.parse(ups.chat.receivedRequests.at(-1)!.body).messages[0].content).toEqual([
+      { type: "text", text: "Listen." },
+      { type: "input_audio", input_audio: { data: "UklG", format: "wav" } },
+      { type: "input_audio", input_audio: { data: "UklG", format: "mp3" } },
+      { type: "file", file: { file_data: "data:audio/ogg;base64,UklG", filename: "document.ogg" } },
+      { type: "file", file: { file_data: "data:application/pdf;base64,UklG", filename: "document.pdf" } },
+    ]);
+  });
+
     for (const [config, temperature, expected] of [
       ["generationConfig", "0.85", 0.5], ["generation_config", "0.25", "0.25"],
     ] as const) {
