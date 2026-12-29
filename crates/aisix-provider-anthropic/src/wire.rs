@@ -1935,6 +1935,8 @@ pub struct AnthropicUsage {
     #[serde(default)]
     pub cache_creation: Option<serde_json::Value>,
     #[serde(default)]
+    pub output_tokens_details: Option<serde_json::Value>,
+    #[serde(default)]
     pub speed: Option<serde_json::Value>,
     #[serde(default)]
     pub service_tier: Option<serde_json::Value>,
@@ -2088,8 +2090,11 @@ pub fn response_into_chat_response_from(
             // *on top of* input_tokens, so `total_tokens` must fold them
             // in — `input + output` alone under-counts (#906). Cache
             // counters stay separate; Anthropic doesn't use OpenAI's
-            // cached-prompt / reasoning taxonomy (those default to 0).
+            // cached-prompt taxonomy (it defaults to 0).
             UsageStats {
+                reasoning_tokens: aisix_gateway::chat::anthropic_thinking_tokens(
+                    u.output_tokens_details.as_ref(),
+                ),
                 cache_creation_ttl: CacheCreationTtl::from_anthropic(u.cache_creation.as_ref()),
                 reported: aisix_gateway::ReportedCounts {
                     prompt: u.input_tokens.is_some(),
@@ -2410,6 +2415,8 @@ pub struct AnthropicStreamUsage {
     pub cache_read_input_tokens: Option<u32>,
     #[serde(default)]
     pub cache_creation: Option<serde_json::Value>,
+    #[serde(default)]
+    pub output_tokens_details: Option<serde_json::Value>,
     #[serde(default)]
     pub speed: Option<serde_json::Value>,
     #[serde(default)]
@@ -2836,6 +2843,9 @@ impl StreamState {
                             prompt: self.input_tokens_reported,
                             completion: u.output_tokens.is_some(),
                         },
+                        reasoning_tokens: aisix_gateway::chat::anthropic_thinking_tokens(
+                            u.output_tokens_details.as_ref(),
+                        ),
                         ..UsageStats::with_cache(
                             self.input_tokens,
                             u.output_tokens.unwrap_or(0),
@@ -5001,6 +5011,12 @@ impl AnthropicSseEncoder {
 
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// Whether any chunk so far carried something an answer is made of: a
+    /// content block or a finish reason.
+    pub fn has_output(&self) -> bool {
+        self.next_block_index > 0 || self.pending_stop_reason.is_some() || self.finished
     }
 
     /// Force-close the stream when the upstream ended without

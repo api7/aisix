@@ -257,18 +257,24 @@ pub(crate) fn selected_provider_key(
 /// so this guard is what every NON-chat endpoint (embeddings, images,
 /// audio, completions, …) hits for an ensemble model.
 pub(crate) fn require_provider(model: &Model) -> Result<&str, ProxyError> {
-    if model.is_ensemble() {
-        return Err(ProxyError::InvalidRequest(format!(
-            "model `{}` is an ensemble model; only /v1/chat/completions is supported",
-            model.display_name
-        )));
-    }
+    refuse_ensemble(model)?;
     model.provider.as_deref().ok_or_else(|| {
         ProxyError::InvalidRequest(format!(
             "model {:?} has no provider (routing models can't be dispatched directly)",
             model.display_name
         ))
     })
+}
+
+/// The refusal of an ensemble model on every endpoint but chat.
+pub(crate) fn refuse_ensemble(model: &Model) -> Result<(), ProxyError> {
+    if model.is_ensemble() {
+        return Err(ProxyError::InvalidRequest(format!(
+            "model `{}` is an ensemble model; only /v1/chat/completions is supported",
+            model.display_name
+        )));
+    }
+    Ok(())
 }
 
 /// Enforce a Model's client-IP allowlist (`allowed_cidrs`, #557).

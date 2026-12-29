@@ -2610,7 +2610,7 @@ async fn dispatch(
                 // `started` would double-count them (plus the pre-dispatch
                 // work and the retry backoff). The access log keeps the
                 // request-level figure.
-                winner_attempt_started.elapsed(),
+                crate::attribution::stream_elapsed(winner_attempt_started),
                 comp.prompt_tokens,
                 comp.completion_tokens,
                 UsageExtras {
@@ -6527,18 +6527,16 @@ fn settle_completion(
     // future before the first chunk was pulled), the upstream's
     // `usage` block is meaningless for billing — no completion
     // tokens crossed the wire to the client. Zero out the
-    // completion-side counters but keep `prompt_tokens` (the
-    // prompt was processed by upstream regardless, and the
-    // industry contract is "prompts always billed").
+    // completion-side counters but keep `prompt_tokens` and the
+    // cache counts Anthropic reports beside it (the prompt was
+    // processed by upstream regardless, and the industry contract
+    // is "prompts always billed").
     if delivered == 0 {
         c.completion_tokens = 0;
         c.reasoning_tokens = 0;
         // The upstream's total describes counters no longer being
         // recorded.
         c.upstream_total_tokens = None;
-        c.cache_creation_tokens = 0;
-        c.cache_creation_ttl = c.cache_creation_ttl.without_cache_creation();
-        c.cache_read_tokens = 0;
         c.total_tokens = c.prompt_tokens as u64;
     }
     // Token-estimation fallback (AISIX-Cloud#1074), after the #419
@@ -7247,6 +7245,7 @@ where
             // a post-yield increment under-counts by 1 on every
             // abort path (#419, audit follow-up).
         }
+        crate::attribution::note_upstream_stream_ended();
         // Upstream EOF: the answer is delivered unless chunks are still held
         // back, which the release below settles. Recorded BEFORE the
         // end-of-stream guardrail work, which awaits remote provider calls
@@ -7925,6 +7924,7 @@ where
                 }
             }
         }
+        crate::attribution::note_upstream_stream_ended();
         // Delivered unless frames are still held; see `build_sse_stream`.
         guard.comp().reached_end = errored
             || !holding
@@ -9032,15 +9032,18 @@ mod complete_on_drop_tests {
             "completion_tokens must zero when delivered==0 (#419)"
         );
         assert_eq!(out.reasoning_tokens, 0, "reasoning_tokens must zero");
-        assert_eq!(out.cache_creation_tokens, 0, "cache_creation must zero");
-        assert_eq!(out.cache_read_tokens, 0, "cache_read must zero");
+        assert_eq!(
+            (out.cache_creation_tokens, out.cache_read_tokens),
+            (1, 1),
+            "the prompt's cache counts stay with the prompt"
+        );
         assert_eq!(
             out.prompt_tokens, 10,
             "prompt_tokens preserved — prompt was processed regardless of delivery"
         );
         assert_eq!(
-            out.total_tokens, 10,
-            "total_tokens recomputed = prompt_tokens only when completion-side zeroed"
+            out.total_tokens, 12,
+            "total_tokens recomputed from the prompt side when completion-side zeroed"
         );
         assert_eq!(out.chunks_delivered, 0, "Drop must persist delivered count");
     }

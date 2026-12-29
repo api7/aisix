@@ -547,12 +547,15 @@ struct UpstreamClock {
     /// The winner's dispatch instant and what its settle added, until the
     /// first streamed frame replaces it.
     winner: Option<(Instant, Duration)>,
+    /// When the streamed answer's upstream was read to its end.
+    stream_ended: Option<Instant>,
 }
 
 impl UpstreamClock {
     fn begin(&mut self, now: Instant) {
         self.settle(now, false);
         self.open = Some(now);
+        self.stream_ended = None;
     }
 
     fn settle(&mut self, now: Instant, success: bool) {
@@ -2019,6 +2022,41 @@ pub(crate) fn note_upstream_wait_end(success: bool) {
 /// stamps `upstream_ttft_ms` calls this at the same point.
 pub(crate) fn note_upstream_first_frame() {
     let _ = CURRENT.try_with(|a| a.lock().upstream_clock.first_frame(Instant::now()));
+}
+
+/// The duration of the attempt that began at `started` and has just been
+/// answered: up to [`note_upstream_wait_end`] when its handler marked it, so
+/// the output guardrails it ran after the answer stay out.
+pub(crate) fn answered_attempt_ms(started: Instant) -> u32 {
+    let waited = CURRENT
+        .try_with(|a| {
+            let clock = &a.lock().upstream_clock;
+            clock.open.is_none().then_some(clock.winner)?
+        })
+        .ok()
+        .flatten()
+        .map(|(_, waited)| waited);
+    crate::attempt::measured_ms(waited.unwrap_or_else(|| started.elapsed()))
+}
+
+/// The winning attempt's stream was read to its end; what the gateway still
+/// does with it (an output guardrail, a held release) is not the upstream's
+/// time.
+pub(crate) fn note_upstream_stream_ended() {
+    let _ = CURRENT.try_with(|a| a.lock().upstream_clock.stream_ended = Some(Instant::now()));
+}
+
+/// The duration of the streaming attempt that began at `started`: up to
+/// [`note_upstream_stream_ended`], or until now for a stream cut before it.
+pub(crate) fn stream_elapsed(started: Instant) -> Duration {
+    CURRENT
+        .try_with(|a| a.lock().upstream_clock.stream_ended)
+        .ok()
+        .flatten()
+        .map_or_else(
+            || started.elapsed(),
+            |ended| ended.saturating_duration_since(started),
+        )
 }
 
 /// The time this request has spent waiting on upstreams so far, or `None`

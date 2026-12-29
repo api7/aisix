@@ -546,6 +546,8 @@ async fn screen_input(
                     error = %err,
                     "cannot scan the request body for guardrails; blocking",
                 );
+                crate::usage_attr::mask_unparsed_request(&chain, &mut request.body);
+                crate::usage_attr::note_failure_request(snapshot, || request.captured());
                 return Err(crate::error::guardrail_block_error(
                     "request",
                     None,
@@ -689,6 +691,7 @@ async fn dispatch(
 
     // Client-IP allowlist gate (#557): reject before guardrails / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
+    crate::dispatch::refuse_ensemble(&model_entry.value)?;
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
     opened?;

@@ -1600,6 +1600,16 @@ pub fn anthropic_usage_service_tier(usage: &serde_json::Value) -> Option<String>
     anthropic_service_tier(field("speed"), field("service_tier"))
 }
 
+/// The thinking tokens an Anthropic `usage` object itemizes, a subset of its
+/// `output_tokens`.
+/// <https://platform.claude.com/docs/en/api/messages#output_tokens_details>
+pub fn anthropic_thinking_tokens(output_tokens_details: Option<&serde_json::Value>) -> u32 {
+    output_tokens_details
+        .and_then(|details| details.get("thinking_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32
+}
+
 /// An Anthropic `usage` object with every sampling iteration counted. The
 /// top-level counts leave a server-side compaction out, so where the upstream
 /// itemizes `iterations` their sum stands in for them. An advisor's tokens

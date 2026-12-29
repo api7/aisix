@@ -627,6 +627,11 @@ impl Attempt<'_> {
     /// resolves against that surface's own base when the Provider Key names
     /// one and against `api_base` otherwise.
     async fn count_anthropic(&self, pk_id: &str, key: &ProviderKey) -> Result<Answer, ProxyError> {
+        crate::attribution::note_egress_protocol(
+            self.model_id,
+            pk_id,
+            Adapter::Anthropic.wire_protocol(),
+        );
         let api_key = crate::dispatch::require_api_key(key, self.model)?;
         let messages = matches!(self.request.payload, Payload::Messages);
         let mut timeout = self.timeout;

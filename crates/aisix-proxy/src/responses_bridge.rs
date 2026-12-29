@@ -3700,6 +3700,7 @@ pub fn build_responses_bridge_stream(
                 }
             }
         }
+        crate::attribution::note_upstream_stream_ended();
 
         // Window hold, end of stream: each member scans what it has not,
         // the segment pass masks the held chunks as the hold-back release
@@ -4234,7 +4235,7 @@ fn upstream_failed_code(e: &aisix_gateway::BridgeError) -> &str {
 /// Code of the failure a stream that carried no response ends with. The
 /// same one an upstream failure carries, which clients retry.
 const EMPTY_STREAM_CODE: &str = "upstream_error";
-const EMPTY_STREAM_MESSAGE: &str =
+pub(crate) const EMPTY_STREAM_MESSAGE: &str =
     "upstream returned an empty stream: no content, reasoning, tool call or finish reason";
 
 fn finish_reason_label(reason: &FinishReason) -> String {

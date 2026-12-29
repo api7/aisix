@@ -619,6 +619,7 @@ async fn dispatch(
 
     // Client-IP allowlist gate (#557): reject before guardrails / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
+    crate::dispatch::refuse_ensemble(&model_entry.value)?;
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
     opened?;
@@ -959,7 +960,7 @@ async fn dispatch(
             .await;
             match result {
                 Ok(mut success) => {
-                    let latency_ms = ms_since(attempt_started);
+                    let latency_ms = crate::attribution::answered_attempt_ms(attempt_started);
                     // Feed the least_latency EWMA for this target.
                     state.runtime_status.record_latency(&target.id, latency_ms);
                     let (status, failure) = success.telemetry_outcome();
@@ -2239,7 +2240,7 @@ async fn responses_to_target(
                     }
                     _ => None,
                 };
-                let attempt_elapsed = attempt_started.elapsed();
+                let attempt_elapsed = crate::attribution::stream_elapsed(attempt_started);
                 // A stream the consumer abandoned mid-flight is reported as
                 // 499. An upstream failure after the headers — a transport
                 // error, a read timeout, an in-band `error` or
@@ -2348,6 +2349,7 @@ async fn responses_to_target(
                     )
                 })
                 .map_err(ProxyError::Bridge)?;
+        crate::attribution::note_upstream_wait_end(true);
 
         // Extract the upstream-reported usage block for telemetry
         // emission. Pulled here (before the response is moved into
@@ -2874,7 +2876,7 @@ async fn responses_cross_provider_to_target(
                     }
                     _ => None,
                 };
-                let attempt_elapsed = attempt_started.elapsed();
+                let attempt_elapsed = crate::attribution::stream_elapsed(attempt_started);
                 let snap_c = state_c.snapshot.load();
                 let pk_c =
                     ResolvedPk::resolve(&snap_c, &provider_key_id_c).for_attempt(&model_id_c);
@@ -2963,6 +2965,7 @@ async fn responses_cross_provider_to_target(
             }
             ProxyError::Bridge(err)
         })?;
+    crate::attribution::note_upstream_wait_end(true);
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
     let captured_prompt = content_cap.map(|_| captured_request(body));
@@ -4975,6 +4978,7 @@ where
             guard.count_ahead().await;
             yield item;
         }
+        crate::attribution::note_upstream_stream_ended();
         if let Some(e) = read_timeout.fired() {
             if finish.completes_despite(&e) {
                 late_failure = true;

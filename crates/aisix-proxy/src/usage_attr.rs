@@ -688,6 +688,29 @@ pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -
     }
 }
 
+/// Mask a request refused because no guardrail could parse it, before its
+/// failure rows report it: every string of the body, since where its text
+/// sits is what could not be told.
+pub(crate) fn mask_unparsed_request(
+    chain: &aisix_guardrails::GuardrailChain,
+    body: &mut serde_json::Value,
+) {
+    let chain = chain.without_audit();
+    for (_, value) in body
+        .as_object_mut()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| *name != "model")
+    {
+        crate::redact::redact_value_strings(
+            &chain,
+            crate::redact::Direction::Input,
+            value,
+            &mut crate::redact::RedactionCounts::new(),
+        );
+    }
+}
+
 /// A route can already know its rejection before it needs the request body.
 /// Under full export, keep the available prefix without letting the read or
 /// its result change that rejection.
