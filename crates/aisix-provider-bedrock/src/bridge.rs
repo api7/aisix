@@ -2502,7 +2502,7 @@ fn build_converse_inputs(
     // Converse requires the roles to alternate, so consecutive turns of
     // one role — tool results followed by a user message, two user or two
     // assistant messages in a row — are merged into one turn.
-    let mut messages = merge_consecutive_roles(messages)?;
+    let mut messages = merge_consecutive_roles(messages);
     // `auto_prompt_caching` is a Claude setting; Nova honours only the
     // caller's own markers.
     if let Some(ttl) = auto_cache_ttl
@@ -2982,22 +2982,23 @@ fn tool_result_block(
 
 /// Merge adjacent Converse messages of the same role, keeping their blocks
 /// in order. A blank turn merged with another adds nothing to it.
-fn merge_consecutive_roles(
-    messages: Vec<BedrockMessage>,
-) -> Result<Vec<BedrockMessage>, BridgeError> {
+fn merge_consecutive_roles(messages: Vec<BedrockMessage>) -> Vec<BedrockMessage> {
     let mut out: Vec<BedrockMessage> = Vec::with_capacity(messages.len());
+    let mut merged: Vec<usize> = Vec::new();
     for message in messages {
         match out.last_mut() {
-            Some(last) if last.role() == message.role() => {
-                let mut content = last.content().to_vec();
-                content.extend(message.content().iter().cloned());
-                drop_blank_text(&mut content);
-                *last = build_message(last.role().clone(), content)?;
+            Some(last) if last.role == message.role => {
+                last.content.extend(message.content);
+                merged.push(out.len() - 1);
             }
             _ => out.push(message),
         }
     }
-    Ok(out)
+    merged.dedup();
+    for i in merged {
+        drop_blank_text(&mut out[i].content);
+    }
+    out
 }
 
 /// With a guardrail configured, the trailing user turn's text is sent as
@@ -7014,6 +7015,39 @@ mod tests {
                 vec!["<tool result>"],
             ]
         );
+    }
+
+    /// Blank text goes with the checkpoint that marked it, wherever in a run
+    /// of same-role messages it sits; a run that is blank throughout stays.
+    #[test]
+    fn merged_turns_drop_blank_text_with_its_checkpoint() {
+        let text = |t: &str| ContentBlock::Text(t.to_owned());
+        let checkpoint = || {
+            ContentBlock::CachePoint(
+                CachePointBlock::builder()
+                    .r#type(CachePointType::Default)
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let turn = |role: ConversationRole, blocks: Vec<ContentBlock>| {
+            BedrockMessage::builder()
+                .role(role)
+                .set_content(Some(blocks))
+                .build()
+                .unwrap()
+        };
+        let merged = merge_consecutive_roles(vec![
+            turn(ConversationRole::User, vec![text(" "), checkpoint()]),
+            turn(ConversationRole::User, vec![text("a"), checkpoint()]),
+            turn(ConversationRole::User, vec![text(""), checkpoint()]),
+            turn(ConversationRole::User, vec![text("b")]),
+            turn(ConversationRole::Assistant, vec![text(" ")]),
+            turn(ConversationRole::Assistant, vec![text("")]),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].content, [text("a"), checkpoint(), text("b")]);
+        assert_eq!(merged[1].content, [text(" "), text("")]);
     }
 
     /// The same skip for a turn whose only payload is reasoning content

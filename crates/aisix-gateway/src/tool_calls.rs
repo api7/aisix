@@ -84,7 +84,7 @@ pub fn responses_declared_tools<'a>(
         .flatten()
         .chain(additional);
 
-    let mut out: Vec<Cow<'a, Value>> = Vec::new();
+    let mut folded: Vec<Declared<'a>> = Vec::new();
     let mut position: std::collections::HashMap<(bool, &'a str), usize> = Default::default();
     for tool in declared {
         let is_namespace = tool.get("type").and_then(Value::as_str) == Some("namespace");
@@ -93,25 +93,23 @@ pub fn responses_declared_tools<'a>(
             .and_then(Value::as_str)
             .or_else(|| is_client_tool_search(tool).then_some(CLIENT_TOOL_SEARCH_NAME));
         let Some(name) = name else {
-            out.push(Cow::Borrowed(tool));
+            folded.push(Declared::AsSent(tool));
             continue;
         };
         match position.get(&(is_namespace, name)) {
-            Some(&i) if is_namespace => {
-                let merged = merge_namespace(&out[i], tool);
-                out[i] = Cow::Owned(merged);
-            }
-            Some(&i) => out[i] = Cow::Borrowed(tool),
+            Some(&i) if is_namespace => folded[i].declare_again(tool),
+            Some(&i) => folded[i] = Declared::AsSent(tool),
             None => {
-                position.insert((is_namespace, name), out.len());
-                out.push(if is_namespace && has_repeated_member(tool) {
-                    Cow::Owned(merge_namespace(&json!({}), tool))
+                position.insert((is_namespace, name), folded.len());
+                folded.push(if is_namespace && has_repeated_member(tool) {
+                    Declared::namespace(tool)
                 } else {
-                    Cow::Borrowed(tool)
+                    Declared::AsSent(tool)
                 });
             }
         }
     }
+    let mut out: Vec<Cow<'a, Value>> = folded.into_iter().map(Declared::into_tool).collect();
     if out.iter().any(|t| is_client_tool_search(t)) {
         out = out.into_iter().filter_map(without_deferred).collect();
     }
@@ -300,9 +298,10 @@ fn without_deferral(spec: &Value) -> Value {
 fn loaded_tools(items: &[Value], declared: &[Cow<'_, Value>]) -> Vec<Value> {
     let mut taken = callable_names(declared);
     let mut top_level: Vec<Value> = Vec::new();
-    // Namespace name → (its first loaded declaration, members), in the order
-    // the namespaces were first loaded.
-    let mut namespaces: Vec<(&str, &Value, Vec<Value>)> = Vec::new();
+    // Each loaded namespace's first declaration and members, in the order the
+    // namespaces were first loaded.
+    let mut namespaces: Vec<(&Value, Vec<Value>)> = Vec::new();
+    let mut namespace_at: std::collections::HashMap<&str, usize> = Default::default();
     for (callable, namespace, spec) in items
         .iter()
         .flat_map(searched_tools)
@@ -314,15 +313,18 @@ fn loaded_tools(items: &[Value], declared: &[Cow<'_, Value>]) -> Vec<Value> {
         let spec = without_deferral(spec);
         match namespace {
             None => top_level.push(spec),
-            Some((name, header)) => match namespaces.iter_mut().find(|(n, _, _)| *n == name) {
-                Some((_, _, members)) => members.push(spec),
-                None => namespaces.push((name, header, vec![spec])),
+            Some((name, header)) => match namespace_at.get(name) {
+                Some(&i) => namespaces[i].1.push(spec),
+                None => {
+                    namespace_at.insert(name, namespaces.len());
+                    namespaces.push((header, vec![spec]));
+                }
             },
         }
     }
     top_level
         .into_iter()
-        .chain(namespaces.into_iter().map(|(_, header, members)| {
+        .chain(namespaces.into_iter().map(|(header, members)| {
             let mut namespace = header.clone();
             namespace["tools"] = Value::Array(members);
             namespace
@@ -350,25 +352,70 @@ fn has_repeated_member(namespace: &Value) -> bool {
         .any(|name| !seen.insert(name))
 }
 
-/// `later` declared over `earlier`: `later`'s header, and `earlier`'s
-/// members with each one `later` declares again replaced in place and the
-/// new ones appended.
-fn merge_namespace(earlier: &Value, later: &Value) -> Value {
-    let mut members: Vec<Value> = Vec::new();
-    for member in namespace_members(earlier)
-        .iter()
-        .chain(namespace_members(later))
-    {
-        let existing = member_name(member)
-            .and_then(|name| members.iter().position(|m| member_name(m) == Some(name)));
-        match existing {
-            Some(i) => members[i] = member.clone(),
-            None => members.push(member.clone()),
+/// One tool while a request's declarations are folded together.
+enum Declared<'a> {
+    AsSent(&'a Value),
+    /// A namespace merged member by member: the latest declaration's header,
+    /// and the members in the order they were first declared.
+    Namespace {
+        header: &'a Value,
+        members: Vec<&'a Value>,
+        by_name: std::collections::HashMap<&'a str, usize>,
+    },
+}
+
+impl<'a> Declared<'a> {
+    fn namespace(tool: &'a Value) -> Self {
+        let mut declared = Self::Namespace {
+            header: tool,
+            members: Vec::new(),
+            by_name: Default::default(),
+        };
+        declared.declare_again(tool);
+        declared
+    }
+
+    /// `later` declared over what is already here: its header, each member it
+    /// declares again replaced in place, and its new members appended.
+    fn declare_again(&mut self, later: &'a Value) {
+        if let Self::AsSent(earlier) = *self {
+            *self = Self::namespace(earlier);
+        }
+        let Self::Namespace {
+            header,
+            members,
+            by_name,
+        } = self
+        else {
+            return;
+        };
+        *header = later;
+        for member in namespace_members(later) {
+            match member_name(member) {
+                Some(name) => match by_name.get(name) {
+                    Some(&i) => members[i] = member,
+                    None => {
+                        by_name.insert(name, members.len());
+                        members.push(member);
+                    }
+                },
+                None => members.push(member),
+            }
         }
     }
-    let mut merged = later.clone();
-    merged["tools"] = Value::Array(members);
-    merged
+
+    fn into_tool(self) -> Cow<'a, Value> {
+        match self {
+            Self::AsSent(tool) => Cow::Borrowed(tool),
+            Self::Namespace {
+                header, members, ..
+            } => {
+                let mut merged = header.clone();
+                merged["tools"] = Value::Array(members.into_iter().cloned().collect());
+                Cow::Owned(merged)
+            }
+        }
+    }
 }
 
 /// A Responses `input` item that declares tools rather than carrying a turn.
@@ -1250,6 +1297,40 @@ mod tests {
                 ]}),
                 json!({"type": "web_search"}),
                 json!({"type": "web_search"}),
+            ]
+        );
+    }
+
+    /// Folding keeps one member per name, in the order first declared and as
+    /// last declared, and leaves members without a name alone.
+    #[test]
+    fn a_namespace_keeps_one_member_per_name_and_every_unnamed_one() {
+        let body = json!({
+            "tools": [{"type": "namespace", "name": "ns", "tools": [
+                {"type": "function", "name": "a", "description": "1"},
+                {"type": "function"},
+                {"type": "function", "name": "b"},
+                {"type": "function", "name": "a", "description": "2"},
+            ]}],
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "ns"}]},
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "ns", "description": "last", "tools": [
+                    {"type": "function"},
+                    {"type": "function", "name": "b", "description": "3"},
+                    {"type": "function", "name": "c"},
+                ]}]},
+            ],
+        });
+        assert_eq!(
+            declared(&body),
+            vec![
+                json!({"type": "namespace", "name": "ns", "description": "last", "tools": [
+                    {"type": "function", "name": "a", "description": "2"},
+                    {"type": "function"},
+                    {"type": "function", "name": "b", "description": "3"},
+                    {"type": "function"},
+                    {"type": "function", "name": "c"},
+                ]})
             ]
         );
     }

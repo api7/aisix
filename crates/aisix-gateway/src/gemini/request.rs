@@ -12,7 +12,7 @@ use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
 use super::tools::{
     function_call_parts, function_response_part, gemini_tool_config, gemini_tools,
-    restrict_allowed_function_calls,
+    restrict_allowed_function_calls, CalledFunctions,
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
@@ -453,7 +453,7 @@ fn build_gemini_request_with(
     let mut contents: Vec<GeminiContent> = Vec::new();
     let mut tool_responses: Vec<GeminiPart> = Vec::new();
     let mut previous_role: Option<Role> = None;
-    let mut prior_tool_calls: Vec<&serde_json::Value> = Vec::new();
+    let mut called = CalledFunctions::default();
     let conversation = conversation.iter().enumerate().filter(|(_, m)| {
         // Generated images have a wire slot of their own.
         !m.is_silent_turn()
@@ -505,13 +505,9 @@ fn build_gemini_request_with(
                     });
                 }
             }
-            Role::Tool | Role::Function => {
-                tool_responses.push(GeminiPart::Raw(function_response_part(
-                    m,
-                    &prior_tool_calls,
-                    gemini_tool_result_media(m, index, fetched)?,
-                )?))
-            }
+            Role::Tool | Role::Function => tool_responses.push(GeminiPart::Raw(
+                function_response_part(m, &called, gemini_tool_result_media(m, index, fetched)?)?,
+            )),
             Role::Assistant => {
                 let tool_calls = m
                     .extra
@@ -538,7 +534,7 @@ fn build_gemini_request_with(
                         .chain(replayed_images)
                         .collect(),
                     Some(calls) => {
-                        prior_tool_calls.extend(calls);
+                        called.record(calls);
                         // A pure tool-call turn has `content: null` and
                         // no text part.
                         state
