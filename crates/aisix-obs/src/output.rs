@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 
+use aisix_gateway::json_keep::Keep;
 use serde_json::{json, Value};
 
 /// The client-facing protocol an output was written in.
@@ -685,6 +686,25 @@ pub fn responses_finish_reason(response: &Value) -> Option<&'static str> {
     }
 }
 
+/// What [`responses_finish_reason`] reads of a terminal event.
+const TERMINAL_EVENT: Keep = Keep::Only(&[
+    ("type", Keep::All),
+    (
+        "response",
+        Keep::Only(&[
+            ("status", Keep::All),
+            ("incomplete_details", Keep::Only(&[("reason", Keep::All)])),
+            (
+                "output",
+                Keep::Each(&Keep::Only(&[
+                    ("type", Keep::All),
+                    ("execution", Keep::All),
+                ])),
+            ),
+        ]),
+    ),
+]);
+
 /// Reads a streamed Responses result's finish reason off the frames the
 /// caller receives: the terminal `response.completed` / `response.incomplete`
 /// / `response.failed` event carries the response object.
@@ -710,7 +730,7 @@ impl ResponsesFinishObserver {
             {
                 continue;
             }
-            if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+            if let Ok(value) = aisix_gateway::json_keep::parse(&payload, TERMINAL_EVENT) {
                 if matches!(
                     value.get("type").and_then(Value::as_str),
                     Some("response.completed" | "response.incomplete" | "response.failed")
