@@ -182,6 +182,29 @@ async fn a_failing_resource_metadata_neither_ends_a_sign_in_nor_sends_its_tokens
 }
 
 #[tokio::test]
+async fn metadata_read_before_serves_while_it_cannot_be_read_again() {
+    let upstream = Upstream::start().await;
+    let manager = manager(&Arc::default());
+    let as1 = Ok(Some(upstream.issuer("as1")));
+    let as2 = Ok(Some(upstream.issuer("as2")));
+    assert_eq!(upstream.discover(&manager).await, as1);
+
+    // Neither a failure nor what would stand in for the document.
+    manager.discovery.age(Duration::from_secs(301));
+    upstream.set(AS1, 503, json!({}));
+    assert_eq!(upstream.discover(&manager).await, as1);
+    manager.discovery.age(Duration::from_secs(11));
+    upstream.name(&["as1", "as2"]);
+    assert_eq!(upstream.discover(&manager).await, as1);
+
+    // An answer replaces it, at the next try.
+    upstream.name(&["as2"]);
+    assert_eq!(upstream.discover(&manager).await, as1);
+    manager.discovery.age(Duration::from_secs(11));
+    assert_eq!(upstream.discover(&manager).await, as2);
+}
+
+#[tokio::test]
 async fn a_server_without_resource_metadata_is_its_own_authorization_server() {
     let upstream = Upstream::start().await;
     upstream.set(RESOURCE, 404, json!({}));

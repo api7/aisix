@@ -72,6 +72,11 @@ const LOCAL_CACHE_CAPACITY: usize = 10_000;
 /// How often a gateway waiting on another gateway's refresh re-reads the
 /// record.
 const LEASE_POLL: Duration = Duration::from_millis(200);
+
+/// How long a request that already holds a usable token waits for the store.
+const STORE_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// After such a wait ends in nothing, how long the store is not asked again.
+const STORE_BACKOFF: Duration = Duration::from_secs(30);
 /// How long a gateway waits on another gateway's proactive refresh before it
 /// goes back to the token still in the record. The holder's work is one token
 /// request, so this is well past a healthy one, and a holder that is stuck or
@@ -381,6 +386,9 @@ pub struct UserOAuthManager {
     registrations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     login_discovery: login::LoginDiscoveryCache,
     session_key: session::SessionKeyCache,
+    /// Set after the store failed: until then, a token in hand is used without
+    /// asking it.
+    skip_store_until: Mutex<Option<Instant>>,
 }
 
 impl UserOAuthManager {
@@ -393,6 +401,7 @@ impl UserOAuthManager {
             registrations: Mutex::default(),
             login_discovery: login::LoginDiscoveryCache::default(),
             session_key: session::SessionKeyCache::default(),
+            skip_store_until: Mutex::default(),
         }
     }
 
@@ -415,10 +424,33 @@ impl UserOAuthManager {
     ) -> Result<String, UserOAuthError> {
         let key = token_key(server, subject);
         let cached = self.cached(&key);
-        if let Some((token, true)) = &cached {
-            return Ok(token.clone());
-        }
-        self.token_from_store(server, subject, &key, cached).await
+        let read = self.store.get(NS_TOKEN, &key);
+        let stored = match &cached {
+            Some((token, true)) => return Ok(token.clone()),
+            Some((token, false)) if self.store_skipped() => return Ok(token.clone()),
+            Some(_) => {
+                let stored = tokio::time::timeout(STORE_CALL_TIMEOUT, read)
+                    .await
+                    .unwrap_or(Err(StoreError::Unavailable));
+                if matches!(stored, Err(StoreError::Unavailable)) {
+                    *self
+                        .skip_store_until
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + STORE_BACKOFF);
+                }
+                stored
+            }
+            None => read.await,
+        };
+        self.token_from_read(server, subject, &key, cached, stored)
+            .await
+    }
+
+    fn store_skipped(&self) -> bool {
+        self.skip_store_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// [`Self::access_token`] for a decision about whether `subject` is still
@@ -432,19 +464,21 @@ impl UserOAuthManager {
     ) -> Result<String, UserOAuthFailure> {
         let key = token_key(server, subject);
         let cached = self.cached(&key);
-        self.token_from_store(server, subject, &key, cached)
+        let stored = self.store.get(NS_TOKEN, &key).await;
+        self.token_from_read(server, subject, &key, cached, stored)
             .await
             .map_err(|error| error.failure)
     }
 
-    async fn token_from_store(
+    async fn token_from_read(
         self: &Arc<Self>,
         server: &UserOAuthServer,
         subject: &UserSubject,
         key: &str,
         cached: Option<(String, bool)>,
+        stored: Result<Option<crate::shared_store::StoredValue>, StoreError>,
     ) -> Result<String, UserOAuthError> {
-        let stored = match self.store.get(NS_TOKEN, key).await {
+        let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
                 // A token already in hand keeps working through a storage
@@ -740,13 +774,12 @@ impl UserOAuthManager {
         loop {
             // Read ahead of the record: a holder stores first and lets go of
             // the lease after, so with the lease gone the record is its last word.
-            let holder_gone = matches!(replacing, Replacing::Expiring { .. })
-                && self
-                    .store
-                    .get(NS_LEASE, key)
-                    .await
-                    .map_err(|_| UserOAuthFailure::Unavailable)?
-                    .is_none();
+            let holder_gone = self
+                .store
+                .get(NS_LEASE, key)
+                .await
+                .map_err(|_| UserOAuthFailure::Unavailable)?
+                .is_none();
             let stored = self
                 .store
                 .get(NS_TOKEN, key)
@@ -770,6 +803,12 @@ impl UserOAuthManager {
             if settled {
                 self.remember(key, &record);
                 return Ok(record.access_token);
+            }
+            if holder_gone {
+                return Err(UserOAuthError::with_diagnostic(
+                    UserOAuthFailure::Unavailable,
+                    "another gateway could not refresh the upstream OAuth token",
+                ));
             }
             if Instant::now() + LEASE_POLL >= deadline {
                 return Err(UserOAuthError::with_diagnostic(
@@ -1238,6 +1277,48 @@ mod tests {
         );
     }
 
+    /// A store that accepts the call and never answers.
+    #[derive(Default)]
+    struct SilentStore(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl SharedStore for SilentStore {
+        async fn get(&self, _: &str, _: &str) -> Result<Option<StoredValue>, StoreError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<u8>,
+            _: Duration,
+            _: &BTreeMap<&str, &str>,
+            _: PutCondition,
+        ) -> Result<i64, StoreError> {
+            std::future::pending().await
+        }
+        async fn delete(&self, _: &str, _: &str, _: Option<i64>) -> Result<(), StoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_store_costs_one_short_wait_while_a_copy_is_valid() {
+        let store = Arc::new(SilentStore::default());
+        let manager = Arc::new(UserOAuthManager::new(store.clone()));
+        stale_copy(&manager, Some(unix_now() + 3600));
+        let started = Instant::now();
+        for _ in 0..3 {
+            let token = manager
+                .access_token(&server(), &UserSubject::member("u"))
+                .await;
+            assert_eq!(token.as_deref(), Ok("cached"));
+        }
+        assert!(started.elapsed() < 2 * STORE_CALL_TIMEOUT);
+        assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn past_its_window_a_copy_loses_to_a_store_that_no_longer_has_it() {
         let manager = Arc::new(UserOAuthManager::new(Arc::new(MemoryStore::default())));
@@ -1560,6 +1641,36 @@ mod tests {
 
         assert_eq!(token.as_deref(), Ok("old"));
         assert!(started.elapsed() < PROACTIVE_WAIT);
+    }
+
+    /// The same with no old token to go back to: this request fails now, not
+    /// when its own time is up.
+    #[tokio::test]
+    async fn a_holder_that_gave_up_ends_a_wait_without_a_fallback_at_once() {
+        let server = server_at("http://127.0.0.1:9/token", Duration::from_secs(30));
+        let subject = UserSubject::member("u");
+        for (expires_in, rejected) in [(3600, Some("old")), (-1, None)] {
+            let store = Arc::new(MemoryStore::default());
+            store_token(store.as_ref(), &server, "old", expires_in).await;
+            hold_lease(store.as_ref(), &server).await;
+            let manager = Arc::new(UserOAuthManager::new(store.clone()));
+
+            let started = Instant::now();
+            let call = async {
+                match rejected {
+                    Some(token) => manager.refresh_rejected(&server, &subject, token).await,
+                    None => manager.access_token(&server, &subject).await,
+                }
+            };
+            let (token, _) = tokio::join!(call, async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let key = token_key(&server, &subject);
+                store.delete(NS_LEASE, &key, None).await.unwrap();
+            });
+
+            assert_eq!(token, Err(UserOAuthFailure::Unavailable));
+            assert!(started.elapsed() < PROACTIVE_WAIT);
+        }
     }
 
     /// A caller that read the old record and takes the lease after the refresh

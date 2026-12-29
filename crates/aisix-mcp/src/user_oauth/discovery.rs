@@ -17,7 +17,8 @@ use crate::error::UserOAuthFailure;
 /// tells a gateway when an upstream moves its endpoints.
 const DISCOVERY_TTL: Duration = Duration::from_secs(300);
 
-/// The same, when they contradict the issuer a credential came from.
+/// The same, when they contradict the issuer a credential came from; and how
+/// long until the next try after they could not be read again.
 const RECHECK_TTL: Duration = Duration::from_secs(10);
 
 /// Why there is no token endpoint to send a credential to.
@@ -53,7 +54,14 @@ pub(super) struct Endpoints {
 
 #[derive(Default)]
 pub(super) struct DiscoveryCache {
-    entries: Mutex<HashMap<(String, String), (Instant, Endpoints)>>,
+    entries: Mutex<HashMap<(String, String), Entry>>,
+}
+
+struct Entry {
+    read_at: Instant,
+    /// Set while the documents cannot be read again.
+    retry_at: Option<Instant>,
+    endpoints: Endpoints,
 }
 
 impl DiscoveryCache {
@@ -75,7 +83,7 @@ impl DiscoveryCache {
         if complete {
             return Ok(configured);
         }
-        let discovered = self.discovered(server, DISCOVERY_TTL).await?;
+        let discovered = self.discovered(server).await?;
         Ok(Endpoints {
             authorization: configured.authorization.or(discovered.authorization),
             token: configured.token.or(discovered.token),
@@ -104,11 +112,11 @@ impl DiscoveryCache {
             (Some(issuer), Some(now)) => normalized_issuer(issuer) != normalized_issuer(now),
             _ => false,
         };
-        let mut found = self.discovered(server, DISCOVERY_TTL).await?;
+        let mut found = self.discovered(server).await?;
         // `issuer` may be the newer of the two: another gateway may have
         // discovered it after this one last looked.
         if moved(&found) && !found.provisional {
-            found = self.discovered(server, RECHECK_TTL).await?;
+            found = self.rechecked(server).await?;
         }
         if moved(&found) {
             return Err(if found.provisional {
@@ -122,33 +130,82 @@ impl DiscoveryCache {
             .ok_or_else(|| UserOAuthFailure::Misconfigured.into())
     }
 
-    /// `server`'s documents, no older than `max_age`.
-    async fn discovered(
-        &self,
-        server: &UserOAuthServer,
-        max_age: Duration,
-    ) -> Result<Endpoints, UserOAuthFailure> {
-        let key = (server.id.clone(), server.url.clone());
-        {
-            let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((at, endpoints)) = entries.get(&key) {
-                if at.elapsed() < max_age {
-                    return Ok(endpoints.clone());
-                }
+    /// `server`'s documents. While they cannot be read, the last ones that
+    /// could be stay in use.
+    async fn discovered(&self, server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailure> {
+        let stale = match self.lock().get(&cache_key(server)) {
+            Some(entry)
+                if entry.read_at.elapsed() < DISCOVERY_TTL
+                    || entry.retry_at.is_some_and(|at| Instant::now() < at) =>
+            {
+                return Ok(entry.endpoints.clone())
+            }
+            entry => entry.map(|entry| entry.endpoints.clone()),
+        };
+        match (self.fetch(server).await, stale) {
+            (Ok(Endpoints { provisional, .. }), Some(stale)) if provisional => {
+                Ok(self.keep(server, stale))
+            }
+            (Err(UserOAuthFailure::Unavailable), Some(stale)) => Ok(self.keep(server, stale)),
+            (found, _) => found,
+        }
+    }
+
+    /// `server`'s documents, read no longer than [`RECHECK_TTL`] ago.
+    async fn rechecked(&self, server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailure> {
+        if let Some(entry) = self.lock().get(&cache_key(server)) {
+            if entry.read_at.elapsed() < RECHECK_TTL {
+                return Ok(entry.endpoints.clone());
             }
         }
+        self.fetch(server).await
+    }
+
+    fn keep(&self, server: &UserOAuthServer, stale: Endpoints) -> Endpoints {
+        tracing::warn!(
+            target: "aisix::mcp_oauth",
+            server = %server.name,
+            "could not refresh an MCP server's OAuth metadata; going on with what was read before",
+        );
+        if let Some(entry) = self.lock().get_mut(&cache_key(server)) {
+            entry.retry_at = Some(Instant::now() + RECHECK_TTL);
+        }
+        stale
+    }
+
+    async fn fetch(&self, server: &UserOAuthServer) -> Result<Endpoints, UserOAuthFailure> {
         // One budget for however many documents it takes to find them.
         let endpoints = tokio::time::timeout(server.timeout, discover(server))
             .await
             .map_err(|_| UserOAuthFailure::Unavailable)??;
         if !endpoints.provisional {
-            self.entries
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(key, (Instant::now(), endpoints.clone()));
+            self.lock().insert(
+                cache_key(server),
+                Entry {
+                    read_at: Instant::now(),
+                    retry_at: None,
+                    endpoints: endpoints.clone(),
+                },
+            );
         }
         Ok(endpoints)
     }
+
+    #[cfg(test)]
+    pub(super) fn age(&self, by: Duration) {
+        for entry in self.lock().values_mut() {
+            entry.read_at -= by;
+            entry.retry_at = entry.retry_at.map(|at| at - by);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Entry>> {
+        self.entries.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+fn cache_key(server: &UserOAuthServer) -> (String, String) {
+    (server.id.clone(), server.url.clone())
 }
 
 #[derive(Deserialize)]
