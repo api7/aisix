@@ -3578,7 +3578,7 @@ impl ResponseUsage {
             provider_request_id: self.provider_request_id,
             finish_reason: finish.unwrap_or_default().to_owned(),
             service_tier: self.service_tier,
-            ..Default::default()
+            provider_model_version: self.provider_model_version,
         }
     }
 }

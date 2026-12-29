@@ -333,7 +333,7 @@ test("a credential in an MCP server's URL stays out of the log when its event st
   try {
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const { port } = upstream.address() as AddressInfo;
-    await seed.update("mcp_servers", randomUUID(), { name: "hosted", url: `http://127.0.0.1:${port}/k-in-url/mcp`, enabled: true });
+    await seed.update("mcp_servers", randomUUID(), { name: "hosted", url: `http://127.0.0.1:${port}/mcp?api_key=k-in-url`, enabled: true });
     await seed.createApiKey({ key_hash: sha256(KEY_GRANTED), allowed_models: [], mcp_access: { allow: ["*"] } });
     const proxy = new ProxyClient(app.proxyUrl, KEY_GRANTED);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);

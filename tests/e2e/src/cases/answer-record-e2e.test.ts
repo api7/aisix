@@ -330,8 +330,11 @@ describe("the usage event of an answer", () => {
         expect(res.status).toBe(200);
         await res.text();
         const row = await c.row();
-        expect(Number(row.get("downstream_latency_ms"))).toBeGreaterThanOrEqual(SLOW_MS - 50);
-        expect(Number(row.get("upstream_latency_ms"))).toBeLessThan(SLOW_MS - 100);
+        // The difference, not the upstream's own time: a busy runner delays the
+        // mock's answer too.
+        const latency = (side: string) => Number(row.get(`${side}_latency_ms`));
+        expect(row.get("upstream_latency_ms")).toBeDefined();
+        expect(latency("downstream") - latency("upstream")).toBeGreaterThanOrEqual(SLOW_MS - 50);
         expect(row.get("provider_model_version")).toBe(VERSION);
       });
     }

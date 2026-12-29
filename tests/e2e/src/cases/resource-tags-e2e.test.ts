@@ -850,15 +850,6 @@ describe("resolved resource tags", () => {
       rawContentType: "application/json",
       afterFirstEvent: new Promise<void>((resolve) => { release = resolve; }),
     });
-    const judgeUpstream = await startOpenAiUpstream({
-      streamEvents: [
-        JSON.stringify({
-          id: "judge-response", object: "chat.completion.chunk", model: "gpt-4o-mini",
-          choices: [{ index: 0, delta: { content: "judged" }, finish_reason: "stop" }],
-        }),
-        "[DONE]",
-      ],
-    });
     let pending: Promise<Response> | undefined;
     try {
       const panelKey = await seed.createProviderKey({
@@ -867,12 +858,9 @@ describe("resolved resource tags", () => {
       await seed.createModel({
         display_name: panel, provider: "openai", model_name: "gpt-4o-mini", provider_key_id: panelKey.id,
       });
-      const judgeKey = await seed.createProviderKey({
-        display_name: judge, api_key: "sk-judge", api_base: `${judgeUpstream.baseUrl}/v1`,
-      });
       await seed.createModel({
         display_name: judge, provider: "openai", model_name: "gpt-4o-mini",
-        provider_key_id: judgeKey.id, tags: { judge: name },
+        provider_key_id: fallbackKey.id, tags: { judge: name },
       });
       await seed.createModel({
         display_name: name,
@@ -907,16 +895,14 @@ describe("resolved resource tags", () => {
       const wire = await response.text();
       expect(response.status, wire).toBe(200);
       expect(wire).toContain("[DONE]");
-      expect(fallback.receivedRequests).toHaveLength(before + 1);
-      expect(judgeUpstream.receivedRequests).toHaveLength(1);
-      expect(JSON.parse(judgeUpstream.receivedRequests[0]!.body)).toMatchObject({ stream: true });
+      expect(fallback.receivedRequests).toHaveLength(before + 2);
+      expect(JSON.parse(fallback.receivedRequests.at(-1)!.body)).toMatchObject({ stream: true });
     } finally {
       release();
       abort.abort();
       await pending?.catch(() => undefined);
       await seed.delete("budgets", budgetId);
       await upstream.close();
-      await judgeUpstream.close();
     }
   });
 

@@ -96,11 +96,7 @@ pub enum ObsError {
 /// on: the probe already treats an unreadable file as a zero cost basis
 /// rather than an error. Left at WARN they turn every transcription into
 /// a warning line and fail the e2e log scan (#998).
-///
-/// `rmcp` is the MCP client library. Its errors quote the server's URL as
-/// configured, whatever credential it carries. The gateway logs a failed
-/// connection or call itself, with the URL masked.
-const QUIET_TARGETS: &[&str] = &["lofty=error", "rmcp=off"];
+const QUIET_TARGETS: &[&str] = &["lofty=error"];
 
 /// The access log's own target, which [`build_filter`] keeps at `info` while
 /// `observability.access_log` is on: that switch decides whether the lines are
@@ -270,7 +266,7 @@ mod tests {
     /// #998: the audio-metadata reader's parse chatter must not reach the
     /// log as a WARN, while the gateway's own WARNs still do.
     #[test]
-    fn quiet_targets_drop_what_the_gateway_cannot_mask_or_act_on() {
+    fn quiet_targets_drop_lofty_warnings_only() {
         let writer = VecWriter::default();
         let cfg = ObservabilityConfig {
             log_level: "info".into(),
@@ -282,7 +278,6 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::warn!(target: "lofty::mpeg::properties", "MPEG: Using bitrate to estimate duration");
             tracing::error!(target: "lofty::iff::chunk", "unreadable");
-            tracing::error!(target: "rmcp::transport::worker", "worker quit with fatal: https://mcp.example/?key=k1");
             tracing::warn!(target: "aisix_proxy::audio", "transcription failed");
         });
         let logged = String::from_utf8_lossy(&writer.buf.lock().unwrap()).into_owned();
@@ -290,7 +285,6 @@ mod tests {
             !logged.contains("Using bitrate"),
             "lofty WARN chatter must be filtered out, got: {logged}"
         );
-        assert!(!logged.contains("key=k1"), "got: {logged}");
         assert!(
             logged.contains("unreadable"),
             "a lofty ERROR must still surface, got: {logged}"

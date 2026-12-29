@@ -164,10 +164,10 @@ impl RoutingTelemetry {
         // An output guardrail's refusal of the answer (`content_filter`, or a
         // success with no class of its own) says nothing against the upstream
         // that gave it.
-        let upstream_ok = if rec.success {
-            rec.error_class.is_empty()
+        let upstream_ok = if rec.error_class == GUARDRAIL_BLOCK_CLASS {
+            rec.dispatched
         } else {
-            rec.dispatched && rec.error_class == GUARDRAIL_BLOCK_CLASS
+            rec.success && rec.error_class.is_empty()
         };
         if rec.dispatched {
             let status = if upstream_ok { 200 } else { rec.status };
