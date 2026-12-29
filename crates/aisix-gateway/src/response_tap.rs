@@ -914,6 +914,22 @@ pub fn upstream_sse_stream(
     upstream_body_stream(tap_sse(response, inferred))
 }
 
+/// Longest [`read_out`] waits for a body's end.
+const READ_OUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Read what is left of a stream whose terminal event has arrived, without
+/// making the caller wait for it. An HTTP/1.1 connection goes back to the
+/// pool only once the body has been read to its end, and the last chunk of a
+/// chunked body often arrives a moment after the event that ends the stream.
+pub fn read_out(mut stream: impl Stream + Unpin + Send + 'static) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(READ_OUT_TIMEOUT, async {
+            while stream.next().await.is_some() {}
+        })
+        .await;
+    });
+}
+
 /// Read the response stream and keep the prefix actually consumed by this
 /// attempt, or the latest complete SSE frames. Responses that were never
 /// registered have no capture to update.
@@ -1266,5 +1282,49 @@ mod tests {
                 assert_eq!(take_tapped(body).bytes.len(), long.len());
             }
         }
+    }
+
+    /// How many connections four streamed responses take when the last chunk
+    /// of each body arrives after its terminal event.
+    async fn connections_for_four_streams(read_the_rest: bool) -> usize {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\ne\r\ndata: [DONE]\n\n\r\n";
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = socket.write_all(b"0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for _ in 0..4 {
+            let response = client.get(&url).send().await.unwrap();
+            let mut stream = Box::pin(upstream_sse_stream(response));
+            stream.next().await.unwrap().unwrap();
+            if read_the_rest {
+                read_out(stream);
+            } else {
+                drop(stream);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_stream_read_out_gives_its_connection_back() {
+        assert_eq!(connections_for_four_streams(false).await, 4);
+        assert_eq!(connections_for_four_streams(true).await, 1);
     }
 }

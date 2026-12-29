@@ -513,11 +513,12 @@ async fn open_upstream(
     crate::attribution::note_upstream_wait_begin();
     let caller_credential = target.forwarded_client.claims(auth_header.as_str());
     aisix_gateway::response_tap::note_upstream_credential(caller_credential);
+    let send_started = Instant::now();
     let sent = async {
         builder
             .send()
             .await
-            .map_err(|e| aisix_gateway::BridgeError::http_transport(&e))
+            .map_err(|e| crate::dispatch::reqwest_error_to_bridge(&e, send_started))
     };
     let sent = match head_deadline {
         Some(d) => tokio::time::timeout(d, sent)

@@ -541,7 +541,10 @@ pub(crate) fn translate(
         ("logprobs", "logprobs", "top_logprobs"),
         ("seed", "seed", "seed"),
     ] {
-        if let Some(v) = field(cfg, camel, snake) {
+        // An empty stop list is none; Chat Completions takes no empty one.
+        let value = field(cfg, camel, snake)
+            .filter(|v| key != "stop" || v.as_array().is_none_or(|stops| !stops.is_empty()));
+        if let Some(v) = value {
             req[key] = match key {
                 "temperature" | "top_p" | "presence_penalty" | "frequency_penalty" => {
                     let n = number(v)

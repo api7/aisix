@@ -38,15 +38,14 @@ pub use bridge::{
 /// - [`strip_billing_header_attribution`] drops the client's
 ///   Anthropic-only billing attribution line from `system` before the
 ///   body is sent to any other provider.
-/// - [`strip_unsigned_thinking_blocks`] drops the unsigned thinking blocks
+/// - [`claude_history`] drops the unsigned thinking blocks
 ///   Anthropic's own API rejects before a body is sent there.
 pub use bridge::map_http_error;
 pub use wire::{
-    chat_response_into_anthropic_json, chat_response_into_anthropic_json_with,
+    chat_response_into_anthropic_json, chat_response_into_anthropic_json_with, claude_history,
     messages_turn_envelope, parse_inbound_request, parse_inbound_request_for_scan,
     parse_inbound_request_replaying, replay_envelopes, seal_reasoning_blocks, seal_reasoning_event,
-    strip_billing_header_attribution, strip_unsigned_thinking_blocks,
-    translate_anthropic_tool_choice_to_openai, translate_anthropic_tools_to_openai,
-    translate_extras_to_openai_shape, AnthropicInboundError, AnthropicSseEncoder,
-    AnthropicSseEvent, EnvelopeReplay, EnvelopeTarget,
+    strip_billing_header_attribution, translate_anthropic_tool_choice_to_openai,
+    translate_anthropic_tools_to_openai, translate_extras_to_openai_shape, AnthropicInboundError,
+    AnthropicSseEncoder, AnthropicSseEvent, EnvelopeReplay, EnvelopeTarget,
 };

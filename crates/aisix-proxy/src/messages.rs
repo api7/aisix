@@ -1110,15 +1110,13 @@ async fn dispatch_to_target(
     };
     let body = replayed.as_ref();
     let body = if crate::dispatch::is_first_party_anthropic(snapshot, model) {
-        aisix_provider_anthropic::strip_unsigned_thinking_blocks(body)
+        aisix_provider_anthropic::claude_history(body)
     } else if platform.is_some() {
         match aisix_provider_anthropic::strip_billing_header_attribution(body) {
-            std::borrow::Cow::Borrowed(b) => {
-                aisix_provider_anthropic::strip_unsigned_thinking_blocks(b)
+            std::borrow::Cow::Borrowed(b) => aisix_provider_anthropic::claude_history(b),
+            std::borrow::Cow::Owned(b) => {
+                std::borrow::Cow::Owned(aisix_provider_anthropic::claude_history(&b).into_owned())
             }
-            std::borrow::Cow::Owned(b) => std::borrow::Cow::Owned(
-                aisix_provider_anthropic::strip_unsigned_thinking_blocks(&b).into_owned(),
-            ),
         }
     } else {
         aisix_provider_anthropic::strip_billing_header_attribution(body)
@@ -1235,8 +1233,9 @@ async fn anthropic_passthrough_dispatch(
     // are what reqwest holds for the upstream wait, next to the caller's
     // body the handler keeps for fail-over, so an owned `Value` copy alive
     // across the await would be a third copy of the whole request. Later
-    // readers (content capture, token estimation) work from the bytes.
-    let (body_bytes, is_stream, platform_body) = {
+    // readers (content capture, token estimation) work from the bytes; a
+    // platform bridge writes its own, read back once it has answered.
+    let (mut body_bytes, is_stream, platform_body) = {
         let only_model_renamed = match &body {
             std::borrow::Cow::Borrowed(body) if platform.is_none() => {
                 crate::util::model_only_fields(body, pk_value, Some("messages"))
@@ -1284,10 +1283,12 @@ async fn anthropic_passthrough_dispatch(
                 .get("stream")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let bytes = crate::util::outbound_json(&body)?;
-            // A platform bridge adapts the body itself, so it takes the value
-            // rather than parsing the bytes back.
-            (bytes, is_stream, platform.is_some().then_some(body))
+            // A platform bridge adapts the body itself, so it takes the value.
+            if platform.is_some() {
+                (bytes::Bytes::new(), is_stream, Some(body))
+            } else {
+                (crate::util::outbound_json(&body)?, is_stream, None)
+            }
         }
     };
     let upstream_streams = is_stream;
@@ -1459,6 +1460,7 @@ async fn anthropic_passthrough_dispatch(
                     )
                 })
                 .map_err(ProxyError::Bridge)?;
+            body_bytes = ctx.sent_body.get().cloned().unwrap_or_default();
             Upstream::Native(native)
         }
     };
@@ -2654,12 +2656,12 @@ async fn cross_provider_dispatch(
         let stream_hold = reservation.take().map(|r| r.into_stream_hold());
         let limiter_for_stream = std::sync::Arc::clone(&state.limiter);
         // Token-estimation fallback context (AISIX-Cloud#1074): the inbound
-        // Anthropic request body is cloned because the stream owns it until
+        // Anthropic request body is copied because the stream owns it until
         // an end-of-stream Drop.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model,
             crate::headroom::final_prompt(|| {
-                crate::token_estimate::PromptInput::Anthropic(body.clone())
+                crate::token_estimate::PromptInput::anthropic_text(body)
             }),
         );
         let sse_body = build_anthropic_sse_stream(

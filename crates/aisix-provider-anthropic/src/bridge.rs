@@ -461,8 +461,8 @@ fn outbound_bytes<T: serde::Serialize>(body: &T) -> Result<bytes::Bytes, BridgeE
 
 /// [`outbound_bytes`] with the Provider Key's `request.*` body overrides
 /// applied. A key that rewrites nothing keeps the typed serialization.
-fn outbound_bytes_with_overrides<T: serde::Serialize>(
-    body: &T,
+fn outbound_bytes_with_overrides(
+    request: &crate::wire::AnthropicRequest<'_>,
     ctx: &BridgeContext,
 ) -> Result<bytes::Bytes, BridgeError> {
     let Some(overrides) = ctx
@@ -471,10 +471,15 @@ fn outbound_bytes_with_overrides<T: serde::Serialize>(
         .as_ref()
         .filter(|r| r.rewrites_body())
     else {
-        return outbound_bytes(body);
+        return outbound_bytes(request);
     };
-    let mut body = serde_json::to_value(body)
+    let mut body = serde_json::to_value(request)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+    if let Some(obj) = body.as_object_mut() {
+        if request.yields_max_tokens_to(overrides) {
+            obj.shift_remove("max_tokens");
+        }
+    }
     aisix_gateway::body_overrides::apply_request_body_overrides(&mut body, overrides);
     outbound_bytes(&body)
 }
@@ -689,6 +694,7 @@ where
                     yield c;
                 }
                 if StreamState::is_terminal(&parsed) {
+                    aisix_gateway::read_out(stream);
                     return;
                 }
             }

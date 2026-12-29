@@ -74,7 +74,7 @@ describe("Gemini Chat over a close-delimited HTTPS response", () => {
       const stream = prompt === "blocked prompt"
         ? frame({
           promptFeedback: { blockReason: "SAFETY" },
-          usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 0, totalTokenCount: 4 },
+          usageMetadata: { promptTokenCount: 4, totalTokenCount: 4 },
         })
         : frame({}) + frame({ candidates: [CANDIDATE] }) + frame(tail)
           + (prompt === "partial next frame" ? 'data: {"candidates":' : "");

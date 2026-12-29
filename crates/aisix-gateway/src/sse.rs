@@ -417,9 +417,10 @@ pub enum SseEvent {
 #[derive(Debug)]
 pub struct SseDecoder {
     frames: SseFrameSplitter,
-    /// A frame outgrew the bound after this feed's complete frames were
-    /// returned; the next feed reports it.
+    /// A frame outgrew the bound: what was buffered of it is released, and
+    /// every later feed reports it.
     overflow: Option<SseFrameTooLarge>,
+    bare_errors: bool,
 }
 
 impl Default for SseDecoder {
@@ -437,7 +438,23 @@ impl SseDecoder {
         Self {
             frames: SseFrameSplitter::new(max_frame_bytes),
             overflow: None,
+            bare_errors: false,
         }
+    }
+
+    /// Also yield, as [`SseEvent::Data`], a frame that is no SSE event but a
+    /// JSON error body: Google reports a failure inside a stream it already
+    /// answered 200 that way, without `data:`.
+    pub(crate) fn with_bare_errors(mut self) -> Self {
+        self.bare_errors = true;
+        self
+    }
+
+    fn decode(&self, frame: &[u8]) -> Option<SseEvent> {
+        decode_event(frame).or_else(|| {
+            (self.bare_errors && crate::bridge::in_band_error_body(frame).is_some())
+                .then(|| SseEvent::Data(String::from_utf8_lossy(frame).into_owned()))
+        })
     }
 
     pub(crate) fn at_frame_boundary(&self) -> bool {
@@ -459,12 +476,16 @@ impl SseDecoder {
         let mut events = Vec::new();
         loop {
             match self.frames.next_frame() {
-                Ok(Some(frame)) => events.extend(decode_event(&frame)),
+                Ok(Some(frame)) => events.extend(self.decode(&frame)),
                 Ok(None) => return Ok(events),
-                Err(err) if events.is_empty() => return Err(err),
                 Err(err) => {
-                    self.overflow = Some(err);
-                    return Ok(events);
+                    self.frames.take_rest();
+                    self.overflow = Some(err.clone());
+                    return if events.is_empty() {
+                        Err(err)
+                    } else {
+                        Ok(events)
+                    };
                 }
             }
         }
@@ -476,7 +497,10 @@ impl SseDecoder {
     pub fn finish(&mut self) -> Result<Option<SseEvent>, SseFrameTooLarge> {
         match self.overflow.take() {
             Some(err) => Err(err),
-            None => Ok(decode_event(&self.frames.take_rest())),
+            None => {
+                let rest = self.frames.take_rest();
+                Ok(self.decode(&rest))
+            }
         }
     }
 }
@@ -587,6 +611,27 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(!decoder.at_frame_boundary());
+    }
+
+    #[test]
+    fn a_bare_json_error_is_yielded_only_when_asked_for() {
+        let error =
+            "{\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"overloaded\"\n  }\n}\n";
+        let mut decoder = SseDecoder::new().with_bare_errors();
+        assert_eq!(decoder.feed(error.as_bytes()).unwrap(), []);
+        assert_eq!(
+            decoder.finish().unwrap(),
+            Some(SseEvent::Data(error.into()))
+        );
+        assert_eq!(
+            decoder
+                .feed(b": ping\n\n{\"a\": 1}\n\n".as_slice())
+                .unwrap(),
+            []
+        );
+        let mut plain = SseDecoder::new();
+        plain.feed(error.as_bytes()).unwrap();
+        assert_eq!(plain.finish().unwrap(), None);
     }
 
     #[test]
@@ -1076,6 +1121,19 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("splitting a large chunk did not finish in linear time");
         assert_eq!(n, count);
+    }
+
+    #[test]
+    fn an_overflowing_frame_is_released_and_ends_the_decoder() {
+        for complete in ["", "data: a\n\n"] {
+            let mut decoder = SseDecoder::with_max_frame_bytes(16);
+            let input = format!("{complete}data: {}", "b".repeat(64));
+            assert_eq!(decoder.feed(input.as_bytes()).is_err(), complete.is_empty());
+            assert!(decoder.frames.at_frame_boundary());
+            let too_large = SseFrameTooLarge { limit: 16 };
+            assert_eq!(decoder.feed(b"bbb\n\n"), Err(too_large.clone()));
+            assert_eq!(decoder.finish(), Err(too_large));
+        }
     }
 
     /// Events completed in the same chunk as an oversized tail are returned

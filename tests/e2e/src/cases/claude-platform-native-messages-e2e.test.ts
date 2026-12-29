@@ -365,6 +365,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       project: SLS_PROJECT,
       logstore: LOGSTORE,
       credential_ref: CREDENTIAL_REF,
+      content_mode: "full",
     });
     const bedrockPk = await seed.createProviderKey({
       display_name: "nm-bedrock-pk",
@@ -858,6 +859,22 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       expect(sent.status, sent.text).toBe(200);
       const body = JSON.parse(sent.upstream.body);
       expect(body.messages[2].content[0].content[1], model).toEqual(BASE64_IMAGE);
+    }
+  });
+
+  test("the exported request is the one the platform was sent", async (ctx) => {
+    if (skip(ctx)) return;
+    const image = { type: "image", source: { type: "url", url: `http://localhost:${upstream!.port}/img.png` } };
+    for (const model of [BEDROCK, VERTEX]) {
+      for (const stream of [false, true]) {
+        const sent = await send("/v1/messages", agentTurn(model, stream, image));
+        expect(sent.status, sent.text).toBe(200);
+        const row = await usageRow(sent.requestId);
+        const exported = JSON.parse(row.get("input_messages") ?? "[]");
+        expect(exported, `${model} stream=${stream}`).toHaveLength(3);
+        // The downloaded image, not the URL the caller sent.
+        expect(exported[2].parts[0].response[1].source).toMatchObject({ type: "base64", media_type: "image/png" });
+      }
     }
   });
 

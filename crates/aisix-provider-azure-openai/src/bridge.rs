@@ -39,9 +39,11 @@ use aisix_provider_openai::wire::{
     build_request, embed_request_body, embed_response_into, messages_with_system_policy,
     response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
-    OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    OpenAiEmbedResponse, OpenAiRequest, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
-use aisix_provider_openai::{close_strict_response_format_schema, request_bytes, WithModel};
+use aisix_provider_openai::{
+    close_strict_response_format_schema, request_bytes, unrewritten_chat_body, WithModel,
+};
 
 use crate::aad_token_mint::TokenMinter;
 use crate::endpoint::{
@@ -684,6 +686,34 @@ fn parse_azure_error_envelope(body: &[u8]) -> Option<aisix_gateway::UpstreamErro
     Some(view)
 }
 
+/// The wire bytes of a chat request, and whether it is a translated one
+/// with an instruction after its opening messages.
+fn chat_body(
+    req: &ChatFormat,
+    typed: OpenAiRequest<'_>,
+    ctx: &BridgeContext,
+) -> Result<(bytes::Bytes, bool), BridgeError> {
+    let key = &ctx.provider_key;
+    if let Some(body) = unrewritten_chat_body(req, typed.clone(), true, key) {
+        ctx.note_chat_audio_format(req.extra.get("audio"));
+        return body;
+    }
+    let (outbound, messages_field) = prepare_outbound_body(
+        &typed,
+        req.gateway_strict_schema,
+        true,
+        key.request.as_ref(),
+        key.response.as_ref(),
+    )?;
+    ctx.note_chat_audio_format(outbound.get("audio"));
+    let body = aisix_gateway::json_body(&outbound)
+        .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+    Ok((
+        body,
+        translated_chat_has_mid_instruction(req, &outbound, messages_field),
+    ))
+}
+
 /// Apply RequestOverrides + ResponseOverrides flag-driven body
 /// transforms before sending. Mirrors `OpenAiBridge::prepare_outbound_body`.
 fn prepare_outbound_body<'a, T: serde::Serialize>(
@@ -807,7 +837,7 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -833,20 +863,7 @@ impl Bridge for AzureOpenAiBridge {
             let messages =
                 messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, false);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                true,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            let body = aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-            (
-                body,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -949,7 +966,7 @@ impl Bridge for AzureOpenAiBridge {
                 .body(body)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
@@ -996,7 +1013,7 @@ impl Bridge for AzureOpenAiBridge {
                 .body(outbound)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
@@ -1012,7 +1029,7 @@ impl Bridge for AzureOpenAiBridge {
         req: std::borrow::Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        let req = aisix_gateway::tool_calls::chat_without_google_fields(req);
         let deployment = upstream_model(ctx)?;
         let (req, charged) =
             aisix_provider_openai::remote_media::inline_remote_media(req, ctx, false).await?;
@@ -1029,20 +1046,7 @@ impl Bridge for AzureOpenAiBridge {
             let messages =
                 messages_with_system_policy(&req, AZURE_DEVELOPER_ROLE_MODE, false, &ctx.model);
             let typed = build_request(&req, deployment, &messages, true);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                true,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            let body = aisix_gateway::json_body(&outbound)
-                .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
-            (
-                body,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -1130,9 +1134,15 @@ where
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => break 'outer,
+                    SseEvent::Done => {
+                        aisix_gateway::read_out(stream);
+                        break 'outer;
+                    }
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
+                        if is_prompt_filter_frame(&parsed) {
+                            continue;
+                        }
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
                             yield chunk;
                         }
@@ -1150,6 +1160,19 @@ where
             Some(SseEvent::Done) | None => {}
         }
     }
+}
+
+/// Azure opens a stream with a frame that carries only the prompt's content
+/// filter results: no id, no model, no choices. It is not part of the
+/// answer, and a client that takes the answer's id and model from the first
+/// chunk would take the empty ones.
+fn is_prompt_filter_frame(chunk: &OpenAiStreamChunk) -> bool {
+    chunk.id.is_empty()
+        && chunk.usage.is_none()
+        && chunk
+            .choices
+            .as_ref()
+            .is_some_and(|choices| choices.is_empty())
 }
 
 fn parse_stream_chunk(
@@ -2535,6 +2558,8 @@ mod tests {
         let sse_body = concat!(
             // chunk 1 — top-level prompt_filter_results + empty choices (Azure prelude)
             "data: {\"id\":\"x\",\"model\":\"gpt4o-prod\",\"prompt_filter_results\":[{\"prompt_index\":0,\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}}}],\"choices\":[]}\n\n",
+            // The same prelude as Azure sends it, with no id and no model.
+            "data: {\"id\":\"\",\"model\":\"\",\"prompt_filter_results\":[],\"choices\":[]}\n\n",
             // chunk 2 — content delta with per-choice content_filter_results
             "data: {\"id\":\"x\",\"model\":\"gpt4o-prod\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"content_filter_results\":{\"hate\":{\"filtered\":false,\"severity\":\"safe\"}},\"finish_reason\":null}]}\n\n",
             // chunk 3 — content delta with finish_reason
@@ -2576,6 +2601,7 @@ mod tests {
             chunks.len() >= 3,
             "expected at least 3 chunks (incl. Azure prelude); got {chunks:?}"
         );
+        assert!(chunks.iter().all(|c| c.id == "x"), "{chunks:?}");
         let content_chunk = chunks
             .iter()
             .find(|c| c.delta.content.as_deref() == Some("hello"))

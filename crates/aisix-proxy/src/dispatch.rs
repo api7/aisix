@@ -39,13 +39,9 @@ use aisix_gateway::{Bridge, BridgeError, Hub};
 /// upstream from one that was never reached (AISIX-Cloud#1093).
 pub(crate) fn reqwest_error_to_bridge(e: &reqwest::Error, started: Instant) -> BridgeError {
     if e.is_timeout() {
-        BridgeError::Timeout {
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            cause: aisix_gateway::transport_error_message(e),
-        }
-    } else {
-        BridgeError::http_transport(e)
+        return aisix_gateway::classify_send_error(e, started);
     }
+    BridgeError::http_transport(e)
 }
 
 use crate::error::ProxyError;
