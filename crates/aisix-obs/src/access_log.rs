@@ -1052,6 +1052,7 @@ mod tests {
         let writer = VecWriter::default();
         let subscriber = fmt()
             .with_writer(writer.clone())
+            .with_ansi(false)
             .without_time()
             .with_env_filter(EnvFilter::new("info"))
             .finish();
@@ -1063,6 +1064,17 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
         assert_eq!(lines[0], lines[1]);
+        // No other test looks at these in the line.
+        for field in [
+            "prompt_tokens=3",
+            "completion_tokens=4",
+            "mcp_method=\"tools/list\"",
+            "mcp_tool=\"search\"",
+            "tools_total=9",
+            "tools_returned=8",
+        ] {
+            assert!(lines[0].contains(field), "{field}: {out}");
+        }
 
         // What the writer completes later is read as well.
         record.request_body_bytes = Some(12);
