@@ -1159,3 +1159,82 @@ describe("cooldown observability — the state gauge follows a target back into 
     ).toBe(0);
   });
 });
+
+describe("cooldown contract — a request sent before the failure does not end the cooldown", () => {
+  let app: SpawnedApp | undefined;
+  let upstream: OpenAiUpstream | undefined;
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+  });
+
+  test("the target keeps cooling down after an older request succeeds", async (ctx) => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) {
+      ctx.skip();
+      return;
+    }
+    const ok = {
+      id: "cmpl-older",
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model: "gpt-4o-mini",
+      choices: [
+        { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" },
+      ],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    };
+    upstream = await startOpenAiUpstream({
+      nonStreamBody: ok,
+      scriptedResponses: [
+        { nonStreamBody: ok, responseDelayMs: 1_500 },
+        { status: 503, errorBody: { error: { message: "busy", type: "server_error" } } },
+      ],
+    });
+    app = await spawnApp({ admin: false });
+    const admin = new AdminClient(app.adminUrl, app.adminKey, app.metricsUrl);
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "older-pk",
+      api_key: "sk-mock",
+      api_base: `${upstream.baseUrl}/v1`,
+    });
+    const model = await seed.createModel({
+      display_name: "older-model",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+      cooldown: { enabled: true },
+      retries: 0,
+    });
+    await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["older-model"] });
+
+    const headers = {
+      authorization: `Bearer ${CALLER_PLAINTEXT}`,
+      "content-type": "application/json",
+    };
+    const url = app.proxyUrl;
+    await waitConfigPropagation(
+      async () => (await fetch(`${url}/v1/models`, { headers })).status === 200,
+    );
+    const send = () =>
+      fetch(`${url}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "older-model",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+
+    const older = send();
+    while (upstream.receivedRequests.length === 0) await new Promise((r) => setTimeout(r, 10));
+    expect((await send()).status).toBe(502);
+    expect((await older).status).toBe(200);
+
+    const row = (await admin.listModelStatuses()).find((r) => r.id === model.id)!;
+    expect(row.status).toBe("cooldown");
+    expect(row.status_reason).toBe("upstream_server_error");
+  });
+});

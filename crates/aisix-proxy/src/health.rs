@@ -361,6 +361,8 @@ struct RuntimeEntry {
 
 /// `status_reason` of a background check whose failure does not count.
 pub(crate) const IGNORED_TRANSIENT_ERROR: &str = "ignored_transient_error";
+/// `status_reason` of a background check that failed.
+pub(crate) const BACKGROUND_CHECK_FAILED: &str = "background_check_failed";
 
 impl RuntimeEntry {
     /// Serving state as the router sees it: a target that is cooling down,
@@ -845,44 +847,53 @@ impl ModelRuntimeStatusTracker {
         self.sync_deployment_state(model_id, &mut entry, now);
     }
 
+    /// Record a successful upstream answer: clear a failed background check.
+    /// A running cooldown stands until it expires, because the answer may
+    /// belong to a request sent before the failure that started it.
     pub fn mark_healthy(&self, model_id: &str) {
         if self.bookkeeping_active() {
-            if let Some(mut entry) = self.entries.get_mut(model_id) {
-                entry.unhealthy = false;
-                entry.cooldown_until = None;
-                entry.status_reason = None;
-                self.sync_deployment_state(model_id, &mut entry, SystemTime::now());
-            }
+            self.settle_success(model_id);
             return;
         }
         // Read-first path (no configured bookkeeping consumer): in the
         // steady state — entry clean, gauge already Healthy — a read
         // guard and a few field loads replace the per-request shard
         // write lock + wall-clock read. The write path below still runs
-        // whenever there is anything to do (cooldown early-recovery,
-        // the first-success Healthy publish on an entry begin_in_flight
-        // created), so the `aisix_deployment_state` series behaves
+        // whenever there is anything to do (an expired cooldown to
+        // clear, the first-success Healthy publish on an entry
+        // begin_in_flight created), so the `aisix_deployment_state` series behaves
         // exactly as before. A MISSING entry stays a no-op, exactly as
         // on the historical path: the single-attempt handlers call
         // mark_healthy without begin_in_flight, and their targets must
         // not grow a series they never had.
         let needs_write = match self.entries.get(model_id) {
             Some(e) => {
+                let cooling = e.cooldown_until.is_some_and(|u| u > SystemTime::now());
                 e.unhealthy
-                    || e.cooldown_until.is_some()
-                    || e.status_reason.is_some()
-                    || e.emitted_state != Some(DeploymentState::Healthy)
+                    || (!cooling
+                        && (e.cooldown_until.is_some()
+                            || e.status_reason.is_some()
+                            || e.emitted_state != Some(DeploymentState::Healthy)))
             }
             None => false,
         };
-        if !needs_write {
-            return;
+        if needs_write {
+            self.settle_success(model_id);
         }
+    }
+
+    fn settle_success(&self, model_id: &str) {
         if let Some(mut entry) = self.entries.get_mut(model_id) {
+            let now = SystemTime::now();
             entry.unhealthy = false;
-            entry.cooldown_until = None;
-            entry.status_reason = None;
-            self.sync_deployment_state(model_id, &mut entry, SystemTime::now());
+            let cooling = entry.cooldown_until.is_some_and(|until| until > now);
+            if !cooling {
+                entry.cooldown_until = None;
+            }
+            if !cooling || entry.status_reason.as_deref() == Some(BACKGROUND_CHECK_FAILED) {
+                entry.status_reason = None;
+            }
+            self.sync_deployment_state(model_id, &mut entry, now);
         }
     }
 
@@ -1002,7 +1013,7 @@ impl ModelRuntimeStatusTracker {
     pub fn clear_unhealthy(&self, model_id: &str) {
         if let Some(mut entry) = self.entries.get_mut(model_id) {
             entry.unhealthy = false;
-            if entry.status_reason.as_deref() == Some("background_check_failed") {
+            if entry.status_reason.as_deref() == Some(BACKGROUND_CHECK_FAILED) {
                 entry.status_reason = None;
             }
             self.sync_deployment_state(model_id, &mut entry, SystemTime::now());
@@ -1428,19 +1439,27 @@ mod tests {
     }
 
     #[test]
-    fn inactive_mark_healthy_still_recovers_cooldown_early() {
-        let (_handle, t) = inactive_tracker();
-        t.mark_cooldown("d1", Duration::from_secs(3600), "upstream failure");
-        assert_eq!(t.status("d1").status, RuntimeStatus::Cooldown);
-        // A success during cooldown still recovers immediately — the
-        // read-first path detects the dirty entry and takes the full
-        // write path.
-        t.mark_healthy("d1");
-        assert_eq!(t.status("d1").status, RuntimeStatus::Healthy);
-        assert_eq!(
-            t.entries.get("d1").unwrap().emitted_state,
-            Some(DeploymentState::Healthy)
-        );
+    fn a_success_leaves_a_running_cooldown_in_place() {
+        let (_handle, inactive) = inactive_tracker();
+        for t in [ModelRuntimeStatusTracker::new(), inactive] {
+            t.mark_unhealthy("d1", Some(503), BACKGROUND_CHECK_FAILED);
+            t.mark_cooldown("d1", Duration::from_millis(50), "upstream_server_error");
+            t.mark_healthy("d1");
+            let cooling = t.status("d1");
+            assert_eq!(cooling.status, RuntimeStatus::Cooldown);
+            assert_eq!(
+                cooling.status_reason.as_deref(),
+                Some("upstream_server_error")
+            );
+
+            thread::sleep(Duration::from_millis(60));
+            assert_eq!(t.status("d1").status, RuntimeStatus::Healthy);
+            t.mark_healthy("d1");
+            assert_eq!(
+                t.entries.get("d1").unwrap().emitted_state,
+                Some(DeploymentState::Healthy)
+            );
+        }
     }
 
     #[test]
@@ -1661,13 +1680,9 @@ mod tests {
         let count: f64 = cooled.rsplit(' ').next().unwrap().parse().unwrap();
         assert_eq!(count, 1.0, "cooldown counted once per transition: {cooled}");
 
-        // Recovery flips the gauge back to Healthy(0).
+        // A success while the target is still cooling does not bring it back.
         tracker.mark_healthy("m-cool");
-        assert_eq!(
-            deployment_state_gauge(&metrics),
-            Some(0.0),
-            "state gauge is Healthy(0) after recovery"
-        );
+        assert_eq!(deployment_state_gauge(&metrics), Some(2.0));
     }
 
     /// A cooldown that lapses on its own is the *ordinary* recovery: the

@@ -1446,10 +1446,7 @@ async fn anthropic_passthrough_dispatch(
 
     // Update health trackers on success — both the display-name-keyed
     // observational signal AND the id-keyed runtime status that
-    // routing filters consult. Without `mark_healthy` here, a target
-    // that recovered via the Anthropic passthrough would stay in
-    // `cooldown` on /admin/v1/models/status until its TTL naturally
-    // expired (round-2 audit MEDIUM on PR #268).
+    // routing filters consult.
     state.health.record_success(&model.display_name);
     state.runtime_status.mark_healthy(model_id);
 
