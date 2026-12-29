@@ -683,15 +683,11 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
         let mut request = embed_request_body(req, upstream);
-        // The OpenRouter embeddings API accepts the retrieval purpose.
-        // https://openrouter.ai/docs/api/api-reference/embeddings/submit-an-embedding-request
-        if ctx
-            .provider_key
-            .provider
-            .trim()
-            .eq_ignore_ascii_case("openrouter")
-        {
+        // OpenAI's own API defines neither field; NVIDIA NIM, Voyage,
+        // OpenRouter and others on this wire do.
+        if developer_role_mode(ctx) != DeveloperRoleMode::Preserve {
             request.input_type = req.input_type.as_deref();
+            request.embedding_types = req.embedding_types.as_ref();
         }
 
         // Apply the PK's request overrides (param_renames / param_constraints /
