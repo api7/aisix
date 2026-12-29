@@ -24,7 +24,8 @@ import {
 // - `role_arn` exchanges the base credentials through sts:AssumeRole (a mock
 //   STS reached through AWS_ENDPOINT_URL_STS), skips the exchange when the
 //   base credentials already are that role, and fetches new credentials
-//   before the old ones expire.
+//   before the old ones expire. Requests waiting for one fetch share its
+//   outcome.
 // - A secret whose fields do not match its auth_type is refused before any
 //   upstream is called, without echoing the secret.
 // - The Bedrock guardrail's `aws_credentials` offers the same modes.
@@ -49,7 +50,7 @@ function signer(r: { headers: Record<string, string> }): string | undefined {
 }
 
 async function listen(
-  handler: (r: Received) => { status?: number; headers?: Record<string, string>; body: unknown },
+  handler: (r: Received) => { status?: number; headers?: Record<string, string>; body: unknown } | undefined,
 ): Promise<{ server: Server; url: string; received: Received[] }> {
   const received: Received[] = [];
   const server = createServer((req: IncomingMessage, res) => {
@@ -72,6 +73,7 @@ async function listen(
       };
       received.push(r);
       const reply = handler(r);
+      if (!reply) return; // never answered
       res.writeHead(reply.status ?? 200, { "content-type": "application/json", ...(reply.headers ?? {}) });
       res.end(
         typeof reply.body === "string" || Buffer.isBuffer(reply.body) ? reply.body : JSON.stringify(reply.body),
@@ -88,6 +90,7 @@ async function listen(
 
 async function close(server: Server | undefined) {
   if (!server) return;
+  server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
@@ -142,6 +145,7 @@ async function startSts() {
     }
     if (call.action === "AssumeRole") {
       const role = (call.roleArn ?? "").split("/").pop() ?? "";
+      if (role === "Silent") return undefined;
       // `Flaky` issues one set inside the refresh margin, then fails.
       const failing = role === "Flaky" && (issued.get(role) ?? 0) >= 1;
       if (role === "Denied" || role === "Broken" || failing) {
@@ -274,6 +278,7 @@ const PROVIDER_KEYS: Record<string, Record<string, unknown>> = {
   },
   denied: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Denied`, region: "us-east-1" },
   flaky: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Flaky`, region: "us-east-1" },
+  silent: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Silent`, region: "us-east-1" },
   broken: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Broken`, region: "us-east-1" },
   plain: { access_key_id: PLAIN_STATIC_KEY, secret_access_key: "plain-secret", region: "us-east-1" },
   badapikey: { auth_type: "api_key", region: "us-east-1" },
@@ -471,6 +476,16 @@ describe("Bedrock provider key authentication modes", () => {
     const assumes = sts!.calls.filter((c) => c.action === "AssumeRole" && c.roleArn?.endsWith("/Flaky"));
     expect(assumes.length).toBeGreaterThanOrEqual(2);
   });
+
+  test("requests waiting on an STS that never answers fail together", async (ctx) => {
+    if (skip(ctx)) return;
+    const started = Date.now();
+    const answers = await Promise.all([0, 1, 2].map(() => chat("silent-llama")));
+    for (const r of answers) expect(r.status, r.text).toBe(504);
+    // One fetch gives up after 10 s; one each, in turn, would take 30 s.
+    expect(Date.now() - started).toBeLessThan(19_000);
+    expect(sts!.calls.filter((c) => c.roleArn?.endsWith("/Silent"))).toHaveLength(1);
+  }, 60_000);
 
   test("assumed credentials close to expiry are refreshed before the next request signs", async (ctx) => {
     if (skip(ctx)) return;

@@ -9,7 +9,7 @@
 //! what it fetched until shortly before it expires.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use aws_config::default_provider::credentials::DefaultCredentialsChain;
@@ -21,6 +21,8 @@ use aws_credential_types::provider::{
 };
 use aws_credential_types::Credentials;
 
+use crate::shared_fetch::SharedFetch;
+
 /// Credentials are refreshed this long before they expire, so a request
 /// never signs with credentials that die while it is in flight.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
@@ -31,8 +33,8 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 const UNEXPIRING_REFRESH: Duration = Duration::from_secs(300);
 
 /// The longest one credential fetch (default chain, STS) may take. Requests
-/// on the same configuration wait for a fetch in progress, so it is bounded
-/// on its own rather than by any one request's deadline.
+/// on the same configuration share a fetch in progress, so it is bounded on
+/// its own rather than by any one request's deadline.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Distinct fetched-credential configurations kept at once. Rotating a
@@ -196,9 +198,12 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
                 providers.clear();
             }
             let provider = SharedCredentialsProvider::new(RefreshingCredentials {
-                spec: spec.clone(),
-                cached: tokio::sync::Mutex::new(None),
-                sdk_config: tokio::sync::OnceCell::new(),
+                source: Arc::new(CredentialSource {
+                    spec: spec.clone(),
+                    cached: Mutex::new(None),
+                    sdk_config: tokio::sync::OnceCell::new(),
+                }),
+                fetching: SharedFetch::default(),
             });
             providers.insert(spec.clone(), provider.clone());
             AwsAuth::SigV4(provider)
@@ -209,16 +214,24 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
 /// Fetches credentials for the default chain and for AssumeRole, and keeps
 /// them until [`EXPIRY_MARGIN`] before they expire.
 struct RefreshingCredentials {
+    source: Arc<CredentialSource>,
+    /// Requests that need a fetch at the same time share one, and its
+    /// failure: trying again one after another would hold each of them for
+    /// every fetch before its own.
+    fetching: SharedFetch<Result<Credentials, Arc<CredentialsError>>>,
+}
+
+struct CredentialSource {
     spec: AwsAuthSpec,
     /// The last credentials fetched, and when.
-    cached: tokio::sync::Mutex<Option<(Credentials, SystemTime)>>,
+    cached: Mutex<Option<(Credentials, SystemTime)>>,
     sdk_config: tokio::sync::OnceCell<SdkConfig>,
 }
 
 impl std::fmt::Debug for RefreshingCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RefreshingCredentials")
-            .field("spec", &self.spec)
+            .field("spec", &self.source.spec)
             .finish()
     }
 }
@@ -234,23 +247,69 @@ impl ProvideCredentials for RefreshingCredentials {
 
 impl RefreshingCredentials {
     async fn credentials(&self) -> Result<Credentials, CredentialsError> {
-        let mut cached = self.cached.lock().await;
-        let now = SystemTime::now();
-        if let Some((c, fetched_at)) = cached.as_ref() {
-            let fresh = match c.expiry() {
-                Some(exp) => exp > now + EXPIRY_MARGIN,
-                None => now < *fetched_at + UNEXPIRING_REFRESH,
-            };
-            if fresh {
-                return Ok(c.clone());
-            }
+        if let Some(c) = self.source.fresh() {
+            return Ok(c);
         }
+        let source = Arc::clone(&self.source);
+        self.fetching
+            .join(|| async move { source.refresh().await.map_err(Arc::new) })
+            .await
+            .result
+            .unwrap_or_else(|| {
+                Err(Arc::new(CredentialsError::unhandled(
+                    "the credential fetch ended without a result",
+                )))
+            })
+            .map_err(|e| same_failure(&e))
+    }
+}
+
+/// `err` for one more of the requests that waited for it: the same kind,
+/// carrying its text.
+fn same_failure(err: &CredentialsError) -> CredentialsError {
+    let cause = aws_smithy_types::error::display::DisplayErrorContext(err).to_string();
+    match err {
+        CredentialsError::CredentialsNotLoaded(_) => CredentialsError::not_loaded(cause),
+        CredentialsError::ProviderTimedOut(_) => {
+            CredentialsError::provider_timed_out(FETCH_TIMEOUT)
+        }
+        CredentialsError::InvalidConfiguration(_) => CredentialsError::invalid_configuration(cause),
+        CredentialsError::ProviderError(_) => CredentialsError::provider_error(cause),
+        _ => CredentialsError::unhandled(cause),
+    }
+}
+
+impl CredentialSource {
+    fn last(&self) -> Option<(Credentials, SystemTime)> {
+        self.cached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The credentials held, while they need no refresh.
+    fn fresh(&self) -> Option<Credentials> {
+        let now = SystemTime::now();
+        let (c, fetched_at) = self.last()?;
+        let fresh = match c.expiry() {
+            Some(exp) => exp > now + EXPIRY_MARGIN,
+            None => now < fetched_at + UNEXPIRING_REFRESH,
+        };
+        fresh.then_some(c)
+    }
+
+    async fn refresh(&self) -> Result<Credentials, CredentialsError> {
+        if let Some(c) = self.fresh() {
+            return Ok(c);
+        }
+        let now = SystemTime::now();
         let fetched = tokio::time::timeout(FETCH_TIMEOUT, self.fetch())
             .await
             .unwrap_or_else(|_| Err(CredentialsError::provider_timed_out(FETCH_TIMEOUT)));
         match fetched {
             Ok(c) => {
-                *cached = Some((c.clone(), now));
+                *self.cached.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some((c.clone(), now));
                 Ok(c)
             }
             Err(e) => {
@@ -263,8 +322,8 @@ impl RefreshingCredentials {
                 );
                 // A refresh that fails inside the margin keeps serving the
                 // credentials it was meant to replace until they expire.
-                match cached.as_ref() {
-                    Some((c, _)) if c.expiry().is_none_or(|exp| exp > now) => Ok(c.clone()),
+                match self.last() {
+                    Some((c, _)) if c.expiry().is_none_or(|exp| exp > now) => Ok(c),
                     _ => Err(e),
                 }
             }
