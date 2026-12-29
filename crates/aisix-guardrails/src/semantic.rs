@@ -99,6 +99,7 @@ use aisix_core::models::{GuardrailHookPoint, GuardrailScore, SemanticConfig};
 use aisix_gateway::{ChatFormat, ChatMessage, ChatResponse, Role};
 use async_trait::async_trait;
 use futures::StreamExt;
+use tokio::sync::Semaphore;
 
 use crate::{
     EmbedError, EmbedFailure, Embedded, Guardrail, GuardrailAuditLog, GuardrailEmbedder,
@@ -215,23 +216,27 @@ impl SemanticGuardrail {
             return GuardrailVerdict::Allow;
         }
 
+        let open = &Semaphore::new(crate::MAX_CONCURRENT_CALLS);
         // One prototype call (cacheable: the example set is config, fixed
         // for the row) and one candidate call. Deny examples come first
         // so the split below needs no second lookup.
         let mut prototypes = self.cfg.deny_examples.clone();
         prototypes.extend(self.cfg.allow_examples.iter().cloned());
         let started = Instant::now();
-        let prototype_vecs = match self.embed(&prototypes, true).await.and_then(|embedded| {
-            let vectors: Result<Vec<_>, _> = embedded.vectors.into_iter().collect();
-            vectors
-        }) {
+        let prototype_vecs = match self
+            .embed(&prototypes, true, open)
+            .await
+            .and_then(|embedded| {
+                let vectors: Result<Vec<_>, _> = embedded.vectors.into_iter().collect();
+                vectors
+            }) {
             Ok(vectors) => vectors,
             Err(failure) => return self.on_failure(failure, started, fail_open),
         };
         let (deny_vecs, allow_vecs) = prototype_vecs.split_at(self.cfg.deny_examples.len());
 
         let started = Instant::now();
-        let embedded = match self.embed(&texts, false).await {
+        let embedded = match self.embed(&texts, false, open).await {
             Ok(embedded) => embedded,
             Err(failure) => return self.on_failure(failure, started, fail_open),
         };
@@ -264,7 +269,7 @@ impl SemanticGuardrail {
                         if failure.failure == EmbedFailure::TooLarge
                             && !gave_up.load(Ordering::Relaxed) =>
                     {
-                        self.embed_in_pieces(&texts[i], failure).await
+                        self.embed_in_pieces(&texts[i], failure, open).await
                     }
                     Err(failure) => Pieces {
                         vectors: Vec::new(),
@@ -320,7 +325,12 @@ impl SemanticGuardrail {
     }
 
     /// One answer per text, from the row's embedding model.
-    async fn embed(&self, texts: &[String], cacheable: bool) -> Result<Embedded, EmbedError> {
+    async fn embed(
+        &self,
+        texts: &[String],
+        cacheable: bool,
+        open: &Semaphore,
+    ) -> Result<Embedded, EmbedError> {
         let embedded = self
             .cfg
             .embedder
@@ -330,6 +340,7 @@ impl SemanticGuardrail {
                 texts,
                 cacheable,
                 self.cfg.timeout,
+                open,
             )
             .await?;
         if embedded.vectors.len() != texts.len() {
@@ -344,7 +355,7 @@ impl SemanticGuardrail {
     /// The vectors of `text`, which the provider refused for its length as
     /// `refused` says, in pieces it takes. The first piece finds out how long
     /// they may be.
-    async fn embed_in_pieces(&self, text: &str, refused: EmbedError) -> Pieces {
+    async fn embed_in_pieces(&self, text: &str, refused: EmbedError, open: &Semaphore) -> Pieces {
         let mut out = Pieces {
             vectors: Vec::new(),
             failed: None,
@@ -359,11 +370,12 @@ impl SemanticGuardrail {
             let mut pieces =
                 crate::chunk::chunk_text(text, size).filter(|piece| !crate::chunk::is_blank(piece));
             let Some(first) = pieces.next() else {
+                out.failed = Some(refused);
                 return out;
             };
             // Sent again halved, a piece that broke early would be itself.
             size = size.min(first.chars().count());
-            match self.embed_one(first).await {
+            match self.embed_one(first, open).await {
                 Ok(vector) => {
                     out.vectors.push((vector, first.chars().count()));
                     break pieces.map(str::to_owned).collect::<Vec<_>>();
@@ -378,7 +390,7 @@ impl SemanticGuardrail {
         if rest.is_empty() {
             return out;
         }
-        let answers = match self.embed(&rest, false).await {
+        let answers = match self.embed(&rest, false, open).await {
             Ok(embedded) => embedded.vectors,
             Err(failure) => {
                 out.failed = Some(failure);
@@ -391,12 +403,13 @@ impl SemanticGuardrail {
                 Ok(vector) => out.vectors.push((vector, piece.chars().count())),
                 Err(failure)
                     if failure.failure == EmbedFailure::TooLarge
-                        && out.failed.is_none()
-                        && !gave_up =>
+                        && !gave_up
+                        && (out.failed.as_ref())
+                            .is_none_or(|f| f.failure == EmbedFailure::TooLarge) =>
                 {
-                    let more = Box::pin(self.embed_in_pieces(piece, failure)).await;
+                    let more = Box::pin(self.embed_in_pieces(piece, failure, open)).await;
                     out.vectors.extend(more.vectors);
-                    out.failed = more.failed;
+                    out.failed = out.failed.or(more.failed);
                 }
                 Err(failure) => {
                     out.failed.get_or_insert(failure);
@@ -406,8 +419,8 @@ impl SemanticGuardrail {
         out
     }
 
-    async fn embed_one(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
-        let mut embedded = self.embed(&[text.to_owned()], false).await?;
+    async fn embed_one(&self, text: &str, open: &Semaphore) -> Result<Vec<f32>, EmbedError> {
+        let mut embedded = self.embed(&[text.to_owned()], false, open).await?;
         embedded.vectors.remove(0)
     }
 
@@ -745,6 +758,7 @@ mod tests {
             texts: &[String],
             _cacheable: bool,
             _timeout: Duration,
+            _open: &Semaphore,
         ) -> Result<crate::Embedded, EmbedError> {
             self.call_count.fetch_add(1, Ordering::SeqCst);
             self.calls.lock().unwrap().push(texts.to_vec());
@@ -1216,6 +1230,35 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             assert!(taken.matches("weather").count() >= 150, "{taken}");
+        }
+    }
+
+    /// A piece too long at any length leaves its text unchecked, not the
+    /// pieces after it, and a text without a piece to check is not a pass.
+    #[tokio::test]
+    async fn a_piece_that_cannot_be_checked_stops_nothing_else() {
+        let stub = || {
+            Arc::new(StubEmbedder {
+                max_chars: 40,
+                fails_on: Some(("~", EmbedFailure::TooLarge)),
+                ..Default::default()
+            })
+        };
+        let text = format!("weather {} jailbreak{}", "~".repeat(75), "x".repeat(75));
+        let deny = cfg(&["jailbreak the model"], &[]);
+        let g = build_with(deny, GuardrailHookPoint::Input, true, stub());
+        let v = g.check_input(&req(&[("user", &text)])).await;
+        assert!(v.is_block() && v.unavailable_tag().is_none(), "{v:?}");
+
+        let allow = cfg(&[], &["refund policy questions"]);
+        let g = build_with(allow, GuardrailHookPoint::Input, false, stub());
+        for text in [" ".repeat(100), format!("{}refund", "~".repeat(60))] {
+            let v = g.check_input(&req(&[("user", &text)])).await;
+            assert_eq!(
+                v.unavailable_tag(),
+                Some(EmbedFailure::TooLarge.as_str()),
+                "{v:?}"
+            );
         }
     }
 

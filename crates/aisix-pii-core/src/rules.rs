@@ -288,9 +288,10 @@ impl PiiRule {
         Self::with_matchers(name, &[(pattern, None)], action, validate)
     }
 
-    /// Whether the rule's expression spells `literal` out.
-    pub fn pattern_contains(&self, literal: &str) -> bool {
-        (self.matchers.iter()).any(|m| m.regex.as_str().contains(literal))
+    /// Whether the rule's expression spells `word`, lower case, out in any
+    /// case.
+    pub fn pattern_contains(&self, word: &str) -> bool {
+        (self.matchers.iter()).any(|m| m.regex.as_str().to_ascii_lowercase().contains(word))
     }
 
     fn with_matchers(

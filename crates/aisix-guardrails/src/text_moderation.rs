@@ -147,7 +147,7 @@ impl TextModerationGuardrail {
                     }
                 }
                 Err(failure) => {
-                    let repeats = failure.failure.repeats();
+                    let repeats = failure.failure.repeats() || failure.refuses_caller();
                     let failed = self.handle_failure(failure, fail_open);
                     if failed.is_block() {
                         return failed;
@@ -296,12 +296,10 @@ enum AcsFailure {
 
 impl AcsFailure {
     /// Whether a call with another text would fail the same way: the service
-    /// does not answer, or refuses the caller rather than the text.
+    /// does not answer or takes no more calls. See also
+    /// [`CallFailure::refuses_caller`].
     fn repeats(&self) -> bool {
-        matches!(
-            self,
-            Self::Timeout | Self::Throttled | Self::IoError | Self::ConfigError
-        )
+        matches!(self, Self::Timeout | Self::Throttled | Self::IoError)
     }
 
     fn bypass_tag(&self) -> &'static str {

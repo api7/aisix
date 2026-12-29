@@ -1126,7 +1126,10 @@ async fn host_embed(
     // The script names the model by alias — `aisix.embed(name, texts)` is
     // the whole surface — so there is no id spelling to pass here.
     let started = Instant::now();
-    let embedded = embedder.embed(&model, None, &texts, false, budget).await;
+    let open = tokio::sync::Semaphore::new(crate::MAX_CONCURRENT_CALLS);
+    let embedded = embedder
+        .embed(&model, None, &texts, false, budget, &open)
+        .await;
     match embedded.and_then(|e| e.vectors.into_iter().collect::<Result<Vec<_>, _>>()) {
         Ok(vectors) => serde_json::to_string(&EmbedResult {
             error: None,
@@ -2244,6 +2247,7 @@ mod tests {
                 texts: &[String],
                 _cacheable: bool,
                 _timeout: Duration,
+                _open: &tokio::sync::Semaphore,
             ) -> Result<crate::Embedded, crate::EmbedError> {
                 // "jailbreak" points one way, everything else the other.
                 let vectors = texts

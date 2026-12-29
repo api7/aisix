@@ -197,7 +197,10 @@ impl PiiGuardrail {
         on_buffer_exceeded_fail_open: bool,
     ) -> Self {
         use aisix_core::models::GuardrailHookPoint as HP;
-        let finds_private_keys = rules.iter().any(|r| r.pattern_contains("-----BEGIN"));
+        // An operator's expression can write the dashes and the spaces of the
+        // header in many ways, but not its words.
+        let finds_private_keys =
+            (rules.iter()).any(|r| r.pattern_contains("begin") || r.pattern_contains("private"));
         Self {
             finds_private_keys,
             rules,
@@ -873,13 +876,17 @@ mod tests {
             ),
             "key: ",
         );
-        // An operator's rule for them, whatever its name.
-        let pem = r"(?s)-----BEGIN PRIVATE KEY-----.*?-----END PRIVATE KEY-----";
-        let custom = PiiRule::new("pem", pem, PiiAction::Mask, None).unwrap();
-        assert_eq!(
-            released(vec![custom], 0, "key: -----BEGIN PRIVATE KEY-----\nMIIE "),
-            "key: ",
-        );
+        // An operator's rule for them, whatever its name and spelling.
+        for pem in [
+            r"(?s)-----BEGIN PRIVATE KEY-----.*?-----END PRIVATE KEY-----",
+            r"(?s)-{5}BEGIN\s+PRIVATE\s+KEY-{5}.*?-{5}END\s+PRIVATE\s+KEY-{5}",
+        ] {
+            let custom = PiiRule::new("pem", pem, PiiAction::Mask, None).unwrap();
+            assert_eq!(
+                released(vec![custom], 0, "key: -----BEGIN PRIVATE KEY-----\nMIIE "),
+                "key: ",
+            );
+        }
         // Closed, or not a private key: released.
         let closed = "k -----BEGIN PRIVATE KEY-----\nAAA\n-----END PRIVATE KEY----- ok ";
         assert_eq!(released(rules(), 0, closed), closed);

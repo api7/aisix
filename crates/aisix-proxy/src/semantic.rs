@@ -899,6 +899,7 @@ async fn decide_by_embedding(
             timeout: embed_deadline,
             request_id,
             purpose: InternalCallPurpose::SemanticRouteEmbedding,
+            open: &tokio::sync::Semaphore::new(aisix_guardrails::MAX_CONCURRENT_CALLS),
         },
         &to_embed,
     )
@@ -1666,13 +1667,12 @@ pub(crate) struct EmbedCall<'a> {
     pub timeout: Option<std::time::Duration>,
     pub request_id: &'a str,
     pub purpose: InternalCallPurpose,
+    /// The upstream calls the caller may have open; each holds a permit.
+    pub open: &'a tokio::sync::Semaphore,
 }
 
 /// One text's vector, or the failure of the call that was to give it.
 pub(crate) type EmbedAnswer = Result<Vec<f32>, Arc<EmbedTextsError>>;
-
-/// Upstream calls [`embed_each`] holds open at a time.
-const MAX_CONCURRENT_EMBED_CALLS: usize = 8;
 
 /// [`embed_texts`], in smaller batches when the upstream refuses `texts` in
 /// one: how many inputs, and how many tokens together, an embeddings service
@@ -1683,23 +1683,14 @@ const MAX_CONCURRENT_EMBED_CALLS: usize = 8;
 /// length fails alone ([`input_too_long`]). After any other failure no further
 /// call is made, and the texts not embedded by then share it.
 pub(crate) async fn embed_each(call: &EmbedCall<'_>, texts: &[String]) -> Vec<EmbedAnswer> {
-    let shared = EmbedShared {
-        open: tokio::sync::Semaphore::new(MAX_CONCURRENT_EMBED_CALLS),
-        failed: std::sync::OnceLock::new(),
-    };
-    embed_part(call, texts, &shared).await
-}
-
-struct EmbedShared {
-    open: tokio::sync::Semaphore,
-    /// The failure after which no further call is made.
-    failed: std::sync::OnceLock<Arc<EmbedTextsError>>,
+    embed_part(call, texts, &std::sync::OnceLock::new()).await
 }
 
 fn embed_part<'a>(
     call: &'a EmbedCall<'a>,
     texts: &'a [String],
-    shared: &'a EmbedShared,
+    // The failure after which no further call is made.
+    failed: &'a std::sync::OnceLock<Arc<EmbedTextsError>>,
 ) -> futures::future::BoxFuture<'a, Vec<EmbedAnswer>> {
     Box::pin(async move {
         let mut out: Vec<EmbedAnswer> = Vec::with_capacity(texts.len());
@@ -1708,9 +1699,9 @@ fn embed_part<'a>(
             let rest = &texts[out.len()..];
             let batch = &rest[..size.min(rest.len())];
             let answered = {
-                let _permit = shared.open.acquire().await;
-                match shared.failed.get() {
-                    Some(failed) => Err(Arc::clone(failed)),
+                let _permit = call.open.acquire().await;
+                match failed.get() {
+                    Some(e) => Err(Arc::clone(e)),
                     None => embed_texts(
                         call.hub,
                         call.snapshot,
@@ -1738,19 +1729,20 @@ fn embed_part<'a>(
                     // It may have been what the larger batches were refused
                     // for, so the rest starts over, in parts at a time: each
                     // can hold another such text.
-                    (rest.len() - 1).div_ceil(MAX_CONCURRENT_EMBED_CALLS)
+                    (rest.len() - 1).div_ceil(aisix_guardrails::MAX_CONCURRENT_CALLS)
                 }
                 Err(e) => {
-                    let _ = shared.failed.set(Arc::clone(&e));
+                    let _ = failed.set(Arc::clone(&e));
                     out.resize_with(texts.len(), || Err(Arc::clone(&e)));
                     break;
                 }
             };
             let parts: Vec<_> = texts[out.len()..]
                 .chunks(part.max(1))
-                .map(|part| embed_part(call, part, shared))
+                .map(|part| embed_part(call, part, failed))
                 .collect();
-            let mut answers = futures::stream::iter(parts).buffered(MAX_CONCURRENT_EMBED_CALLS);
+            let mut answers =
+                futures::stream::iter(parts).buffered(aisix_guardrails::MAX_CONCURRENT_CALLS);
             while let Some(part) = answers.next().await {
                 out.extend(part);
             }

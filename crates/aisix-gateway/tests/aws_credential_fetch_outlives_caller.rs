@@ -13,6 +13,19 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const ASSUMED: &str = r#"<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials><AccessKeyId>ASIAASSUMED</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>"#;
 
+/// Whether `request` has its headers and all of its body.
+fn is_whole(request: &str) -> bool {
+    let Some((head, body)) = request.split_once("\r\n\r\n") else {
+        return false;
+    };
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    body.len() >= length.unwrap_or(0)
+}
+
 /// An STS that takes 400 ms over every answer; counts the AssumeRole calls.
 async fn slow_sts() -> (String, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -29,7 +42,7 @@ async fn slow_sts() -> (String, Arc<AtomicUsize>) {
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     raw.extend_from_slice(&buf[..n]);
                     let text = String::from_utf8_lossy(&raw).into_owned();
-                    if n == 0 || text.contains("Action=AssumeRole&") {
+                    if n == 0 || is_whole(&text) {
                         break text;
                     }
                 };

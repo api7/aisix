@@ -529,7 +529,7 @@ async fn unless_stalled<T>(
     }
     let answer = call.await;
     if let Err(failure) = &answer {
-        if failure.failure.repeats() {
+        if failure.failure.repeats() || failure.refuses_caller() {
             stalled.store(true, Ordering::Relaxed);
         }
     }
@@ -574,12 +574,10 @@ enum PresidioFailure {
 
 impl PresidioFailure {
     /// Whether a call with another text would fail the same way: the service
-    /// does not answer, or refuses the caller rather than the text.
+    /// does not answer or takes no more calls. See also
+    /// [`CallFailure::refuses_caller`].
     fn repeats(&self) -> bool {
-        matches!(
-            self,
-            Self::Timeout | Self::Throttled | Self::IoError | Self::ConfigError
-        )
+        matches!(self, Self::Timeout | Self::Throttled | Self::IoError)
     }
 
     fn bypass_tag(&self) -> &'static str {

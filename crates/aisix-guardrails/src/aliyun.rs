@@ -171,7 +171,7 @@ impl AliyunTextModerationGuardrail {
     }
 
     /// One provider call over one already-bounded chunk, and whether it
-    /// failed in a way every other would ([`AliyunFailure::repeats`]).
+    /// failed in a way every other would ([`fails_alike`]).
     async fn moderate_chunk(
         &self,
         service: &str,
@@ -221,7 +221,7 @@ impl AliyunTextModerationGuardrail {
                 (verdict, false)
             }
             Err(failure) => {
-                let repeats = failure.failure.repeats();
+                let repeats = fails_alike(&failure, &diag.code);
                 (self.handle_failure(failure, &diag, fail_open), repeats)
             }
         }
@@ -596,12 +596,10 @@ pub(crate) enum AliyunFailure {
 
 impl AliyunFailure {
     /// Whether a call with another text would fail the same way: the service
-    /// does not answer, or refuses the caller rather than the text.
+    /// does not answer or takes no more calls. See also
+    /// [`CallFailure::refuses_caller`].
     pub(crate) fn repeats(&self) -> bool {
-        matches!(
-            self,
-            Self::Timeout | Self::Throttled | Self::IoError | Self::ConfigError
-        )
+        matches!(self, Self::Timeout | Self::Throttled | Self::IoError)
     }
 
     pub(crate) fn bypass_tag(&self) -> &'static str {
@@ -613,6 +611,15 @@ impl AliyunFailure {
             Self::ConfigError => "aliyun_config_error",
         }
     }
+}
+
+/// Whether a call with another text would fail as this one did, which was
+/// answered with `code`: a body `Code` that names the credentials, or the
+/// OpenAPI gateway's for a wrong secret, which is HTTP 400.
+pub(crate) fn fails_alike(failure: &CallFailure<AliyunFailure>, code: &str) -> bool {
+    failure.failure.repeats()
+        || failure.refuses_caller()
+        || matches!(code, "401" | "403" | "408" | "SignatureDoesNotMatch")
 }
 
 /// What a body `Code: 400` means: the call's parameters were refused (an
@@ -1900,7 +1907,17 @@ mod tests {
             .respond_with(ResponseTemplate::new(503))
             .mount(&server)
             .await;
+        // What the service will not take in the first chunk says nothing about
+        // the next.
+        Mock::given(method("POST"))
+            .and(body_string_contains("REFUSED"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "Code": 400 })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
         let g = build(&server.uri(), "high", true);
+        let refused = format!("REFUSED{}LATER", "a".repeat(MAX_CONTENT_CHARS - 7));
+        assert!(g.check_input(&req(&refused)).await.is_block());
         let text = format!("{}LATER", "a".repeat(MAX_CONTENT_CHARS));
         assert!(g.check_input(&req(&text)).await.is_block());
         let clean = "a".repeat(MAX_CONTENT_CHARS + 1);

@@ -551,17 +551,25 @@ impl<K: Ord + Clone> WindowHold<K> {
 
     /// How far member `i` can judge each channel's text: to its end, but for
     /// text a `pii` match could still grow into, where a number cut short
-    /// reads as another.
+    /// reads as another. A local kind that only observes text by text judges
+    /// what has gone out: the relay's segment pass reads what is held when the
+    /// response ends, and would count it again.
     fn judged(&self, i: usize) -> BTreeMap<K, usize> {
         let m = &self.members[i];
         let grows = matches!(m.vouch, WindowVouch::ReleasePoint | WindowVouch::Observes);
+        let sent_only = self.observes_segments(i) && !m.guardrail.moderates_segments();
         self.channels
             .iter()
             .map(|(k, c)| {
-                let point = if grows && !c.ended {
-                    m.guardrail.stream_release_point(&c.text, c.text.len())
+                let upto = if sent_only {
+                    c.released - c.base
                 } else {
                     c.text.len()
+                };
+                let point = if grows && !(c.ended && upto == c.text.len()) {
+                    m.guardrail.stream_release_point(&c.text, upto)
+                } else {
+                    upto
                 };
                 (k.clone(), c.base + point)
             })
@@ -1714,11 +1722,12 @@ mod tests {
     /// Wherever the last release falls, against the text and in it.
     #[tokio::test]
     async fn a_monitored_value_is_counted_once_at_the_end_of_the_response() {
-        let table = aisix_core::ResourceTable::new();
-        for (i, row) in [
+        for size in [40, 400] {
+            let table = aisix_core::ResourceTable::new();
+            for (i, row) in [
             serde_json::json!({"name": "enforcing", "kind": "pii", "hook_point": "output",
                 "detectors": [{"type": "us_ssn", "action": "block"}],
-                "stream_processing_mode": "window", "window_size": 40, "window_overlap_size": 16}),
+                "stream_processing_mode": "window", "window_size": size, "window_overlap_size": 16}),
             serde_json::json!({"name": "monitored", "kind": "pii", "hook_point": "output",
                 "enforcement_mode": "monitor",
                 "stream_processing_mode": "window", "window_size": 64, "window_overlap_size": 16,
@@ -1730,31 +1739,35 @@ mod tests {
             let row: aisix_core::Guardrail = serde_json::from_value(row).unwrap();
             table.insert(aisix_core::ResourceEntry::new(format!("g{i}"), row, 1));
         }
-        let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
-            &table,
-            None,
-            &aisix_guardrails::GuardrailEmbedderSlot::none(),
-        ));
-        for (at, tail) in (0..60).flat_map(|at| (0..20).map(move |tail| (at, tail))) {
-            let text = format!("{}ann@example.com {}", "a ".repeat(at), "b ".repeat(tail));
-            let mut w = hold(Arc::clone(&chain));
-            let (mut hits, mut sent) = (Vec::new(), 0);
-            for c in text.chars() {
-                w.push(0, &c.to_string());
-                if w.due() {
-                    if let Some((_, h)) = w.scan_due("", 0, synth).await {
-                        hits.extend(h);
+            let chain: Arc<dyn Guardrail> = Arc::new(aisix_guardrails::build_chain_from_snapshot(
+                &table,
+                None,
+                &aisix_guardrails::GuardrailEmbedderSlot::none(),
+            ));
+            for (at, tail) in (0..60).flat_map(|at| (0..20).map(move |tail| (at, tail))) {
+                let text = format!("{}ann@example.com {}", "a ".repeat(at), "b ".repeat(tail));
+                let mut w = hold(Arc::clone(&chain));
+                let (mut hits, mut sent) = (Vec::new(), 0);
+                for c in text.chars() {
+                    w.push(0, &c.to_string());
+                    if w.due() {
+                        if let Some((_, h)) = w.scan_due("", 0, synth).await {
+                            hits.extend(h);
+                        }
+                        sent += w.release(|l| l.clone()).0[&0].bytes;
                     }
-                    sent += w.release(|l| l.clone()).0[&0].bytes;
                 }
+                if let Some((_, h)) = w.scan_rest("", synth).await {
+                    hits.extend(h);
+                }
+                // What the relay's segment pass reads: the text still held.
+                hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
+                let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
+                assert_eq!(
+                    counted, 1,
+                    "{size}: at {at}/{tail}, {sent} bytes sent: {hits:?}"
+                );
             }
-            if let Some((_, h)) = w.scan_rest("", synth).await {
-                hits.extend(h);
-            }
-            // What the relay's segment pass reads: the text still held.
-            hits.extend(check_local_texts(chain.as_ref(), vec![text[sent..].to_owned()]).1);
-            let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
-            assert_eq!(counted, 1, "at {at}/{tail}, {sent} bytes sent: {hits:?}");
         }
     }
 

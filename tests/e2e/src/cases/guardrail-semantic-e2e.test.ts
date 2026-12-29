@@ -60,6 +60,8 @@ interface EmbeddingMock {
   received(): string[][];
   /** How often a call came in while no other was open. */
   rounds(): number;
+  /** The most calls that were open at a time. */
+  peak(): number;
   close(): Promise<void>;
 }
 
@@ -99,9 +101,11 @@ async function startEmbeddingMock(
   const received: string[][] = [];
   let open = 0;
   let rounds = 0;
+  let peak = 0;
   const server: Server = createServer((req, res) => {
     res.on("error", () => {});
     if (open++ === 0) rounds++;
+    peak = Math.max(peak, open);
     res.on("close", () => open--);
     let raw = "";
     req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
@@ -167,6 +171,7 @@ async function startEmbeddingMock(
     baseUrl: `http://127.0.0.1:${port}`,
     received: () => received,
     rounds: () => rounds,
+    peak: () => peak,
     async close() {
       await new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -650,6 +655,7 @@ describe("semantic guardrail kind e2e", () => {
     const before = limitedEmbeddings.rounds();
     expect((await chat("limited-closed-chat", turns)).status).toBe(200);
     expect(limitedEmbeddings.rounds() - before).toBeLessThan(40);
+    expect(limitedEmbeddings.peak()).toBeLessThanOrEqual(8);
   });
 
   test("a text too long however divided follows fail_open and keeps other matches", async (ctx) => {

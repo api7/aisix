@@ -429,7 +429,7 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
       ctx.skip();
       return;
     }
-    await ensureGuardrailLive();
+    await waitStatusConfigSynced(app.metricsUrl, seed!);
     const send = (content: string) =>
       fetch(`${app!.proxyUrl}/v1/chat/completions`, {
         method: "POST",

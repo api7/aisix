@@ -216,6 +216,9 @@ struct MemoSlot {
     /// What the instance was built with besides the row.
     salt: Option<String>,
     outcome: RowBuild,
+    /// Since when a newer version of the row has failed to build for a reason
+    /// that is not the row's.
+    failing_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 type GuardrailEntry = Arc<aisix_core::resource::ResourceEntry<DomainGuardrail>>;
@@ -280,6 +283,7 @@ impl GuardrailInstances {
             if slot.salt == salt && (Arc::ptr_eq(&slot.row, entry) || slot.row.value == entry.value)
             {
                 slot.row = Arc::clone(entry);
+                slot.failing_since = None;
                 reuse.reused += 1;
                 return slot.outcome.clone();
             }
@@ -299,11 +303,12 @@ impl GuardrailInstances {
             embedder,
             salt.as_deref(),
         );
-        let previous = self.by_id.get(&entry.id).map(|slot| slot.outcome.clone());
-        let (serving, stale_since) = match (&built, previous) {
-            (Err(_), Some(previous)) => (
-                previous.serving,
-                previous.rejection.and_then(|r| r.serving_stale_since),
+        let (serving, stale_since) = match (&built, self.by_id.get(&entry.id)) {
+            (Err(_), Some(slot)) => (
+                slot.outcome.serving.clone(),
+                (slot.outcome.rejection.as_ref())
+                    .and_then(|r| r.serving_stale_since)
+                    .or(slot.failing_since),
             ),
             _ => (None, None),
         };
@@ -330,6 +335,9 @@ impl GuardrailInstances {
                 // Says nothing about the row, so the next build tries
                 // again rather than remembering it. The slot keeps the last
                 // good version, under the row that was built from.
+                if let Some(slot) = self.by_id.get_mut(&entry.id) {
+                    slot.failing_since = serving_stale_since;
+                }
                 return RowBuild {
                     serving,
                     rejection: Some(GuardrailBuildRejection {
@@ -367,6 +375,7 @@ impl GuardrailInstances {
                 row: Arc::clone(entry),
                 salt,
                 outcome: outcome.clone(),
+                failing_since: None,
             },
         );
         outcome
@@ -1682,6 +1691,7 @@ fn build_index_from_snapshot_reported(
     let mut attachment_entries = attachments.entries();
     attachment_entries.sort_by(|a, b| a.id.cmp(&b.id));
 
+    let mut stale = std::collections::HashMap::<String, RowBuild>::new();
     for attachment_arc in attachment_entries.iter() {
         let attachment = &attachment_arc.value;
         if let Some(exclusion) = &attachment.exclusion {
@@ -1750,10 +1760,22 @@ fn build_index_from_snapshot_reported(
             }
             GuardrailKind::Headroom(_) => continue,
             _ => {
-                let built =
-                    instances.instance(&guardrail_arc, bedrock_endpoint_url, embedder, &mut reuse);
-                if let Some(rejection) = built.rejection {
-                    rejected.entry(gid.clone()).or_insert(rejection);
+                // Tried again for its next attachment, the row could be built
+                // by then and serve two versions.
+                let built = match stale.get(gid) {
+                    Some(built) => RowBuild::clone(built),
+                    None => instances.instance(
+                        &guardrail_arc,
+                        bedrock_endpoint_url,
+                        embedder,
+                        &mut reuse,
+                    ),
+                };
+                if let Some(rejection) = &built.rejection {
+                    if !rejected.contains_key(gid) {
+                        rejected.insert(gid.clone(), rejection.clone());
+                        stale.insert(gid.clone(), built.clone());
+                    }
                 }
                 match built.serving {
                     Some((served, g)) => (served, IndexedGuardrail::Content(g)),
@@ -2466,12 +2488,14 @@ mod tests {
                 parse(&format!(r#"{{"name":"renamed",{config}}}"#)),
             ));
             crate::FAIL_HTTP_CLIENT.set(true);
+            let mut since = Vec::new();
             for _ in 0..2 {
                 let (chain, rejected) =
                     build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
                 assert_eq!(chain.applied().len(), 2, "{config}");
-                assert!(rejected[0].serving_stale_since.is_some(), "{config}");
+                since.push(rejected[0].serving_stale_since.expect("stale"));
             }
+            assert_eq!(since[0], since[1], "{config}");
             crate::FAIL_HTTP_CLIENT.set(false);
             let (chain, rejected) =
                 build_chain_from_snapshot_reported(&table, None, &none, &mut instances);
@@ -3797,14 +3821,14 @@ mod tests {
         }
         let _reset = Reset;
         crate::FAIL_HTTP_CLIENT.set(true);
+        let row = |name: &str| {
+            let script = "export function checkInput() { return { action: 'none' }; }";
+            parse(&format!(
+                r#"{{"name":"{name}","kind":"custom","script":"{script}"}}"#
+            ))
+        };
         let guardrails: ResourceTable<DomainGuardrail> = ResourceTable::default();
-        guardrails.insert(entry(
-            "remote",
-            "g-1",
-            parse(
-                r#"{"name":"remote","kind":"custom","script":"export function checkInput() { return { action: 'none' }; }"}"#,
-            ),
-        ));
+        guardrails.insert(entry("remote", "g-1", row("remote")));
         let attachments: ResourceTable<GuardrailAttachment> = ResourceTable::default();
         for id in ["a-1", "a-2"] {
             attachments.insert(attachment_entry(
@@ -3812,14 +3836,25 @@ mod tests {
                 parse_attachment(r#"{"guardrail_id":"g-1","scope_type":"env","priority":50}"#),
             ));
         }
-        let (index, rejected, reuse) = build_index_from_snapshot_reported(
-            &guardrails,
-            &attachments,
-            None,
-            &GuardrailEmbedderSlot::none(),
-            &mut GuardrailInstances::default(),
-        );
-        assert_eq!((index.len(), rejected.len(), reuse.constructed), (0, 1, 1));
+        let mut instances = GuardrailInstances::default();
+        let mut build = || {
+            let (index, rejected, reuse) = build_index_from_snapshot_reported(
+                &guardrails,
+                &attachments,
+                None,
+                &GuardrailEmbedderSlot::none(),
+                &mut instances,
+            );
+            (index.len(), rejected.len(), reuse.constructed)
+        };
+        assert_eq!(build(), (0, 1, 1));
+
+        // Nor for a row whose last good version stays in force.
+        crate::FAIL_HTTP_CLIENT.set(false);
+        assert_eq!(build(), (2, 0, 1));
+        guardrails.insert(entry("remote", "g-1", row("renamed")));
+        crate::FAIL_HTTP_CLIENT.set(true);
+        assert_eq!(build(), (2, 1, 1));
     }
 
     #[tokio::test]
@@ -4381,6 +4416,7 @@ mod tests {
             texts: &[String],
             _cacheable: bool,
             _timeout: std::time::Duration,
+            _open: &tokio::sync::Semaphore,
         ) -> Result<crate::Embedded, crate::EmbedError> {
             Ok(crate::Embedded {
                 model: "stub-embedder".to_owned(),

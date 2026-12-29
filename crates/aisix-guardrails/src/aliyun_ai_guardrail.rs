@@ -204,7 +204,7 @@ impl AliyunAiGuardrail {
     /// and so does the first that fails when failing closed. Failing open, a
     /// chunk whose call failed passes as it is and the rest is still checked,
     /// except that no call is made once one of those sharing `stalled` failed
-    /// in a way every other would ([`AliyunFailure::repeats`]).
+    /// in a way every other would ([`crate::aliyun::fails_alike`]).
     async fn scan(
         &self,
         joined: Arc<String>,
@@ -238,7 +238,7 @@ impl AliyunAiGuardrail {
             let reply = match outcome {
                 Ok(reply) => reply,
                 Err(failure) => {
-                    let repeats = failure.failure.repeats();
+                    let repeats = crate::aliyun::fails_alike(&failure, &diag.code);
                     let verdict = self.handle_failure(failure, &diag, fail_open);
                     if verdict.is_block() {
                         scan.verdict = verdict;

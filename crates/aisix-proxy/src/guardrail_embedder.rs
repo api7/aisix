@@ -69,6 +69,7 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
         texts: &[String],
         cacheable: bool,
         timeout: Duration,
+        open: &tokio::sync::Semaphore,
     ) -> Result<Embedded, EmbedError> {
         if texts.is_empty() {
             // No call, so nothing resolved and nothing to name. Safe
@@ -130,6 +131,7 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
                     timeout: Some(timeout),
                     request_id: "guardrail-semantic",
                     purpose: aisix_obs::InternalCallPurpose::GuardrailEmbedding,
+                    open,
                 },
                 &misses,
             )

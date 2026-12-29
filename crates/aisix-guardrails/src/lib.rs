@@ -423,6 +423,9 @@ pub trait GuardrailEmbedder: Send + Sync + 'static {
     /// chain rebuild does not re-embed them. Request-derived text passes
     /// `false`: its cardinality is unbounded and caching it would grow
     /// without limit.
+    ///
+    /// `open` is shared by every call of one check: each upstream call holds
+    /// a permit, so together they stay within it.
     async fn embed(
         &self,
         model_alias: &str,
@@ -430,6 +433,7 @@ pub trait GuardrailEmbedder: Send + Sync + 'static {
         texts: &[String],
         cacheable: bool,
         timeout: std::time::Duration,
+        open: &tokio::sync::Semaphore,
     ) -> Result<Embedded, EmbedError>;
 }
 
@@ -1091,7 +1095,7 @@ impl SegmentsOutcome {
 /// Calls one check has open at a provider at a time, for a kind that calls it
 /// once per text: a tool call can carry hundreds of texts, and a self-hosted
 /// service is typically one container.
-pub(crate) const MAX_CONCURRENT_CALLS: usize = 8;
+pub const MAX_CONCURRENT_CALLS: usize = 8;
 
 /// What enforcement can do with one [`ScanSegment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
