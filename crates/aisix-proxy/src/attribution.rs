@@ -1638,6 +1638,14 @@ pub(crate) fn note_passthrough_route(route: &str) {
     });
 }
 
+/// [`note_target`] for a passthrough route, which names no model.
+pub(crate) fn note_passthrough_target(provider: &str, provider_key_id: &str) {
+    with(|r| {
+        r.provider = provider.to_string();
+        r.provider_key_id = provider_key_id.to_string();
+    });
+}
+
 /// Note the MCP server the request addressed, and the tool its JSON-RPC body
 /// named. Called twice: once with an empty `tool` before the body is read,
 /// so a cancel during the upload still reports the server a scoped entry

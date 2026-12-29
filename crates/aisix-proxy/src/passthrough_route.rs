@@ -120,7 +120,7 @@ use crate::state::ProxyState;
 /// Bounded `model` metric label for passthrough-route requests. Route
 /// traffic resolves no Model; per-route attribution lives on the usage
 /// event (`passthrough_route_name`), not in Prometheus label space.
-const PASSTHROUGH_MODEL_LABEL: &str = "passthrough";
+pub(crate) const PASSTHROUGH_MODEL_LABEL: &str = "passthrough";
 
 /// `provider` metric label for `forward_client` routes, which have no
 /// ProviderKey to take a provider name from.
@@ -1179,6 +1179,15 @@ async fn dispatch(
         .as_ref()
         .map(|pk| pk.id.as_str())
         .unwrap_or_default();
+    let provider_label = pk_entry
+        .as_ref()
+        .map(|pk| pk.value.provider.to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| BYO_PROVIDER_LABEL.to_string());
+    crate::attribution::note_passthrough_target(
+        &provider_label,
+        if caller_credential { "" } else { pk_id },
+    );
     let send_fut = builder.send();
     let sent = match exchange_timeout {
         Some(d) => match tokio::time::timeout(d, send_fut).await {
@@ -1226,11 +1235,7 @@ async fn dispatch(
         state: state.clone(),
         route_name: route.name.clone(),
         trace: client.trace.clone(),
-        provider_label: pk_entry
-            .as_ref()
-            .map(|pk| pk.value.provider.to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| BYO_PROVIDER_LABEL.to_string()),
+        provider_label,
         pk_id: pk_id.to_owned(),
         method: method.clone(),
         path: path.clone(),

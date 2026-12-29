@@ -508,9 +508,28 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
         // labels as the passthrough_route family; unclaimed paths reach
         // the router's miss path and are labelled here only by the
         // pre-routing in-flight gauge, which must stay bounded (#451).
+        // The label itself reads as itself, for a caller that already has it.
+        "/passthrough_route" => "/passthrough_route",
         _ if path.starts_with("/passthrough/") => "/passthrough_route",
         _ => "other",
     }
+}
+
+/// The endpoint label of a request: the passthrough family's when a route
+/// claimed it before routing, whatever typed route its path looks like.
+fn request_endpoint_label<B>(request: &Request<B>) -> &'static str {
+    if is_passthrough_dispatch(request) {
+        "/passthrough_route"
+    } else {
+        normalize_endpoint_label(request.uri().path())
+    }
+}
+
+fn is_passthrough_dispatch<B>(request: &Request<B>) -> bool {
+    request
+        .extensions()
+        .get::<passthrough_route::PassthroughDispatch>()
+        .is_some()
 }
 
 /// Protocol family a route speaks, keyed off the normalized endpoint label.
@@ -692,7 +711,9 @@ async fn record_request_telemetry(
     // attacker-controlled — the `/passthrough/:provider/*rest` wildcard
     // suffix (or any 404 path) would otherwise let an unauthenticated
     // caller mint unbounded Prometheus time series (#451).
-    let endpoint = normalize_endpoint_label(request.uri().path());
+    let endpoint = request_endpoint_label(&request);
+    // A streamed answer's wire follows the path, whoever claimed it.
+    let output_endpoint = normalize_endpoint_label(request.uri().path());
     let version = request.version();
     let expects_continue = request.headers().contains_key(header::EXPECT);
     // The cell the handler fills in as it resolves the model and picks a
@@ -710,15 +731,7 @@ async fn record_request_telemetry(
         .map(|r| r.0.clone())
         .unwrap_or_default();
     let started = std::time::Instant::now();
-    let surface = if request
-        .extensions()
-        .get::<passthrough_route::PassthroughDispatch>()
-        .is_some()
-    {
-        Some(operation::PASSTHROUGH)
-    } else {
-        operation::surface_for_endpoint(endpoint)
-    };
+    let surface = operation::surface_for_endpoint(endpoint);
     let sse = sse_diagnostics::SseRequest::new(
         &state,
         &snapshot,
@@ -747,11 +760,20 @@ async fn record_request_telemetry(
     // request span this middleware runs in, since the guard writes it from
     // `Drop`.
     attribution.track(tracing::Span::current());
+    let declared_length = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let (abandoned_tx, abandoned) = tokio::sync::oneshot::channel();
     let request = request.map(|body| {
         axum::body::Body::new(RequestBodyCounter {
             inner: body,
             cell: attribution.clone(),
             begun: false,
+            declared_length,
+            received: 0,
+            abandoned: Some(abandoned_tx),
         })
     });
     let mut guard = ClientCancelGuard {
@@ -803,14 +825,23 @@ async fn record_request_telemetry(
             "request arrived while draining"
         );
     }
-    let mut response = attribution::scope(attribution, next.run(request)).await;
+    let handled = tokio::select! {
+        biased;
+        response = attribution::scope(attribution, next.run(request)) => Some(response),
+        // Drops the handler, as hyper does when the caller leaves later.
+        Ok(()) = abandoned => None,
+    };
+    let Some(mut response) = handled else {
+        drop(guard);
+        return axum::response::IntoResponse::into_response(axum::http::StatusCode::BAD_REQUEST);
+    };
     // The head exists; from here the guard rides the body (see `GuardPhase`).
     if let Some(unread) = guard.attribution.handler_returned() {
         let discarded = guard.attribution.request_body_discarded();
         settle_unread_body(&version, expects_continue, discarded, unread, &mut response).await;
     }
     guard.attribution.note_head_written();
-    capture_streamed_output(&state, endpoint, &response, &guard.attribution);
+    capture_streamed_output(&state, output_endpoint, &response, &guard.attribution);
     guard.attribution.sse_response_head(&response);
     guard.phase = GuardPhase::Body {
         owed: response.status().is_success()
@@ -998,6 +1029,52 @@ struct RequestBodyCounter {
     inner: axum::body::Body,
     cell: std::sync::Arc<attribution::RequestAttribution>,
     begun: bool,
+    declared_length: Option<u64>,
+    received: u64,
+    /// Told when the caller goes away part-way through the body. hyper drops
+    /// the handler only for a caller that leaves later; here it fails the
+    /// read, or over HTTP/2 ends the body short of its declared length.
+    abandoned: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl RequestBodyCounter {
+    /// Whether `polled` says the caller is gone, and the middleware was there
+    /// to be told. A body read only to be discarded keeps its own verdict.
+    fn report_abandoned(
+        &mut self,
+        polled: &std::task::Poll<Option<Result<http_body::Frame<axum::body::Bytes>, axum::Error>>>,
+    ) -> bool {
+        let gone = match polled {
+            std::task::Poll::Ready(Some(Err(e))) => is_connection_loss(e),
+            std::task::Poll::Ready(None) => self
+                .declared_length
+                .is_some_and(|declared| self.received < declared),
+            _ => false,
+        };
+        gone && !self.cell.request_body_discarded()
+            && self.abandoned.take().is_some_and(|tx| tx.send(()).is_ok())
+    }
+}
+
+/// Whether reading a request body failed because the connection ended, as
+/// opposed to the caller having framed it wrongly.
+fn is_connection_loss(error: &axum::Error) -> bool {
+    use std::error::Error;
+    use std::io::ErrorKind;
+    let mut source: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            );
+        }
+        source = e.source();
+    }
+    false
 }
 
 impl axum::body::HttpBody for RequestBodyCounter {
@@ -1011,9 +1088,13 @@ impl axum::body::HttpBody for RequestBodyCounter {
         let this = &mut *self;
         this.begun = true;
         let polled = std::pin::Pin::new(&mut this.inner).poll_frame(cx);
+        if this.report_abandoned(&polled) {
+            return std::task::Poll::Pending;
+        }
         match &polled {
             std::task::Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
+                    this.received += data.len() as u64;
                     this.cell.add_request_bytes(data.len() as u64);
                 }
                 if this.inner.is_end_stream() {
@@ -1267,6 +1348,7 @@ impl ClientCancelGuard {
         let latency = self.started.elapsed();
         let resolved = self.attribution.get();
         let cancel_ctx = self.attribution.take_cancel_context();
+        let passthrough = !cancel_ctx.route.passthrough_route.is_empty();
         // A response whose handler already wrote the request's terminal
         // event is complete; a caller that never reads it has not made it
         // any less complete. `cancel::emit` refuses to double the EVENT on
@@ -1358,7 +1440,9 @@ impl ClientCancelGuard {
         // (#451), and its samples must land on the SAME label values the
         // request families use for the same target.
         let snap = self.state.snapshot.load();
-        let model = if resolved.requested_model.is_empty() {
+        let model = if passthrough {
+            std::borrow::Cow::Borrowed(passthrough_route::PASSTHROUGH_MODEL_LABEL)
+        } else if resolved.requested_model.is_empty() {
             std::borrow::Cow::Borrowed("unknown")
         } else {
             usage_attr::metric_model_label(&snap, &resolved.requested_model)
@@ -1370,7 +1454,11 @@ impl ClientCancelGuard {
             resolved_pk.labels()
         };
         self.state.metrics.record_client_cancelled(CancelledLabels {
-            endpoint: self.endpoint,
+            endpoint: if passthrough {
+                "/passthrough_route"
+            } else {
+                self.endpoint
+            },
             model: model.as_ref(),
             provider_key_id: pk.id(),
             provider_key_name: pk.name(),
@@ -1450,7 +1538,7 @@ async fn enforce_request_body_limit(
     // before route matching, so the raw path is unvalidated
     // caller-controlled text — the same reason the metric labels are
     // collapsed (#451).
-    let endpoint = normalize_endpoint_label(path);
+    let endpoint = request_endpoint_label(&request);
     let first = content_lengths.next();
     if content_lengths.next().is_some() {
         return reject::reject_before_dispatch(
@@ -1484,7 +1572,16 @@ async fn enforce_request_body_limit(
             // The refusal was decided before the body was read, so the line
             // reports no request size even though the drain reads it.
             attribution::note_request_body_discarded();
-            let drain = drain_body(request.into_body()).await;
+            // A client waiting for `100 Continue` has sent nothing yet, and
+            // reading is what would tell it to start.
+            let drain = if request.headers().contains_key(header::EXPECT) {
+                Drain {
+                    bytes: 0,
+                    outcome: DrainOutcome::Skipped,
+                }
+            } else {
+                drain_body(request.into_body()).await
+            };
             record_body_limit_rejection(
                 &state,
                 endpoint,
@@ -1575,6 +1672,9 @@ enum DrainOutcome {
     Timeout,
     /// The caller's stream errored mid-drain: it went away on its own.
     ClientReadError,
+    /// The caller asked before sending (`Expect: 100-continue`), so there
+    /// was nothing to drain.
+    Skipped,
 }
 
 impl DrainOutcome {
@@ -1584,6 +1684,7 @@ impl DrainOutcome {
             DrainOutcome::CapReached => "cap_reached",
             DrainOutcome::Timeout => "timeout",
             DrainOutcome::ClientReadError => "client_read_error",
+            DrainOutcome::Skipped => "skipped",
         }
     }
 }
@@ -1669,7 +1770,10 @@ fn record_body_limit_rejection(
         .record_body_limit_rejection(endpoint, inbound_protocol, drain.outcome.as_str());
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    if drain.outcome == DrainOutcome::Completed {
+    if matches!(
+        drain.outcome,
+        DrainOutcome::Completed | DrainOutcome::Skipped
+    ) {
         tracing::info!(
             target: "aisix::body_limit",
             request_id,
@@ -1719,7 +1823,7 @@ fn warn_allowed(outcome: DrainOutcome) -> bool {
         DrainOutcome::CapReached => 0,
         DrainOutcome::Timeout => 1,
         DrainOutcome::ClientReadError => 2,
-        DrainOutcome::Completed => return false,
+        DrainOutcome::Completed | DrainOutcome::Skipped => return false,
     };
     let now = (PROCESS_START.elapsed().as_millis() as u64).max(1);
     let last = LAST_WARN_MS[slot].load(Ordering::Relaxed);
