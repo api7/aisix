@@ -136,7 +136,11 @@ impl AadCredentials {
                     None,
                 ));
             }
-            if !(host.starts_with("https://") || host.starts_with("http://")) {
+            // The scheme is case-insensitive (RFC 3986 §3.1).
+            let scheme = host.split_once("://").map(|(scheme, _)| scheme);
+            if !scheme
+                .is_some_and(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+            {
                 return Err(BridgeError::invalid_upstream_endpoint(
                     "azure aad credentials.authority_host must use http:// or https:// \
                      scheme",
@@ -794,6 +798,7 @@ mod tests {
         for host in [
             "https://login.microsoftonline.us:8443",
             "https://login.microsoftonline.us/",
+            "HTTPS://login.microsoftonline.us",
         ] {
             let creds = AadCredentials {
                 tenant_id: "t".into(),
