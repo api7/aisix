@@ -1,4 +1,7 @@
 import { randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
   fileId,
@@ -24,11 +27,13 @@ const DENIED = "aisix-e2e-denied";
 describe("credentials read from a cloud's secret service", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let dir: string | undefined;
 
   afterEach(async () => {
     await app?.exit();
     await upstream?.close();
-    app = upstream = undefined;
+    if (dir) await rm(dir, { recursive: true });
+    app = upstream = dir = undefined;
   });
 
   test.for(["aws", "azure", "gcp"] as const)(
@@ -53,8 +58,10 @@ describe("credentials read from a cloud's secret service", () => {
         [`${store}-secondary`, `$secret://${store}/${cloud.json}#secondary_api_key`],
         [`${store}-denied`, `$secret://${store}/${DENIED}`],
       ]);
+      dir = await mkdtemp(join(tmpdir(), "aisix-e2e-cloud-"));
       app = await spawnApp({
         logLevel: "info",
+        extraEnv: await cloud.environment(dir),
         resourcesFile: JSON.stringify({
           _format_version: "2",
           secret_stores: connections.map(([name, config]) => ({

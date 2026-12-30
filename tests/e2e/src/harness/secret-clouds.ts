@@ -1,4 +1,6 @@
 import { createHash, createHmac, createSign, randomUUID } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 /**
  * A cloud's real secret service, with the two test secrets this repository's
@@ -9,6 +11,8 @@ export interface SecretCloud {
   type: "aws" | "azure" | "gcp";
   /** The `secret_stores` connections to read it with, by what they show. */
   connections: Record<string, unknown>;
+  /** What makes the test identity the gateway's own, for `ambient`. Files go to `dir`. */
+  environment(dir: string): Promise<Record<string, string>>;
   /** A plain secret, and one whose JSON has `primary_api_key` and `secondary_api_key`. */
   plain: string;
   json: string;
@@ -44,7 +48,12 @@ function aws(): SecretCloud | undefined {
     connections: {
       user: { region: env.REGION, auth },
       role: { region: env.REGION, auth: { ...auth, role_arn: env.ROLE_ARN, external_id: env.EXTERNAL_ID } },
+      ambient: { region: env.REGION, auth: { type: "default_chain" } },
     },
+    environment: async () => ({
+      AWS_ACCESS_KEY_ID: env.ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: env.SECRET_ACCESS_KEY,
+    }),
     plain: env.PLAIN_SECRET_NAME,
     json: env.JSON_SECRET_NAME,
     async write(name, value) {
@@ -92,7 +101,13 @@ function azure(): SecretCloud | undefined {
           client_secret: env.CLIENT_SECRET,
         },
       },
+      ambient: { vault_url: env.VAULT_URL, auth: { type: "default_chain" } },
     },
+    environment: async () => ({
+      AZURE_TENANT_ID: env.TENANT_ID,
+      AZURE_CLIENT_ID: env.CLIENT_ID,
+      AZURE_CLIENT_SECRET: env.CLIENT_SECRET,
+    }),
     plain: env.PLAIN_SECRET_NAME,
     json: env.JSON_SECRET_NAME,
     async write(name, value) {
@@ -146,6 +161,12 @@ function gcp(): SecretCloud | undefined {
         project_id: env.PROJECT_ID,
         auth: { type: "service_account", service_account_json: env.SERVICE_ACCOUNT_JSON },
       },
+      ambient: { project_id: env.PROJECT_ID, auth: { type: "default_chain" } },
+    },
+    async environment(dir) {
+      const file = join(dir, "google.json");
+      await writeFile(file, env.SERVICE_ACCOUNT_JSON, { mode: 0o600 });
+      return { GOOGLE_APPLICATION_CREDENTIALS: file };
     },
     plain: env.PLAIN_SECRET_NAME,
     json: env.JSON_SECRET_NAME,
