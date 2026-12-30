@@ -211,6 +211,9 @@ impl Unparsed {
 /// More keys than this in one object are not compared with each other.
 const MAX_KEYS: usize = 64;
 
+/// serde_json builds something else than an object from one with such a key.
+const SERDE_JSON_KEY: &str = "$serde_json::private::";
+
 #[derive(Default)]
 struct Walked<'de> {
     found: Found,
@@ -223,7 +226,7 @@ impl<'de> Walked<'de> {
     /// go by the other one of two equal keys.
     fn key<E: Error>(&mut self, object: usize, key: &'de str) -> Result<(), E> {
         let known = &self.keys[object..];
-        if known.len() == MAX_KEYS || known.contains(&key) {
+        if known.len() == MAX_KEYS || known.contains(&key) || key.starts_with(SERDE_JSON_KEY) {
             return Err(E::custom("not a usual object"));
         }
         self.keys.push(key);
@@ -636,6 +639,8 @@ mod tests {
             // What the gateway writes is not what the client wrote.
             r#"{"model":"m","messages":[18446744073709551616]}"#,
             r#"{"model":"m","seed":-9223372036854775809}"#,
+            r#"{"model":"m","metadata":{"$serde_json::private::RawValue":"1"}}"#,
+            r#"{"$serde_json::private::RawValue":"{","model":"m","messages":[]}"#,
             // Escapes where the gateway compares.
             r#"{"model":"m","messages":[{"type":"\u0074hinking"}]}"#,
             r#"{"model":"m","messages":[{"id":"\u0074oolu"}]}"#,
