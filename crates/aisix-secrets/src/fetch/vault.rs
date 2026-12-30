@@ -22,12 +22,13 @@ const RENEWAL_TICK: Duration = Duration::from_secs(5);
 /// Bound on a login or its renewal.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How old a login must be for a plain refusal to be answered with another
-/// one. Policies are bound to a token when it is issued, so a new token may
-/// be allowed more; but every login of a role costs a lease and perhaps a use
-/// of its SecretID, and a secret that stays forbidden is asked for again
-/// every minute.
-const STALE_LOGIN: Duration = Duration::from_secs(600);
+/// A plain refusal is answered with a new login, since policies are bound to
+/// a token when it is issued. One that changes nothing is not repeated for
+/// this long, doubling up to [`MAX_RELOGIN_DELAY`]: each costs a lease and
+/// perhaps a use of the SecretID, and a secret that stays forbidden is asked
+/// for again every minute.
+const RELOGIN_DELAY: Duration = Duration::from_secs(60);
+const MAX_RELOGIN_DELAY: Duration = Duration::from_secs(3600);
 
 pub(super) struct VaultFetcher {
     http: reqwest::Client,
@@ -44,11 +45,14 @@ struct Login {
     failures: u32,
     /// Why the last login failed, until it may be tried again.
     failed: Option<SecretError>,
+    /// The logins made in a row because of a plain refusal, and when the next
+    /// one may be.
+    relogins: u32,
+    relogin_at: Option<Instant>,
 }
 
 struct Token {
     value: String,
-    issued_at: Instant,
     /// `None` when it does not expire, or nothing says when.
     expires_at: Option<Instant>,
     renew_at: Option<Instant>,
@@ -80,7 +84,6 @@ impl Token {
         let now = Instant::now();
         Self {
             value,
-            issued_at: now,
             expires_at: lease.map(|lease| now + lease),
             renew_at: lease.filter(|_| renewable).map(|lease| now + lease * 2 / 3),
         }
@@ -214,14 +217,16 @@ impl VaultFetcher {
     /// read is no longer any good.
     async fn token(&self, refused: Option<(&str, &Answer)>) -> Result<String, SecretError> {
         let mut login = self.login.lock().await;
-        if let Some(token) = &login.token {
-            let replace = refused.is_some_and(|(value, answer)| {
-                value == token.value
-                    && (is_invalid_token(answer) || token.issued_at.elapsed() >= STALE_LOGIN)
+        let mut relogins = 0;
+        if let Some(token) = login.token.as_ref().filter(|token| token.is_live()) {
+            let refused = refused.filter(|(value, _)| *value == token.value);
+            let replace = refused.is_some_and(|(_, answer)| {
+                is_invalid_token(answer) || login.relogin_at.is_none_or(|at| Instant::now() >= at)
             });
-            if token.is_live() && !replace {
+            if !replace {
                 return Ok(token.value.clone());
             }
+            relogins = login.relogins + 1;
         }
         if let Some(failed) = &login.failed {
             if failed.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -241,8 +246,12 @@ impl VaultFetcher {
         match signed_in {
             Ok(token) => {
                 let value = token.value.clone();
+                let delay = RELOGIN_DELAY * 2u32.pow(relogins.saturating_sub(1).min(6));
                 *login = Login {
                     token: Some(token),
+                    relogins,
+                    relogin_at: (relogins > 0)
+                        .then(|| Instant::now() + delay.min(MAX_RELOGIN_DELAY)),
                     ..Login::default()
                 };
                 Ok(value)
@@ -355,10 +364,7 @@ impl VaultFetcher {
                     auth: Some(auth), ..
                 },
             ))) if status.is_success() => {
-                *token = Token {
-                    issued_at: token.issued_at,
-                    ..Token::new(auth.client_token, auth.lease_duration, auth.renewable)
-                };
+                *token = Token::new(auth.client_token, auth.lease_duration, auth.renewable);
             }
             _ => {
                 tracing::debug!(
@@ -587,7 +593,6 @@ mod tests {
         assert_eq!(read(&fetcher).await.unwrap(), "a");
         assert_eq!(requests(&server, LOGIN).await, 1);
         drop(t1);
-        elapse(601).await;
         assert_eq!(read(&fetcher).await.unwrap(), "b");
         assert_eq!(requests(&server, LOGIN).await, 2);
         // Refused with a fresh login: it is the policy, however often it is
@@ -596,9 +601,12 @@ mod tests {
             assert_eq!(read(&fetcher).await, Err("permission_denied"));
         }
         assert_eq!(requests(&server, LOGIN).await, 2);
-        elapse(601).await;
-        assert_eq!(read(&fetcher).await, Err("permission_denied"));
-        assert_eq!(requests(&server, LOGIN).await, 3);
+        // A policy the role got since is found, at growing intervals.
+        for (wait, logins) in [(61, 3), (61, 3), (60, 4), (121, 4)] {
+            elapse(wait).await;
+            assert_eq!(read(&fetcher).await, Err("permission_denied"));
+            assert_eq!(requests(&server, LOGIN).await, logins);
+        }
     }
 
     #[tokio::test]
