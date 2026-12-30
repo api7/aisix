@@ -1666,6 +1666,7 @@ pub(crate) fn emit_usage(
             event.attempt_index,
             event.upstream_latency_ms,
             dispatched,
+            crate::attribution::response_over(),
         )
     });
     // Tell the request's own cell that an event has gone out, so a cancel
