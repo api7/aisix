@@ -3091,7 +3091,9 @@ struct TranscriptScan {
 /// A JSON body is decodable by construction — `serde_json` produced the
 /// strings — so only the plain-text fallback can report otherwise.
 fn transcription_output_text(body: &[u8]) -> TranscriptScan {
-    if let Ok(json) = serde_json::from_slice::<Value>(body) {
+    // A plain-text transcript of digits alone is JSON too, a number.
+    let json = serde_json::from_slice::<Value>(body).ok();
+    if let Some(json) = json.filter(Value::is_object) {
         let mut parts: Vec<&str> = Vec::new();
         if let Some(t) = json.get("text").and_then(|t| t.as_str()) {
             parts.push(t);
@@ -4068,6 +4070,17 @@ fn emit_access_log(
 // from there to avoid creating multiple global Clients.
 #[cfg(test)]
 mod tests {
+    /// A `text` transcript of digits alone is a JSON document too.
+    #[test]
+    fn a_transcript_of_digits_alone_is_read() {
+        assert_eq!(
+            super::transcription_output_text(b"13812345678").text,
+            "13812345678"
+        );
+        let json = super::transcription_output_text(br#"{"text":"13812345678"}"#);
+        assert_eq!(json.text, "13812345678");
+    }
+
     #[tokio::test]
     async fn audio_events_survive_every_chunking() {
         use futures::StreamExt as _;

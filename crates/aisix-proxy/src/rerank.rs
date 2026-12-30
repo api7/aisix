@@ -384,7 +384,7 @@ async fn dispatch(
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
-    if !resolved_chain.is_empty() {
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
         let chat = rerank_input_to_chat(&model_name, &*body);
         // A mask rewrites the body in place, before it is forwarded (#932).
         let verdict = crate::redact::screen_body(

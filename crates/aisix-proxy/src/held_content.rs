@@ -50,6 +50,12 @@ impl HeldBuffer {
         self.raw = self.raw.saturating_add(raw);
     }
 
+    /// Undo [`Self::hold`] of a frame that is no longer held.
+    pub(crate) fn release(&mut self, content: usize, raw: usize) {
+        self.content = self.content.saturating_sub(content);
+        self.raw = self.raw.saturating_sub(raw);
+    }
+
     /// The generated content held.
     pub(crate) fn content(&self) -> usize {
         self.content

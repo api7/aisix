@@ -3485,7 +3485,7 @@ pub fn build_responses_bridge_stream(
                                     crate::chunk_window::WindowStep::Released(chunks) => release = chunks,
                                     end => window_end = Some(end),
                                 }
-                                held_bytes.set(held_chunks.iter().map(crate::held_content::chat_chunk_raw).sum());
+                                held_bytes.set(w.held_raw());
                             }
                         }
                     }
