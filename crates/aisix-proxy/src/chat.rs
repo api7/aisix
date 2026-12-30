@@ -46,6 +46,7 @@ use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
+use crate::stream_tail::StreamTail;
 
 /// Header set on every non-streaming response indicating whether the
 /// response came from the cache (`hit`), the upstream (`miss`), or the
@@ -2601,7 +2602,11 @@ async fn dispatch(
             reservation.merge(member);
         }
         let post_stream_keys = reservation.keys();
-        let stream_concurrency_hold = reservation.into_stream_hold();
+        let tail = StreamTail::new(
+            &state.livez,
+            (reservation.into_stream_hold(), in_flight_hold),
+        );
+        let tail_c = tail.clone();
         // Capture everything the stream-completion callback needs so
         // it can fire `emit_usage_event` once the terminal SSE chunk
         // has yielded its `usage` block. Telemetry emission has to
@@ -2898,9 +2903,8 @@ async fn dispatch(
             // completed (or was cancelled). on_complete is fired by the
             // CompleteOnDrop guard on both paths, so the permit is held
             // for the stream's full lifetime and never leaked (#450).
-            drop(stream_concurrency_hold);
-            // Same lifetime for the least_busy in-flight count.
-            drop(in_flight_hold);
+            // The least_busy in-flight count has the same lifetime.
+            tail_c.release();
         };
         let answer_finish = AnswerFinish::for_request(&req.model, req);
         let response = match upstream {
@@ -2924,6 +2928,7 @@ async fn dispatch(
                     // Single upstream: nothing pre-incurred, so no usage to fold in.
                     None,
                     Some(estimator),
+                    tail,
                     on_complete,
                 );
                 let mut response = Sse::new(sse_stream);
@@ -2940,6 +2945,7 @@ async fn dispatch(
                     winner_attempt_started,
                     content_cap,
                     Some(estimator),
+                    tail,
                     on_complete,
                 );
                 let mut response = Response::new(axum::body::Body::from_stream(
@@ -4737,6 +4743,11 @@ async fn dispatch_ensemble(
         // handled (snapshot keys before consuming into the owned guard).
         let judge_post_stream_keys = judge_reservation.keys();
         let judge_concurrency_hold = judge_reservation.into_stream_hold();
+        let tail = StreamTail::new(
+            &state.livez,
+            (stream_concurrency_hold, judge_concurrency_hold),
+        );
+        let tail_c = tail.clone();
 
         // Token-estimation fallback (AISIX-Cloud#1074) for the streamed
         // judge: `comp` carries the JUDGE's stream-only counts, so the
@@ -4765,6 +4776,7 @@ async fn dispatch_ensemble(
             client_requested_usage,
             Some(panel_usage_sum),
             Some(judge_estimator),
+            tail,
             move |comp: StreamCompletion| {
                 // Fresh snapshot at stream end, shared by every emit in this
                 // closure (#941) — see the single-model streaming path.
@@ -4870,8 +4882,7 @@ async fn dispatch_ensemble(
                 );
                 // Release the concurrency permit(s) now the stream is done
                 // (or was cancelled) — on_complete fires on both paths (#450).
-                drop(stream_concurrency_hold);
-                drop(judge_concurrency_hold);
+                tail_c.release();
             },
         );
         let mut response = Sse::new(sse_stream);
@@ -6936,6 +6947,7 @@ fn build_sse_stream<F>(
     // Token-estimation fallback context (AISIX-Cloud#1074); see
     // `CompleteOnDrop::estimator`.
     estimator: Option<crate::token_estimate::Estimator>,
+    tail: StreamTail,
     on_complete: F,
 ) -> impl Stream<Item = Result<Event, Infallible>>
 where
@@ -6948,6 +6960,7 @@ where
     // any chunk reached the wire (#419).
     let delivered = Arc::new(AtomicU32::new(0));
     let delivered_for_drop = Arc::clone(&delivered);
+    let wrapper = tail.clone();
     let inner = async_stream::stream! {
         // Hold on_complete + the running StreamCompletion accumulator
         // inside a Drop guard so on_complete fires even on client-
@@ -7637,68 +7650,6 @@ where
                         pending_bytes.clear();
                     }
                 }
-            } else if let (Some(content), Some(ctx)) =
-                (content_buffer.as_ref(), output_guardrail.as_ref())
-            {
-                // EndOfStreamCheck: scan content + tool-call text (#448 parity).
-                let none = ChoiceTexts::default();
-                let calls = tool_calls_buf.as_ref().unwrap_or(&none);
-                let synthesized = whole_scan_response(stream_scan_response(guard.comp())(String::new()), content, calls, "");
-                // Every kind that reads slots judges the ones the buffered
-                // branch's mask walker would rewrite, not the joined text
-                // above (#1027), so a monitor observes what `block` would do.
-                let segments = crate::redact::collect_segments(|g| {
-                    ChoiceTexts::offer(content, calls, g);
-                });
-                let verdict = check_sent_output(
-                    ctx.chain.as_ref(),
-                    &synthesized,
-                    segments,
-                    &mut guard.comp().monitor_hits,
-                )
-                .await;
-                match verdict {
-                    aisix_guardrails::GuardrailVerdict::Block {
-                        reason,
-                        guardrail_name,
-                        unavailable,
-                    } => {
-                        // Mirror the non-streaming path's #153
-                        // redaction contract: the wire-level message
-                        // names only the guardrail that fired (#519
-                        // B.4b), and the rich verdict reason (which
-                        // carries the matched-pattern detail) goes to
-                        // operator logs only.
-                        tracing::warn!(
-                            guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
-                            guardrail_hook = "output",
-                            model = %ctx.model_name,
-                            reason = %reason,
-                            "guardrail blocked streaming response",
-                        );
-                        errored = true;
-                        guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                        yield Ok::<_, Infallible>(gemini::guardrail_event(
-                            wire, guardrail_name.as_deref(), unavailable.as_deref(),
-                        ));
-                    }
-                    aisix_guardrails::GuardrailVerdict::Bypass { reason } => {
-                        // Per #204 audit H1: capture an output
-                        // Bypass at end-of-stream so the post-stream
-                        // telemetry payload carries it (parallel to
-                        // the non-streaming path's first-bypass-wins
-                        // capture). An input-side bypass that fired
-                        // earlier already populated the closure's
-                        // `bypass_reason_for_telem` snapshot; only
-                        // record the output bypass when the slot is
-                        // still empty.
-                        let comp = guard.comp();
-                        if comp.bypass_reason.is_empty() {
-                            comp.bypass_reason = reason;
-                        }
-                    }
-                    aisix_guardrails::GuardrailVerdict::Allow => {}
-                }
             }
         }
         capture_held_once!();
@@ -7718,10 +7669,33 @@ where
         // set by the loop above whenever an error event is yielded
         // OR by the output-guardrail check above on a Block verdict.
         guard.count_ahead(!errored).await;
+        let observes = !errored && !hold_back && output_guardrail.is_some();
         if !errored {
             if let Some(end) = encoder.finish(wire) {
+                if observes {
+                    tail.terminal();
+                }
                 yield Ok::<_, Infallible>(end);
             }
+        }
+        // A chain that holds nothing back only observes, so its check of
+        // what went out keeps no one waiting for the end of the response.
+        if let (true, Some(content), Some(ctx)) =
+            (observes, content_buffer.as_ref(), output_guardrail.as_ref())
+        {
+            tail.over();
+            // Content + tool-call text (#448 parity).
+            let none = ChoiceTexts::default();
+            let calls = tool_calls_buf.as_ref().unwrap_or(&none);
+            let synthesized = whole_scan_response(stream_scan_response(guard.comp())(String::new()), content, calls, "");
+            // Every kind that reads slots judges the ones the buffered
+            // branch's mask walker would rewrite, not the joined text
+            // above (#1027), so a monitor observes what `block` would do.
+            let segments = crate::redact::collect_segments(|g| {
+                ChoiceTexts::offer(content, calls, g);
+            });
+            let comp = guard.comp();
+            check_sent_output(ctx, &synthesized, segments, &mut comp.monitor_hits, &mut comp.bypass_reason).await;
         }
         guard.count_ahead(false).await;
         guard.complete();
@@ -7736,10 +7710,10 @@ where
     // end-of-stream output-guardrail checks below log without a
     // `request_id` and can't be traced back to the caller's
     // `x-aisix-request-id` (AISIX-Cloud#1060).
-    crate::request_id::in_request_span(DeliveryCounter {
-        inner: Box::pin(inner),
+    DeliveryCounter {
+        inner: Box::pin(wrapper.wrap(crate::request_id::in_request_span(inner))),
         delivered,
-    })
+    }
 }
 
 /// What an output check of a stream reads: `text` as the response so far.
@@ -7815,6 +7789,7 @@ fn build_native_relay<F>(
     attempt_started: Instant,
     content_cap: Option<u32>,
     estimator: Option<crate::token_estimate::Estimator>,
+    tail: StreamTail,
     on_complete: F,
 ) -> impl Stream<Item = Result<bytes::Bytes, Infallible>>
 where
@@ -7824,6 +7799,7 @@ where
     use aisix_guardrails::{GuardrailVerdict, StreamOutputPolicy};
     let delivered = Arc::new(AtomicU32::new(0));
     let delivered_for_drop = Arc::clone(&delivered);
+    let wrapper = tail.clone();
     let inner = async_stream::stream! {
         let mut guard = CompleteOnDrop {
             slot: Some((on_complete, StreamCompletion::default())),
@@ -8029,6 +8005,9 @@ where
                 }
                 if finished {
                     guard.count_ahead(true).await;
+                    if output_guardrail.is_some() && !released {
+                        tail.terminal();
+                    }
                 }
                 emit!(raw);
                 continue;
@@ -8309,7 +8288,9 @@ where
                     }
                 }
             } else {
-                // A chain that does not hold: one check of what went out.
+                // A chain that does not hold only observes: one check of
+                // what went out, which keeps no one waiting.
+                tail.over();
                 let whole = whole_scan_response(
                     stream_scan_response(guard.comp())(String::new()),
                     &content,
@@ -8320,42 +8301,18 @@ where
                     ChoiceTexts::offer(&content, &tool_calls, g);
                     partial_args.offer(g);
                 });
-                let verdict = check_sent_output(
-                    ctx.chain.as_ref(),
-                    &whole,
-                    segments,
-                    &mut guard.comp().monitor_hits,
-                )
-                .await;
-                match verdict {
-                    GuardrailVerdict::Block { reason, guardrail_name, unavailable } => {
-                        tracing::warn!(
-                            guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
-                            guardrail_hook = "output",
-                            model = %ctx.model_name,
-                            reason = %reason,
-                            "guardrail blocked streaming response",
-                        );
-                        refuse!(guardrail_name, unavailable);
-                    }
-                    GuardrailVerdict::Bypass { reason } => {
-                        let comp = guard.comp();
-                        if comp.bypass_reason.is_empty() {
-                            comp.bypass_reason = reason;
-                        }
-                    }
-                    GuardrailVerdict::Allow => {}
-                }
+                let comp = guard.comp();
+                check_sent_output(ctx, &whole, segments, &mut comp.monitor_hits, &mut comp.bypass_reason).await;
             }
         }
         drop(held_bytes);
         guard.count_ahead(false).await;
         guard.complete();
     };
-    crate::request_id::in_request_span(DeliveryCounter {
-        inner: Box::pin(inner),
+    DeliveryCounter {
+        inner: Box::pin(wrapper.wrap(crate::request_id::in_request_span(inner))),
         delivered,
-    })
+    }
 }
 
 /// Stream wrapper that increments `delivered` on every `poll_next ->
@@ -8392,16 +8349,19 @@ impl<T> Stream for DeliveryCounter<T> {
 
 /// The end-of-stream check of a response already sent live: `response` is
 /// what the kinds that read a joined text judge, `segments` what the others
-/// do.
+/// do. Only a chain that observes reaches it, so its verdict can no longer
+/// change the response.
 async fn check_sent_output(
-    chain: &dyn aisix_guardrails::Guardrail,
+    ctx: &StreamGuardrailContext,
     response: &aisix_gateway::ChatResponse,
     segments: Vec<aisix_guardrails::ScanSegment>,
     monitor_hits: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
-) -> GuardrailVerdict {
+    bypass_reason: &mut String,
+) {
+    let chain: &dyn aisix_guardrails::Guardrail = ctx.chain.as_ref();
     let (verdict, hits) = chain.check_output_non_segment_observed(response).await;
     monitor_hits.extend(hits);
-    crate::redact::moderate_body_local_given(
+    let verdict = crate::redact::moderate_body_local_given(
         chain,
         crate::redact::Direction::Output,
         None,
@@ -8411,7 +8371,24 @@ async fn check_sent_output(
         Some(segments),
         |_| crate::redact::RedactionCounts::new(),
     )
-    .await
+    .await;
+    match verdict {
+        GuardrailVerdict::Block {
+            reason,
+            guardrail_name,
+            ..
+        } => {
+            tracing::warn!(
+                guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                guardrail_hook = "output",
+                model = %ctx.model_name,
+                reason = %reason,
+                "output guardrail returned a block after the response was sent",
+            );
+        }
+        GuardrailVerdict::Bypass { reason } if bypass_reason.is_empty() => *bypass_reason = reason,
+        _ => {}
+    }
 }
 
 /// `a` and `b` on lines of their own, either left out when empty.
@@ -9563,6 +9540,7 @@ mod refusal_capture_tests {
             false,
             None,
             None,
+            crate::stream_tail::StreamTail::new(&Default::default(), ()),
             move |c: StreamCompletion| *slot.lock().unwrap() = Some(c.response_text.clone()),
         );
         let mut sse = Box::pin(sse);

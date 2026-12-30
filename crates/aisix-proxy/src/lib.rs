@@ -112,6 +112,7 @@ mod sse_diagnostics;
 pub mod sse_keepalive;
 mod sse_window;
 mod state;
+mod stream_tail;
 mod stream_timeout;
 mod stream_window;
 #[cfg(test)]

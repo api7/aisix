@@ -1632,7 +1632,11 @@ async fn anthropic_passthrough_dispatch(
             }
         }
         let post_stream_keys = reservation.as_ref().map(|r| r.keys()).unwrap_or_default();
-        let stream_hold = reservation.take().map(|r| r.into_stream_hold());
+        let tail = crate::stream_tail::StreamTail::new(
+            &state.livez,
+            (reservation.take().map(|r| r.into_stream_hold()), in_flight),
+        );
+        let tail_c = tail.clone();
         let limiter_c = std::sync::Arc::clone(&state.limiter);
         // Token-estimation fallback context (AISIX-Cloud#1074): the closure
         // runs at end-of-stream Drop, so it keeps the wire bytes (a shared
@@ -1655,6 +1659,7 @@ async fn anthropic_passthrough_dispatch(
             content_cap,
             Some(estimator),
             ReasoningSealer::for_target(state, snapshot, model, platform_is_some, pk_id),
+            tail,
             move |usage| {
                 // Streaming responses that got this far are 200 — the
                 // !status.is_success() guard above returned early on
@@ -1676,10 +1681,9 @@ async fn anthropic_passthrough_dispatch(
                 for key in &post_stream_keys {
                     limiter_c.add_tokens_post_stream(key, charge);
                 }
-                drop(stream_hold);
                 // least_busy: stream over — this target is no longer
                 // in-flight.
-                drop(in_flight);
+                tail_c.release();
                 if let Some(failure) = &usage.failure {
                     failure.count_against(&state_c, &model_id_c, attempt_started);
                 }
@@ -2643,7 +2647,11 @@ async fn cross_provider_dispatch(
             }
         }
         let post_stream_keys = reservation.as_ref().map(|r| r.keys()).unwrap_or_default();
-        let stream_hold = reservation.take().map(|r| r.into_stream_hold());
+        let tail = crate::stream_tail::StreamTail::new(
+            &state.livez,
+            (reservation.take().map(|r| r.into_stream_hold()), in_flight),
+        );
+        let tail_c = tail.clone();
         let limiter_for_stream = std::sync::Arc::clone(&state.limiter);
         // Token-estimation fallback context (AISIX-Cloud#1074): the inbound
         // Anthropic request body is copied because the stream owns it until
@@ -2663,6 +2671,7 @@ async fn cross_provider_dispatch(
             model_name.to_string(),
             content_cap,
             Some(estimator),
+            tail,
             move |comp| {
                 // #688: apply the terminal token cost to TPM/TPD and release the
                 // concurrency hold now the stream has ended (sync analog of the
@@ -2680,10 +2689,9 @@ async fn cross_provider_dispatch(
                 for key in &post_stream_keys {
                     limiter_for_stream.add_tokens_post_stream(key, charge);
                 }
-                drop(stream_hold);
                 // least_busy: stream over — this target is no longer
                 // in-flight.
-                drop(in_flight);
+                tail_c.release();
                 if let Some(failure) = &comp.failure {
                     failure.count_against(
                         &state_for_telem,
@@ -3038,6 +3046,7 @@ fn build_anthropic_sse_stream(
     // Token-estimation fallback context (AISIX-Cloud#1074); see
     // `CompleteAnthropicStreamOnDrop::estimator`.
     estimator: Option<crate::token_estimate::Estimator>,
+    tail: crate::stream_tail::StreamTail,
     on_complete: impl FnOnce(AnthropicStreamCompletion) + Send + 'static,
 ) -> axum::body::Body {
     use futures::StreamExt;
@@ -3062,6 +3071,8 @@ fn build_anthropic_sse_stream(
     // rewrite bytes that already left. See `anthropic_stream_hold_policy`
     // for which chains hold.
     let hold_policy = anthropic_stream_hold_policy(output_guardrail.as_deref());
+    // A chain that holds nothing back only observes what was sent.
+    let observes = output_guardrail.is_some() && hold_policy.is_none();
     let stream_policy = output_guardrail
         .as_deref()
         .map(aisix_guardrails::Guardrail::stream_output_policy)
@@ -3077,6 +3088,7 @@ fn build_anthropic_sse_stream(
         .as_ref()
         .filter(|_| content_cap.is_some())
         .map(|chain| chain.without_audit());
+    let wrapper = tail.clone();
     let stream = async_stream::stream! {
         let mut guard = CompleteAnthropicStreamOnDrop {
             slot: Some((on_complete, AnthropicStreamCompletion::default())),
@@ -3392,7 +3404,11 @@ fn build_anthropic_sse_stream(
                     if encoder.is_finished() {
                         guard.estimate_into_closing(&mut encoder, &mut events).await;
                     }
-                    for ev in events {
+                    let mut events = events.into_iter();
+                    while let Some(ev) = events.next() {
+                        if observes && events.len() == 0 && encoder.is_finished() {
+                            tail.terminal();
+                        }
                         yield Ok::<_, std::io::Error>(downstream_bytes!(guard, ev));
                     }
                     if encoder.is_finished() {
@@ -3447,21 +3463,23 @@ fn build_anthropic_sse_stream(
         // remote provider and is a routine drop point for clients that close
         // on the terminal event.
         guard.comp().reached_end = encoder.is_finished() || held_chunks.is_empty();
+        let synth = |text: String| {
+            let message = aisix_gateway::ChatMessage::assistant(text);
+            aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
+                id: String::new(),
+                model: model_label.clone(),
+                message,
+                finish_reason: aisix_gateway::FinishReason::Stop,
+                usage: aisix_gateway::UsageStats::new(0, 0),
+                service_tier: None,
+            }
+        };
         // End-of-stream output guardrail (#448): scan the accumulated
         // assistant text and, on a block, emit a terminal Anthropic
         // `error` event instead of completing the stream cleanly.
-        if let (Some(chain), false) = (output_guardrail.as_ref(), released) {
-            let synth = |text: String| {
-                let message = aisix_gateway::ChatMessage::assistant(text);
-                aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
-                    id: String::new(),
-                    model: model_label.clone(),
-                    message,
-                    finish_reason: aisix_gateway::FinishReason::Stop,
-                    usage: aisix_gateway::UsageStats::new(0, 0),
-                    service_tier: None,
-                }
-            };
+        // Skipped here by a chain that holds nothing: it only observes, once
+        // the closing events are out.
+        if let (Some(chain), false) = (output_guardrail.as_ref(), released || observes) {
             let mut seg_counts = crate::redact::RedactionCounts::new();
             let mut seg_hits = Vec::new();
             // Under a window, what a member rewrote and is still held goes
@@ -3497,38 +3515,24 @@ fn build_anthropic_sse_stream(
                 }
                 None => {
                     let whole = std::mem::take(&mut answer).into_response(&synth);
-                    let screened = if hold_policy.is_some() {
-                        crate::redact::screen_response(
-                            chain.as_ref(),
-                            &mut (&mut held_chunks, whole),
-                            &mut seg_counts,
-                            &mut seg_hits,
-                            |(held, whole), rewritten| {
-                                if !rewritten {
-                                    return crate::redact::chat_response_whole_text(whole, false);
-                                }
-                                let mut answer = StreamedAnswer::default();
-                                held.iter().for_each(|chunk| answer.push(chunk));
-                                crate::redact::WholeText::Response(std::borrow::Cow::Owned(
-                                    answer.into_response(&synth),
-                                ))
-                            },
-                            |g, (held, _)| crate::redact::redact_chat_chunks(g, held),
-                        )
-                        .await
-                    } else {
-                        // The live relay already sent it: read-only.
-                        let mut whole = whole;
-                        crate::redact::screen_response(
-                            chain.as_ref(),
-                            &mut whole,
-                            &mut seg_counts,
-                            &mut seg_hits,
-                            crate::redact::chat_response_whole_text,
-                            crate::redact::redact_chat_response,
-                        )
-                        .await
-                    };
+                    let screened = crate::redact::screen_response(
+                        chain.as_ref(),
+                        &mut (&mut held_chunks, whole),
+                        &mut seg_counts,
+                        &mut seg_hits,
+                        |(held, whole), rewritten| {
+                            if !rewritten {
+                                return crate::redact::chat_response_whole_text(whole, false);
+                            }
+                            let mut answer = StreamedAnswer::default();
+                            held.iter().for_each(|chunk| answer.push(chunk));
+                            crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                                answer.into_response(&synth),
+                            ))
+                        },
+                        |g, (held, _)| crate::redact::redact_chat_chunks(g, held),
+                    )
+                    .await;
                     Some(screened.verdict)
                 }
             };
@@ -3536,12 +3540,10 @@ fn build_anthropic_sse_stream(
                 guard.comp().monitor_hits.extend(seg_hits);
                 // A remote mask rewrote the held chunks; the capture reads
                 // them as they go out.
-                if hold_policy.is_some() {
-                    crate::redact::merge_counts(
-                        &mut guard.comp().redacted_entity_counts,
-                        seg_counts,
-                    );
-                }
+                crate::redact::merge_counts(
+                    &mut guard.comp().redacted_entity_counts,
+                    seg_counts,
+                );
                 if let aisix_guardrails::GuardrailVerdict::Block {
                     reason,
                     guardrail_name,
@@ -3638,8 +3640,35 @@ fn build_anthropic_sse_stream(
             encoder.set_estimated_usage(filled.prompt_tokens, filled.completion_tokens);
         }
         if !encoder.is_finished() {
-            for ev in encoder.force_finish() {
+            let mut events = encoder.force_finish().into_iter();
+            while let Some(ev) = events.next() {
+                if observes && events.len() == 0 {
+                    tail.terminal();
+                }
                 yield Ok(downstream_bytes!(guard, ev));
+            }
+        }
+        if let (Some(chain), true) = (output_guardrail.as_ref(), observes) {
+            tail.over();
+            // The live relay already sent it: read-only.
+            let mut whole = std::mem::take(&mut answer).into_response(&synth);
+            let screened = crate::redact::screen_response(
+                chain.as_ref(),
+                &mut whole,
+                &mut crate::redact::RedactionCounts::new(),
+                &mut guard.comp().monitor_hits,
+                crate::redact::chat_response_whole_text,
+                crate::redact::redact_chat_response,
+            )
+            .await;
+            if let aisix_guardrails::GuardrailVerdict::Block { reason, guardrail_name, .. } = screened.verdict {
+                tracing::warn!(
+                    guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                    guardrail_hook = "output",
+                    model = %model_label,
+                    reason = %reason,
+                    "output guardrail returned a block after the response was sent",
+                );
             }
         }
     };
@@ -3647,7 +3676,7 @@ fn build_anthropic_sse_stream(
     // middleware returns, so the end-of-stream output-guardrail check
     // would otherwise log without a `request_id` (AISIX-Cloud#1060).
     axum::body::Body::from_stream(crate::sse_keepalive::with_heartbeat(
-        crate::request_id::in_request_span(stream),
+        wrapper.wrap(crate::request_id::in_request_span(stream)),
         crate::sse_keepalive::interval(),
     ))
 }
@@ -5144,6 +5173,7 @@ fn build_anthropic_passthrough_stream<S, F>(
     // Set for a non-Claude endpoint: its thinking signatures and redacted
     // data reach the client sealed for this provider key.
     sealer: Option<ReasoningSealer>,
+    stream_tail: crate::stream_tail::StreamTail,
     on_complete: F,
 ) -> AnthropicDeliveryCounter<Result<Bytes, axum::BoxError>>
 where
@@ -5191,6 +5221,7 @@ where
         }
     };
     let skip_response_text = output_guardrail.is_none() && content_cap.is_none();
+    let wrapper = stream_tail.clone();
     let inner = async_stream::stream! {
         let mut guard = AnthropicStreamGuard {
             slot: Some((
@@ -5456,6 +5487,9 @@ where
                     guard.count_ahead(true).await;
                     // Some clients close the connection right here.
                     guard.usage().reached_end = true;
+                    if output_guardrail.is_some() && !released {
+                        stream_tail.terminal();
+                    }
                 }
                 yield Ok(Bytes::from(forward));
                 continue;
@@ -5782,6 +5816,9 @@ where
                 // The copy is walked frame by frame, so give the final frame
                 // the terminator the upstream left off.
                 keep_live_copy(&mut live_copy, &[tail.as_slice(), b"\n\n"].concat());
+                if output_guardrail.is_some() && !released && cut_short.is_none() {
+                    stream_tail.terminal();
+                }
                 yield Ok(Bytes::from(tail));
             }
         }
@@ -5868,6 +5905,11 @@ where
         // trailing signal.
         let mut blocked = false;
         if let (Some(chain), false) = (output_guardrail.as_ref(), released) {
+            // Live-forward is a chain that only observes: its check keeps no
+            // one waiting for the end of the response.
+            if hold.is_none() && cut_short.is_none() {
+                stream_tail.over();
+            }
             // Clone (not take) when content capture is on, so the assembled
             // response survives for the on_complete content capture below;
             // otherwise take it (nothing downstream reads it).
@@ -6036,7 +6078,7 @@ where
         // request-id middleware returns, so the end-of-stream
         // output-guardrail check would otherwise log without a
         // `request_id` (AISIX-Cloud#1060).
-        inner: Box::pin(crate::request_id::in_request_span(inner)),
+        inner: Box::pin(wrapper.wrap(crate::request_id::in_request_span(inner))),
         delivered,
     }
 }
@@ -6288,6 +6330,7 @@ mod tests {
             None,
             None,
             None,
+            crate::stream_tail::StreamTail::new(&Default::default(), ()),
             move |usage| {
                 let _ = tx.send(usage.failure);
             },
@@ -6330,6 +6373,7 @@ mod tests {
             None,
             None,
             None,
+            crate::stream_tail::StreamTail::new(&Default::default(), ()),
             move |usage| {
                 let _ = tx.send((usage.failure, usage.reached_end));
             },
@@ -9562,6 +9606,7 @@ data: [DONE]\n\n";
             None,
             Some(estimator),
             None,
+            crate::stream_tail::StreamTail::new(&Default::default(), ()),
             move |u| {
                 *captured_none_out.lock().unwrap() = Some(u);
             },
@@ -9624,6 +9669,7 @@ data: [DONE]\n\n";
             Some(96),
             None,
             None,
+            crate::stream_tail::StreamTail::new(&Default::default(), ()),
             move |u| {
                 *captured_cap_out.lock().unwrap() = Some(u);
             },

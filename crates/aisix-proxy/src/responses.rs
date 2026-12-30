@@ -41,6 +41,7 @@ use crate::error::ProxyError;
 use crate::guardrail_stream::{synth_chat_response, EosOutputScan};
 use crate::sse_window::ToolPiece;
 use crate::state::ProxyState;
+use crate::stream_tail::StreamTail;
 use crate::usage_attr::{total_tokens_with_cache, ResolvedPk};
 
 /// Per-request payload from a successful dispatch — carries the
@@ -2205,7 +2206,11 @@ async fn responses_to_target(
             }
         }
         let post_stream_keys = reservation.as_ref().map(|r| r.keys()).unwrap_or_default();
-        let stream_hold = reservation.take().map(|r| r.into_stream_hold());
+        let tail = StreamTail::new(
+            &state.livez,
+            (reservation.take().map(|r| r.into_stream_hold()), in_flight),
+        );
+        let tail_c = tail.clone();
         let limiter_c = std::sync::Arc::clone(&state.limiter);
         let captured_prompt_c = captured_prompt.clone();
         // AISIX-Cloud#1010: a monitor-only output chain (EndOfStreamCheck —
@@ -2241,6 +2246,7 @@ async fn responses_to_target(
             // the emit below.
             Some(estimator_c),
             window,
+            tail,
             move |usage, out_text, outcome: StreamOutputOutcome| {
                 // Streams that reach here are committed 200s — the
                 // `!status.is_success()` guard above returned early on errors.
@@ -2251,10 +2257,9 @@ async fn responses_to_target(
                 for key in &post_stream_keys {
                     limiter_c.add_tokens_post_stream(key, charge);
                 }
-                drop(stream_hold);
                 // least_busy: stream over — this target is no longer
                 // in-flight.
-                drop(in_flight);
+                tail_c.release();
                 if let Some(failure) = &usage.failure {
                     failure.count_against(&state_c, &model_id_c, attempt_started);
                 }
@@ -2802,7 +2807,11 @@ async fn responses_cross_provider_to_target(
             }
         }
         let post_stream_keys = reservation.as_ref().map(|r| r.keys()).unwrap_or_default();
-        let stream_hold = reservation.take().map(|r| r.into_stream_hold());
+        let tail = StreamTail::new(
+            &state.livez,
+            (reservation.take().map(|r| r.into_stream_hold()), in_flight),
+        );
+        let tail_c = tail.clone();
         let limiter_c = std::sync::Arc::clone(&state.limiter);
         let captured_prompt_c = captured_prompt.clone();
         // Token-estimation fallback context (AISIX-Cloud#1074): the request
@@ -2826,6 +2835,7 @@ async fn responses_cross_provider_to_target(
             requested_model.to_string(),
             content_cap,
             Some(estimator),
+            tail,
             move |comp| {
                 // #688: apply the terminal token cost to TPM/TPD and release the
                 // concurrency hold now the stream has ended (sync analog of the
@@ -2843,10 +2853,9 @@ async fn responses_cross_provider_to_target(
                 for key in &post_stream_keys {
                     limiter_c.add_tokens_post_stream(key, charge);
                 }
-                drop(stream_hold);
                 // least_busy: stream over — this target is no longer
                 // in-flight.
-                drop(in_flight);
+                tail_c.release();
                 if let Some(failure) = &comp.failure {
                     failure.count_against(&state_c, &model_id_c, attempt_started);
                 }
@@ -4927,6 +4936,7 @@ fn build_responses_passthrough_stream<S, F>(
     // Set under a window output policy: frames go out as each window scans
     // clean.
     mut window: Option<VerbatimWindow>,
+    stream_tail: StreamTail,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<bytes::Bytes, axum::BoxError>>
 where
@@ -4954,7 +4964,8 @@ where
     // middleware returns, so the end-of-stream output-guardrail scan
     // (`EosOutputScan::observe`) would otherwise log without a
     // `request_id` (AISIX-Cloud#1060).
-    crate::request_id::in_request_span(async_stream::stream! {
+    let wrapper = stream_tail.clone();
+    wrapper.wrap(crate::request_id::in_request_span(async_stream::stream! {
         let mut guard = ResponsesUsageGuard {
             slot: Some((
                 on_complete,
@@ -5107,6 +5118,9 @@ where
                     // Some clients close the connection right here.
                     let (usage_acc, _) = guard.parts();
                     usage_acc.get_or_insert_with(Default::default).reached_end = true;
+                    if eos_scan.is_some() {
+                        stream_tail.terminal();
+                    }
                 }
                 crate::messages::keep_live_copy(&mut live_copy, &forward);
                 yield Ok(bytes::Bytes::from(forward));
@@ -5275,6 +5289,9 @@ where
                 if let Some(filled) = guard.counted_ahead().await {
                     tail = estimated_usage_into_sse(&tail, &filled);
                 }
+                if eos_scan.is_some() && cut_short.is_none() {
+                    stream_tail.terminal();
+                }
             }
             let (usage_acc, _) = guard.parts();
             let acc = usage_acc.get_or_insert_with(Default::default);
@@ -5305,6 +5322,9 @@ where
         // fully-delivered stream.
         let hits = match eos_scan {
             Some(scan) => {
+                if cut_short.is_none() {
+                    stream_tail.over();
+                }
                 let (usage, capture) = guard.parts();
                 let failed = usage.as_ref().is_some_and(|u| u.failure.is_some());
                 let text = capture
@@ -5336,7 +5356,7 @@ where
         if let Some(err) = cut_short {
             yield Err(crate::passthrough_route::abort_relay(err).await);
         }
-    })
+    }))
 }
 
 /// Collect the assistant's output text from a Responses-API response object
@@ -7590,14 +7610,11 @@ mod tests {
         );
     }
 
-    /// AISIX-Cloud#1010 audit H1: the end-of-stream observation awaits a
-    /// remote guardrail provider, and SDK clients close the connection right
-    /// after the terminal frame — the generator is dropped at that await.
-    /// The completion guard must stay armed across the scan so the Drop
-    /// still emits the usage event: a fully-delivered 200 stream must never
-    /// lose its billing/logs record to a disconnect during the observation.
+    /// The end-of-stream observation of a monitor rule awaits a remote
+    /// provider after the terminal frame. The response ends without it, and
+    /// the usage event goes out once it answered, with what it found.
     #[tokio::test]
-    async fn monitor_scan_disconnect_still_emits_usage_event() {
+    async fn monitor_scan_finishes_after_the_response_ended() {
         use aisix_obs::UsageSink;
         use futures::StreamExt;
         let upstream = MockServer::builder().start().await;
@@ -7617,16 +7634,15 @@ mod tests {
             .mount(&upstream)
             .await;
 
-        // Remote moderation backend that never answers within the test —
-        // parks the end-of-stream scan so the disconnect lands mid-await.
+        // Remote moderation backend that answers well after the response.
         let acs = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/contentsafety/text:analyze"))
             .respond_with(
                 ResponseTemplate::new(200)
-                    .set_delay(std::time::Duration::from_secs(30))
+                    .set_delay(std::time::Duration::from_secs(1))
                     .set_body_json(serde_json::json!({
-                        "categoriesAnalysis": [],
+                        "categoriesAnalysis": [{"category": "Hate", "severity": 6}],
                         "blocklistsMatch": []
                     })),
             )
@@ -7660,37 +7676,32 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Read frames until the terminal [DONE] is on the wire, then poll
-        // once more so the generator advances past the loop and parks on the
-        // remote-scan await — and drop the body there, like an SDK client
-        // closing after the terminal frame.
-        let mut body_stream = resp.into_body().into_data_stream();
-        let mut wire = Vec::new();
-        while !String::from_utf8_lossy(&wire).contains("[DONE]") {
-            let chunk =
-                tokio::time::timeout(std::time::Duration::from_millis(2000), body_stream.next())
-                    .await
-                    .expect("stream must deliver the terminal frame promptly")
-                    .expect("stream ended before [DONE]")
-                    .expect("stream errored");
-            wire.extend_from_slice(chunk.as_ref());
-        }
-        let parked =
-            tokio::time::timeout(std::time::Duration::from_millis(300), body_stream.next()).await;
-        assert!(
-            parked.is_err(),
-            "generator should be parked on the remote scan await",
-        );
-        drop(body_stream);
+        let body = tokio::time::timeout(
+            std::time::Duration::from_millis(700),
+            to_bytes(resp.into_body(), usize::MAX),
+        )
+        .await
+        .expect("the response must not wait for the observation")
+        .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+        assert!(rx.try_recv().is_err());
 
-        let event = tokio::time::timeout(std::time::Duration::from_millis(1000), rx.recv())
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
-            .expect("disconnect during the EOS scan must still emit the usage event")
+            .expect("the observation must still emit the usage event")
             .expect("usage_sink sender dropped");
         assert_eq!(event.status_code, 200);
         assert!(!event.guardrail_blocked);
         assert_eq!(event.prompt_tokens, 5);
         assert_eq!(event.completion_tokens, 3);
+        assert!(
+            event
+                .guardrail_monitor_hits
+                .iter()
+                .any(|h| h.guardrail_name == "textmod-mon" && h.action == "would_block"),
+            "{:?}",
+            event.guardrail_monitor_hits,
+        );
     }
 
     /// AISIX-Cloud#1010, cross-provider bridge path: a monitor-mode output

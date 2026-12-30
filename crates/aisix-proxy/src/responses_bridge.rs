@@ -41,6 +41,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::attempt::RecordsStreamRefusal;
+use crate::stream_tail::StreamTail;
 
 /// Every top-level field of the Responses create request, and the Codex
 /// CLI's own `client_metadata`. The translation reads some of them
@@ -3578,6 +3579,7 @@ pub fn build_responses_bridge_stream(
     // Token-estimation fallback context (AISIX-Cloud#1074); see
     // `CompleteOnDrop::estimator`.
     estimator: Option<crate::token_estimate::Estimator>,
+    tail: StreamTail,
     on_complete: impl FnOnce(ResponsesStreamCompletion) + Send + 'static,
 ) -> axum::body::Body {
     use futures::StreamExt;
@@ -3598,11 +3600,14 @@ pub fn build_responses_bridge_stream(
             crate::chunk_window::ChunkWindow::new(&chain, &stream_policy)
         });
     let windowed = window.is_some();
+    // A chain that holds nothing back only observes what was sent.
+    let observes = output_guardrail.is_some() && !hold_back;
     // Masks the content capture's held text; records nothing on the request.
     let capture_chain = output_guardrail
         .as_ref()
         .filter(|_| content_cap.is_some())
         .map(|chain| chain.without_audit());
+    let wrapper = tail.clone();
     let stream = async_stream::stream! {
         let mut guard = CompleteOnDrop {
             slot: Some((on_complete, ResponsesStreamCompletion::default())),
@@ -3882,7 +3887,8 @@ pub fn build_responses_bridge_stream(
                             encoder.estimate_into_terminal(&mut events, &filled);
                         }
                     }
-                    for ev in events {
+                    let mut events = events.into_iter();
+                    while let Some(ev) = events.next() {
                         let b = bytes::Bytes::from(ev.to_sse_string());
                         if buffering {
                             held_content.hold(0, b.len());
@@ -3890,6 +3896,9 @@ pub fn build_responses_bridge_stream(
                             held.push(b);
                         } else {
                             downstream_mark!();
+                            if observes && events.len() == 0 && encoder.is_finished() {
+                                tail.terminal();
+                            }
                             yield Ok::<_, std::io::Error>(b);
                         }
                     }
@@ -4113,7 +4122,8 @@ pub fn build_responses_bridge_stream(
         }
 
         if !overflowed && !encoder.is_finished() {
-            for ev in encoder.force_finish() {
+            let mut events = encoder.force_finish().into_iter();
+            while let Some(ev) = events.next() {
                 let b = bytes::Bytes::from(ev.to_sse_string());
                 if buffering {
                     held_content.hold(0, b.len());
@@ -4121,6 +4131,9 @@ pub fn build_responses_bridge_stream(
                     held.push(b);
                 } else {
                     downstream_mark!();
+                    if observes && events.len() == 0 {
+                        tail.terminal();
+                    }
                     yield Ok(b);
                 }
             }
@@ -4263,6 +4276,7 @@ pub fn build_responses_bridge_stream(
             // is judged the way the buffered walk would split it — the text,
             // and each tool call's arguments — not the flattened text (#1027).
             let mut synth = synth;
+            tail.over();
             crate::redact::screen_response(
                 chain.as_ref(),
                 &mut synth,
@@ -4318,7 +4332,7 @@ pub fn build_responses_bridge_stream(
     // middleware returns, so the end-of-stream output-guardrail check
     // would otherwise log without a `request_id` (AISIX-Cloud#1060).
     axum::body::Body::from_stream(crate::sse_keepalive::with_heartbeat(
-        crate::request_id::in_request_span(stream),
+        wrapper.wrap(crate::request_id::in_request_span(stream)),
         crate::sse_keepalive::interval(),
     ))
 }
@@ -7578,6 +7592,7 @@ mod tests {
             "m".to_string(),
             None,
             None,
+            crate::stream_tail::StreamTail::new(&Default::default(), ()),
             move |comp| tx.send(comp).unwrap(),
         );
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();

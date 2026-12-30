@@ -18,7 +18,9 @@ import {
 // still run. Whether it abandoned the request depends on what it had by then:
 // an answer the checks were holding back never reached it, so the request is
 // a 499 with what the checks had found; an answer relayed live was already
-// delivered whole, so the request stays a 200.
+// delivered whole, so the request stays a 200. On the chat, messages and
+// responses APIs the checks of a live answer outlive the response: it ends
+// without them, and the usage event has what they found.
 
 // One key a case: its guardrails and its usage event are found by the key.
 const keyOf = (name: string) => `sk-${name}`;
@@ -163,13 +165,16 @@ const MODES = {
   window: { status: "499", row: { stream_processing_mode: "window", window_size: 1000 } },
   buffer_full: { status: "499", row: { stream_processing_mode: "buffer_full" } },
   monitor: { status: "200", row: { enforcement_mode: "monitor" } },
+  monitor_read_out: { status: "200", row: { enforcement_mode: "monitor" } },
 };
+/** The routes whose checks go on once the response is over. */
+const OUTLIVING = [
+  "chat", "messages-native", "messages-converted", "responses-native", "responses-converted", "gemini-native",
+];
 const CASES = Object.keys(ROUTES).flatMap((route) =>
-  (Object.keys(MODES) as (keyof typeof MODES)[]).map((mode) => ({
-    name: `ec-${route}-${mode.replace("_", "-")}`,
-    route,
-    mode,
-  })),
+  (Object.keys(MODES) as (keyof typeof MODES)[])
+    .filter((mode) => mode !== "monitor_read_out" || OUTLIVING.includes(route))
+    .map((mode) => ({ name: `ec-${route}-${mode.replaceAll("_", "-")}`, route, mode })),
 );
 
 describe("a caller that leaves during the checks at the end of a stream", () => {
@@ -178,8 +183,8 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
   let sls: MockSls | undefined;
   let upstream: Server | undefined;
   let service: Server | undefined;
-  /** What the screening service was asked; it never answers. */
-  const asked: string[] = [];
+  /** What the screening service was asked, and the answers it still owes. */
+  const asked: { text: string; answer: () => void }[] = [];
   const keyIds: Record<string, string> = {};
 
   const listen = async (reply: (path: string, res: ServerResponse, body: string) => void) => {
@@ -206,7 +211,7 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
       res.end(STREAMS[ROUTES[found.route].stream](textOf(found.name)));
     });
     upstream = up.server;
-    const silent = await listen((_path, _res, body) => void asked.push(body));
+    const silent = await listen((_path, res, text) => void asked.push({ text, answer: () => res.end() }));
     service = silent.server;
 
     app = await spawnApp({
@@ -224,7 +229,8 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
       content_mode: "metadata_only",
     });
 
-    // A local check that finds the address, then the service that never answers.
+    // A local check that finds the address, then the service that answers
+    // only when the case says so.
     const found = await seed.createGuardrail(
       {
         name: "ec-found",
@@ -247,7 +253,7 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
           script: `
 export async function checkOutput(ctx) {
   await fetch(${JSON.stringify(silent.url)}, { method: "POST", body: ctx.text });
-  return { action: "none" };
+  return { action: "block" };
 }
 `,
           timeout_ms: 60_000,
@@ -361,12 +367,19 @@ export async function checkOutput(ctx) {
           return condition();
         });
       try {
-        await until(() => asked.some((text) => text.includes(textOf(name))));
+        await until(() => asked.some(({ text }) => text.includes(textOf(name))));
         if (status === "200") await until(() => received.includes(textOf(name)));
         expect(received.includes(textOf(name))).toBe(status === "200");
+        if (mode === "monitor_read_out") {
+          await reading;
+          expect(failure).toBeUndefined();
+        }
       } finally {
         controller.abort();
         await reading;
+      }
+      if (status === "200") {
+        for (const { text, answer } of asked) if (text.includes(textOf(name))) answer();
       }
 
       const rows = () =>
@@ -378,6 +391,9 @@ export async function checkOutput(ctx) {
       expect(row.get("error_class") || "").toBe(status === "499" ? "client_disconnected" : "");
       expect(JSON.parse(row.get("guardrail_monitor_hits") || "null")).toMatchObject([
         { guardrail_name: "ec-found", hook: "output", counts: { email: 1 } },
+        ...(status === "200" && OUTLIVING.includes(route)
+          ? [{ guardrail_name: `ec-screen-${mode}`, hook: "output", action: "would_block" }]
+          : []),
       ]);
     });
   }
