@@ -318,7 +318,13 @@ impl Unparsed {
 
     /// The client's bytes with the name the upstream knows the model by.
     pub(crate) fn with_model(&self, model: &str) -> Bytes {
-        self.with(&[(self.model.clone(), Value::from(model).to_string())])
+        let sent = self.with(&[(self.model.clone(), Value::from(model).to_string())]);
+        if self.streams() && sent.as_ptr() == self.bytes.as_ptr() {
+            // The stream keeps them to its end, and the buffer that the
+            // request was read into may be much larger.
+            return Bytes::copy_from_slice(&sent);
+        }
+        sent
     }
 
     /// A Chat Completions request as the gateway sends it to an upstream with
@@ -890,10 +896,16 @@ fn may_forward_to(
     !guarded
         && match &entry.value.routing {
             None => forwards(snapshot, &entry.value),
-            Some(routing) => routing.targets.iter().any(|target| {
-                let target = snapshot.models.get_by_name(&target.model_ref(snapshot));
-                target.is_some_and(|target| forwards(snapshot, &target.value))
-            }),
+            // Where one of them would have it parsed, that costs as much as
+            // the others gain.
+            Some(routing) => {
+                let first = crate::routing::may_come_first(routing);
+                !first.is_empty()
+                    && first.iter().all(|target| {
+                        let target = snapshot.models.get_by_name(&target.model_ref(snapshot));
+                        target.is_some_and(|target| forwards(snapshot, &target.value))
+                    })
+            }
         }
 }
 
@@ -1001,6 +1013,10 @@ mod tests {
         let same = sent.with_model("claude");
         assert_eq!(same, text);
         assert_eq!(same.as_ptr(), sent.bytes.as_ptr(), "no copy");
+        let stream = walk(r#"{"model":"claude","stream":true}"#).unwrap();
+        let same = stream.with_model("claude");
+        assert_eq!(same, stream.bytes);
+        assert_ne!(same.as_ptr(), stream.bytes.as_ptr(), "a copy");
     }
 
     #[test]

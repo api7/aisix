@@ -213,7 +213,7 @@ impl<'a> ChatTarget<'a> {
     /// sent it.
     async fn chat(
         &self,
-        req: &RequestBody<ChatFormat>,
+        req: &mut RequestBody<ChatFormat>,
         ctx: &aisix_gateway::BridgeContext,
     ) -> Result<(ChatResponse, Option<Vec<u8>>), BridgeError> {
         match self {
@@ -230,7 +230,7 @@ impl<'a> ChatTarget<'a> {
             Self::Bridge(bridge) => match as_sent(bridge.as_ref(), req, ctx) {
                 Some((bridge, body)) => bridge.send(body, ctx).await,
                 None => {
-                    let req = upstream_chat_request(req.value(), ctx);
+                    let req = upstream_chat_request(req.value_mut(), ctx);
                     bridge.chat_cow(req, ctx).await
                 }
             }
@@ -240,7 +240,7 @@ impl<'a> ChatTarget<'a> {
 
     async fn chat_stream(
         &self,
-        req: &RequestBody<ChatFormat>,
+        req: &mut RequestBody<ChatFormat>,
         ctx: &aisix_gateway::BridgeContext,
     ) -> Result<Upstream, BridgeError> {
         match self {
@@ -257,7 +257,7 @@ impl<'a> ChatTarget<'a> {
             Self::Bridge(bridge) => match as_sent(bridge.as_ref(), req, ctx) {
                 Some((bridge, body)) => bridge.send_stream(body, ctx).await,
                 None => {
-                    let req = upstream_chat_request(req.value(), ctx);
+                    let req = upstream_chat_request(req.value_mut(), ctx);
                     bridge.chat_stream_cow(req, ctx).await
                 }
             }
@@ -2129,7 +2129,6 @@ async fn dispatch(
     // Nothing changes the request from here on, so what a failure row reports
     // of it is also what the success paths capture. Boxed to keep this future
     // small: every request allocates it, with capture or without.
-    let req: &RequestBody<ChatFormat> = req;
     let captured_prompt =
         CapturedRequest::new(content_cap, || captured_request_json(req.value())).map(Box::new);
     if let Some(request) = &captured_prompt {
@@ -2354,9 +2353,10 @@ async fn dispatch(
         // and post-stream token accounting cover the member's limits too
         // (AISIX-Cloud#1087).
         let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
+        let requested_model = req.model().to_owned();
         let mut target_gate = crate::quota::TargetGate::new(
             plan.quota_parent(&virtual_entry),
-            req.model(),
+            &requested_model,
             credential_surface,
         );
 
@@ -3637,9 +3637,10 @@ async fn dispatch(
     // member's TPM/TPD bills with the request-level layers
     // (AISIX-Cloud#1087).
     let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
+    let requested_model = req.model().to_owned();
     let mut target_gate = crate::quota::TargetGate::new(
         plan.quota_parent(&virtual_entry),
-        req.model(),
+        &requested_model,
         credential_surface,
     );
 

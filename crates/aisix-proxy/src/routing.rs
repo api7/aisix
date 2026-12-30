@@ -1107,6 +1107,16 @@ impl std::fmt::Debug for RoutingRegistry {
     }
 }
 
+/// The targets of which one is tried first, as far as the configuration says.
+pub(crate) fn may_come_first(routing: &Routing) -> Vec<RoutingTarget> {
+    let mut tiers = partition_by_priority(&routing.targets).into_iter();
+    let mut first = tiers.next().unwrap_or_default();
+    if routing.strategy == RoutingStrategy::Failover {
+        first.truncate(1);
+    }
+    first
+}
+
 /// Split targets into priority tiers, highest priority first, declaration
 /// order preserved within each tier. Every target defaults to priority 0,
 /// so an unconfigured group is a single tier and this is a no-op shape.
@@ -2132,6 +2142,29 @@ mod tests {
                 assert_eq!(before, after, "key k{i} moved although its target survived");
             }
         }
+    }
+
+    #[test]
+    fn the_targets_that_may_come_first_are_those_the_strategy_picks_from() {
+        let targets = |priorities: [i32; 3]| -> Vec<RoutingTarget> {
+            ["a", "b", "c"]
+                .iter()
+                .zip(priorities)
+                .map(|(name, priority)| RoutingTarget::new(*name).with_priority(priority))
+                .collect()
+        };
+        for (strategy, priorities, expected) in [
+            (RoutingStrategy::Failover, [0, 0, 0], &["a"][..]),
+            (RoutingStrategy::Failover, [0, 1, 1], &["b"]),
+            (RoutingStrategy::RoundRobin, [0, 0, 0], &["a", "b", "c"]),
+            (RoutingStrategy::LeastBusy, [1, 0, 1], &["a", "c"]),
+        ] {
+            let routing = r(strategy, targets(priorities), None);
+            let first = may_come_first(&routing);
+            let first: Vec<_> = first.iter().map(|target| &*target.model).collect();
+            assert_eq!(first, expected, "{strategy:?} {priorities:?}");
+        }
+        assert!(may_come_first(&r(RoutingStrategy::Failover, vec![], None)).is_empty());
     }
 
     #[test]
