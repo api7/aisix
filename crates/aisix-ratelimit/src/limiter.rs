@@ -385,6 +385,11 @@ impl Reservation {
     pub async fn commit_tokens(mut self, charge: TokenCharge) {
         self.stop_refresh();
         let tokens = charge.counted(self.exclude_estimated);
+        if tokens == 0 && !self.has_concurrency_slot {
+            // A shared store has nothing to write, so the caller does not
+            // wait for it. The drop settles what this process counted.
+            return;
+        }
         self.store
             .commit(&self.key, tokens, &self.member, self.window_type)
             .await;
@@ -643,6 +648,7 @@ mod tests {
     struct LeaseRefreshStore {
         inner: LocalStore<TestClock>,
         refreshes: AtomicU64,
+        commits: AtomicU64,
         outcome: StreamLeaseRefresh,
     }
 
@@ -651,6 +657,7 @@ mod tests {
             Self {
                 inner: LocalStore::with_clock(TestClock::new(100)),
                 refreshes: AtomicU64::new(0),
+                commits: AtomicU64::new(0),
                 outcome,
             }
         }
@@ -678,6 +685,7 @@ mod tests {
             member: &str,
             window_type: RateLimitWindowType,
         ) {
+            self.commits.fetch_add(1, Ordering::Relaxed);
             self.inner.commit(key, tokens, member, window_type).await;
         }
 
@@ -748,6 +756,27 @@ mod tests {
             tpd: None,
             concurrency: None,
             window_type: RateLimitWindowType::Fixed,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_commit_asks_the_store_only_for_tokens_or_a_slot() {
+        for (limits, tokens, commits) in [
+            (limits(Some(9), Some(9), None), 0, 0),
+            (limits(Some(9), Some(9), None), 5, 1),
+            (limits(Some(9), Some(9), Some(1)), 0, 1),
+        ] {
+            let store = Arc::new(LeaseRefreshStore::new(StreamLeaseRefresh::Renewed));
+            let limiter = Limiter::with_store(store.clone());
+            let reservation = limiter.pre_commit("k", &limits).await.unwrap();
+            reservation
+                .commit_tokens(TokenCharge::reported(tokens))
+                .await;
+            assert_eq!(store.commits.load(Ordering::Relaxed), commits);
+            let status = limiter.peek("k", &limits).await.unwrap();
+            // The request still counts, and nothing is in flight any more.
+            let is = (status.rpm_used, status.tpm_used, status.in_flight);
+            assert_eq!(is, (1, tokens, 0));
         }
     }
 
