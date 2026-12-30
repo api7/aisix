@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use aisix_core::models::SecretErrorClass;
@@ -12,6 +12,9 @@ use async_trait::async_trait;
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 use tracing::instrument::WithSubscriber;
+use tracing::level_filters::LevelFilter;
+use tracing::Dispatch;
+use tracing_subscriber::layer::SubscriberExt;
 
 use super::{backoff, SecretError, SecretFetcher, SecretValue};
 
@@ -188,15 +191,21 @@ impl<T: Service> SignedIn<T> {
     }
 }
 
+/// Drops what is logged under it. One for the whole process, and with a level
+/// of its own: tracing caches per log call whether it is enabled, from the
+/// subscribers there are. `Dispatch::none()` is not among them, so a call made
+/// under it first stays disabled everywhere, and `NoSubscriber` has every
+/// level enabled.
+static QUIET: LazyLock<Dispatch> =
+    LazyLock::new(|| Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF)));
+
 /// `login`, failed when it takes too long. The code it shares with the
 /// providers logs every attempt; here only a change of state is logged.
 async fn bounded<L>(
     limit: Duration,
     login: impl Future<Output = Result<L, SecretError>>,
 ) -> Result<L, SecretError> {
-    // `NoSubscriber` would register, and make every log call in the process
-    // slower from then on.
-    let login = login.with_subscriber(tracing::Dispatch::none());
+    let login = login.with_subscriber(QUIET.clone());
     tokio::time::timeout(limit, login)
         .await
         .unwrap_or_else(|_| {
