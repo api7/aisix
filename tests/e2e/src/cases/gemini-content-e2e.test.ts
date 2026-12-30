@@ -63,7 +63,8 @@ describe("Gemini generation content", () => {
       keyIds[alias] = pk.id;
       const model = await seed.createModel({ display_name: alias, model_name: "report", provider, provider_key_id: pk.id });
       await seed.attachGuardrailToModel(mask.id, model.id);
-      if (alias === "native") await seed.attachGuardrailToModel(review.id, model.id);
+      // Ahead of the mask, so it reads the text as the caller sent it.
+      if (alias === "native") await seed.attachGuardrailToModel(review.id, model.id, 200);
       if (alias === "native" || alias === "chat") await seed.attachGuardrailToModel(names.id, model.id);
     }
     await seed.createCachePolicy({ name: "content-policy", enabled: true, applies_to: "all" });

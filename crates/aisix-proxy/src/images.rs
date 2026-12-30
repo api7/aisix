@@ -374,14 +374,15 @@ async fn dispatch(
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
-        let chat = images_input_to_chat(model_name, &body);
         // A mask rewrites the body in place, before it is forwarded (#932).
-        let verdict = crate::redact::screen_body(
+        let verdict = crate::redact::screen_request_body(
             &resolved_chain,
-            crate::redact::ScreenedText::Request(&chat),
+            model_name,
+            &mut body,
             &mut redactions,
             &mut monitor_hits,
-            |g| crate::redact::redact_images_request(g, &mut body),
+            |body| images_input_to_chat(model_name, body),
+            crate::redact::redact_images_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {

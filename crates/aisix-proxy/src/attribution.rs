@@ -370,7 +370,7 @@ impl PendingAccessLog {
     /// Complete the line, taking its outcome from the terminal usage event,
     /// and hand it to `cell` to be written once the body sizes are known.
     fn emit(self, cell: &RequestAttribution, target: &Resolved, event: &aisix_obs::UsageEvent) {
-        let duration = self.started.elapsed();
+        let duration = response_elapsed(self.started);
         // What the CALLER waited for, taken VERBATIM off the event: the
         // first token forwarded downstream on a stream that delivered one.
         // Not re-derived, and no sentinel handling — the line and the row
@@ -529,6 +529,8 @@ struct Cell {
     e2e_upstream_recorded: bool,
     /// See [`UpstreamClock`].
     upstream_clock: UpstreamClock,
+    /// See [`note_response_over`].
+    response_over: Option<Instant>,
     /// See [`RequestAttribution::capture_stream_output`].
     stream_output: Option<aisix_obs::OutputCollector>,
     /// A `/v1/responses` result's finish reason, read off what the caller
@@ -2270,6 +2272,27 @@ pub(crate) fn stream_elapsed(started: Instant) -> Duration {
         .map_or_else(
             || started.elapsed(),
             |ended| ended.saturating_duration_since(started),
+        )
+}
+
+/// The response ended here: what the request still runs is off the
+/// connection and is not time its caller waited.
+pub(crate) fn note_response_over() {
+    let _ = CURRENT.try_with(|a| {
+        a.lock().response_over.get_or_insert_with(Instant::now);
+    });
+}
+
+/// The caller's time from `started`: up to [`note_response_over`], or until
+/// now for a response that is still open.
+pub(crate) fn response_elapsed(started: Instant) -> Duration {
+    CURRENT
+        .try_with(|a| a.lock().response_over)
+        .ok()
+        .flatten()
+        .map_or_else(
+            || started.elapsed(),
+            |over| over.saturating_duration_since(started),
         )
 }
 

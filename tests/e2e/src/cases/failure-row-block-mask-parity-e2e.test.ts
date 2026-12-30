@@ -140,8 +140,9 @@ describe("what a blocked row says the guardrails did ignores the exporter's mode
         url: mcp.url,
         enabled: true,
       });
-      for (const guardrail of [
-        {
+      // The block runs first, so nothing is rewritten before it.
+      for (const [priority, guardrail] of [
+        [100, {
           name: "parity-mask",
           enabled: true,
           hook_point: "input",
@@ -149,21 +150,22 @@ describe("what a blocked row says the guardrails did ignores the exporter's mode
           custom_patterns: [
             { name: "parity_secret", regex: "parity-secret-\\d+", action: "mask", replacement: "***" },
           ],
-        },
-        {
+        }],
+        [200, {
           name: "parity-block",
           enabled: true,
           hook_point: "input",
           kind: "keyword",
           patterns: [{ kind: "literal", value: BLOCK_WORD }],
-        },
-      ]) {
-        const created = await seed.createGuardrail(guardrail);
+        }],
+      ] as const) {
+        const created = await seed.createGuardrail(guardrail, { attach: false });
+        await seed.attachGuardrailToEnv(created.id, priority);
         await seed.update("guardrail_attachments", randomUUID(), {
           guardrail_id: created.id,
           scope_type: "mcp_server",
           scope_id: mcpId,
-          priority: 100,
+          priority,
         });
       }
       await seed.createApiKey({
@@ -206,10 +208,7 @@ describe("what a blocked row says the guardrails did ignores the exporter's mode
   /** The record of what the guardrails did, without its timings. */
   const verdicts = (row: Row) => ({
     blocked: row.get("guardrail_blocked"),
-    // Members of equal priority run in row-id order, which each seed draws anew.
-    applied: (JSON.parse(row.get("applied_guardrails") ?? "[]") as unknown[])
-      .map((a) => JSON.stringify(a))
-      .sort(),
+    applied: JSON.parse(row.get("applied_guardrails") ?? "[]") as unknown[],
     counts: row.get("redacted_entity_counts"),
     hits: (JSON.parse(row.get("guardrail_enforced_hits") ?? "[]") as Array<Record<string, unknown>>)
       .map(({ guardrail_name, hook, action, error_type, entity_counts }) => ({
@@ -218,8 +217,7 @@ describe("what a blocked row says the guardrails did ignores the exporter's mode
         action,
         error_type,
         entity_counts,
-      }))
-      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+      })),
   });
 
   test.for(REQUESTS)("%s: both modes record the same verdicts", { timeout: 30_000 }, async ([label, make], ctx) => {
@@ -229,7 +227,7 @@ describe("what a blocked row says the guardrails did ignores the exporter's mode
 
     expect(full.get("guardrail_blocked"), label).toBe("true");
     const recorded = verdicts(full);
-    expect(recorded.hits.map((h) => h.action), label).toContain("blocked");
+    expect(recorded.hits.map((h) => h.action), label).toEqual(["blocked"]);
     expect(recorded).toEqual(verdicts(meta));
 
     // The export itself is still the masked one.

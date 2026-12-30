@@ -6363,6 +6363,20 @@ fn completions_source_continuations(payload: &[u8]) -> SourceContinuations {
             Ok(Some(index)) if choice_indexes.insert(index) => index.to_string(),
             _ => return SourceContinuations::Unevaluable,
         };
+        // A chat-shaped answer: what it says is not where this envelope has it.
+        for carrier in ["delta", "message"] {
+            let filled = |raw: &RawJson<'_>| {
+                let mut says = false;
+                let read = raw_object_members(raw.get().as_bytes(), |name, value| {
+                    says |=
+                        name != "role" && !matches!(value.get(), "null" | r#""""# | "[]" | "{}");
+                });
+                raw.get() != "null" && (read.is_none() || says)
+            };
+            if raw_top_level_values(choice_body, carrier).is_none_or(|v| v.iter().any(filled)) {
+                return SourceContinuations::Unevaluable;
+            }
+        }
         let text = match raw_top_level_unique_string(choice_body, "text") {
             Ok(Some(text)) => vec![text],
             Ok(None) => Vec::new(),
@@ -7452,7 +7466,6 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
-                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7521,7 +7534,6 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
-                            capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7553,7 +7565,6 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         blocked = true;
@@ -7662,7 +7673,6 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
-                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 pending.clear();
                                 pending_held.clear();
                                 yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7696,7 +7706,6 @@ fn stream_response(
                                     );
                                     blocked = true;
                                     telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                                    capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                     yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
@@ -7775,7 +7784,6 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
-                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
@@ -7865,7 +7873,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -7938,7 +7945,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -7981,7 +7987,6 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
@@ -8047,7 +8052,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -8113,7 +8117,6 @@ fn stream_response(
                             reason = %reason,
                             "guardrail blocked passthrough-route stream (end)",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
@@ -8149,7 +8152,6 @@ fn stream_response(
                             // Held frames are dropped (fail closed); content already
                             // forwarded under EndOfStreamCheck cannot be unsent —
                             // the error frame is the caller-visible signal either way.
-                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
@@ -11473,6 +11475,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 .as_slice(),
             br#"{"choices":["not-a-choice"]}"#.as_slice(),
             br#"{"choices":[{"index":0,"text":"clean","text":"other"}]}"#.as_slice(),
+            br#"{"choices":[{"index":0,"delta":{"content":"other"}}]}"#.as_slice(),
+            br#"{"choices":[{"index":0,"message":{"content":"other"}}]}"#.as_slice(),
         ] {
             assert!(matches!(
                 stream_source_continuations(PassthroughProtocol::OpenaiCompletions, payload),

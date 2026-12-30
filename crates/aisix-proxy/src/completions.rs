@@ -447,27 +447,30 @@ async fn dispatch(
     let resolved_chain = state.resolve_output_guardrails(&guardrail_ctx);
     let applied_guardrails = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
-    let mut input_seg_counts = crate::redact::RedactionCounts::new();
+    let mut redactions = crate::redact::RedactionCounts::new();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
-        let chat = completions_input_to_chat(model_name, &body);
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_input_non_segment_observed(&resolved_chain, &chat)
-                .await;
-        monitor_hits.extend(hits);
-        // Segment pass: one Bedrock call over the prompt slots; an
-        // ANONYMIZE disposition writes the masked text back into the body
-        // (#932 bedrock follow-up).
-        let verdict = crate::redact::moderate_body(
-            &resolved_chain,
-            crate::redact::Direction::Input,
-            Some(model_name),
-            verdict,
-            &mut input_seg_counts,
-            &mut monitor_hits,
-            |g| crate::redact::redact_completions_request(g, &mut body),
+        let verdict = crate::redact::Screening {
+            chain: &resolved_chain,
+            dir: crate::redact::Direction::Input,
+            model: Some(model_name),
+            signed: Vec::new(),
+            unreleased: Vec::new(),
+            joined: false,
+            redactions: &mut redactions,
+            monitor_hits: &mut monitor_hits,
+        }
+        .run(
+            &mut body,
+            |body, _| {
+                crate::redact::WholeText::Request(std::borrow::Cow::Owned(
+                    completions_input_to_chat(model_name, body),
+                ))
+            },
+            crate::redact::redact_completions_request,
         )
-        .await;
+        .await
+        .verdict;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -498,10 +501,6 @@ async fn dispatch(
         }
     }
 
-    // #932: mask-action PII rules rewrite the prompt in place AFTER the
-    // block check passes, BEFORE the body is forwarded upstream.
-    let mut redactions = crate::redact::redact_completions_request(&resolved_chain, &mut body);
-    crate::redact::merge_counts(&mut redactions, input_seg_counts);
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
     // Content capture (AISIX-Cloud#947): the client-facing request body
@@ -700,39 +699,31 @@ async fn dispatch(
                 estimated_usage_into_body(&mut resp_json, u);
             }
             if !resolved_chain.is_empty() {
-                let (message, more_choices) = crate::guardrail_stream::choice_messages(
-                    completion_choice_texts(&resp_json)
-                        .map(str::to_owned)
-                        .collect(),
-                );
-                let synth = ChatResponse {
-                    provider_fields: Default::default(),
-                    logprobs: None,
-                    more_choices,
-                    id: String::new(),
-                    model: model_name.to_string(),
-                    message,
-                    finish_reason: FinishReason::Stop,
-                    usage: UsageStats::default(),
-                    service_tier: None,
-                };
-                let (verdict, hits) =
-                    aisix_guardrails::Guardrail::check_output_non_segment_observed(
-                        &resolved_chain,
-                        &synth,
-                    )
-                    .await;
-                monitor_hits.extend(hits);
-                let verdict = crate::redact::moderate_body(
+                let verdict = crate::redact::screen_response(
                     &resolved_chain,
-                    crate::redact::Direction::Output,
-                    None,
-                    verdict,
+                    &mut resp_json,
                     &mut redactions,
                     &mut monitor_hits,
-                    |g| crate::redact::redact_completions_response(g, &mut resp_json),
+                    |body, _| {
+                        let (message, more_choices) = crate::guardrail_stream::choice_messages(
+                            completion_choice_texts(body).map(str::to_owned).collect(),
+                        );
+                        crate::redact::WholeText::Response(std::borrow::Cow::Owned(ChatResponse {
+                            provider_fields: Default::default(),
+                            logprobs: None,
+                            more_choices,
+                            id: String::new(),
+                            model: model_name.to_string(),
+                            message,
+                            finish_reason: FinishReason::Stop,
+                            usage: UsageStats::default(),
+                            service_tier: None,
+                        }))
+                    },
+                    crate::redact::redact_completions_response,
                 )
-                .await;
+                .await
+                .verdict;
                 if let aisix_guardrails::GuardrailVerdict::Block {
                     reason,
                     guardrail_name,
@@ -790,13 +781,6 @@ async fn dispatch(
             // (`aisix-provider-openai::bridge::completions`), so without this
             // the response half handed the upstream's own id straight back.
             crate::model_echo::restamp_body(&mut resp_json, model_name);
-
-            // #932: mask-action PII rules rewrite the reply text AFTER the
-            // block check passes.
-            crate::redact::merge_counts(
-                &mut redactions,
-                crate::redact::redact_completions_response(&resolved_chain, &mut resp_json),
-            );
 
             // Content capture (AISIX-Cloud#947): the completion text from the
             // POST-redaction body, so the exported content matches what the

@@ -256,13 +256,21 @@ impl CustomGuardrail {
         fail_open: bool,
         embedder: crate::GuardrailEmbedderSlot,
     ) -> Result<Self, crate::build::BuildError> {
-        validate(&cfg.script).map_err(crate::build::BuildError::ScriptCompile)?;
+        let row_name = row_name.into();
+        let hooked = validate(&cfg.script).map_err(crate::build::BuildError::ScriptCompile)?;
+        if !hooked {
+            tracing::warn!(
+                guardrail_name = %row_name,
+                "custom guardrail script exports neither checkInput nor checkOutput; it \
+                 checks nothing",
+            );
+        }
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the script's destination reaps them.
         let http = crate::http_client()?;
         Ok(Self {
-            row_name: row_name.into(),
+            row_name,
             script: Arc::new(cfg.script.clone()),
             secrets: Arc::new(cfg.secrets.clone()),
             hook_point,
@@ -866,13 +874,14 @@ impl Guardrail for CustomGuardrail {
 // Compilation
 // ---------------------------------------------------------------------------
 
-/// Parse a script and report whether it is a well-formed ES module.
+/// Parse a script, a well-formed ES module or an error, and report whether it
+/// exports a hook.
 ///
 /// Declaring a module parses it without evaluating it, so validation never
 /// runs a line the operator wrote. Used by the chain builder to refuse a
 /// script that does not compile; see the module docs for where that refusal
 /// is reported.
-pub fn validate(script: &str) -> Result<(), CompileError> {
+pub fn validate(script: &str) -> Result<bool, CompileError> {
     let runtime = rquickjs::Runtime::new().map_err(|e| CompileError::Engine(e.to_string()))?;
     let context =
         rquickjs::Context::full(&runtime).map_err(|e| CompileError::Engine(e.to_string()))?;
@@ -880,8 +889,22 @@ pub fn validate(script: &str) -> Result<(), CompileError> {
         Module::declare(ctx.clone(), MODULE_NAME, script)
             .catch(&ctx)
             .map_err(|e| CompileError::Syntax(e.to_string()))?;
-        Ok(())
+        Ok(["checkInput", "checkOutput"]
+            .iter()
+            .any(|hook| exports(&ctx, hook)))
     })
+}
+
+/// Whether the declared script exports `name`, asked of the linker: a module
+/// that imports it along with a name no script can know fails to link,
+/// and the error names the first import missing. Nothing is evaluated.
+fn exports(ctx: &rquickjs::Ctx<'_>, name: &str) -> bool {
+    let absent = format!("absent_{}", random_uuid().replace('-', "_"));
+    let probe = format!("import {{ {name}, {absent} }} from '{MODULE_NAME}';");
+    match Module::evaluate(ctx.clone(), format!("{name}-probe"), probe).catch(ctx) {
+        Ok(_) => true,
+        Err(e) => !e.to_string().contains(&format!("'{name}'")),
+    }
 }
 
 /// Why a script could not be compiled.
@@ -1533,6 +1556,28 @@ mod tests {
             .expect("parses without evaluating");
     }
 
+    /// A script may cover one direction; one that covers neither checks
+    /// nothing, and loads with a warning.
+    #[tokio::test]
+    async fn a_script_without_a_hook_is_warned_about() {
+        use crate::call_error::testing::*;
+        for (script, hooked) in [
+            ("export function checkInput() {}", true),
+            ("export const checkOutput = async () => {};", true),
+            ("const f = () => {}; export { f as checkInput };", true),
+            ("function checkInput() {} export const helper = 1;", false),
+            ("throw new Error('boom');", false),
+        ] {
+            assert_eq!(validate(script), Ok(hooked), "{script}");
+            let logged = capture_logs(|| async {
+                guardrail(&config(script), false);
+            })
+            .await;
+            let warned = logged.contains("exports neither checkInput nor checkOutput");
+            assert_eq!(warned, !hooked, "{script}");
+        }
+    }
+
     /// A transcript is one message however many fields repeat it, and one
     /// empty message when nothing was said.
     #[tokio::test]
@@ -1549,6 +1594,7 @@ mod tests {
                 role: crate::SegmentRole::Rewritable,
                 in_latest_turn: true,
                 signed: false,
+                message: crate::MessageRef::default(),
             };
             let marks = vec![mark; texts.len()];
             g.moderate_joined_segments(&texts, &marks, false, None)
@@ -2095,6 +2141,7 @@ mod tests {
             role,
             in_latest_turn: true,
             signed,
+            message: crate::MessageRef::default(),
         });
         for input in [true, false] {
             let outcome = guardrail(&cfg, false)
@@ -2117,6 +2164,7 @@ mod tests {
             role: crate::SegmentRole::Unwritable,
             in_latest_turn: true,
             signed: false,
+            message: crate::MessageRef::default(),
         };
         for input in [true, false] {
             let outcome = guardrail(&cfg, false)

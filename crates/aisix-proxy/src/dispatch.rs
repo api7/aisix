@@ -874,6 +874,21 @@ pub(crate) fn build_openai_url(base: &str, path: &str) -> String {
     }
 }
 
+/// The guardrail view of a multipart form: a user message per `prompt` field.
+pub(crate) fn prompt_fields_to_chat(
+    model: &str,
+    fields: &[(String, Option<String>, Option<String>, bytes::Bytes)],
+) -> aisix_gateway::ChatFormat {
+    let messages = fields
+        .iter()
+        .filter(|(name, ..)| name == "prompt")
+        .filter_map(|(.., data)| std::str::from_utf8(data).ok())
+        .filter(|s| !s.is_empty())
+        .map(aisix_gateway::ChatMessage::user)
+        .collect();
+    aisix_gateway::ChatFormat::new(model, messages)
+}
+
 /// Rewrite every multipart `prompt` field through the chain's mask rules.
 pub(crate) fn mask_prompt_fields(
     chain: &dyn aisix_guardrails::Guardrail,

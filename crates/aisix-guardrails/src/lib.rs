@@ -1140,6 +1140,24 @@ pub enum SegmentRole {
     Echo,
 }
 
+/// The message a text is from. The default is what an endpoint without
+/// messages has: one text of the caller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MessageRef {
+    pub role: aisix_gateway::Role,
+    /// Its place in the conversation.
+    pub at: usize,
+}
+
+impl Default for MessageRef {
+    fn default() -> Self {
+        Self {
+            role: aisix_gateway::Role::User,
+            at: 0,
+        }
+    }
+}
+
 /// What [`Guardrail::moderate_marked_segments`] is told about one text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentMark {
@@ -1149,6 +1167,8 @@ pub struct SegmentMark {
     /// Signed reasoning text, which follows the texts a mask can rewrite
     /// wherever the conversation has it.
     pub signed: bool,
+    /// Request side only.
+    pub message: MessageRef,
 }
 
 /// One slot of a request or response, as the wire walker that enforces a
@@ -1163,6 +1183,8 @@ pub struct ScanSegment {
     /// window (see [`Guardrail::redact_input_text_in_turn`]). Always
     /// `true` on the response side.
     pub in_latest_turn: bool,
+    /// Request side only.
+    pub message: MessageRef,
 }
 
 /// Pluggable content-policy hook. Production wires `Arc<dyn Guardrail>`
@@ -1410,6 +1432,10 @@ pub trait Guardrail: Send + Sync + 'static {
         self.redact_input_text(text)
     }
 
+    /// A walk over a conversation says which message the texts it offers next
+    /// are from. For a reader that collects them; a rule has no use for it.
+    fn enter_message(&self, _message: MessageRef) {}
+
     /// Whether an OUTPUT hook that enforces can refuse a response for something
     /// other than its text. A relay then holds audio and images, which carry
     /// none, for its verdict; only an operator's script can.
@@ -1557,6 +1583,28 @@ pub trait Guardrail: Send + Sync + 'static {
     /// the `check_*_non_segment` folds.
     fn judged_by_segments(&self) -> bool {
         self.moderates_segments() || self.checks_local_segments()
+    }
+
+    /// Whether a member reads `input`'s side of the exchange as one text,
+    /// through the `check_*_non_segment` folds.
+    fn judges_whole_text(&self, input: bool) -> bool {
+        let runs = if input {
+            self.runs_on_input()
+        } else {
+            self.runs_on_output()
+        };
+        runs && !self.judged_by_segments()
+    }
+
+    /// The chain cut into the steps a call site runs one after the other so
+    /// that its members apply in chain order: a step's passes (the
+    /// `check_*_non_segment` fold, the local segment check, the remote
+    /// segment pass, the local masks) come in the order of its members, and
+    /// a member that may rewrite the text ends its step, so the next one
+    /// reads what it left. Empty when the whole chain is one step, which is
+    /// also what a guardrail that is no chain is.
+    fn steps(&self, _input: bool) -> Vec<std::sync::Arc<dyn Guardrail>> {
+        Vec::new()
     }
 
     /// `check_input` minus segment-moderating and local-segment members —
@@ -1714,6 +1762,7 @@ pub(crate) fn one_writable_of_three() -> ([String; 3], [SegmentMark; 3]) {
         role,
         in_latest_turn: true,
         signed,
+        message: MessageRef::default(),
     };
     (
         ["mail a@b.c", "tool a@b.c", "sign a@b.c"].map(str::to_owned),
