@@ -1067,7 +1067,7 @@ async fn dispatch(
 async fn dispatch_to_target(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
-    body: &RequestBody,
+    body: &mut RequestBody,
     target: &crate::routing::AttemptModel,
     // Deadlines resolved by the caller across target → group → deployment
     // default (`routing::effective_timeouts`); this fn only applies them.
@@ -1129,7 +1129,7 @@ async fn dispatch_to_target(
     let speaks_anthropic = platform.is_some() || crate::dispatch::speaks_anthropic(snapshot, model);
     let first_party = crate::dispatch::is_first_party_anthropic(snapshot, model);
     // None of the rewrites below has anything to do for these.
-    let as_sent = body.unparsed().filter(|sent| {
+    let as_sent = body.unparsed().is_some_and(|sent| {
         let rewritten = if first_party {
             sent.found.refused_by_claude
         } else {
@@ -1140,9 +1140,15 @@ async fn dispatch_to_target(
             && !rewritten
             && request_body::forwards(snapshot, model, ApiSurface::Messages)
     });
+    if !as_sent {
+        // Without the client's bytes, which would be a third copy of the
+        // request for as long as the upstream takes.
+        body.value_mut();
+    }
+    let body = &*body;
     let replayed;
     let mut mapped_effort = aisix_core::MappedEffort::AsWritten;
-    let body = if let Some(sent) = as_sent {
+    let body = if let Some(sent) = body.unparsed() {
         TargetBody::AsSent(sent)
     } else {
         // A natively forwarded history gets back the reasoning state its own

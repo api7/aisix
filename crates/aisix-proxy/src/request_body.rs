@@ -192,6 +192,11 @@ impl Unparsed {
     pub(crate) fn with_model(&self, model: &str) -> Bytes {
         let name = Value::from(model).to_string();
         if self.bytes[self.model.clone()] == *name.as_bytes() {
+            if self.streams() {
+                // The stream keeps them to its end, and the buffer that the
+                // request was read into may be much larger.
+                return Bytes::copy_from_slice(&self.bytes);
+            }
             return self.bytes.clone();
         }
         [
@@ -477,10 +482,16 @@ pub(crate) fn may_forward(
     !guarded
         && match &entry.value.routing {
             None => worth_it(&entry.value),
-            Some(routing) => routing.targets.iter().any(|target| {
-                let target = snapshot.models.get_by_name(&target.model_ref(snapshot));
-                target.is_some_and(|target| worth_it(&target.value))
-            }),
+            // Where one of them would have it parsed, that costs as much as
+            // the others gain.
+            Some(routing) => {
+                let first = crate::routing::may_come_first(routing);
+                !first.is_empty()
+                    && first.iter().all(|target| {
+                        let target = snapshot.models.get_by_name(&target.model_ref(snapshot));
+                        target.is_some_and(|target| worth_it(&target.value))
+                    })
+            }
         }
 }
 
@@ -583,6 +594,10 @@ mod tests {
         let same = sent.with_model("claude");
         assert_eq!(same, text);
         assert_eq!(same.as_ptr(), sent.bytes.as_ptr(), "no copy");
+        let stream = walk(r#"{"model":"claude","stream":true}"#).unwrap();
+        let same = stream.with_model("claude");
+        assert_eq!(same, stream.bytes);
+        assert_ne!(same.as_ptr(), stream.bytes.as_ptr(), "a copy");
     }
 
     #[test]

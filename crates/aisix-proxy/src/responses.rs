@@ -909,6 +909,24 @@ async fn dispatch(
                     continue 'targets;
                 }
             };
+            let native = crate::dispatch::responses_served_natively(
+                snapshot,
+                &target.model,
+                declares_additional_tools,
+            );
+            let as_sent = native
+                && body.unparsed().is_some_and(|sent| {
+                    !sent.found.gateway_state
+                        && !sent.found.additional_tools
+                        && !sent.found.image_tool
+                        && request_body::forwards(snapshot, &target.model, ApiSurface::Responses)
+                });
+            if !as_sent {
+                // Without the client's bytes, which would be a third copy of
+                // the request for as long as the upstream takes.
+                body.value_mut();
+            }
+            let body = &*body;
             let attempt_body = || stripped_body.as_ref().unwrap_or_else(|| body.value());
             let mark = affinity.response_mark(
                 &target.id,
@@ -929,23 +947,9 @@ async fn dispatch(
             }
             .bind(headroom.as_ref());
             let result = crate::headroom::scope(compression, async {
-                if crate::dispatch::responses_served_natively(
-                    snapshot,
-                    &target.model,
-                    declares_additional_tools,
-                ) {
+                if native {
                     let native_body;
-                    let as_sent = body.unparsed().filter(|sent| {
-                        !sent.found.gateway_state
-                            && !sent.found.additional_tools
-                            && !sent.found.image_tool
-                            && request_body::forwards(
-                                snapshot,
-                                &target.model,
-                                ApiSurface::Responses,
-                            )
-                    });
-                    let body = if let Some(sent) = as_sent {
+                    let body = if let Some(sent) = body.unparsed() {
                         TargetBody::AsSent(sent)
                     } else {
                         let body = attempt_body();

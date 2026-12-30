@@ -360,6 +360,15 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
         ("model-rerank", "reranker", "openai", "rerank-v3", PK_ID),
         ("model-speech", "speaker", "openai", "tts-1", PK_ID),
         ("model-chat-b", "vision-b", "openai", "gpt-4o-mini", PK_ID),
+        // The upstreams know these by the same name.
+        ("model-gpt", "gpt-4o", "openai", "gpt-4o", PK_ID),
+        (
+            "model-sonnet",
+            "claude-sonnet-4-5",
+            "anthropic",
+            "claude-sonnet-4-5",
+            ANTHROPIC_PK_ID,
+        ),
     ] {
         let model: Model = serde_json::from_str(&format!(
             r#"{{"display_name":"{name}","provider":"{provider}","model_name":"{upstream}","provider_key_id":"{pk_id}"}}"#
@@ -373,6 +382,47 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
     ))
     .unwrap();
     snap.apikeys.insert(ResourceEntry::new("key-1", key, 1));
+    // Groups whose first target, of the client's protocol, cannot be reached,
+    // and whose second one speaks the other.
+    for (group, provider, second) in [
+        ("claude-then-vision", "anthropic", "vision"),
+        ("gpt-then-claude", "openai", "claude"),
+    ] {
+        let (pk_id, first) = (
+            format!("pk-closed-{provider}"),
+            format!("closed-{provider}"),
+        );
+        let pk = serde_json::from_value(serde_json::json!({
+            "display_name": first, "provider": provider, "adapter": provider,
+            "api_key": "sk-upstream", "api_base": "http://127.0.0.1:1",
+        }))
+        .unwrap();
+        snap.provider_keys
+            .insert(ResourceEntry::new(&*pk_id, pk, 1));
+        for (name, model) in [
+            (
+                &*first,
+                serde_json::json!({
+                    "display_name": first, "provider": provider, "model_name": "closed",
+                    "provider_key_id": pk_id,
+                }),
+            ),
+            (
+                group,
+                serde_json::json!({
+                    "display_name": group,
+                    "routing": {
+                        "strategy": "failover",
+                        "targets": [{"model": first}, {"model": second}],
+                    },
+                }),
+            ),
+        ] {
+            let model: Model = serde_json::from_value(model).unwrap();
+            snap.models
+                .insert(ResourceEntry::new(format!("model-{name}"), model, 1));
+        }
+    }
     // A model whose effort mapping rewrites every request it serves.
     let effort: Model = serde_json::from_str(&format!(
         r#"{{"display_name":"effort","provider":"openai","model_name":"gpt-4o","provider_key_id":"{PK_ID}","effort_mapping":{{"":"low"}}}}"#
@@ -1069,6 +1119,30 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
                 messages_to_openai_body,
             )
         },
+        // The client's own bytes went to the first target, and are of no use
+        // for the second one.
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "messages, fail-over to openai (no content capture)",
+                "/v1/messages",
+                |size| messages_body_for("claude-then-vision", size),
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "responses, fail-over to anthropic (no content capture)",
+                "/v1/responses",
+                |size| {
+                    responses_to_anthropic_body(size).replacen(
+                        "\"claude\"",
+                        "\"gpt-then-claude\"",
+                        1,
+                    )
+                },
+            )
+        },
         Family {
             peak: Some(2.0 + MARGIN),
             capture_content: false,
@@ -1144,6 +1218,12 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             peak: Some(2.0 + MARGIN),
             ..Family::new("messages stream", "/v1/messages", messages_body)
         },
+        Family::new("responses stream (same name)", "/v1/responses", |size| {
+            responses_body(size).replacen("\"vision\"", "\"gpt-4o\"", 1)
+        }),
+        Family::new("messages stream (same name)", "/v1/messages", |size| {
+            messages_body_for("claude-sonnet-4-5", size)
+        }),
         Family::new("chat stream", "/v1/chat/completions", tiny_chat_body),
         Family::new("messages stream (bridged)", "/v1/messages", |size| {
             tiny_messages_body_for("vision", size)
