@@ -2509,8 +2509,9 @@ pub fn id_signing_key_root_schema() -> Value {
 /// Canonical JSON Schema for the `secret_store` resource, derived from the
 /// [`SecretStore`](crate::models::SecretStore) struct. Both sets require the
 /// configuration object `type` names. The write contract also refuses the
-/// others, an address without a scheme, and an `external_id` without the
-/// role it is for; a stored row with one of those still names a store, and
+/// others, an address without a scheme, an `external_id` without the role it
+/// is for, and the gateway's own Azure identity for a host that is not Azure
+/// Key Vault's; a stored row with one of those still names a store, and
 /// the reads it cannot serve are reported one by one.
 pub fn secret_store_root_schema(strict: bool) -> Value {
     let mut schema = struct_root_schema::<crate::models::SecretStore>(false);
@@ -2551,6 +2552,17 @@ pub fn secret_store_root_schema(strict: bool) -> Value {
         ] {
             schema["definitions"][config]["properties"][field]["pattern"] = json!("^https?://[^/]");
         }
+        schema["definitions"]["AzureStoreConfig"]["if"] = json!({
+            "properties": { "auth": {
+                "properties": { "type": { "const": "default_chain" } },
+                "required": ["type"]
+            } }
+        });
+        schema["definitions"]["AzureStoreConfig"]["then"] = json!({
+            "properties": { "vault_url": { "pattern":
+                "^https?://([0-9A-Za-z-]+\\.)+vault\\.(azure\\.net|azure\\.cn|usgovcloudapi\\.net)(:[0-9]+)?/?$"
+            } }
+        });
     }
     schema
 }

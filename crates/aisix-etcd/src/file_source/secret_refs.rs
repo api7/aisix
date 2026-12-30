@@ -1,8 +1,8 @@
 //! The `$secret://` references of a resources file.
 //!
 //! A reference that cannot work whatever the stores answer — malformed, to a
-//! store the file does not have, or in a field that takes none — is a
-//! mistake in the file, so it fails the load like an unset `${VAR}` does. A
+//! store the file does not have, or in a field that takes none — or a store
+//! that would send the gateway's own Azure identity elsewhere is a mistake in the file, so it fails the load like an unset `${VAR}` does. A
 //! row that does not parse is left to the loader, which rejects it.
 
 use std::collections::{BTreeSet, HashMap};
@@ -38,6 +38,16 @@ pub(super) fn check(entries: &[RawEntry]) -> Vec<ChannelError> {
         let Ok(store) = serde_json::from_value::<SecretStore>(document.clone()) else {
             continue;
         };
+        if let Some(Err(message)) = store
+            .azure
+            .as_ref()
+            .map(|azure| azure.check_default_chain())
+        {
+            errors.push(ChannelError {
+                scope: format!("secret_stores[{id}]"),
+                message: message.to_owned(),
+            });
+        }
         if stores
             .insert(store.name.clone(), store.store_type)
             .is_some()
@@ -274,5 +284,18 @@ id_signing_key:
             .unwrap_err()
             .to_string()
             .contains("can only refer to `file`"));
+    }
+
+    #[test]
+    fn the_gateways_own_azure_identity_is_only_for_azure_key_vault() {
+        let elsewhere = STORES.replace("a.vault.azure.net", "vault.example.com");
+        let result = read_str(
+            &format!("_format_version: \"2\"\n{elsewhere}"),
+            "test.yaml",
+            1,
+            &|_| None,
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Azure Key Vault domain"), "{error}");
     }
 }

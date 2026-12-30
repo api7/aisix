@@ -191,12 +191,23 @@ pub struct AwsStoreConfig {
     pub auth: AwsStoreAuth,
 }
 
+/// The domains of Azure Key Vault's vaults, in the public, China and US
+/// Government clouds:
+/// <https://learn.microsoft.com/en-us/azure/key-vault/general/about-keys-secrets-certificates#dns-suffixes-for-object-identifiers>
+const AZURE_VAULT_DOMAINS: [&str; 3] = [
+    ".vault.azure.net",
+    ".vault.azure.cn",
+    ".vault.usgovcloudapi.net",
+];
+
 /// How the gateway signs in to Azure Key Vault.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AzureStoreAuth {
     /// Credentials from the gateway's own Azure environment, such as a
-    /// managed identity or workload identity.
+    /// managed identity or workload identity. Requires a `vault_url` in an
+    /// Azure Key Vault domain: `vault.azure.net`, `vault.azure.cn` or
+    /// `vault.usgovcloudapi.net`.
     DefaultChain,
     /// A Microsoft Entra application with a client secret.
     ClientSecret {
@@ -223,6 +234,31 @@ pub struct AzureStoreConfig {
 
     /// How the gateway signs in.
     pub auth: AzureStoreAuth,
+}
+
+impl AzureStoreConfig {
+    /// Refuse to send the token of the gateway's own identity to a host that
+    /// is not Azure Key Vault's.
+    pub fn check_default_chain(&self) -> Result<(), &'static str> {
+        if self.auth != AzureStoreAuth::DefaultChain {
+            return Ok(());
+        }
+        let is_vault = url::Url::parse(self.vault_url.trim()).is_ok_and(|url| {
+            url.host_str().is_some_and(|host| {
+                AZURE_VAULT_DOMAINS
+                    .iter()
+                    .any(|domain| host.ends_with(domain))
+            })
+        });
+        if is_vault {
+            Ok(())
+        } else {
+            Err(
+                "`auth.type: default_chain` needs an `azure.vault_url` in an Azure Key Vault \
+                 domain (vault.azure.net, vault.azure.cn or vault.usgovcloudapi.net)",
+            )
+        }
+    }
 }
 
 /// How the gateway signs in to Google Secret Manager.
@@ -466,6 +502,35 @@ mod tests {
     }
 
     #[test]
+    fn the_write_schema_keeps_the_gateways_azure_identity_to_key_vault() {
+        let store = |url: &str, auth: &Value| {
+            validate_secret_store(&json!({"name": "z", "type": "azure",
+                "azure": {"vault_url": url, "auth": auth}}))
+        };
+        let own = json!({"type": "default_chain"});
+        let application = json!({"type": "client_secret", "tenant_id": "t", "client_id": "c",
+                                 "client_secret": "s"});
+        for url in [
+            "https://z.vault.azure.net/",
+            "https://z.vault.azure.cn",
+            "https://z.vault.usgovcloudapi.net:443",
+        ] {
+            store(url, &own).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+        for url in [
+            "https://evilvault.azure.net",
+            "https://z.vault.azure.net.example.com",
+            "https://z.vault.azure.net@example.com",
+            "https://example.com/z.vault.azure.net",
+            "https://example.com#.vault.azure.net",
+            "https://example.com\\.vault.azure.net",
+        ] {
+            assert!(store(url, &own).is_err(), "{url}");
+            store(url, &application).unwrap_or_else(|e| panic!("{url}: {e}"));
+        }
+    }
+
+    #[test]
     fn defaults_are_the_documented_ones() {
         let store: SecretStore =
             serde_json::from_value(vault(json!({"type": "kubernetes", "role": "gw"}))).unwrap();
@@ -530,7 +595,9 @@ mod tests {
             .shift_remove("role_arn");
         let mut address = vault(json!({"type": "token", "token": "t"}));
         address["vault"]["address"] = json!("vault:8200");
-        for document in [other_config, unknown, external_id, address] {
+        let mut identity = documents()[5].clone();
+        identity["azure"]["vault_url"] = json!("https://vault.example.com");
+        for document in [other_config, unknown, external_id, address, identity] {
             assert!(validate_secret_store(&document).is_err(), "{document}");
             validate_secret_store_lenient(&document).unwrap_or_else(|e| panic!("{document}: {e}"));
             serde_json::from_value::<SecretStore>(document).expect("stored row loads");

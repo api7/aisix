@@ -21,6 +21,9 @@ struct Azure {
 }
 
 pub(super) fn connect(config: &AzureStoreConfig) -> Result<Arc<dyn SecretFetcher>, SecretError> {
+    config
+        .check_default_chain()
+        .map_err(|message| error(SecretErrorClass::NotConfigured, message))?;
     let azure = Azure::new(config, None, process_env())?;
     Ok(Arc::new(SignedIn::new(azure)))
 }
@@ -391,6 +394,39 @@ mod tests {
             (name == "AZURE_POD_IDENTITY_AUTHORITY_HOST").then(|| imds.clone())
         });
         assert_eq!(read(&store_of(managed)).await.unwrap(), "b");
+    }
+
+    #[tokio::test]
+    async fn the_gateways_own_identity_is_not_sent_to_another_host() {
+        let store = |url: &str, auth: Value| {
+            let config = serde_json::from_value(json!({"vault_url": url, "auth": auth})).unwrap();
+            connect(&config)
+        };
+        let own = || json!({"type": "default_chain"});
+        for url in [
+            "https://V.vault.azure.net/",
+            "https://v.vault.azure.cn",
+            "https://v.vault.usgovcloudapi.net:443",
+        ] {
+            assert!(store(url, own()).is_ok(), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:1",
+            "https://vault.example.com",
+            "https://evilvault.azure.net",
+            "https://v.vault.azure.net.example.com",
+            "https://v.vault.azure.net@example.com",
+            "https://example.com/v.vault.azure.net",
+            "https://example.com#.vault.azure.net",
+            "https://example.com\\.vault.azure.net",
+        ] {
+            let refused = store(url, own()).err().expect(url);
+            assert_eq!(refused.class.as_str(), "not_configured", "{url}");
+            assert!(refused.message.contains("default_chain"), "{refused:?}");
+            let application = json!({"type": "client_secret", "tenant_id": "t",
+                "client_id": "c", "client_secret": "s"});
+            assert!(store(url, application).is_ok(), "{url}");
+        }
     }
 
     #[test]
