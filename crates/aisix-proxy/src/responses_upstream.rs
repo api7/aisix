@@ -673,12 +673,8 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
                 let (phases, reasoning): (Vec<_>, Vec<_>) =
                     restored_state(m, provider_key).partition(|item| item["type"] == "message");
                 items.extend(reasoning);
-                if let Some(text) = m.text().filter(|t| !t.is_empty()) {
-                    let mut item = json!({"type": "message", "role": "assistant", "content": text});
-                    if let Some(carried) = phases.last() {
-                        item["phase"] = carried["phase"].clone();
-                    }
-                    items.push(item);
+                if let Some(text) = m.text() {
+                    items.extend(phased_messages(&text, &phases));
                 }
                 if let Some(refusal) = refusal(m) {
                     items.push(json!({
@@ -1015,16 +1011,44 @@ fn replayable(item: &Value) -> Option<Value> {
 
 /// The `phase` (`commentary`, `final_answer`) of an output `message` item, to
 /// be carried beside the turn's reasoning state: the API asks for it back on
-/// the replayed message, and no other protocol has a place for it.
-fn message_phase(item: &Value, provider_key: &str) -> Option<ReasoningItem> {
+/// the replayed message, and no other protocol has a place for it. A turn's
+/// messages become one text, in which this one begins at character `start`.
+fn message_phase(item: &Value, start: u64, provider_key: &str) -> Option<ReasoningItem> {
     let phase = item.get("phase").and_then(Value::as_str)?;
     (item.get("type").and_then(Value::as_str) == Some("message")).then(|| {
         ReasoningItem::raw(
             origin(provider_key),
             RawWire::Responses,
-            json!({"type": "message", "phase": phase}),
+            json!({"type": "message", "phase": phase, "start": start}),
         )
     })
+}
+
+/// An assistant turn's text as the messages it was made of, each with the
+/// phase [`message_phase`] carried for it.
+fn phased_messages(text: &str, phases: &[Value]) -> Vec<Value> {
+    let offset = |carried: &Value| {
+        let start = carried["start"].as_u64().unwrap_or_default() as usize;
+        text.char_indices()
+            .nth(start)
+            .map_or(text.len(), |(at, _)| at)
+    };
+    let starts = std::iter::once((0, None))
+        .chain(phases.iter().map(|p| (offset(p), Some(&p["phase"]))))
+        .collect::<Vec<_>>();
+    let ends = starts.iter().skip(1).map(|(at, _)| *at);
+    starts
+        .iter()
+        .zip(ends.chain([text.len()]))
+        .filter_map(|((start, phase), end)| {
+            let part = text.get(*start..end).filter(|part| !part.is_empty())?;
+            let mut item = json!({"type": "message", "role": "assistant", "content": part});
+            if let Some(phase) = phase {
+                item["phase"] = (*phase).clone();
+            }
+            Some(item)
+        })
+        .collect()
 }
 
 fn origin(provider_key: &str) -> ReasoningOrigin {
@@ -1224,7 +1248,7 @@ fn response_into_chat(
     let mut calls = Vec::new();
     let mut items = Vec::new();
     let mut images = Vec::new();
-    let mut phase = None;
+    let mut phases = Vec::new();
     for item in raw
         .get("output")
         .and_then(Value::as_array)
@@ -1233,7 +1257,11 @@ fn response_into_chat(
     {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
-                phase = message_phase(item, provider_key);
+                phases.extend(message_phase(
+                    item,
+                    text.chars().count() as u64,
+                    provider_key,
+                ));
                 for part in item
                     .get("content")
                     .and_then(Value::as_array)
@@ -1306,7 +1334,7 @@ fn response_into_chat(
         message.extra.insert("tool_calls".into(), calls.into());
     }
     if !items.is_empty() {
-        items.extend(phase);
+        items.extend(phases);
     }
     message.reasoning_blocks = items;
     let usage = usage(&raw)?.unwrap_or_default();
@@ -1373,6 +1401,23 @@ impl StreamState {
         }
     }
 
+    fn phase_of(&self, item: &Value) -> Option<ReasoningItem> {
+        message_phase(item, self.text_chars, &self.image_tool.provider_key_id)
+    }
+
+    fn state_chunk(&mut self, items: impl IntoIterator<Item = ReasoningItem>) -> ChatChunk {
+        let mut reasoning_blocks = Vec::new();
+        for item in items {
+            let index = self.reasoning_items;
+            self.reasoning_items += 1;
+            reasoning_blocks.push(ReasoningDelta { index, item });
+        }
+        self.chunk(ChatDelta {
+            reasoning_blocks,
+            ..Default::default()
+        })
+    }
+
     fn call(&self, item_id: &str) -> Option<&(String, u32, bool)> {
         self.calls.iter().find(|(id, ..)| id == item_id)
     }
@@ -1412,17 +1457,11 @@ impl StreamState {
         if kind.starts_with("response.") {
             if let Some(reasoning) = self.held_reasoning.take() {
                 let item = event.get("item").unwrap_or(&Value::Null);
-                let phase = message_phase(item, &self.image_tool.provider_key_id);
-                let mut reasoning_blocks = Vec::new();
-                for item in std::iter::once(reasoning).chain(phase) {
-                    let index = self.reasoning_items;
-                    self.reasoning_items += 1;
-                    reasoning_blocks.push(ReasoningDelta { index, item });
-                }
-                out.push(self.chunk(ChatDelta {
-                    reasoning_blocks,
-                    ..Default::default()
-                }));
+                let phase = self.phase_of(item);
+                out.push(self.state_chunk(std::iter::once(reasoning).chain(phase)));
+            } else if kind == "response.output_item.added" && self.reasoning_items > 0 {
+                let phase = self.phase_of(event.get("item").unwrap_or(&Value::Null));
+                out.extend(phase.map(|phase| self.state_chunk([phase])));
             }
         }
         match kind {

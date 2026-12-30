@@ -180,6 +180,10 @@ class ResponsesUpstream {
     };
     const output: any[] = text.includes("cite a page") ? CITED
       : text.includes("without reasoning") ? [message]
+      : text.includes("think aloud and answer") ? [reasoning, message, {
+        ...message, id: `msg_final_${n}`, phase: "final_answer",
+        content: [{ type: "output_text", text: "All done.", annotations: [] }],
+      }]
       : commentary ? [reasoning, message, call]
       : answered || !body.tools ? [reasoning, message] : [reasoning, call];
     const response = {
@@ -625,6 +629,13 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(kept.state).toHaveLength(1);
         expect(kept.input.map((i: any) => i.type).slice(0, 4)).toEqual(["message", "reasoning", "message", "function_call"]);
         expect(kept.input[2]).toEqual({ type: "message", role: "assistant", content: "Hello there.", phase: "commentary" });
+
+        // Each message of one answer gets its own phase.
+        const both = await turn("think aloud and answer");
+        expect(both.input.slice(2, 4)).toEqual([
+          { type: "message", role: "assistant", content: "Hello there.", phase: "commentary" },
+          { type: "message", role: "assistant", content: "All done.", phase: "final_answer" },
+        ]);
 
         // With no reasoning to carry, the phase alone adds no block.
         const bare = await turn("think aloud without reasoning");
