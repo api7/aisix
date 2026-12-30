@@ -169,7 +169,8 @@ describe("chat requests that do not end in a plain answer", () => {
       },
       { attach: false },
     );
-    await seed.attachGuardrailToModel(mask.id, models["edge-blocked"]);
+    // After the block, which then leaves nothing to rewrite.
+    await seed.attachGuardrailToModel(mask.id, models["edge-blocked"], 50);
     await seed.createCachePolicy({ name: "edges-cache", enabled: true, applies_to: "model:edge-cached" });
     // Seeded last: the key authenticating implies the whole set is live.
     await seed.createApiKey({
