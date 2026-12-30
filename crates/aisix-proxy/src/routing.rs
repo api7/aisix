@@ -2256,6 +2256,40 @@ mod tests {
     }
 
     #[test]
+    fn an_attempt_shares_the_row_of_its_model() {
+        let snap = ip_snapshot(&[("alpha", None), ("beta", None)]);
+        let group = group_model(r(
+            RoutingStrategy::Failover,
+            vec![RoutingTarget::new("alpha"), RoutingTarget::new("beta")],
+            Some(1),
+        ));
+        let direct = snap.models.get_by_name("alpha").unwrap();
+        let of = |model: ResourceValue<Model>| {
+            resolve_attempt_models(
+                &RoutingRegistry::new(),
+                &crate::ModelRuntimeStatusTracker::new(),
+                &LivePricingIndex::new(),
+                &snap,
+                "called",
+                "g-1",
+                model,
+                RoutingRequest::default(),
+            )
+            .unwrap()
+        };
+        let attempts = [of((&direct).into()), of((&group).into())].concat();
+        assert_eq!(attempts.len(), 3);
+        for attempt in attempts {
+            let row = snap.models.get_by_name(&attempt.model.display_name);
+            assert!(
+                matches!(&attempt.model, ResourceValue::Entry(e) if std::sync::Arc::ptr_eq(e, &row.unwrap())),
+                "{} was copied",
+                attempt.model.display_name
+            );
+        }
+    }
+
+    #[test]
     fn a_target_named_by_id_follows_a_rename() {
         let target = vec![RoutingTarget::by_id("m-0")];
         let before = ip_snapshot(&[("alpha", None)]);
