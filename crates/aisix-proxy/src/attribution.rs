@@ -1828,7 +1828,11 @@ pub(crate) fn note_attempt_started(attempt: InFlightAttempt) {
 /// is kept whole (`won`).
 pub(crate) fn note_attempt_settled(rec: &AttemptRecord) {
     let _ = CURRENT.try_with(|a| {
-        let response = a.response_tap.take();
+        let response = if rec.success {
+            a.response_tap.take()
+        } else {
+            a.response_tap.take_failed()
+        };
         let mut cell = a.lock();
         cell.attempts_settled = true;
         cell.upstream_clock.settle(Instant::now(), rec.success);
@@ -2259,10 +2263,17 @@ pub(crate) fn note_upstream_stream_ended() {
 }
 
 /// The duration of the streaming attempt that began at `started`: up to
-/// [`note_upstream_stream_ended`], or until now for a stream cut before it.
+/// [`note_upstream_stream_ended`] or the end of the response, whichever came
+/// first, or until now for a stream cut before both.
 pub(crate) fn stream_elapsed(started: Instant) -> Duration {
     CURRENT
-        .try_with(|a| a.lock().upstream_clock.stream_ended)
+        .try_with(|a| {
+            let cell = a.lock();
+            [cell.upstream_clock.stream_ended, cell.response_over]
+                .into_iter()
+                .flatten()
+                .min()
+        })
         .ok()
         .flatten()
         .map_or_else(
@@ -2279,17 +2290,18 @@ pub(crate) fn note_response_over() {
     });
 }
 
+/// When the response ended, for a request that goes on without it.
+pub(crate) fn response_over() -> Option<Instant> {
+    CURRENT.try_with(|a| a.lock().response_over).ok().flatten()
+}
+
 /// The caller's time from `started`: up to [`note_response_over`], or until
 /// now for a response that is still open.
 pub(crate) fn response_elapsed(started: Instant) -> Duration {
-    CURRENT
-        .try_with(|a| a.lock().response_over)
-        .ok()
-        .flatten()
-        .map_or_else(
-            || started.elapsed(),
-            |over| over.saturating_duration_since(started),
-        )
+    response_over().map_or_else(
+        || started.elapsed(),
+        |over| over.saturating_duration_since(started),
+    )
 }
 
 /// How long the request in scope has been with the gateway.
@@ -2536,6 +2548,33 @@ mod tests {
             model_id: model_id.to_string(),
             provider_key_id: "pk-embed".into(),
             ..Default::default()
+        }
+    }
+
+    /// A caller that left with its answer waits for neither the rest of the
+    /// upstream's stream nor the check after it.
+    #[tokio::test]
+    async fn a_stream_is_timed_to_its_end_or_the_response_s_whichever_came_first() {
+        let pause = || tokio::time::sleep(Duration::from_millis(50));
+        for response_first in [true, false] {
+            scope(Arc::new(RequestAttribution::default()), async {
+                let started = Instant::now();
+                pause().await;
+                if response_first {
+                    note_response_over();
+                } else {
+                    note_upstream_stream_ended();
+                }
+                let first = started.elapsed();
+                pause().await;
+                if response_first {
+                    note_upstream_stream_ended();
+                } else {
+                    note_response_over();
+                }
+                assert!(stream_elapsed(started) <= first);
+            })
+            .await;
         }
     }
 

@@ -23,6 +23,11 @@ import {
 // waited for its first chunk (a model with `stream_timeout`). Covered for a chat
 // completions stream (with and without `include_usage`) on Anthropic and on
 // Claude on Vertex AI, and for a Responses API stream on Anthropic.
+//
+// The same counts belong to an attempt that fails before its first content
+// and hands over to the next target of a group: they are recorded on that
+// attempt's own row, count against the token limits, and never add to the row
+// of the target that answered.
 
 const CALLER = "sk-claude-stream-early-stop";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
@@ -73,7 +78,31 @@ const THINKING_START = `event: content_block_start\ndata: ${JSON.stringify({
   content_block: { type: "thinking", thinking: "", signature: "" },
 })}\n\n`;
 
+const BACKUP_USAGE = { prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 };
+const BACKUP_STREAM = [
+  { choices: [{ index: 0, delta: { role: "assistant", content: "from backup" }, finish_reason: null }] },
+  { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  { choices: [], usage: BACKUP_USAGE },
+]
+  .map((c) => `data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 0, model: "m", ...c })}\n\n`)
+  .join("") + "data: [DONE]\n\n";
+
+// The same answer on the Responses API, which an OpenAI target serves itself.
+const BACKUP_RESPONSE = [
+  { type: "response.output_text.delta", item_id: "o", output_index: 0, content_index: 0, delta: "from backup" },
+  {
+    type: "response.completed",
+    response: {
+      id: "resp", object: "response", created_at: 0, status: "completed", model: "m", output: [],
+      usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 },
+    },
+  },
+]
+  .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+  .join("");
+
 let thinkingRequests = 0;
+let refusedRequests = 0;
 const stalled: ServerResponse[] = [];
 
 function startUpstream(): Server {
@@ -85,6 +114,15 @@ function startUpstream(): Server {
       const body = JSON.parse(raw || "{}") as Record<string, unknown>;
       const target = path.includes(":stream") ? path : String(body.model ?? "");
       res.writeHead(200, { "content-type": "text/event-stream" });
+      if (target.includes("backup")) {
+        res.end(path.endsWith("/responses") ? BACKUP_RESPONSE : BACKUP_STREAM);
+        return;
+      }
+      if (target.includes("no-content")) {
+        refusedRequests += 1;
+        res.end(startFrames().split("\n\n")[0] + "\n\n" + UPSTREAM_ERROR);
+        return;
+      }
       if (target.includes("thinking")) {
         // `display: "omitted"`: nothing more until the thinking is over.
         res.write(startFrames().split("\n\n")[0] + "\n\n" + THINKING_START);
@@ -113,6 +151,16 @@ const THINKING_MODELS: Record<string, Record<string, number>> = {
   "early-stop-thinking-peek-chat": { stream_timeout: 60_000 },
   "early-stop-thinking-peek-responses": { stream_timeout: 60_000 },
 };
+// Targets that report their input and fail before any content.
+const FAILING = {
+  "early-stop-fail-error": { platform: "anthropic", upstream: "claude-haiku-4-5-no-content", stream_timeout: 60_000 },
+  "early-stop-fail-timeout": { platform: "anthropic", upstream: "claude-haiku-4-5-thinking", stream_timeout: 500 },
+  "early-stop-fail-vertex": { platform: "vertex", upstream: "claude-haiku-4-5-no-content", stream_timeout: 60_000 },
+} as const;
+const groupOf = (target: string) => `${target}-group`;
+const TPM_GROUP = "early-stop-fail-tpm-group";
+const HANG_GROUP = "early-stop-fail-hang-group";
+const TPM_CALLER = "sk-claude-stream-early-stop-tpm";
 const modelName = (platform: string, mode: string) => `early-stop-${platform}-${mode}`;
 
 describe("a Claude stream that stops before message_delta accounts the reported input and cache counts", () => {
@@ -120,6 +168,7 @@ describe("a Claude stream that stops before message_delta accounts the reported 
   let upstream: Server | undefined;
   let sls: MockSls | undefined;
   let etcdReachable = false;
+  const failingIds: Record<string, string> = {};
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -187,6 +236,58 @@ describe("a Claude stream that stops before message_delta accounts the reported 
         ...limits,
       });
     }
+    for (const [name, target] of Object.entries(FAILING)) {
+      const model = await seed.createModel({
+        display_name: name,
+        provider: target.platform === "anthropic" ? "anthropic" : "google",
+        model_name: target.upstream,
+        provider_key_id: target.platform === "anthropic" ? anthropicPk.id : vertexPk.id,
+        stream_timeout: target.stream_timeout,
+        retries: 0,
+      });
+      failingIds[name] = model.id;
+    }
+    await seed.createModel({
+      display_name: "early-stop-fail-tpm",
+      provider: "anthropic",
+      model_name: "claude-haiku-4-5-no-content",
+      provider_key_id: anthropicPk.id,
+      stream_timeout: 60_000,
+      retries: 0,
+      rate_limit: { tpm: INPUT },
+    });
+    const openaiPk = await seed.createProviderKey({
+      display_name: "early-stop-openai-pk",
+      provider: "openai",
+      adapter: "openai",
+      api_key: "sk-openai-mock",
+      api_base: `${baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "early-stop-backup",
+      provider: "openai",
+      model_name: "backup",
+      provider_key_id: openaiPk.id,
+      stream_timeout: 60_000,
+    });
+    const groups: [string, string[]][] = [
+      ...Object.keys(FAILING).map((t): [string, string[]] => [groupOf(t), [t, "early-stop-backup"]]),
+      [TPM_GROUP, ["early-stop-fail-tpm", "early-stop-backup"]],
+      [HANG_GROUP, ["early-stop-fail-error", "early-stop-thinking-peek-chat"]],
+    ];
+    for (const [name, targets] of groups) {
+      names.push(name);
+      await seed.createModel({
+        display_name: name,
+        routing: { strategy: "failover", targets: targets.map((model) => ({ model })) },
+      });
+    }
+    names.push("early-stop-fail-error");
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(TPM_CALLER).digest("hex"),
+      allowed_models: names,
+      rate_limit: { tpm: INPUT },
+    });
     // Seeded last: this key authenticating implies the whole seed set landed.
     await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: names });
     const probe = new ProxyClient(app.proxyUrl, CALLER);
@@ -293,6 +394,111 @@ describe("a Claude stream that stops before message_delta accounts the reported 
       expect(row.get("completion_tokens")).toBe("0");
     });
   }
+
+  const INGRESS = {
+    chat: (model: string) => ["/v1/chat/completions", { model, messages: MESSAGES }] as const,
+    responses: (model: string) => ["/v1/responses", { model, input: "Count to three." }] as const,
+  };
+  const attemptRow = (requestId: string, index: number) =>
+    waitForSlsLog(
+      sls!,
+      LOGSTORE,
+      (l) => l.get("request_id") === requestId && (l.get("attempt_index") ?? "0") === String(index),
+      `attempt ${index} of ${requestId}`,
+      15_000,
+    );
+  function expectAttemptReportedInput(row: Map<string, string>, target: string) {
+    const all = JSON.stringify([...row]);
+    expect(row.get("model_id"), all).toBe(failingIds[target]);
+    expect(row.get("status_code"), all).not.toBe("200");
+    expect(row.get("prompt_tokens"), all).toBe(String(INPUT));
+    expect(row.get("cache_read_tokens"), all).toBe(String(CACHE_READ));
+    expect(row.get("cache_creation_tokens"), all).toBe(String(CACHE_WRITE));
+    expect(row.get("completion_tokens"), all).toBe("0");
+  }
+
+  for (const [ingress, target] of [
+    ["chat", "early-stop-fail-error"],
+    ["chat", "early-stop-fail-timeout"],
+    ["chat", "early-stop-fail-vertex"],
+    ["responses", "early-stop-fail-error"],
+    ["responses", "early-stop-fail-timeout"],
+  ] as const) {
+    test(`${ingress} ${target}: the failed attempt keeps its reported counts, the answer its own`, async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const [path, body] = INGRESS[ingress](groupOf(target));
+      const out = await stream(path, body);
+      expect(out.status, out.raw).toBe(200);
+      expect(out.raw).toContain("from backup");
+      expectAttemptReportedInput(await attemptRow(out.requestId, 0), target);
+      const answered = await attemptRow(out.requestId, 1);
+      const all = JSON.stringify([...answered]);
+      expect(answered.get("status_code"), all).toBe("200");
+      expect(answered.get("prompt_tokens"), all).toBe(String(BACKUP_USAGE.prompt_tokens));
+      expect(answered.get("cache_read_tokens") ?? "0", all).toBe("0");
+    });
+  }
+
+  test("a request whose only attempt fails keeps the counts on its one row", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const [path, body] = INGRESS.chat("early-stop-fail-error");
+    const out = await stream(path, body);
+    expect(out.status, out.raw).toBeGreaterThanOrEqual(500);
+    expectAttemptReportedInput(await attemptRow(out.requestId, 0), "early-stop-fail-error");
+  });
+
+  test("a failed attempt keeps its counts when the client leaves during the next one", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const before = thinkingRequests;
+    const abort = new AbortController();
+    const [path, body] = INGRESS.chat(HANG_GROUP);
+    const sent = fetch(`${app.proxyUrl}${path}`, {
+      method: "POST",
+      signal: abort.signal,
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ stream: true, ...body }),
+    })
+      .then((res) => res.text())
+      .catch(() => "");
+    await expect.poll(() => thinkingRequests).toBe(before + 1);
+    abort.abort();
+    await sent;
+    const row = await waitForSlsLog(
+      sls!,
+      LOGSTORE,
+      (l) => l.get("requested_model") === HANG_GROUP && (l.get("attempt_index") ?? "0") === "0",
+      "the failed attempt's row",
+      15_000,
+    );
+    expectAttemptReportedInput(row, "early-stop-fail-error");
+  });
+
+  test("the counts of a failed attempt use up its target's token limit", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const before = refusedRequests;
+    const [path, body] = INGRESS.chat(TPM_GROUP);
+    for (let i = 0; i < 2; i++) {
+      const out = await stream(path, body);
+      expect(out.raw).toContain("from backup");
+    }
+    expect(refusedRequests - before).toBe(1);
+  });
+
+  test("the counts of a failed attempt use up the caller's token limit", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const [path, body] = INGRESS.responses(groupOf("early-stop-fail-error"));
+    const statuses: number[] = [];
+    for (let i = 0; i < 2; i++) {
+      const res = await fetch(`${app.proxyUrl}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TPM_CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ stream: true, ...body }),
+      });
+      await res.text();
+      statuses.push(res.status);
+    }
+    expect(statuses).toEqual([200, 429]);
+  });
 
   test("responses anthropic: a client disconnect", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();

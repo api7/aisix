@@ -102,6 +102,8 @@ pub struct GuardrailChain {
     /// a process-global metrics receiver — this one is read back by the
     /// handler that emits the request's usage event.
     audit: Option<Arc<GuardrailAuditLog>>,
+    /// See [`GuardrailChain::for_unread_content`].
+    unread: bool,
 }
 
 /// How a check fold asks its members.
@@ -162,6 +164,7 @@ impl GuardrailChain {
             headroom: None,
             sink: None,
             audit: None,
+            unread: false,
         }
     }
 
@@ -194,6 +197,7 @@ impl GuardrailChain {
             headroom: None,
             sink: None,
             audit: None,
+            unread: false,
         }
     }
 
@@ -262,6 +266,16 @@ impl GuardrailChain {
     pub fn without_audit(&self) -> Self {
         Self {
             audit: None,
+            ..self.clone()
+        }
+    }
+
+    /// This chain for a check of content the gateway could not read. Its
+    /// members still decide, since a rule may block whatever the text, but a
+    /// member that lets it pass has allowed nothing and is not recorded so.
+    pub fn for_unread_content(&self) -> Self {
+        Self {
+            unread: true,
             ..self.clone()
         }
     }
@@ -564,6 +578,7 @@ impl GuardrailChain {
         Recorders {
             sink: self.sink.as_deref(),
             audit: self.audit.as_deref(),
+            unread: self.unread,
         }
     }
 
@@ -660,6 +675,7 @@ const ACTION_MASK_UNSUPPORTED: &str = "mask_unsupported";
 struct Recorders<'a> {
     sink: Option<&'a dyn GuardrailMetricsSink>,
     audit: Option<&'a GuardrailAuditLog>,
+    unread: bool,
 }
 
 /// Report one member execution. `hits` are the MEMBER's own hits from
@@ -705,6 +721,9 @@ fn record_execution(
         return;
     }
     let (result, error_type) = classify_execution(verdict, masked, hits);
+    if to.unread && result == "allowed" {
+        return;
+    }
     let elapsed = started.elapsed();
     if let Some(sink) = to.sink {
         sink.record_guardrail_execution(&GuardrailExecution {
@@ -922,6 +941,7 @@ impl Guardrail for GuardrailChain {
                         applied: Vec::new(),
                         sink: self.sink.clone(),
                         audit: self.audit.clone(),
+                        unread: self.unread,
                     }),
                     size_chars,
                     overlap_chars,
@@ -963,6 +983,7 @@ impl Guardrail for GuardrailChain {
                     applied: Vec::new(),
                     sink: self.sink.clone(),
                     audit: self.audit.clone(),
+                    unread: self.unread,
                 }) as Arc<dyn Guardrail>
             })
             .collect()

@@ -2075,6 +2075,27 @@ async fn dispatch(
     // Key-level budgets, decided from the pushed budget documents.
     crate::budget::enforce_key(state, snapshot, auth).map_err(&with_model)?;
 
+    // Multi-layer rate-limit reservation (api_key inline + model inline + policies).
+    // `mut` so a routing dispatch can fold the winning target's model-layer
+    // reservation into it once the winner is known (AISIX-Cloud#1087).
+    let model_rl = crate::quota::ModelRateLimit::from_model(
+        &req.model,
+        &virtual_entry.id,
+        &virtual_entry.value,
+    );
+    // A semantic router asks its embedding or classifier model for the
+    // target, so its request passes the limits before a target is resolved,
+    // as on `/v1/messages` and `/v1/responses`. Resolving any other entry
+    // calls no model, and those requests reserve below: one that no target
+    // can serve has consumed nothing.
+    let reserves_first = virtual_entry.value.is_semantic();
+    let mut reservation = aisix_ratelimit::MultiReservation::default();
+    if reserves_first {
+        reservation = crate::quota::enforce_rate_limit(state, snapshot, auth, Some(&model_rl))
+            .await
+            .map_err(&with_model)?;
+    }
+
     // Resolve the attempt-list of underlying Model entries. A semantic
     // router embeds the request and scores it against route examples to
     // pick its single target; a routing group walks targets per strategy;
@@ -2141,8 +2162,10 @@ async fn dispatch(
             updates_pins: true,
         },
     )
-    .await
-    .map_err(&with_model)?;
+    .await;
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation)
+        .await
+        .map_err(&with_model)?;
     let bypass_chat_cache = bypass_chat_cache.into_inner();
     let attempt_models = &plan.attempts;
     let semantic_route = plan.semantic_route.clone();
@@ -2158,27 +2181,29 @@ async fn dispatch(
     // and dispatched in `dispatch_ensemble`, branched below.
     if attempt_models.len() == 1 && !virtual_entry.value.is_ensemble() {
         let only = &attempt_models[0].model;
-        let _provider = crate::dispatch::require_provider(only).map_err(with_model)?;
         // Pre-flight the PK-based two-tier dispatch so a missing
         // family/specialized bridge surfaces as 503 here, before
         // we commit to a long upstream call.
-        let pk_entry = crate::dispatch::resolve_provider_key(snapshot, only).map_err(with_model)?;
-        if ChatTarget::resolve(state, only, &pk_entry.value, native_body.as_ref()).is_none() {
-            return Err(with_model(ProxyError::ProviderUnavailable));
+        let usable = crate::dispatch::require_provider(only)
+            .and_then(|_| crate::dispatch::resolve_provider_key(snapshot, only))
+            .and_then(|pk_entry| {
+                ChatTarget::resolve(state, only, &pk_entry.value, native_body.as_ref())
+                    .map(|_| ())
+                    .ok_or(ProxyError::ProviderUnavailable)
+            });
+        if let Err(err) = usable {
+            // The chosen target was never called: a semantic router's
+            // request, reserved above, gives its reservation back.
+            std::mem::take(&mut reservation).refund().await;
+            return Err(with_model(err));
         }
     }
 
-    // Multi-layer rate-limit reservation (api_key inline + model inline + policies).
-    // `mut` so a routing dispatch can fold the winning target's model-layer
-    // reservation into it once the winner is known (AISIX-Cloud#1087).
-    let model_rl = crate::quota::ModelRateLimit::from_model(
-        &req.model,
-        &virtual_entry.id,
-        &virtual_entry.value,
-    );
-    let mut reservation = crate::quota::enforce_rate_limit(state, snapshot, auth, Some(&model_rl))
-        .await
-        .map_err(&with_model)?;
+    if !reserves_first {
+        reservation = crate::quota::enforce_rate_limit(state, snapshot, auth, Some(&model_rl))
+            .await
+            .map_err(&with_model)?;
+    }
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await
         .map_err(&with_model)?;
@@ -2496,6 +2521,7 @@ async fn dispatch(
                         drop(in_flight);
                         target_gate
                             .settle_failed(
+                                &reservation,
                                 member_reservation,
                                 crate::attempt::spent_a_request(&err),
                             )
@@ -3727,7 +3753,11 @@ async fn dispatch(
                 }
                 Err(err) => {
                     target_gate
-                        .settle_failed(member_reservation, crate::attempt::spent_a_request(&err))
+                        .settle_failed(
+                            &reservation,
+                            member_reservation,
+                            crate::attempt::spent_a_request(&err),
+                        )
                         .await;
                     routing.record(
                         state,

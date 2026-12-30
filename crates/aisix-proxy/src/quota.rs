@@ -1481,18 +1481,22 @@ impl<'a> TargetGate<'a> {
     /// or fails over, and wait for the concurrency slot to be returned: the
     /// next attempt may need that very slot. The attempt keeps the request it
     /// counted when it reached the upstream, and is refunded otherwise.
+    ///
+    /// Tokens the upstream had already reported count against its target's
+    /// layers and those of `request`, as any usage does.
     pub(crate) async fn settle_failed(
         &mut self,
+        request: &MultiReservation,
         member: Option<MultiReservation>,
         dispatched: bool,
     ) {
+        let reported = failed_attempt_tokens();
+        let charge = aisix_ratelimit::TokenCharge::reported(reported);
+        request.add_tokens(charge);
+        let dispatched = dispatched || reported > 0;
         self.dispatched |= dispatched;
         match member {
-            Some(member) if dispatched => {
-                member
-                    .commit_tokens(aisix_ratelimit::TokenCharge::NONE)
-                    .await
-            }
+            Some(member) if dispatched => member.commit_tokens(charge).await,
             Some(member) => member.refund().await,
             None => {}
         }
@@ -1506,6 +1510,23 @@ impl<'a> TargetGate<'a> {
             std::mem::take(request).refund().await;
         }
     }
+}
+
+/// The tokens the upstream reported in the attempt that just failed: by the
+/// calls that came before the failing one, or at the start of a stream that
+/// broke off before its first chunk.
+fn failed_attempt_tokens() -> u64 {
+    let started = aisix_gateway::response_tap::started_usage().map_or(0, |usage| {
+        crate::usage_attr::total_tokens_with_cache(
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cache_creation_tokens,
+            usage.cache_read_tokens,
+        )
+    });
+    started.max(u64::from(
+        aisix_gateway::response_tap::billed_prompt_tokens(),
+    ))
 }
 
 /// Commit a buffered attempt's token cost to the request's reservation,
@@ -1575,7 +1596,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut gate = TargetGate::new(None, "target", Default::default());
-            gate.settle_failed(None, dispatched).await;
+            gate.settle_failed(&request, None, dispatched).await;
 
             let live = AisixSnapshot::new();
             live.budgets.insert(ResourceEntry::new(

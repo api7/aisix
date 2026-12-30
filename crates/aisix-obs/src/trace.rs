@@ -402,9 +402,10 @@ impl RequestTraceBundle {
     /// logical spans ride the terminal event.
     ///
     /// Terminal (`terminal = true`, first such call): the request is done —
-    /// stamp the SERVER span's end at NOW (the response body's real
-    /// EOF/drop, since every terminal emit runs from the family's Drop
-    /// guard or tail), emit SERVER + logical + this event's attempt span.
+    /// stamp the SERVER span's end at `response_over`, when the response
+    /// ended before the work this event waited for, or at NOW (the response
+    /// body's real EOF/drop, since every other terminal emit runs from the
+    /// family's Drop guard or tail), emit SERVER + logical + this event's attempt span.
     /// The event's attempt end is extended to `start + upstream_latency`
     /// when the handler measured a longer duration than the commit-time
     /// stamp — the streaming case, where `record()` fires at commit but
@@ -436,8 +437,12 @@ impl RequestTraceBundle {
         attempt_index: u32,
         upstream_latency_ms: u32,
         dispatched_upstream: bool,
+        response_over: Option<Instant>,
     ) -> TraceEmission {
-        let now = self.clock.now_unix_nanos();
+        let now = response_over.filter(|_| terminal).map_or_else(
+            || self.clock.now_unix_nanos(),
+            |at| self.clock.unix_nanos_at(at),
+        );
         let latency_nanos = u64::from(upstream_latency_ms).saturating_mul(1_000_000);
         let mut attempts = self
             .attempts
@@ -592,8 +597,9 @@ impl RequestTraceBundle {
 impl RequestTraceBundle {
     /// The span of one model call the gateway made on this request's
     /// behalf (a child usage event): a CLIENT span in the request's trace,
-    /// parented under its SERVER span, ending when the call settled and
-    /// clamped inside the request. Its id is minted once per snapshot, so
+    /// parented under its SERVER span, ending when the call settled, which
+    /// for a check that outlives the response is after its parent, and never
+    /// starting before the request. Its id is minted once per snapshot, so
     /// delivery retries and every exporter agree on it.
     pub fn internal_call_emission(&self, settled: Instant, latency_ms: u32) -> TraceEmission {
         let end = self
@@ -784,7 +790,7 @@ mod tests {
     fn remote_parent_decides_trace_id_and_server_parent() {
         let bundle = bundle_with_remote();
         assert_eq!(bundle.trace_id_hex(), "4bf92f3577b34da6a3ce929d0e0e4736");
-        let em = bundle.emission(true, 0, 0, false);
+        let em = bundle.emission(true, 0, 0, false, None);
         let server = em
             .spans
             .iter()
@@ -801,7 +807,7 @@ mod tests {
     #[test]
     fn local_root_has_no_parent_and_a_random_trace() {
         let bundle = RequestTraceBundle::new(None);
-        let em = bundle.emission(true, 0, 0, false);
+        let em = bundle.emission(true, 0, 0, false, None);
         let server = em
             .spans
             .iter()
@@ -824,13 +830,13 @@ mod tests {
         bundle.end_attempt(1, true);
 
         // The failed attempt's event (non-terminal).
-        let failed = bundle.emission(false, 0, 40, true);
+        let failed = bundle.emission(false, 0, 40, true, None);
         assert_eq!(failed.spans.len(), 1, "attempt span only");
         let failed_span = failed.spans[0];
         assert_eq!(failed_span.role, SpanRole::Attempt);
 
         // The winner's terminal event.
-        let terminal = bundle.emission(true, 1, 60, true);
+        let terminal = bundle.emission(true, 1, 60, true, None);
         let server = terminal
             .spans
             .iter()
@@ -868,8 +874,8 @@ mod tests {
         let bundle = RequestTraceBundle::new(None);
         bundle.start_attempt(0);
         bundle.end_attempt(0, true);
-        let a = bundle.emission(false, 0, 10, true);
-        let b = bundle.emission(false, 0, 10, true);
+        let a = bundle.emission(false, 0, 10, true, None);
+        let b = bundle.emission(false, 0, 10, true, None);
         assert_eq!(a.trace_id, b.trace_id);
         assert_eq!(a.spans[0].span_id.to_hex(), b.spans[0].span_id.to_hex());
         assert_eq!(a.spans[0].start_unix_nano, b.spans[0].start_unix_nano);
@@ -887,7 +893,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(15));
         // Terminal emission happens at real stream end; the handler
         // measured 10ms of streaming after the commit stamp.
-        let em = bundle.emission(true, 0, 10, true);
+        let em = bundle.emission(true, 0, 10, true, None);
         let attempt = em
             .spans
             .iter()
@@ -914,7 +920,7 @@ mod tests {
     #[test]
     fn no_attempts_and_no_latency_emits_server_only() {
         let bundle = RequestTraceBundle::new(None);
-        let em = bundle.emission(true, 0, 0, false);
+        let em = bundle.emission(true, 0, 0, false, None);
         assert_eq!(em.spans.len(), 1);
         assert_eq!(em.spans[0].role, SpanRole::Server);
         assert_eq!(em.carrier_role(), Some(SpanRole::Server));
@@ -927,7 +933,7 @@ mod tests {
     #[test]
     fn undispatched_terminal_with_nonzero_latency_still_emits_server_only() {
         let bundle = RequestTraceBundle::new(None);
-        let em = bundle.emission(true, 0, 40, false);
+        let em = bundle.emission(true, 0, 40, false, None);
         assert_eq!(em.spans.len(), 1);
         assert_eq!(em.spans[0].role, SpanRole::Server);
     }
@@ -939,9 +945,9 @@ mod tests {
     #[test]
     fn duplicate_untracked_terminal_does_not_emit_a_synthetic_attempt() {
         let bundle = RequestTraceBundle::new(None);
-        let first = bundle.emission(true, 0, 25, true);
+        let first = bundle.emission(true, 0, 25, true, None);
         assert_eq!(first.spans.len(), 2);
-        let duplicate = bundle.emission(true, 0, 25, true);
+        let duplicate = bundle.emission(true, 0, 25, true, None);
         assert!(duplicate.spans.is_empty());
     }
 
@@ -950,7 +956,7 @@ mod tests {
     #[test]
     fn dispatched_zero_latency_still_emits_the_client_child() {
         let bundle = RequestTraceBundle::new(None);
-        let em = bundle.emission(true, 0, 0, true);
+        let em = bundle.emission(true, 0, 0, true, None);
         assert_eq!(em.spans.len(), 2);
         assert!(em.spans.iter().any(|s| s.role == SpanRole::Logical));
     }
@@ -963,13 +969,13 @@ mod tests {
     fn undispatched_terminal_still_exports_the_parent_of_shipped_subcall_spans() {
         let bundle = RequestTraceBundle::new(None);
         // Two panel members shipped their synthesized spans.
-        let member = bundle.emission(false, 0, 12, true);
+        let member = bundle.emission(false, 0, 12, true, None);
         assert_eq!(member.spans.len(), 1);
         let member_parent = member.spans[0].parent_span_id.expect("parented");
-        let _ = bundle.emission(false, 1, 15, true);
+        let _ = bundle.emission(false, 1, 15, true, None);
 
         // The pre-dispatch-shaped terminal (judge failed → outer error arm).
-        let terminal = bundle.emission(true, 0, 40, false);
+        let terminal = bundle.emission(true, 0, 40, false, None);
         let server = terminal
             .spans
             .iter()
@@ -991,7 +997,7 @@ mod tests {
     #[test]
     fn no_attempts_with_latency_emits_one_client_child() {
         let bundle = RequestTraceBundle::new(None);
-        let em = bundle.emission(true, 0, 25, true);
+        let em = bundle.emission(true, 0, 25, true, None);
         let server = em
             .spans
             .iter()
@@ -1016,9 +1022,9 @@ mod tests {
         let bundle = RequestTraceBundle::new(None);
         bundle.start_attempt(0);
         bundle.end_attempt(0, true);
-        let first = bundle.emission(true, 0, 10, true);
+        let first = bundle.emission(true, 0, 10, true, None);
         assert!(first.spans.iter().any(|s| s.role == SpanRole::Server));
-        let second = bundle.emission(true, 0, 10, true);
+        let second = bundle.emission(true, 0, 10, true, None);
         assert!(
             !second.spans.iter().any(|s| s.role == SpanRole::Server),
             "duplicate SERVER span"
@@ -1033,7 +1039,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(5));
         let settled = Instant::now();
         let child = bundle.internal_call_emission(settled, 3);
-        let terminal = bundle.emission(true, 0, 0, false);
+        let terminal = bundle.emission(true, 0, 0, false, None);
         let server = terminal
             .spans
             .iter()
