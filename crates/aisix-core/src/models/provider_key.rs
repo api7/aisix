@@ -86,8 +86,8 @@ pub struct ProviderKey {
     ///
     /// When omitted, realtime sessions use the v1 API, except that a client
     /// asking for the preview event format (`OpenAI-Beta: realtime=v1`) is
-    /// connected with `2024-10-01-preview`. Every other operation uses its
-    /// own default dated version:
+    /// connected with `2024-10-01-preview` unless it opens a transcription
+    /// session. Every other operation uses its own default dated version:
     /// `2024-10-21` for chat completions (and the Messages requests
     /// translated to it), embeddings, audio transcriptions, audio
     /// translations, files, batches and fine-tuning; `2025-04-01-preview` for
