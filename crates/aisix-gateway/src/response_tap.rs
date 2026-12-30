@@ -295,6 +295,8 @@ pub struct ResponseHeaderTap {
     protects_output: AtomicBool,
     request_id: String,
     latest: Mutex<UpstreamResponseCapture>,
+    /// The `request-id` header of the latest attempt's response.
+    request_id_header: Mutex<Option<http::HeaderValue>>,
     sse: Option<SseObserver>,
     sse_credential: Option<SseCredentialObserver>,
     sse_model: Mutex<SseModelScope>,
@@ -380,6 +382,7 @@ impl ResponseHeaderTap {
 
     fn record(&self, headers: &http::HeaderMap, body: Option<Arc<UpstreamBodyTap>>) {
         *self.started_usage() = None;
+        *self.request_id_header() = headers.get("request-id").cloned();
         let mut current = self.lock();
         *current = UpstreamResponseCapture {
             received: true,
@@ -400,6 +403,20 @@ impl ResponseHeaderTap {
 
     pub fn has_caller_credential(&self) -> bool {
         self.lock().caller_credential
+    }
+
+    /// Forget the previous attempt's response.
+    pub fn begin_attempt(&self) {
+        self.take();
+        *self.request_id_header() = None;
+    }
+
+    /// The `request-id` header, Anthropic's own name for it, that the latest
+    /// attempt's response carried.
+    pub fn request_id_header(&self) -> std::sync::MutexGuard<'_, Option<http::HeaderValue>> {
+        self.request_id_header
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Move the latest capture out, leaving nothing behind.

@@ -1772,7 +1772,7 @@ pub(crate) fn note_resolved_entry(entry_model_id: &str) {
 /// cannot see.
 pub(crate) fn note_attempt_started(attempt: InFlightAttempt) {
     let _ = CURRENT.try_with(|a| {
-        a.response_tap.take();
+        a.response_tap.begin_attempt();
         let mut cell = a.lock();
         cell.cancel.in_flight = Some(attempt);
         cell.upstream_clock.begin(Instant::now());
@@ -2083,7 +2083,7 @@ pub(crate) fn note_usage_emitted(terminal: bool, attempt_index: u32) {
 /// [`UpstreamClock`].
 pub(crate) fn note_upstream_wait_begin() {
     let _ = CURRENT.try_with(|a| {
-        a.response_tap.take();
+        a.response_tap.begin_attempt();
         a.lock().upstream_clock.begin(Instant::now());
     });
 }
@@ -2094,6 +2094,14 @@ pub(crate) fn observed_upstream_response() -> bool {
     CURRENT
         .try_with(|a| a.response_tap.has_response())
         .unwrap_or(false)
+}
+
+/// The `request-id` header the last attempt's upstream answered with.
+pub(crate) fn upstream_request_id_header() -> Option<axum::http::HeaderValue> {
+    CURRENT
+        .try_with(|a| a.response_tap.request_id_header().clone())
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn note_confirmed_provider_key(id: &str) {

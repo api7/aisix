@@ -335,7 +335,7 @@ pub async fn messages(
                     &audit,
                 );
             }
-            response.unwrap_or_else(ProxyError::into_anthropic_response)
+            with_upstream_request_id(response.unwrap_or_else(ProxyError::into_anthropic_response))
         }
         Err(MessagesDispatchError { err, routing }) => {
             let status = err.status().as_u16();
@@ -453,9 +453,20 @@ pub async fn messages(
             // can parse it — closes #336. The DP-stable taxonomy
             // (`upstream_error`, `invalid_api_key`, …) is preserved
             // on the nested `error.type` per ai-gateway#327.
-            err.into_anthropic_response()
+            with_upstream_request_id(err.into_anthropic_response())
         }
     }
+}
+
+/// `response` with the upstream's own `request-id`, which the Anthropic SDKs
+/// read and Anthropic's support asks for.
+fn with_upstream_request_id(mut response: Response) -> Response {
+    if let Some(id) = crate::attribution::upstream_request_id_header() {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("request-id"), id);
+    }
+    response
 }
 
 /// Emit one zero-token `UsageEvent` per FAILED attempt of a `/v1/messages`
