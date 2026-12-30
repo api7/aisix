@@ -1067,7 +1067,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
         assert_eq!(lines[0], lines[1]);
-        // No other test looks at these in the line.
+        // No other test of this module looks at these in the line.
         for field in [
             "prompt_tokens=3",
             "completion_tokens=4",
