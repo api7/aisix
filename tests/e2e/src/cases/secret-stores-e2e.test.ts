@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -496,6 +498,158 @@ describe("a store that is down", () => {
     expect(await errorText(await chat(late, "m"))).toContain("unreachable");
     expect((await ready(late)).status).toBe(200);
   }, REFRESHED_MS + 60_000);
+});
+
+describe("AWS Secrets Manager and Azure Key Vault", () => {
+  let app: SpawnedApp | undefined;
+  let upstream: OpenAiUpstream | undefined;
+  const servers: Server[] = [];
+  let dir: string | undefined;
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+    for (const server of servers) await new Promise((done) => server.close(done));
+    if (dir) await rm(dir, { recursive: true });
+  });
+
+  type Received = { path: string; headers: IncomingMessage["headers"]; body: string };
+  const listen = async (answer: (r: Received) => [number, string]) => {
+    const received: Received[] = [];
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+      req.on("end", () => {
+        const request = { path: req.url!, headers: req.headers, body };
+        received.push(request);
+        const [status, text] = answer(request);
+        res.writeHead(status).end(text);
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    servers.push(server);
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, received };
+  };
+
+  test("are read as an assumed role and as the pod's workload identity, and a new value is followed", async () => {
+    let version = "one";
+    const denied = (code: string) => JSON.stringify({ __type: code, Message: "leaked detail" });
+    const manager = await listen(({ headers, body }) => {
+      const { SecretId } = JSON.parse(body) as { SecretId: string };
+      if (!headers.authorization?.includes("Credential=ASSUMED/")) return [400, denied("UnrecognizedClientException")];
+      if (SecretId !== "/ai//openai") return [400, denied("AccessDeniedException")];
+      return [200, JSON.stringify({ SecretString: JSON.stringify({ key: `sk-aws-${version}` }) })];
+    });
+    const sts = await listen(({ body }) => {
+      const form = new URLSearchParams(body);
+      if (form.get("Action") !== "AssumeRole") return [403, ""];
+      if (form.get("RoleArn") !== "arn:aws:iam::1:role/r" || form.get("ExternalId") !== "ext") return [403, ""];
+      const expires = new Date(Date.now() + 3600_000).toISOString();
+      return [
+        200,
+        `<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ASSUMED</AccessKeyId>` +
+          `<SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>${expires}</Expiration>` +
+          `</Credentials></AssumeRoleResult></AssumeRoleResponse>`,
+      ];
+    });
+    const entra = await listen(({ path, body }) => {
+      const form = new URLSearchParams(body);
+      const asked = path === "/tenant/oauth2/v2.0/token" && form.get("client_assertion") === "pod-token";
+      if (!asked || form.get("scope") !== "https://vault.azure.net/.default") return [401, "{}"];
+      return [200, JSON.stringify({ access_token: "entra", expires_in: 3600 })];
+    });
+    const keyVault = await listen(({ path, headers }) =>
+      headers.authorization === "Bearer entra" && path.startsWith("/secrets/openai?api-version=")
+        ? [200, JSON.stringify({ value: `sk-azure-${version}` })]
+        : [403, JSON.stringify({ error: { code: "Forbidden", message: "leaked detail" } })],
+    );
+    upstream = await startOpenAiUpstream();
+    dir = await mkdtemp(join(tmpdir(), "aisix-e2e-clouds-"));
+    await writeFile(join(dir, "token"), "pod-token");
+
+    const models = {
+      aws: "$secret://aws//ai//openai#key",
+      azure: "$secret://azure/openai",
+      "aws-denied": "$secret://aws/other",
+      "azure-denied": "$secret://azure/other",
+    };
+    app = await spawnApp({
+      logLevel: "info",
+      extraEnv: {
+        AWS_ENDPOINT_URL_STS: sts.url,
+        AZURE_TENANT_ID: "tenant",
+        AZURE_CLIENT_ID: "app",
+        AZURE_FEDERATED_TOKEN_FILE: join(dir, "token"),
+        AZURE_AUTHORITY_HOST: entra.url,
+      },
+      resourcesFile: JSON.stringify({
+        _format_version: "2",
+        secret_stores: [
+          {
+            id: fileId("aws"),
+            name: "aws",
+            type: "aws",
+            refresh_interval_seconds: 30,
+            aws: {
+              region: "us-west-2",
+              endpoint_url: manager.url,
+              auth: {
+                type: "static",
+                access_key_id: "BASE",
+                secret_access_key: "s",
+                role_arn: "arn:aws:iam::1:role/r",
+                external_id: "ext",
+              },
+            },
+          },
+          {
+            id: fileId("azure"),
+            name: "azure",
+            type: "azure",
+            refresh_interval_seconds: 30,
+            azure: { vault_url: keyVault.url, auth: { type: "default_chain" } },
+          },
+        ],
+        provider_keys: Object.entries(models).map(([name, api_key]) => ({
+          id: fileId(`${name}-pk`),
+          display_name: name,
+          provider: "openai",
+          api_base: `${upstream!.baseUrl}/v1`,
+          api_key,
+        })),
+        models: Object.keys(models).map((name) => ({
+          id: fileId(name),
+          display_name: name,
+          provider: "openai",
+          model_name: "g",
+          provider_key_id: fileId(`${name}-pk`),
+        })),
+        api_keys: [{ id: fileId("caller"), key_hash: keyHash(CALLER), allowed_models: ["*"] }],
+      }),
+    });
+
+    const sent = async (model: string) => {
+      const res = await chat(app!, model);
+      expect(res.status, await res.text()).toBe(200);
+      return upstream!.receivedRequests.at(-1)!.headers.authorization;
+    };
+    expect(await sent("aws")).toBe("Bearer sk-aws-one");
+    expect(await sent("azure")).toBe("Bearer sk-azure-one");
+    for (const model of ["aws-denied", "azure-denied"]) {
+      expect(await errorText(await chat(app, model))).toContain("permission_denied");
+    }
+    // The endpoint of the store is not the login's.
+    expect(manager.received.every((r) => r.headers["x-amz-target"] === "secretsmanager.GetSecretValue")).toBe(true);
+
+    version = "two";
+    for (const model of ["aws", "azure"]) {
+      await waitConfigPropagation(async () => (await sent(model)) === `Bearer sk-${model}-two`, REFRESHED_MS);
+    }
+    await waitForLogLine(app, (l) => l.includes("no permission, or the secret does not exist"), "the denied secret");
+    expect(app.output()).not.toContain("leaked detail");
+    expect(app.output()).not.toContain("sk-aws-");
+    expect(app.output()).not.toContain("sk-azure-");
+  }, REFRESHED_MS + 40_000);
 });
 
 describe("files, with resources.yaml", () => {
