@@ -18,6 +18,7 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 use dashmap::DashMap;
@@ -910,19 +911,20 @@ async fn decide_by_embedding(
     let embed_deadline = semantic.embedding_timeout().or_else(|| {
         crate::routing::effective_timeouts(&embed_entry.value, None, state.default_timeouts).request
     });
-    let answers = embed_each(
-        &EmbedCall {
-            hub: &state.hub,
-            snapshot,
-            embed_entry: &embed_entry,
-            timeout: embed_deadline,
-            request_id,
-            purpose: InternalCallPurpose::SemanticRouteEmbedding,
-            open: &tokio::sync::Semaphore::new(aisix_guardrails::MAX_CONCURRENT_CALLS),
-        },
-        &to_embed,
-    )
-    .await;
+    let open = tokio::sync::Semaphore::new(aisix_guardrails::MAX_CONCURRENT_CALLS);
+    let call = EmbedCall {
+        hub: &state.hub,
+        snapshot,
+        embed_entry: &embed_entry,
+        timeout: embed_deadline,
+        request_id,
+        purpose: InternalCallPurpose::SemanticRouteEmbedding,
+        open: &open,
+    };
+    let mut answers = embed_each(&call, &to_embed).await;
+    if matches!(answers.first(), Some(Err(e)) if input_too_long(e)) {
+        answers[0] = embed_each(&call, &[both_ends(prompt)]).await.remove(0);
+    }
 
     let mut vectors = Vec::with_capacity(answers.len());
     let mut failed = None;
@@ -1109,6 +1111,22 @@ struct ClassifierAnswer {
 /// Detached, like the embedding sub-call: it is a call the GATEWAY decided
 /// to make, not one the caller addressed, so it is recorded as the
 /// request's child usage event rather than as its target.
+/// The start and the end of a prompt the deciding model refused for its
+/// length, where what it asks for is most likely said: short enough for a
+/// model of a few hundred tokens, and never more than half of what was refused.
+fn both_ends(prompt: &str) -> String {
+    const END_CHARS: usize = 1000;
+    let chars = prompt.chars().count();
+    let keep = END_CHARS.min(chars / 4);
+    let at = |n: usize| {
+        prompt
+            .char_indices()
+            .nth(n)
+            .map_or(prompt.len(), |(i, _)| i)
+    };
+    format!("{}\n{}", &prompt[..at(keep)], &prompt[at(chars - keep)..])
+}
+
 async fn classify(
     snapshot: &AisixSnapshot,
     routes: &[&SemanticRoute],
@@ -1118,16 +1136,29 @@ async fn classify(
     client: Option<&crate::client_ip::ClientContext>,
     default_authorized: bool,
 ) -> Result<(Option<usize>, f64), (DecisionFailure, String)> {
-    crate::attribution::detached(classify_inner(
-        snapshot,
-        routes,
-        classifier,
-        prompt,
-        request_id,
-        client,
-        default_authorized,
-    ))
-    .await
+    let started = Instant::now();
+    let mut asked = Cow::Borrowed(prompt);
+    let mut timeout = classifier.timeout();
+    loop {
+        let mut too_long = false;
+        let answer = crate::attribution::detached(classify_inner(
+            snapshot,
+            routes,
+            classifier,
+            &asked,
+            request_id,
+            client,
+            default_authorized,
+            timeout,
+            &mut too_long,
+        ))
+        .await;
+        if !too_long || matches!(asked, Cow::Owned(_)) {
+            return answer;
+        }
+        asked = Cow::Owned(both_ends(prompt));
+        timeout = classifier.timeout().saturating_sub(started.elapsed());
+    }
 }
 
 /// What a classifier call goes out on: a direct model when the classifier
@@ -1245,10 +1276,11 @@ fn classifier_headers(
     if let Ok(id) = HeaderValue::from_str(request_id) {
         headers.insert(HeaderName::from_static("x-aisix-request-id"), id);
     }
-    aisix_gateway::apply_request_headers(&mut headers, &ctx).note_auth_source("authorization");
+    aisix_gateway::apply_request_headers(&mut headers, &ctx, "authorization");
     Ok(headers)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn classify_inner(
     snapshot: &AisixSnapshot,
     routes: &[&SemanticRoute],
@@ -1257,6 +1289,9 @@ async fn classify_inner(
     request_id: &str,
     client: Option<&crate::client_ip::ClientContext>,
     default_authorized: bool,
+    timeout: Duration,
+    // Set when the classifier refused the prompt for its length.
+    too_long: &mut bool,
 ) -> Result<(Option<usize>, f64), (DecisionFailure, String)> {
     use DecisionFailure::{ClassifierInvalidResponse, ClassifierUnavailable, ClassifierUpstream};
     let target =
@@ -1318,7 +1353,7 @@ async fn classify_inner(
     ));
     let sent = request
         .headers(headers)
-        .timeout(classifier.timeout())
+        .timeout(timeout)
         .body(body)
         .send()
         .await;
@@ -1326,13 +1361,29 @@ async fn classify_inner(
     if let Ok(resp) = &sent {
         aisix_gateway::note_upstream_response(resp.headers());
     }
-    // A refusal's body is never read: the router falls back on the status.
+    // A refusal's body is read only for whether it is about the length: the
+    // router falls back on the status.
     let read = match sent {
         Ok(resp) if resp.status().is_success() => {
             let status = resp.status();
             resp.bytes().await.map(|bytes| (status, bytes))
         }
-        Ok(resp) => Ok((resp.status(), bytes::Bytes::new())),
+        Ok(resp) => {
+            let status = resp.status();
+            *too_long = match status.as_u16() {
+                413 => true,
+                400 | 422 => {
+                    let body = aisix_gateway::read_body_capped(
+                        resp,
+                        aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES,
+                    )
+                    .await;
+                    aisix_guardrails::says_input_too_long(&String::from_utf8_lossy(&body.bytes))
+                }
+                _ => false,
+            };
+            Ok((status, bytes::Bytes::new()))
+        }
         Err(e) => Err(e),
     };
     let mut call = child.settle();
@@ -1921,7 +1972,9 @@ async fn embed_texts_inner(
         dimensions,
         input_type: None,
         embedding_types: None,
-        reject_truncation: purpose == InternalCallPurpose::SemanticCacheEmbedding,
+        // A vector of a text's front alone answers for text it never read. A
+        // router keeps deciding by the front.
+        reject_truncation: purpose != InternalCallPurpose::SemanticRouteEmbedding,
     };
     let ctx = {
         let base = crate::dispatch::bridge_ctx(

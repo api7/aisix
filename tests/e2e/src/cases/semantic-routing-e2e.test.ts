@@ -60,11 +60,12 @@ interface EmbeddingMock {
  * A minimal local OpenAI-compatible `/v1/embeddings` upstream that returns a
  * deterministic keyword vector per input. When `fail` is set, every
  * embeddings call returns 500 (to exercise `on_embedding_failure`). More than
- * `maxInputs` inputs in one call are refused with 400. `rotate` shifts every
+ * `maxInputs` inputs in one call, or an input over `maxChars`, are refused with
+ * 400. `rotate` shifts every
  * vector, as another embedding model's vectors for the same texts would differ.
  */
 async function startEmbeddingMock(
-  opts: { fail?: boolean; maxInputs?: number; rotate?: number } = {},
+  opts: { fail?: boolean; maxInputs?: number; maxChars?: number; rotate?: number } = {},
 ): Promise<EmbeddingMock> {
   const receivedInputs: string[][] = [];
   const server: Server = createServer((req, res) => {
@@ -106,6 +107,12 @@ async function startEmbeddingMock(
             },
           }),
         );
+        return;
+      }
+      if (inputs.some((text) => text.length > (opts.maxChars ?? Infinity))) {
+        res.statusCode = 400;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "This model's maximum context length is 512 tokens." } }));
         return;
       }
       const rotated = (vector: number[]) =>
@@ -407,6 +414,40 @@ describe("semantic routing e2e", () => {
     expect(res.route).toBe("legal");
     const accepted = mock.receivedInputs().filter((inputs) => inputs.length <= 3);
     expect(accepted.flat().sort()).toEqual([prompt, ...examples, COLD_LEGAL_EXAMPLE].sort());
+  });
+
+  test("decides on the start and the end of a prompt the embedding model finds too long", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const mock = await startEmbeddingMock({ maxChars: 3000 });
+    embedMocks.push(mock);
+    await createEmbeddingModel("short-input-embed", mock);
+    await seed.createModel({
+      display_name: "short-input-router",
+      semantic: {
+        embedding_model: "short-input-embed",
+        routes: [{ name: "legal", target: "legal-model", examples: [COLD_LEGAL_EXAMPLE] }],
+        default: "default-model",
+        match: { threshold: 0.5 },
+        on_embedding_failure: "fail",
+      },
+    });
+    await waitForModel("short-input-router");
+
+    const prompt = `Here it is. ${"\u6587 ".repeat(4000)}Is this contract sound?`;
+    const res = await chat("short-input-router", prompt);
+    expect(res.status).toBe(200);
+    expect(res.route).toBe("legal");
+    const asked = mock.receivedInputs().flat().filter((text) => text !== COLD_LEGAL_EXAMPLE);
+    expect(asked.at(-1)).toMatch(/^Here it is\. .*Is this contract sound\?$/s);
+    expect(asked.filter((text) => text !== prompt)).toHaveLength(1);
+
+    // One that fits is asked about whole.
+    const fits = `${"x ".repeat(1400)}contract`;
+    expect((await chat("short-input-router", fits)).route).toBe("legal");
+    expect(mock.receivedInputs().at(-1)).toEqual([fits]);
   });
 
   test("embeds the examples again once the provider key points elsewhere", async (ctx) => {

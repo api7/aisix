@@ -42,6 +42,7 @@ use async_trait::async_trait;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
+use sha2::Digest as _;
 
 pub(crate) fn bridge(azure: bool) -> Arc<dyn Bridge> {
     static OPENAI: LazyLock<Arc<dyn Bridge>> =
@@ -102,9 +103,11 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
+        let started = Instant::now();
         let (resp, legacy, image_tool) = self.send(req, ctx, false).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
-        let body: ResponseBody = aisix_gateway::decode_success_body(resp, self.wire()).await?;
+        let body: ResponseBody =
+            aisix_gateway::decode_success_body(resp, self.wire(), started).await?;
         image_tool.record(&body.0);
         let response = response_into_chat(body, &ctx.provider_key_id, self.wire())?;
         Ok(legacy.reply(response))
@@ -135,8 +138,12 @@ impl ResponsesChatBridge {
     ) -> Result<(reqwest::Response, LegacyFunctionCalling, ImageToolCall), BridgeError> {
         let pk = &ctx.provider_key;
         let model = upstream_model(ctx)?;
+        if let Some(choice) = req.extra.get("tool_choice") {
+            aisix_gateway::tool_calls::check_allowed_tools(choice)?;
+        }
         let (req, legacy) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        check_request(&req)?;
         let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
         drop(req);
         if let Some(r) = pk.request.as_ref() {
@@ -274,8 +281,7 @@ fn request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx())
-        .note_auth_source(auth_name.as_str());
+    aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx(), auth_name.as_str());
     Ok(headers)
 }
 
@@ -331,6 +337,7 @@ impl CountApi {
         let model = upstream_model(ctx)?;
         let (req, _) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        check_request(&req)?;
         let mut body = build_request(&req, model, &ctx.provider_key_id, false);
         drop(req);
         // A summary is output, and asking for one is refused on accounts
@@ -406,7 +413,8 @@ impl CountApi {
         if !resp.status().is_success() {
             return Err(crate::dispatch::held_route_http_error(false, resp).await);
         }
-        let answer: Value = aisix_gateway::decode_success_body(resp, UpstreamWire::OpenAI).await?;
+        let answer: Value =
+            aisix_gateway::decode_success_body(resp, UpstreamWire::OpenAI, started).await?;
         answer
             .get("input_tokens")
             .and_then(Value::as_u64)
@@ -462,6 +470,41 @@ const MAPPED_FIELDS: &[&str] = &[
     "reasoning",
     "text",
 ];
+
+/// Refuse what [`build_request`] would leave out of the body: `tools` and
+/// `response_format` of the wrong shape, which the upstream then never gets
+/// to refuse.
+fn check_request(req: &ChatFormat) -> Result<(), BridgeError> {
+    aisix_gateway::structured_output::response_format(req)?;
+    let tools = match req.extra.get("tools") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(tools)) => tools,
+        Some(_) => return Err(BridgeError::InvalidRequest("tools must be an array".into())),
+    };
+    for (i, tool) in tools.iter().enumerate() {
+        let invalid = |what: &str| BridgeError::InvalidRequest(format!("tools[{i}]{what}"));
+        if !tool.is_object() {
+            return Err(invalid(" must be an object"));
+        }
+        let Some(kind @ ("function" | "custom")) = tool.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let definition = tool
+            .get(kind)
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid(&format!(".{kind} is required")))?;
+        if !definition.get("name").is_some_and(Value::is_string) {
+            return Err(invalid(&format!(".{kind}.name is required")));
+        }
+        if definition
+            .get("parameters")
+            .is_some_and(|p| !p.is_null() && !p.is_object())
+        {
+            return Err(invalid(&format!(".{kind}.parameters must be an object")));
+        }
+    }
+    Ok(())
+}
 
 /// The Responses request body for `req`, sent to `model` through the key
 /// `provider_key`.
@@ -628,9 +671,11 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
     for m in messages {
         match m.role {
             Role::Assistant => {
-                items.extend(restored_reasoning(m, provider_key));
-                if let Some(text) = m.text().filter(|t| !t.is_empty()) {
-                    items.push(json!({"type": "message", "role": "assistant", "content": text}));
+                let (phases, reasoning): (Vec<_>, Vec<_>) =
+                    restored_state(m, provider_key).partition(|item| item["type"] == "message");
+                items.extend(reasoning);
+                if let Some(text) = m.text() {
+                    items.extend(phased_messages(&text, &phases));
                 }
                 if let Some(refusal) = refusal(m) {
                     items.push(json!({
@@ -719,8 +764,9 @@ fn call_id(id: &str) -> Cow<'_, str> {
     Cow::Owned(hex::encode(sha2::Sha256::digest(id.as_bytes())))
 }
 
-/// The `reasoning` items `provider_key`'s upstream returned on this turn.
-fn restored_reasoning<'a>(
+/// The `reasoning` items `provider_key`'s upstream returned on this turn, and
+/// the [`message_phase`] carried beside them.
+fn restored_state<'a>(
     m: &'a ChatMessage,
     provider_key: &'a str,
 ) -> impl Iterator<Item = Value> + 'a {
@@ -888,9 +934,7 @@ fn tool_choice(choice: &Value) -> Value {
             named(kind, choice).unwrap_or_else(|| choice.clone())
         }
         Some("allowed_tools") => {
-            let Some(allowed) = choice.get("allowed_tools") else {
-                return choice.clone();
-            };
+            let allowed = &choice["allowed_tools"];
             let tools: Vec<Value> = allowed
                 .get("tools")
                 .and_then(Value::as_array)
@@ -905,7 +949,7 @@ fn tool_choice(choice: &Value) -> Value {
                 .collect();
             json!({
                 "type": "allowed_tools",
-                "mode": allowed.get("mode").cloned().unwrap_or("auto".into()),
+                "mode": allowed["mode"],
                 "tools": tools,
             })
         }
@@ -964,6 +1008,74 @@ fn replayable(item: &Value) -> Option<Value> {
         out.insert("content".into(), content.clone());
     }
     Some(Value::Object(out))
+}
+
+/// The `phase` (`commentary`, `final_answer`) of an output `message` item, to
+/// be carried beside the turn's reasoning state: the API asks for it back on
+/// the replayed message, and no other protocol has a place for it. A turn's
+/// messages become one text, in which this one follows `before`.
+fn message_phase(item: &Value, before: &TextSoFar, provider_key: &str) -> Option<ReasoningItem> {
+    let phase = item.get("phase").and_then(Value::as_str)?;
+    (item.get("type").and_then(Value::as_str) == Some("message")).then(|| {
+        ReasoningItem::raw(
+            origin(provider_key),
+            RawWire::Responses,
+            json!({"type": "message", "phase": phase, "start": before.len, "before": before.digest()}),
+        )
+    })
+}
+
+/// The answer text ahead of a message: its length and digest, by which the
+/// replayed text is known to still divide there.
+#[derive(Default)]
+struct TextSoFar {
+    len: usize,
+    hash: sha2::Sha256,
+}
+
+impl TextSoFar {
+    fn push(&mut self, text: &str) {
+        self.len += text.len();
+        self.hash.update(text);
+    }
+
+    fn digest(&self) -> String {
+        hex::encode(self.hash.clone().finalize())
+    }
+}
+
+/// An assistant turn's text as the messages it was made of, each with the
+/// phase [`message_phase`] carried for it. A text that was rewritten since (by
+/// a guardrail or the client) is one message, with the last phase.
+fn phased_messages(text: &str, phases: &[Value]) -> Vec<Value> {
+    let message = |part: &str, phase: Option<&Value>| {
+        let mut item = json!({"type": "message", "role": "assistant", "content": part});
+        if let Some(carried) = phase {
+            item["phase"] = carried["phase"].clone();
+        }
+        item
+    };
+    let mut before = TextSoFar::default();
+    let mut messages = Vec::new();
+    let mut current = None;
+    for phase in phases {
+        let start = phase["start"].as_u64().unwrap_or_default() as usize;
+        let part = text.get(before.len..start);
+        before.push(part.unwrap_or_default());
+        if part.is_none() || phase["before"] != before.digest() {
+            messages.clear();
+            messages.extend((!text.is_empty()).then(|| message(text, phases.last())));
+            return messages;
+        }
+        messages.extend(
+            part.filter(|part| !part.is_empty())
+                .map(|part| message(part, current)),
+        );
+        current = Some(phase);
+    }
+    let rest = &text[before.len..];
+    messages.extend((!rest.is_empty()).then(|| message(rest, current)));
+    messages
 }
 
 fn origin(provider_key: &str) -> ReasoningOrigin {
@@ -1163,6 +1275,8 @@ fn response_into_chat(
     let mut calls = Vec::new();
     let mut items = Vec::new();
     let mut images = Vec::new();
+    let mut phases = Vec::new();
+    let mut so_far = TextSoFar::default();
     for item in raw
         .get("output")
         .and_then(Value::as_array)
@@ -1171,6 +1285,7 @@ fn response_into_chat(
     {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
+                phases.extend(message_phase(item, &so_far, provider_key));
                 for part in item
                     .get("content")
                     .and_then(Value::as_array)
@@ -1180,9 +1295,10 @@ fn response_into_chat(
                     match part.get("type").and_then(Value::as_str) {
                         Some("output_text") => {
                             let offset = text.chars().count() as u64;
-                            text.push_str(
-                                part.get("text").and_then(Value::as_str).unwrap_or_default(),
-                            );
+                            let part_text =
+                                part.get("text").and_then(Value::as_str).unwrap_or_default();
+                            text.push_str(part_text);
+                            so_far.push(part_text);
                             if let Some(entries) = token_logprobs(part) {
                                 if !logprobs.is_empty() {
                                     logprobs.push(',');
@@ -1242,6 +1358,9 @@ fn response_into_chat(
     if !calls.is_empty() {
         message.extra.insert("tool_calls".into(), calls.into());
     }
+    if !items.is_empty() {
+        items.extend(phases);
+    }
     message.reasoning_blocks = items;
     let usage = usage(&raw)?.unwrap_or_default();
     Ok(ChatResponse {
@@ -1276,10 +1395,17 @@ struct StreamState {
     /// Output item id → (tool call index, whether arguments streamed).
     calls: Vec<(String, u32, bool)>,
     reasoning_items: u32,
+    /// The latest reasoning item, until the next output item tells whether a
+    /// message's `phase` goes with it.
+    held_reasoning: Option<ReasoningItem>,
     reasoning_streamed: bool,
     pending_separator: bool,
     /// Characters of answer text streamed so far.
     text_chars: u64,
+    text_so_far: TextSoFar,
+    /// The phase of a message that began after the reasoning state was sent,
+    /// until its text arrives.
+    pending_phase: Option<ReasoningItem>,
     /// Where each text part, by its item and part index, starts in the
     /// message.
     part_starts: HashMap<(u64, u64), u64>,
@@ -1302,6 +1428,23 @@ impl StreamState {
             service_tier: self.service_tier.clone(),
             accounting_usage: None,
         }
+    }
+
+    fn phase_of(&self, item: &Value) -> Option<ReasoningItem> {
+        message_phase(item, &self.text_so_far, &self.image_tool.provider_key_id)
+    }
+
+    fn state_chunk(&mut self, items: impl IntoIterator<Item = ReasoningItem>) -> ChatChunk {
+        let mut reasoning_blocks = Vec::new();
+        for item in items {
+            let index = self.reasoning_items;
+            self.reasoning_items += 1;
+            reasoning_blocks.push(ReasoningDelta { index, item });
+        }
+        self.chunk(ChatDelta {
+            reasoning_blocks,
+            ..Default::default()
+        })
     }
 
     fn call(&self, item_id: &str) -> Option<&(String, u32, bool)> {
@@ -1339,7 +1482,17 @@ impl StreamState {
     ) -> Result<Vec<ChatChunk>, BridgeError> {
         let str_of = |key: &str| event.get(key).and_then(Value::as_str).unwrap_or_default();
         let mut out = Vec::new();
-        match str_of("type") {
+        let kind = str_of("type");
+        if kind.starts_with("response.") {
+            if let Some(reasoning) = self.held_reasoning.take() {
+                let item = event.get("item").unwrap_or(&Value::Null);
+                let phase = self.phase_of(item);
+                out.push(self.state_chunk(std::iter::once(reasoning).chain(phase)));
+            } else if kind == "response.output_item.added" && self.reasoning_items > 0 {
+                self.pending_phase = self.phase_of(event.get("item").unwrap_or(&Value::Null));
+            }
+        }
+        match kind {
             "response.created" => {
                 let response = event.get("response").unwrap_or(&Value::Null);
                 self.id = response
@@ -1401,19 +1554,13 @@ impl StreamState {
                 let item = event.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
                     Some("reasoning") => {
-                        if let Some(item) = replayable(item) {
-                            let index = self.reasoning_items;
-                            self.reasoning_items += 1;
-                            let item = ReasoningItem::raw(
+                        self.held_reasoning = replayable(item).map(|item| {
+                            ReasoningItem::raw(
                                 origin(&self.image_tool.provider_key_id),
                                 RawWire::Responses,
                                 item,
-                            );
-                            out.push(self.chunk(ChatDelta {
-                                reasoning_blocks: vec![ReasoningDelta { index, item }],
-                                ..Default::default()
-                            }));
-                        }
+                            )
+                        });
                     }
                     Some("image_generation_call") => {
                         if let Some(image) = chat_image(item, self.images) {
@@ -1469,6 +1616,11 @@ impl StreamState {
                     .entry(part_key(event))
                     .or_insert(self.text_chars);
                 self.text_chars += delta.chars().count() as u64;
+                self.text_so_far.push(delta);
+                if !delta.is_empty() {
+                    let phase = self.pending_phase.take();
+                    out.extend(phase.map(|phase| self.state_chunk([phase])));
+                }
                 let logprobs = token_logprobs(event).and_then(chat_logprobs);
                 if !delta.is_empty() || logprobs.is_some() {
                     let mut chunk = self.chunk(ChatDelta {
@@ -1705,6 +1857,7 @@ pub(crate) fn seal_message(message: &mut ChatMessage, key: Option<&EnvelopeKey>)
 /// envelope, with the item's readable reasoning streamed so far.
 pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> ChatChunkStream {
     let mut reasoning = String::new();
+    let mut sealed: u32 = 0;
     Box::pin(stream.map(move |chunk| {
         let mut chunk = chunk?;
         if let Some(text) = &chunk.delta.reasoning_content {
@@ -1726,20 +1879,14 @@ pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> 
         let Some(key) = &key else {
             return Ok(chunk);
         };
-        let blocks: Vec<Value> = items
-            .into_iter()
-            .filter_map(|d| {
-                let envelope = seal(vec![d.item], key)?;
-                let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
-                block["index"] = d.index.into();
-                Some(block)
-            })
-            .collect();
-        if !blocks.is_empty() {
+        if let Some(envelope) = seal(items.into_iter().map(|d| d.item).collect(), key) {
+            let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
+            block["index"] = sealed.into();
+            sealed += 1;
             chunk
                 .delta
                 .extra
-                .insert("thinking_blocks".into(), blocks.into());
+                .insert("thinking_blocks".into(), json!([block]));
         }
         Ok(chunk)
     }))
@@ -1803,6 +1950,27 @@ mod tests {
 
     fn chat(body: Value) -> ChatFormat {
         serde_json::from_value(body).unwrap()
+    }
+
+    /// A client may merge two turns into one message, whose phases then name
+    /// positions in each turn's own text.
+    #[test]
+    fn phases_of_merged_turns_never_repeat_text() {
+        let mut before = TextSoFar::default();
+        let mut phases = Vec::new();
+        for text in ["", "Looking."] {
+            before.push(text);
+            phases.push(
+                json!({"phase": "commentary", "start": before.len, "before": before.digest()}),
+            );
+        }
+        phases.push(json!({"phase": "final_answer", "start": 0, "before": phases[0]["before"]}));
+        assert_eq!(
+            phased_messages("Looking.Found.Done.", &phases),
+            [
+                json!({"type": "message", "role": "assistant", "content": "Looking.Found.Done.", "phase": "final_answer"})
+            ]
+        );
     }
 
     /// The events that end a response repeat its text and `logprobs`. However

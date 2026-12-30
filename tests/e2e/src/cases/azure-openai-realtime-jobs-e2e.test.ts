@@ -15,8 +15,9 @@ import {
 // E2E: an `azure-openai` Provider Key's `api_version` also picks the route
 // for realtime sessions and the files / batches surface:
 //
-// - unset: the dated routes with their own defaults —
-//   `/openai/realtime?api-version=2024-10-01-preview&deployment=<d>` and
+// - unset: `/openai/v1/realtime?model=<d>`, or for a client that opts into
+//   the preview events (`OpenAI-Beta: realtime=v1`)
+//   `/openai/realtime?api-version=2024-10-01-preview&deployment=<d>`; and
 //   `/openai/files/<id>?api-version=2024-10-21`;
 // - a dated value: the same routes with that version;
 // - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files/<id>`, no
@@ -124,10 +125,10 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     return { calls: all.filter((r) => !isOutput(r)), outputs: all.filter(isOutput).map((r) => r.path) };
   };
 
-  async function handshake(version: Version, query = ""): Promise<Handshake> {
+  async function handshake(version: Version, query = "", beta = false): Promise<Handshake> {
     const before = realtime!.handshakes.length;
     const c = new WsClient(`${app!.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=az-rt-${version}${query}`, {
-      headers: { authorization: `Bearer ${CALLER}` },
+      headers: { authorization: `Bearer ${CALLER}`, ...(beta ? { "openai-beta": "realtime=v1" } : {}) },
     });
     const relayed = await new Promise<string>((resolve, reject) => {
       c.on("open", () => c.send(JSON.stringify({ type: "session.update" })));
@@ -140,23 +141,26 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     return realtime!.handshakes[before]!;
   }
 
-  test.each(versions)("realtime session (%s)", async (version) => {
+  test.each([
+    ["unset", false, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+    ["unset", true, `/openai/realtime?api-version=2024-10-01-preview&deployment=${DEPLOYMENT}`],
+    ["dated", false, `/openai/realtime?api-version=${DATED}&deployment=${DEPLOYMENT}`],
+    ["v1", false, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+    ["v1", true, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+  ] as [Version, boolean, string][])("realtime session (api_version %s, beta client %s)", async (version, beta, expected) => {
     if (!etcdReachable || !app || !realtime) return;
-    const hs = await handshake(version);
-    const expected =
-      version === "v1"
-        ? `/openai/v1/realtime?model=${DEPLOYMENT}`
-        : `/openai/realtime?api-version=${version === "dated" ? DATED : "2024-10-01-preview"}&deployment=${DEPLOYMENT}`;
+    const hs = await handshake(version, "", beta);
     expect(hs.url).toBe(expected);
     expect(hs.headers["api-key"]).toBe(SECRET);
     expect(hs.headers["authorization"]).toBeUndefined();
   });
 
   // The v1 route opens a transcription session when no model is named; it is
-  // the default for one, since the dated default serves conversations.
-  test.for(versions)("realtime transcription session (%s)", async (version, ctx) => {
+  // the default for one, whichever events the client speaks: the beta default
+  // serves conversations.
+  test.for(versions.flatMap((v) => [[v, false], [v, true]] as [Version, boolean][]))("realtime transcription session (%s, beta client %s)", async ([version, beta], ctx) => {
     if (!etcdReachable || !app || !realtime) return ctx.skip();
-    const hs = await handshake(version, "&intent=transcription");
+    const hs = await handshake(version, "&intent=transcription", beta);
     expect(hs.url).toBe(
       version === "dated"
         ? `/openai/realtime?api-version=${DATED}&deployment=${DEPLOYMENT}&intent=transcription`

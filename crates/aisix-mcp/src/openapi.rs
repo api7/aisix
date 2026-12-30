@@ -194,16 +194,17 @@ impl OpenApiBridge {
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::RequestBuilder, McpError> {
         let server = self.server();
-        // A forwarded client header wins the slot it names:
-        // `RequestBuilder::header` appends, so filling a slot twice would
-        // put two credentials on the wire and let the REST API pick
-        // between them.
+        // A credential the gateway holds is not sent beside one of the
+        // caller's, whichever slot either is in, nor in a slot a forwarded
+        // header names: `RequestBuilder::header` appends, and two credentials
+        // on the wire would let the REST API pick between them.
         //
         // The claimed set is read before anything fills a slot, so
         // suppressing the server credential and delivering the forwarded
         // value cannot disagree.
         let forwarded = &self.forwarded_client_headers;
         let claims = |name: &str| forwarded.iter().any(|(n, _)| n.as_str() == name);
+        let replaced = aisix_core::brings_api_credential(forwarded);
         let api_key_header = server
             .api_key_header
             .as_deref()
@@ -211,13 +212,12 @@ impl OpenApiBridge {
             .unwrap_or(DEFAULT_API_KEY_HEADER);
         let request = match server.auth_type {
             McpAuthType::None => request,
-            McpAuthType::Bearer if claims("authorization") => request,
+            McpAuthType::Bearer | McpAuthType::ApiKey | McpAuthType::OAuth2 if replaced => request,
             McpAuthType::Bearer => request.bearer_auth(server.secret.as_deref().unwrap_or("")),
             McpAuthType::ApiKey if claims(api_key_header.to_ascii_lowercase().as_str()) => request,
             McpAuthType::ApiKey => {
                 request.header(api_key_header, server.secret.as_deref().unwrap_or(""))
             }
-            McpAuthType::OAuth2 if claims("authorization") => request,
             McpAuthType::OAuth2 => {
                 let token =
                     crate::oauth::token(&OAuthClientConfig::from_mcp_server(server), deadline)
@@ -292,13 +292,14 @@ impl OpenApiBridge {
         drop(args);
         // A minted or exchanged token the REST API rejects is dropped and
         // obtained afresh, once, as `bridge.rs` does for an MCP server.
-        let renewable = matches!(
-            server.auth_type,
-            McpAuthType::OAuth2 | McpAuthType::OAuth2TokenExchange
-        ) && !self
-            .forwarded_client_headers
-            .iter()
-            .any(|(name, _)| name == http::header::AUTHORIZATION);
+        let forwarded = &self.forwarded_client_headers;
+        let renewable = match server.auth_type {
+            McpAuthType::OAuth2 => !aisix_core::brings_api_credential(forwarded),
+            McpAuthType::OAuth2TokenExchange => {
+                !forwarded.iter().any(|(name, _)| name == "authorization")
+            }
+            _ => false,
+        };
         let attempts = if renewable { 2 } else { 1 };
         let mut attempt = 0;
         let response = loop {
@@ -555,7 +556,7 @@ fn build_url(
     let mut path = tool.path.clone();
     for param in &tool.path_params {
         let argument = param.argument.as_str();
-        let safe = match args.get(argument) {
+        let safe = match param.value(args) {
             Some(Value::Array(items)) if !items.is_empty() => items
                 .iter()
                 .map(|item| path_value(item, argument))
@@ -613,7 +614,7 @@ fn sanitize_path_value(raw: &str, param: &str) -> Result<String, String> {
 fn build_query_pairs(tool: &GeneratedTool, args: &Map<String, Value>) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for param in &tool.query_params {
-        let Some(value) = args.get(param.argument.as_str()) else {
+        let Some(value) = param.value(args) else {
             continue;
         };
         let name = &param.name;
@@ -690,6 +691,7 @@ mod tests {
         ToolParam {
             name: name.into(),
             argument: name.into(),
+            by_name: false,
             style: ParamStyle::Unstated,
         }
     }

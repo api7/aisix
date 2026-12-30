@@ -171,12 +171,20 @@ class ResponsesUpstream {
       status: "completed",
     };
     const withLogprobs = (body.include ?? []).includes("message.output_text.logprobs");
+    const commentary = text.includes("think aloud");
     const message = {
       type: "message", id: `msg_${n}`, role: "assistant", status: "completed",
+      ...(commentary ? { phase: "commentary" } : {}),
       content: [{ type: "output_text", text: answered ? "Two files." : "Hello there.", annotations: [],
         ...(withLogprobs ? { logprobs: LOGPROBS } : {}) }],
     };
     const output: any[] = text.includes("cite a page") ? CITED
+      : text.includes("without reasoning") ? [message]
+      : text.includes("think aloud and answer") ? [reasoning, message, ...(text.includes("around a call") ? [call] : []), {
+        ...message, id: `msg_final_${n}`, phase: "final_answer",
+        content: [{ type: "output_text", text: "All done.", annotations: [] }],
+      }]
+      : commentary ? [reasoning, message, call]
       : answered || !body.tools ? [reasoning, message] : [reasoning, call];
     const response = {
       id: `resp_${resource}_${n}`, object: "response", created_at: 0, status: "completed", model: body.model,
@@ -579,6 +587,99 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
 
   // The Responses API refuses a `user` longer than 64 characters, which
   // Chat Completions accepts and Claude Code's `metadata.user_id` exceeds.
+  for (const path of ["/v1/chat/completions", "/v1/messages"]) {
+    for (const stream of [false, true]) {
+      test(`${path} with stream=${stream} hands an answer's phase back with its reasoning`, async (ctx) => {
+        if (!app) return ctx.skip();
+        const chat = path === "/v1/chat/completions";
+        const turn = async (content: string, rewrite?: (text: string) => string) => {
+          const ask = { role: "user", content };
+          const first = await sent(() => post(path, {
+            model: "oa-responses", messages: [ask], tools: [chat ? WEATHER_TOOL : ANTHROPIC_TOOL], stream, max_tokens: 64,
+          }));
+          expect(first.response.status, first.text).toBe(200);
+          let state: any[];
+          let assistant: any;
+          if (chat) {
+            const folded = stream ? foldChat(sseData(first.text)) : undefined;
+            const message = folded
+              ? { content: folded.content, tool_calls: folded.calls, thinking_blocks: folded.thinking }
+              : JSON.parse(first.text).choices[0].message;
+            state = message.thinking_blocks ?? [];
+            const { content, tool_calls, thinking_blocks } = message;
+            assistant = { role: "assistant", content, thinking_blocks, ...(tool_calls?.length ? { tool_calls } : {}) };
+          } else {
+            const blocks = stream ? foldMessages(first.text).content : JSON.parse(first.text).content;
+            state = blocks.filter((b: any) => ["thinking", "redacted_thinking"].includes(b.type));
+            assistant = { role: "assistant", content: blocks };
+          }
+          const blocks = chat ? [] : [...assistant.content];
+          if (rewrite && chat) assistant.content = rewrite(assistant.content);
+          if (rewrite && !chat) {
+            assistant.content = blocks.map((b: any) => (b.type === "text" ? { ...b, text: rewrite(b.text) } : b));
+          }
+          const call = chat ? assistant.tool_calls?.[0] : assistant.content.find((b: any) => b.type === "tool_use");
+          const answer = !call ? { role: "user", content: "Go on." }
+            : chat ? { role: "tool", tool_call_id: call.id, content: "a.txt" }
+            : { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "a.txt" }] };
+          const second = await sent(() => post(path, {
+            model: "oa-responses", messages: [ask, assistant, answer], tools: [chat ? WEATHER_TOOL : ANTHROPIC_TOOL],
+            max_tokens: 64,
+          }));
+          expect(second.response.status, second.text).toBe(200);
+          return { state, blocks, input: second.sent[0].body.input };
+        };
+
+        const kept = await turn("think aloud");
+        expect(kept.state).toHaveLength(1);
+        expect(kept.input.map((i: any) => i.type).slice(0, 4)).toEqual(["message", "reasoning", "message", "function_call"]);
+        expect(kept.input[2]).toEqual({ type: "message", role: "assistant", content: "Hello there.", phase: "commentary" });
+
+        // Each message of one answer gets its own phase, and a streamed
+        // answer stays the last block a Messages client reads.
+        for (const ask of ["think aloud and answer", "think aloud and answer around a call"]) {
+          const both = await turn(ask);
+          expect(both.input.slice(2, 4), ask).toEqual([
+            { type: "message", role: "assistant", content: "Hello there.", phase: "commentary" },
+            { type: "message", role: "assistant", content: "All done.", phase: "final_answer" },
+          ]);
+          if (!chat && stream) expect(both.blocks.at(-1).type, ask).toBe("text");
+        }
+
+        // Text rewritten since no longer divides where the messages did.
+        const rewritten = await turn("think aloud and answer", (text) => text.replace("Hello there.", "Hi."));
+        expect(rewritten.input.slice(2, -1)).toEqual([
+          { type: "message", role: "assistant", content: "Hi.All done.", phase: "final_answer" },
+        ]);
+
+        // With no reasoning to carry, the phase alone adds no block.
+        const bare = await turn("think aloud without reasoning");
+        expect(bare.state).toEqual([]);
+        expect(bare.input[1]).toEqual({ type: "message", role: "assistant", content: "Hello there." });
+      });
+    }
+  }
+
+  test("refuses tools and a response_format of the wrong shape naming the field", async (ctx) => {
+    if (!app) return ctx.skip();
+    const base = { model: "oa-responses", messages: [{ role: "user", content: "Say hello." }] };
+    for (const [bad, named] of [
+      [{ tools: { type: "function" } }, "tools must be an array"],
+      [{ tools: ["list_files"] }, "tools[0] must be an object"],
+      [{ tools: [WEATHER_TOOL, { type: "function" }] }, "tools[1].function is required"],
+      [{ tools: [{ type: "function", function: { description: "x" } }] }, "tools[0].function.name is required"],
+      [{ tools: [{ type: "function", function: { name: "f", parameters: "{}" } }] }, "tools[0].function.parameters must be an object"],
+      [{ response_format: "json_object" }, "response_format must be an object"],
+    ] as const) {
+      const { response, text, sent: requests } = await sent(() => post("/v1/chat/completions", { ...base, ...bad }));
+      expect(response.status, text).toBe(400);
+      expect(JSON.parse(text).error.message).toContain(named);
+      expect(requests).toEqual([]);
+    }
+    const nulls = await sent(() => post("/v1/chat/completions", { ...base, tools: null, response_format: null }));
+    expect(nulls.response.status, nulls.text).toBe(200);
+  });
+
   test("sends an output cap below the least the Responses API takes as that least", async (ctx) => {
     if (!app) return ctx.skip();
     for (const path of ["/v1/chat/completions", "/v1/messages"]) {
@@ -799,6 +900,25 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       expect(text).not.toContain("event: message_stop");
     });
   }
+
+  test("an allowed_tools choice without a legal mode or a tools list is refused naming the field", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const [allowed_tools, field] of [
+      [{ tools: [WEATHER_TOOL] }, "tool_choice.allowed_tools.mode"],
+      [{ mode: "any", tools: [WEATHER_TOOL] }, "tool_choice.allowed_tools.mode"],
+      [{ mode: "auto" }, "tool_choice.allowed_tools.tools"],
+    ] as const) {
+      const refused = await sent(() => post("/v1/chat/completions", {
+        model: "oa-responses",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [WEATHER_TOOL],
+        tool_choice: { type: "allowed_tools", allowed_tools },
+      }));
+      expect(refused.response.status, field).toBe(400);
+      expect(JSON.parse(refused.text).error.message).toContain(field);
+      expect(refused.sent).toEqual([]);
+    }
+  });
 
   test("keeps Chat Completions for a key that declares no APIs, and refuses a chat-off key without Responses", async (ctx) => {
     if (!app) return ctx.skip();

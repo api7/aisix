@@ -63,7 +63,8 @@ describe("Gemini generation content", () => {
       keyIds[alias] = pk.id;
       const model = await seed.createModel({ display_name: alias, model_name: "report", provider, provider_key_id: pk.id });
       await seed.attachGuardrailToModel(mask.id, model.id);
-      if (alias === "native") await seed.attachGuardrailToModel(review.id, model.id);
+      // Ahead of the mask, so it reads the text as the caller sent it.
+      if (alias === "native") await seed.attachGuardrailToModel(review.id, model.id, 200);
       if (alias === "native" || alias === "chat") await seed.attachGuardrailToModel(names.id, model.id);
     }
     await seed.createCachePolicy({ name: "content-policy", enabled: true, applies_to: "all" });
@@ -164,6 +165,19 @@ describe("Gemini generation content", () => {
     expect((await post("chat", { ...ask, generationConfig: { seed: 7.0 } })).status).toBe(200);
     expect((await post("chat", { ...ask, generationConfig: { seed: 2 ** 64 } })).status).toBe(400);
     expect((await post("chat", { ...ask, generationConfig: { seed: 1e19 } })).status).toBe(400);
+  });
+
+  test("refuses topK and thinkingBudget that are not whole numbers", async ctx => {
+    if (!app) return ctx.skip();
+    for (const [generationConfig, status] of [
+      [{ topK: 40, thinkingConfig: { thinkingBudget: "1024" } }, 200],
+      [{ topK: null }, 200],
+      [{ topK: "many" }, 400],
+      [{ topK: 1.5 }, 400],
+      [{ thinkingConfig: { thinkingBudget: "low" } }, 400],
+    ] as const) {
+      expect((await post("chat", { ...ask, generationConfig })).status, JSON.stringify(generationConfig)).toBe(status);
+    }
   });
 
   test.for(["functionCall", "function_response"])("applies the input name policy to a replayed %s", async (field, ctx) => {

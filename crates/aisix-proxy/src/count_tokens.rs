@@ -177,7 +177,7 @@ pub async fn count_tokens(
     client: ClientContext,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     match body {
         Ok(Json(body)) => {
             let request = CountRequest {
@@ -205,7 +205,7 @@ pub async fn input_tokens(
     client: ClientContext,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     match body {
         Ok(Json(body)) => {
             let request = CountRequest {
@@ -502,6 +502,7 @@ async fn screen_input(
     request: &mut CountRequest,
     screening: &mut InputScreening,
 ) -> Result<(), ProxyError> {
+    use crate::redact::WholeText;
     use aisix_guardrails::Guardrail;
     let endpoint = request.endpoint();
     let chain = state.resolve_guardrails(&aisix_guardrails::RequestContext {
@@ -518,12 +519,12 @@ async fn screen_input(
         return Ok(());
     }
     let body = &request.body;
-    let chat = match &request.payload {
+    let parsed = match &request.payload {
         // Fail closed on a body the scanner cannot read — see the same arm
         // in `messages.rs`. Only when some guardrail would both read the
         // request and refuse when it cannot evaluate it.
         Payload::Messages => match aisix_provider_anthropic::parse_inbound_request_for_scan(body) {
-            Ok(chat) => Cow::Owned(chat),
+            Ok(chat) => Some(chat),
             Err(err) => {
                 if !chain.refuses_unevaluable_input() {
                     tracing::debug!(
@@ -555,41 +556,55 @@ async fn screen_input(
                 ));
             }
         },
-        Payload::Responses(_) => {
-            Cow::Owned(crate::responses::responses_input_to_chat(model_name, body))
-        }
+        Payload::Responses(_) => Some(crate::responses::responses_input_to_chat(model_name, body)),
         Payload::Gemini(_) if chain.runs_on_input() && crate::gemini::needs_policy_input(body) => {
-            Cow::Owned(crate::gemini::policy_input(model_name, body)?)
+            Some(crate::gemini::policy_input(model_name, body)?)
         }
-        Payload::Gemini(chat) => Cow::Borrowed(&**chat),
+        // Its chat form is already at hand.
+        Payload::Gemini(_) => None,
     };
-    let (verdict, monitor_hits) = chain.check_input_non_segment_observed(&chat).await;
-    drop(chat);
-    screening.monitor_hits = monitor_hits;
     // Same scan-only submission as the generation endpoints: they screen the
     // same body with the same chain and must reach the same verdict.
-    let signed_reasoning = match &request.payload {
+    let signed = match &request.payload {
         Payload::Messages => crate::redact::anthropic_signed_reasoning_texts(&request.body),
         Payload::Responses(_) => Vec::new(),
         Payload::Gemini(chat) => crate::redact::chat_signed_reasoning_texts(chat),
     };
-    // Not read off the counts: a service may rewrite without naming anything.
-    let mut rewritten = false;
-    let verdict = crate::redact::moderate_body_scanning(
-        &chain,
-        crate::redact::Direction::Input,
-        Some(model_name),
-        verdict,
-        &mut screening.redactions,
-        &mut screening.monitor_hits,
-        signed_reasoning,
-        |g| {
-            let counts = request.redact(g);
-            rewritten |= !counts.is_empty();
-            counts
+    let screened = crate::redact::Screening {
+        chain: &chain,
+        dir: crate::redact::Direction::Input,
+        model: Some(model_name),
+        signed,
+        unreleased: Vec::new(),
+        joined: false,
+        redactions: &mut screening.redactions,
+        monitor_hits: &mut screening.monitor_hits,
+    }
+    .run(
+        &mut (&mut *request, parsed),
+        |(request, parsed), rewritten| {
+            let body = &request.body;
+            let reread = match (&request.payload, parsed) {
+                (Payload::Messages, Some(chat)) => {
+                    return crate::redact::anthropic_whole_text(body, chat, rewritten)
+                }
+                (_, Some(chat)) if !rewritten => return WholeText::Request(Cow::Borrowed(chat)),
+                (Payload::Gemini(chat), None) if !rewritten => {
+                    return WholeText::Request(Cow::Borrowed(chat))
+                }
+                (Payload::Gemini(_), Some(_)) => crate::gemini::policy_input(model_name, body),
+                (Payload::Gemini(_), None) => crate::gemini::translate(model_name, false, body),
+                _ => Ok(crate::responses::responses_input_to_chat(model_name, body)),
+            };
+            match reread {
+                Ok(chat) => WholeText::Request(Cow::Owned(chat)),
+                Err(_) => WholeText::raw_request(model_name, body),
+            }
         },
+        |g, (request, _)| request.redact(g),
     )
     .await;
+    let verdict = screened.verdict;
     if let aisix_guardrails::GuardrailVerdict::Block {
         reason,
         guardrail_name,
@@ -617,12 +632,7 @@ async fn screen_input(
             unavailable.as_deref(),
         ));
     }
-    // Merged, not discarded: the generation endpoints merge the same pass
-    // into the counts their events report (#932).
-    let counts = request.redact(&chain);
-    rewritten |= !counts.is_empty();
-    crate::redact::merge_counts(&mut screening.redactions, counts);
-    if rewritten {
+    if screened.rewritten {
         request.retranslate()?;
     }
     Ok(())

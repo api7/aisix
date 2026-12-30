@@ -169,7 +169,8 @@ describe("chat requests that do not end in a plain answer", () => {
       },
       { attach: false },
     );
-    await seed.attachGuardrailToModel(mask.id, models["edge-blocked"]);
+    // After the block, which then leaves nothing to rewrite.
+    await seed.attachGuardrailToModel(mask.id, models["edge-blocked"], 50);
     await seed.createCachePolicy({ name: "edges-cache", enabled: true, applies_to: "model:edge-cached" });
     // Seeded last: the key authenticating implies the whole set is live.
     await seed.createApiKey({
@@ -288,7 +289,7 @@ describe("chat requests that do not end in a plain answer", () => {
   test("a broken-off answer is not cached, and a hit counts no prompt-cache tokens", async (ctx) => {
     if (!app || !sls) return ctx.skip();
     const broken = await ask("edge-cached");
-    expect(broken.text).toContain("half an ans");
+    expect(broken.status, broken.text).toBe(502);
     const whole = await ask("edge-cached");
     expect(whole.text).toContain("the whole answer");
     expect(whole.headers.get("x-aisix-cache")).toBe("miss");

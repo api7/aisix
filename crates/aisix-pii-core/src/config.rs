@@ -43,7 +43,9 @@ pub struct PiiCustomPattern {
     #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 64)))]
     pub name: String,
     /// Regular expression AISIX compiles when building the guardrail chain.
-    /// An invalid pattern makes AISIX log and skip the guardrail.
+    /// With an invalid pattern, AISIX logs a warning and keeps the guardrail's
+    /// last valid configuration in force. A guardrail that has none, because
+    /// it is new or the gateway restarted, does not run.
     ///
     /// When the expression declares at least one capture group, a `mask`
     /// action rewrites only the first capture group of each match and keeps

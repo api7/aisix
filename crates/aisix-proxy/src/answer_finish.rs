@@ -16,6 +16,7 @@ use futures::StreamExt as _;
 use crate::gemini::native::FrameStream;
 
 /// Tracks which choices of one stream have finished.
+#[derive(Clone)]
 pub(crate) struct AnswerFinish {
     model: String,
     /// `None` where the response holds one answer: only choice 0 counts.
@@ -62,7 +63,7 @@ impl AnswerFinish {
         self.choices.get(&choice) == Some(&true)
     }
 
-    fn observe(&mut self, chunk: &ChatChunk) {
+    pub(crate) fn observe(&mut self, chunk: &ChatChunk) {
         match &chunk.finish_reason {
             Some(FinishReason::Other(reason)) => self.finished_with(chunk.choice_index, reason),
             Some(_) => self.finished_with(chunk.choice_index, "stop"),

@@ -389,8 +389,24 @@ fn transport_causes<'a>(
     })
 }
 
-/// Classify a response read failure and carry its safe transport cause.
-pub fn upstream_body_read_error(err: &reqwest::Error) -> BridgeError {
+/// Classify a response read failure. The request's own deadline running out
+/// is a [`BridgeError::Timeout`] counted from `started`, as it is before the
+/// head arrives. Every other failure is [`upstream_body_lost`].
+pub fn upstream_body_read_error(err: &reqwest::Error, started: Instant) -> BridgeError {
+    // The kernel giving up on the connection reads as a timeout too.
+    if err.is_timeout() && !transport_has_io_kind(err, std::io::ErrorKind::TimedOut) {
+        log_body_read_causes(err);
+        return BridgeError::Timeout {
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cause: String::new(),
+        };
+    }
+    upstream_body_lost(err)
+}
+
+/// The failure of an answer that began and could not be read to its end,
+/// which no other target is asked for. Carries the safe transport cause.
+pub fn upstream_body_lost(err: &reqwest::Error) -> BridgeError {
     log_body_read_causes(err);
     let decode_error = "error decoding response body".to_string();
     let reason = if err.is_timeout() {
@@ -1465,7 +1481,8 @@ mod tests {
             .to_string();
         assert!(!top_level.contains(&cause), "{top_level}");
 
-        let (err, logged) = capture_logs(async { upstream_body_read_error(&read_err) }).await;
+        let (err, logged) =
+            capture_logs(async { upstream_body_read_error(&read_err, Instant::now()) }).await;
         assert!(
             matches!(
                 &err,

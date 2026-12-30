@@ -44,6 +44,18 @@ impl ChoiceTexts {
         }
     }
 
+    /// The answer text of `chunk`. A streamed `refusal` reaches the caller
+    /// beside the content, so it is scanned with it.
+    pub(crate) fn push_answer(&mut self, chunk: &ChatChunk) {
+        let refusal = chunk.delta.extra.get("refusal").and_then(|r| r.as_str());
+        for (channel, text) in [
+            (Self::CONTENT, chunk.delta.content.as_deref()),
+            (Self::REFUSAL, refusal),
+        ] {
+            self.push(chunk.choice_index, channel, text.unwrap_or_default());
+        }
+    }
+
     /// A tool-call delta on `channel` ([`tool_call_parts`]): its name on a
     /// line of its own, then its arguments, which join across deltas and are
     /// read by `aisix_gateway::tool_calls::arguments_scan_text`, or a custom
@@ -256,6 +268,39 @@ pub(crate) fn tool_call_parts(tc: &Value) -> ToolCallParts<'_> {
         args: field("function", "arguments"),
         input: field("custom", "input"),
     }
+}
+
+/// The tool-call deltas of `chunk`, each with its channel. A legacy
+/// `delta.function_call` is one more call, in the shape of a tool-call delta.
+pub(crate) fn chunk_calls(chunk: &ChatChunk) -> Vec<(u64, std::borrow::Cow<'_, Value>)> {
+    use std::borrow::Cow;
+    let legacy = chunk.delta.extra.get("function_call");
+    chunk
+        .delta
+        .tool_calls
+        .iter()
+        .flatten()
+        .map(|tc| {
+            let channel = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+            (channel, Cow::Borrowed(tc))
+        })
+        .chain(legacy.map(|f| (u64::MAX, Cow::Owned(serde_json::json!({ "function": f })))))
+        .collect()
+}
+
+/// The answer text and the tool calls of `chunks`, as a scan of the whole
+/// response reads them.
+pub(crate) fn held_texts<'a>(
+    chunks: impl IntoIterator<Item = &'a ChatChunk>,
+) -> (ChoiceTexts, ChoiceTexts) {
+    let (mut content, mut calls) = (ChoiceTexts::default(), ChoiceTexts::default());
+    for chunk in chunks {
+        content.push_answer(chunk);
+        for (channel, tc) in chunk_calls(chunk) {
+            calls.push_call(chunk.choice_index, channel, tool_call_parts(&tc));
+        }
+    }
+    (content, calls)
 }
 
 /// Add the tool-call deltas of one chunk to `buf`: each call's arguments,

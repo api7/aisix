@@ -58,7 +58,7 @@ pub async fn list_models(
     method: axum::http::Method,
     request_id: Option<axum::Extension<crate::request_id::RequestId>>,
 ) -> axum::response::Response {
-    let started = std::time::Instant::now();
+    let started = crate::attribution::request_started();
     let response = model_list(&state, &auth).into_response();
     crate::reject::emit_unrouted_access_log(
         method.as_str(),

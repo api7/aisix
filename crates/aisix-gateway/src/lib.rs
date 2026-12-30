@@ -72,10 +72,10 @@ pub use bridge::{
     MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
 };
 pub use chat::{
-    CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
-    FinishReason, Logprobs, ModalityTokens, OpenAiUsageDetails, ReportedCounts, Role, ServiceTier,
-    TokenInput, UsageStats,
+    broken_off_error, choice_failure, CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat,
+    ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Logprobs, ModalityTokens,
+    OpenAiUsageDetails, ReportedCounts, Role, ServiceTier, TokenInput, UsageStats,
 };
 pub use credential::credential_fingerprint;
 pub use hub::{upstream_protocol, Hub, UPSTREAM_PROTOCOL_UNKNOWN};
@@ -98,6 +98,7 @@ pub use upstream_headers::{
 };
 pub use upstream_http::{
     classify_send_error, client_builder, error_with_causes, json_body, log_body_read_causes,
-    redact_url, send_error, transport_error_message, upstream_body_read_error, UpstreamHttpConfig,
+    redact_url, send_error, transport_error_message, upstream_body_lost, upstream_body_read_error,
+    UpstreamHttpConfig,
 };
 pub use upstream_tls::TlsSettings;

@@ -12,7 +12,7 @@
 //!   response START for a streamed one; `aisix_request_e2e_latency_seconds`
 //!   is the series that is end-to-end on both. See `request_metrics`.
 //! - `aisix_ratelimit_rejections_total{scope,layer,policy_id}` — counter for
-//!   429 flows.
+//!   requests answered 429 by one of the gateway's own rate limits.
 //! - `aisix_tokens_consumed_total{provider,model}` — counter of
 //!   `usage.total_tokens` summed across completed calls. Streamed calls are
 //!   included: they contribute from the end-of-stream emit, not at response
@@ -126,8 +126,9 @@ pub const M_LLM_TTFT: &str = "aisix_llm_time_to_first_token_seconds";
 /// client_type × model × token_type — per-key/team/user dimensions belong to
 /// the `aisix_llm_*_tokens_total` families (or UsageEvent/logs), never here.
 pub const M_LLM_TOKENS_BY_CLIENT_TOTAL: &str = "aisix_llm_tokens_by_client_total";
-/// Requests currently inside a handler, by `endpoint` and
-/// `inbound_protocol`.
+/// Requests in progress, by `endpoint` and `inbound_protocol`, from arrival
+/// until the response body is sent in full or the caller disconnects.
+/// `/v1/realtime` counts the handshake, not the session behind it.
 ///
 /// Deliberately carries NO `upstream_protocol` (AISIX-Cloud#1403). This
 /// gauge is a matched pair of edges — `InFlightGuard::new` increments on
@@ -1817,8 +1818,10 @@ impl Metrics {
     /// limit source (`api_key`/`model`/`mcp`/`policy`); `policy_id`
     /// identifies the offending policy on the `policy` layer (bounded
     /// by the configured policy count) and is empty elsewhere.
-    /// Recorded at the quota gate, the one point every endpoint funnels
-    /// through (AISIX-Cloud#892).
+    /// Recorded once per refused request: at the quota gate, the one point
+    /// every endpoint funnels through (AISIX-Cloud#892), or, when a limit
+    /// only ruled out one of a request's targets, once the request is
+    /// answered 429.
     ///
     /// `policy` is the offending policy's `(id, name)` pair. Both labels
     /// carry the same empty placeholder when there is none, so the name

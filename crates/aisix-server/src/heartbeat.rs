@@ -96,8 +96,9 @@ pub type PartialCompatFetcher = Arc<dyn Fn() -> Vec<PartialCompatEntry> + Send +
 /// distinct from the cert-manager-issued one (which only signs DP
 /// *client* certs). When set, every outbound mTLS client built from
 /// this bundle (heartbeat, telemetry) appends it to
-/// the verify chain. Production with public-CA certs leaves this
-/// `None`.
+/// the verify chain, beside the system trust store. The etcd connection
+/// does not read that store, so a deployment whose etcd port serves a
+/// public-CA cert sets this too.
 #[derive(Debug, Clone)]
 pub struct MtlsBundle {
     pub ca_cert_path: PathBuf,

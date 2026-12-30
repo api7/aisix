@@ -223,7 +223,8 @@ impl VertexBridge {
                 Some(_) if !stream => (deadline, started),
                 _ => (ctx.deadline, Instant::now()),
             };
-            let json = with_deadline(budget, clock, aisix_gateway::upstream_json(resp)).await?;
+            let json =
+                with_deadline(budget, clock, aisix_gateway::upstream_json(resp, started)).await?;
             return Ok(NativeMessages::Json(json));
         }
         Ok(NativeMessages::Stream(Box::pin(whole_frames(
@@ -274,7 +275,7 @@ impl VertexBridge {
             if !status.is_success() {
                 return Err(map_http_error(status, resp).await);
             }
-            let json: Value = aisix_gateway::upstream_json(resp).await?;
+            let json: Value = aisix_gateway::upstream_json(resp, started).await?;
             let tokens = json
                 .get("input_tokens")
                 .and_then(Value::as_u64)

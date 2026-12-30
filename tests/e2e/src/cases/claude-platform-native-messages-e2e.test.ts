@@ -668,6 +668,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "interleaved-thinking-2025-05-14",
       "output-128k-2025-02-19",
       "structured-outputs-2025-11-13",
+      "thinking-binding-controls-2026-08-01",
       "thinking-token-count-2026-05-13",
       "token-efficient-tools-2025-02-19",
       "tool-examples-2025-10-29",
@@ -678,7 +679,6 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "files-api-2025-04-14",
       "prompt-caching-2024-07-31",
       "prompt-caching-scope-2026-01-05",
-      "thinking-binding-controls-2026-08-01",
       "thinking-display-updates-2026-08-18",
       "token-counting-2024-11-01",
     ];
@@ -827,6 +827,63 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       expect(sent.upstream.path).toBe(`/model/${BEDROCK_ID}/invoke`);
       expect(sent.upstream.headers["anthropic-beta"], model).toBeUndefined();
       expect(JSON.parse(sent.upstream.body).anthropic_beta, model).toEqual(expected);
+    }
+  });
+
+  test("chat's thinking.block_binding goes to Claude with the beta it needs", async (ctx) => {
+    if (skip(ctx)) return;
+    const beta = "thinking-binding-controls-2026-08-01";
+    const thinking = {
+      type: "enabled",
+      budget_tokens: 1024,
+      block_binding: { prefix_mismatch_behavior: "drop_block" },
+    };
+    const chat = { max_tokens: 2000, thinking, messages: [{ role: "user", content: "What is 17*23?" }] };
+
+    const invoke = await send("/v1/chat/completions", { ...chat, model: BEDROCK });
+    expect(invoke.upstream.path).toBe(`/model/${BEDROCK_ID}/invoke`);
+    expect(JSON.parse(invoke.upstream.body)).toMatchObject({ thinking, anthropic_beta: [beta] });
+
+    const converse = await send("/v1/chat/completions", { ...chat, model: BEDROCK, requestMetadata: { team: "a" } });
+    expect(converse.upstream.path).toBe(`/model/${BEDROCK_ID}/converse`);
+    expect(JSON.parse(converse.upstream.body).additionalModelRequestFields).toMatchObject({
+      thinking,
+      anthropic_beta: [beta],
+    });
+
+    for (const stream of [false, true]) {
+      const vertex = await send("/v1/chat/completions", { ...chat, model: VERTEX_OPERATOR_BETAS, stream });
+      expect(vertex.upstream.headers["anthropic-beta"]).toBe(`context-1m-2025-08-07,${beta}`);
+      expect(JSON.parse(vertex.upstream.body).thinking).toEqual(thinking);
+    }
+  });
+
+  // Bedrock's CountTokens refuses the setting and its beta, which the other
+  // counts take.
+  test("a count of thinking.block_binding carries what each platform's count takes", async (ctx) => {
+    if (skip(ctx)) return;
+    const beta = "thinking-binding-controls-2026-08-01";
+    const block_binding = { prefix_mismatch_behavior: "drop_block" };
+    const thinking = { type: "enabled", budget_tokens: 1024 };
+    const body = { thinking: { ...thinking, block_binding }, messages: [{ role: "user", content: "hello" }] };
+    for (const [path, extra] of [
+      ["/v1/messages/count_tokens", {}],
+      ["/v1/responses/input_tokens", { input: "hello", anthropic_beta: [beta] }],
+    ] as const) {
+      const bedrock = await send(path, { model: BEDROCK, ...body, ...extra }, beta);
+      expect(bedrock.status, bedrock.text).toBe(200);
+      const invoke = JSON.parse(
+        Buffer.from(JSON.parse(bedrock.upstream.body).input.invokeModel.body, "base64").toString("utf8"),
+      );
+      expect(invoke.thinking, path).toEqual(thinking);
+      expect(invoke, path).not.toHaveProperty("anthropic_beta");
+    }
+
+    for (const model of [VERTEX, BEDROCK_MANTLE_ONLY]) {
+      const counted = await send("/v1/messages/count_tokens", { model, ...body }, beta).catch(() => undefined);
+      const sent = counted?.upstream ?? upstream!.received.at(-1)!;
+      expect(sent.headers["anthropic-beta"], model).toBe(beta);
+      expect(JSON.parse(sent.body).thinking.block_binding, model).toEqual(block_binding);
     }
   });
 

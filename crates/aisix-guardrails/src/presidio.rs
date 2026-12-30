@@ -461,7 +461,13 @@ impl PresidioGuardrail {
                     for item in &resp.items {
                         *counts[*i].entry(item.entity_type.clone()).or_insert(0) += 1;
                     }
-                    masked[*i] = resp.text;
+                    // `redact` can leave nothing of a text, and an upstream
+                    // refuses a message with nothing in it.
+                    masked[*i] = if crate::chunk::is_blank(&resp.text) {
+                        "[REDACTED]".to_owned()
+                    } else {
+                        resp.text
+                    };
                 }
                 Some(Some(Err(failure))) => {
                     let failed = self.handle_failure(failure, fail_open);
@@ -944,6 +950,42 @@ mod tests {
         assert_eq!(masked[0], "no pii here");
         assert_eq!(masked[1], "mail <EMAIL_ADDRESS>");
         assert_eq!(out.counts.get("EMAIL_ADDRESS"), Some(&1));
+    }
+
+    /// A text the anonymizer leaves empty still says something was there.
+    #[tokio::test]
+    async fn a_text_masked_away_whole_is_not_left_empty() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/analyze"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "entity_type": "EMAIL_ADDRESS", "start": 0, "end": 5, "score": 0.85 }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/anonymize"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": "",
+                "items": [{ "operator": "redact", "entity_type": "EMAIL_ADDRESS" }]
+            })))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), &server.uri(), false);
+        let texts = ["a@b.c".to_owned()];
+        let marks = [SegmentMark {
+            role: crate::SegmentRole::Rewritable,
+            in_latest_turn: true,
+            signed: false,
+            message: crate::MessageRef::default(),
+        }];
+        for out in [
+            g.moderate_input_segments(&texts).await,
+            g.moderate_joined_segments(&texts, &marks, true, None).await,
+        ] {
+            assert_eq!(out.masked.unwrap(), ["[REDACTED]"]);
+            assert_eq!(out.counts.get("EMAIL_ADDRESS"), Some(&1));
+        }
     }
 
     #[tokio::test]
