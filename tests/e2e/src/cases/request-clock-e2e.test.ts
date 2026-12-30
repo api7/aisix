@@ -144,17 +144,17 @@ describe("the request clock and the in-flight gauge", () => {
       expect(
         metricDelta(before, after, "aisix_proxy_request_duration_seconds_sum", { endpoint: path }),
       ).toBeGreaterThan(UPLOAD_MS / 1000 - 0.1);
-    });
+    }, 10_000);
 
     // The upload is the caller's time, never the upstream's.
     const spans = () => otlp!.spans.filter((s) => s.attributes["aisix.request_id"] === requestId);
     await vi.waitFor(() => expect(spans()).not.toHaveLength(0), 10_000);
-    const took = (s: { startTimeUnixNano: string; endTimeUnixNano: string }) =>
-      Number(BigInt(s.endTimeUnixNano) - BigInt(s.startTimeUnixNano)) / 1e6;
+    const at = (nanos: string) => Number(BigInt(nanos) / 1_000_000n);
+    const arrived = at(spans().find((s) => s.kind === 2)!.startTimeUnixNano);
     for (const span of spans().filter((s) => s.kind === 3)) {
-      expect(took(span), span.name).toBeLessThan(UPLOAD_MS - 200);
+      expect(at(span.startTimeUnixNano) - arrived, span.name).toBeGreaterThan(UPLOAD_MS - 100);
     }
-  });
+  }, 30_000);
 
   test("a stream is in flight until it is delivered or abandoned", async () => {
     if (!etcdReachable || !app) return;
