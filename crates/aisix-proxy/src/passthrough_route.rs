@@ -709,7 +709,8 @@ async fn dispatch(
                     &auth,
                 )
             })?;
-            if entry.value.api_key.is_empty() {
+            // One that is missing for now is refused once the body is noted.
+            if entry.value.api_key.is_empty() && entry.value.unresolved_secret.is_none() {
                 return Err(RouteError::of(
                     ProxyError::InvalidRequest(format!(
                         "passthrough route {:?} provider_key has empty api_key",
@@ -974,6 +975,10 @@ async fn dispatch(
     let requested_model = body_model_name(&readable_body);
     facts.metering = metering;
     facts.requested_model.clone_from(&requested_model);
+    if let Some(pk) = &pk_entry {
+        crate::dispatch::require_resolved(&pk.value)
+            .map_err(|e| RouteError::of(ProxyError::Bridge(e), &auth))?;
+    }
 
     // INPUT guardrails on the (envelope-extracted) request text.
     if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {

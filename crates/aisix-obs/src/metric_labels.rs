@@ -65,7 +65,8 @@ pub static METRIC_VARIABLES: &[MetricVariable] = &[
     variable!("policy_name", "The name of that same rate-limit policy, or the same missing-policy value as policy_id."),
     variable!("reason", "The bounded reason code defined by the emitting authentication, guardrail, configuration, or exporter metric."),
     variable!("method", "The authentication method used for the credential decision."),
-    variable!("result", "The authentication, guardrail execution, or heap-profile dump result, as defined by the metric."),
+    variable!("result", "The authentication, guardrail execution, heap-profile dump, or secret read result, as defined by the metric."),
+    variable!("store", "The name of the secret store that was read, or unknown when a reference names none."),
     variable!("guardrail", "The configured guardrail name."),
     variable!("kind", "The guardrail kind on guardrail metrics, or the resource kind on configuration metrics."),
     variable!("phase", "The guardrail execution phase."),
@@ -526,6 +527,16 @@ pub static METRIC_DEFINITIONS: &[MetricDefinition] = &[
         M_HEAP_PROFILE_DUMPS_TOTAL,
         &["trigger", "result"],
         required = &["trigger", "result"]
+    ),
+    metric!(
+        M_SECRET_FETCHES_TOTAL,
+        &["store", "result"],
+        required = &["store", "result"]
+    ),
+    metric!(
+        M_SECRET_REFERENCES_FAILING,
+        &["store"],
+        required = &["store"]
     ),
 ];
 

@@ -239,6 +239,11 @@ pub struct McpServer {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 
+    /// Set while a credential of this row is a secret reference with no
+    /// value. Never part of the document.
+    #[serde(skip)]
+    pub unresolved_secret: Option<crate::models::UnresolvedSecret>,
+
     /// Filled in by the snapshot loader from the etcd key path.
     #[serde(skip)]
     pub(crate) runtime_id: String,
@@ -949,6 +954,7 @@ mod tests {
             forward_client_headers: Vec::new(),
             timeout_ms: None,
             enabled: true,
+            unresolved_secret: None,
             runtime_id: String::new(),
         };
         let s = serde_json::to_string(&original).unwrap();

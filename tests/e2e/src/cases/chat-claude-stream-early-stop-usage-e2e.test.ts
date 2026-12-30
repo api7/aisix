@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer, type ServerResponse, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  awaitWindowHeadroom,
   EtcdClient,
   ProxyClient,
   SeedClient,
@@ -475,6 +476,7 @@ describe("a Claude stream that stops before message_delta accounts the reported 
 
   test("the counts of a failed attempt use up its target's token limit", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
+    await awaitWindowHeadroom();
     const before = refusedRequests;
     const [path, body] = INGRESS.chat(TPM_GROUP);
     for (let i = 0; i < 2; i++) {
@@ -487,6 +489,7 @@ describe("a Claude stream that stops before message_delta accounts the reported 
   test("the counts of a failed attempt use up the caller's token limit", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const [path, body] = INGRESS.responses(groupOf("early-stop-fail-error"));
+    await awaitWindowHeadroom();
     const statuses: number[] = [];
     for (let i = 0; i < 2; i++) {
       const res = await fetch(`${app.proxyUrl}${path}`, {

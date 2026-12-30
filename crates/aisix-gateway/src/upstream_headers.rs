@@ -237,7 +237,12 @@ pub fn resolve_default_headers(ctx: &UpstreamHeaderContext<'_>) -> Vec<(HeaderNa
         }
         // An unresolvable template drops just this header — see
         // `aisix_core::header_template`.
-        let Some(rendered) = aisix_core::render_header_template(value, &ctx.vars) else {
+        let rendered = if r.literal_headers.contains(name) {
+            Some(value.clone())
+        } else {
+            aisix_core::render_header_template(value, &ctx.vars)
+        };
+        let Some(rendered) = rendered else {
             continue;
         };
         let Ok(parsed_value) = HeaderValue::from_str(&rendered) else {
@@ -678,6 +683,16 @@ mod tests {
         apply_request_headers(&mut headers, &ctx, "authorization");
         assert_eq!(headers["x-corp-trace"], "static");
         assert_eq!(headers["x-tenant-id"], "team-7");
+    }
+
+    #[test]
+    fn a_header_value_from_a_secret_store_is_not_a_template() {
+        let mut r = overrides(&[("x-auth", "p${request.id}w${")], &[]);
+        r.literal_headers.insert("x-auth".into());
+        let mut headers = HeaderMap::new();
+        let ctx = UpstreamHeaderContext::from_overrides(Some(&r));
+        apply_request_headers(&mut headers, &ctx, "authorization");
+        assert_eq!(headers["x-auth"], "p${request.id}w${");
     }
 
     /// The gateway writes the body, so a static value would name a type or a

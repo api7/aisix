@@ -813,7 +813,21 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // slot closes that gap: applies before the registry exists (the boot
     // load) report into nothing, every later one lands.
     let metrics_slot: Arc<std::sync::OnceLock<Arc<Metrics>>> = Arc::new(std::sync::OnceLock::new());
-    let (snapshot_handle, supervisor, watch_task, admin_client, config_status) =
+    // Consumers read the resolver's snapshot, which has the values of
+    // secrets in place of the references. The source's own is kept for the
+    // resource reads, which show references.
+    let resolve_secrets = |source: &aisix_core::SnapshotHandle<aisix_core::AisixSnapshot>,
+                           config_status: ConfigStatus| {
+        Arc::new(aisix_secrets::SecretResolver::new(
+            source.clone(),
+            cfg.secrets.file_dir().map(Path::new),
+            Box::new(SecretEvents {
+                metrics: Arc::clone(&metrics_slot),
+                config_status,
+            }),
+        ))
+    };
+    let (source_handle, secrets, supervisor, watch_task, admin_client, config_status) =
         if let Some(path) = &file_source_path {
             // FILE MODE: the file is a channel into the same supervisor
             // etcd feeds — the same loader, last-known-good retention and
@@ -848,6 +862,10 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                     }
                 })),
             );
+            let handle = supervisor.handle();
+            let secrets = resolve_secrets(&handle, supervisor.config_status());
+            let resolver = Arc::clone(&secrets);
+            supervisor.on_publish(move || resolver.source_changed());
             let stats = supervisor
                 .load_once()
                 .await
@@ -858,9 +876,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 rejected = stats.rejections.len(),
                 "resources file loaded",
             );
-            let handle = supervisor.handle();
             let watch_task = tokio::spawn(supervisor.run(cancel_rx.clone()));
-            (handle, None, watch_task, None, config_status)
+            (handle, secrets, None, watch_task, None, config_status)
         } else {
             // ETCD MODE (unchanged behavior).
             //
@@ -962,21 +979,26 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                     }
                 })),
             );
+            let handle = supervisor.handle();
+            let secrets = resolve_secrets(&handle, supervisor.config_status());
+            let resolver = Arc::clone(&secrets);
+            supervisor.on_publish(move || resolver.source_changed());
             // Seed the snapshot from disk before the etcd cycle starts so the
             // proxy is ready to serve from cached config the moment the watch
             // task takes its first iteration.
             supervisor.restore_from_cache();
             let config_status = supervisor.config_status();
-            let handle = supervisor.handle();
             let watch_task = tokio::spawn(supervisor.clone().run(cancel_rx.clone()));
             (
                 handle,
+                secrets,
                 Some(supervisor),
                 watch_task,
                 admin_client,
                 config_status,
             )
         };
+    let snapshot_handle = secrets.handle();
     // Spawn heartbeat worker if we have a config for it. The
     // JoinHandle is awaited after graceful shutdown below so the
     // final in-flight beat drains cleanly.
@@ -1008,6 +1030,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?,
     );
     let _ = metrics_slot.set(metrics.clone());
+    // Not before there is a registry to count the first reads in.
+    secrets.observe_failing();
+    tokio::spawn(Arc::clone(&secrets).run());
     // Spawned here rather than beside the heartbeat worker above because it
     // needs `Metrics`: a usage batch it gives up on is counted against
     // `aisix_usage_event_drops_total`, the same counter the queue's own
@@ -1364,6 +1389,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     //     cp-api can diff the hash a node reports against the hash it
     //     expects that node to be serving (#774)
     //   - supported_guardrail_kinds + exporter_health (#519 B.6 / D.2)
+    //   - secret_stores: what is read from each store and what fails
     let heartbeat_task = heartbeat_cfg.map(|mut h| {
         // Heartbeat only exists in managed mode, which config
         // validation pins to the etcd source — the supervisor is
@@ -1387,6 +1413,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         h = h.with_partial_compat_fetcher(Arc::new(move || {
             supervisor_for_partial.recent_partial_compat()
         }));
+        let secrets_for_heartbeat = Arc::clone(&secrets);
+        h = h.with_secret_status_fetcher(Arc::new(move || secrets_for_heartbeat.status()));
         let fan_out = proxy_state.otlp_fan_out.clone();
         h = h.with_exporter_health_fetcher(Arc::new(move || fan_out.exporter_stats()));
         heartbeat::spawn(h, cancel_rx.clone())
@@ -1506,7 +1534,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             request_timeout,
         ))),
         (None, Some(_)) if !cfg.managed.is_managed() => {
-            Some(Arc::new(FileManagedStore::new(snapshot_handle.clone())))
+            Some(Arc::new(FileManagedStore::new(source_handle)))
         }
         _ => None,
     };
@@ -1587,6 +1615,10 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 config_status.clone(),
                 prom,
                 status_models_state,
+                {
+                    let secrets = Arc::clone(&secrets);
+                    Arc::new(move || secrets.has_started())
+                },
             );
             Some(tokio::spawn(serve_http(
                 metrics_listener,
@@ -1717,6 +1749,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let gate_status = config_status.clone();
     let mut gate_cancel = cancel_rx.clone();
     let mut gate_retire = retire_rx.clone();
+    let secrets_wait = Duration::from_secs(cfg.secrets.startup_wait_seconds);
     // Left lazy so the shutdown coordinator below is spawned before the wait
     // for the first configuration begins.
     let proxy_serve = async move {
@@ -1729,6 +1762,12 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         .await
         {
             return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = gate_retire.wait_for(|draining| *draining) => return Ok(()),
+            _ = gate_cancel.wait_for(|cancelled| *cancelled) => return Ok(()),
+            () = secrets.started(secrets_wait) => {}
         }
         serve_listeners(
             proxy_binds,
@@ -2736,6 +2775,30 @@ async fn read_proxy_header(
 /// How often the boot path repeats the "still waiting for a configuration"
 /// line while the proxy listener is held closed.
 const FIRST_CONFIG_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Reports reads of secrets, to the metrics once the registry exists.
+struct SecretEvents {
+    metrics: Arc<std::sync::OnceLock<Arc<Metrics>>>,
+    config_status: ConfigStatus,
+}
+
+impl aisix_secrets::SecretObserver for SecretEvents {
+    fn fetched(&self, store: &str, result: &'static str) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.record_secret_fetch(store, result);
+        }
+    }
+
+    fn failing(&self, store: &str, count: usize) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.set_secret_references_failing(store, count);
+        }
+    }
+
+    fn applied(&self) {
+        self.config_status.commit_build_rejections();
+    }
+}
 
 /// Hold the boot path until the gateway has applied a configuration, so the
 /// proxy listener never binds on an instance that has nothing to serve. A

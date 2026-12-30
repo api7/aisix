@@ -776,9 +776,40 @@ pub fn build_provider_key_client_with_tls(
 
 fn build_provider_key_client_with_settings(
     conn: &UpstreamConnection,
-    mut builder: reqwest::ClientBuilder,
+    builder: reqwest::ClientBuilder,
     settings: &TlsSettings,
 ) -> Result<reqwest::Client, String> {
+    provider_key_client_builder(conn, builder, settings)?
+        .build()
+        .map_err(|e| error_with_causes(&e))
+}
+
+/// A `reqwest::ClientBuilder` with the deployment's connection settings and
+/// `upstream.tls`, that also trusts the certificate authorities in `ca_cert`.
+/// For a service with a private CA of its own that is not a Provider Key.
+pub fn client_builder_with_ca(ca_cert: Option<&str>) -> Result<reqwest::ClientBuilder, String> {
+    let Some(ca_cert) = ca_cert else {
+        return Ok(crate::upstream_http::client_builder());
+    };
+    let conn = UpstreamConnection {
+        tls: Some(aisix_core::models::provider_key::ProviderKeyTls {
+            ca_cert: Some(ca_cert.to_owned()),
+            ..Default::default()
+        }),
+        resolve: Vec::new(),
+    };
+    provider_key_client_builder(
+        &conn,
+        crate::upstream_http::base_client_builder(),
+        &crate::upstream_http::config().tls,
+    )
+}
+
+fn provider_key_client_builder(
+    conn: &UpstreamConnection,
+    mut builder: reqwest::ClientBuilder,
+    settings: &TlsSettings,
+) -> Result<reqwest::ClientBuilder, String> {
     let pk_tls = conn.tls.as_ref();
     let pk_ca_pem = pk_tls
         .and_then(|t| t.ca_cert.as_deref())
@@ -865,7 +896,7 @@ fn build_provider_key_client_with_settings(
             .collect();
         builder = builder.resolve_to_addrs(host, &socket_addrs);
     }
-    builder.build().map_err(|e| error_with_causes(&e))
+    Ok(builder)
 }
 
 /// A `reqwest::ClientBuilder` for a peer known only by the SHA-1

@@ -186,6 +186,9 @@ pub enum A2aAuth {
     Bearer(String),
     /// Send `x-api-key: <key>` on every upstream request.
     ApiKey(String),
+    /// The credential could not be read from its secret store, for this
+    /// reason.
+    Unresolved(String),
 }
 
 // Hand-written so the gateway-held credential never lands in logs via `{:?}`.
@@ -197,6 +200,7 @@ impl std::fmt::Debug for A2aAuth {
             A2aAuth::None => f.write_str("None"),
             A2aAuth::Bearer(_) => f.write_str("Bearer(***redacted***)"),
             A2aAuth::ApiKey(_) => f.write_str("ApiKey(***redacted***)"),
+            A2aAuth::Unresolved(reason) => f.debug_tuple("Unresolved").field(reason).finish(),
         }
     }
 }
@@ -298,6 +302,11 @@ pub fn upstream_from_a2a_agent(agent: &A2aAgent) -> A2aUpstream {
     let secret = agent.secret.clone().unwrap_or_default();
     let auth = match agent.auth_type {
         A2aAuthType::None => A2aAuth::None,
+        _ if agent.unresolved_secret.is_some() => A2aAuth::Unresolved(
+            (agent.unresolved_secret.iter())
+                .map(|unresolved| format!("A2A agent {unresolved}"))
+                .collect(),
+        ),
         A2aAuthType::Bearer => A2aAuth::Bearer(secret),
         A2aAuthType::ApiKey => A2aAuth::ApiKey(secret),
     };
@@ -435,7 +444,7 @@ impl HttpBridge {
     /// must receive exactly one of them, whichever slot either is in.
     /// `reqwest`'s `header` APPENDS, so the gateway's is not added rather than
     /// replaced.
-    fn prepare(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    fn prepare(&self, req: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder, A2aError> {
         use aisix_gateway::response_tap::{
             note_sse_credential, note_sse_credential_headers, SseCredential,
         };
@@ -454,12 +463,15 @@ impl HttpBridge {
                 note_sse_credential(SseCredential::Secret(key));
                 req.header(API_KEY_HEADER, key)
             }
-            A2aAuth::Bearer(_) | A2aAuth::ApiKey(_) => req,
+            A2aAuth::Unresolved(reason) if !replaced => {
+                return Err(A2aError::UnresolvedSecret(reason.clone()));
+            }
+            A2aAuth::Bearer(_) | A2aAuth::ApiKey(_) | A2aAuth::Unresolved(_) => req,
         };
         note_sse_credential_headers(forwarded.iter().map(|(name, value)| (name, value)));
-        forwarded.iter().fold(req, |req, (name, value)| {
+        Ok(forwarded.iter().fold(req, |req, (name, value)| {
             req.header(name.clone(), value.clone())
-        })
+        }))
     }
 
     /// Candidate agent-card URIs, most specific first: each well-known path
@@ -518,6 +530,7 @@ impl HttpBridge {
     ) -> Result<AgentCard, (CardMiss, A2aError)> {
         let resp = self
             .prepare(self.client.get(url).timeout(budget))
+            .map_err(|e| (CardMiss::Refused, e))?
             .send()
             .await
             .map_err(|e| (CardMiss::Refused, connect_error(e)))?;
@@ -617,7 +630,7 @@ impl A2aBridge for HttpBridge {
                     .timeout(self.upstream.timeout)
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(request),
-            )
+            )?
             .send()
             .await
             .map_err(connect_error)?;
@@ -661,7 +674,7 @@ impl A2aBridge for HttpBridge {
                     .header(reqwest::header::ACCEPT, SSE_CONTENT_TYPE)
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(request),
-            )
+            )?
             .send(),
         )
         .await

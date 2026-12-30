@@ -1,4 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
@@ -1969,4 +1972,63 @@ describe("relay mode, with no provider offering a login", () => {
       `Bearer resource_metadata="${app.proxyUrl}/.well-known/oauth-protected-resource/mcp/main"`,
     );
   });
+});
+
+describe("a login client secret read from a secret store", () => {
+  test("refuses the sign-in while the value is missing and uses it once it is there", async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    const cp = await startMockControlPlane();
+    const provider = await startMockOidcProvider({ clientSecret: "login-secret" });
+    const upstream = await new OAuthMcpUpstream().start();
+    const secrets = await mkdtemp(join(tmpdir(), "aisix-e2e-login-"));
+    let app: SpawnedApp | undefined;
+    try {
+      app = await spawnApp({
+        extra: { managed: cp.managed, secrets: { file_dir: secrets } },
+        awaitProxyListener: false,
+      });
+      const seed = new SeedClient(etcd, `${app.etcdPrefix}/${cp.envId}`);
+      const referring = { ...provider, clientSecret: "$secret://file/login" };
+      await seedEnvironment(seed, app.proxyUrl, referring, upstream, upstream);
+      const main = `${app.proxyUrl}/mcp/main`;
+      const authorize = async () => {
+        const res = await fetch(authorizeUrl(main), { redirect: "manual" });
+        return { status: res.status, text: await res.text(), location: res.headers.get("location") ?? "" };
+      };
+      // The server's row follows the login provider's.
+      const metadata = `${app.proxyUrl}/.well-known/oauth-protected-resource/mcp/main`;
+      await waitConfigPropagation(async () => (await fetch(metadata)).status === 200);
+      expect((await authorize()).text).toContain("mcp_oauth_misconfigured");
+
+      await writeFile(join(secrets, "login"), "login-secret\n");
+      await waitConfigPropagation(async () => (await authorize()).location.startsWith(provider.url));
+      provider.claims = claimsOf("alice");
+      await signInByHand(main);
+      expect(provider.tokenRequests.map((r) => r.client_secret)).toEqual(["login-secret"]);
+
+      // An MCP server missing its own secret still says how to sign in, so
+      // that clients keep what they have.
+      await seed.update("mcp_servers", randomUUID(), {
+        name: "unread",
+        type: "mcp",
+        url: upstream.mcpUrl,
+        auth_type: "oauth2_authorization_code",
+        client_id: "c",
+        secret: "$secret://file/absent",
+        authorization_url: `${upstream.url}/authorize`,
+        token_url: `${upstream.url}/token`,
+      });
+      const base = app.proxyUrl;
+      await waitConfigPropagation(
+        async () => (await fetch(`${base}/.well-known/oauth-protected-resource/mcp/unread`)).status === 200,
+      );
+    } finally {
+      await app?.exit();
+      await upstream.close();
+      await provider.close();
+      await cp.close();
+      await rm(secrets, { recursive: true });
+    }
+  }, 60_000);
 });

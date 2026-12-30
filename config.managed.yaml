@@ -376,3 +376,17 @@ downstream:
 # chain. See the aisix Helm chart's "Termination and draining" section.
 shutdown:
   min_drain_secs: 30
+
+# Where `$secret://` references in resources are read from besides the
+# `secret_stores` resources. A credential field may hold
+# `$secret://file/<path>` instead of the credential: the gateway reads that
+# file below `file_dir` (a mounted Kubernetes Secret, for example), and reads
+# it again when it changes. A file outside the directory is never read, and
+# without `file_dir` such a reference cannot be read.
+#
+# A starting gateway stays unready while a referenced secret has not been read
+# because its store does not answer or limits the requests, for at most
+# `startup_wait_seconds`; 0 does not wait.
+secrets:
+  # file_dir: /etc/aisix/secrets
+  startup_wait_seconds: 60

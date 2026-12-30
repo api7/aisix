@@ -61,12 +61,13 @@ use aisix_gateway::token_cache::MINT_TIMEOUT;
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use serde::Deserialize;
 
-use crate::aad_token_mint::{azure_openai_scope, AadCredentials, TokenMinter, TokenResponse};
+use crate::aad_token_mint::{AadCredentials, TokenMinter, TokenResponse};
 
 /// Reads one environment variable; empty values read as unset.
-pub(crate) type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-pub(crate) fn process_env() -> EnvReader {
+/// The gateway's own environment.
+pub fn process_env() -> EnvReader {
     Arc::new(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
 }
 
@@ -247,146 +248,151 @@ fn number_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Er
     }
 }
 
+impl Source {
+    fn cache_key(&self) -> String {
+        match self {
+            Self::ClientSecret(creds) => creds.cache_key(),
+            Self::WorkloadIdentity {
+                tenant_id,
+                client_id,
+                token_file,
+                authority,
+            } => credential_fingerprint(&[
+                "workload_identity",
+                tenant_id,
+                client_id,
+                token_file,
+                authority,
+            ]),
+            Self::ManagedIdentity {
+                client_id,
+                endpoint,
+            } => credential_fingerprint(&[
+                "managed_identity",
+                client_id.as_deref().unwrap_or(""),
+                endpoint,
+            ]),
+            Self::AppServiceIdentity {
+                client_id,
+                endpoint,
+                secret,
+            } => credential_fingerprint(&[
+                "app_service_identity",
+                client_id.as_deref().unwrap_or(""),
+                endpoint,
+                secret,
+            ]),
+            Self::ServiceFabricIdentity {
+                client_id: _,
+                endpoint,
+                secret,
+                thumbprint,
+            } => credential_fingerprint(&["service_fabric_identity", endpoint, secret, thumbprint]),
+            Self::ArcIdentity {
+                client_id,
+                endpoint,
+            } => credential_fingerprint(&[
+                "arc_identity",
+                client_id.as_deref().unwrap_or(""),
+                endpoint,
+            ]),
+            Self::IncompleteIdentityEndpoint => String::new(),
+        }
+    }
+
+    /// Why no token can be asked for with what the environment holds.
+    fn check(&self) -> Result<(), BridgeError> {
+        match self {
+            Self::ServiceFabricIdentity {
+                client_id: Some(_), ..
+            } => Err(BridgeError::InvalidUpstreamCredentials(
+                "azure default_chain: Service Fabric managed identity takes no client_id \
+                 (from the provider key or AZURE_CLIENT_ID): the cluster's configuration \
+                 chooses the identity"
+                    .into(),
+            )),
+            Self::IncompleteIdentityEndpoint => Err(BridgeError::InvalidUpstreamCredentials(
+                "azure default_chain: no managed identity is available: IDENTITY_ENDPOINT is set \
+                 without IDENTITY_HEADER (App Service, Service Fabric) or IMDS_ENDPOINT (Azure Arc)"
+                    .into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 impl TokenMinter {
-    /// An Entra token for Azure OpenAI from the gateway's environment.
+    /// An Entra token from the gateway's environment.
     pub(crate) async fn get_default_chain_token(
         &self,
         client_id: Option<&str>,
     ) -> Result<String, BridgeError> {
-        match select_source(&self.env, client_id) {
-            Source::ClientSecret(creds) => self.get_token(&creds).await,
+        let source = Arc::new(select_source(&self.env, client_id));
+        source.check()?;
+        self.cache
+            .get(source.cache_key(), MINT_TIMEOUT, || {
+                let (minter, source) = (self.clone(), Arc::clone(&source));
+                async move { minter.mint_from(&source).await }
+            })
+            .await
+    }
+
+    /// [`Self::get_default_chain_token`] past the cache, with the seconds
+    /// the token lasts.
+    pub(crate) async fn mint_default_chain(&self) -> Result<(String, u64), BridgeError> {
+        let source = select_source(&self.env, None);
+        source.check()?;
+        self.mint_from(&source).await
+    }
+
+    async fn mint_from(&self, source: &Source) -> Result<(String, u64), BridgeError> {
+        match source {
+            Source::ClientSecret(creds) => self.mint(creds).await,
             Source::WorkloadIdentity {
                 tenant_id,
                 client_id,
                 token_file,
                 authority,
             } => {
-                let key = credential_fingerprint(&[
-                    "workload_identity",
-                    &tenant_id,
-                    &client_id,
-                    &token_file,
-                    &authority,
-                ]);
-                let mint = || {
-                    let minter = self.clone();
-                    let (tenant_id, client_id) = (tenant_id.clone(), client_id.clone());
-                    let (token_file, authority) = (token_file.clone(), authority.clone());
-                    async move {
-                        minter
-                            .mint_workload_identity(&tenant_id, &client_id, &token_file, &authority)
-                            .await
-                    }
-                };
-                self.cache.get(key, MINT_TIMEOUT, mint).await
+                self.mint_workload_identity(tenant_id, client_id, token_file, authority)
+                    .await
             }
             Source::ManagedIdentity {
                 client_id,
                 endpoint,
             } => {
-                let key = credential_fingerprint(&[
-                    "managed_identity",
-                    client_id.as_deref().unwrap_or(""),
-                    &endpoint,
-                ]);
-                let mint = || {
-                    let minter = self.clone();
-                    let (client_id, endpoint) = (client_id.clone(), endpoint.clone());
-                    async move {
-                        minter
-                            .mint_managed_identity(client_id.as_deref(), &endpoint)
-                            .await
-                    }
-                };
-                self.cache.get(key, MINT_TIMEOUT, mint).await
+                self.mint_managed_identity(client_id.as_deref(), endpoint)
+                    .await
             }
             Source::AppServiceIdentity {
                 client_id,
                 endpoint,
                 secret,
             } => {
-                let key = credential_fingerprint(&[
-                    "app_service_identity",
-                    client_id.as_deref().unwrap_or(""),
-                    &endpoint,
-                    &secret,
-                ]);
-                let mint = || {
-                    let minter = self.clone();
-                    let (client_id, endpoint) = (client_id.clone(), endpoint.clone());
-                    let secret = secret.clone();
-                    async move {
-                        minter
-                            .mint_app_service_identity(client_id.as_deref(), &endpoint, &secret)
-                            .await
-                    }
-                };
-                self.cache.get(key, MINT_TIMEOUT, mint).await
+                self.mint_app_service_identity(client_id.as_deref(), endpoint, secret)
+                    .await
             }
             Source::ServiceFabricIdentity {
-                client_id,
+                client_id: _,
                 endpoint,
                 secret,
                 thumbprint,
             } => {
-                if client_id.is_some() {
-                    return Err(BridgeError::InvalidUpstreamCredentials(
-                        "azure default_chain: Service Fabric managed identity takes no client_id \
-                         (from the provider key or AZURE_CLIENT_ID): the cluster's configuration \
-                         chooses the identity"
-                            .into(),
-                    ));
-                }
-                let key = credential_fingerprint(&[
-                    "service_fabric_identity",
-                    &endpoint,
-                    &secret,
-                    &thumbprint,
-                ]);
-                let mint = || {
-                    let minter = self.clone();
-                    let (endpoint, secret) = (endpoint.clone(), secret.clone());
-                    let thumbprint = thumbprint.clone();
-                    async move {
-                        minter
-                            .mint_service_fabric_identity(&endpoint, &secret, &thumbprint)
-                            .await
-                    }
-                };
-                self.cache.get(key, MINT_TIMEOUT, mint).await
+                self.mint_service_fabric_identity(endpoint, secret, thumbprint)
+                    .await
             }
-            Source::IncompleteIdentityEndpoint => Err(BridgeError::InvalidUpstreamCredentials(
-                "azure default_chain: no managed identity is available: IDENTITY_ENDPOINT is set \
-                 without IDENTITY_HEADER (App Service, Service Fabric) or IMDS_ENDPOINT (Azure Arc)"
-                    .into(),
-            )),
             Source::ArcIdentity {
                 client_id,
                 endpoint,
-            } => {
-                let key = credential_fingerprint(&[
-                    "arc_identity",
-                    client_id.as_deref().unwrap_or(""),
-                    &endpoint,
-                ]);
-                let mint = || {
-                    let minter = self.clone();
-                    let (client_id, endpoint) = (client_id.clone(), endpoint.clone());
-                    async move {
-                        minter
-                            .mint_arc_identity(client_id.as_deref(), &endpoint)
-                            .await
-                    }
-                };
-                self.cache.get(key, MINT_TIMEOUT, mint).await
-            }
+            } => self.mint_arc_identity(client_id.as_deref(), endpoint).await,
+            Source::IncompleteIdentityEndpoint => unreachable!("refused by `check`"),
         }
     }
 
     /// The managed-identity token resource: the scope of the cloud
     /// `AZURE_AUTHORITY_HOST` names, without `/.default`.
     fn managed_identity_resource(&self) -> &'static str {
-        azure_openai_scope((self.env)("AZURE_AUTHORITY_HOST").as_deref())
+        self.scope((self.env)("AZURE_AUTHORITY_HOST").as_deref())
             .trim_end_matches("/.default")
     }
 
@@ -603,7 +609,7 @@ impl TokenMinter {
                     "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 ),
                 ("client_assertion", assertion.trim()),
-                ("scope", azure_openai_scope(Some(authority))),
+                ("scope", self.scope(Some(authority))),
             ]),
         )
         .await?;

@@ -63,6 +63,13 @@ impl HmacSecret {
     pub fn len_bytes(&self) -> usize {
         self.0.len()
     }
+
+    /// Whether this is a reference to a secret instead of a secret. A key
+    /// that verifies tokens or ids must not be one: anyone who knows the
+    /// reference could then sign them.
+    pub fn is_secret_reference(&self) -> bool {
+        super::secret_ref::SecretRef::is_reference(&self.0)
+    }
 }
 
 impl From<String> for HmacSecret {
@@ -316,6 +323,11 @@ pub struct OidcProvider {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 
+    /// Set while a credential of this row is a secret reference with no
+    /// value. Never part of the document.
+    #[serde(skip)]
+    pub unresolved_secret: Option<crate::models::UnresolvedSecret>,
+
     /// etcd-key uuid. Filled by the loader and never included in the
     /// JSON payload.
     #[serde(skip)]
@@ -349,6 +361,13 @@ impl OidcProvider {
                     return Err(
                         "`jwks_uri` must be absent when `hmac_secret` is set — a shared-secret \
                          provider verifies tokens against the secret and fetches no signing keys"
+                            .to_string(),
+                    );
+                }
+                if secret.is_secret_reference() {
+                    return Err(
+                        "`hmac_secret` must be the secret itself: a secret reference is not \
+                         accepted here"
                             .to_string(),
                     );
                 }

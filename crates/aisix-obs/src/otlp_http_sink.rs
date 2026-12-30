@@ -52,7 +52,7 @@ use std::time::Duration;
 
 use aisix_core::models::{
     AisixSnapshot, AliyunSlsConfig, DatadogConfig, ExporterKind, ObjectStoreConfig,
-    ObservabilityExporter, OtlpHttpConfig, SlsContentMode,
+    ObservabilityExporter, OtlpHttpConfig, SlsContentMode, UnresolvedSecret,
 };
 use aisix_core::snapshot::SnapshotHandle;
 use aisix_core::ResourceEntry;
@@ -344,7 +344,9 @@ impl OtlpHttpFanOut {
                     self.inner.exporters.get_or_create_if(
                         &entry.id,
                         &exp.name,
-                        fingerprint_otlp(cfg),
+                        fingerprint_otlp(cfg)
+                            ^ (exp.unresolved_secret.as_ref())
+                                .map_or(0, |reason| fnv1a_64(reason.to_string().as_bytes())),
                         || self.admits(&entry.id),
                         || {
                             let service_name = self.inner.service_name.get().cloned();
@@ -358,7 +360,8 @@ impl OtlpHttpFanOut {
                                 .with_service_name(
                                     service_name
                                         .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string()),
-                                ),
+                                )
+                                .with_unresolved_secret(exp.unresolved_secret.as_ref()),
                             ) as Arc<dyn ObservabilitySink>
                         },
                     )
@@ -825,6 +828,8 @@ pub struct OtlpSink {
     headers: BTreeMap<String, String>,
     client: reqwest::Client,
     service_name: String,
+    /// Why the credential in `headers` could not be read, if it could not.
+    unresolved: Option<String>,
 }
 
 impl OtlpSink {
@@ -842,7 +847,14 @@ impl OtlpSink {
             headers,
             client,
             service_name: DEFAULT_SERVICE_NAME.to_string(),
+            unresolved: None,
         }
+    }
+
+    /// Fail every delivery while a header's value is missing.
+    fn with_unresolved_secret(mut self, unresolved: Option<&UnresolvedSecret>) -> Self {
+        self.unresolved = unresolved.map(ToString::to_string);
+        self
     }
 
     /// The resource `service.name` this sink's exports report.
@@ -879,6 +891,9 @@ impl ObservabilitySink for OtlpSink {
     async fn append_batch(&self, batch: &EventBatch, _marker: &IdempotencyMarker) -> SinkResult {
         if batch.is_empty() {
             return Ok(SinkAck::default());
+        }
+        if let Some(reason) = &self.unresolved {
+            return Err(SinkError::Permanent(reason.clone()));
         }
         // One export request carrying every record's spans — one POST, one
         // atomic retry unit (vs. the per-event fan-out's N spawns).

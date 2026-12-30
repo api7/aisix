@@ -697,7 +697,7 @@ where
         credential_surface,
     );
     'targets: for (i, target) in attempt_models.into_iter().enumerate() {
-        let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
+        let pk_id = crate::dispatch::referenced_provider_key(snapshot, &target.model)
             .map(|e| e.id.clone())
             .unwrap_or_default();
         // The routing target's name on the attempt record; empty for a

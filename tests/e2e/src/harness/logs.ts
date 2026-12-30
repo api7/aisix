@@ -76,3 +76,16 @@ export async function waitForLogLines(
     `timed out waiting for ${count} × ${what}; gateway output was:\n${app.output()}`,
   );
 }
+
+/**
+ * Everything the gateway wrote up to and including the access-log line of
+ * `barrier`, the response to a request sent after whatever the spec is
+ * about: the output to assert the absence of something over. The gateway has
+ * to log at `info`.
+ */
+export async function outputUpTo(app: SpawnedApp, barrier: Response): Promise<string> {
+  const id = barrier.headers.get("x-aisix-request-id");
+  if (!id) throw new Error("the barrier's response has no request id");
+  await waitForLogLine(app, (line) => line.includes(id) && line.includes("proxy request completed"), "the barrier's access-log line");
+  return app.output();
+}

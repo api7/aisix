@@ -1217,9 +1217,10 @@ fn gateway_base(uri: &axum::http::Uri, headers: &HeaderMap) -> Option<String> {
 /// a bad gateway.
 fn a2a_error_status(err: &A2aError) -> StatusCode {
     match err {
-        A2aError::Connect(_) | A2aError::UpstreamStatus(_) | A2aError::Request(_) => {
-            StatusCode::BAD_GATEWAY
-        }
+        A2aError::Connect(_)
+        | A2aError::UnresolvedSecret(_)
+        | A2aError::UpstreamStatus(_)
+        | A2aError::Request(_) => StatusCode::BAD_GATEWAY,
     }
 }
 
@@ -1248,6 +1249,7 @@ impl A2aFailure {
         Self {
             class: match err {
                 A2aError::Connect(_) => "transport",
+                A2aError::UnresolvedSecret(_) => "credential_error",
                 A2aError::UpstreamStatus(_) => "upstream_status",
                 A2aError::Request(_) => "upstream_decode",
             },

@@ -138,6 +138,7 @@ fn without_body_overrides(key: &ProviderKey) -> ProviderKey {
     if let Some(r) = key.request.as_mut() {
         *r = RequestOverrides {
             default_headers: std::mem::take(&mut r.default_headers),
+            literal_headers: std::mem::take(&mut r.literal_headers),
             forward_client_headers: std::mem::take(&mut r.forward_client_headers),
             ..Default::default()
         };
@@ -814,4 +815,28 @@ fn input_tokens(counted: &Value) -> Result<Answer, ProxyError> {
                 "token count answer carries no input_tokens".into(),
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_header_read_from_a_secret_store_stays_literal() {
+        let mut key: ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "k",
+            "api_key": "sk",
+            "request": {
+                "default_headers": {"x-auth": "p${w"},
+                "default_body_fields": {"a": 1},
+            },
+        }))
+        .unwrap();
+        let literal: std::collections::HashSet<_> = ["x-auth".to_owned()].into();
+        key.request.as_mut().unwrap().literal_headers = literal.clone();
+        let request = without_body_overrides(&key).request.unwrap();
+        assert_eq!(request.default_headers["x-auth"], "p${w");
+        assert_eq!(request.literal_headers, literal);
+        assert!(request.default_body_fields.is_empty());
+    }
 }

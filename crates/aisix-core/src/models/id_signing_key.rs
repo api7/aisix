@@ -33,9 +33,15 @@ pub struct IdSigningKey {
 }
 
 impl IdSigningKey {
-    /// Reject a secret too short to sign with. Names the rule, never the
+    /// Reject a secret too short to sign with, or one kept elsewhere. Names the rule, never the
     /// secret.
     pub fn validate_semantics(&self) -> Result<(), String> {
+        if self.secret.is_secret_reference() {
+            return Err(
+                "`secret` must be the secret itself: a secret reference is not accepted here"
+                    .to_string(),
+            );
+        }
         if self.secret.len_bytes() < HMAC_SECRET_MIN_BYTES {
             return Err(format!(
                 "`secret` must be at least {HMAC_SECRET_MIN_BYTES} bytes long (got {})",

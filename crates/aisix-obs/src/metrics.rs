@@ -607,6 +607,10 @@ pub const M_COMPONENT_BYTES: &str = "aisix_component_bytes";
 /// Heap profiles taken, by `trigger` (`auto` for a memory threshold,
 /// `manual` for `GET /debug/pprof/heap`) and `result` (`ok`, `error`).
 pub const M_HEAP_PROFILE_DUMPS_TOTAL: &str = "aisix_heap_profile_dumps_total";
+/// Reads of secrets from external stores. `result` is `ok` or an error class.
+pub const M_SECRET_FETCHES_TOTAL: &str = "aisix_secret_fetches_total";
+/// Secret references whose last read gave no value, by store.
+pub const M_SECRET_REFERENCES_FAILING: &str = "aisix_secret_references_failing";
 
 /// Default bucket edges for [`M_REQUEST_E2E_LATENCY_SECONDS`], spanning the
 /// full client-perceived range: a millisecond-scale rejection or cache hit
@@ -1199,6 +1203,26 @@ impl Metrics {
     /// [`Self::sync_memory`].
     pub fn memory_probes(&self) -> &crate::memory::MemoryProbes {
         &self.inner.memory
+    }
+
+    /// Count one read of a secret from the store `store`.
+    pub fn record_secret_fetch(&self, store: &str, result: &'static str) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            metrics::counter!(
+                M_SECRET_FETCHES_TOTAL,
+                "store" => store.to_owned(),
+                "result" => result,
+            )
+            .increment(1);
+        });
+    }
+
+    /// Report how many references to `store` currently fail.
+    pub fn set_secret_references_failing(&self, store: &str, count: usize) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            metrics::gauge!(M_SECRET_REFERENCES_FAILING, "store" => store.to_owned())
+                .set(count as f64);
+        });
     }
 
     /// Count one heap profile taken.

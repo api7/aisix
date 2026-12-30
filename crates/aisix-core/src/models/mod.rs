@@ -41,6 +41,8 @@ pub mod rate_limit;
 pub mod rate_limit_policy;
 pub mod routing;
 pub mod schema;
+pub mod secret_ref;
+pub mod secret_store;
 pub mod semantic;
 pub mod snapshot;
 pub mod tags;
@@ -120,8 +122,16 @@ pub use schema::{
     validate_oidc_provider_lenient, validate_passthrough_route, validate_passthrough_route_lenient,
     validate_pricing, validate_pricing_lenient, validate_provider_key,
     validate_provider_key_lenient, validate_rate_limit_policy, validate_rate_limit_policy_lenient,
-    validate_team, validate_team_lenient, validate_usage_accounting,
-    validate_usage_accounting_lenient, validate_user, validate_user_lenient, SchemaError,
+    validate_secret_store, validate_secret_store_lenient, validate_team, validate_team_lenient,
+    validate_usage_accounting, validate_usage_accounting_lenient, validate_user,
+    validate_user_lenient, SchemaError,
+};
+pub use secret_ref::{
+    is_header_field, CredentialFields, SecretErrorClass, SecretRef, UnresolvedSecret, FILE_STORE,
+};
+pub use secret_store::{
+    AwsStoreAuth, AwsStoreConfig, AzureStoreAuth, AzureStoreConfig, GcpStoreAuth, GcpStoreConfig,
+    SecretStore, SecretStoreType, VaultAuth, VaultStoreConfig,
 };
 pub use semantic::{
     Aggregation, ClassifierType, DistanceMetric, EmbeddingFailureMode, OnEmbeddingFailure,

@@ -37,9 +37,9 @@ use aisix_core::models::{
 };
 use aisix_core::models::{
     validate_budget_lenient, validate_budget_policy_lenient, validate_id_signing_key_lenient,
-    validate_pricing_lenient, validate_team_lenient, validate_usage_accounting_lenient,
-    validate_user_lenient, Budget, BudgetPolicy, IdSigningKey, Pricing, Team, UsageAccounting,
-    User,
+    validate_pricing_lenient, validate_secret_store_lenient, validate_team_lenient,
+    validate_usage_accounting_lenient, validate_user_lenient, Budget, BudgetPolicy, IdSigningKey,
+    Pricing, SecretStore, Team, UsageAccounting, User,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::AisixSnapshot;
@@ -638,6 +638,18 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     snapshot.id_signing_key.insert(entry);
                 }
             }
+            "secret_stores" => {
+                if let Some(entry) = validate_and_parse::<SecretStore>(
+                    &raw.key,
+                    raw.revision,
+                    parsed,
+                    &value,
+                    validate_secret_store_lenient,
+                    &mut stats,
+                ) {
+                    snapshot.secret_stores.insert(entry);
+                }
+            }
             "usage_accounting" => {
                 if let Some(entry) = validate_and_parse::<UsageAccounting>(
                     &raw.key,
@@ -813,6 +825,7 @@ fn schema_reported_resource(row_kind: &str) -> Option<&'static str> {
         "observability_exporters" => Some("observability_exporter"),
         "models" => Some("model"),
         "rate_limit_policies" => Some("rate_limit_policy"),
+        "secret_stores" => Some("secret_store"),
         _ => None,
     }
 }

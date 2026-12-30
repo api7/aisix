@@ -3041,6 +3041,7 @@ impl BillingTarget {
         let pk_entry = snapshot
             .provider_keys
             .get_by_id(m.provider_key_id.as_deref()?)?;
+        crate::dispatch::require_resolved(&pk_entry.value).ok()?;
         let adapter = supported_adapter(&pk_entry.value)?;
         let secret = crate::dispatch::require_api_key(&pk_entry.value, m)
             .ok()?

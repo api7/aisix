@@ -273,6 +273,13 @@ pub enum McpAuth {
     /// Send the access token the caller obtained by signing in to this server
     /// as `Authorization: Bearer <access_token>` (see [`crate::user_oauth`]).
     UserOAuth(UserOAuthAuth),
+    /// The gateway-held credential could not be read from its secret store.
+    Unresolved {
+        reason: String,
+        /// Whether it is what the gateway exchanges the caller's token with.
+        /// That exchange yields only to a forward of its own slot.
+        exchanges: bool,
+    },
 }
 
 /// The per-request halves of [`McpAuth::UserOAuth`].
@@ -409,6 +416,9 @@ impl std::fmt::Debug for McpAuth {
             McpAuth::None => f.write_str("None"),
             McpAuth::Bearer(_) => f.write_str("Bearer(***redacted***)"),
             McpAuth::ApiKey(_) => f.write_str("ApiKey(***redacted***)"),
+            McpAuth::Unresolved { reason, .. } => {
+                f.debug_tuple("Unresolved").field(reason).finish()
+            }
             // Delegates to the redacting `OAuthClientConfig` impl above.
             McpAuth::OAuth2(cfg) => f.debug_tuple("OAuth2").field(cfg).finish(),
             McpAuth::Delegate(value) => f
@@ -771,6 +781,16 @@ impl RmcpBridge {
                     // header map, mirroring this module's redaction posture.
                     value.set_sensitive(true);
                     custom.insert(HeaderName::from_static(API_KEY_HEADER), value);
+                }
+            }
+            McpAuth::Unresolved { reason, exchanges } => {
+                let replaced = if *exchanges {
+                    claims("authorization")
+                } else {
+                    replaced
+                };
+                if !replaced {
+                    return Err(McpError::UnresolvedSecret(reason.clone()).into());
                 }
             }
             McpAuth::OAuth2(cfg) => {
@@ -1531,24 +1551,36 @@ pub fn forwarded_client_headers(
     )
 }
 
+/// Why the gateway cannot use `server`'s credential, empty when it can.
+pub(crate) fn unresolved_secret(server: &McpServer) -> String {
+    let unresolved = server.unresolved_secret.as_ref();
+    unresolved.map_or_else(String::new, |unresolved| format!("MCP server {unresolved}"))
+}
+
 pub fn upstream_from_mcp_server(server: &McpServer) -> McpUpstream {
     let auth = match server.auth_type {
         McpAuthType::None => McpAuth::None,
+        // Holds nothing of the gateway's.
+        McpAuthType::OauthDelegate => McpAuth::Delegate(None),
+        // The stored server id and the caller are filled per request
+        // (`McpGateway`'s `bridge_for`). A token a user already holds needs no
+        // client secret, so what does need one refuses for itself.
+        McpAuthType::OAuth2AuthorizationCode => McpAuth::UserOAuth(UserOAuthAuth {
+            server: UserOAuthServer::new("", server),
+            caller: None,
+        }),
+        _ if server.unresolved_secret.is_some() => McpAuth::Unresolved {
+            reason: unresolved_secret(server),
+            exchanges: server.auth_type == McpAuthType::OAuth2TokenExchange,
+        },
         McpAuthType::Bearer => McpAuth::Bearer(server.secret.clone().unwrap_or_default()),
         McpAuthType::ApiKey => McpAuth::ApiKey(server.secret.clone().unwrap_or_default()),
         McpAuthType::OAuth2 => McpAuth::OAuth2(OAuthClientConfig::from_mcp_server(server)),
         // The caller-held halves are filled per request
         // (`McpUpstream::with_caller_credentials`).
-        McpAuthType::OauthDelegate => McpAuth::Delegate(None),
         McpAuthType::OAuth2TokenExchange => McpAuth::TokenExchange(TokenExchangeAuth {
             config: token_exchange_config(server),
             subject: None,
-        }),
-        // The stored server id and the caller are filled per request
-        // (`McpGateway`'s `bridge_for`).
-        McpAuthType::OAuth2AuthorizationCode => McpAuth::UserOAuth(UserOAuthAuth {
-            server: UserOAuthServer::new("", server),
-            caller: None,
         }),
     };
     let timeout = server
@@ -1762,6 +1794,65 @@ mod tests {
         ] {
             assert_eq!(asks_the_caller(&error), asks, "{error}");
         }
+    }
+
+    fn unread(auth_type: &str) -> McpServer {
+        let mut server: McpServer = serde_json::from_value(serde_json::json!({
+            "name": "s",
+            "url": "http://127.0.0.1:1/mcp",
+            "auth_type": auth_type,
+            "client_id": "c",
+            "token_url": "http://127.0.0.1:1/token",
+            "authorization_url": "http://127.0.0.1:1/authorize",
+        }))
+        .expect("valid server");
+        server.unresolved_secret = Some(aisix_core::models::UnresolvedSecret {
+            store: "vault".into(),
+            field: "secret".into(),
+            class: None,
+        });
+        server
+    }
+
+    /// Only a call that would use the credential fails for the lack of it.
+    #[tokio::test]
+    async fn a_missing_credential_yields_to_the_callers_as_a_present_one_does() {
+        let key = || {
+            vec![(
+                HeaderName::from_static("x-api-key"),
+                HeaderValue::from_static("k"),
+            )]
+        };
+        for (auth_type, forwarded, refused) in [
+            ("none", vec![], false),
+            ("oauth_delegate", vec![], false),
+            ("bearer", vec![], true),
+            ("api_key", vec![], true),
+            ("oauth2", vec![], true),
+            ("oauth2_token_exchange", vec![], true),
+            ("bearer", key(), false),
+            ("api_key", key(), false),
+            ("oauth2", key(), false),
+            ("oauth2_token_exchange", key(), true),
+        ] {
+            let case = format!("{auth_type} {forwarded:?}");
+            let upstream = upstream_from_mcp_server(&unread(auth_type))
+                .with_forwarded_client_headers(forwarded);
+            let Err(error) = RmcpBridge::connect(&upstream).await else {
+                panic!("{case}: nothing listens there");
+            };
+            assert_eq!(
+                matches!(error, McpError::UnresolvedSecret(_)),
+                refused,
+                "{case}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_can_be_called_for_while_the_client_secret_is_missing() {
+        let upstream = upstream_from_mcp_server(&unread("oauth2_authorization_code"));
+        assert!(matches!(upstream.auth, McpAuth::UserOAuth(_)));
     }
 
     #[test]
