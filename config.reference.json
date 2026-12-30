@@ -111,6 +111,10 @@
       "redis": null
     },
     "resources_file": null,
+    "secrets": {
+      "file_dir": null,
+      "startup_wait_seconds": 60
+    },
     "shutdown": {
       "min_drain_secs": 30
     },

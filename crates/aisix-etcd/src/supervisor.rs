@@ -446,6 +446,8 @@ pub struct Supervisor<P: ConfigProvider> {
     /// The same prefixes, in the form key parsing resolves against.
     prefixes: PrefixSet,
     handle: SnapshotHandle<AisixSnapshot>,
+    /// See [`Self::on_publish`].
+    publish_hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 
     // Cached records and SHA-256 prefixes share the authoritative entry
     // map's lock, so status publication cannot reuse a prefix invalidated
@@ -620,6 +622,7 @@ impl<P: ConfigProvider> Supervisor<P> {
             sources,
             prefixes,
             handle: SnapshotHandle::new(AisixSnapshot::new()),
+            publish_hook: std::sync::OnceLock::new(),
             state: Mutex::new(ObservedState::default()),
             #[cfg(test)]
             hashed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1038,6 +1041,19 @@ impl<P: ConfigProvider> Supervisor<P> {
         self.handle.clone()
     }
 
+    /// Call `hook` on the applying thread after every snapshot published
+    /// through [`Self::handle`], before the apply is reported as done. Set
+    /// it before the first load; a second call has no effect.
+    pub fn on_publish(&self, hook: impl Fn() + Send + Sync + 'static) {
+        let _ = self.publish_hook.set(Box::new(hook));
+    }
+
+    fn published(&self) {
+        if let Some(hook) = self.publish_hook.get() {
+            hook();
+        }
+    }
+
     /// Run one full reload + watch cycle and publish the resulting
     /// snapshot. Returns the stats from the build for observability.
     /// Stops after the first watch error — the outer [`Self::run`] loop
@@ -1334,6 +1350,7 @@ impl<P: ConfigProvider> Supervisor<P> {
                 }
                 new
             });
+            self.published();
         }
         if let Some(revision) = apply_stamp {
             // /admin/v1/health reads this — record the apply so
@@ -1665,6 +1682,7 @@ impl<P: ConfigProvider> Supervisor<P> {
         }
 
         self.handle.store(snap);
+        self.published();
 
         // Reconcile the cache-tracking map against this entry set, and
         // flush. Reconciled rather than replaced: the map's `version` is
@@ -2586,6 +2604,7 @@ fn merge_snapshot(dst: &mut AisixSnapshot, src: &AisixSnapshot) {
         budget_policy,
         usage_accounting,
         id_signing_key,
+        secret_stores,
     } = src;
     merge_table(&mut dst.models, models);
     merge_table(&mut dst.apikeys, apikeys);
@@ -2610,6 +2629,7 @@ fn merge_snapshot(dst: &mut AisixSnapshot, src: &AisixSnapshot) {
     merge_table(&mut dst.budget_policy, budget_policy);
     merge_table(&mut dst.usage_accounting, usage_accounting);
     merge_table(&mut dst.id_signing_key, id_signing_key);
+    merge_table(&mut dst.secret_stores, secret_stores);
 }
 
 fn merge_table<T: Resource>(dst: &mut Arc<ResourceTable<T>>, src: &ResourceTable<T>) {
@@ -2653,6 +2673,7 @@ fn remove_from_snapshot(snap: &mut AisixSnapshot, kind: &str, id: &str) {
         budget_policy,
         usage_accounting,
         id_signing_key,
+        secret_stores,
     } = snap;
     match kind {
         "models" => {
@@ -2726,6 +2747,9 @@ fn remove_from_snapshot(snap: &mut AisixSnapshot, kind: &str, id: &str) {
         }
         "id_signing_key" => {
             Arc::make_mut(id_signing_key).remove(id);
+        }
+        "secret_stores" => {
+            Arc::make_mut(secret_stores).remove(id);
         }
         _ => {}
     }
@@ -2807,6 +2831,7 @@ fn snapshot_has(snap: &AisixSnapshot, kind: &str, id: &str) -> bool {
         budget_policy,
         usage_accounting,
         id_signing_key,
+        secret_stores,
     } = snap;
     match kind {
         "models" => models.get_by_id(id).is_some(),
@@ -2832,6 +2857,7 @@ fn snapshot_has(snap: &AisixSnapshot, kind: &str, id: &str) -> bool {
         "budget_policy" => budget_policy.get_by_id(id).is_some(),
         "usage_accounting" => usage_accounting.get_by_id(id).is_some(),
         "id_signing_key" => id_signing_key.get_by_id(id).is_some(),
+        "secret_stores" => secret_stores.get_by_id(id).is_some(),
         _ => false,
     }
 }
@@ -2876,6 +2902,7 @@ fn resource_counts(snap: &AisixSnapshot) -> BTreeMap<String, usize> {
         ("budget_policy", snap.budget_policy.len()),
         ("usage_accounting", snap.usage_accounting.len()),
         ("id_signing_key", snap.id_signing_key.len()),
+        ("secret_stores", snap.secret_stores.len()),
     ] {
         if n > 0 {
             counts.insert(kind.to_string(), n);

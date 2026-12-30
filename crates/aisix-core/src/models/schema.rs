@@ -74,6 +74,7 @@ pub struct Schemas {
     pub budget_policy: Validator,
     pub usage_accounting: Validator,
     pub id_signing_key: Validator,
+    pub secret_store: Validator,
 }
 
 pub static SCHEMAS: Lazy<Arc<Schemas>> = Lazy::new(|| Arc::new(Schemas::compile(true)));
@@ -87,7 +88,7 @@ pub static LENIENT_SCHEMAS: Lazy<Arc<Schemas>> = Lazy::new(|| Arc::new(Schemas::
 /// [`resource_root_schema`] takes. The published schema files and the
 /// validator sets are built from this list, so a new resource cannot reach
 /// one without reaching the other.
-pub const RESOURCES: [&str; 22] = [
+pub const RESOURCES: [&str; 23] = [
     "model",
     "api_key",
     "provider_key",
@@ -110,6 +111,7 @@ pub const RESOURCES: [&str; 22] = [
     "budget_policy",
     "usage_accounting",
     "id_signing_key",
+    "secret_store",
 ];
 
 /// Whether a resource's write contract closes unknown top-level fields.
@@ -154,6 +156,7 @@ pub fn resource_root_schema(resource: &str, strict: bool) -> Value {
         "budget_policy" => budget_policy_root_schema(),
         "usage_accounting" => usage_accounting_root_schema(strict),
         "id_signing_key" => id_signing_key_root_schema(),
+        "secret_store" => secret_store_root_schema(strict),
         other => panic!("unknown resource {other:?}"),
     };
     if strict {
@@ -196,6 +199,7 @@ impl Schemas {
             budget_policy: build("budget_policy"),
             usage_accounting: build("usage_accounting"),
             id_signing_key: build("id_signing_key"),
+            secret_store: build("secret_store"),
         }
     }
 }
@@ -299,6 +303,7 @@ static REPORT_SCHEMAS: Lazy<Vec<(&'static str, Value)>> = Lazy::new(|| {
         "observability_exporter",
         "model",
         "rate_limit_policy",
+        "secret_store",
     ]
     .into_iter()
     .map(|resource| {
@@ -914,6 +919,14 @@ pub fn validate_a2a_agent_lenient(value: &Value) -> Result<(), SchemaError> {
 
 pub fn validate_mcp_policy_lenient(value: &Value) -> Result<(), SchemaError> {
     validate(&LENIENT_SCHEMAS.mcp_policy, value)
+}
+
+pub fn validate_secret_store(value: &Value) -> Result<(), SchemaError> {
+    validate(&SCHEMAS.secret_store, value)
+}
+
+pub fn validate_secret_store_lenient(value: &Value) -> Result<(), SchemaError> {
+    validate(&LENIENT_SCHEMAS.secret_store, value)
 }
 
 pub fn validate_oidc_provider_lenient(value: &Value) -> Result<(), SchemaError> {
@@ -2491,6 +2504,55 @@ pub fn usage_accounting_root_schema(strict: bool) -> Value {
 /// required on both sets: a row without one cannot sign anything.
 pub fn id_signing_key_root_schema() -> Value {
     struct_root_schema::<crate::models::IdSigningKey>(false)
+}
+
+/// Canonical JSON Schema for the `secret_store` resource, derived from the
+/// [`SecretStore`](crate::models::SecretStore) struct. Both sets require the
+/// configuration object `type` names. The write contract also refuses the
+/// others, an address without a scheme, and an `external_id` without the
+/// role it is for; a stored row with one of those still names a store, and
+/// the reads it cannot serve are reported one by one.
+pub fn secret_store_root_schema(strict: bool) -> Value {
+    let mut schema = struct_root_schema::<crate::models::SecretStore>(false);
+    schema["allOf"] = super::secret_store::secret_store_coupling();
+    // `auth` is a tagged enum, which serde buffers: only the schema can
+    // refuse an unknown field in it.
+    for auth in [
+        "VaultAuth",
+        "AwsStoreAuth",
+        "AzureStoreAuth",
+        "GcpStoreAuth",
+    ] {
+        let Some(branches) = schema["definitions"][auth]["oneOf"].as_array_mut() else {
+            continue;
+        };
+        for branch in branches {
+            branch["additionalProperties"] = json!(false);
+            if strict && branch["properties"].get("external_id").is_some() {
+                branch["dependencies"] = json!({ "external_id": ["role_arn"] });
+            }
+        }
+    }
+    if strict {
+        let configs = ["vault", "aws", "azure", "gcp"];
+        let rules = schema["allOf"].as_array_mut().expect("set above");
+        for (rule, own) in rules.iter_mut().zip(configs) {
+            let others: Vec<_> = configs
+                .iter()
+                .filter(|name| **name != own)
+                .map(|name| json!({ "required": [name] }))
+                .collect();
+            rule["then"]["not"] = json!({ "anyOf": others });
+        }
+        for (config, field) in [
+            ("VaultStoreConfig", "address"),
+            ("AwsStoreConfig", "endpoint_url"),
+            ("AzureStoreConfig", "vault_url"),
+        ] {
+            schema["definitions"][config]["properties"][field]["pattern"] = json!("^https?://[^/]");
+        }
+    }
+    schema
 }
 
 /// Canonical JSON Schema for the `team` resource, derived from the

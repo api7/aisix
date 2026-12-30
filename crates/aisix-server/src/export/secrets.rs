@@ -21,6 +21,7 @@
 //! conventions keep secret variables off the `AISIX_` prefix.
 
 use aisix_core::error_redaction::replace_credential_query_values;
+use aisix_core::models::SecretRef;
 use serde_json::Value;
 
 /// Namespace every derived secret variable shares. Config-safe (does not
@@ -110,19 +111,22 @@ pub fn secret_var(kind_token: &str, identity: &str, field: &str) -> String {
     )
 }
 
-/// True when `value` is a non-empty string.
-fn is_nonempty_str(value: &Value) -> bool {
-    value.as_str().is_some_and(|s| !s.is_empty())
+/// True when `value` is a string that holds a credential: neither empty nor
+/// a secret reference, which names one and is exported as it is. The
+/// document is `$`-escaped before it is redacted.
+fn is_credential(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && !SecretRef::is_reference(&s.replace("$$", "$")))
 }
 
-/// Replace one top-level string field with a placeholder. No-op when
-/// `reveal` is set, when the field is absent, or when it is not a
-/// non-empty string.
+/// Replace one top-level credential with a placeholder. No-op when
+/// `reveal` is set or the field holds none (see [`is_credential`]).
 pub fn redact_top_level(doc: &mut Value, field: &str, ctx: &mut RedactionCtx<'_>) {
     if ctx.reveal {
         return;
     }
-    let Some(slot) = doc.get_mut(field).filter(|v| is_nonempty_str(v)) else {
+    let Some(slot) = doc.get_mut(field).filter(|v| is_credential(v)) else {
         return;
     };
     *slot = ctx.placeholder(field, field.to_string());
@@ -140,7 +144,7 @@ pub fn redact_by_key(value: &mut Value, secret_keys: &[&str], ctx: &mut Redactio
     match value {
         Value::Object(map) => {
             for (key, child) in map.iter_mut() {
-                if secret_keys.contains(&key.as_str()) && is_nonempty_str(child) {
+                if secret_keys.contains(&key.as_str()) && is_credential(child) {
                     *child = ctx.placeholder(key, key.clone());
                 } else {
                     redact_by_key(child, secret_keys, ctx);
@@ -168,7 +172,7 @@ pub fn redact_headers(doc: &mut Value, ctx: &mut RedactionCtx<'_>) {
         return;
     };
     for (name, value) in headers.iter_mut() {
-        if is_nonempty_str(value) {
+        if is_credential(value) {
             let field_key = format!("HEADER_{}", sanitize(name));
             *value = ctx.placeholder(&field_key, format!("header {name}"));
         }
@@ -217,7 +221,7 @@ fn redact_strings(
             .iter_mut()
             .enumerate()
             .for_each(|(i, child)| descend(&i.to_string(), child)),
-        Value::String(s) if !s.is_empty() => {
+        Value::String(_) if is_credential(value) => {
             *value = ctx.placeholder(field_key, format!("{label} {path}"));
         }
         _ => {}

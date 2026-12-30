@@ -123,6 +123,10 @@ pub struct Config {
     /// secret: supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
     #[serde(default)]
     pub id_signing_key: Option<crate::models::HmacSecret>,
+    /// Where credentials in resource documents may be read from besides the
+    /// `secret_stores` resources — see [`SecretsConfig`].
+    #[serde(default)]
+    pub secrets: SecretsConfig,
     /// Keys the loaded file or environment carried that name no setting:
     /// the dotted path, and the `AISIX_*` variable that set it, if one did.
     /// See [`Config::ignored_keys`].
@@ -2312,6 +2316,40 @@ impl Default for ShutdownConfig {
     }
 }
 
+/// Gateway-local sources of `$secret://` references.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct SecretsConfig {
+    /// Directory `$secret://file/<path>` references are read below, such as
+    /// a mounted Kubernetes Secret. A file outside it is never read, through
+    /// a symlink or otherwise. Unset (or empty), such references cannot be
+    /// read.
+    pub file_dir: Option<String>,
+    /// How long a starting gateway stays unready for referenced secret stores
+    /// that have not answered, in seconds. An answer such as "not found" ends
+    /// the wait for its store. `0` does not wait.
+    pub startup_wait_seconds: u64,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            file_dir: None,
+            startup_wait_seconds: 60,
+        }
+    }
+}
+
+impl SecretsConfig {
+    pub fn file_dir(&self) -> Option<&std::path::Path> {
+        self.file_dir
+            .as_deref()
+            .filter(|dir| !dir.trim().is_empty())
+            .map(std::path::Path::new)
+    }
+}
+
 /// Every top-level setting of [`Config`], spelled as the environment
 /// source sees it — `AISIX_` stripped and lowercased.
 ///
@@ -2320,7 +2358,7 @@ impl Default for ShutdownConfig {
 /// injects such variables, rather than reported as an ignored key.
 /// `config_top_level_keys_match_the_struct` fails the build when a field
 /// is added or renamed without this list following.
-const TOP_LEVEL_ENV_KEYS: [&str; 14] = [
+const TOP_LEVEL_ENV_KEYS: [&str; 15] = [
     "admin",
     "bedrock_endpoint_url",
     "cache",
@@ -2333,6 +2371,7 @@ const TOP_LEVEL_ENV_KEYS: [&str; 14] = [
     "proxy",
     "ratelimit",
     "resources_file",
+    "secrets",
     "shutdown",
     "upstream",
 ];
@@ -2941,6 +2980,11 @@ impl Config {
                 .map_err(BootstrapError::Config)?;
         }
         if let Some(secret) = &self.id_signing_key {
+            if secret.is_secret_reference() {
+                return Err(BootstrapError::Config(
+                    "id_signing_key must be the secret itself, not a secret reference".into(),
+                ));
+            }
             if secret.len_bytes() < crate::models::HMAC_SECRET_MIN_BYTES {
                 return Err(BootstrapError::Config(format!(
                     "id_signing_key must be at least {} bytes long (got {})",
@@ -5679,6 +5723,7 @@ observability:
             "outbound": {},
             "downstream": {},
             "shutdown": {},
+            "secrets": {},
             "managed": {},
         }))
         .expect("defaults must deserialize");

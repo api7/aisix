@@ -1306,6 +1306,20 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "secret_store",
+        &[
+            "/allOf/0/then/not",
+            "/allOf/1/then/not",
+            "/allOf/2/then/not",
+            "/allOf/3/then/not",
+            "/definitions/AwsStoreAuth/oneOf/0/dependencies",
+            "/definitions/AwsStoreAuth/oneOf/1/dependencies",
+            "/definitions/AwsStoreConfig/properties/endpoint_url/pattern",
+            "/definitions/AzureStoreConfig/properties/vault_url/pattern",
+            "/definitions/VaultStoreConfig/properties/address/pattern",
+        ],
+    ),
+    (
         "team",
         &[
             "/properties/tags/additionalProperties/maxLength",
@@ -1638,6 +1652,14 @@ const UNKNOWN_FIELD_TOLERANCE: &[Probe] = &[
         resource: "id_signing_key",
         pointer: "",
         document: || json!({"secret": "0123456789abcdef0123456789abcdef"}),
+    },
+    Probe {
+        resource: "secret_store",
+        pointer: "/vault/auth",
+        document: || {
+            json!({"name": "v", "type": "vault",
+                   "vault": {"address": "https://v", "auth": {"type": "token", "token": "t"}}})
+        },
     },
 ];
 
