@@ -7,8 +7,10 @@ import {
   ProxyClient,
   SeedClient,
   spawnApp,
+  scrapeMetrics,
   startMockSls,
   slsLogsFor,
+  sumMetric,
   waitConfigPropagation,
   type MockSls,
   type SpawnedApp,
@@ -25,6 +27,8 @@ import {
 // One key a case: its guardrails and its usage event are found by the key.
 const keyOf = (name: string) => `sk-${name}`;
 const LOGSTORE = "end-check-disconnect";
+/** How long a check goes on after a caller that read its answer out. */
+const CHECK_MS = 3_000;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 const textOf = (name: string) => `write to ${name}@example.com`;
 
@@ -374,6 +378,7 @@ export async function checkOutput(ctx) {
         if (mode === "monitor_read_out") {
           await reading;
           expect(failure).toBeUndefined();
+          await new Promise((resolve) => setTimeout(resolve, CHECK_MS));
         }
       } finally {
         controller.abort();
@@ -396,6 +401,15 @@ export async function checkOutput(ctx) {
           ? [{ guardrail_name: `ec-screen-${mode}`, hook: "output", action: "would_block" }]
           : []),
       ]);
+      if (mode === "monitor_read_out") {
+        // What the caller waited for, which the check is no part of.
+        const labels = { side: "downstream", model: name };
+        const latency = async (suffix: string) =>
+          sumMetric(await scrapeMetrics(app!.metricsUrl), `aisix_request_e2e_latency_seconds_${suffix}`, labels);
+        await waitConfigPropagation(async () => (await latency("count")) > 0);
+        expect(await latency("count")).toBe(1);
+        expect(await latency("sum")).toBeLessThan(CHECK_MS / 1000);
+      }
     });
   }
 });

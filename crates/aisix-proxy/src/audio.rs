@@ -2773,7 +2773,7 @@ async fn multipart_dispatch(
                         // surfaces — the upstream work still happened, so
                         // the event is emitted either way.
                         status,
-                        dispatch_started.elapsed(),
+                        crate::attribution::response_elapsed(dispatch_started),
                         &usage,
                         duration_seconds,
                         &client_c,

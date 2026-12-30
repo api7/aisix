@@ -4815,7 +4815,7 @@ async fn dispatch_ensemble(
                     // The judge's stream is the one the caller reads: its
                     // abandonment or upstream failure is the request's.
                     terminal_status,
-                    started.elapsed(),
+                    crate::attribution::response_elapsed(started),
                     comp.prompt_tokens,
                     comp.completion_tokens,
                     UsageExtras {

@@ -94,6 +94,7 @@ impl StreamTail {
     /// Drive `rest` to its end off the connection, discarding what it yields.
     fn finish_detached<T: 'static>(&self, mut rest: Pin<Box<dyn Stream<Item = T> + Send>>) {
         self.release();
+        crate::attribution::note_response_over();
         // Outside a runtime the drop itself is the end of the stream.
         if tokio::runtime::Handle::try_current().is_err() {
             return;
