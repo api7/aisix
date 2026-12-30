@@ -1217,10 +1217,11 @@ impl<'de> serde::Deserialize<'de> for TopLevelError {
 pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     wire: UpstreamWire,
+    started: std::time::Instant,
 ) -> Result<T, BridgeError> {
     let body = crate::upstream_body(resp)
         .await
-        .map_err(|e| crate::upstream_http::upstream_body_read_error(&e))?;
+        .map_err(|e| crate::upstream_http::upstream_body_read_error(&e, started))?;
     if let Some(err) = in_band_error_in_body(&body, wire) {
         return Err(err);
     }

@@ -313,4 +313,38 @@ describe("sls e2e: oversized captured content is truncated structurally (#1014)"
     expect(log["gen_ai.completion"]).toBeUndefined();
     expect(log["gen_ai.output.messages"]).toEqual(expectedOutput);
   });
+
+  test("a prompt slightly over the cap loses about what it is over by, from its longest text", async (ctx) => {
+    if (!etcdReachable || !app || !sls) {
+      ctx.skip();
+      return;
+    }
+    const short = "short-turn ".repeat(50);
+    const long = "long-turn ".repeat(160);
+    const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "sls-trunc-model",
+        messages: [
+          { role: "user", content: short },
+          { role: "user", content: long },
+        ],
+      }),
+    });
+    expect(res.status).toBe(200);
+    await res.text();
+
+    let prompt = "";
+    await expect
+      .poll(() => (prompt = logsFor(sls!, LOGSTORE).map((l) => l.get("prompt") ?? "").find((p) => p.includes("long-turn")) ?? ""), {
+        timeout: 10_000,
+      })
+      .not.toBe("");
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(CONTENT_MAX_BYTES);
+    expect(Buffer.byteLength(prompt)).toBeGreaterThan(CONTENT_MAX_BYTES * 0.95);
+    const { messages } = JSON.parse(prompt) as { messages: { content: string }[] };
+    expect(messages[0]!.content).toBe(short);
+    expect(messages[1]!.content).toContain(`...[aisix: truncated, ${long.length} bytes total]`);
+  });
 });

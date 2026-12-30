@@ -2162,6 +2162,7 @@ mod tests {
                 },
                 in_latest_turn: true,
                 signed: false,
+                message: crate::MessageRef::default(),
             })
             .collect();
         build(&server.uri(), true)

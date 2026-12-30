@@ -242,7 +242,7 @@ pub async fn embeddings(
     // discriminate-then-map pattern chat.rs uses for #324.
     body: Result<Json<EmbeddingRequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
     let body = match body {
@@ -562,15 +562,16 @@ async fn dispatch(
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
     if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
-        let chat = embeddings_input_to_chat(&body.model, &body.input);
         // A mask rewrites the input in place, so the masked text is what gets
         // embedded and the matched values never reach the provider (#932).
-        let verdict = crate::redact::screen_body(
+        let verdict = crate::redact::screen_request_body(
             &resolved_chain,
-            crate::redact::ScreenedText::Request(&chat),
+            &body.model,
+            &mut body.input,
             &mut redactions,
             &mut monitor_hits,
-            |g| mask_input(g, &mut body.input),
+            |input| embeddings_input_to_chat(&body.model, input),
+            mask_input,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {

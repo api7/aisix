@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use aisix_gateway::media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding};
 
+use crate::platform;
 use crate::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, build_request, has_positional_system,
     response_into_chat_response_from, split_system_with, AnthropicResponse, AnthropicStreamEvent,
@@ -419,9 +420,9 @@ fn build_request_headers(
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
     let mut headers = HeaderMap::new();
-    // Suppressed when the operator forwards the caller's own credential
-    // into this slot: two `x-api-key` values would let the upstream pick.
-    if !aisix_gateway::ForwardedClientHeaders::resolve(hdr).claims("x-api-key") {
+    // Not sent beside a credential of the caller's own that the operator
+    // forwards.
+    if !aisix_gateway::ForwardedClientHeaders::resolve(hdr).brings_credential() {
         let key = HeaderValue::from_str(api_key_str).map_err(|e| {
             BridgeError::InvalidUpstreamCredentials(format!(
                 "api key contains invalid header chars: {e}"
@@ -447,7 +448,7 @@ fn build_request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    aisix_gateway::apply_request_headers(&mut headers, hdr).note_auth_source("x-api-key");
+    aisix_gateway::apply_request_headers(&mut headers, hdr, "x-api-key");
     Ok(headers)
 }
 
@@ -460,18 +461,20 @@ fn outbound_bytes<T: serde::Serialize>(body: &T) -> Result<bytes::Bytes, BridgeE
 }
 
 /// [`outbound_bytes`] with the Provider Key's `request.*` body overrides
-/// applied. A key that rewrites nothing keeps the typed serialization.
+/// applied, and the beta they need the header to name. A key that rewrites
+/// nothing keeps the typed serialization.
 fn outbound_bytes_with_overrides(
     request: &crate::wire::AnthropicRequest<'_>,
     ctx: &BridgeContext,
-) -> Result<bytes::Bytes, BridgeError> {
+) -> Result<(bytes::Bytes, Option<&'static str>), BridgeError> {
     let Some(overrides) = ctx
         .provider_key
         .request
         .as_ref()
         .filter(|r| r.rewrites_body())
     else {
-        return outbound_bytes(request);
+        let beta = platform::thinking_binding_beta(&request.extra);
+        return Ok((outbound_bytes(request)?, beta));
     };
     let mut body = serde_json::to_value(request)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
@@ -481,7 +484,8 @@ fn outbound_bytes_with_overrides(
         }
     }
     aisix_gateway::body_overrides::apply_request_body_overrides(&mut body, overrides);
-    outbound_bytes(&body)
+    let beta = body.as_object().and_then(platform::thinking_binding_beta);
+    Ok((outbound_bytes(&body)?, beta))
 }
 
 #[async_trait]
@@ -524,7 +528,7 @@ impl Bridge for AnthropicBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
-        let (body, positional_system) = {
+        let ((body, beta), positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
                 is_anthropic_api(&url),
@@ -546,8 +550,11 @@ impl Bridge for AnthropicBridge {
         let client = self.client_for(ctx);
         let api_version = self.api_version;
         let request_id = ctx.request_id.clone();
-        let headers =
+        let mut headers =
             build_request_headers(key, api_version, &request_id, false, &ctx.header_ctx())?;
+        if let Some(beta) = beta {
+            platform::add_header_beta(&mut headers, beta);
+        }
         let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
             aisix_gateway::headroom::Wire::Messages,
@@ -570,7 +577,7 @@ impl Bridge for AnthropicBridge {
                 ));
             }
 
-            let parsed: AnthropicResponse = crate::wire::decode_success_body(resp).await?;
+            let parsed: AnthropicResponse = crate::wire::decode_success_body(resp, started).await?;
             Ok(legacy.reply(response_into_chat_response_from(parsed, &origin)))
         })
         .await
@@ -603,7 +610,7 @@ impl Bridge for AnthropicBridge {
         .await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
-        let (body, positional_system) = {
+        let ((body, beta), positional_system) = {
             let (system, messages) = split_system_with(
                 &req,
                 is_anthropic_api(&url),
@@ -625,8 +632,11 @@ impl Bridge for AnthropicBridge {
         let client = self.client_for(ctx);
         let api_version = self.api_version;
         let request_id = ctx.request_id.clone();
-        let headers =
+        let mut headers =
             build_request_headers(key, api_version, &request_id, true, &ctx.header_ctx())?;
+        if let Some(beta) = beta {
+            platform::add_header_beta(&mut headers, beta);
+        }
         let outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body),
             aisix_gateway::headroom::Wire::Messages,

@@ -102,7 +102,7 @@
   "properties": {
     "applies_to": {
       "default": "all",
-      "description": "Free-form scope. Supports `\"all\"`, `\"model:<name>\"`, and `\"api_key:<id>\"`. Read only when `applies_to_model_id` is absent. See `parsed_applies_to`.",
+      "description": "Free-form scope. Supports `\"all\"`, `\"model:<name>\"`, and `\"api_key:<id>\"`; any other value matches no request. Read only when `applies_to_model_id` is absent. When several enabled policies match a request, one scoped to a model or an API key goes before one scoped to `\"all\"`, and among equals the lowest policy id wins.",
       "maxLength": 255,
       "minLength": 1,
       "type": "string"

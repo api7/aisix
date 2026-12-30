@@ -153,7 +153,7 @@
           "type": "boolean"
         },
         "trigger_statuses": {
-          "description": "Status codes that trigger cooldown, covering authentication failures, rate limits, and transient server errors. Caller-side validation errors such as `400`, `403`, and `422` are excluded.",
+          "description": "Status codes that trigger cooldown, covering authentication failures, rate limits, transient server errors, and provider overload (`529`). Caller-side validation errors such as `400`, `403`, and `422` are excluded. Default: `401`, `408`, `429`, `500`, `502`, `503`, `504`, `529`.",
           "items": {
             "format": "uint16",
             "maximum": 599.0,

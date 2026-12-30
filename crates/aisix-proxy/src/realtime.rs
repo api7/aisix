@@ -12,8 +12,9 @@
 //!
 //! v1 relays the **OpenAI Realtime wire protocol**: adapter `openai`
 //! (api.openai.com and any OpenAI-compatible `api_base`, which covers
-//! xAI-style vendors) and `azure-openai` (`{base}/openai/realtime
-//! ?api-version=…&deployment=…`, `api-key` header). Gemini Live / AWS
+//! xAI-style vendors) and `azure-openai` (`{base}/openai/v1/realtime
+//! ?model=…`, or `{base}/openai/realtime?api-version=…&deployment=…` for a
+//! dated `api_version` or a beta client; `api-key` header). Gemini Live / AWS
 //! Bedrock speak entirely different session/event models and need a
 //! cross-protocol translation layer (LiteLLM ships those as dedicated
 //! per-provider `transform_realtime_request/response` modules) — that is
@@ -103,9 +104,9 @@ use aisix_gateway::upstream_dial::UpstreamStream;
 use aisix_gateway::BridgeError;
 use socket::{ClientSocket, FrameAligned, Socket, Upgrade};
 
-/// Azure Realtime api-version when the Provider Key sets no `api_version`
-/// (see the jobs surface twin constant).
-const AZURE_REALTIME_API_VERSION: &str = "2024-10-01-preview";
+/// Azure Realtime api-version for a client that asks for the beta event
+/// shape through a Provider Key with no `api_version`.
+const AZURE_REALTIME_BETA_API_VERSION: &str = "2024-10-01-preview";
 
 /// Subprotocol item carrying the caller's API key in the browser flow.
 const SUBPROTOCOL_KEY_PREFIX: &str = "openai-insecure-api-key.";
@@ -866,6 +867,7 @@ async fn prepare(
                     pk_entry.value.api_version.as_deref(),
                     &upstream_model,
                     intent,
+                    beta_realtime,
                 );
                 let mut req = url.as_str().into_client_request().map_err(|e| {
                     realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
@@ -896,10 +898,10 @@ async fn prepare(
     // `apply` documents and every other face follows. It leaves any other
     // header the arms above set alone: those select how the exchange
     // works, not who it is from.
-    forwarded.apply(upstream_request.headers_mut());
+    forwarded.apply(upstream_request.headers_mut(), auth_name.as_str());
     set_request_id(&mut upstream_request, &client.request_id);
 
-    let caller_credential = forwarded.claims(auth_name.as_str());
+    let caller_credential = forwarded.brings_credential();
     let reservation = crate::quota::enforce_single_attempt(
         state,
         snapshot,
@@ -957,21 +959,24 @@ fn openai_url(endpoint: &str, upstream_model: &str, intent: Option<&str>) -> Str
 
 /// The v1 route names the deployment as `model`, except for a transcription
 /// session, and takes no api-version; the dated route names it as
-/// `deployment`. Without a configured version a transcription session takes the
-/// v1 route: the dated default serves conversations.
+/// `deployment`. Azure serves the GA events on the first and the beta ones on
+/// the second, so without a configured version the client's own choice of
+/// events picks the route. A transcription session takes the v1 route either
+/// way: the beta default serves conversations.
 fn azure_url(
     base: &str,
     api_version: Option<&str>,
     deployment: &str,
     intent: Option<&str>,
+    beta_realtime: bool,
 ) -> String {
     let transcription = intent == Some("transcription");
-    let dated = match api_version {
-        None if transcription => None,
-        _ => {
-            aisix_provider_azure_openai::dated_api_version(api_version, AZURE_REALTIME_API_VERSION)
-        }
+    let default = if beta_realtime && !transcription {
+        AZURE_REALTIME_BETA_API_VERSION
+    } else {
+        "v1"
     };
+    let dated = aisix_provider_azure_openai::dated_api_version(api_version.or(Some(default)), "");
     match dated {
         Some(version) => with_query(
             &format!("{base}/openai/realtime?api-version={version}"),

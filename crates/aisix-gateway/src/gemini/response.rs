@@ -26,13 +26,14 @@ pub async fn read_response(
     upstream_model: &str,
     source: ResponseSource,
     provider_key: &str,
+    started: std::time::Instant,
 ) -> Result<ChatResponse, BridgeError> {
     let header_tier = gemini_header_service_tier(response.headers());
     let parsed = match source {
         ResponseSource::GeminiApi => {
-            crate::decode_success_body(response, UpstreamWire::Vertex).await?
+            crate::decode_success_body(response, UpstreamWire::Vertex, started).await?
         }
-        ResponseSource::Vertex => crate::upstream_json(response).await?,
+        ResponseSource::Vertex => crate::upstream_json(response, started).await?,
     };
     Ok(
         gemini_response_into_chat_response(parsed, upstream_model, &gemini_origin(provider_key))

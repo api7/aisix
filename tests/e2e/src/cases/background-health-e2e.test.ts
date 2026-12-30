@@ -285,6 +285,60 @@ describe("background health e2e", () => {
     expect(row.status).toBe("unhealthy");
   });
 
+  test("each model is checked at its own interval, whatever the others do", async (ctx) => {
+    if (!etcdReachable || !app || !admin || !seed) return ctx.skip();
+    const received = { silent: 0, quick: 0, hourly: 0 };
+    const server = createServer((req, res) => {
+      const which = (req.url ?? "").split("/")[1] as keyof typeof received;
+      received[which] += 1;
+      req.resume();
+      if (which === "silent") return;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "c", object: "chat.completion", created: 0, model: "m",
+        choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }));
+    });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const ids: string[] = [];
+    try {
+      for (const [which, interval_seconds, timeout_seconds] of [
+        ["silent", 5, 60],
+        ["quick", 5, 10],
+        ["hourly", 3600, 10],
+      ] as const) {
+        const pk = await seed.createProviderKey({
+          display_name: `bg-own-${which}-pk`,
+          api_key: "sk-mock",
+          api_base: `http://127.0.0.1:${port}/${which}/v1`,
+        });
+        const { id } = await seed.createModel({
+          display_name: `bg-own-${which}`,
+          provider: "openai",
+          model_name: "m",
+          provider_key_id: pk.id,
+          background_model_check: {
+            enabled: true, interval_seconds, timeout_seconds, prompt: "OK", max_tokens: 8, stale_after_seconds: 90,
+          },
+        });
+        ids.push(id);
+      }
+      await waitConfigPropagation(async () => Object.values(received).every((n) => n > 0));
+      await new Promise((r) => setTimeout(r, 12_000));
+      expect(received.quick).toBeGreaterThanOrEqual(3);
+      expect(received.quick).toBeLessThanOrEqual(4);
+      expect(received).toMatchObject({ silent: 1, hourly: 1 });
+    } finally {
+      for (const id of ids) await seed.delete("models", id);
+      server.closeAllConnections();
+      server.close();
+    }
+  }, 60_000);
+
   test("a model that is no longer checked, or that a chat probe cannot check, is not unhealthy", async (ctx) => {
     if (!etcdReachable || !app || !admin || !seed || !unhealthyUpstream) {
       ctx.skip();

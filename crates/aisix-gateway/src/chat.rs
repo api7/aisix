@@ -20,7 +20,7 @@ use crate::reasoning_state::{ReasoningDelta, ReasoningItem};
 
 /// Role of a chat message. Provider bridges are responsible for preserving
 /// roles that their upstream accepts and translating the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     System,
@@ -679,6 +679,9 @@ pub enum FinishReason {
     ContentFilter,
     ToolCalls,
     Other(String),
+    /// The provider failed while generating and said so on the choice. Holds
+    /// the `error` it reported there, `null` when it gave none.
+    Failed(Value),
 }
 
 impl FinishReason {
@@ -1806,6 +1809,47 @@ pub struct ChatResponse {
     pub service_tier: Option<ServiceTier>,
 }
 
+impl ChatResponse {
+    /// The failure a choice reports in place of finishing. The upstream
+    /// answered and billed the tokens in `usage`, but what the choice holds
+    /// is no answer.
+    pub fn failure(&self) -> Option<crate::BridgeError> {
+        let mut reasons = std::iter::once(&self.finish_reason)
+            .chain(self.more_choices.iter().map(|c| &c.finish_reason));
+        let error = reasons.find_map(|reason| match reason {
+            FinishReason::Failed(error) => Some(error),
+            _ => None,
+        })?;
+        Some(broken_off_error(error))
+    }
+}
+
+/// What a choice of an OpenAI-shaped answer reports when the provider broke
+/// off while generating it, under `error` or as `finish_reason: "error"`
+/// alone (`null`).
+pub fn choice_failure(
+    finish_reason: Option<&str>,
+    error: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    error
+        .filter(|error| crate::in_band_error_reported(error))
+        .cloned()
+        .or_else(|| (finish_reason == Some("error")).then_some(serde_json::Value::Null))
+}
+
+/// The error for a failure [`choice_failure`] found.
+pub fn broken_off_error(error: &serde_json::Value) -> crate::BridgeError {
+    let wire = crate::UpstreamWire::OpenAI;
+    crate::capture_in_band_error_value(&serde_json::json!({ "error": error }), wire).unwrap_or(
+        crate::BridgeError::UpstreamInBand {
+            status: None,
+            message: "the provider failed during generation".into(),
+            parsed: None,
+            wire,
+        },
+    )
+}
+
 /// One choice of a multi-choice response, past the first.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1974,6 +2018,7 @@ impl FinishReason {
         match self {
             Self::Stop | Self::Length | Self::ContentFilter | Self::ToolCalls => 0,
             Self::Other(s) => s.capacity(),
+            Self::Failed(error) => json_value_heap_bytes(error),
         }
     }
 }

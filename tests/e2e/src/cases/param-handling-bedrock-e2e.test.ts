@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { EtcdClient, SeedClient, spawnApp, waitConfigPropagation, type SpawnedApp } from "../harness/index.js";
+import { EtcdClient, eventStream, SeedClient, spawnApp, waitConfigPropagation, type SpawnedApp } from "../harness/index.js";
 
 // Amazon Bedrock handles each request field by the target model's contract.
 // OpenAI parameters with no Converse field reach the models whose Bedrock
@@ -112,7 +112,7 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
         received.push(r);
         const reply = respond(r);
         res.writeHead(reply.status ?? 200, { "content-type": "application/json", ...(reply.headers ?? {}) });
-        res.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
+        res.end(typeof reply.body === "string" || Buffer.isBuffer(reply.body) ? reply.body : JSON.stringify(reply.body));
       });
     });
     upstream.keepAliveTimeout = 120_000;
@@ -268,14 +268,64 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
     }
   });
 
-  test("a non-Claude model gets the caller's JSON schema as sent in outputConfig.textFormat", async (ctx) => {
+  test("a non-Claude model gets the caller's JSON schema in outputConfig.textFormat, its unstated objects closed", async (ctx) => {
     if (skip(ctx)) return;
-    const schema = { type: "object", properties: { name: { type: "string", maxLength: 20 } } };
+    const schema = {
+      type: "object",
+      properties: {
+        name: { type: "string", maxLength: 20 },
+        tags: { type: "array", items: { type: "object", properties: { t: { type: "string" } } } },
+        labels: { type: "object", additionalProperties: { type: "string" } },
+        owner: { $ref: "#/$defs/owner" },
+      },
+      required: ["name"],
+      $defs: { owner: { type: "object", properties: { id: { type: "integer", minimum: 1 } } } },
+    };
     const { sent } = await capture(() =>
       chat({ model: "pb-kimi", messages: HI, response_format: { type: "json_schema", json_schema: { name: "p", schema } } }),
     );
-    expect(JSON.parse(sent[0].body.outputConfig.textFormat.structure.jsonSchema.schema)).toEqual(schema);
+    expect(JSON.parse(sent[0].body.outputConfig.textFormat.structure.jsonSchema.schema)).toEqual({
+      ...schema,
+      additionalProperties: false,
+      properties: {
+        ...schema.properties,
+        tags: { type: "array", items: { ...schema.properties.tags.items, additionalProperties: false } },
+      },
+      $defs: { owner: { ...schema.$defs.owner, additionalProperties: false } },
+    });
     expect(sent[0].body.toolConfig).toBeUndefined();
+  });
+
+  test("a strict tool reaches Claude on Converse with a schema Claude compiles", async (ctx) => {
+    if (skip(ctx)) return;
+    const tool = {
+      name: "book",
+      strict: true,
+      parameters: { type: "object", properties: { seats: { type: "integer", minimum: 1, maximum: 9 } }, required: ["seats"] },
+    };
+    // The field paths put Claude on Converse.
+    const request = {
+      messages: HI,
+      tools: [{ type: "function", function: tool }],
+      additionalModelResponseFieldPaths: ["/stop_sequence"],
+    };
+    const claude = await capture(() => chat({ model: "pb-claude", ...request }));
+    expect(claude.result.status, claude.result.text).toBe(200);
+    expect(claude.sent[0].path).toMatch(/\/converse$/);
+    expect(claude.sent[0].body.toolConfig.tools[0].toolSpec).toMatchObject({
+      strict: true,
+      inputSchema: {
+        json: {
+          type: "object",
+          additionalProperties: false,
+          properties: { seats: { type: "integer", description: "minimum: 1, maximum: 9" } },
+          required: ["seats"],
+        },
+      },
+    });
+    const kimi = await capture(() => chat({ model: "pb-kimi", ...request }));
+    expect(kimi.result.status, kimi.result.text).toBe(200);
+    expect(kimi.sent[0].body.toolConfig.tools[0].toolSpec.inputSchema.json).toEqual(tool.parameters);
   });
 
   test("a function's strict reaches Converse toolSpec.strict, and a strict json_schema's strict stays off Nova's synthetic tool", async (ctx) => {
@@ -352,6 +402,25 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
     }
   });
 
+  test("a request-level cache_control reaches Claude on Converse, and no other model", async (ctx) => {
+    if (skip(ctx)) return;
+    const request = {
+      messages: HI,
+      cache_control: { type: "ephemeral", ttl: "1h", scope: "global" },
+      additionalModelResponseFieldPaths: ["/stop_sequence"],
+    };
+    for (const stream of [false, true]) {
+      const { sent } = await capture(() => chat({ model: "pb-claude", stream, ...request }));
+      expect(sent[0].path).toMatch(stream ? /\/converse-stream$/ : /\/converse$/);
+      expect(sent[0].body.additionalModelRequestFields, `stream=${stream}`).toEqual({
+        cache_control: { type: "ephemeral", ttl: "1h" },
+      });
+    }
+    const kimi = await capture(() => chat({ model: "pb-kimi", ...request }));
+    expect(kimi.result.status, kimi.result.text).toBe(200);
+    expect(kimi.sent[0].body.additionalModelRequestFields).toBeUndefined();
+  });
+
   test("Claude on Bedrock takes the dev-full-thinking beta", async (ctx) => {
     if (skip(ctx)) return;
     const { result, sent } = await capture(() =>
@@ -381,6 +450,103 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
     }
   });
 
+  // Converse refuses a tool name over 64 characters wherever it stands, and
+  // the callers' own protocols allow 128.
+  test("a tool name too long for Converse goes under one short name throughout, and comes back as the caller's", async (ctx) => {
+    if (skip(ctx)) return;
+    const LONG = `mcp__knowledge_base__${"search_documents_".repeat(4)}now`;
+    const SHORT = `${LONG.slice(0, 55)}_${createHash("sha256").update(LONG).digest("hex").slice(0, 8)}`;
+    const PLAIN = "t".repeat(64);
+    const schema = { type: "object", properties: {} };
+    const fn = (name: string) => ({ type: "function", function: { name, parameters: schema } });
+    const bodies = (names: string[]): Array<[string, Record<string, unknown>]> => [
+      [
+        "/v1/chat/completions",
+        {
+          messages: [
+            ...HI,
+            { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: LONG, arguments: "{}" } }] },
+            { role: "tool", tool_call_id: "c1", content: "ok" },
+          ],
+          tools: names.map(fn),
+          tool_choice: { type: "function", function: { name: LONG } },
+        },
+      ],
+      [
+        "/v1/messages",
+        {
+          max_tokens: 64,
+          messages: [
+            ...HI,
+            { role: "assistant", content: [{ type: "tool_use", id: "c1", name: LONG, input: {} }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "ok" }] },
+          ],
+          tools: names.map((name) => ({ name, input_schema: schema })),
+          tool_choice: { type: "tool", name: LONG },
+        },
+      ],
+      [
+        "/v1/responses",
+        {
+          input: [
+            ...HI,
+            { type: "function_call", call_id: "c1", name: LONG, arguments: "{}" },
+            { type: "function_call_output", call_id: "c1", output: "ok" },
+          ],
+          tools: names.map((name) => ({ type: "function", name, parameters: schema })),
+          tool_choice: { type: "function", name: LONG },
+        },
+      ],
+    ];
+    // The model calls the forced tool by the name it was offered under.
+    respond = (r) => {
+      const toolUse = { toolUseId: "c2", name: r.body.toolConfig.toolChoice.tool.name };
+      if (!r.path.endsWith("-stream")) {
+        return {
+          body: {
+            ...CONVERSE_TEXT,
+            output: { message: { role: "assistant", content: [{ toolUse: { ...toolUse, input: {} } }] } },
+            stopReason: "tool_use",
+          },
+        };
+      }
+      return {
+        headers: { "content-type": "application/vnd.amazon.eventstream" },
+        body: eventStream([
+          ["messageStart", { role: "assistant" }],
+          ["contentBlockStart", { contentBlockIndex: 0, start: { toolUse } }],
+          ["contentBlockDelta", { contentBlockIndex: 0, delta: { toolUse: { input: "{}" } } }],
+          ["contentBlockStop", { contentBlockIndex: 0 }],
+          ["messageStop", { stopReason: "tool_use" }],
+          ["metadata", { usage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 }, metrics: { latencyMs: 5 } }],
+        ]),
+      };
+    };
+    for (const names of [[LONG, PLAIN], [LONG, SHORT]]) {
+      for (const [path, body] of bodies(names)) {
+        for (const stream of [false, true]) {
+          const what = `${path} stream=${stream} ${names[1]}`;
+          const { result, sent } = await capture(() => post(path, { model: "pb-nova", stream, ...body }));
+          expect(result.status, `${what}: ${result.text}`).toBe(200);
+          const { toolConfig, messages } = sent[0].body;
+          const declared = toolConfig.tools.map((t: any) => t.toolSpec.name);
+          const used = declared[0];
+          expect(declared[1], what).toBe(names[1]);
+          if (names[1] === SHORT) {
+            expect(used, what).toMatch(new RegExp(`^${LONG.slice(0, 55)}_[0-9a-f]{8}$`));
+            expect(used, what).not.toBe(SHORT);
+          } else {
+            expect(used, what).toBe(SHORT);
+          }
+          expect(toolConfig.toolChoice, what).toEqual({ tool: { name: used } });
+          expect(messages[1].content[0].toolUse.name, what).toBe(used);
+          expect(result.text, what).toContain(`"name":"${LONG}"`);
+          expect(result.text, what).not.toContain(used);
+        }
+      }
+    }
+  });
+
   test("Converse refuses an illegal tool_choice, a malformed tool or history call, and a non-string service_tier, naming the field", async (ctx) => {
     if (skip(ctx)) return;
     const TOOL = { type: "function", function: { name: "f", parameters: { type: "object" } } };
@@ -388,6 +554,8 @@ describe("Amazon Bedrock: request fields by the target's contract", () => {
       ["tool_choice", { tools: [TOOL], tool_choice: "sometimes" }],
       ["tool_choice", { tools: [TOOL], tool_choice: { function: { name: "f" } } }],
       ["tool_choice", { tools: [TOOL], tool_choice: { type: "function", function: {} } }],
+      ["tool_choice.allowed_tools.mode", { tools: [TOOL], tool_choice: { type: "allowed_tools", allowed_tools: { tools: [TOOL] } } }],
+      ["tool_choice.allowed_tools.tools", { tools: [TOOL], tool_choice: { type: "allowed_tools", allowed_tools: { mode: "auto" } } }],
       ["tools[0].function", { tools: [{ type: "function" }] }],
       ["tools[0].function.name", { tools: [{ type: "function", function: { parameters: {} } }] }],
       ["tools[0].function.parameters", { tools: [{ type: "function", function: { name: "f", parameters: 1 } }] }],

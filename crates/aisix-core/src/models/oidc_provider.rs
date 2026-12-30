@@ -248,8 +248,9 @@ pub struct OidcProvider {
     pub identity_claim: String,
 
     /// Scopes that must all be present in the token's `scope` claim
-    /// (a space-delimited string or an array of strings). An empty list
-    /// requires nothing.
+    /// (a space-delimited string or an array of strings). A token without
+    /// a `scope` claim is checked by its `scp` claim, in either form. An
+    /// empty list requires nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_scopes: Vec<String>,
 

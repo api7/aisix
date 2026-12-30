@@ -214,6 +214,9 @@ struct AttemptSpan {
     /// Stamped when the attempt settles ([`RequestTraceBundle::end_attempt`]);
     /// `None` for an attempt still in flight at emission time.
     end_unix_nano: Option<u64>,
+    /// Whether it was sent to its upstream; an attempt the gateway refused
+    /// itself settles without.
+    sent: bool,
 }
 
 /// The request-owned trace identity: minted once at request start,
@@ -353,16 +356,18 @@ impl RequestTraceBundle {
                 span_id: SpanId::random(),
                 start_unix_nano: now,
                 end_unix_nano: None,
+                sent: false,
             });
         }
     }
 
-    /// Stamp attempt `index`'s end, once. Called from
+    /// Stamp attempt `index`'s end, once, and whether it was `sent` to its
+    /// upstream rather than ended by the gateway itself. Called from
     /// `RoutingTelemetry::record`, the single place an attempt settles.
     /// For the winning streaming attempt this fires at commit time; the
     /// terminal emission later extends the end to the real stream end via
     /// the event's own measured duration (see [`Self::emission`]).
-    pub fn end_attempt(&self, index: u32) {
+    pub fn end_attempt(&self, index: u32, sent: bool) {
         let now = self.clock.now_unix_nanos();
         let mut attempts = self
             .attempts
@@ -370,14 +375,21 @@ impl RequestTraceBundle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(a) = attempts.get_mut(index as usize) {
             a.end_unix_nano.get_or_insert(now);
+            a.sent |= sent;
         }
+    }
+
+    /// The caller left while attempt `index` was in flight: it counts as an
+    /// upstream call, though no answer came back to settle it.
+    pub fn abandon_attempt(&self, index: u32) {
+        self.end_attempt(index, true);
     }
 
     /// Snapshot the spans one usage event carries.
     ///
     /// Non-terminal (`terminal = false`): the event describes one failed /
-    /// superseded attempt — emit that attempt's CLIENT span alone; the
-    /// SERVER and logical spans ride the terminal event.
+    /// superseded attempt — emit that attempt's span alone; the SERVER and
+    /// logical spans ride the terminal event.
     ///
     /// Terminal (`terminal = true`, first such call): the request is done —
     /// stamp the SERVER span's end at NOW (the response body's real
@@ -396,8 +408,14 @@ impl RequestTraceBundle {
     /// - otherwise — a cache hit, a guardrail block, a pre-dispatch error:
     ///   the SERVER span alone. No fictitious upstream CLIENT span.
     ///
-    /// `dispatched_upstream` is the CALLER's statement of fact and the
-    /// ONLY signal consulted — never inferred from the latency passed in,
+    /// An attempt the gateway ended itself (a member's rate limit, a missing
+    /// address, an unsupported endpoint) was never sent, so it is no CLIENT
+    /// span either. Its event rides an INTERNAL one ([`SpanRole::Unsent`]),
+    /// or the SERVER span when it ends a request that sent nothing.
+    ///
+    /// `dispatched_upstream` and the `sent` its attempt settled with are the
+    /// CALLER's statement of fact and the
+    /// ONLY signals consulted — never inferred from the latency passed in,
     /// which a caller may hand over unscrubbed for undispatched work (the
     /// handler's elapsed time, which an inference would misread as an
     /// upstream call). A 0ms dispatched call yields a truthful zero-length
@@ -411,10 +429,16 @@ impl RequestTraceBundle {
     ) -> TraceEmission {
         let now = self.clock.now_unix_nanos();
         let latency_nanos = u64::from(upstream_latency_ms).saturating_mul(1_000_000);
-        let attempts = self
+        let mut attempts = self
             .attempts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if dispatched_upstream {
+            if let Some(a) = attempts.get_mut(attempt_index as usize) {
+                a.sent = true;
+            }
+        }
+        let first_sent = attempts.iter().find(|a| a.sent);
         let mut spans = Vec::new();
 
         // First terminal call wins; a duplicate degrades to attempt-only.
@@ -425,7 +449,10 @@ impl RequestTraceBundle {
         let terminal_requested = terminal;
         let terminal = terminal && !self.terminal_emitted.swap(true, Ordering::AcqRel);
 
-        let attempt_span = attempts.get(attempt_index as usize).map(|a| {
+        let attempt = attempts
+            .get(attempt_index as usize)
+            .filter(|a| a.sent || !terminal || first_sent.is_some());
+        let attempt_span = attempt.map(|a| {
             let mut end = a.end_unix_nano.unwrap_or(now);
             if terminal {
                 // The winning streaming attempt: `record()` stamped the
@@ -436,31 +463,40 @@ impl RequestTraceBundle {
                     .max(a.start_unix_nano.saturating_add(latency_nanos))
                     .min(now);
             }
+            let (role, parent) = if a.sent {
+                (SpanRole::Attempt, self.logical_span_id)
+            } else {
+                (SpanRole::Unsent, self.server_span_id)
+            };
             SpanEmit {
-                role: SpanRole::Attempt,
+                role,
                 span_id: a.span_id,
-                parent_span_id: Some(self.logical_span_id),
+                parent_span_id: Some(parent),
                 start_unix_nano: a.start_unix_nano,
                 end_unix_nano: end,
             }
         });
         // A non-terminal event from a dispatch path outside the attempt
         // chokepoints — an ensemble panel member or judge sub-call, the
-        // known trunk bypass — still describes real upstream work:
-        // synthesize its CLIENT span (placed by the handler's own measured
-        // duration, ending now) so the sub-call is not lost from the
-        // trace. The id is minted once per emission snapshot, so delivery
+        // known trunk bypass — still belongs in the trace: synthesize its
+        // span (placed by the handler's own measured duration, ending now),
+        // a CLIENT one when it was real upstream work. The id is minted once per emission snapshot, so delivery
         // retries and every exporter still agree on it.
         let attempt_span = attempt_span.or_else(|| {
-            (!terminal_requested && dispatched_upstream).then(|| {
-                // Remember that a span parented under the logical id has
-                // shipped — the terminal emission must export that parent
-                // even if the terminal event itself never dispatched.
-                self.synthesized_children.store(true, Ordering::Release);
+            (!terminal_requested).then(|| {
+                let (role, parent) = if dispatched_upstream {
+                    // Remember that a span parented under the logical id has
+                    // shipped — the terminal emission must export that parent
+                    // even if the terminal event itself never dispatched.
+                    self.synthesized_children.store(true, Ordering::Release);
+                    (SpanRole::Attempt, self.logical_span_id)
+                } else {
+                    (SpanRole::Unsent, self.server_span_id)
+                };
                 SpanEmit {
-                    role: SpanRole::Attempt,
+                    role,
                     span_id: SpanId::random(),
-                    parent_span_id: Some(self.logical_span_id),
+                    parent_span_id: Some(parent),
                     start_unix_nano: now
                         .saturating_sub(latency_nanos)
                         .max(self.server_start_unix_nano),
@@ -477,15 +513,22 @@ impl RequestTraceBundle {
                 start_unix_nano: self.server_start_unix_nano,
                 end_unix_nano: now,
             });
-            if let Some(first) = attempts.first() {
+            if let Some(first) = first_sent {
                 // Logical span: first dispatch → last settle (extended to
                 // this terminal event's own measured end).
                 let last_end = attempts
                     .iter()
+                    .filter(|a| a.sent)
                     .filter_map(|a| a.end_unix_nano)
                     .max()
                     .unwrap_or(now)
-                    .max(attempt_span.as_ref().map(|s| s.end_unix_nano).unwrap_or(0))
+                    .max(
+                        attempt_span
+                            .as_ref()
+                            .filter(|s| s.role == SpanRole::Attempt)
+                            .map(|s| s.end_unix_nano)
+                            .unwrap_or(0),
+                    )
                     .min(now);
                 spans.push(SpanEmit {
                     role: SpanRole::Logical,
@@ -579,6 +622,9 @@ pub enum SpanRole {
     Logical,
     /// One upstream dispatch attempt, OTLP `SPAN_KIND_CLIENT`.
     Attempt,
+    /// An attempt the gateway ended before calling its upstream, OTLP
+    /// `SPAN_KIND_INTERNAL`.
+    Unsent,
 }
 
 /// One span's identity and boundaries, ready to encode.
@@ -610,12 +656,17 @@ pub struct TraceEmission {
 
 impl TraceEmission {
     /// The event's carrier span — the one the encoder attaches the usage
-    /// event's full attribute set to: the attempt span when present, else
-    /// the logical span, else the SERVER span.
+    /// event's full attribute set to: the attempt span (sent or not) when
+    /// present, else the logical span, else the SERVER span.
     pub fn carrier_role(&self) -> Option<SpanRole> {
-        [SpanRole::Attempt, SpanRole::Logical, SpanRole::Server]
-            .into_iter()
-            .find(|role| self.spans.iter().any(|s| s.role == *role))
+        [
+            SpanRole::Attempt,
+            SpanRole::Unsent,
+            SpanRole::Logical,
+            SpanRole::Server,
+        ]
+        .into_iter()
+        .find(|role| self.spans.iter().any(|s| s.role == *role))
     }
 }
 
@@ -758,9 +809,9 @@ mod tests {
     fn failover_emissions_share_one_hierarchy() {
         let bundle = RequestTraceBundle::new(None);
         bundle.start_attempt(0);
-        bundle.end_attempt(0);
+        bundle.end_attempt(0, true);
         bundle.start_attempt(1);
-        bundle.end_attempt(1);
+        bundle.end_attempt(1, true);
 
         // The failed attempt's event (non-terminal).
         let failed = bundle.emission(false, 0, 40, true);
@@ -806,7 +857,7 @@ mod tests {
     fn snapshots_are_id_stable() {
         let bundle = RequestTraceBundle::new(None);
         bundle.start_attempt(0);
-        bundle.end_attempt(0);
+        bundle.end_attempt(0, true);
         let a = bundle.emission(false, 0, 10, true);
         let b = bundle.emission(false, 0, 10, true);
         assert_eq!(a.trace_id, b.trace_id);
@@ -822,7 +873,7 @@ mod tests {
     fn terminal_emission_extends_the_winning_attempt_to_the_measured_duration() {
         let bundle = RequestTraceBundle::new(None);
         bundle.start_attempt(0);
-        bundle.end_attempt(0); // commit-time stamp, ~0ms after start
+        bundle.end_attempt(0, true); // commit-time stamp, ~0ms after start
         std::thread::sleep(std::time::Duration::from_millis(15));
         // Terminal emission happens at real stream end; the handler
         // measured 10ms of streaming after the commit stamp.
@@ -954,7 +1005,7 @@ mod tests {
     fn second_terminal_emission_degrades_to_attempt_only() {
         let bundle = RequestTraceBundle::new(None);
         bundle.start_attempt(0);
-        bundle.end_attempt(0);
+        bundle.end_attempt(0, true);
         let first = bundle.emission(true, 0, 10, true);
         assert!(first.spans.iter().any(|s| s.role == SpanRole::Server));
         let second = bundle.emission(true, 0, 10, true);

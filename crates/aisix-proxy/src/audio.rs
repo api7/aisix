@@ -107,7 +107,7 @@ pub async fn transcriptions(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -349,7 +349,7 @@ pub async fn translations(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -583,7 +583,7 @@ pub async fn speech(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -1033,6 +1033,7 @@ async fn read_held_transcript(
     (max_buffer_bytes, fail_open): (usize, bool),
     read_budget: Option<Duration>,
     mut finish: AudioFinish,
+    started: Instant,
 ) -> Result<AudioUpstreamBody, aisix_gateway::BridgeError> {
     use futures::StreamExt as _;
     let mut transcript = crate::held_content::TranscriptHeld::default();
@@ -1056,7 +1057,7 @@ async fn read_held_transcript(
         let next = read.and_then(|chunk| {
             chunk
                 .transpose()
-                .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))
         });
         let chunk = match next {
             Ok(Some(chunk)) => chunk,
@@ -1160,8 +1161,8 @@ pub(crate) struct StreamedTranscript {
     /// End-of-stream monitor observations (AISIX-Cloud#1010), or a window
     /// hold's.
     output_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    /// Under a window hold: the transcript as it went out (the held text
-    /// masked, when a refusal or failure stopped it), bounded by the
+    /// Under a window hold: the transcript as it went out (plus the held text,
+    /// masked, when an upstream failure stopped it), bounded by the
     /// content cap.
     wire: Option<String>,
     /// Set when a window refused the stream.
@@ -1347,6 +1348,7 @@ fn transcription_relay<S, F>(
     // Set under a window output policy: frames go out as each window scans
     // clean.
     mut window: Option<TranscriptWindow>,
+    stream_tail: crate::stream_tail::StreamTail,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
@@ -1367,7 +1369,8 @@ where
     // Re-attach the request span: the body is polled after the request-id
     // middleware returns, so anything logged from here would otherwise lose
     // its `request_id` correlation (AISIX-Cloud#1060).
-    crate::request_id::in_request_span(async_stream::stream! {
+    let wrapper = stream_tail.clone();
+    wrapper.wrap(crate::request_id::in_request_span(async_stream::stream! {
         let mut guard = TranscriptGuard { slot: Some((on_complete, StreamedTranscript::default())) };
         // `None` once the side-channel parse has been abandoned; the
         // relay itself carries on either way.
@@ -1470,6 +1473,9 @@ where
                     yield Ok(Bytes::from(win.release_tail(guard.observed(), std::mem::take(&mut partial))));
                 }
             }
+            if eos_scan.is_some() && guard.observed().terminal.is_some() {
+                stream_tail.terminal();
+            }
             yield item.map_err(Into::into);
         }
         // A transcript the upstream stopped part-way through ends as a
@@ -1530,13 +1536,12 @@ where
             );
         }
         // Upstream EOF — the response was delivered in full. Recorded
-        // before the scan below, which awaits a remote provider and is a
-        // routine drop point for clients that close on the terminal frame.
+        // before the scan below, which may outlive the connection.
         guard.observed().reached_end = true;
         if let Some(scan) = eos_scan {
-            // The guard stays armed across the await: an SDK that closes
-            // on the terminal frame drops this generator here, and the
-            // Drop emit must still carry the usage it already parsed.
+            if cut_short.is_none() {
+                stream_tail.over();
+            }
             let text = guard.observed().text().to_string();
             // A failed stream with no text is not a response to judge.
             if !text.is_empty() || guard.observed().failure.is_none() {
@@ -1550,7 +1555,7 @@ where
         if let Some(err) = cut_short {
             yield Err(crate::passthrough_route::abort_relay(err).await);
         }
-    })
+    }))
 }
 
 /// How a held transcription stream reads a frame. The deltas are the text,
@@ -1860,8 +1865,6 @@ impl TranscriptWindow {
                     reason = %reason,
                     "guardrail blocked streaming audio transcript",
                 );
-                let (_, text) = self.hold.finish(&held, &|_| None);
-                self.capture_unreleased(obs, text);
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) = self.hold.redact_frames(&held, self.chain.as_ref()) {
@@ -1881,16 +1884,10 @@ impl TranscriptWindow {
     }
 
     /// The held text, masked by the chain's local rules, into the content
-    /// capture of a stream that stops on a refusal or an upstream error.
+    /// capture of a stream an upstream error stops. Not at all where a
+    /// member masks by script or by a remote call, which did not answer for
+    /// it.
     fn capture_held(&mut self, obs: &mut StreamedTranscript) {
-        let text = self.hold.held_text();
-        self.capture_unreleased(obs, text);
-    }
-
-    /// `text` never went out: into the content capture, masked by the chain's
-    /// local rules. Not at all where a member masks by script or by a remote
-    /// call, which did not answer for it.
-    fn capture_unreleased(&self, obs: &mut StreamedTranscript, mut text: String) {
         let Some(chain) = self
             .capture_chain
             .as_ref()
@@ -1898,6 +1895,7 @@ impl TranscriptWindow {
         else {
             return;
         };
+        let mut text = self.hold.held_text();
         crate::redact::redact_captured_output(chain, &mut text);
         obs.push_wire(&text, self.content_cap);
     }
@@ -1909,7 +1907,6 @@ impl TranscriptWindow {
         guardrail_name: Option<&str>,
         unavailable: Option<&str>,
     ) -> Bytes {
-        self.capture_held(obs);
         obs.refusal
             .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
         let frame = format!(
@@ -2088,9 +2085,8 @@ async fn multipart_dispatch(
 ) -> Result<AudioDispatchSuccess, ProxyError> {
     // The request clock for the streamed relay's end-of-stream emit
     // (#998): the handler has long returned by the time it fires, so it
-    // can't read `started` there. Taken before the upload is drained, so
-    // it measures the same span the handler's own clock does.
-    let dispatch_started = Instant::now();
+    // can't read `started` there.
+    let dispatch_started = crate::attribution::request_started();
 
     // Collect all fields first so we can find `model` before building the
     // outgoing reqwest multipart.
@@ -2202,13 +2198,6 @@ async fn multipart_dispatch(
         // EVERY `prompt` field: multipart allows repeated names and the form
         // is rebuilt with all of them, so all are scanned — an empty first
         // field must not skip a later one.
-        let prompt_messages: Vec<ChatMessage> = fields
-            .iter()
-            .filter(|(name, ..)| name == "prompt")
-            .filter_map(|(.., data)| std::str::from_utf8(data).ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| ChatMessage::user(s.to_string()))
-            .collect();
         // The chain runs whether or not a `prompt` part was supplied.
         // Gating on "we found text" made the check a text matcher's
         // privilege: a guardrail that decides about the CALL — a policy
@@ -2217,13 +2206,14 @@ async fn multipart_dispatch(
         // so an operator's rule silently allowed exactly the requests
         // that carry nothing to match.
         {
-            let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let verdict = crate::redact::screen_body(
+            let verdict = crate::redact::screen_request_body(
                 &resolved_chain,
-                crate::redact::ScreenedText::Request(&chat),
+                &model_name,
+                &mut fields,
                 &mut redactions,
                 &mut monitor_hits,
-                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+                |fields| crate::dispatch::prompt_fields_to_chat(&model_name, fields),
+                |g, fields| crate::dispatch::mask_prompt_fields(g, fields),
             )
             .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
@@ -2429,8 +2419,8 @@ async fn multipart_dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source(auth.0.as_str());
+                    auth.0.as_str(),
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -2529,6 +2519,7 @@ async fn multipart_dispatch(
                                 hold_cap,
                                 stream_budget,
                                 AudioFinish::new(display_name),
+                                send_started,
                             )
                             .await
                             .map_err(|be| {
@@ -2553,11 +2544,16 @@ async fn multipart_dispatch(
                                             elapsed_ms: d.as_millis() as u64,
                                             cause: String::new(),
                                         })?
-                                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                                        .map_err(|e| {
+                                            aisix_gateway::upstream_body_read_error(
+                                                &e,
+                                                send_started,
+                                            )
+                                        })
                                 }
-                                None => aisix_gateway::upstream_body(resp)
-                                    .await
-                                    .map_err(|e| aisix_gateway::upstream_body_read_error(&e)),
+                                None => aisix_gateway::upstream_body(resp).await.map_err(|e| {
+                                    aisix_gateway::upstream_body_read_error(&e, send_started)
+                                }),
                             }
                         };
                         let body_bytes = read.await.map_err(|be| {
@@ -2645,7 +2641,9 @@ async fn multipart_dispatch(
             let stream_hold = reservation.into_stream_hold();
             let limiter = std::sync::Arc::clone(&state.limiter);
             // least_busy: the target stays busy until the relay ends.
-            let in_flight_hold = in_flight;
+            let stream_tail =
+                crate::stream_tail::StreamTail::new(&state.livez, (stream_hold, in_flight));
+            let tail = stream_tail.clone();
 
             // A window chain holds each window until it scans clean;
             // monitor-only output chains still get their end-of-stream
@@ -2705,6 +2703,7 @@ async fn multipart_dispatch(
                 content_cap,
                 eos_scan,
                 window,
+                stream_tail,
                 move |outcome| {
                     let usage = outcome.usage.clone().unwrap_or_default();
                     let duration_seconds =
@@ -2716,8 +2715,7 @@ async fn multipart_dispatch(
                             aisix_ratelimit::TokenCharge::reported(total),
                         );
                     }
-                    drop(stream_hold);
-                    drop(in_flight_hold);
+                    tail.release();
                     if let Some(failure) = &outcome.failure {
                         failure.count_against(&state_c, &model_id_c, attempt_started);
                     }
@@ -2781,7 +2779,7 @@ async fn multipart_dispatch(
                         // surfaces — the upstream work still happened, so
                         // the event is emitted either way.
                         status,
-                        dispatch_started.elapsed(),
+                        crate::attribution::response_elapsed(dispatch_started),
                         &usage,
                         duration_seconds,
                         &client_c,
@@ -2950,23 +2948,43 @@ async fn multipart_dispatch(
             // A mask rewrites the transcript before it reaches the caller. A
             // held stream is masked by the text the check read, so a value
             // split across deltas is masked, in every frame repeating it.
-            let verdict = crate::redact::screen_body(
-                &resolved_chain,
-                crate::redact::ScreenedText::Response(&synth),
-                &mut redactions,
-                &mut monitor_hits,
-                |g| {
-                    if let Some(held) = &mut held {
+            let verdict = crate::redact::Screening {
+                chain: &resolved_chain,
+                dir: crate::redact::Direction::Output,
+                model: None,
+                signed: Vec::new(),
+                unreleased: Vec::new(),
+                joined: true,
+                redactions: &mut redactions,
+                monitor_hits: &mut monitor_hits,
+            }
+            .run(
+                &mut (&mut held, &mut body_bytes, synth),
+                |(held, body_bytes, synth), rewritten| {
+                    if !rewritten {
+                        return crate::redact::chat_response_whole_text(synth, rewritten);
+                    }
+                    let text = match held.as_ref() {
+                        Some(held) => held.scan_text(),
+                        None => transcription_output_text(body_bytes).text,
+                    };
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        crate::guardrail_stream::synth_chat_response(&synth.model, text),
+                    ))
+                },
+                |g, (held, body_bytes, _)| {
+                    if let Some(held) = held.as_mut() {
                         return held.mask(g);
                     }
-                    let masked = crate::redact::redact_transcription_response(g, &body_bytes);
+                    let masked = crate::redact::redact_transcription_response(g, body_bytes);
                     masked.map_or_else(Default::default, |(rewritten, counts)| {
-                        body_bytes = Bytes::from(rewritten);
+                        **body_bytes = Bytes::from(rewritten);
                         counts
                     })
                 },
             )
-            .await;
+            .await
+            .verdict;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -3211,14 +3229,15 @@ async fn speech_dispatch(
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
-        let chat = speech_input_to_chat(&model_name, &body);
         // A mask rewrites the body in place, before it is forwarded (#932).
-        let verdict = crate::redact::screen_body(
+        let verdict = crate::redact::screen_request_body(
             &resolved_chain,
-            crate::redact::ScreenedText::Request(&chat),
+            &model_name,
+            &mut body,
             &mut redactions,
             &mut monitor_hits,
-            |g| crate::redact::redact_speech_request(g, &mut body),
+            |body| speech_input_to_chat(&model_name, body),
+            crate::redact::redact_speech_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
@@ -3249,24 +3268,6 @@ async fn speech_dispatch(
     }
 
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
-
-    // Content capture (#700, LiteLLM parity): the post-redaction request
-    // body (the `input` text to synthesize) is the prompt; the binary audio
-    // response is NOT captured — LiteLLM logs no TTS response either.
-    let captured_content = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .entries()
-            .iter()
-            .map(|e| &e.value),
-    )
-    .map(|cap| {
-        CapturedContent::new(
-            &serde_json::to_string(&body).unwrap_or_default(),
-            "",
-            cap as usize,
-        )
-    });
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
@@ -3389,8 +3390,8 @@ async fn speech_dispatch(
                     &target.id,
                     client_ctx,
                 ),
-            )
-            .note_auth_source(auth.0.as_str());
+                auth.0.as_str(),
+            );
 
             let client =
                 crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -3488,6 +3489,26 @@ async fn speech_dispatch(
     if let Some(member) = member_reservation {
         reservation.merge(member);
     }
+
+    // Content capture (#700, LiteLLM parity): the post-redaction request
+    // body (the `input` text to synthesize) is the prompt; the binary audio
+    // response is NOT captured — LiteLLM logs no TTS response either. Built once
+    // the upstream has answered: a copy made before would be held for the whole
+    // wait.
+    let captured_content = content_capture_cap(
+        snapshot
+            .observability_exporters
+            .entries()
+            .iter()
+            .map(|e| &e.value),
+    )
+    .map(|cap| {
+        CapturedContent::new(
+            &serde_json::to_string(&body).unwrap_or_default(),
+            "",
+            cap as usize,
+        )
+    });
 
     state.health.record_success(&target.model.display_name);
     state.runtime_status.mark_healthy(&target.id);

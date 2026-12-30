@@ -139,8 +139,10 @@ pub struct CachePolicy {
     pub ttl_seconds: u32,
 
     /// Free-form scope. Supports `"all"`, `"model:<name>"`, and
-    /// `"api_key:<id>"`. Read only when `applies_to_model_id` is absent.
-    /// See `parsed_applies_to`.
+    /// `"api_key:<id>"`; any other value matches no request. Read only when
+    /// `applies_to_model_id` is absent. When several enabled policies match
+    /// a request, one scoped to a model or an API key goes before one scoped
+    /// to `"all"`, and among equals the lowest policy id wins.
     #[serde(default = "default_applies_to")]
     #[schemars(length(min = 1, max = 255))]
     pub applies_to: String,
@@ -227,12 +229,8 @@ impl CachePolicy {
     ///   - `"model:<name>"`   → matches requests targeting that model alias
     ///   - `"api_key:<id>"`   → matches requests authenticated by that api_key UUID
     ///
-    /// Anything else (including the empty string) parses as `All` —
-    /// the conservative default keeps caching on for legacy / future
-    /// policy values rather than silently disabling them on a typo.
-    /// cp-api validation prevents the empty-string case at write time
-    /// (see internal/cpapi/resources/cache_policies.go::validateCachePolicyShape),
-    /// so the conservative branch is dead in practice.
+    /// Anything else matches no request: a mistyped scope must not make a
+    /// policy meant for one model or key apply to every request.
     pub fn parsed_applies_to(&self, snapshot: &super::AisixSnapshot) -> AppliesTo {
         if let Some(id) = self.applies_to_model_id.as_deref() {
             // `resolve_model_ref` hands back the id itself when it names no
@@ -247,12 +245,15 @@ impl CachePolicy {
         if let Some(rest) = raw.strip_prefix("api_key:") {
             return AppliesTo::ApiKey(rest.trim().to_string());
         }
-        AppliesTo::All
+        if raw == "all" {
+            return AppliesTo::All;
+        }
+        AppliesTo::Unknown
     }
 }
 
 /// Typed view of `CachePolicy::applies_to`. The proxy uses this to
-/// pick the first matching enabled policy on every request.
+/// pick the matching enabled policy on every request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppliesTo {
     /// Every request in the env matches this policy.
@@ -266,6 +267,8 @@ pub enum AppliesTo {
     /// the inner string. The UUID is the cp-api row id, the same
     /// value the dashboard exposes on the api keys page.
     ApiKey(String),
+    /// A scope of no known form, which no request matches.
+    Unknown,
 }
 
 impl AppliesTo {
@@ -279,6 +282,7 @@ impl AppliesTo {
             AppliesTo::All => true,
             AppliesTo::Model(want) => model == want,
             AppliesTo::ApiKey(want) => api_key_id == want,
+            AppliesTo::Unknown => false,
         }
     }
 }
@@ -504,13 +508,19 @@ mod tests {
     }
 
     #[test]
-    fn applies_to_unknown_prefix_falls_back_to_all() {
-        // cp-api validation rejects this on write, but a hand-edited
-        // kine row could surface here — we deliberately fall back to
-        // All rather than disabling caching on an unknown discriminator.
-        let p: CachePolicy =
-            serde_json::from_value(json!({"name": "x", "applies_to": "team:eng"})).unwrap();
-        assert_eq!(p.parsed_applies_to(&empty_snapshot()), AppliesTo::All);
+    fn a_scope_of_no_known_form_matches_no_request() {
+        for scope in ["team:eng", "Model:gpt-4o", ""] {
+            let p: CachePolicy =
+                serde_json::from_value(json!({"name": "x", "applies_to": scope})).unwrap();
+            assert_eq!(
+                p.parsed_applies_to(&empty_snapshot()),
+                AppliesTo::Unknown,
+                "{scope:?}"
+            );
+            assert!(!p
+                .parsed_applies_to(&empty_snapshot())
+                .matches("gpt-4o", "k"));
+        }
     }
 
     #[test]
