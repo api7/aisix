@@ -163,10 +163,29 @@ pub fn credentials_refused(err: &CredentialsError) -> bool {
     )
 }
 
-/// Whether a credential service answered and refused, for errors that
-/// [`credentials_refused`] counts as the service failing: the default chain
-/// reports a role it may not assume like any other failure.
-pub fn sts_refused(err: &CredentialsError) -> bool {
+/// Why a role was refused. It shows as its text alone, so that the errors
+/// that carry it read as before.
+struct RoleRefused(String);
+
+impl std::fmt::Display for RoleRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Debug for RoleRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for RoleRefused {}
+
+/// Whether a credential service answered [`sign_in`] and refused. Unlike
+/// [`credentials_refused`] it leaves out a broken configuration, and counts
+/// what the default chain reports like any other failure: a role it may not
+/// assume, or a container's endpoint that refuses.
+pub fn login_refused(err: &CredentialsError) -> bool {
     use aws_sdk_sts::error::ProvideErrorMetadata;
     use aws_sdk_sts::operation::{
         assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError,
@@ -188,6 +207,14 @@ pub fn sts_refused(err: &CredentialsError) -> bool {
                         "IDPCommunicationError" | "InternalFailure" | "ServiceUnavailable"
                     )
             });
+        }
+        if e.is::<RoleRefused>() {
+            return true;
+        }
+        // The SDK has the status of a container's endpoint only as text.
+        let text = e.to_string();
+        if let Some((_, status)) = text.split_once("HTTP credential provider: StatusCode(") {
+            return status.starts_with('4') && !status.starts_with("429");
         }
         cause = e.source();
     }
@@ -519,7 +546,9 @@ impl CredentialSource {
                     s.code().map(|c| c.contains("Throttl"))
                 }) == Some(true);
                 match status {
-                    Some(400..=499) if !throttled => CredentialsError::invalid_configuration(msg),
+                    Some(400..=499) if !throttled => {
+                        CredentialsError::invalid_configuration(RoleRefused(msg))
+                    }
                     _ => CredentialsError::provider_error(msg),
                 }
             })?;

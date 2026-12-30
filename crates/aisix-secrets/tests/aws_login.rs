@@ -88,8 +88,14 @@ fn assumed(key: usize) -> String {
     )
 }
 
+/// With a subscriber, as the gateway has: signing in must not raise
+/// what the whole process logs.
 #[tokio::test]
 async fn the_environments_identity_assumes_the_role_and_renews_it() {
+    use tracing::level_filters::LevelFilter;
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .init();
     let (sts, manager, container) = tokio::join!(
         MockServer::builder().start(),
         MockServer::builder().start(),
@@ -166,6 +172,7 @@ async fn the_environments_identity_assumes_the_role_and_renews_it() {
         .await;
     gateway.until("renewed", |g| g.value() == "ROLE2").await;
     assert_eq!(logins.load(Ordering::SeqCst), 2);
+    assert_eq!(LevelFilter::current(), LevelFilter::ERROR);
     // The role is refused from now on; its credentials last a little longer.
     gateway
         .until("a refused renewal", |_| logins.load(Ordering::SeqCst) > 2)
@@ -179,6 +186,29 @@ async fn the_environments_identity_assumes_the_role_and_renews_it() {
     assert_eq!(gateway.value(), "ROLE2");
     let shown = format!("{:?}", gateway.0.status());
     assert!(!shown.contains("canary"), "{shown}");
+
+    // A container's endpoint that refuses, one that is set up wrong, and no
+    // identity at all: only the last says nothing about what is wrong.
+    let refusing = MockServer::builder().start().await;
+    Mock::given(path("/"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&refusing)
+        .await;
+    std::env::set_var("AWS_EC2_METADATA_DISABLED", "true");
+    for (value, expected) in [
+        (Some(refusing.uri()), "auth_failed"),
+        (Some("http://192.0.2.1/".to_owned()), "not_configured"),
+        (None, "unreachable"),
+    ] {
+        let name = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+        let gateway = Gateway::new(&manager.uri(), json!({"type": "default_chain"}));
+        gateway.until(expected, |g| g.failing().is_some()).await;
+        assert_eq!(gateway.failing(), Some(expected));
+    }
 
     // A pod with a role of its own, whose token is good and then is not.
     let token = tempfile::NamedTempFile::new().unwrap();

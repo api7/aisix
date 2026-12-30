@@ -563,6 +563,10 @@ pub enum BridgeError {
     StreamAborted,
 }
 
+/// Ends a [`BridgeError::TokenExchangeDecode`] whose answer arrived whole. One
+/// that broke off says how instead.
+pub const NOT_A_TOKEN: &str = "could not decode the access token response";
+
 impl BridgeError {
     /// Convenience constructor for synthesised upstream errors (tests,
     /// cooldown fixtures) where no real upstream envelope is involved.
@@ -765,8 +769,7 @@ impl BridgeError {
             let reason = if err.is_timeout() {
                 "timed out while receiving the response body"
             } else {
-                crate::upstream_http::transport_diagnostic(&err)
-                    .unwrap_or("could not decode the access token response")
+                crate::upstream_http::transport_diagnostic(&err).unwrap_or(NOT_A_TOKEN)
             };
             Self::TokenExchangeDecode(format!(
                 "{phase} at {endpoint} returned HTTP {status}: {reason}"

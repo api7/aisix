@@ -1,6 +1,7 @@
 //! Google Secret Manager.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use aisix_core::models::{GcpStoreAuth, GcpStoreConfig, SecretErrorClass};
 use aisix_provider_vertex::{process_env, EnvReader, GoogleLogin};
@@ -10,7 +11,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use url::Url;
 
-use super::login::{token_login, Login, Service, SignedIn};
+use super::login::{token_login, Login, Service, SignedIn, LOGIN_TIMEOUT};
 use super::{denied, http_client, read_body, unexpected, SecretError, SecretFetcher, SecretValue};
 
 const ENDPOINT: &str = "https://secretmanager.googleapis.com";
@@ -93,6 +94,10 @@ impl Gcp {
 #[async_trait]
 impl Service for Gcp {
     type Session = String;
+
+    async fn login_timeout(&self) -> Duration {
+        self.login.own_time_limit().await.unwrap_or(LOGIN_TIMEOUT)
+    }
 
     async fn sign_in(&self) -> Result<Login<String>, SecretError> {
         token_login("Google", self.login.mint().await)
@@ -259,6 +264,12 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(201)).await;
         tokio::time::resume();
+        // It is replaced behind this read.
+        assert_eq!(read(&store).await.unwrap(), "clé");
+        while requests(&server, LOGIN).await < 2 || store.turn.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The second token is not accepted, which is worth a third.
         assert_eq!(read(&store).await.unwrap(), "c");
         assert_eq!(requests(&server, LOGIN).await, 3);
     }
@@ -331,6 +342,23 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(read(&store).await.unwrap(), "a");
         }
+    }
+
+    #[tokio::test]
+    async fn a_credential_files_command_keeps_its_own_limit() {
+        let server = MockServer::builder().start().await;
+        let limit = |file: Option<&'static str>| {
+            let env: EnvReader = Arc::new(move |name| match name {
+                "GOOGLE_APPLICATION_CREDENTIALS" => file.map(str::to_owned),
+                _ => None,
+            });
+            store(&server, json!({"type": "default_chain"}), env).unwrap()
+        };
+        let longest = Duration::from_secs(120);
+        assert!(limit(Some("/adc.json")).service.login_timeout().await > longest);
+        assert_eq!(limit(None).service.login_timeout().await, LOGIN_TIMEOUT);
+        let key = service_account(&server);
+        assert_eq!(key.service.login_timeout().await, LOGIN_TIMEOUT);
     }
 
     #[tokio::test]

@@ -33,6 +33,16 @@ impl GoogleLogin {
         })
     }
 
+    /// How long [`Self::mint`] may take where that is not the caller's to
+    /// say: a credential file can name a command with a limit of its own.
+    /// Anything else in a file keeps the ordinary bound of a mint.
+    pub async fn own_time_limit(&self) -> Option<std::time::Duration> {
+        if self.key.is_some() {
+            return None;
+        }
+        self.minter.file_time_limit().await
+    }
+
     /// A new access token and the seconds it lasts.
     pub async fn mint(&self) -> Result<(String, u64), BridgeError> {
         match &self.key {

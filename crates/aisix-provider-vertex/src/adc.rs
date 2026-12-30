@@ -150,6 +150,11 @@ impl TokenMinter {
         self.mint_from(&self.source().await).await
     }
 
+    /// The bound on [`Self::mint_default_chain`] when a file decides it.
+    pub(crate) async fn file_time_limit(&self) -> Option<std::time::Duration> {
+        matches!(self.source().await, Source::File(_)).then_some(FILE_MINT_TIMEOUT)
+    }
+
     async fn source(&self) -> Source {
         let file = match (self.env)("GOOGLE_APPLICATION_CREDENTIALS") {
             Some(path) => Some(path),

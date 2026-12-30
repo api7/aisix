@@ -30,10 +30,17 @@ pub(super) struct Vault {
 pub(super) type VaultFetcher = SignedIn<Vault>;
 
 /// A login token.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub(super) struct Token {
     value: String,
     renew_at: Option<Instant>,
+}
+
+/// Renewing one does not make it another.
+impl PartialEq for Token {
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
 }
 
 /// The fields read of any Vault answer.
@@ -243,14 +250,17 @@ impl VaultFetcher {
     /// that cannot be renewed is used until it expires.
     async fn renew_if_due(&self) {
         let vault = &self.service;
-        let mut state = self.state.lock().await;
-        let Some(login) = state.login.as_mut() else {
+        let _turn = self.turn.lock().await;
+        let due = {
+            let state = self.state.lock().expect("store login");
+            (state.login.as_ref())
+                .filter(|login| login.is_live())
+                .map(|login| login.session.clone())
+                .filter(|token| token.renew_at.is_some_and(|at| Instant::now() >= at))
+        };
+        let Some(token) = due else {
             return;
         };
-        let token = &login.session;
-        if !login.is_live() || token.renew_at.is_none_or(|at| Instant::now() < at) {
-            return;
-        }
         let url = vault.url(["auth", "token", "renew-self"]);
         let renewed = tokio::time::timeout(
             LOGIN_TIMEOUT,
@@ -270,7 +280,8 @@ impl VaultFetcher {
                     auth: Some(auth), ..
                 },
             ))) if status.is_success() => {
-                *login = leased(auth.client_token, auth.lease_duration, auth.renewable);
+                let login = leased(auth.client_token, auth.lease_duration, auth.renewable);
+                self.state.lock().expect("store login").login = Some(login);
             }
             _ => {
                 tracing::debug!(
@@ -658,8 +669,15 @@ mod tests {
         let fetcher = fetcher(&config(&server, json!({"type": "token", "token": "t"})));
         read(&fetcher).await.unwrap();
         read(&fetcher).await.unwrap();
-        let state = fetcher.state.lock().await;
+        let state = fetcher.state.lock().unwrap();
         assert!(state.login.as_ref().unwrap().session.renew_at.is_some());
+    }
+
+    #[test]
+    fn a_renewed_token_is_the_same_token() {
+        let token = |value: &str, seconds| leased(value.to_owned(), seconds, true).session;
+        assert!(token("t", 300) == token("t", 600));
+        assert!(token("t", 300) != token("u", 300));
     }
 
     #[tokio::test]

@@ -36,10 +36,15 @@ fn error(class: SecretErrorClass, message: impl Into<String>) -> SecretError {
 
 /// The region's public endpoint.
 fn endpoint(region: &str) -> String {
-    let domain = if region.starts_with("cn-") {
-        "amazonaws.com.cn"
-    } else {
-        "amazonaws.com"
+    // The SDK's table of partitions is private to it.
+    let domain = match region.split_once('-').map_or(region, |(area, _)| area) {
+        "cn" => "amazonaws.com.cn",
+        "eusc" => "amazonaws.eu",
+        _ if region.starts_with("us-iso-") => "c2s.ic.gov",
+        _ if region.starts_with("us-isob-") => "sc2s.sgov.gov",
+        _ if region.starts_with("us-isof-") => "csp.hci.ic.gov",
+        _ if region.starts_with("eu-isoe-") => "cloud.adc-e.uk",
+        _ => "amazonaws.com",
     };
     format!("https://secretsmanager.{region}.{domain}/")
 }
@@ -118,18 +123,25 @@ impl Aws {
 
 fn login_error(failure: &CredentialsError) -> SecretError {
     match failure {
+        // The chain ends with the instance metadata service, and does not say
+        // whether that has no credentials or gave no answer.
         CredentialsError::CredentialsNotLoaded(_) => error(
-            SecretErrorClass::NotConfigured,
-            "there are no AWS credentials in the gateway's environment",
+            SecretErrorClass::Unreachable,
+            "there are no AWS credentials in the gateway's environment, and none came from an \
+             instance metadata service",
         ),
         CredentialsError::ProviderTimedOut(_) => error(
             SecretErrorClass::Timeout,
             "the AWS login did not finish in time",
         ),
-        _ if aws_auth::credentials_refused(failure) || aws_auth::sts_refused(failure) => error(
+        _ if aws_auth::login_refused(failure) => error(
             SecretErrorClass::AuthFailed,
             "AWS refused the login; check the credentials, the role's trust policy and its \
              external ID",
+        ),
+        CredentialsError::InvalidConfiguration(_) => error(
+            SecretErrorClass::NotConfigured,
+            "the AWS configuration in the gateway's environment is not usable",
         ),
         _ => error(
             SecretErrorClass::Unreachable,
@@ -334,7 +346,7 @@ mod tests {
     async fn answers_are_classified_by_their_type() {
         let failure =
             |kind: &str| json!({"__type": kind, "Message": "canary", "message": "canary"});
-        let cases: [(u16, Value, &str); 12] = [
+        let cases: [(u16, Value, &str); 13] = [
             (400, failure("AccessDeniedException"), "permission_denied"),
             (400, failure("ResourceNotFoundException"), "not_found"),
             (
@@ -349,6 +361,7 @@ mod tests {
             (400, failure("ThrottlingException"), "throttled"),
             (400, failure("SomethingNew"), "not_configured"),
             (500, failure("InternalServiceError"), "unreachable"),
+            (403, failure("OptInRequired"), "permission_denied"),
             (200, json!({"SecretBinary": "Y2FuYXJ5"}), "invalid_value"),
             (200, json!("canary"), "not_configured"),
         ];
@@ -379,6 +392,14 @@ mod tests {
             (
                 "cn-north-1",
                 "https://secretsmanager.cn-north-1.amazonaws.com.cn/",
+            ),
+            (
+                "eusc-de-east-1",
+                "https://secretsmanager.eusc-de-east-1.amazonaws.eu/",
+            ),
+            (
+                "us-iso-east-1",
+                "https://secretsmanager.us-iso-east-1.c2s.ic.gov/",
             ),
         ] {
             assert_eq!(endpoint(region), expected);

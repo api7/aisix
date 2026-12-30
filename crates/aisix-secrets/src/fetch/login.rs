@@ -2,15 +2,16 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aisix_core::models::SecretErrorClass;
+use aisix_gateway::bridge::NOT_A_TOKEN;
 use aisix_gateway::BridgeError;
 use async_trait::async_trait;
+use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 use tracing::instrument::WithSubscriber;
-use tracing::subscriber::NoSubscriber;
 
 use super::{backoff, SecretError, SecretFetcher, SecretValue};
 
@@ -22,20 +23,22 @@ use super::{backoff, SecretError, SecretFetcher, SecretValue};
 const RELOGIN_DELAY: Duration = Duration::from_secs(60);
 const MAX_RELOGIN_DELAY: Duration = Duration::from_secs(3600);
 
-/// Bound on a login, or on renewing one. Below the read's own limit, so that
-/// a server that hangs is remembered as failing here and not asked by every
-/// secret in turn.
+/// Bound on a login, or on renewing one, unless the service has its own.
 pub(super) const LOGIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// A store that is read as someone. [`SignedIn`] keeps the login.
 #[async_trait]
-pub(super) trait Service: Send + Sync {
+pub(super) trait Service: Send + Sync + 'static {
     /// What a login gives and a read takes.
-    type Session: Clone + PartialEq + Send + Sync;
+    type Session: Clone + PartialEq + Send + Sync + 'static;
 
     /// Whether another login could turn out different from the last one.
     fn can_log_in_again(&self) -> bool {
         true
+    }
+
+    async fn login_timeout(&self) -> Duration {
+        LOGIN_TIMEOUT
     }
 
     async fn sign_in(&self) -> Result<Login<Self::Session>, SecretError>;
@@ -49,8 +52,8 @@ pub(super) struct Login<S> {
     pub(super) session: S,
     /// `None` when it does not expire, or nothing says when.
     pub(super) expires_at: Option<Instant>,
-    /// When the next read signs in again. A failure to do so leaves this one
-    /// in use until it expires.
+    /// When the next read starts another login. This one stays in use until
+    /// that succeeds, or it expires.
     pub(super) replace_at: Option<Instant>,
 }
 
@@ -83,8 +86,10 @@ pub(super) struct State<S> {
 
 /// A [`Service`] with its login, one at a time per store.
 pub(super) struct SignedIn<T: Service> {
-    pub(super) service: T,
-    pub(super) state: tokio::sync::Mutex<State<T::Session>>,
+    pub(super) service: Arc<T>,
+    pub(super) state: Arc<Mutex<State<T::Session>>>,
+    /// Held while a login is made or renewed.
+    pub(super) turn: Arc<tokio::sync::Mutex<()>>,
     /// By secret: the logins its refusals have cost since it could last be
     /// read, and when the next one may be.
     relogins: Mutex<HashMap<String, (u32, Instant)>>,
@@ -93,12 +98,13 @@ pub(super) struct SignedIn<T: Service> {
 impl<T: Service> SignedIn<T> {
     pub(super) fn new(service: T) -> Self {
         Self {
-            service,
-            state: tokio::sync::Mutex::new(State {
+            service: Arc::new(service),
+            state: Arc::new(Mutex::new(State {
                 login: None,
                 failures: 0,
                 failed: None,
-            }),
+            })),
+            turn: Arc::default(),
             relogins: Mutex::default(),
         }
     }
@@ -116,58 +122,89 @@ impl<T: Service> SignedIn<T> {
         true
     }
 
-    /// A session, signing in when there is none, it is `refused`, or it is
-    /// due to be replaced.
+    /// A session other than `refused`, signing in when there is none.
     async fn session(&self, refused: Option<&T::Session>) -> Result<T::Session, SecretError> {
-        let mut state = self.state.lock().await;
-        let usable = state
-            .login
-            .as_ref()
-            .filter(|login| login.is_live() && refused != Some(&login.session))
-            .map(|login| (login.session.clone(), login.is_due()));
-        if let Some((session, false)) = usable {
-            return Ok(session);
+        if let Some(held) = self.held(refused) {
+            return held;
         }
-        let usable = usable.map(|(session, _)| session);
-        if let Some(failed) = &state.failed {
-            if failed.retry_at.is_some_and(|at| Instant::now() < at) {
-                return usable.ok_or_else(|| failed.clone());
+        let turn = Arc::clone(&self.turn).lock_owned().await;
+        if let Some(held) = self.held(refused) {
+            return held;
+        }
+        self.log_in(turn).await.expect("the login task")
+    }
+
+    /// What there is without waiting: a session, whose replacement is started
+    /// when it is due, or why there can be none yet.
+    fn held(&self, refused: Option<&T::Session>) -> Option<Result<T::Session, SecretError>> {
+        let state = self.state.lock().expect("store login");
+        let resting = (state.failed.as_ref())
+            .filter(|failed| failed.retry_at.is_some_and(|at| Instant::now() < at));
+        let live = (state.login.as_ref())
+            .filter(|login| login.is_live() && refused != Some(&login.session));
+        let Some(login) = live else {
+            return resting.map(|failed| Err(failed.clone()));
+        };
+        if login.is_due() && resting.is_none() {
+            if let Ok(turn) = Arc::clone(&self.turn).try_lock_owned() {
+                drop(self.log_in(turn));
             }
         }
-        match bounded(self.service.sign_in()).await {
-            Ok(login) => {
-                let session = login.session.clone();
-                *state = State {
-                    login: Some(login),
-                    failures: 0,
-                    failed: None,
-                };
-                Ok(session)
-            }
-            Err(mut failed) => {
-                state.failures = state.failures.saturating_add(1);
-                failed.retry_at = Some(Instant::now() + backoff(state.failures));
-                state.failed = Some(failed.clone());
-                usable.ok_or(failed)
-            }
-        }
+        Some(Ok(login.session.clone()))
+    }
+
+    /// Sign in, in a task of its own: a read that is out of time must not
+    /// take the login with it, which costs a lease and may be good.
+    fn log_in(
+        &self,
+        turn: OwnedMutexGuard<()>,
+    ) -> tokio::task::JoinHandle<Result<T::Session, SecretError>> {
+        let service = Arc::clone(&self.service);
+        let state = Arc::clone(&self.state);
+        tokio::spawn(async move {
+            let login = bounded(service.login_timeout().await, service.sign_in()).await;
+            let mut state = state.lock().expect("store login");
+            let session = match login {
+                Ok(login) => {
+                    let session = login.session.clone();
+                    *state = State {
+                        login: Some(login),
+                        failures: 0,
+                        failed: None,
+                    };
+                    Ok(session)
+                }
+                Err(mut failed) => {
+                    state.failures = state.failures.saturating_add(1);
+                    failed.retry_at = Some(Instant::now() + backoff(state.failures));
+                    state.failed = Some(failed.clone());
+                    Err(failed)
+                }
+            };
+            drop(state);
+            drop(turn);
+            session
+        })
     }
 }
 
-/// `login`, failed when it takes too long. The code it shares with
-/// the providers logs every attempt; here only a change of state is logged.
-async fn bounded<L>(login: impl Future<Output = Result<L, SecretError>>) -> Result<L, SecretError> {
-    tokio::time::timeout(
-        LOGIN_TIMEOUT,
-        login.with_subscriber(NoSubscriber::default()),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(SecretError::new(
-            SecretErrorClass::Timeout,
-            "the login did not finish in time",
-        ))
-    })
+/// `login`, failed when it takes too long. The code it shares with the
+/// providers logs every attempt; here only a change of state is logged.
+async fn bounded<L>(
+    limit: Duration,
+    login: impl Future<Output = Result<L, SecretError>>,
+) -> Result<L, SecretError> {
+    // `NoSubscriber` would register, and make every log call in the process
+    // slower from then on.
+    let login = login.with_subscriber(tracing::Dispatch::none());
+    tokio::time::timeout(limit, login)
+        .await
+        .unwrap_or_else(|_| {
+            Err(SecretError::new(
+                SecretErrorClass::Timeout,
+                "the login did not finish in time",
+            ))
+        })
 }
 
 #[async_trait]
@@ -186,10 +223,8 @@ impl<T: Service> SecretFetcher for SignedIn<T> {
             let session = self.session(Some(&session)).await?;
             read = self.service.read(name, &session).await;
         }
-        if !matches!(
-            class(&read),
-            Some(SecretErrorClass::AuthFailed | SecretErrorClass::PermissionDenied)
-        ) {
+        // Any other failure does not tell whether it may be read by now.
+        if matches!(class(&read), None | Some(SecretErrorClass::NotFound)) {
             self.relogins.lock().expect("store relogins").remove(name);
         }
         read
@@ -244,6 +279,10 @@ pub(super) fn token_error(issuer: &str, error: BridgeError) -> SecretError {
             Unreachable,
             format!("the {issuer} login could not be reached: {cause}"),
         ),
+        BridgeError::TokenExchangeDecode(detail) if !detail.ends_with(NOT_A_TOKEN) => (
+            Unreachable,
+            format!("the answer to the {issuer} login broke off"),
+        ),
         BridgeError::TokenExchangeDecode(_) => (
             NotConfigured,
             format!("the answer to the {issuer} login is not a token"),
@@ -263,7 +302,8 @@ mod tests {
     struct Fake {
         logins: Mutex<u32>,
         failing: Mutex<Option<SecretErrorClass>>,
-        hanging: Mutex<bool>,
+        refusing: Mutex<Option<SecretErrorClass>>,
+        hanging: Mutex<Option<Duration>>,
     }
 
     #[async_trait]
@@ -276,8 +316,9 @@ mod tests {
                 *logins += 1;
                 *logins
             };
-            if *self.hanging.lock().unwrap() {
-                std::future::pending::<()>().await;
+            let hanging = *self.hanging.lock().unwrap();
+            if let Some(hanging) = hanging {
+                tokio::time::sleep(hanging).await;
             }
             match *self.failing.lock().unwrap() {
                 Some(class) => Err(SecretError::new(class, "it failed")),
@@ -286,7 +327,10 @@ mod tests {
         }
 
         async fn read(&self, _: &str, session: &u32) -> Result<SecretValue, SecretError> {
-            Ok(SecretValue::Text(session.to_string()))
+            match *self.refusing.lock().unwrap() {
+                Some(class) => Err(SecretError::new(class, "it failed")),
+                None => Ok(SecretValue::Text(session.to_string())),
+            }
         }
     }
 
@@ -295,6 +339,10 @@ mod tests {
             Ok(value) => Ok(value.select(None).unwrap()),
             Err(error) => Err(error.class.as_str()),
         }
+    }
+
+    async fn soon() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 
     fn logins(store: &SignedIn<Fake>) -> u32 {
@@ -308,12 +356,16 @@ mod tests {
             assert_eq!(read(&store).await.unwrap(), "1");
         }
         tokio::time::advance(Duration::from_secs(401)).await;
+        // No read waits for the replacement.
+        assert_eq!(read(&store).await.unwrap(), "1");
+        soon().await;
         assert_eq!(read(&store).await.unwrap(), "2");
 
         *store.service.failing.lock().unwrap() = Some(SecretErrorClass::Unreachable);
         tokio::time::advance(Duration::from_secs(401)).await;
         for _ in 0..3 {
             assert_eq!(read(&store).await.unwrap(), "2");
+            soon().await;
         }
         assert_eq!(logins(&store), 3, "not tried by every read");
         tokio::time::advance(Duration::from_secs(200)).await;
@@ -326,12 +378,47 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_login_that_hangs_is_given_up_and_not_repeated_by_every_secret() {
         let store = SignedIn::new(Fake::default());
-        *store.service.hanging.lock().unwrap() = true;
+        *store.service.hanging.lock().unwrap() = Some(Duration::MAX);
         let since = Instant::now();
         let reads = tokio::join!(read(&store), read(&store), read(&store));
         assert_eq!(reads, (Err("timeout"), Err("timeout"), Err("timeout")));
         assert_eq!(logins(&store), 1);
         assert_eq!(since.elapsed(), LOGIN_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_outlives_the_read_that_started_it() {
+        let store = SignedIn::new(Fake::default());
+        *store.service.hanging.lock().unwrap() = Some(Duration::from_secs(5));
+        let read_for = |seconds| tokio::time::timeout(Duration::from_secs(seconds), read(&store));
+        assert!(read_for(2).await.is_err());
+        assert_eq!(read_for(4).await, Ok(Ok("1".into())));
+        assert_eq!(logins(&store), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_read_that_is_allowed_forgets_the_refusals() {
+        let store = SignedIn::new(Fake::default());
+        let refuse = |class| *store.service.refusing.lock().unwrap() = class;
+        refuse(Some(SecretErrorClass::PermissionDenied));
+        assert_eq!(read(&store).await, Err("permission_denied"));
+        assert_eq!(logins(&store), 2);
+        for class in [
+            SecretErrorClass::Unreachable,
+            SecretErrorClass::Timeout,
+            SecretErrorClass::Throttled,
+        ] {
+            refuse(Some(class));
+            assert_eq!(read(&store).await, Err(class.as_str()));
+        }
+        refuse(Some(SecretErrorClass::PermissionDenied));
+        assert_eq!(read(&store).await, Err("permission_denied"));
+        assert_eq!(logins(&store), 2);
+        refuse(None);
+        read(&store).await.unwrap();
+        refuse(Some(SecretErrorClass::PermissionDenied));
+        assert_eq!(read(&store).await, Err("permission_denied"));
+        assert_eq!(logins(&store), 3);
     }
 
     #[test]
@@ -361,7 +448,12 @@ mod tests {
                 "refused",
             ),
             (
-                BridgeError::TokenExchangeDecode("canary".into()),
+                BridgeError::TokenExchangeDecode("canary: connection reset".into()),
+                "unreachable",
+                "broke off",
+            ),
+            (
+                BridgeError::TokenExchangeDecode(format!("canary: {NOT_A_TOKEN}")),
                 "not_configured",
                 "is not a token",
             ),

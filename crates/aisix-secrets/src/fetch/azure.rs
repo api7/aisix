@@ -269,6 +269,11 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(201)).await;
         tokio::time::resume();
+        // It is replaced behind this read.
+        assert_eq!(read(&store).await.unwrap(), "a");
+        while requests(&server, LOGIN).await < 2 || store.turn.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         // The second token is not accepted, which is worth a third.
         assert_eq!(read(&store).await.unwrap(), "c");
         assert_eq!(requests(&server, LOGIN).await, 3);
@@ -293,6 +298,8 @@ mod tests {
             (404, "SecretNotFound", None, "not_found"),
             (404, "", None, "not_configured"),
             (401, "Unauthorized", None, "auth_failed"),
+            (401, "", None, "auth_failed"),
+            (403, "", None, "permission_denied"),
             (429, "Throttled", None, "throttled"),
             (500, "InternalError", None, "unreachable"),
             (302, "", None, "not_configured"),
@@ -321,6 +328,24 @@ mod tests {
         assert_eq!(requests(&server, LOGIN).await, 1);
         let message = store.fetch("openai").await.unwrap_err().message;
         assert!(message.contains("AADSTS7000215"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_login_whose_answer_breaks_off_was_not_answered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 8192]).await;
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{\"access";
+            stream.write_all(answer).await.unwrap();
+        });
+        let config = serde_json::from_value(json!({"vault_url": url, "auth": {
+            "type": "client_secret", "tenant_id": "t", "client_id": "a", "client_secret": "s"}}))
+        .unwrap();
+        let azure = Azure::new(&config, Some(url), Arc::new(|_| None)).unwrap();
+        assert_eq!(read(&SignedIn::new(azure)).await, Err("unreachable"));
     }
 
     #[tokio::test]

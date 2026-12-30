@@ -229,9 +229,11 @@ pub(crate) fn denied(store: &str, status: StatusCode) -> SecretError {
     )
 }
 
-/// An answer that is neither the secret nor a refusal the store explains.
+/// An answer that is neither the secret nor a failure the store explains.
 pub(crate) fn unexpected(store: &str, status: StatusCode) -> SecretError {
     let class = match status {
+        StatusCode::UNAUTHORIZED => SecretErrorClass::AuthFailed,
+        StatusCode::FORBIDDEN => SecretErrorClass::PermissionDenied,
         StatusCode::TOO_MANY_REQUESTS => SecretErrorClass::Throttled,
         // Sealed, overloaded, or a proxy in front with nothing behind it.
         _ if status.is_server_error() => SecretErrorClass::Unreachable,
