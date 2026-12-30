@@ -2163,7 +2163,7 @@ async fn dispatch(
         },
     )
     .await;
-    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation)
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation)
         .await
         .map_err(&with_model)?;
     let bypass_chat_cache = bypass_chat_cache.into_inner();
@@ -2181,13 +2181,21 @@ async fn dispatch(
     // and dispatched in `dispatch_ensemble`, branched below.
     if attempt_models.len() == 1 && !virtual_entry.value.is_ensemble() {
         let only = &attempt_models[0].model;
-        let _provider = crate::dispatch::require_provider(only).map_err(with_model)?;
         // Pre-flight the PK-based two-tier dispatch so a missing
         // family/specialized bridge surfaces as 503 here, before
         // we commit to a long upstream call.
-        let pk_entry = crate::dispatch::resolve_provider_key(snapshot, only).map_err(with_model)?;
-        if ChatTarget::resolve(state, only, &pk_entry.value, native_body.as_ref()).is_none() {
-            return Err(with_model(ProxyError::ProviderUnavailable));
+        let usable = crate::dispatch::require_provider(only)
+            .and_then(|_| crate::dispatch::resolve_provider_key(snapshot, only))
+            .and_then(|pk_entry| {
+                ChatTarget::resolve(state, only, &pk_entry.value, native_body.as_ref())
+                    .map(|_| ())
+                    .ok_or(ProxyError::ProviderUnavailable)
+            });
+        if let Err(err) = usable {
+            // The chosen target was never called: a semantic router's
+            // request, reserved above, gives its reservation back.
+            std::mem::take(&mut reservation).refund().await;
+            return Err(with_model(err));
         }
     }
 
