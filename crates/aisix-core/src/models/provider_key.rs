@@ -47,6 +47,7 @@ pub struct ProviderKey {
     /// Upstream provider's API key. The gateway receives plaintext so it
     /// can authenticate to the upstream provider. Protect the configuration
     /// store and transport accordingly.
+    #[serde(deserialize_with = "crate::credential::deserialize")]
     #[schemars(length(min = 1))]
     pub api_key: String,
 
@@ -954,6 +955,30 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("invalid IP address"), "{err}");
+    }
+
+    #[test]
+    fn a_credential_is_read_without_what_surrounds_it() {
+        let read = |api_key: &str| {
+            let document = serde_json::json!({"display_name": "k", "api_key": api_key});
+            serde_json::from_value::<ProviderKey>(document)
+                .unwrap()
+                .api_key
+        };
+        for around in [
+            "\u{feff}",
+            "\u{200b}",
+            "\u{a0}",
+            " \r\n",
+            "\u{feff} \u{200b}\n",
+        ] {
+            for text in ["sk-1 a\u{feff}b", r#"{"region": "$secret://file/r"}"#] {
+                assert_eq!(read(&format!("{around}{text}{around}")), text);
+            }
+            // Refused as a reference, which is the whole value or none.
+            let reference = format!("{around}$secret://file/a");
+            assert_eq!(read(&reference), reference);
+        }
     }
 
     #[test]

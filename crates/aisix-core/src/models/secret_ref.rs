@@ -146,7 +146,7 @@ fn is_store_name(name: &str) -> bool {
 /// part of the message a caller gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SecretErrorClass {
-    /// The store refused the gateway's own login.
+    /// The store refused the gateway's own login, or the gateway has none.
     AuthFailed,
     /// The login works but may not read this secret.
     PermissionDenied,

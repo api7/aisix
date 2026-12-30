@@ -706,6 +706,26 @@ describe("what the control plane is told about the stores", () => {
   }, 3 * REFRESHED_MS + 60_000);
 });
 
+type Received = { path: string; headers: IncomingMessage["headers"]; body: string };
+
+/** A server that answers with a status and a JSON or XML text, and keeps what it received. */
+async function listen(servers: Server[], answer: (r: Received) => [number, string]) {
+  const received: Received[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+    req.on("end", () => {
+      const request = { path: req.url ?? "", headers: req.headers, body };
+      received.push(request);
+      const [status, text] = answer(request);
+      res.writeHead(status, text.startsWith("{") ? { "content-type": "application/json" } : {}).end(text);
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  servers.push(server);
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, received };
+}
+
 describe("AWS Secrets Manager", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
@@ -717,34 +737,16 @@ describe("AWS Secrets Manager", () => {
     for (const server of servers) await new Promise((done) => server.close(done));
   });
 
-  type Received = { headers: IncomingMessage["headers"]; body: string };
-  const listen = async (answer: (r: Received) => [number, string]) => {
-    const received: Received[] = [];
-    const server = createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk: Buffer) => (body += chunk.toString()));
-      req.on("end", () => {
-        const request = { headers: req.headers, body };
-        received.push(request);
-        const [status, text] = answer(request);
-        res.writeHead(status).end(text);
-      });
-    });
-    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-    servers.push(server);
-    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, received };
-  };
-
   test("is read as an assumed role, and a new value is followed", async () => {
     let version = "one";
     const denied = (code: string) => JSON.stringify({ __type: code, Message: "leaked detail" });
-    const manager = await listen(({ headers, body }) => {
+    const manager = await listen(servers, ({ headers, body }) => {
       const { SecretId } = JSON.parse(body) as { SecretId: string };
       if (!headers.authorization?.includes("Credential=ASSUMED/")) return [400, denied("UnrecognizedClientException")];
       if (SecretId !== "/ai//openai") return [400, denied("AccessDeniedException")];
       return [200, JSON.stringify({ SecretString: JSON.stringify({ key: `sk-aws-${version}` }) })];
     });
-    const sts = await listen(({ body }) => {
+    const sts = await listen(servers, ({ body }) => {
       const form = new URLSearchParams(body);
       if (form.get("Action") !== "AssumeRole") return [403, ""];
       if (form.get("RoleArn") !== "arn:aws:iam::1:role/r" || form.get("ExternalId") !== "ext") return [403, ""];
@@ -903,5 +905,108 @@ describe("files, with resources.yaml", () => {
     expect(await sent()).toBe("Bearer sk-file-two");
     const output = await outputUpTo(app, await chat(app, "escaped"));
     for (const value of ["sk-outside", "sk-file-one", "sk-file-two"]) expect(output).not.toContain(value);
+  }, 60_000);
+});
+
+describe("a credential behind a byte order mark", () => {
+  let app: SpawnedApp | undefined;
+  let dir: string | undefined;
+  const servers: Server[] = [];
+
+  afterAll(async () => {
+    await app?.exit();
+    for (const server of servers) await new Promise((done) => server.close(done));
+    if (dir) await rm(dir, { recursive: true });
+  });
+
+  test("is the credential, from a file and from the environment, and a JSON one is never sent as a key", async () => {
+    const entra = await listen(servers, () => [200, JSON.stringify({ access_token: "entra-token", expires_in: 3600 })]);
+    const upstream = await listen(servers, () => [
+      200,
+      JSON.stringify({
+        id: "c",
+        object: "chat.completion",
+        created: 1,
+        model: "g",
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+    ]);
+    // Each its own secret, so that each has to sign in.
+    const application = (client_secret: string) =>
+      JSON.stringify({ tenant_id: "tenant", client_id: "client", client_secret, authority_host: entra.url });
+    dir = await mkdtemp(join(tmpdir(), "aisix-e2e-bom-"));
+    for (const [name, text] of Object.entries({
+      entra: application("canary-file"),
+      "cut-off": application("canary-cut-off").slice(0, -1),
+      plain: "sk-plain",
+      members: JSON.stringify({ key: "sk-member" }),
+    })) {
+      await writeFile(join(dir, name), `\ufeff${text}\n`);
+    }
+
+    const azure = { provider: "azure", adapter: "azure-openai", api_base: upstream.url };
+    const openai = { provider: "openai", api_base: `${upstream.url}/v1` };
+    const keys = {
+      "entra-file": { ...azure, api_key: "$secret://file/entra" },
+      "entra-env": { ...azure, api_key: "${ENTRA}" },
+      "entra-cut-off": { ...azure, api_key: "$secret://file/cut-off" },
+      "plain-file": { ...openai, api_key: "$secret://file/plain" },
+      "plain-env": { ...openai, api_key: "${PLAIN}" },
+      member: { ...openai, api_key: "$secret://file/members#key" },
+    };
+    const injected = ["entra-file", "entra-env", "entra-cut-off"] as const;
+    app = await spawnApp({
+      logLevel: "info",
+      extra: { secrets: { file_dir: dir } },
+      extraEnv: { ENTRA: `\ufeff${application("canary-env")}`, PLAIN: "\u200bsk-env\ufeff" },
+      resourcesFile: JSON.stringify({
+        _format_version: "2",
+        provider_keys: Object.entries(keys).map(([name, key]) => ({ id: fileId(`${name}-pk`), display_name: name, ...key })),
+        models: Object.entries(keys).map(([name, { provider }]) => ({
+          id: fileId(name),
+          display_name: name,
+          provider,
+          model_name: "g",
+          provider_key_id: fileId(`${name}-pk`),
+        })),
+        passthrough_routes: injected.map((name) => ({
+          id: fileId(`${name}-route`),
+          name,
+          path_prefix: `/${name}`,
+          target_url: upstream.url,
+          provider_key_id: fileId(`${name}-pk`),
+        })),
+        api_keys: [
+          { id: fileId("caller"), key_hash: keyHash(CALLER), allowed_models: ["*"], allowed_routes: ["*"] },
+        ],
+      }),
+    });
+
+    for (const [model, value] of [
+      ["entra-file", "entra-token"],
+      ["entra-env", "entra-token"],
+      ["plain-file", "sk-plain"],
+      ["plain-env", "sk-env"],
+      ["member", "sk-member"],
+    ]) {
+      const res = await chat(app, model);
+      expect(res.status, `${model}: ${await res.text()}`).toBe(200);
+      expect(upstream.received.at(-1)!.headers.authorization, model).toBe(`Bearer ${value}`);
+    }
+    expect(entra.received.map((r) => new URLSearchParams(r.body).get("client_secret"))).toEqual(["canary-file", "canary-env"]);
+
+    const served = upstream.received.length;
+    const refused = await chat(app, "entra-cut-off");
+    expect(refused.status).toBe(401);
+    expect(await errorText(refused)).not.toContain("canary");
+    for (const name of injected) {
+      const res = await fetch(`${app.proxyUrl}/${name}/files`, { headers: { authorization: `Bearer ${CALLER}` } });
+      expect(res.status, name).toBe(400);
+      expect(await errorText(res), name).toContain("structured credential");
+    }
+    expect(upstream.received).toHaveLength(served);
+    expect(JSON.stringify(upstream.received)).not.toContain("canary");
+    expect(await outputUpTo(app, await chat(app, "entra-cut-off"))).not.toContain("canary");
   }, 60_000);
 });
