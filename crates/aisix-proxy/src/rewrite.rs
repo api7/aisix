@@ -273,6 +273,31 @@ mod tests {
         }
     }
 
+    /// The answer to HEAD has its `content-length` in front of the request id
+    /// with rewrites and behind it without them, as it always had.
+    #[tokio::test]
+    async fn an_answer_to_head_keeps_the_order_of_its_headers() {
+        use tower::ServiceExt;
+
+        let (length, id) = ("content-length", "x-aisix-request-id");
+        for (rules, expected) in [
+            (vec![], [id, length]),
+            (vec![rule("^/old/", "/")], [length, id]),
+        ] {
+            let request = Request::head("/livez")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router_with_rules(rules).oneshot(request).await.unwrap();
+            let names: Vec<_> = response
+                .headers()
+                .keys()
+                .map(|name| name.as_str())
+                .filter(|name| [length, id].contains(name))
+                .collect();
+            assert_eq!(names, expected);
+        }
+    }
+
     #[tokio::test]
     async fn host_scoping_uses_inbound_authority_and_first_complete_match_once() {
         use tower::ServiceExt;
