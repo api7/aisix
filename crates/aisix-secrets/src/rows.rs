@@ -140,8 +140,17 @@ fn references<T: CredentialFields>(row: &T) -> Vec<Reference> {
     let in_store = T::kind() == "secret_stores";
     row.clone().visit_credentials(&mut |field, value| {
         if SecretRef::is_mentioned(value) {
+            // A member name with a dot in it can make two paths alike.
+            let alike = |field: &str| found.iter().any(|r: &Reference| r.field == field);
+            let mut unique = field.to_owned();
+            for n in 2.. {
+                if !alike(&unique) {
+                    break;
+                }
+                unique = format!("{field} ({n})");
+            }
             found.push(Reference {
-                field: field.to_owned(),
+                field: unique,
                 parsed: SecretRef::parse(value).and_then(|reference| {
                     if in_store && reference.store != FILE_STORE {
                         return Err("a secret store's own credential can only refer to `file`");

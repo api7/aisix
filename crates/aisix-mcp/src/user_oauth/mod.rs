@@ -877,12 +877,11 @@ impl UserOAuthManager {
         // Past this point a proactive refresh can fall back on the token it
         // was replacing, for what is left of its life.
         let fallback = replacing.fallback(&record, now);
-        if let Err(failure) = server.require_client_secret() {
+        if let (Some(unresolved), Err(failure)) =
+            (&server.unresolved_secret, server.require_client_secret())
+        {
             return fallback.ok_or_else(|| {
-                UserOAuthError::with_diagnostic(
-                    failure,
-                    "the server's client secret could not be read from its secret store",
-                )
+                UserOAuthError::with_diagnostic(failure, format!("MCP server {unresolved}"))
             });
         }
 
@@ -1457,6 +1456,25 @@ mod tests {
             .begin_upstream(&server, "https://gw.example/cb", "s", "c", None)
             .await;
         assert_eq!(started.err(), Some(UserOAuthFailure::Unavailable));
+
+        // A token that has not ended needs no client secret.
+        let held = UserSubject::member("signed-in");
+        manager.remember(
+            &token_key(&server, &held),
+            &TokenRecord {
+                access_token: "held".to_owned(),
+                refresh_token: None,
+                expires_at: Some(unix_now() + 3600),
+                resource: None,
+                registered_client: None,
+                redirect_uri: None,
+                issuer: None,
+            },
+        );
+        assert_eq!(
+            manager.access_token(&server, &held).await.as_deref(),
+            Ok("held")
+        );
 
         server.unresolved_secret = None;
         assert_eq!(

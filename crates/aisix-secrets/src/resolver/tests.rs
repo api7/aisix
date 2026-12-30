@@ -829,6 +829,51 @@ async fn start_up_waits_for_each_secret_and_not_for_one_of_its_store() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn start_up_waits_for_a_reference_written_after_its_secret_was_read() {
+    for (answer, value) in [(true, Ok("v2".to_owned())), (false, Err(()))] {
+        let mut bench = Bench::new(None);
+        bench.hold("a", json!({"k": "v"}));
+        bench.fail("b", SecretErrorClass::Timeout);
+        bench.stage(STORE, "s", vault("t"));
+        bench.stage(KEY, "k", key("$secret://vault/a#k"));
+        bench.put(KEY, "k2", key("$secret://vault/b#k"));
+        soon().await;
+        bench.fail("a", SecretErrorClass::Unreachable);
+        bench.put(KEY, "k2", key("$secret://vault/a#other"));
+        soon().await;
+        assert!(bench.api_key("k2").is_err());
+        assert!(!bench.resolver.has_started());
+        if answer {
+            bench.hold("a", json!({"k": "v", "other": "v2"}));
+        } else {
+            bench.fail("a", SecretErrorClass::NotFound);
+        }
+        refresh().await;
+        assert_eq!(bench.api_key("k2").map_err(|_| ()), value);
+        assert!(bench.resolver.has_started());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn references_whose_paths_read_alike_are_told_apart() {
+    let mut bench = Bench::with_store();
+    bench.hold("a", json!({"k": "v"}));
+    let mut row = key("sk-1");
+    row["request"] = json!({"default_body_fields": {
+        "x.y": "$secret://vault/a#k", "x": {"y": "$secret://vault/b#k"},
+    }});
+    bench.put(KEY, "k", row.clone());
+    soon().await;
+    let failing = bench.resolver.status().failing;
+    assert_eq!(failing.len(), 1, "{failing:?}");
+    row["request"]["default_body_fields"]["x.y"] = json!("$secret://vault/c#k");
+    bench.put(KEY, "k", row);
+    soon().await;
+    assert_eq!(bench.failing().len(), 2, "{:?}", bench.failing());
+    assert_eq!(bench.count("vault failing"), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_store_that_hangs_delays_no_other_store() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a"), "v").unwrap();

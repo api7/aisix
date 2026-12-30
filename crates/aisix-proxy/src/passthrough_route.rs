@@ -709,9 +709,8 @@ async fn dispatch(
                     &auth,
                 )
             })?;
-            crate::dispatch::require_resolved(&entry.value)
-                .map_err(|e| RouteError::of(ProxyError::Bridge(e), &auth))?;
-            if entry.value.api_key.is_empty() {
+            // One that is missing for now is refused once the body is noted.
+            if entry.value.api_key.is_empty() && entry.value.unresolved_secret.is_none() {
                 return Err(RouteError::of(
                     ProxyError::InvalidRequest(format!(
                         "passthrough route {:?} provider_key has empty api_key",
@@ -970,6 +969,10 @@ async fn dispatch(
         Some(decoded) => decoded.unwrap_or_default(),
     };
     crate::usage_attr::note_failure_request(snapshot, || capture(&readable_body));
+    if let Some(pk) = &pk_entry {
+        crate::dispatch::require_resolved(&pk.value)
+            .map_err(|e| RouteError::of(ProxyError::Bridge(e), &auth))?;
+    }
     let raw_shape = detect_raw_usage_shape(protocol, &readable_body);
     let metering = metering_protocol(protocol, raw_shape, &path);
     // The alias the caller addressed, for the usage event's attribution.

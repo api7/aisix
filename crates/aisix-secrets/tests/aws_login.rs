@@ -187,6 +187,18 @@ async fn the_environments_identity_assumes_the_role_and_renews_it() {
     let shown = format!("{:?}", gateway.0.status());
     assert!(!shown.contains("canary"), "{shown}");
 
+    // An STS that has had enough for now has not refused the role.
+    Mock::given(body_string_contains("ExternalId=ext-2"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&sts)
+        .await;
+    let auth = json!({"type": "default_chain", "role_arn": ROLE, "external_id": "ext-2"});
+    let gateway = Gateway::new(&manager.uri(), auth);
+    gateway
+        .until("a throttled login", |g| g.failing().is_some())
+        .await;
+    assert_eq!(gateway.failing(), Some("unreachable"));
+
     // A container's endpoint that refuses, one that is set up wrong, and no
     // identity at all: only the last says nothing about what is wrong.
     let refusing = MockServer::builder().start().await;

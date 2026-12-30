@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import {
   fileId,
   keyHash,
+  outputUpTo,
   secretClouds,
   spawnApp,
   startOpenAiUpstream,
@@ -95,7 +96,7 @@ describe("credentials read from a cloud's secret service", () => {
           headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
           body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
         });
-        return { status: res.status, text: await res.text() };
+        return { status: res.status, text: await res.text(), res };
       };
       const serves = async (values: Record<string, string>) => {
         for (const [store] of connections) {
@@ -119,8 +120,9 @@ describe("credentials read from a cloud's secret service", () => {
 
       const second = await version();
       await waitConfigPropagation(() => serves(second), SEEN_MS);
+      const output = await outputUpTo(app, (await chat(`${connections[0][0]}-denied`)).res);
       for (const value of [...Object.values(first), ...Object.values(second)]) {
-        expect(app.output()).not.toContain(value);
+        expect(output).not.toContain(value);
       }
     },
   );

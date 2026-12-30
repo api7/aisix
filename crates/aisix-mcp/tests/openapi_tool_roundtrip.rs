@@ -277,6 +277,18 @@ async fn a_missing_credential_fails_the_call_and_not_the_listing() {
             "{auth_type}: {message}"
         );
     }
+
+    // A caller that brings the credential in the slot the server names needs
+    // none of the gateway's.
+    let mut entry = std::sync::Arc::unwrap_or_clone(entry("api_key"));
+    entry.value.api_key_header = Some(INVENTORY_HEADER.into());
+    let bridge = aisix_mcp::OpenApiBridge::new(std::sync::Arc::new(entry))
+        .with_forwarded_client_headers(vec![(
+            http::HeaderName::try_from(INVENTORY_HEADER.to_ascii_lowercase()).unwrap(),
+            http::HeaderValue::from_static("caller"),
+        )]);
+    let err = bridge.call_tool("lookup", json!({})).await.unwrap_err();
+    assert!(!err.to_string().contains("secret store"), "{err}");
 }
 
 #[tokio::test]

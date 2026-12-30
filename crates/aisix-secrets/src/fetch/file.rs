@@ -1,7 +1,7 @@
 //! Files below the gateway's `secrets.file_dir`.
 
 use std::collections::HashSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -91,20 +91,22 @@ fn read(dir: &Path, name: &str) -> Result<SecretValue, SecretError> {
             "the file is outside the gateway's `secrets.file_dir`",
         ));
     }
-    let metadata = path.metadata().map_err(io_error)?;
-    if !metadata.is_file() {
+    if !path.metadata().map_err(io_error)?.is_file() {
         return Err(SecretError::new(
             SecretErrorClass::InvalidValue,
             "the path is not a file",
         ));
     }
-    if metadata.len() > MAX_BYTES as u64 {
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|file| file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(io_error)?;
+    if bytes.len() > MAX_BYTES {
         return Err(SecretError::new(
             SecretErrorClass::InvalidValue,
             "the file is larger than 1 MiB",
         ));
     }
-    let bytes = std::fs::read(&path).map_err(io_error)?;
     let text = String::from_utf8(bytes).map_err(|_| {
         SecretError::new(SecretErrorClass::InvalidValue, "the file is not UTF-8 text")
     })?;
@@ -216,5 +218,14 @@ mod tests {
         assert_eq!(class(dir, "binary"), "invalid_value");
         assert_eq!(class(dir, "large"), "invalid_value");
         assert_eq!(class(&dir.join("no-such-dir"), "a"), "not_configured");
+    }
+
+    /// The size a file states is not where a read of it has to end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_larger_than_it_says_is_refused() {
+        let (proc, name) = (Path::new("/proc"), "kallsyms");
+        assert_eq!(proc.join(name).metadata().unwrap().len(), 0);
+        assert_eq!(class(proc, name), "invalid_value");
     }
 }

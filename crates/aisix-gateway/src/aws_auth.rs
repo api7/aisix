@@ -541,10 +541,11 @@ impl CredentialSource {
                 // A refusal (access denied, malformed role) is the
                 // configuration's to fix; anything else may pass.
                 let status = e.raw_response().map(|r| r.status().as_u16());
-                let throttled = e.as_service_error().and_then(|s| {
-                    use aws_sdk_sts::error::ProvideErrorMetadata as _;
-                    s.code().map(|c| c.contains("Throttl"))
-                }) == Some(true);
+                let throttled = status == Some(429)
+                    || e.as_service_error().and_then(|s| {
+                        use aws_sdk_sts::error::ProvideErrorMetadata as _;
+                        s.code().map(|c| c.contains("Throttl"))
+                    }) == Some(true);
                 match status {
                     Some(400..=499) if !throttled => {
                         CredentialsError::invalid_configuration(RoleRefused(msg))

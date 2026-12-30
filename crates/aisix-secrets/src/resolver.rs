@@ -159,7 +159,10 @@ struct Secret {
     /// The clock at the start of the last read.
     started: u64,
     in_flight: bool,
-    was_read: bool,
+    /// The clock at the start of the last read that gave a value.
+    last_read: Option<u64>,
+    /// A row waits for a value that is read after this.
+    awaited: Option<u64>,
     /// What the last finished read gave.
     outcome: Option<Outcome>,
     failures: u32,
@@ -599,6 +602,7 @@ impl State {
                 key: Some(String::new()),
             };
             let secret = self.secrets.0.entry(key).or_default();
+            secret.awaited = after;
             let refused = match store {
                 None => Some(SecretError::new(
                     SecretErrorClass::NotConfigured,
@@ -634,12 +638,15 @@ impl State {
         }
     }
 
-    /// Whether every secret was read once, or its last read was refused.
+    /// Whether every secret was read once, or its last read was refused. What
+    /// was read before a row that waits for the secret was written says
+    /// nothing about that row.
     fn every_secret_answered(&self) -> bool {
         self.secrets.0.values().all(|secret| {
-            secret.was_read
-                || matches!(&secret.outcome, Some(Outcome { result: Err(error), .. })
-                    if error.is_answer())
+            let counts = |read: u64| secret.awaited.is_none_or(|after| read > after);
+            secret.last_read.is_some_and(counts)
+                || matches!(&secret.outcome, Some(Outcome { read, result: Err(error) })
+                    if counts(*read) && error.is_answer())
         })
     }
 
@@ -695,7 +702,7 @@ impl State {
         let now = SystemTime::now();
         let failure = match &read.result {
             Ok(value) => {
-                secret.was_read = true;
+                secret.last_read = Some(read.started);
                 store.last_success = Some(now);
                 let value = match secret.outcome.as_ref().map(|outcome| &outcome.result) {
                     Some(Ok(before)) if **before == *value => Arc::clone(before),

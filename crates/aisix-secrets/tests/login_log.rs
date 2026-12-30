@@ -55,7 +55,7 @@ async fn a_failed_login_logs_one_line_and_silences_no_provider() {
 
     let store: SecretStore = serde_json::from_value(json!({
         "name": "azure", "type": "azure",
-        "azure": {"vault_url": "http://127.0.0.1:1", "auth": {"type": "default_chain"}},
+        "azure": {"vault_url": "https://aisix.vault.azure.net", "auth": {"type": "default_chain"}},
     }))
     .unwrap();
     let key: ProviderKey =
@@ -75,6 +75,7 @@ async fn a_failed_login_logs_one_line_and_silences_no_provider() {
     while logged("has no current value") == 0 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert_eq!(logged("class=\"unreachable\""), 1, "the login was tried");
     assert_eq!(logged(SHARED), 0);
     assert_eq!(LevelFilter::current(), LevelFilter::INFO);
 

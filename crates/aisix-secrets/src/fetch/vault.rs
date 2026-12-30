@@ -285,7 +285,7 @@ impl VaultFetcher {
             }
             _ => {
                 tracing::debug!(
-                    address = %vault.address,
+                    address = %vault.address.origin().ascii_serialization(),
                     "the Vault login token could not be renewed; using it until it expires"
                 );
             }
@@ -666,6 +666,48 @@ mod tests {
         elapse(100).await;
         read(&fetcher).await.unwrap();
         assert_eq!(requests(&server, LOGIN).await, 2);
+    }
+
+    /// An address may carry a password, for a proxy in front of Vault.
+    #[tokio::test]
+    async fn a_failed_renewal_is_logged_without_the_addresss_password() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let server = MockServer::builder().start().await;
+        Mock::given(path(LOGIN))
+            .respond_with(login("t", 300))
+            .mount(&server)
+            .await;
+        Mock::given(path(SECRET))
+            .respond_with(secret("a"))
+            .mount(&server)
+            .await;
+        let mut config = config(&server, approle());
+        config.address = config.address.replace("://", "://proxy:canary@");
+        let fetcher = fetcher(&config);
+        assert_eq!(read(&fetcher).await.unwrap(), "a");
+        elapse(201).await;
+        fetcher.renew_if_due().await;
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("could not be renewed"), "{log}");
+        assert!(log.contains(&server.uri()), "{log}");
+        assert!(!log.contains("canary"), "{log}");
     }
 
     #[tokio::test]

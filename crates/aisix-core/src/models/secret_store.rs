@@ -381,16 +381,17 @@ debug_as_type! {
 
 impl SecretStore {
     /// The store's own credentials: the fields that accept a
-    /// `$secret://file/…` reference.
+    /// `$secret://file/…` reference. A row may carry the configuration of
+    /// another type too, which nothing reads.
     pub(super) fn visit_own_credentials(&mut self, visit: &mut VisitCredential<'_>) {
-        if let Some(vault) = &mut self.vault {
+        if let (SecretStoreType::Vault, Some(vault)) = (self.store_type, &mut self.vault) {
             match &mut vault.auth {
                 VaultAuth::Token { token, .. } => visit("vault.auth.token", token),
                 VaultAuth::Approle { secret_id, .. } => visit("vault.auth.secret_id", secret_id),
                 VaultAuth::Kubernetes { .. } => {}
             }
         }
-        if let Some(aws) = &mut self.aws {
+        if let (SecretStoreType::Aws, Some(aws)) = (self.store_type, &mut self.aws) {
             match &mut aws.auth {
                 AwsStoreAuth::DefaultChain { .. } => {}
                 AwsStoreAuth::Static {
@@ -407,7 +408,7 @@ impl SecretStore {
                 }
             }
         }
-        if let Some(azure) = &mut self.azure {
+        if let (SecretStoreType::Azure, Some(azure)) = (self.store_type, &mut self.azure) {
             match &mut azure.auth {
                 AzureStoreAuth::DefaultChain => {}
                 AzureStoreAuth::ClientSecret { client_secret, .. } => {
@@ -415,7 +416,7 @@ impl SecretStore {
                 }
             }
         }
-        if let Some(gcp) = &mut self.gcp {
+        if let (SecretStoreType::Gcp, Some(gcp)) = (self.store_type, &mut self.gcp) {
             match &mut gcp.auth {
                 GcpStoreAuth::DefaultChain => {}
                 GcpStoreAuth::ServiceAccount {
@@ -609,6 +610,20 @@ mod tests {
             validate_secret_store_lenient(&document).unwrap_or_else(|e| panic!("{document}: {e}"));
             serde_json::from_value::<SecretStore>(document).expect("stored row loads");
         }
+    }
+
+    #[test]
+    fn the_configuration_of_another_type_holds_no_credential_of_the_store() {
+        let mut document = vault(json!({"type": "token", "token": "t"}));
+        document["gcp"] = json!({"project_id": "p", "auth": {
+            "type": "service_account", "service_account_json": "$secret://file/absent",
+        }});
+        let mut store: SecretStore = serde_json::from_value(document).unwrap();
+        let mut seen = Vec::new();
+        crate::models::CredentialFields::visit_credentials(&mut store, &mut |path, _| {
+            seen.push(path.to_owned());
+        });
+        assert_eq!(seen, ["vault.auth.token"]);
     }
 
     #[test]

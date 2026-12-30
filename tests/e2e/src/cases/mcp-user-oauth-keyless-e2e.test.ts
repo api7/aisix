@@ -1993,13 +1993,13 @@ describe("a login client secret read from a secret store", () => {
       await seedEnvironment(seed, app.proxyUrl, referring, upstream, upstream);
       const main = `${app.proxyUrl}/mcp/main`;
       const authorize = async () => {
-        const res = await fetch(authorizeUrl(main), { redirect: "manual" }).catch(() => undefined);
-        return res && { status: res.status, text: await res.text(), location: res.headers.get("location") ?? "" };
+        const res = await fetch(authorizeUrl(main), { redirect: "manual" });
+        return { status: res.status, text: await res.text(), location: res.headers.get("location") ?? "" };
       };
-      await waitConfigPropagation(async () => (await authorize())?.text.includes("mcp_oauth_misconfigured") ?? false);
+      await waitConfigPropagation(async () => (await authorize()).text.includes("mcp_oauth_misconfigured"));
 
       await writeFile(join(secrets, "login"), "login-secret\n");
-      await waitConfigPropagation(async () => (await authorize())?.location.startsWith(provider.url) ?? false);
+      await waitConfigPropagation(async () => (await authorize()).location.startsWith(provider.url));
       provider.claims = claimsOf("alice");
       await signInByHand(main);
       expect(provider.tokenRequests.map((r) => r.client_secret)).toEqual(["login-secret"]);

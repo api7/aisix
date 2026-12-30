@@ -9,6 +9,7 @@ import {
   EtcdClient,
   fileId,
   keyHash,
+  outputUpTo,
   scrapeMetrics,
   SeedClient,
   spawnApp,
@@ -411,6 +412,9 @@ describe("credentials read from Vault", () => {
 
   test("a new version reaches requests and guardrail clients with no configuration change, and never half of it", async (ctx) => {
     if (!reachable) return ctx.skip();
+    const from = upstream.receivedRequests.length;
+    const first = await chat(app, "main");
+    expect(first.status, await first.text()).toBe(200);
     await vault.write(`${base}/main`, v2);
     await waitConfigPropagation(async () => {
       for (const model of ["main", "moderated"]) {
@@ -424,15 +428,17 @@ describe("credentials read from Vault", () => {
     }, REFRESHED_MS);
     const pairs = new Set(
       upstream.receivedRequests
+        .slice(from)
         .filter((r) => r.headers["x-tenant"])
         .map((r) => `${r.headers.authorization} ${r.headers["x-tenant"]}`),
     );
     expect(pairs).toEqual(new Set([`Bearer ${v1.api_key} ${v1.tenant}`, `Bearer ${v2.api_key} ${v2.tenant}`]));
 
     // Nothing the gateway wrote quotes a value, of either version.
-    await waitForLogLine(app, (l) => l.includes("key_missing"), "the failing reference");
+    const output = await outputUpTo(app, await chat(app, "main"));
+    expect(output).toContain("key_missing");
     for (const value of [...Object.values(v1), ...Object.values(v2), vault.token]) {
-      expect(app.output()).not.toContain(value);
+      expect(output).not.toContain(value);
     }
   }, REFRESHED_MS + 20_000);
 });
@@ -810,9 +816,10 @@ describe("AWS Secrets Manager", () => {
 
     version = "two";
     await waitConfigPropagation(async () => (await sent("aws")) === "Bearer sk-aws-two", REFRESHED_MS);
-    await waitForLogLine(app, (l) => l.includes("no permission, or the secret does not exist"), "the denied secret");
-    expect(app.output()).not.toContain("leaked detail");
-    expect(app.output()).not.toContain("sk-aws-");
+    const output = await outputUpTo(app, await chat(app, "aws"));
+    expect(output).toContain("no permission, or the secret does not exist");
+    expect(output).not.toContain("leaked detail");
+    expect(output).not.toContain("sk-aws-");
   }, REFRESHED_MS + 40_000);
 });
 
@@ -863,6 +870,7 @@ describe("files, with resources.yaml", () => {
     };
     app = await spawnApp({
       admin: true,
+      logLevel: "info",
       resourcesFile: JSON.stringify(resources),
       extra: { secrets: { file_dir: mount } },
     });
@@ -874,7 +882,6 @@ describe("files, with resources.yaml", () => {
     };
     expect(await sent()).toBe("Bearer sk-file-one");
     expect(await errorText(await chat(app, "escaped"))).toContain("secret store");
-    expect(app.output()).not.toContain("sk-outside");
 
     // What the Admin API shows is the reference.
     const shown = await fetch(`${app.adminUrl}/admin/v1/provider_keys`, {
@@ -894,5 +901,7 @@ describe("files, with resources.yaml", () => {
     app.signal("SIGHUP");
     await waitForLogLine(app, (l) => l.includes("nowhere"), "the refused reload");
     expect(await sent()).toBe("Bearer sk-file-two");
+    const output = await outputUpTo(app, await chat(app, "escaped"));
+    for (const value of ["sk-outside", "sk-file-one", "sk-file-two"]) expect(output).not.toContain(value);
   }, 60_000);
 });
