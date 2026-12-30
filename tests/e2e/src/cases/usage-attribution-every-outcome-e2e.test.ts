@@ -229,7 +229,7 @@ describe("usage rows and metrics name the request on every outcome", () => {
       key: { provider: "acme", adapter: undefined },
     });
     secondKeyId = (
-      await model("ueo-limited", `${failing.baseUrl}/v1`, { model: { rate_limit: { rpm: 1 } } })
+      await model("ueo-limited", `${failing.baseUrl}/v1`, { model: { rate_limit: { rpm: 1, window_type: "sliding" } } })
     ).key;
     const group = (name: string, targets: string[]) =>
       seed.createModel({
