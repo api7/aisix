@@ -509,6 +509,10 @@ struct Cell {
     )>,
     /// See [`note_semantic_decision`].
     semantic: Option<aisix_obs::SemanticAccessLog>,
+    /// See [`note_target_refusal`].
+    target_refusal: Option<TargetRefusal>,
+    /// See [`hold_latency_probe`].
+    latency_probe: Option<Arc<()>>,
     /// See [`note_error_source`].
     noted_error_source: Option<aisix_obs::ErrorSource>,
     /// See [`note_relayed_error_body`].
@@ -1015,6 +1019,28 @@ impl RequestAttribution {
     pub(crate) fn observe_responses_finish(&self) {
         self.lock().responses_finish = Some(aisix_obs::ResponsesFinishObserver::default());
         self.bodies.capturing_output.store(true, Ordering::Relaxed);
+    }
+
+    /// Count the refusal [`note_target_refusal`] holds, once the request has
+    /// ended as a 429.
+    pub(crate) fn count_target_refusal(&self, metrics: &aisix_obs::Metrics) {
+        let refused = self.lock().target_refusal.take();
+        if let Some(refused) = refused {
+            metrics.record_ratelimit_rejection(
+                &refused.scope,
+                refused.layer,
+                refused
+                    .policy
+                    .as_ref()
+                    .map(|(id, name)| (id.as_str(), name.as_str())),
+            );
+        }
+    }
+
+    /// Let another request sample the target this one was chosen to: its own
+    /// attempt is over or counted in flight.
+    pub(crate) fn release_latency_probe(&self) {
+        self.lock().latency_probe = None;
     }
 
     pub(crate) fn note_head_written(&self) {
@@ -1975,6 +2001,46 @@ pub(crate) fn note_terminal_event(event: &aisix_obs::UsageEvent, provider_reques
         cell.terminal_provider_request_id = provider_request_id.to_string();
         cell.terminal_tokens = tokens;
     });
+}
+
+/// Hold a target's rate-limit refusal until the request's status is known
+/// ([`RequestAttribution::count_target_refusal`]): another target may still
+/// serve the request. Of several, the limit that resets first is kept, the one
+/// `quota::sooner_refusal` answers with. `false` when no request will settle
+/// it.
+pub(crate) fn note_target_refusal(
+    err: &aisix_ratelimit::RateLimitError,
+    layer: &'static str,
+    policy: Option<(&str, &str)>,
+) -> bool {
+    CURRENT
+        .try_with(|a| {
+            let mut cell = a.lock();
+            if cell.request_span.is_none() || cell.head_written {
+                return false;
+            }
+            let reset_secs = err.detail().reset_secs;
+            if cell
+                .target_refusal
+                .as_ref()
+                .is_none_or(|kept| reset_secs < kept.reset_secs)
+            {
+                cell.target_refusal = Some(TargetRefusal {
+                    reset_secs,
+                    scope: err.scope().to_string(),
+                    layer,
+                    policy: policy.map(|(id, name)| (id.to_owned(), name.to_owned())),
+                });
+            }
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// Keep what `ModelRuntimeStatusTracker::claim_latency_probe` granted this
+/// request until its handler has answered.
+pub(crate) fn hold_latency_probe(request: Arc<()>) {
+    let _ = CURRENT.try_with(|a| a.lock().latency_probe = Some(request));
 }
 
 /// Name what ended a request whose handler answers with a rendered response
