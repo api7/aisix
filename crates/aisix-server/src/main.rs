@@ -995,7 +995,6 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             )
         };
     let snapshot_handle = secrets.handle();
-    tokio::spawn(Arc::clone(&secrets).run());
     // Spawn heartbeat worker if we have a config for it. The
     // JoinHandle is awaited after graceful shutdown below so the
     // final in-flight beat drains cleanly.
@@ -1027,6 +1026,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!(e))?,
     );
     let _ = metrics_slot.set(metrics.clone());
+    // Not before there is a registry to count the first reads in.
+    secrets.observe_failing();
+    tokio::spawn(Arc::clone(&secrets).run());
     // Spawned here rather than beside the heartbeat worker above because it
     // needs `Metrics`: a usage batch it gives up on is counted against
     // `aisix_usage_event_drops_total`, the same counter the queue's own
@@ -2767,8 +2769,7 @@ async fn read_proxy_header(
 /// line while the proxy listener is held closed.
 const FIRST_CONFIG_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Reports reads of secrets once the registry exists. The first ones can
-/// finish before it does and go uncounted, like the boot load.
+/// Reports reads of secrets once the registry exists.
 struct SecretMetrics(Arc<std::sync::OnceLock<Arc<Metrics>>>);
 
 impl aisix_secrets::SecretObserver for SecretMetrics {

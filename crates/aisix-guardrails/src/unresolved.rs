@@ -4,6 +4,8 @@
 //! does when its call fails, so the row's failure policy decides. Skipping
 //! the row instead would let through what it exists to stop.
 
+use std::sync::Arc;
+
 use aisix_core::models::{Guardrail as DomainGuardrail, GuardrailHookPoint, GuardrailKind};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
@@ -105,5 +107,126 @@ impl Guardrail for UnresolvedGuardrail {
     async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
         let text = !crate::chunk::is_blank(&resp.guardrail_output_text());
         self.verdict(self.runs_on_output(), text, self.output_fail_open)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aisix_core::models::{SecretErrorClass, UnresolvedSecret};
+    use aisix_gateway::{ChatMessage, FinishReason, UsageStats};
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::{build::build_one, GuardrailEmbedderSlot};
+
+    /// Every kind that holds a credential, as its row looks while the
+    /// credential is missing,.
+    fn kinds() -> Vec<Value> {
+        vec![
+            json!({"kind": "bedrock", "guardrail_id": "g", "guardrail_version": "1",
+                   "region": "us-east-1", "latency_mode": {"kind": "serial"},
+                   "aws_credentials": {"kind": "static", "access_key_id": "",
+                                       "secret_access_key": ""}}),
+            json!({"kind": "azure_content_safety", "endpoint": "http://127.0.0.1:1",
+                   "api_key": ""}),
+            json!({"kind": "azure_content_safety_text_moderation",
+                   "endpoint": "http://127.0.0.1:1", "api_key": ""}),
+            json!({"kind": "aliyun_text_moderation", "region": "cn-shanghai",
+                   "access_key_id": "", "access_key_secret": ""}),
+            json!({"kind": "aliyun_ai_guardrail", "region": "cn-shanghai",
+                   "access_key_id": "", "access_key_secret": ""}),
+            json!({"kind": "lakera", "api_key": ""}),
+            json!({"kind": "openai_moderation", "api_key": ""}),
+            json!({"kind": "custom", "secrets": {"TOKEN": ""}, "script":
+                   "async function checkInput() { return { action: 'allow' }; }\n\
+                    async function checkOutput() { return { action: 'allow' }; }"}),
+        ]
+    }
+
+    fn build(config: &Value, policy: Value) -> Arc<dyn Guardrail> {
+        let mut row = json!({"name": "g", "hook_point": "both"});
+        for part in [config, &policy] {
+            let part = part.as_object().unwrap().clone();
+            row.as_object_mut().unwrap().extend(part);
+        }
+        let mut row: DomainGuardrail = serde_json::from_value(row).unwrap();
+        row.unresolved_secret = Some(UnresolvedSecret {
+            store: "vault".into(),
+            field: "api_key".into(),
+            class: Some(SecretErrorClass::Unreachable),
+        });
+        build_one(&row, None, &GuardrailEmbedderSlot::none())
+            .unwrap()
+            .expect("the guardrail is not left out")
+    }
+
+    fn request(text: &str) -> ChatFormat {
+        ChatFormat::new("m", vec![ChatMessage::user(text)])
+    }
+
+    fn response(text: &str) -> ChatResponse {
+        ChatResponse {
+            provider_fields: Default::default(),
+            logprobs: None,
+            more_choices: Vec::new(),
+            id: "r".into(),
+            model: "m".into(),
+            message: ChatMessage::assistant(text),
+            finish_reason: FinishReason::Stop,
+            usage: UsageStats::default(),
+            service_tier: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_kind_fails_as_its_own_policy_says() {
+        let bypass = GuardrailVerdict::Bypass { reason: TAG.into() };
+        for config in kinds() {
+            let closed = build(&config, json!({"fail_open": false}));
+            for verdict in [
+                closed.check_input(&request("hi")).await,
+                closed.check_output(&response("hi")).await,
+            ] {
+                let GuardrailVerdict::Block { reason, .. } = &verdict else {
+                    panic!("{config}: {verdict:?}");
+                };
+                assert!(reason.contains(TAG), "{reason}");
+            }
+            assert!(matches!(
+                closed.stream_output_policy(),
+                StreamOutputPolicy::BufferFull { .. }
+            ));
+
+            // Letting requests through says nothing about responses.
+            let open = build(&config, json!({"fail_open": true}));
+            assert_eq!(open.check_input(&request("hi")).await, bypass, "{config}");
+            assert!(
+                matches!(
+                    open.check_output(&response("hi")).await,
+                    GuardrailVerdict::Block { .. }
+                ),
+                "{config}"
+            );
+            let open = build(&config, json!({"output_fail_open": true}));
+            assert_eq!(open.check_output(&response("hi")).await, bypass, "{config}");
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_mode_and_the_hook_point_still_apply() {
+        for config in kinds() {
+            let monitor = build(&config, json!({"enforcement_mode": "monitor"}));
+            assert_eq!(
+                monitor.check_input(&request("hi")).await,
+                GuardrailVerdict::Allow,
+                "{config}"
+            );
+            let output = build(&config, json!({"hook_point": "output"}));
+            assert!(!output.runs_on_input() && output.runs_on_output());
+            assert_eq!(
+                output.check_input(&request("hi")).await,
+                GuardrailVerdict::Allow
+            );
+        }
     }
 }

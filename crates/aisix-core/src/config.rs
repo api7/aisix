@@ -6410,4 +6410,24 @@ admin:
             .to_string();
         assert!(err.contains("proxy.workers"), "unexpected error: {err}");
     }
+
+    #[test]
+    fn the_startup_signing_key_is_never_a_secret_reference() {
+        let f = write_yaml(
+            r#"
+etcd:
+  endpoints: ["http://localhost:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+id_signing_key: "$secret://vault/a-long-enough-reference#key"
+"#,
+        );
+        let err = Config::load_from_path(Some(f.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a secret reference"), "{err}");
+    }
 }

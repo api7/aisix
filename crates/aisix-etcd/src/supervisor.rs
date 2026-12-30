@@ -5018,12 +5018,26 @@ mod tests {
             "resolve": {"api_key_id": "ak-1"}
         }"#;
 
+        const VALID_SECRET_STORE: &[u8] = br#"{
+            "name": "watch-store",
+            "type": "vault",
+            "vault": {
+                "address": "https://vault.example.com",
+                "auth": {"type": "kubernetes", "role": "gateway"}
+            }
+        }"#;
+
         let provider = Arc::new(FakeProvider::new(vec![], 0));
         let sup = Supervisor::new(provider, "/aisix");
         sup.load_once().await.unwrap();
 
         for (key, body, _kind) in [
             ("/aisix/provider_keys/pk-1", VALID_PROVIDER_KEY, "PK"),
+            (
+                "/aisix/secret_stores/ss-1",
+                VALID_SECRET_STORE,
+                "SecretStore",
+            ),
             ("/aisix/guardrails/g-1", VALID_GUARDRAIL, "Guardrail"),
             (
                 "/aisix/guardrail_attachments/ga-1",
@@ -5064,6 +5078,7 @@ mod tests {
 
         let snap = sup.handle().load();
         assert_eq!(snap.provider_keys.len(), 1, "ProviderKey not merged");
+        assert_eq!(snap.secret_stores.len(), 1, "SecretStore not merged");
         assert_eq!(snap.guardrails.len(), 1, "Guardrail not merged");
         assert_eq!(
             snap.guardrail_attachments.len(),

@@ -240,6 +240,20 @@ impl Store {
     }
 }
 
+fn count_by_store<'a>(
+    failing: impl Iterator<Item = &'a FailingReference>,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for reference in failing {
+        let store = match reference.store.as_str() {
+            "" => NO_STORE,
+            store => store,
+        };
+        *counts.entry(store.to_owned()).or_insert(0) += 1;
+    }
+    counts
+}
+
 impl SecretResolver {
     /// A resolver over the snapshot `source` publishes. Call
     /// [`Self::source_changed`] after each of its publishes, and
@@ -388,18 +402,10 @@ impl SecretResolver {
                 }
             });
         });
-        let count = |failing: &BTreeMap<_, FailingReference>| {
-            let mut counts = BTreeMap::new();
-            for reference in failing.values() {
-                let store = match reference.store.as_str() {
-                    "" => NO_STORE,
-                    store => store,
-                };
-                *counts.entry(store.to_owned()).or_insert(0) += 1;
-            }
-            counts
-        };
-        let (old, new) = (count(before), count(&failing));
+        let (old, new) = (
+            count_by_store(before.values()),
+            count_by_store(failing.values()),
+        );
         for store in old.keys().filter(|store| !new.contains_key(*store)) {
             self.observer.failing(store, 0);
         }
@@ -407,6 +413,15 @@ impl SecretResolver {
             self.observer.failing(store, *count);
         }
         state.failing = failing;
+    }
+
+    /// Tell the observer every current count again, for one that was not yet
+    /// listening when they were first reported.
+    pub fn observe_failing(&self) {
+        let state = self.state();
+        for (store, count) in count_by_store(state.failing.values()) {
+            self.observer.failing(&store, count);
+        }
     }
 
     /// Wait until every store the configuration refers to has answered, if

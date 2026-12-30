@@ -237,6 +237,48 @@ async fn openapi_server_lists_and_calls_generated_tools() {
     client.cancel().await.ok();
 }
 
+/// While its credential is missing, an OpenAPI server still lists its tools:
+/// they come from the document, not from the API. A call fails before the API
+/// is contacted.
+#[tokio::test]
+async fn a_missing_credential_fails_the_call_and_not_the_listing() {
+    use aisix_mcp::McpBridge as _;
+
+    let entry = |auth_type: &str| {
+        let mut entry = openapi_entry(
+            "unresolved",
+            json!({
+                "name": "inventory",
+                "type": "openapi",
+                "url": "http://127.0.0.1:1",
+                "spec": {
+                    "openapi": "3.0.0",
+                    "paths": { "/lookup": { "get": { "operationId": "lookup" } } }
+                },
+                "auth_type": auth_type,
+                "token_url": "http://127.0.0.1:1/token",
+                "client_id": "c",
+            }),
+        );
+        entry.value.unresolved_secret = Some(aisix_core::models::UnresolvedSecret {
+            store: "vault".into(),
+            field: "secret".into(),
+            class: Some(aisix_core::models::SecretErrorClass::Unreachable),
+        });
+        std::sync::Arc::new(entry)
+    };
+    for auth_type in ["bearer", "api_key", "oauth2"] {
+        let bridge = aisix_mcp::OpenApiBridge::new(entry(auth_type));
+        assert_eq!(bridge.list_tools().await.unwrap().len(), 1);
+        let err = bridge.call_tool("lookup", json!({})).await.unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("secret store \"vault\" (unreachable)"),
+            "{auth_type}: {message}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn openapi_server_sends_api_key_under_configured_header() {
     // Echo back the configured custom header so the assertion sees exactly
