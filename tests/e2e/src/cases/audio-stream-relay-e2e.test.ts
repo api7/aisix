@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
-  awaitWindowHeadroom,
   EtcdClient,
   SeedClient,
   spawnApp,
@@ -284,7 +283,7 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
     ).toBeGreaterThan(CHUNK_DELAY_MS);
   });
 
-  test("speech events are kept alive between two of them, and their tokens count", async (ctx) => {
+  test("speech events are kept alive between two of them, and add nothing to token limits", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const call = () =>
       fetch(`${app!.proxyUrl}/v1/audio/speech`, {
@@ -296,14 +295,13 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
       const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } });
       return res.status === 200 && (await res.text()).includes("event-tts");
     });
-    await awaitWindowHeadroom(15);
     const res = await call();
     expect(res.status).toBe(200);
     // A heartbeat inside an event would end it early.
     const [first, second, done] = SPEECH_EVENT_CHUNKS;
     expect((await res.text()).replace(/(:\n\n)+/g, ":\n\n")).toBe(`${first}${second}:\n\n${done}:\n\n`);
-    // The 115 tokens used up the model's 100 for this minute.
-    expect((await call()).status).toBe(429);
+    // The 115 tokens they report are no part of the model's 100 a minute.
+    expect((await call()).status).toBe(200);
   }, 40_000);
 
   // Relaying the body must not cost the caller the size of the download:

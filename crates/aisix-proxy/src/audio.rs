@@ -678,18 +678,17 @@ pub async fn speech(
                 false,
                 &audit,
             );
-            // Issue #406: binary audio carries no usage block — emit a
-            // zero-token UsageEvent so the request is visible in /logs and
-            // attributed to the api_key. (It is billed per input character;
-            // that cost basis is the same cross-repo follow-up as audio
-            // duration.) An event stream reports its tokens. Emitted when
+            // Issue #406: /v1/audio/speech (TTS) returns binary audio
+            // with no usage block — emit a zero-token UsageEvent so the
+            // request is visible in /logs and attributed to the api_key.
+            // (TTS is billed per input character; that cost basis is the
+            // same cross-repo follow-up as audio duration.) Emitted when
             // the audio ends, so it records how it ended: a caller that
             // left is a 499, an upstream failure its own status.
             let SpeechDispatchSuccess {
                 mut response,
                 body,
-                events,
-                token_keys,
+                is_event_stream,
                 read_timeout,
                 provider,
                 model_id,
@@ -714,7 +713,7 @@ pub async fn speech(
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
-            let mid_event = events.then(Arc::<std::sync::atomic::AtomicBool>::default);
+            let mid_event = is_event_stream.then(Arc::<std::sync::atomic::AtomicBool>::default);
             let relayed = relay_bytes(
                 body,
                 read_timeout,
@@ -723,14 +722,6 @@ pub async fn speech(
                 move |outcome| {
                     if let Some(failure) = &outcome.failure {
                         failure.count_against(&state_c, &model_id, attempt_started);
-                    }
-                    let usage = outcome.usage.unwrap_or_default();
-                    let total = u64::from(usage.prompt_tokens) + u64::from(usage.completion_tokens);
-                    for key in &token_keys {
-                        state_c.limiter.add_tokens_post_stream(
-                            key,
-                            aisix_ratelimit::TokenCharge::reported(total),
-                        );
                     }
                     // A stream can outlive several config generations, so the
                     // emit reads a FRESH snapshot (#941).
@@ -758,7 +749,7 @@ pub async fn speech(
                             outcome.failure.as_ref(),
                         ),
                         started.elapsed(),
-                        &usage,
+                        &UsageStats::default(),
                         // TTS is billed per input character, not by the length
                         // of the audio it produced — no duration cost basis here.
                         0.0,
@@ -1272,8 +1263,8 @@ pub(crate) fn relay_bytes<S, F>(
     // polling a sized body once that many bytes are written, so the relay
     // never sees its own end: reaching the length IS the end.
     expected_len: Option<u64>,
-    // Set for an event stream, whose usage and error events are read off a
-    // copy: says whether what went out so far ends inside an event.
+    // Set for an event stream, whose error events are read off a copy: says
+    // whether what went out so far ends inside an event.
     mid_event: Option<Arc<std::sync::atomic::AtomicBool>>,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
@@ -3152,10 +3143,8 @@ struct SpeechDispatchSuccess {
     /// The upstream audio, bounded by the per-chunk read timeout and
     /// holding the key's concurrency slot until it ends.
     body: std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    /// `body` is an event stream, which reports the tokens it cost.
-    events: bool,
-    /// Where those tokens count once the audio has ended.
-    token_keys: Vec<aisix_ratelimit::BucketKey>,
+    /// Whether the upstream response is `text/event-stream` (`stream_format: "sse"`).
+    is_event_stream: bool,
     /// Set when `body` ended on a read timeout rather than its own end.
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     provider: String,
@@ -3503,13 +3492,12 @@ async fn speech_dispatch(
     state.health.record_success(&target.model.display_name);
     state.runtime_status.mark_healthy(&target.id);
 
-    // #911 [21]: binary audio reports no token usage — it is billed per input
-    // character — so only an event stream has tokens to add to TPM/TPD, once
-    // it has ended. The reservation becomes a hold that spans the relayed body: the
+    // #911 [21]: speech synthesis (TTS) reports no token usage — it is billed
+    // per input character — so there are no tokens to add to TPM/TPD. The
+    // reservation instead becomes a hold that spans the relayed body: the
     // handler returns once the headers are out, so releasing the concurrency
     // slot at handler return would let a key run more simultaneous
     // syntheses than its cap allows (#450).
-    let token_keys = reservation.keys();
     let stream_hold = reservation.into_stream_hold();
 
     let upstream_headers = upstream_resp.headers().clone();
@@ -3554,8 +3542,7 @@ async fn speech_dispatch(
     Ok(SpeechDispatchSuccess {
         response: out,
         body,
-        events,
-        token_keys,
+        is_event_stream: events,
         read_timeout,
         provider: provider_label,
         model_id: target.id.clone(),

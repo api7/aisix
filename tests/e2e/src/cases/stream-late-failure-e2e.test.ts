@@ -573,7 +573,7 @@ describe("an upstream failure after the finished answer", () => {
     expect(text).toBe(script(wire, model, SCENARIOS[name]!).answer + (wire === "chunks" ? "data: [DONE]\n\n" : ""));
     expect(row.get("status_code")).toBe("200");
     expect(row.get("error_class") ?? "").toBe("");
-    if (wire !== "chunks") expect(row.get("completion_tokens")).toBe("7");
+    if (wire === "transcript") expect(row.get("completion_tokens")).toBe("7");
   });
 
   const audioCuts = audio.flatMap((wire) =>
