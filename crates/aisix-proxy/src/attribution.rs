@@ -532,6 +532,10 @@ struct Cell {
     /// or a buffered body ([`note_responses_result`]).
     responses_finish: Option<aisix_obs::ResponsesFinishObserver>,
     responses_finish_value: Option<Option<&'static str>>,
+    /// See [`note_image_tool_request`].
+    requested_image_model: Option<String>,
+    /// See [`note_image_tool_usage`].
+    image_tool_usage: Vec<crate::hosted_tools::ToolUsage>,
     /// Upstreams were called outside attempt windows (an ensemble's
     /// concurrent members), so neither the wait nor the "latest response"
     /// can be attributed: no overhead is reported, and an attempt without
@@ -562,12 +566,15 @@ struct UpstreamClock {
     /// The winner's dispatch instant and what its settle added, until the
     /// first streamed frame replaces it.
     winner: Option<(Instant, Duration)>,
+    /// When the streamed answer's upstream was read to its end.
+    stream_ended: Option<Instant>,
 }
 
 impl UpstreamClock {
     fn begin(&mut self, now: Instant) {
         self.settle(now, false);
         self.open = Some(now);
+        self.stream_ended = None;
     }
 
     fn settle(&mut self, now: Instant, success: bool) {
@@ -709,6 +716,7 @@ pub(crate) struct InternalCall {
     pub(crate) completion_tokens: u32,
     /// The upstream's own total, `0` when it reported none.
     pub(crate) total_tokens: u32,
+    pub(crate) modality: aisix_gateway::ModalityTokens,
     /// The token counts were estimated locally: the upstream reported none.
     pub(crate) usage_estimated: bool,
     /// When the call returned (or was abandoned), for its trace span.
@@ -843,9 +851,16 @@ pub(crate) struct RequestAttribution {
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
     pub(crate) sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
+    /// When the gateway received the request.
+    started: Option<Instant>,
 }
 
 impl RequestAttribution {
+    pub(crate) fn started_at(mut self, started: Instant) -> Self {
+        self.started = Some(started);
+        self
+    }
+
     pub(crate) fn record_headroom_call(&self, mut call: InternalCall, detail: HeadroomCallUsage) {
         let mut cell = self.lock();
         cell.headroom_usage = Some(match cell.headroom_usage.take() {
@@ -885,6 +900,7 @@ impl RequestAttribution {
             downstream_tls: self.downstream_tls,
             response_tap: Arc::default(),
             sse: None,
+            started: self.started,
         }
     }
 
@@ -2120,6 +2136,51 @@ pub(crate) fn note_upstream_first_frame() {
     let _ = CURRENT.try_with(|a| a.lock().upstream_clock.first_frame(Instant::now()));
 }
 
+/// The duration of the attempt that began at `started` and has just been
+/// answered: up to [`note_upstream_wait_end`], or [`note_upstream_stream_ended`]
+/// for a stream held whole, when its handler marked it, so
+/// the output guardrails it ran after the answer stay out.
+pub(crate) fn answered_attempt_ms(started: Instant) -> u32 {
+    let waited = CURRENT
+        .try_with(|a| {
+            let clock = &a.lock().upstream_clock;
+            let read = clock.stream_ended;
+            read.map(|ended| ended.saturating_duration_since(started))
+                .or_else(|| {
+                    let (_, waited) = clock.winner.filter(|_| clock.open.is_none())?;
+                    Some(waited)
+                })
+        })
+        .ok()
+        .flatten();
+    crate::attempt::measured_ms(waited.unwrap_or_else(|| started.elapsed()))
+}
+
+/// The winning attempt's stream was read to its end; what the gateway still
+/// does with it (an output guardrail, a held release) is not the upstream's
+/// time.
+pub(crate) fn note_upstream_stream_ended() {
+    let _ = CURRENT.try_with(|a| a.lock().upstream_clock.stream_ended = Some(Instant::now()));
+}
+
+/// The duration of the streaming attempt that began at `started`: up to
+/// [`note_upstream_stream_ended`], or until now for a stream cut before it.
+pub(crate) fn stream_elapsed(started: Instant) -> Duration {
+    CURRENT
+        .try_with(|a| a.lock().upstream_clock.stream_ended)
+        .ok()
+        .flatten()
+        .map_or_else(
+            || started.elapsed(),
+            |ended| ended.saturating_duration_since(started),
+        )
+}
+
+/// How long the request in scope has been with the gateway.
+pub(crate) fn request_elapsed() -> Option<Duration> {
+    CURRENT.try_with(|a| a.started).ok()?.map(|s| s.elapsed())
+}
+
 /// The time this request has spent waiting on upstreams so far, or `None`
 /// outside a request.
 pub(crate) fn upstream_wait() -> Option<Duration> {
@@ -2240,6 +2301,60 @@ pub(crate) fn take_stream_output() -> Option<aisix_obs::OutputCapture> {
         })
         .ok()
         .flatten()
+}
+
+/// Note the model a Responses request asks its image tool for.
+pub(crate) fn note_image_tool_request(body: &serde_json::Value) {
+    let model = crate::hosted_tools::image_tool_model(body).map(str::to_owned);
+    let _ = CURRENT.try_with(|a| a.lock().requested_image_model = model);
+}
+
+/// Note what the image tool spent on `answer`, a Response object, for the
+/// request's terminal usage event to record beside itself.
+pub(crate) fn note_image_tool_usage(answer: &serde_json::Value) {
+    let _ = CURRENT.try_with(|a| {
+        let mut cell = a.lock();
+        cell.image_tool_usage =
+            crate::hosted_tools::image_tool_usage(answer, cell.requested_image_model.as_deref());
+    });
+}
+
+/// Record what the image tool spent on `answer` as child events now, on the
+/// key that made this one upstream call: an ensemble makes several.
+pub(crate) fn record_call_image_tool_usage(
+    answer: &serde_json::Value,
+    requested: Option<&str>,
+    provider_key_id: &str,
+    caller_credential: bool,
+    provider_key_tags: &aisix_core::Tags,
+) {
+    let _ = CURRENT.try_with(|a| {
+        for usage in crate::hosted_tools::image_tool_usage(answer, requested) {
+            a.internal_calls.record(usage.into_call(
+                provider_key_id,
+                caller_credential,
+                provider_key_tags.clone(),
+            ));
+        }
+    });
+}
+
+/// Turn what [`note_image_tool_usage`] noted into child events of the
+/// request, on the provider key that answered it.
+pub(crate) fn record_image_tool_usage(
+    provider_key_id: &str,
+    caller_credential: bool,
+    provider_key_tags: &aisix_core::Tags,
+) {
+    let _ = CURRENT.try_with(|a| {
+        for usage in std::mem::take(&mut a.lock().image_tool_usage) {
+            a.internal_calls.record(usage.into_call(
+                provider_key_id,
+                caller_credential,
+                provider_key_tags.clone(),
+            ));
+        }
+    });
 }
 
 /// Note a buffered `/v1/responses` result as the caller receives it, for

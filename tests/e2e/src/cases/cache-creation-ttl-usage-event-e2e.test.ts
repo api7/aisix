@@ -48,6 +48,7 @@ const ANTHROPIC_PARTIAL = "ttl-anthropic-partial";
 const ANTHROPIC_UNCACHED = "ttl-anthropic-uncached";
 const BEDROCK_CLAUDE = "ttl-bedrock-claude";
 const VERTEX_CLAUDE = "ttl-vertex-claude";
+const ANTHROPIC_COMPACTED = "ttl-anthropic-compacted";
 const CONVERSE = "ttl-bedrock-nova";
 const CONVERSE_PARTIAL = "ttl-bedrock-nova-partial";
 
@@ -55,22 +56,47 @@ const CONVERSE_PARTIAL = "ttl-bedrock-nova-partial";
 const NO_SPLIT_MARKER = "nosplit";
 const PARTIAL_MARKER = "partial";
 const UNCACHED_MARKER = "uncached";
+const COMPACTED_MARKER = "compacted";
 
 // `split`: the parts add up to the write. `none`: no `cache_creation`.
 // `partial`: the parts miss part of the write. `uncached`: nothing was
 // written, and the breakdown is all zeros, as Anthropic sends it then.
-type Split = "split" | "none" | "partial" | "uncached";
+// `compacted`: a server-side compaction ran, which only `iterations` counts.
+type Split = "split" | "none" | "partial" | "uncached" | "compacted";
 
 function splitFor(model: unknown): Split {
   const name = String(model);
   if (name.includes(NO_SPLIT_MARKER)) return "none";
   if (name.includes(PARTIAL_MARKER)) return "partial";
   if (name.includes(UNCACHED_MARKER)) return "uncached";
+  if (name.includes(COMPACTED_MARKER)) return "compacted";
   return "split";
 }
 
+// <https://platform.claude.com/docs/en/build-with-claude/compaction-threshold>
+const iteration = (type: string, input: number, output: number, written: number, read: number) => ({
+  type,
+  input_tokens: input,
+  output_tokens: output,
+  cache_creation_input_tokens: written,
+  cache_read_input_tokens: read,
+  cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: written },
+});
+const COMPACTED_USAGE = {
+  input_tokens: 23,
+  output_tokens: 10,
+  cache_creation_input_tokens: 40,
+  cache_read_input_tokens: 0,
+  iterations: [
+    iteration("compaction", 1800, 350, 60, CACHE_READ),
+    iteration("message", 23, 10, 40, 0),
+    iteration("advisor_message", 50_000, 9_000, 0, 0),
+  ],
+};
+
 function anthropicUsage(split: Split, output: number): Record<string, unknown> {
-  const parts: Record<Split, Record<string, unknown>> = {
+  if (split === "compacted") return COMPACTED_USAGE;
+  const parts: Record<Exclude<Split, "compacted">, Record<string, unknown>> = {
     split: { cache_creation: { ephemeral_5m_input_tokens: WRITE_5M, ephemeral_1h_input_tokens: WRITE_1H } },
     none: {},
     partial: { cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: WRITE_1H } },
@@ -109,13 +135,13 @@ function anthropicStream(split: Split): Array<Record<string, unknown>> {
         model: "claude-sonnet-4-5-20250929",
         content: [],
         stop_reason: null,
-        usage: anthropicUsage(split, 1),
+        usage: split === "compacted" ? { input_tokens: 23, output_tokens: 1 } : anthropicUsage(split, 1),
       },
     },
     { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
     { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
     { type: "content_block_stop", index: 0 },
-    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 5 } },
+    { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: split === "compacted" ? COMPACTED_USAGE : { output_tokens: 5 } },
     { type: "message_stop" },
   ];
 }
@@ -280,6 +306,7 @@ describe("UsageEvent: prompt-cache writes split by cache lifetime", () => {
       [ANTHROPIC_NO_SPLIT, anthropicPk, "anthropic", `claude-sonnet-4-5-${NO_SPLIT_MARKER}`],
       [ANTHROPIC_PARTIAL, anthropicPk, "anthropic", `claude-sonnet-4-5-${PARTIAL_MARKER}`],
       [ANTHROPIC_UNCACHED, anthropicPk, "anthropic", `claude-sonnet-4-5-${UNCACHED_MARKER}`],
+      [ANTHROPIC_COMPACTED, anthropicPk, "anthropic", `claude-sonnet-4-5-${COMPACTED_MARKER}`],
       [BEDROCK_CLAUDE, bedrockPk, "bedrock", "global.anthropic.claude-sonnet-4-5-20250929-v1:0"],
       [VERTEX_CLAUDE, vertexPk, "google", "claude-sonnet-4-5@20250929"],
       [CONVERSE, bedrockPk, "bedrock", "amazon.nova-lite-v1:0"],
@@ -351,6 +378,20 @@ describe("UsageEvent: prompt-cache writes split by cache lifetime", () => {
       expect(row.get("cache_creation_1h_tokens")).toBe(String(WRITE_1H));
       expect(row.get("cache_read_tokens")).toBe(String(CACHE_READ));
     });
+  }
+
+  for (const protocol of ["messages", "chat", "responses"] as const) {
+    for (const stream of [false, true]) {
+      test(`a server-side compaction is counted, ${protocol}, ${stream ? "streamed" : "non-streamed"}`, async (ctx) => {
+        if (!etcdReachable || !app) return ctx.skip();
+        const row = await usageRowFor(protocol, ANTHROPIC_COMPACTED, stream);
+        expect(row.get("completion_tokens")).toBe("360");
+        expect(row.get("prompt_tokens")).toBe("1823");
+        expect(row.get("cache_read_tokens")).toBe(String(CACHE_READ));
+        expect(row.get("cache_creation_tokens")).toBe("100");
+        expect(row.get("cache_creation_1h_tokens")).toBe("100");
+      });
+    }
   }
 
   const unsplit: Array<[string, Protocol, string, boolean]> = [

@@ -813,7 +813,7 @@ impl ModelRuntimeStatusTracker {
         }
     }
 
-    fn bookkeeping_active(&self) -> bool {
+    pub(crate) fn bookkeeping_active(&self) -> bool {
         self.flags.as_ref().is_none_or(|f| f.any_active())
     }
 

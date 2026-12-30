@@ -66,6 +66,7 @@ mod headroom;
 pub mod health;
 mod held_content;
 mod host;
+mod hosted_tools;
 mod http_client;
 mod images;
 mod images_edits;
@@ -167,6 +168,7 @@ pub fn build_router(state: ProxyState) -> Router {
         .route("/readyz", get(readyz))
         .route("/v1/models", get(models::list_models))
         .route("/v1beta/models/*model_action", any(gemini::entry))
+        .route("/v1/models/*model_action", any(gemini::entry))
         .route("/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action", any(gemini::entry))
         .route("/v1/chat/completions", post(chat::chat_completions))
         .route("/v1/completions", post(completions::completions))
@@ -435,6 +437,7 @@ fn normalize_endpoint_label(path: &str) -> &'static str {
     }
     match path {
         "/v1beta/models/*model_action"
+        | "/v1/models/*model_action"
         | "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action" => {
             gemini::ENDPOINT
         }
@@ -752,6 +755,7 @@ async fn record_request_telemetry(
             usage_attr::content_cap(&snapshot),
             request_id.clone(),
         )
+        .started_at(started)
         .with_sse(sse)
         .with_downstream_tls(downstream_tls),
     );

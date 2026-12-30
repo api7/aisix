@@ -43,7 +43,7 @@ pub struct ChatCompletion {
     /// OpenAI-shape upstream and omitted when it sent none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    /// See [`aisix_gateway::ChatResponse::provider_fields`].
+    /// See [`aisix_gateway::chat::ProviderFields::response`].
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub provider_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -54,7 +54,10 @@ pub struct NonStreamChoice {
     pub message: RenderedMessage,
     pub finish_reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
+    /// See [`aisix_gateway::chat::ProviderFields::choice`].
+    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,7 +105,7 @@ impl RenderedMessage {
         if let Some(serde_json::Value::Array(mut blocks)) =
             aisix_gateway::reasoning_state::thinking_blocks(&message.reasoning_blocks)
         {
-            if let Some(serde_json::Value::Array(sealed)) = extra.remove("thinking_blocks") {
+            if let Some(serde_json::Value::Array(sealed)) = extra.shift_remove("thinking_blocks") {
                 blocks.extend(sealed);
             }
             extra.insert("thinking_blocks".into(), blocks.into());
@@ -278,7 +281,7 @@ pub struct ChatCompletionChunk {
     /// See [`ChatCompletion::service_tier`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-    /// See [`aisix_gateway::ChatResponse::provider_fields`].
+    /// See [`aisix_gateway::chat::ProviderFields::response`].
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub provider_fields: serde_json::Map<String, serde_json::Value>,
 }
@@ -290,7 +293,10 @@ pub struct StreamChoice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
+    /// See [`aisix_gateway::chat::ProviderFields::choice`].
+    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -370,17 +376,19 @@ pub fn render_response(
             message: RenderedMessage::from_message(resp.message),
             finish_reason: finish_to_str(&resp.finish_reason).to_string(),
             logprobs: resp.logprobs,
+            provider_fields: resp.provider_fields.choice,
         })
         .chain(resp.more_choices.into_iter().map(|c| NonStreamChoice {
             index: c.index,
             message: RenderedMessage::from_message(c.message),
             finish_reason: finish_to_str(&c.finish_reason).to_string(),
             logprobs: c.logprobs,
+            provider_fields: c.provider_fields,
         }))
         .collect(),
         usage: Usage::from_stats(&resp.usage),
         service_tier: openai_service_tier(resp.service_tier.as_ref()),
-        provider_fields: resp.provider_fields,
+        provider_fields: resp.provider_fields.response,
     }
 }
 
@@ -390,13 +398,13 @@ pub fn render_chunk(
     client_facing_model: &str,
 ) -> ChatCompletionChunk {
     // A frame that carries only usage is the `include_usage` terminal
-    // frame, which OpenAI sends with an empty `choices` array.
-    let usage_only = chunk.is_usage_only();
-    let choices = if usage_only {
+    // frame, which OpenAI sends with an empty `choices` array, and so does
+    // an upstream frame that named no choice.
+    let choices = if chunk.is_usage_only() || chunk.provider_fields.no_choice {
         Vec::new()
     } else {
         let mut extra = chunk.delta.extra;
-        let sealed = match extra.remove("thinking_blocks") {
+        let sealed = match extra.shift_remove("thinking_blocks") {
             Some(serde_json::Value::Array(sealed)) => sealed,
             _ => Vec::new(),
         };
@@ -425,6 +433,7 @@ pub fn render_chunk(
                 .as_ref()
                 .map(|f| finish_to_str(f).to_string()),
             logprobs: chunk.logprobs,
+            provider_fields: chunk.provider_fields.choice,
         }]
     };
     // Same contract as `render_response`: every chunk's `model` field
@@ -439,7 +448,7 @@ pub fn render_chunk(
         choices,
         usage: chunk.usage.as_ref().map(Usage::from_stats),
         service_tier: openai_service_tier(chunk.service_tier.as_ref()),
-        provider_fields: chunk.provider_fields,
+        provider_fields: chunk.provider_fields.response,
     }
 }
 

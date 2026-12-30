@@ -44,6 +44,7 @@
 //!
 //! Who can read one origin's context is its [`Boundary`].
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use base64::Engine as _;
@@ -232,7 +233,7 @@ fn unwrap_nested(
                             if matches!(path.last(), Some(PathSeg::Index(_))) {
                                 return true;
                             }
-                            map.remove(ENCRYPTED_CONTENT);
+                            map.shift_remove(ENCRYPTED_CONTENT);
                         }
                     }
                 }
@@ -307,7 +308,7 @@ fn remove_part_at(item: &mut Value, path: &[PathSeg]) {
     }
     match (target, cur) {
         (Ok(field), Value::Object(m)) => {
-            m.remove(field);
+            m.shift_remove(field);
         }
         (Err(i), Value::Array(a)) if i < a.len() => {
             a.remove(i);
@@ -341,19 +342,22 @@ fn remove_parts(item: &mut Value, paths: &[&[PathSeg]]) {
         }
         a.len().cmp(&b.len())
     }
-    let mut paths: Vec<&[PathSeg]> = paths
-        .iter()
-        .copied()
-        .filter(|path| {
-            let inner = part(path);
-            !paths.iter().any(|other| {
-                let outer = part(other);
-                outer.len() < inner.len() && inner.starts_with(outer)
-            })
-        })
-        .collect();
-    paths.sort_by(|a, b| cmp(b, a));
-    for path in paths {
+    let mut sorted = paths.to_vec();
+    sorted.sort_by(|a, b| cmp(part(a), part(b)).then_with(|| cmp(a, b)));
+    // A part sorts right before everything inside it, so the last part kept
+    // is the only one that can enclose the next.
+    let mut kept: Vec<&[PathSeg]> = Vec::with_capacity(sorted.len());
+    for path in sorted {
+        let inner = part(path);
+        let enclosed = kept.last().is_some_and(|last| {
+            let outer = part(last);
+            outer.len() < inner.len() && inner.starts_with(outer)
+        });
+        if !enclosed {
+            kept.push(path);
+        }
+    }
+    for path in kept.into_iter().rev() {
         remove_part_at(item, path);
     }
 }
@@ -491,7 +495,7 @@ impl ContextAffinity {
         target_id: &str,
         target_provider_key_id: Option<&str>,
     ) -> Option<Value> {
-        let unreadable: Vec<usize> = self
+        let unreadable: HashSet<usize> = self
             .encrypted
             .iter()
             .filter(|(_, origin)| {
@@ -499,27 +503,20 @@ impl ContextAffinity {
             })
             .map(|(idx, _)| *idx)
             .collect();
-        let unreadable_nested: Vec<(usize, &[PathSeg])> = self
-            .nested
-            .iter()
-            .filter(|(_, _, origin)| {
-                !Boundary::of(snapshot, origin).contains(target_id, target_provider_key_id)
-            })
-            .map(|(idx, path, _)| (*idx, path.as_slice()))
-            .collect();
+        let mut unreadable_nested: HashMap<usize, Vec<&[PathSeg]>> = HashMap::new();
+        for (idx, path, origin) in &self.nested {
+            if !Boundary::of(snapshot, origin).contains(target_id, target_provider_key_id) {
+                unreadable_nested.entry(*idx).or_default().push(path);
+            }
+        }
         if unreadable.is_empty() && unreadable_nested.is_empty() {
             return None;
         }
         let mut body = body.clone();
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
             for (idx, item) in input.iter_mut().enumerate() {
-                let paths: Vec<&[PathSeg]> = unreadable_nested
-                    .iter()
-                    .filter(|(i, _)| *i == idx)
-                    .map(|(_, path)| *path)
-                    .collect();
-                if !paths.is_empty() {
-                    remove_parts(item, &paths);
+                if let Some(paths) = unreadable_nested.get(&idx) {
+                    remove_parts(item, paths);
                 }
             }
             let items = std::mem::take(input);
@@ -738,8 +735,8 @@ pub(crate) fn passthrough_body(
 /// `None` when nothing readable is left to send.
 fn strip_ciphertext(mut item: Value) -> Option<Value> {
     let obj = item.as_object_mut()?;
-    obj.remove("encrypted_content");
-    obj.remove("id");
+    obj.shift_remove("encrypted_content");
+    obj.shift_remove("id");
     let readable = ["summary", "content"].iter().any(|key| {
         obj.get(*key)
             .and_then(Value::as_array)
@@ -1197,6 +1194,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Parts inside a removed part, parts beside one, fields whose keys start
+    /// alike, and two fields of one part.
+    #[test]
+    fn removed_parts_take_what_they_enclose_and_nothing_beside_them() {
+        let path = |segs: &str| -> Vec<PathSeg> {
+            segs.split('.')
+                .map(|s| match s.parse() {
+                    Ok(i) => PathSeg::Index(i),
+                    Err(_) => PathSeg::Key(s.to_string()),
+                })
+                .collect()
+        };
+        let mut item = json!({"content": [
+            {"x": 0, "in": [{"y": 0}, {"y": 1}]},
+            {"x": 1, "in": [{"y": 0, "z": {"e": 1}}, {"y": 1}, {"y": 2}]},
+            {"x": 2},
+            {"x": 3},
+        ], "e": 1, "extra": {"e": 1, "k": 1}});
+        let paths = [
+            "content.3.e",
+            "content.1.in.1.e",
+            "content.0.in.1.z.e",
+            "extra.e",
+            "content.0.in.0.e",
+            "content.0.e",
+            "e",
+            "content.1.in.0.z.e",
+            "content.3.e",
+        ]
+        .map(path);
+        let paths: Vec<&[PathSeg]> = paths.iter().map(Vec::as_slice).collect();
+        remove_parts(&mut item, &paths[..8]);
+        assert_eq!(
+            item,
+            json!({"content": [
+                {"x": 1, "in": [{"y": 0, "z": {}}, {"y": 2}]},
+                {"x": 2},
+            ], "extra": {"k": 1}})
+        );
     }
 
     #[test]

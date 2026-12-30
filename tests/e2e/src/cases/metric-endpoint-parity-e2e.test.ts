@@ -421,6 +421,7 @@ describe("every proxy route emits every per-request metric family", () => {
 
   const geminiCalls = [
     { route: "/v1beta/models/*model_action", modelPath: "/v1beta/models/par-chat" },
+    { route: "/v1/models/*model_action", modelPath: "/v1/models/par-chat" },
     {
       route: "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action",
       modelPath: "/v1beta1/projects/local/locations/us-central1/publishers/google/models/par-chat",

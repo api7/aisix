@@ -367,6 +367,36 @@ describe("native-provider embeddings e2e (#723)", () => {
     ]);
   });
 
+  test("a caller that asks for base64 gets it from an upstream that answers with floats", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const vector = [0.25, -0.5];
+    const upstream = await startJsonUpstream((path) => {
+      if (path.includes(":predict")) return { predictions: [{ embeddings: { values: vector, statistics: { token_count: 3 } } }] };
+      if (path.includes("/invoke")) return { embedding: vector, inputTextTokenCount: 3 };
+      return { object: "list", model: "m", data: [{ object: "embedding", index: 0, embedding: vector }], usage: { prompt_tokens: 3, total_tokens: 3 } };
+    });
+    upstreams.push(upstream);
+    const vertex = await seed.createProviderKey({
+      display_name: "b64-vertex-pk", provider: "google", adapter: "vertex", api_base: upstream.baseUrl,
+      api_key: JSON.stringify({ access_token: "ya29.e2e", project: "proj-e2e", region: "us-central1" }),
+    });
+    const compatible = await seed.createProviderKey({ display_name: "b64-pk", provider: "openai", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
+    for (const [display_name, provider, model_name, pk] of [
+      ["b64-vertex", "google", "text-embedding-005", vertex],
+      ["b64-titan", "bedrock", "amazon.titan-embed-text-v1", await bedrockKey("b64-titan-pk", upstream.baseUrl)],
+      ["b64-compatible", "openai", "bge-m3", compatible],
+    ] as const) {
+      await seed.createModel({ display_name, provider, model_name, provider_key_id: pk.id });
+    }
+    await waitConfigPropagation(modelListed("b64-compatible"));
+    for (const model of ["b64-vertex", "b64-titan", "b64-compatible"]) {
+      for (const [encoding_format, expected] of [["base64", "AACAPgAAAL8="], ["float", vector]] as const) {
+        const { data } = await client.embeddings.create({ model, input: "a", encoding_format });
+        expect(data[0]!.embedding, model).toEqual(expected);
+      }
+    }
+  });
+
   test.concurrent("a titan batch that fails part-way records and limits the tokens already spent", async (ctx) => {
     if (!etcdReachable || !app || !seed) return ctx.skip();
     let calls = 0;
