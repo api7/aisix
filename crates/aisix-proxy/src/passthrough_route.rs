@@ -3530,26 +3530,32 @@ fn append_tool_output(
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
     if !raw.get().starts_with('[') {
-        return append_tool_output_element(out, raw, scan_error);
+        return append_tool_output_value(out, raw, false, scan_error);
     }
     for element in &raw_array_items(raw)? {
-        append_tool_output_element(out, element, scan_error)?;
+        append_tool_output_value(out, element, true, scan_error)?;
     }
     Some(())
 }
 
-fn append_tool_output_element(
+fn append_tool_output_value(
     out: &mut String,
     raw: &RawJson<'_>,
+    in_list: bool,
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
     if raw.get().starts_with('"') {
         return append_raw_string_value(out, raw);
     }
     if raw_is_object(raw) {
-        append_raw_top_level_strings(out, raw.get().as_bytes(), "text")?;
-        let is_part = |value| crate::responses::is_tool_output_part(&value);
-        if serde_json::from_str(raw.get()).is_ok_and(is_part) {
+        let is_part = in_list
+            && serde_json::from_str(raw.get())
+                .is_ok_and(|value| crate::responses::is_tool_output_part(&value));
+        // Read by value below, a repeated `text` would show only its last.
+        if is_part || raw_top_level_values(raw.get().as_bytes(), "text")?.len() > 1 {
+            append_raw_top_level_strings(out, raw.get().as_bytes(), "text")?;
+        }
+        if is_part {
             return Some(());
         }
     }
@@ -11176,6 +11182,19 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
             let scan =
                 request_guardrail_text(PassthroughProtocol::OpenaiResponses, body.as_bytes());
             assert!(scan.contains("HIT"), "{body}");
+        }
+    }
+
+    /// So does a repeated `text`, in a content part or in a record.
+    #[test]
+    fn every_repeated_text_of_a_tool_result_is_request_scan_text() {
+        for member in [r#""type":"input_text""#, r#""source":"kb""#] {
+            let body = format!(
+                r#"{{"input":[{{"type":"function_call_output","call_id":"c","output":[{{"text":"FIRST","text":"LAST",{member}}}]}}]}}"#
+            );
+            let scan =
+                request_guardrail_text(PassthroughProtocol::OpenaiResponses, body.as_bytes());
+            assert!(scan.contains("FIRST") && scan.contains("LAST"), "{body}");
         }
     }
 
