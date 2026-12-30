@@ -2467,7 +2467,7 @@ fn add_schema_defaults(doc: &mut Value) {
         ),
         (
             "/components/schemas/CooldownConfig/properties/trigger_statuses",
-            serde_json::json!([401, 408, 429, 500, 502, 503, 504]),
+            serde_json::json!([401, 408, 429, 500, 502, 503, 504, 529]),
         ),
         (
             "/components/schemas/RequestOverrides/properties/param_renames",
@@ -3110,7 +3110,7 @@ mod tests {
         );
         assert_eq!(
             schemas["CooldownConfig"]["properties"]["trigger_statuses"]["default"],
-            serde_json::json!([401, 408, 429, 500, 502, 503, 504]),
+            serde_json::json!([401, 408, 429, 500, 502, 503, 504, 529]),
             "runtime default cooldown trigger statuses should be visible in OpenAPI"
         );
         // Cooldown is opt-in (AISIX-Cloud#1499): the reference must not

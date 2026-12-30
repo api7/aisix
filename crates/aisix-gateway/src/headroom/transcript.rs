@@ -47,12 +47,20 @@ pub(super) struct Transcript {
     key: &'static str,
     slots: Vec<Slot>,
     frozen: usize,
+    auto_cache_markers: bool,
 }
 
 impl Transcript {
     /// `question`: the text of the user's latest turn, when the last user
     /// row of the body is not it ([`super::note_question`]).
-    pub(super) fn new(wire: Wire, original: Value, question: Option<&str>) -> Option<Self> {
+    /// `auto_cache_markers`: the breakpoints are the gateway's own
+    /// ([`super::note_auto_cache_markers`]) and freeze nothing.
+    pub(super) fn new(
+        wire: Wire,
+        original: Value,
+        question: Option<&str>,
+        auto_cache_markers: bool,
+    ) -> Option<Self> {
         if original.get("background").and_then(Value::as_bool) == Some(true) {
             return None;
         }
@@ -69,7 +77,7 @@ impl Transcript {
             // before it, so nothing there may change once it is signed.
             let signed = rows.iter().rposition(holds_signed_thinking).unwrap_or(0);
             rows.iter()
-                .rposition(has_breakpoint)
+                .rposition(|row| !auto_cache_markers && has_breakpoint(row))
                 .map_or(signed, |i| signed.max(i + 1))
         };
         let latest_user = question
@@ -162,6 +170,7 @@ impl Transcript {
             key,
             slots,
             frozen,
+            auto_cache_markers,
         })
     }
 
@@ -214,6 +223,9 @@ impl Transcript {
     /// the text that can reach the provider compressed.
     fn headroom_view(&self, i: usize, row: &Value) -> Value {
         let mut view = stubbed(row, true);
+        if self.auto_cache_markers {
+            remove_breakpoints(&mut view);
+        }
         let first = self.slots.partition_point(|slot| slot.row < i);
         for slot in self.slots[first..].iter().take_while(|slot| slot.row == i) {
             if let Some(text) = slot.text(row) {
@@ -540,6 +552,21 @@ fn has_breakpoint(value: &Value) -> bool {
         }
         Value::Array(items) => items.iter().any(has_breakpoint),
         _ => false,
+    }
+}
+
+/// Take the breakpoints off, keeping every content item in its place.
+fn remove_breakpoints(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.shift_remove("cache_control");
+            object.shift_remove("cachePoint");
+            if let Some(content) = object.get_mut("content") {
+                remove_breakpoints(content);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_breakpoints),
+        _ => {}
     }
 }
 
@@ -879,7 +906,7 @@ mod tests {
     use super::*;
 
     fn payload_of(wire: Wire, body: Value, question: Option<&str>) -> Value {
-        let transcript = Transcript::new(wire, body, question).unwrap();
+        let transcript = Transcript::new(wire, body, question, false).unwrap();
         serde_json::to_value(transcript.payload("model", wire, false)).unwrap()
     }
 
@@ -1097,7 +1124,9 @@ mod tests {
         assert!(sent.contains("screenshot"), "{sent}");
         // Said beside a result, the text is protected with its row, and the
         // question ahead of the call is too: nothing is left to offer.
-        assert!(Transcript::new(Wire::Converse, body(json!({"text": "next"})), None).is_none());
+        assert!(
+            Transcript::new(Wire::Converse, body(json!({"text": "next"})), None, false).is_none()
+        );
     }
 
     /// A reminder after a tool result is protected, and so is the question
@@ -1188,6 +1217,12 @@ mod tests {
             }
             assert!(sent.contains("later question"), "{sent}");
         }
+        // The gateway's own breakpoint, at the end, freezes nothing further.
+        let mut marked = messages(json!({"type": "thinking", "thinking": "t", "signature": "s"}));
+        marked["messages"][6]["content"] = json!([{"type": "text", "text": "current prompt",
+            "cache_control": {"type": "ephemeral"}}]);
+        let transcript = Transcript::new(Wire::Messages, marked, None, true).unwrap();
+        assert_eq!(transcript.frozen, 3);
         let unsigned = json!({"type": "thinking", "thinking": "t"});
         let sent = payload_of(Wire::Messages, messages(unsigned), None).to_string();
         assert!(sent.contains("older result"), "{sent}");

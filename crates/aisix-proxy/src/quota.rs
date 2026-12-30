@@ -203,6 +203,17 @@ enum PolicyPhase {
     GroupTarget,
 }
 
+impl PolicyPhase {
+    /// Whether a refusal rules out one candidate of a request another may
+    /// still serve, rather than the request.
+    fn picks_a_target(self) -> bool {
+        matches!(
+            self,
+            Self::ModelTarget | Self::ModelSubcall | Self::EnsembleAttempt
+        )
+    }
+}
+
 /// One policy layer this request must reserve at the current phase.
 struct PolicyLayer {
     bucket_key: String,
@@ -600,7 +611,14 @@ async fn reserve_policy_layers(
             .filter(|_| is_caller_facing(policy, input));
         let r = pre_commit(state, snap, &layer.bucket_key, &layer.limits)
             .await
-            .map_err(|e| reject(state, e, "policy", Some((&entry.id, &policy.name))))?
+            .map_err(|e| {
+                let policy = Some((entry.id.as_str(), policy.name.as_str()));
+                if phase.picks_a_target() {
+                    reject_target(state, e, "policy", policy)
+                } else {
+                    reject(state, e, "policy", policy)
+                }
+            })?
             .for_limit("policy", Some(std::sync::Arc::clone(entry)));
         match caller_facing {
             Some(cs) => cs.taken.push((entry.id.clone(), r)),
@@ -678,6 +696,9 @@ pub(crate) async fn check_session_tokens(
 /// the gate is the one point every endpoint funnels through, so the
 /// counter covers them all. Policy-layer rejections carry the policy
 /// identity for 429 attribution (`error.policy`, AISIX-Cloud#892).
+///
+/// The caller must end the request with this refusal. One that only rules
+/// out a target goes through [`reject_target`].
 fn reject(
     state: &ProxyState,
     err: aisix_ratelimit::RateLimitError,
@@ -687,6 +708,26 @@ fn reject(
     state
         .metrics
         .record_ratelimit_rejection(&err.scope().to_string(), layer, policy);
+    refusal(err, policy)
+}
+
+/// [`reject`] for one candidate of a request that another candidate may still
+/// serve: counted when the request itself ends as a 429, once however many
+/// candidates were refused.
+fn reject_target(
+    state: &ProxyState,
+    err: aisix_ratelimit::RateLimitError,
+    layer: &'static str,
+    policy: Option<(&str, &str)>,
+) -> ProxyError {
+    if crate::attribution::note_target_refusal(&err, layer, policy) {
+        refusal(err, policy)
+    } else {
+        reject(state, err, layer, policy)
+    }
+}
+
+fn refusal(err: aisix_ratelimit::RateLimitError, policy: Option<(&str, &str)>) -> ProxyError {
     match policy {
         Some((id, name)) => ProxyError::PolicyRateLimit {
             source: err,
@@ -1113,7 +1154,7 @@ async fn reserve_target_layers(
                 let key = format!("model:{}", mrl.bucket_name);
                 let reservation = pre_commit(state, snapshot, &key, limits)
                     .await
-                    .map_err(|e| reject(state, e, "model", None))?;
+                    .map_err(|e| reject_target(state, e, "model", None))?;
                 reservations.push(reservation);
             }
         }

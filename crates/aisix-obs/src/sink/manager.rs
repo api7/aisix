@@ -29,6 +29,7 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::pipeline::{SinkStats, DRAIN_RETRY_BUDGET};
 use super::{ObservabilitySink, PipelineConfig, SinkHandle, SinkPipeline, SinkStatsSnapshot};
@@ -42,17 +43,18 @@ struct Running {
     /// pipeline (old stops, new starts).
     fingerprint: u64,
     handle: SinkHandle,
-    cancel: watch::Sender<bool>,
+    cancel: watch::Sender<Option<Instant>>,
     /// Detached worker; awaited only by [`ExporterPipelines::shutdown`].
     worker: JoinHandle<()>,
 }
 
 impl Running {
-    fn stop(self) -> Stopped {
-        let _ = self.cancel.send(true);
+    fn stop(self, deadline: Instant) -> Stopped {
+        let _ = self.cancel.send(Some(deadline));
         Stopped {
             stats: self.handle.shared_stats(),
             name: self.name,
+            cancel: self.cancel,
             worker: self.worker,
         }
     }
@@ -61,6 +63,7 @@ impl Running {
 /// A pipeline told to stop, until its queue is drained.
 struct Stopped {
     name: String,
+    cancel: watch::Sender<Option<Instant>>,
     stats: Arc<SinkStats>,
     worker: JoinHandle<()>,
 }
@@ -158,7 +161,7 @@ impl ExporterPipelines {
         let sink = build();
         let (handle, pipeline) =
             SinkPipeline::with_metrics(sink, self.cfg.clone(), self.metrics.clone());
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let worker = match self.runtime.get() {
             Some(runtime) => runtime.spawn(pipeline.run(cancel_rx)),
             None => tokio::spawn(pipeline.run(cancel_rx)),
@@ -177,8 +180,8 @@ impl ExporterPipelines {
     }
 
     /// Stop pipelines whose exporter key is not in `live`. Stopped pipelines
-    /// drain their queue and exit on their own (cancel signal); they are not
-    /// aborted.
+    /// drain their queue, for at most [`PipelineConfig::retry_budget`], and
+    /// exit on their own (cancel signal); they are not aborted.
     pub fn retain(&self, live: &HashSet<String>) {
         let mut running = self.running.lock();
         let removed: Vec<String> = running
@@ -195,11 +198,12 @@ impl ExporterPipelines {
     }
 
     /// Stop a pipeline and keep its worker until it has drained, so a
-    /// shutdown right after a configuration change still waits for it.
+    /// shutdown right after a configuration change still waits for it. The
+    /// process lives on, so the drain has as long as a batch is retried for.
     fn retire(&self, pipeline: Running) {
         let mut retiring = self.retiring.lock();
         retiring.retain(|stopped| !stopped.worker.is_finished());
-        retiring.push(pipeline.stop());
+        retiring.push(pipeline.stop(Instant::now() + self.cfg.retry_budget));
     }
 
     /// Per-exporter delivery stats, keyed by exporter name
@@ -237,8 +241,16 @@ impl ExporterPipelines {
     /// not, each exporter still draining is named in a warning with what it lost.
     pub async fn shutdown(&self) -> bool {
         let pipelines: Vec<(String, Running)> = self.running.lock().drain().collect();
+        let deadline = Instant::now() + DRAIN_RETRY_BUDGET;
         let mut stopped = std::mem::take(&mut *self.retiring.lock());
-        stopped.extend(pipelines.into_iter().map(|(_, pipeline)| pipeline.stop()));
+        for pipeline in &stopped {
+            let _ = pipeline.cancel.send(Some(deadline));
+        }
+        stopped.extend(
+            pipelines
+                .into_iter()
+                .map(|(_, pipeline)| pipeline.stop(deadline)),
+        );
         let drained = async {
             for pipeline in &mut stopped {
                 let _ = (&mut pipeline.worker).await;
@@ -533,6 +545,20 @@ mod tests {
             2,
             "what the stopped pipelines held was delivered before shutdown returned"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pipeline_a_config_change_stopped_delivers_its_whole_queue() {
+        let mgr = manager();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let pause = Some(std::time::Duration::from_secs(2));
+        let handle = mgr.get_or_create("rebuilt", 1, slow(pause, &delivered));
+        for _ in 0..500 {
+            handle.try_enqueue(rec());
+        }
+        mgr.get_or_create("rebuilt", 2, slow(pause, &delivered));
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(delivered.load(Ordering::Relaxed), 500);
     }
 
     #[tokio::test(start_paused = true)]

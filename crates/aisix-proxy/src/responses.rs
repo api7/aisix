@@ -219,7 +219,7 @@ pub async fn responses(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(mut body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -1526,8 +1526,8 @@ async fn responses_to_target(
             model_id,
             client_ctx,
         ),
-    )
-    .note_auth_source(auth_name.as_str());
+        auth_name.as_str(),
+    );
 
     let client = crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
     let mut req = url
@@ -1721,7 +1721,7 @@ async fn responses_to_target(
                 let next = read.and_then(|chunk| {
                     chunk
                         .transpose()
-                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))
                 });
                 let next = match next {
                     Ok(next) => next,
@@ -2343,7 +2343,7 @@ async fn responses_to_target(
         })
     } else {
         let mut json_body: Value =
-            crate::dispatch::json_body_within(upstream_resp, buffered_body_deadline)
+            crate::dispatch::json_body_within(upstream_resp, buffered_body_deadline, send_started)
                 .await
                 .and_then(|body| match responses_body_in_band_error(&body) {
                     Some(err) => Err(err),
@@ -2518,7 +2518,28 @@ pub(crate) fn inbound_chat(
     model: &aisix_core::Model,
     provider_key_id: &str,
     envelope_key: Option<&aisix_gateway::reasoning_envelope::EnvelopeKey>,
-) -> ChatFormat {
+) -> Result<ChatFormat, ProxyError> {
+    // Translated, the body can no longer reach a Responses upstream to be
+    // judged there.
+    let refuse_unless = |field: &str, expected: &str, valid: fn(&Value) -> bool| match body
+        .get(field)
+        .filter(|v| !v.is_null())
+    {
+        Some(v) if !valid(v) => Err(ProxyError::InvalidRequest(format!(
+            "invalid {field}: must be {expected}"
+        ))),
+        _ => Ok(()),
+    };
+    for field in ["temperature", "top_p"] {
+        refuse_unless(field, "a number", Value::is_number)?;
+    }
+    for field in ["max_output_tokens", "max_tokens"] {
+        refuse_unless(
+            field,
+            "a non-negative integer no larger than 4294967295",
+            |v| v.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+        )?;
+    }
     // A rewritten body is a whole-request copy, dropped with this frame.
     let outbound_body = crate::effort_mapping::responses_request(body, model);
     let mut chat = crate::responses_bridge::responses_request_to_chat(
@@ -2529,7 +2550,7 @@ pub(crate) fn inbound_chat(
     );
     chat.thoughts_requested =
         aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
-    chat
+    Ok(chat)
 }
 
 /// Dispatch one non-OpenAI target by bridging the Responses-API request
@@ -2611,7 +2632,7 @@ async fn responses_cross_provider_to_target(
         model,
         &provider_key_id,
         envelope_key.as_ref(),
-    );
+    )?;
     aisix_gateway::headroom::note_question(&chat);
     // `custom` tools and namespace sub-tools travel upstream as plain
     // function tools, so only the request's own tool list can tell the
@@ -2677,7 +2698,17 @@ async fn responses_cross_provider_to_target(
         let upstream = crate::stream_timeout::with_read_timeout(upstream, stream_budget);
         let upstream: aisix_gateway::ChatChunkStream = if timeouts.stream_configured {
             let mut upstream = upstream;
-            let first_chunk = match upstream.next().await {
+            let first_chunk = match crate::token_estimate::first_chunk_recorded_on_cancel(
+                attempt_started,
+                crate::token_estimate::RateCommit::new(
+                    &state.limiter,
+                    [reservation.as_ref(), member_reservation.as_ref()],
+                    responses_committed_tokens,
+                ),
+                upstream.next(),
+            )
+            .await
+            {
                 Some(Ok(chunk)) => chunk,
                 Some(Err(err)) => {
                     if let Some((ttl, reason)) =
@@ -3054,6 +3085,35 @@ async fn responses_cross_provider_to_target(
         response_usage_charge(&usage),
     )
     .await;
+
+    // The provider broke off mid-answer. Not retried or failed over: the
+    // upstream answered, and billed it.
+    if let Some(failure) = resp.failure() {
+        let failed = Some(crate::attempt::StreamFailure::from_bridge(&failure));
+        let error = ProxyError::Bridge(failure);
+        if let Some(request) = &captured_prompt {
+            request.note_for_failure();
+        }
+        crate::usage_attr::note_client_error(snapshot, &error);
+        return Ok(ResponseDispatchSuccess {
+            response: error.into_response(),
+            provider: provider_label,
+            usage: Some(ResponseUsage {
+                failure: failed,
+                ..usage
+            }),
+            model_id: model_id.to_string(),
+            provider_key_id,
+            upstream_model: model.upstream_model().unwrap_or("unknown").to_string(),
+            routing: RoutingTelemetry::default(),
+            guardrail_blocked: false,
+            guardrail_block_message: String::new(),
+            usage_handled_by_stream: false,
+            output_redactions: crate::redact::RedactionCounts::new(),
+            output_monitor_hits: Vec::new(),
+            captured_content: None,
+        });
+    }
 
     // #719: run output guardrails on the bridged response before re-encoding
     // it as Responses JSON — the assistant text + tool calls are

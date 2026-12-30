@@ -86,6 +86,11 @@ pub(crate) const HTTP_BATCH_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// record past it is still queued, without its content.
 const CONTENT_QUEUE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
+/// Tells a pipeline to stop: when set, to deliver what it holds and exit, and
+/// to drop what is left at that instant. A later, earlier instant shortens a
+/// drain already under way.
+pub type StopSignal = watch::Receiver<Option<Instant>>;
+
 /// Live delivery counters for one sink, shared between the producer handle
 /// and the worker. Cheap atomics; read via [`SinkStats::snapshot`].
 ///
@@ -380,12 +385,12 @@ impl SinkPipeline {
         (handle, worker)
     }
 
-    /// Drain → batch → deliver until the channel closes or `cancel` flips
-    /// true; a `cancel` sender dropped without flipping it leaves the worker
+    /// Drain → batch → deliver until the channel closes or `cancel` is set;
+    /// a `cancel` sender dropped without setting it leaves the worker
     /// running until the channel closes. Performs one final flush when
     /// cancelled. Delivery failures are
     /// counted and logged, never propagated.
-    pub async fn run(mut self, mut cancel: watch::Receiver<bool>) {
+    pub async fn run(mut self, mut cancel: StopSignal) {
         let mut ticker = tokio::time::interval(self.cfg.flush_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut buffer = Buffer::default();
@@ -427,7 +432,7 @@ impl SinkPipeline {
                 changed = cancel.changed(), if cancel_open => {
                     if changed.is_err() {
                         cancel_open = false;
-                    } else if *cancel.borrow() {
+                    } else if cancel.borrow().is_some() {
                         self.drain(&mut buffer, &mut shutdown).await;
                         tracing::info!(sink = %self.sink.name(), "sink pipeline shutting down");
                         return;
@@ -446,14 +451,15 @@ impl SinkPipeline {
     /// over as one batch is how a drain exceeds a receiver's payload
     /// limit, and a 413 is a PERMANENT error — the whole backlog would be
     /// dropped on its first attempt rather than delivered in pieces.
-    async fn drain(&mut self, buffer: &mut Buffer, shutdown: &mut watch::Receiver<bool>) {
+    async fn drain(&mut self, buffer: &mut Buffer, shutdown: &mut StopSignal) {
         // ONE deadline for the whole drain, not one per batch: batches go
         // out sequentially, so a per-batch budget multiplies by however
         // many the queue holds — 8192 records at 100 a batch is 82 of
         // them, and a receiver failing transiently would hold shutdown
         // for minutes.
-        let deadline = Instant::now() + DRAIN_RETRY_BUDGET;
+        let unsignalled = Instant::now() + DRAIN_RETRY_BUDGET;
         loop {
+            let deadline = shutdown.borrow().unwrap_or(unsignalled);
             while buffer.len() < self.cfg.max_batch && Instant::now() < deadline {
                 match self.rx.try_recv() {
                     Ok(record) => self.push(buffer, record, Some(deadline), shutdown).await,
@@ -487,7 +493,7 @@ impl SinkPipeline {
         buffer: &mut Buffer,
         record: Arc<SinkRecord>,
         deadline: Option<Instant>,
-        shutdown: &mut watch::Receiver<bool>,
+        shutdown: &mut StopSignal,
     ) {
         let bytes = record.encoded_bytes() as u64;
         let captures_sse = record.sse_wire_bytes() > 0;
@@ -514,7 +520,7 @@ impl SinkPipeline {
         &self,
         buffer: &mut Buffer,
         deadline: Option<Instant>,
-        shutdown: &mut watch::Receiver<bool>,
+        shutdown: &mut StopSignal,
     ) {
         if buffer.is_empty() {
             return;
@@ -542,7 +548,7 @@ impl SinkPipeline {
         batch: &EventBatch,
         count: usize,
         mut deadline: Option<Instant>,
-        shutdown: &mut watch::Receiver<bool>,
+        shutdown: &mut StopSignal,
     ) {
         let marker = IdempotencyMarker::None;
         let started = Instant::now();
@@ -603,9 +609,9 @@ impl SinkPipeline {
                     // The drain's deadline is shared by every batch it
                     // still has to send, so a batch that is not the first
                     // may find little or none of it left.
-                    if deadline.is_none() && *shutdown.borrow() {
-                        deadline = Some(Instant::now() + DRAIN_RETRY_BUDGET);
-                    }
+                    // Marked seen, so that only a later signal cuts the
+                    // backoff below short.
+                    deadline = shutdown.borrow_and_update().or(deadline);
                     if let Some(delay) = self.next_delay(&err, attempt, started, deadline) {
                         attempt += 1;
                         self.stats.add_retries(1);
@@ -622,11 +628,11 @@ impl SinkPipeline {
                             error = %detail,
                             "sink delivery failed; retrying",
                         );
-                        // Waking on the shutdown signal rather than sleeping
-                        // it out is what keeps the drain bounded: the budget
-                        // shrinks the moment it arrives, and a backoff that
-                        // is now tens of seconds long is not sat out.
-                        sleep_or_shutdown(delay, deadline.is_some(), shutdown).await;
+                        // Waking on the signal rather than sleeping it out is
+                        // what keeps the drain bounded: the budget shrinks the
+                        // moment it arrives, and a backoff that is now tens of
+                        // seconds long is not sat out.
+                        sleep_or_signal(delay, shutdown).await;
                         continue;
                     }
                     let reason = if err.is_transient() {
@@ -726,34 +732,24 @@ impl SinkPipeline {
     }
 }
 
-/// What one batch may still spend on retries once shutdown is signalled.
+/// What an exporter may still spend on delivery once the process is exiting.
 /// It is what the drain could already spend before the budget became
 /// minutes — four retries of a ladder that doubled 200ms to a 5s cap — so
 /// shutdown is no slower than it was.
 pub(crate) const DRAIN_RETRY_BUDGET: Duration = Duration::from_secs(3);
 
-/// Wait out a backoff, returning early when shutdown is signalled so the
-/// caller re-decides under the drain budget.
-/// `draining` is the caller's own read of the signal, not a fresh one:
-/// re-reading it here can see a flip that happened after `delay` was
-/// computed, and then sleep out a delay sized for the running budget —
-/// up to `max_backoff` — with no way to cut it short.
-async fn sleep_or_shutdown(delay: Duration, draining: bool, shutdown: &mut watch::Receiver<bool>) {
-    if draining {
-        // The delay is already bounded by the drain budget, so there is
-        // nothing left to cut short. Returning here instead would
-        // re-attempt with no wait at all, and spin against the failing
-        // sink for as long as the budget allowed.
-        tokio::time::sleep(delay).await;
-        return;
-    }
+/// Wait out a backoff, returning early when a signal the caller has not seen
+/// arrives, so it re-decides under the new deadline.
+async fn sleep_or_signal(delay: Duration, shutdown: &mut StopSignal) {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
     tokio::select! {
-        _ = tokio::time::sleep(delay) => {}
+        _ = &mut sleep => {}
         changed = shutdown.changed() => {
             // A closed channel will never signal again, so returning on it
             // would spin the retry loop through every backoff at once.
             if changed.is_err() {
-                tokio::time::sleep(delay).await;
+                sleep.await;
             }
         }
     }
@@ -933,6 +929,10 @@ mod tests {
         }
     }
 
+    fn drain_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + DRAIN_RETRY_BUDGET
+    }
+
     fn rec(i: u32) -> Arc<SinkRecord> {
         Arc::new(SinkRecord::metadata_only(UsageEvent {
             request_id: format!("req-{i}"),
@@ -977,7 +977,7 @@ mod tests {
         }
         // Closing the channel makes the worker drain + final-flush, then exit.
         drop(handle);
-        let (_keep_alive, cancel) = watch::channel(false);
+        let (_keep_alive, cancel) = watch::channel(None);
         worker.run(cancel).await;
 
         assert_eq!(sink.delivered(), 5);
@@ -993,7 +993,7 @@ mod tests {
             assert!(handle.try_enqueue(rec(i)));
         }
         drop(handle);
-        let (_keep_alive, cancel) = watch::channel(false);
+        let (_keep_alive, cancel) = watch::channel(None);
         worker.run(cancel).await;
 
         // Two count-flushes of 2, then a final drain flush of 1.
@@ -1007,7 +1007,7 @@ mod tests {
         c.max_batch = 10;
         c.flush_interval = Duration::from_secs(1);
         let (handle, worker) = SinkPipeline::new(sink.clone(), c);
-        let (_keep_alive, cancel) = watch::channel(false);
+        let (_keep_alive, cancel) = watch::channel(None);
         let started = tokio::time::Instant::now();
         tokio::spawn(worker.run(cancel));
         // Past the interval's immediate first tick.
@@ -1048,7 +1048,7 @@ mod tests {
     async fn dropping_the_last_handle_drains_without_waiting_for_the_tick() {
         let sink = FakeSink::new(Mode::Ok);
         let (handle, worker) = SinkPipeline::new(sink.clone(), cfg());
-        let (_keep_alive, cancel) = watch::channel(false);
+        let (_keep_alive, cancel) = watch::channel(None);
         let started = tokio::time::Instant::now();
         let jh = tokio::spawn(worker.run(cancel));
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1077,7 +1077,7 @@ mod tests {
         let mut c = cfg();
         c.flush_interval = Duration::from_secs(1);
         let (handle, worker) = SinkPipeline::new(sink.clone(), c);
-        let (cancel_tx, cancel) = watch::channel(false);
+        let (cancel_tx, cancel) = watch::channel(None);
         let started = tokio::time::Instant::now();
         tokio::spawn(worker.run(cancel));
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1093,9 +1093,9 @@ mod tests {
         let sink = FakeSink::new(Mode::TransientThenOk(AtomicU32::new(2)));
         let (handle, worker) = SinkPipeline::new(sink.clone(), cfg());
         assert!(handle.try_enqueue(rec(0)));
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let jh = tokio::spawn(worker.run(cancel_rx));
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         jh.await.unwrap();
 
         let s = handle.stats();
@@ -1120,9 +1120,9 @@ mod tests {
         c.retry_budget = Duration::from_millis(2);
         let (handle, worker) = SinkPipeline::new(sink.clone(), c);
         assert!(handle.try_enqueue(rec(0)));
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let jh = tokio::spawn(worker.run(cancel_rx));
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         jh.await.unwrap();
 
         let s = handle.stats();
@@ -1146,9 +1146,9 @@ mod tests {
         let sink = FakeSink::new(Mode::Permanent);
         let (handle, worker) = SinkPipeline::new(sink.clone(), cfg());
         assert!(handle.try_enqueue(rec(0)));
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let jh = tokio::spawn(worker.run(cancel_rx));
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         jh.await.unwrap();
 
         let s = handle.stats();
@@ -1175,7 +1175,7 @@ mod tests {
         // Closing the channel lets the worker exit once the batch is done.
         drop(handle);
         let started = tokio::time::Instant::now();
-        let (_keep_alive, cancel_rx) = watch::channel(false);
+        let (_keep_alive, cancel_rx) = watch::channel(None);
         let worker = tokio::spawn(worker.run(cancel_rx));
         let mut stepped = Duration::ZERO;
         while !worker.is_finished() {
@@ -1204,7 +1204,7 @@ mod tests {
             ..PipelineConfig::default()
         };
         let (handle, worker) = SinkPipeline::new(sink.clone(), cfg);
-        let (_keep_alive, cancel_rx) = watch::channel(false);
+        let (_keep_alive, cancel_rx) = watch::channel(None);
         let worker = tokio::spawn(worker.run(cancel_rx));
         assert!(handle.try_enqueue(rec(0)));
 
@@ -1339,8 +1339,8 @@ mod tests {
         for i in 0..QUEUED {
             assert!(handle.try_enqueue(rec(i as u32)));
         }
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        cancel_tx.send(true).unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         worker.run(cancel_rx).await;
 
         let sizes = sink.batch_sizes.lock().clone();
@@ -1403,8 +1403,8 @@ mod tests {
         for i in 0..QUEUED {
             assert!(handle.try_enqueue(rec(i as u32)));
         }
-        let (cancel_tx, cancel_rx) = watch::channel(false);
-        cancel_tx.send(true).unwrap();
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         let started = tokio::time::Instant::now();
         worker.run(cancel_rx).await;
 
@@ -1450,7 +1450,7 @@ mod tests {
             bytes: 2 * record.encoded_bytes() as u64,
             captures_sse: true,
         };
-        let (_stop, mut shutdown) = watch::channel(true);
+        let (_stop, mut shutdown) = watch::channel(Some(drain_deadline()));
         let deadline = tokio::time::Instant::now();
         worker
             .push(&mut buffer, record, Some(deadline), &mut shutdown)
@@ -1475,7 +1475,7 @@ mod tests {
             assert!(handle.try_enqueue(rec(i)));
         }
         drop(handle);
-        let (_keep_alive, cancel) = watch::channel(false);
+        let (_keep_alive, cancel) = watch::channel(None);
         worker.run(cancel).await;
         assert_eq!(*sink.batch_sizes.lock(), [8, 8, 8]);
     }
@@ -1488,11 +1488,11 @@ mod tests {
         let sink = FakeSink::new(Mode::AlwaysTransient);
         let (handle, worker) = SinkPipeline::new(sink.clone(), PipelineConfig::default());
         assert!(handle.try_enqueue(rec(0)));
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let run = tokio::spawn(worker.run(cancel_rx));
         assert!(wait_for(|| sink.attempts() > 3, Duration::from_secs(60)).await);
         let stopped = tokio::time::Instant::now();
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         run.await.unwrap();
         assert!(
             stopped.elapsed() <= DRAIN_RETRY_BUDGET + TICK,
@@ -1502,13 +1502,34 @@ mod tests {
         assert_eq!(handle.stats().dropped, 1);
     }
 
+    /// A drain with minutes to go is cut short by an earlier deadline, mid
+    /// backoff.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_signal_shortens_a_drain_under_way() {
+        let sink = FakeSink::new(Mode::AlwaysTransient);
+        let (handle, worker) = SinkPipeline::new(sink.clone(), PipelineConfig::default());
+        assert!(handle.try_enqueue(rec(0)));
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        let run = tokio::spawn(worker.run(cancel_rx));
+        cancel_tx
+            .send(Some(drain_deadline() + Duration::from_secs(300)))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!run.is_finished(), "still within the longer drain");
+        let stopped = tokio::time::Instant::now();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
+        run.await.unwrap();
+        assert!(stopped.elapsed() <= DRAIN_RETRY_BUDGET + TICK);
+        assert_eq!(handle.stats().dropped, 1);
+    }
+
     #[tokio::test]
     async fn a_partly_rejected_batch_is_reported_and_not_sent_again() {
         let sink = FakeSink::new(Mode::PartlyRejected);
         let (handle, worker) = SinkPipeline::new(sink.clone(), cfg());
         assert!(handle.try_enqueue(rec(0)));
-        let (cancel_tx, cancel) = watch::channel(false);
-        cancel_tx.send(true).unwrap();
+        let (cancel_tx, cancel) = watch::channel(None);
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         worker.run(cancel).await;
         let stats = handle.stats();
         assert_eq!((sink.attempts(), stats.sent, stats.dropped), (1, 1, 0));
@@ -1525,10 +1546,10 @@ mod tests {
         let sink = FakeSink::new(Mode::AlwaysTransient);
         let (handle, worker) = SinkPipeline::new(sink.clone(), PipelineConfig::default());
         assert!(handle.try_enqueue(rec(0)));
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let started = tokio::time::Instant::now();
         let jh = tokio::spawn(worker.run(cancel_rx));
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         jh.await.unwrap();
 
         assert!(
@@ -1556,9 +1577,9 @@ mod tests {
         )));
         let (handle, worker) = SinkPipeline::new(sink.clone(), cfg());
         assert!(handle.try_enqueue(rec(0)));
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let jh = tokio::spawn(worker.run(cancel_rx));
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         jh.await.unwrap();
 
         let last = handle.stats().last_error.expect("error recorded");
@@ -1632,14 +1653,14 @@ mod tests {
         let mut c = cfg();
         c.flush_interval = Duration::from_millis(20);
         let (handle, worker) = SinkPipeline::new(sink.clone(), c);
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let jh = tokio::spawn(worker.run(cancel_rx));
 
         assert!(handle.try_enqueue(rec(0)));
         let flushed = wait_for(|| handle.stats().sent == 1, Duration::from_secs(2)).await;
         assert!(flushed, "a sub-ceiling record flushes on the age timer");
 
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(drain_deadline())).unwrap();
         jh.await.unwrap();
     }
 

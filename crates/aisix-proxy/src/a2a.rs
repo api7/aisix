@@ -217,7 +217,7 @@ pub async fn a2a_endpoint(
     State(state): State<ProxyState>,
     request: Request,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = request
         .extensions()
         .get::<crate::request_id::RequestId>()
@@ -1058,7 +1058,7 @@ pub async fn a2a_agent_card(
     method: axum::http::Method,
     request_id: Option<axum::Extension<crate::request_id::RequestId>>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let response = agent_card(&auth, &agent, &state, &uri, &headers).await;
     crate::reject::emit_unrouted_access_log(
         method.as_str(),

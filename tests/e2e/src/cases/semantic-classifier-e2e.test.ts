@@ -89,7 +89,10 @@ async function startDecisionMock(): Promise<DecisionMock> {
           }),
         );
       };
-      if (state.includes("boom")) {
+      if (state.length > 5000) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: "Input is too long for this model." } }));
+      } else if (state.includes("boom")) {
         res.statusCode = 500;
         res.end(JSON.stringify({ error: "internal" }));
       } else if (state.includes("slow")) {
@@ -565,6 +568,19 @@ describe("semantic classifier e2e", () => {
     expect(only.content).toBe("served-by-code-model");
     const asked = Object.values(decisions.calls.at(-1)!.body.questions ?? {})[0];
     expect(Object.keys(asked?.criteria ?? {})).toEqual(["code"]);
+  });
+
+  test("asks once more with the start and the end of a prompt the classifier finds too long", async (ctx) => {
+    if (!etcdReachable || !app || !decisions) return ctx.skip();
+    const before = decisions.calls.length;
+    const prompt = `Fix this. ${"log line\n".repeat(2000)}It is python.`;
+    const r = await chat("jev-router", prompt);
+    expect(r.status).toBe(200);
+    expect(r.route).toBe("code");
+    const states = decisions.calls.slice(before).map((call) => call.body.state ?? "");
+    expect(states).toHaveLength(2);
+    expect(states[0]).toBe(prompt);
+    expect(states[1]).toMatch(/^Fix this\. .*It is python\.$/s);
   });
 
   test("a low-confidence pick goes to default", async (ctx) => {

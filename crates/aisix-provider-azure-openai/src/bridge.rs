@@ -810,7 +810,7 @@ fn build_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    apply_request_headers(&mut headers, hdr).note_auth_source(auth_name.as_str());
+    apply_request_headers(&mut headers, hdr, auth_name.as_str());
     Ok(headers)
 }
 
@@ -897,9 +897,12 @@ impl Bridge for AzureOpenAiBridge {
             // `#[serde(default)]` on optional fields and does NOT set
             // `deny_unknown_fields`, so the extension fields pass
             // through transparently without breaking deserialization.
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::AzureOpenAI,
+                started,
+            )
+            .await?;
             Ok(response_into_chat_response_from(
                 parsed,
                 &ctx.provider_key_id,
@@ -976,13 +979,17 @@ impl Bridge for AzureOpenAiBridge {
                 let parsed: crate::cohere::EmbedResponse = aisix_gateway::decode_success_body(
                     resp,
                     aisix_gateway::UpstreamWire::AzureOpenAI,
+                    started,
                 )
                 .await?;
                 return parsed.into_openai(deployment, encoding);
             }
-            let parsed: OpenAiEmbedResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI)
-                    .await?;
+            let parsed: OpenAiEmbedResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::AzureOpenAI,
+                started,
+            )
+            .await?;
             Ok(embed_response_into(parsed))
         })
         .await
@@ -1019,7 +1026,12 @@ impl Bridge for AzureOpenAiBridge {
             if !status.is_success() {
                 return Err(map_http_error(status, resp).await);
             }
-            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::AzureOpenAI).await
+            aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::AzureOpenAI,
+                started,
+            )
+            .await
         })
         .await
     }

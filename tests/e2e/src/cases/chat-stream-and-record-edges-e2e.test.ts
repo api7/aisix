@@ -289,7 +289,7 @@ describe("chat requests that do not end in a plain answer", () => {
   test("a broken-off answer is not cached, and a hit counts no prompt-cache tokens", async (ctx) => {
     if (!app || !sls) return ctx.skip();
     const broken = await ask("edge-cached");
-    expect(broken.text).toContain("half an ans");
+    expect(broken.status, broken.text).toBe(502);
     const whole = await ask("edge-cached");
     expect(whole.text).toContain("the whole answer");
     expect(whole.headers.get("x-aisix-cache")).toBe("miss");

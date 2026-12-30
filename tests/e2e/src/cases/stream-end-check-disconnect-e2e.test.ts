@@ -443,7 +443,7 @@ export async function checkOutput(ctx) {
       method: "POST",
       headers: { authorization: `Bearer ${keyOf(HALF.name)}`, "content-type": "application/json" },
       body: JSON.stringify(body(HALF.name)),
-      signal: controller.signal,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
     });
     try {
       const reader = res.body!.getReader();

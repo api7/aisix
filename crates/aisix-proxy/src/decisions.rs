@@ -210,7 +210,7 @@ async fn handle(
     client: ClientContext,
     body: Result<Bytes, ProxyError>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let reject = |err: ProxyError| {
         crate::reject::reject_before_dispatch(
             &state,
@@ -556,8 +556,8 @@ async fn dispatch(
                         client_ctx,
                     )
                     .with_forwarded_prefixes(forwarded_prefixes),
-                )
-                .note_auth_source(auth_name.as_str());
+                    auth_name.as_str(),
+                );
 
                 let mut request_timeout = timeouts.request;
                 let mut asked = None;
@@ -673,7 +673,7 @@ async fn dispatch(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
-                                aisix_gateway::upstream_body_read_error(&e),
+                                aisix_gateway::upstream_body_read_error(&e, send_started),
                             ))
                         })?;
                 // A converted answer is read here, inside the attempt, so a 200

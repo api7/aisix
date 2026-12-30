@@ -273,12 +273,18 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
     ((await res.json()) as { error?: { code?: string } }).error?.code;
 
   /** A lone `tools/call`, with how long the gateway took to answer it. */
-  const toolCall = async (path: string, name: string, args: unknown, token: string) => {
+  const toolCall = async (
+    path: string,
+    name: string,
+    args: unknown,
+    token: string,
+    extra: Record<string, string> = {},
+  ) => {
     const started = Date.now();
     const res = await mcpPost(
       path,
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name, arguments: args } },
-      bearer(token),
+      { ...bearer(token), ...extra },
     );
     const text = await res.text();
     return {
@@ -388,6 +394,14 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
       url: items.baseUrl,
       spec: itemSpec(),
       ...exchange("mint-once-rest"),
+    });
+    await seed.update("mcp_servers", randomUUID(), {
+      name: "oborest401key",
+      type: "openapi",
+      url: items.baseUrl,
+      spec: itemSpec(),
+      forward_client_headers: ["x-api-key"],
+      ...exchange("mint-once-rest-key"),
     });
     await seed.update("mcp_servers", randomUUID(), {
       name: "obounreachable",
@@ -753,6 +767,12 @@ describe("oauth2_token_exchange (entra_obo) e2e", () => {
     );
     const mcpRow = await usageRow(mcp.requestId, "mcp re-exchange failed");
     expect(Number(unmeasured(mcpRow) ?? 0)).toBeGreaterThanOrEqual(1);
+
+    // An API key of the caller's goes up beside the exchanged token, which is
+    // still the gateway's to renew.
+    const withKey = await toolCall("/mcp/oborest401key", "getitem", { id: "1" }, jwt1, { "x-api-key": "own" });
+    expect(withKey.status, withKey.text).toBe(503);
+    expect(entra!.hits("/mint-once-rest-key/token")).toBe(2);
 
     const rest = await toolCall("/mcp/oborest401", "getitem", { id: "1" }, jwt1);
     expect(rest.status, rest.text).toBe(503);

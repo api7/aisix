@@ -78,7 +78,7 @@ pub async fn messages(
     client: ClientContext,
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(mut body) = match body {
         Ok(j) => j,
         Err(rej) => {
@@ -335,7 +335,7 @@ pub async fn messages(
                     &audit,
                 );
             }
-            response.unwrap_or_else(ProxyError::into_anthropic_response)
+            with_upstream_request_id(response.unwrap_or_else(ProxyError::into_anthropic_response))
         }
         Err(MessagesDispatchError { err, routing }) => {
             let status = err.status().as_u16();
@@ -453,9 +453,20 @@ pub async fn messages(
             // can parse it — closes #336. The DP-stable taxonomy
             // (`upstream_error`, `invalid_api_key`, …) is preserved
             // on the nested `error.type` per ai-gateway#327.
-            err.into_anthropic_response()
+            with_upstream_request_id(err.into_anthropic_response())
         }
     }
+}
+
+/// `response` with the upstream's own `request-id`, which the Anthropic SDKs
+/// read and Anthropic's support asks for.
+fn with_upstream_request_id(mut response: Response) -> Response {
+    if let Some(id) = crate::attribution::upstream_request_id_header() {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("request-id"), id);
+    }
+    response
 }
 
 /// Emit one zero-token `UsageEvent` per FAILED attempt of a `/v1/messages`
@@ -1372,8 +1383,8 @@ async fn anthropic_passthrough_dispatch(
             aisix_gateway::apply_request_headers(
                 &mut headers,
                 &crate::dispatch::upstream_header_ctx(pk_value, pk_id, model, model_id, client_ctx),
-            )
-            .note_auth_source("x-api-key");
+                "x-api-key",
+            );
             forward_client_anthropic_beta(&mut headers, client_ctx);
 
             let client = crate::http_client::client_for(pk_value.upstream_connection().as_ref());
@@ -1837,7 +1848,7 @@ async fn anthropic_passthrough_dispatch(
         // parse is a real upstream problem worth taking out of
         // rotation, not a caller bug.
         let mut json_body: Value = answer
-            .into_json(buffered_body_deadline)
+            .into_json(buffered_body_deadline, send_started)
             .await
             .map_err(|be| {
                 crate::cooldown::note_failure(
@@ -2089,10 +2100,11 @@ impl Upstream {
     async fn into_json(
         self,
         deadline: Option<std::time::Duration>,
+        started: Instant,
     ) -> Result<Value, aisix_gateway::BridgeError> {
         match self {
             Self::Http(resp) => {
-                let body = crate::dispatch::json_body_within(resp, deadline).await?;
+                let body = crate::dispatch::json_body_within(resp, deadline, started).await?;
                 match aisix_provider_anthropic::wire::body_in_band_error(&body) {
                     Some(err) => Err(err),
                     None => Ok(body),
@@ -2883,6 +2895,27 @@ async fn cross_provider_dispatch(
         messages_metrics_charge(&metrics),
     )
     .await;
+
+    // The provider broke off mid-answer. Not retried or failed over: the
+    // upstream answered, and billed it.
+    if let Some(failure) = resp.failure() {
+        crate::usage_attr::note_failure_request(snapshot, || {
+            serde_json::to_string(body).unwrap_or_default()
+        });
+        return Ok(DispatchOutcome {
+            response: Err(ProxyError::Bridge(failure)),
+            provider_label,
+            upstream_protocol: bridge.wire_protocol(),
+            provider_key_id: provider_key_id.to_string(),
+            upstream_model,
+            metrics,
+            usage_handled_by_stream: false,
+            routing: RoutingTelemetry::default(),
+            captured_content: None,
+            output_redactions: crate::redact::RedactionCounts::new(),
+            output_monitor_hits: Vec::new(),
+        });
+    }
 
     // #448 (#22): run output guardrails on the cross-provider response
     // before rendering it back as Anthropic JSON — the response is
@@ -3690,6 +3723,7 @@ fn finish_reason_label(reason: &aisix_gateway::FinishReason) -> String {
         FinishReason::ContentFilter => "content_filter".into(),
         FinishReason::ToolCalls => "tool_calls".into(),
         FinishReason::Other(s) => s.clone(),
+        FinishReason::Failed(_) => "error".into(),
     }
 }
 

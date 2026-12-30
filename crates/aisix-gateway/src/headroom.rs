@@ -158,6 +158,7 @@ struct Context {
     observer: Arc<dyn Observer>,
     streaming: bool,
     question: OnceLock<String>,
+    auto_cache_markers: OnceLock<()>,
 }
 
 tokio::task_local! {
@@ -181,6 +182,7 @@ pub async fn scope<T>(
                 observer,
                 streaming,
                 question: OnceLock::new(),
+                auto_cache_markers: OnceLock::new(),
             }),
             future,
         )
@@ -211,6 +213,14 @@ pub fn note_question(req: &ChatFormat) {
     if let Some(text) = text.filter(|text| !text.is_empty()) {
         let _ = CURRENT.try_with(|context| context.question.set(text.to_owned()));
     }
+}
+
+/// Say that the cache breakpoints on the outbound messages are the gateway's
+/// own, added because the caller sent none. They mark the end of the whole
+/// history, so reading them as the caller's would leave nothing to compress;
+/// they are to cache the compressed prompt.
+pub fn note_auto_cache_markers() {
+    let _ = CURRENT.try_with(|context| context.auto_cache_markers.set(()));
 }
 
 enum Outbound {
@@ -311,6 +321,7 @@ pub async fn marker_free_body(wire: Wire, model: &str, bytes: Bytes) -> Result<B
         observer: Arc::clone(&context.observer),
         streaming: true,
         question: context.question.clone(),
+        auto_cache_markers: context.auto_cache_markers.clone(),
     });
     if let Some((body, _)) = compress(&context, wire, model, &bytes).await? {
         context.observer.outbound(wire, body.clone());
@@ -352,9 +363,12 @@ async fn compress(
     let original = serde_json::from_slice(bytes).map_err(|_| {
         BridgeError::Config("could not decode outbound JSON for compression".into())
     })?;
-    let Some(transcript) =
-        transcript::Transcript::new(wire, original, context.question.get().map(String::as_str))
-    else {
+    let Some(transcript) = transcript::Transcript::new(
+        wire,
+        original,
+        context.question.get().map(String::as_str),
+        context.auto_cache_markers.get().is_some(),
+    ) else {
         return Ok(None);
     };
     let redrive = wire.allows_redrive()
@@ -600,7 +614,7 @@ async fn run_turn(
                     {
                         crate::response_tap::note_partial_success_body(&saved.headers, &prefix);
                     }
-                    crate::upstream_body_read_error(&error)
+                    crate::upstream_body_read_error(&error, started)
                 }
                 BodyReadError::TooLarge => {
                     BridgeError::UpstreamDecode(format!("response exceeds {RESPONSE_LIMIT} bytes"))

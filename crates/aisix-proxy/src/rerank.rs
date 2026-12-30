@@ -85,7 +85,7 @@ pub async fn rerank(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(mut body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -649,8 +649,8 @@ async fn dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source("authorization");
+                    "authorization",
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -706,7 +706,7 @@ async fn dispatch(
                                     tracker,
                                     model_id,
                                     cooldown_cfg,
-                                    aisix_gateway::upstream_body_read_error(&e),
+                                    aisix_gateway::upstream_body_read_error(&e, send_started),
                                 )
                             })?;
                         Ok((upstream_headers, body_bytes))

@@ -40,6 +40,20 @@ pub(super) fn number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str()?.parse().ok())
 }
 
+/// ProtoJSON writes an integer as `256.0` or "256" too.
+fn integer(value: &Value, name: &str) -> Result<i64, ProxyError> {
+    value
+        .as_i64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|n| n.fract() == 0.0 && n.abs() < i64::MAX as f64)
+                .map(|n| n as i64)
+        })
+        .or_else(|| value.as_str()?.parse::<i64>().ok())
+        .ok_or_else(|| invalid(format!("expected integer for {name}")))
+}
+
 fn array(value: &Value) -> Result<&[Value], ProxyError> {
     value
         .as_array()
@@ -552,19 +566,7 @@ pub(crate) fn translate(
                         .ok_or_else(|| invalid(format!("expected number for {camel}")))?;
                     Value::Number(n)
                 }
-                "max_tokens" | "n" | "top_logprobs" | "seed" => {
-                    // ProtoJSON writes an integer as `256.0` or "256" too.
-                    let n = v
-                        .as_i64()
-                        .or_else(|| {
-                            v.as_f64()
-                                .filter(|n| n.fract() == 0.0 && n.abs() < i64::MAX as f64)
-                                .map(|n| n as i64)
-                        })
-                        .or_else(|| v.as_str()?.parse::<i64>().ok())
-                        .ok_or_else(|| invalid(format!("expected integer for {camel}")))?;
-                    Value::from(n)
-                }
+                "max_tokens" | "n" | "top_logprobs" | "seed" => Value::from(integer(v, camel)?),
                 "stop"
                     if !(v.is_string()
                         || v.as_array()
@@ -680,9 +682,14 @@ pub(crate) fn translate(
     chat.thoughts_requested = field(thinking, "includeThoughts", "include_thoughts")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    chat.thinking_budget_tokens =
-        field(thinking, "thinkingBudget", "thinking_budget").and_then(Value::as_u64);
-    chat.top_k = field(cfg, "topK", "top_k").and_then(Value::as_u64);
+    chat.thinking_budget_tokens = field(thinking, "thinkingBudget", "thinking_budget")
+        .map(|v| integer(v, "thinkingBudget"))
+        .transpose()?
+        .and_then(|n| u64::try_from(n).ok());
+    chat.top_k = field(cfg, "topK", "top_k")
+        .map(|v| integer(v, "topK"))
+        .transpose()?
+        .and_then(|n| u64::try_from(n).ok());
     Ok(chat)
 }
 

@@ -1174,7 +1174,7 @@ impl<'a> VideoFollowup<'a> {
         auth: &'a AuthenticatedKey,
         target: &'a VideoTarget,
     ) -> Self {
-        let provider_key = if target.forwarded_client.claims("authorization") {
+        let provider_key = if target.forwarded_client.brings_credential() {
             None
         } else {
             snapshot.provider_keys.get_by_id(&target.pk_id)
@@ -1302,9 +1302,10 @@ fn provider_call_once<'a>(
         }
     }
     // Last, and overwriting — see the field's doc comment.
-    target.forwarded_client.apply(&mut headers);
-    target.forwarded_client.note_auth_source("authorization");
+    target.forwarded_client.apply(&mut headers, "authorization");
+    target.forwarded_client.note_auth_source();
 
+    let replayable = method == reqwest::Method::GET;
     let mut builder = client.request(method, url).headers(headers);
     if let Some(b) = body {
         builder = builder.body(b);
@@ -1329,9 +1330,14 @@ fn provider_call_once<'a>(
                 .await,
             ));
         }
-        let bytes = aisix_gateway::upstream_body(resp)
-            .await
-            .map_err(|e| note(aisix_gateway::upstream_body_read_error(&e)))?;
+        let bytes = aisix_gateway::upstream_body(resp).await.map_err(|e| {
+            // A submit whose answer was cut short has created its task.
+            note(if replayable {
+                aisix_gateway::upstream_body_read_error(&e, started)
+            } else {
+                aisix_gateway::upstream_body_lost(&e)
+            })
+        })?;
 
         serde_json::from_slice(&bytes).map_err(|e| {
             aisix_gateway::BridgeError::UpstreamDecode(format!(
@@ -1460,7 +1466,7 @@ async fn proxy_content(
         }
     }
     // Last, and overwriting — see the field's doc comment.
-    target.forwarded_client.apply(&mut headers);
+    target.forwarded_client.apply(&mut headers, "authorization");
 
     let builder = client.get(url).headers(headers);
 
@@ -1764,7 +1770,7 @@ pub async fn create_video(
     client: ClientContext,
     body: Result<Json<VideoCreateBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let telemetry = Telemetry {
         state: &state,
         method: "POST",
@@ -2296,7 +2302,7 @@ pub async fn get_video(
         endpoint: "/v1/videos/:id",
         auth: &auth,
         request_id: client.request_id.clone(),
-        started: Instant::now(),
+        started: crate::attribution::request_started(),
         duration_spans_body: false,
     };
     // One snapshot for the whole request (#941) — see `embeddings`.
@@ -2367,7 +2373,7 @@ pub async fn video_content(
         endpoint: "/v1/videos/:id",
         auth: &auth,
         request_id: client.request_id.clone(),
-        started: Instant::now(),
+        started: crate::attribution::request_started(),
         // Set below for the proxied delivery only: a redirect or an error
         // envelope is not a relay, and a slow reader must not stretch its
         // duration.

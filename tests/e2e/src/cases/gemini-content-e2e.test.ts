@@ -167,6 +167,19 @@ describe("Gemini generation content", () => {
     expect((await post("chat", { ...ask, generationConfig: { seed: 1e19 } })).status).toBe(400);
   });
 
+  test("refuses topK and thinkingBudget that are not whole numbers", async ctx => {
+    if (!app) return ctx.skip();
+    for (const [generationConfig, status] of [
+      [{ topK: 40, thinkingConfig: { thinkingBudget: "1024" } }, 200],
+      [{ topK: null }, 200],
+      [{ topK: "many" }, 400],
+      [{ topK: 1.5 }, 400],
+      [{ thinkingConfig: { thinkingBudget: "low" } }, 400],
+    ] as const) {
+      expect((await post("chat", { ...ask, generationConfig })).status, JSON.stringify(generationConfig)).toBe(status);
+    }
+  });
+
   test.for(["functionCall", "function_response"])("applies the input name policy to a replayed %s", async (field, ctx) => {
     if (!app) return ctx.skip();
     const call = field === "functionCall";

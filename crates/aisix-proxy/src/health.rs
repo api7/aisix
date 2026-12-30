@@ -611,6 +611,24 @@ pub struct HealthTracker {
 /// jitter, roughly matching LiteLLM's last-10-samples moving average.
 const LATENCY_EWMA_ALPHA: f64 = 0.3;
 
+/// How long a target's latency average outlives its last sample. A target
+/// `least_latency` stopped choosing gets no new ones, so without this one slow
+/// spell would keep it from being chosen for good.
+const LATENCY_SAMPLE_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// A target's latency average and when it last took a sample.
+#[derive(Debug, Clone, Copy)]
+struct LatencyAverage {
+    ewma_ms: f64,
+    sampled_at: Instant,
+}
+
+impl LatencyAverage {
+    fn is_current(&self) -> bool {
+        self.sampled_at.elapsed() < LATENCY_SAMPLE_TTL
+    }
+}
+
 /// How long a target whose latest attempt failed ranks last under
 /// `least_latency` before one request is routed by its normal rank again.
 const FAILED_TARGET_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -677,7 +695,10 @@ pub struct ModelRuntimeStatusTracker {
     /// strategy. Kept apart from `entries` for the same reason as
     /// `in_flight`: measuring a target must not create the entry a first
     /// success publishes `aisix_deployment_state` from.
-    latency_ewma_ms: DashMap<String, f64>,
+    latency_ewma_ms: DashMap<String, LatencyAverage>,
+    /// Targets without a current average that a request was chosen to sample,
+    /// each with the token that request holds until its answer starts.
+    latency_probes: DashMap<String, std::sync::Weak<()>>,
     /// Targets whose latest attempt failed, also read by `least_latency`.
     failed_targets: DashMap<String, FailedTarget>,
 }
@@ -809,6 +830,7 @@ impl ModelRuntimeStatusTracker {
             exclusion_log: DashMap::new(),
             in_flight: DashMap::new(),
             latency_ewma_ms: DashMap::new(),
+            latency_probes: DashMap::new(),
             failed_targets: DashMap::new(),
         }
     }
@@ -1168,9 +1190,21 @@ impl ModelRuntimeStatusTracker {
         self.latency_ewma_ms
             .entry(model_id.to_string())
             .and_modify(|prev| {
-                *prev = LATENCY_EWMA_ALPHA * sample + (1.0 - LATENCY_EWMA_ALPHA) * *prev;
+                if prev.is_current() {
+                    prev.ewma_ms =
+                        LATENCY_EWMA_ALPHA * sample + (1.0 - LATENCY_EWMA_ALPHA) * prev.ewma_ms;
+                } else {
+                    prev.ewma_ms = sample;
+                }
+                prev.sampled_at = Instant::now();
             })
-            .or_insert(sample);
+            .or_insert_with(|| LatencyAverage {
+                ewma_ms: sample,
+                sampled_at: Instant::now(),
+            });
+        if self.latency_probes.contains_key(model_id) {
+            self.latency_probes.remove(model_id);
+        }
         if self.failed_targets.contains_key(model_id) {
             let sent_at = attempt_sent_at(Instant::now(), latency_ms);
             self.failed_targets
@@ -1220,9 +1254,50 @@ impl ModelRuntimeStatusTracker {
         }
     }
 
-    /// Current latency EWMA (ms) for `model_id`, or `None` if never sampled.
+    /// Current latency EWMA (ms) for `model_id`, or `None` if it was not
+    /// sampled within [`LATENCY_SAMPLE_TTL`].
     pub fn latency_ewma_ms(&self, model_id: &str) -> Option<f64> {
-        self.latency_ewma_ms.get(model_id).map(|v| *v)
+        self.latency_ewma_ms
+            .get(model_id)
+            .filter(|avg| avg.is_current())
+            .map(|avg| avg.ewma_ms)
+    }
+
+    /// Whether a request is on its way to `model_id`, which has no current
+    /// latency average, and will give it one.
+    pub(crate) fn is_being_sampled(&self, model_id: &str) -> bool {
+        self.in_flight(model_id) > 0
+            || self
+                .latency_probes
+                .get(model_id)
+                .is_some_and(|request| request.strong_count() > 0)
+    }
+
+    /// `least_latency` put `model_id` first for a request. `false` when it was
+    /// first only for want of a sample and another request is already taking
+    /// one; otherwise it stays the caller's to sample while `request` lives.
+    pub(crate) fn claim_latency_probe(&self, model_id: &str, request: &Arc<()>) -> bool {
+        if !self.bookkeeping_active()
+            || self.latency_ewma_ms(model_id).is_some()
+            || self.ranks_last_until(model_id).is_some()
+        {
+            return true;
+        }
+        let mut holder = self.latency_probes.entry(model_id.to_string()).or_default();
+        if holder.strong_count() > 0 || self.in_flight(model_id) > 0 {
+            return false;
+        }
+        *holder = Arc::downgrade(request);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_latency_sample(&self, model_id: &str) {
+        if let Some(mut avg) = self.latency_ewma_ms.get_mut(model_id) {
+            avg.sampled_at = Instant::now()
+                .checked_sub(LATENCY_SAMPLE_TTL)
+                .expect("the host has been up for longer than a sample lives");
+        }
     }
 
     /// Mark one request as in flight to `model_id` and return a guard that

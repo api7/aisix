@@ -366,7 +366,7 @@ pub async fn chat_completions(
     // messages.rs (#336) which already handles this for /v1/messages.
     body: Result<Json<ChatFormat>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let method = "POST";
     let path = "/v1/chat/completions";
     let mut req = match body {
@@ -2432,7 +2432,16 @@ async fn dispatch(
                                 // relay sees the whole stream (and records TTFT
                                 // on it); the wrapper keeps enforcing the read
                                 // timeout on the rest.
-                                up.peek().await
+                                crate::token_estimate::first_chunk_recorded_on_cancel(
+                                    attempt_started,
+                                    crate::token_estimate::RateCommit::new(
+                                        &state.limiter,
+                                        [Some(&reservation), member_reservation.as_ref()],
+                                        chat_committed_tokens,
+                                    ),
+                                    up.peek(),
+                                )
+                                .await
                             } else {
                                 Ok(up.feed_first_chunk_latency(state, &attempt.id, attempt_started))
                             }
@@ -3021,32 +3030,31 @@ async fn dispatch(
     // `snapshot.cache_policies` (see aisix-etcd). Stage 4 will add
     // per-policy `ttl_seconds` propagation into the cache backend.
     //
-    // Match order: first enabled policy whose `parsed_applies_to()`
-    // accepts (req.model, auth.entry.id) wins. We grab the WHOLE
+    // Among the enabled policies whose `parsed_applies_to()` accepts
+    // (req.model, auth.entry.id), one naming a model or a key goes before
+    // one for every request, then the lowest id. We grab the WHOLE
     // matching entry (not just `any`) so the backend selection and the
     // post-call write below can use that policy's `backend` and
-    // `ttl_seconds`. When multiple policies match the same request,
-    // the entry-table iteration order decides — that's an
-    // unspecified-but-stable tiebreak we'll formalise (probably
-    // "narrowest scope wins") in a follow-up if operators ever care.
+    // `ttl_seconds`.
     let matched_policy = snapshot
         .cache_policies
         .entries()
-        .iter()
-        .find(|entry| {
+        .into_iter()
+        .filter(|entry| !bypass_chat_cache && entry.value.enabled)
+        .filter_map(|entry| {
             let applies_to = entry.value.parsed_applies_to(snapshot);
-            !bypass_chat_cache
-                && entry.value.enabled
-                && (applies_to.matches(&req.model, &auth.entry.id)
-                    // A wildcard row is addressed by the names it serves.
-                    || matches!(
-                        &applies_to,
-                        aisix_core::models::AppliesTo::Model(name)
-                            if snapshot.models.get_by_name(name)
-                                .is_some_and(|row| row.id == virtual_entry.id)
-                    ))
+            let matches = applies_to.matches(&req.model, &auth.entry.id)
+                // A wildcard row is addressed by the names it serves.
+                || matches!(
+                    &applies_to,
+                    aisix_core::models::AppliesTo::Model(name)
+                        if snapshot.models.get_by_name(name)
+                            .is_some_and(|row| row.id == virtual_entry.id)
+                );
+            matches.then(|| (applies_to == aisix_core::models::AppliesTo::All, entry))
         })
-        .cloned();
+        .min_by(|(a_all, a), (b_all, b)| a_all.cmp(b_all).then_with(|| a.id.cmp(&b.id)))
+        .map(|(_, entry)| entry);
 
     // #519 B.8: the matched policy's `backend` selects the cache
     // instance. `memory` always resolves; `redis` resolves only when
@@ -3881,6 +3889,41 @@ async fn dispatch(
         .commit_tokens(aisix_ratelimit::TokenCharge::new(total, usage_estimated))
         .await;
 
+    // What the upstream billed for an answer the caller does not get.
+    let charge = |bypass_reason: Option<String>, routing: RoutingTelemetry| UpstreamCharge {
+        provider_key_id: provider_key_id.clone(),
+        prompt_tokens: prompt_tokens_u32,
+        completion_tokens: completion_tokens_u32,
+        total_tokens: total,
+        usage_estimated,
+        estimated_counts,
+        cached_prompt_tokens,
+        cache_write_tokens,
+        modality,
+        cache_creation_ttl,
+        reasoning_tokens,
+        upstream_total_tokens,
+        reasoning_folded_into_completion,
+        cache_creation_tokens,
+        cache_read_tokens,
+        provider_request_id: provider_request_id.clone(),
+        provider_model_version: provider_model_version.clone(),
+        service_tier: service_tier.clone(),
+        finish_reason: finish_reason.clone(),
+        bypass_reason: bypass_reason.unwrap_or_default(),
+        cache_status,
+        routing,
+    };
+    // Not retried or failed over: the upstream answered, and billed it.
+    if let Some(failure) = upstream.failure() {
+        return Err(DispatchFailure::new(
+            Some(model_id.clone()),
+            Some(charge(bypass_reason, routing.clone())),
+            ProxyError::Bridge(failure),
+        )
+        .with_routing(routing));
+    }
+
     let output_verdict = crate::redact::screen_response(
         resolved_chain.as_ref(),
         &mut upstream,
@@ -3911,30 +3954,7 @@ async fn dispatch(
             // cache-status filters. Without these, an operator
             // auditing input-bypass would never see them on
             // output-blocked requests.
-            let charge = UpstreamCharge {
-                provider_key_id: provider_key_id.clone(),
-                prompt_tokens: prompt_tokens_u32,
-                completion_tokens: completion_tokens_u32,
-                total_tokens: total,
-                usage_estimated,
-                estimated_counts,
-                cached_prompt_tokens,
-                cache_write_tokens,
-                modality,
-                cache_creation_ttl,
-                reasoning_tokens,
-                upstream_total_tokens,
-                reasoning_folded_into_completion,
-                cache_creation_tokens,
-                cache_read_tokens,
-                provider_request_id: provider_request_id.clone(),
-                provider_model_version: provider_model_version.clone(),
-                service_tier: service_tier.clone(),
-                finish_reason: finish_reason.clone(),
-                bypass_reason: bypass_reason.clone().unwrap_or_default(),
-                cache_status,
-                routing: routing.clone(),
-            };
+            let charge = charge(bypass_reason.clone(), routing.clone());
             // Per #153, the verdict's `reason` carries the matched-
             // pattern detail (the actual forbidden text from the
             // model's response). Echoing that back to the caller is
@@ -4327,19 +4347,22 @@ async fn dispatch_ensemble(
             bypass,
         );
     };
-    // Failure exits bill every successful panel member even when the
-    // upstream omitted usage. Share the same normalized accounting used by
+    // Failure exits bill every sub-call the upstream did, even when it
+    // omitted usage. Share the same normalized accounting used by
     // UsageEvent emission so quota and telemetry cannot diverge.
-    let survivor_charge = |panel: &[crate::ensemble::PanelOutcome]| {
-        panel
-            .iter()
-            .fold(aisix_ratelimit::TokenCharge::NONE, |acc, member| {
+    let billed_charge = |panel: &[crate::ensemble::PanelOutcome],
+                         failed: &[crate::ensemble::SubcallFailure],
+                         judge: Option<&crate::ensemble::SubcallFailure>| {
+        crate::ensemble::billed_calls(panel, failed.iter().chain(judge)).fold(
+            aisix_ratelimit::TokenCharge::NONE,
+            |acc, member| {
                 let effective = effective_panel_member_usage(member);
                 aisix_ratelimit::TokenCharge::new(
                     acc.tokens + u64::from(effective.usage.total_tokens),
                     acc.estimated || effective.estimated,
                 )
-            })
+            },
+        )
     };
 
     let caller = crate::ensemble::ProxyModelCaller {
@@ -4434,7 +4457,9 @@ async fn dispatch_ensemble(
                         "ensemble panel did not reach the required number of responses",
                     )),
                 );
-                reservation.commit_tokens(survivor_charge(&panel)).await;
+                reservation
+                    .commit_tokens(billed_charge(&panel, &failed, None))
+                    .await;
                 return Err(failure);
             }
             // `run_ensemble_panel` never returns `Judge` (it stops before
@@ -4446,7 +4471,9 @@ async fn dispatch_ensemble(
                 judge,
             }) => {
                 let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), source);
-                reservation.commit_tokens(survivor_charge(&panel)).await;
+                reservation
+                    .commit_tokens(billed_charge(&panel, &failed, Some(&judge)))
+                    .await;
                 return Err(failure);
             }
         };
@@ -4455,14 +4482,13 @@ async fn dispatch_ensemble(
         // the client-facing terminal usage chunk via build_sse_stream's
         // `base_usage`, so a streamed ensemble reports the full panel+judge
         // aggregate — matching the non-streaming path.
-        let panel_usage_sum = panel
-            .iter()
+        let panel_usage_sum = crate::ensemble::billed_calls(&panel, &failed)
             .fold(aisix_gateway::chat::UsageStats::default(), |acc, p| {
                 acc.saturating_add(&p.usage)
             });
         // From here to the stream's completion the published
         // `PendingEnsemble` still speaks for the panel if the caller leaves.
-        let panel_spent = survivor_charge(&panel);
+        let panel_spent = billed_charge(&panel, &failed, None);
 
         // The judge's prompt renders the caller's messages, so it is rebuilt
         // where it is needed (`build_judge_req` below) rather than held
@@ -4717,8 +4743,7 @@ async fn dispatch_ensemble(
             state,
             snapshot,
             reservation.keys(),
-            panel
-                .iter()
+            crate::ensemble::billed_calls(&panel, &failed)
                 .fold(aisix_gateway::chat::UsageStats::default(), |acc, p| {
                     acc.saturating_add(&p.effective_usage)
                 }),
@@ -4762,7 +4787,7 @@ async fn dispatch_ensemble(
             ),
             created_ts,
             stream_guardrail,
-            started,
+            crate::attribution::request_started(),
             judge_started,
             // Re-stamp the client-facing ensemble model name (e.g. "council")
             // onto every chunk — never the judge's upstream model id.
@@ -4973,11 +4998,13 @@ async fn dispatch_ensemble(
                 emit_panel_rows(
                     &panel,
                     &failed,
-                    judge_failed.as_ref(),
+                    judge_failed.as_deref(),
                     /* blocked */ false,
                     input_bypass,
                 );
-                reservation.commit_tokens(survivor_charge(&panel)).await;
+                reservation
+                    .commit_tokens(billed_charge(&panel, &failed, judge_failed.as_deref()))
+                    .await;
                 return Err(DispatchFailure::new(
                     Some(model_id.to_string()),
                     None,
@@ -4990,11 +5017,10 @@ async fn dispatch_ensemble(
     // + judge) counts against quota, since each one already hit an
     // upstream. Commit once against the single entry-level reservation.
     let judge_usage = outcome.response.usage.clone();
-    let effective_panel: Vec<EffectiveSubcallUsage> = outcome
-        .panel
-        .iter()
-        .map(effective_panel_member_usage)
-        .collect();
+    let effective_panel: Vec<EffectiveSubcallUsage> =
+        crate::ensemble::billed_calls(&outcome.panel, &outcome.failed)
+            .map(effective_panel_member_usage)
+            .collect();
     let effective_judge = EffectiveSubcallUsage {
         usage: outcome.judge_effective_usage.clone(),
         estimated: outcome.judge_usage_estimated,
@@ -5016,7 +5042,7 @@ async fn dispatch_ensemble(
     // Emit one usage event per sub-call (each panel member + the judge),
     // all sharing `request_id`. `attempt_kind` is `"panel"` / `"judge"`;
     // `attempt_index` is the member's slot for the panel and the panel size
-    // for the judge. A member that failed gets its zero-token row at its slot.
+    // for the judge. A member that failed gets its own row at its slot.
     //
     // This MUST run before the output-guardrail check on BOTH paths
     // (allow and block): the panel + judge tokens are already committed
@@ -5181,9 +5207,7 @@ async fn dispatch_ensemble(
     // breakdown stays in the usage events emitted above (`judge_usage` carried
     // the judge-only count for its event; starting the fold from it adds the
     // judge once, then every panel member).
-    let aggregate_usage = outcome
-        .panel
-        .iter()
+    let aggregate_usage = crate::ensemble::billed_calls(&outcome.panel, &outcome.failed)
         .fold(judge_usage.clone(), |acc, p| acc.saturating_add(&p.usage));
     let metric_usage = effective_panel
         .iter()
@@ -5251,6 +5275,7 @@ fn finish_reason_label(reason: &aisix_gateway::FinishReason) -> String {
         FinishReason::ContentFilter => "content_filter".into(),
         FinishReason::ToolCalls => "tool_calls".into(),
         FinishReason::Other(s) => s.clone(),
+        FinishReason::Failed(_) => "error".into(),
     }
 }
 
@@ -6132,15 +6157,33 @@ struct EnsembleRowCtx {
 }
 
 /// A failed ensemble sub-call's row: the zero-token row a failed routing
-/// attempt gets (`emit_failed_attempts`), naming the member's own model and
-/// key, at `index`.
+/// attempt gets (`emit_failed_attempts`), or one with the usage of an answer
+/// the upstream broke off, naming the member's own model and key, at `index`.
 fn emit_failed_subcall(
     state: &ProxyState,
     snap: &AisixSnapshot,
     ctx: &EnsembleRowCtx,
     failure: &crate::ensemble::SubcallFailure,
     index: u32,
+    bypass: &str,
 ) {
+    if let Some(billed) = &failure.billed {
+        let sub = EnsembleSubcall::of(snap, billed);
+        let extras = UsageExtras {
+            error_class: failure.error_class.to_string(),
+            error_message: failure.error_message.clone(),
+            ..sub.extras(ctx, failure.kind, index, bypass)
+        };
+        sub.emit_extras(
+            state,
+            snap,
+            ctx,
+            failure.status,
+            extras,
+            /* blocked */ false,
+        );
+        return;
+    }
     let target = snap.models.get_by_name(&failure.model);
     let target_model_id = target
         .as_ref()
@@ -6209,11 +6252,11 @@ fn emit_ensemble_rows(
     for (index, row) in rows {
         match row {
             Ok(row) => row.emit(state, snap, ctx, "panel", index, blocked, bypass),
-            Err(failure) => emit_failed_subcall(state, snap, ctx, failure, index),
+            Err(failure) => emit_failed_subcall(state, snap, ctx, failure, index, bypass),
         }
     }
     if let Some(judge) = judge_failed {
-        emit_failed_subcall(state, snap, ctx, judge, judge.index);
+        emit_failed_subcall(state, snap, ctx, judge, judge.index, bypass);
     }
 }
 
@@ -6254,7 +6297,7 @@ impl EnsembleSubcall {
         bypass: &str,
     ) {
         let extras = self.extras(ctx, attempt_kind, attempt_index, bypass);
-        self.emit_extras(state, snap, ctx, extras, blocked);
+        self.emit_extras(state, snap, ctx, 200, extras, blocked);
     }
 
     fn extras(
@@ -6292,6 +6335,7 @@ impl EnsembleSubcall {
         state: &ProxyState,
         snap: &AisixSnapshot,
         ctx: &EnsembleRowCtx,
+        status: u16,
         extras: UsageExtras,
         blocked: bool,
     ) {
@@ -6305,7 +6349,7 @@ impl EnsembleSubcall {
             &self.model_id,
             &ctx.client_model,
             &ctx.api_key_id,
-            200,
+            status,
             ctx.started.elapsed(),
             self.usage.prompt_tokens,
             self.usage.completion_tokens,
@@ -6565,9 +6609,14 @@ pub(crate) fn emit_abandoned_ensemble(
     if panel.is_empty() && judge.is_none() {
         return first_index;
     }
-    // Failed members cost nothing; with no answered sub-call there is no
-    // charge to settle, exactly as when nothing had returned.
-    let charged = judge.is_some() || panel.iter().any(Result::is_ok);
+    // With no sub-call the upstream billed there is no charge to settle,
+    // exactly as when nothing had returned.
+    let charged = judge.is_some()
+        || panel.iter().any(|member| {
+            member
+                .as_ref()
+                .map_or_else(|f| f.billed.is_some(), |_| true)
+        });
     let mut index = first_index;
     let mut usage = aisix_gateway::chat::UsageStats::default();
     let mut usage_estimated = false;
@@ -6586,7 +6635,13 @@ pub(crate) fn emit_abandoned_ensemble(
                     &pending.bypass,
                 );
             }
-            Err(failure) => emit_failed_subcall(state, snap, &pending.ctx, &failure, index),
+            Err(failure) => {
+                if let Some(billed) = &failure.billed {
+                    usage = usage.saturating_add(&billed.effective_usage);
+                    usage_estimated |= billed.usage_estimated;
+                }
+                emit_failed_subcall(state, snap, &pending.ctx, &failure, index, &pending.bypass);
+            }
         }
         index += 1;
     }
@@ -6602,7 +6657,14 @@ pub(crate) fn emit_abandoned_ensemble(
             finish_reason: finish_reason_label(&judge.finish_reason),
             ..sub.extras(&pending.ctx, "judge", index, &pending.bypass)
         };
-        sub.emit_extras(state, snap, &pending.ctx, extras, /* blocked */ false);
+        sub.emit_extras(
+            state,
+            snap,
+            &pending.ctx,
+            200,
+            extras,
+            /* blocked */ false,
+        );
         index += 1;
     }
     if !charged {
@@ -6895,6 +6957,11 @@ impl<F: FnOnce(StreamCompletion)> CompleteOnDrop<F> {
         let Some((f, mut c)) = self.slot.take() else {
             return;
         };
+        // The stream ended before a chunk carried what the upstream had
+        // already reported.
+        if let Some(started) = aisix_gateway::response_tap::take_started_usage() {
+            c.observe_usage(&started, &mut None);
+        }
         // Snapshot the wire-delivered count for telemetry visibility
         // AND for the cost-leak gate below.
         let delivered = self.delivered.load(Ordering::Relaxed);
@@ -8445,7 +8512,7 @@ mod cooldown_tests {
         // cooldown stays in rotation, whatever the upstream returns.
         // Every status in the old built-in trigger list, plus the
         // transport categories that used to fire on the same default.
-        for status in [401, 408, 429, 500, 502, 503, 504] {
+        for status in [401, 408, 429, 500, 502, 503, 504, 529] {
             assert!(
                 decide_cooldown(&upstream(status), None).is_none(),
                 "status={status} cooled down a model with no cooldown config"
@@ -8497,7 +8564,7 @@ mod cooldown_tests {
 
     #[test]
     fn default_config_cooldowns_5xx() {
-        for status in [500, 502, 503, 504] {
+        for status in [500, 502, 503, 504, 529] {
             let (_, reason) = decide_cooldown(&upstream(status), Some(&enabled())).unwrap();
             assert_eq!(reason, "upstream_server_error", "status={status}");
         }

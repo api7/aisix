@@ -76,7 +76,7 @@ pub async fn image_edits(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -631,8 +631,8 @@ async fn dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source(auth.0.as_str());
+                    auth.0.as_str(),
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -679,7 +679,7 @@ async fn dispatch(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
-                                aisix_gateway::upstream_body_read_error(&e),
+                                aisix_gateway::upstream_body_read_error(&e, send_started),
                             )
                         })?;
                         // The edits response is a JSON object (`{created,
