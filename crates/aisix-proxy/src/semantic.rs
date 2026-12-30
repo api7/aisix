@@ -1701,7 +1701,7 @@ fn select_eligible(
                 snapshot,
                 &group.value.display_name,
                 &group.id,
-                &group.value,
+                group,
                 crate::routing::RoutingRequest {
                     checked_ancestor_tags: Some(&router.tags),
                     ..routing
@@ -1763,10 +1763,10 @@ fn select_eligible(
     })
 }
 
-fn direct_attempt(entry: &ResourceEntry<Model>) -> AttemptModel {
+fn direct_attempt(entry: &Arc<ResourceEntry<Model>>) -> AttemptModel {
     AttemptModel {
         id: entry.id.clone(),
-        model: entry.value.clone(),
+        model: entry.into(),
         priority: 0,
         weight: 1,
     }
@@ -1981,9 +1981,9 @@ async fn embed_texts_inner(
         let base = crate::dispatch::bridge_ctx(
             request_id,
             &embed_entry.id,
-            Arc::new(model.clone()),
+            &embed_entry.value,
             &pk_entry.id,
-            Arc::new(pk_entry.value.clone()),
+            &pk_entry,
             None,
         );
         match timeout {

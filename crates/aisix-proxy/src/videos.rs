@@ -2073,7 +2073,7 @@ async fn dispatch_create(
             async move {
                 let entry = std::sync::Arc::new(aisix_core::ResourceEntry::new(
                     attempt.id,
-                    attempt.model,
+                    aisix_core::Model::clone(&attempt.model),
                     revision,
                 ));
                 let target = match resolve_video_target(snapshot, auth, entry, &body.model, client)?

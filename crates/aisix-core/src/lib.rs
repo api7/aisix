@@ -76,7 +76,7 @@ pub use models::{
     RoutingStrategy, RoutingTarget, SchemaError, Tags, Team, TelemetryKind, TelemetryTags, User,
     WhenAllUnavailablePolicy, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
 };
-pub use resource::{Resource, ResourceEntry};
+pub use resource::{Resource, ResourceEntry, ResourceValue};
 pub use sched::{demote_current_thread, run_demoted};
 pub use similarity::{best_similarity, best_similarity_by, cosine_similarity};
 pub use snapshot::{PrepareSnapshot, ResourceTable, Rows, SnapshotHandle};

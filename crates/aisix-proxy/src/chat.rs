@@ -2276,7 +2276,7 @@ async fn dispatch(
 
         struct StreamWin {
             wire: Wire,
-            model: aisix_core::Model,
+            model: aisix_core::ResourceValue<aisix_core::Model>,
             /// Snapshot id of the winning target — the emitted event's
             /// `model_id` (AISIX-Cloud#790). Equals the requested
             /// entry's id for direct (non-routing) requests.
@@ -2332,9 +2332,9 @@ async fn dispatch(
             let mut ctx = crate::dispatch::bridge_ctx(
                 request_id,
                 &attempt.id,
-                Arc::new(model.clone()),
+                model.clone(),
                 &pk_entry.id,
-                Arc::new(pk_entry.value.clone()),
+                &pk_entry,
                 Some(client),
             );
             // Effective streaming budget, resolved target → group →
@@ -3615,9 +3615,9 @@ async fn dispatch(
         let mut ctx = crate::dispatch::bridge_ctx(
             request_id,
             &attempt.id,
-            Arc::new(model.clone()),
+            model.clone(),
             &pk_entry.id,
-            Arc::new(pk_entry.value.clone()),
+            &pk_entry,
             Some(client),
         );
         if let Some(d) = plan
@@ -4640,9 +4640,9 @@ async fn dispatch_ensemble(
         let mut judge_ctx = crate::dispatch::bridge_ctx(
             request_id,
             &judge_entry.id,
-            Arc::new(judge_model.clone()),
+            &judge_entry,
             &judge_pk.id,
-            Arc::new(judge_pk.value.clone()),
+            &judge_pk,
             Some(client),
         );
         // The deadlines a direct stream of this model gets, within the

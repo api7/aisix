@@ -20,7 +20,6 @@
 //! the [`ModelCaller`]'s job, using that member model's own retry budget.
 
 use std::borrow::Cow;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -250,9 +249,9 @@ impl ModelCaller for ProxyModelCaller<'_> {
         let mut ctx = crate::dispatch::bridge_ctx(
             self.request_id,
             &entry.id,
-            Arc::new(model.clone()),
+            &entry,
             &pk_entry.id,
-            Arc::new(pk_entry.value.clone()),
+            &pk_entry,
             Some(self.client),
         );
         if let Some(deadline) =

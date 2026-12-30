@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
+use std::sync::Arc;
 
 /// Trait every gateway entity implements so the [`crate::snapshot::Snapshot`]
 /// can build a secondary name-index without knowing the concrete type.
@@ -69,6 +70,59 @@ impl<T> Deref for ResourceEntry<T> {
 
     fn deref(&self) -> &Self::Target {
         &self.value
+    }
+}
+
+/// The value of a resource, shared with the row it belongs to instead of
+/// copied out of it, or held on its own.
+#[derive(Debug)]
+pub enum ResourceValue<T> {
+    Entry(Arc<ResourceEntry<T>>),
+    Value(Arc<T>),
+}
+
+impl<T> Clone for ResourceValue<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Entry(entry) => Self::Entry(Arc::clone(entry)),
+            Self::Value(value) => Self::Value(Arc::clone(value)),
+        }
+    }
+}
+
+impl<T> Deref for ResourceValue<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        match self {
+            Self::Entry(entry) => &entry.value,
+            Self::Value(value) => value,
+        }
+    }
+}
+
+impl<T> From<Arc<ResourceEntry<T>>> for ResourceValue<T> {
+    fn from(entry: Arc<ResourceEntry<T>>) -> Self {
+        Self::Entry(entry)
+    }
+}
+
+impl<T> From<&Arc<ResourceEntry<T>>> for ResourceValue<T> {
+    fn from(entry: &Arc<ResourceEntry<T>>) -> Self {
+        Self::Entry(Arc::clone(entry))
+    }
+}
+
+impl<T> From<Arc<T>> for ResourceValue<T> {
+    fn from(value: Arc<T>) -> Self {
+        Self::Value(value)
+    }
+}
+
+/// A copy of the value.
+impl<T: Clone> From<&T> for ResourceValue<T> {
+    fn from(value: &T) -> Self {
+        Self::Value(Arc::new(value.clone()))
     }
 }
 

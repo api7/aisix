@@ -1145,13 +1145,14 @@ pub(crate) fn require_api_key<'a>(
 pub(crate) fn bridge_ctx(
     request_id: &str,
     model_id: &str,
-    model: Arc<Model>,
+    model: impl Into<aisix_core::ResourceValue<Model>>,
     provider_key_id: &str,
-    provider_key: Arc<ProviderKey>,
+    provider_key: impl Into<aisix_core::ResourceValue<ProviderKey>>,
     client: Option<&crate::client_ip::ClientContext>,
 ) -> aisix_gateway::BridgeContext {
-    let ctx = aisix_gateway::BridgeContext::new(request_id, model, provider_key)
-        .with_resource_ids(model_id, provider_key_id);
+    let ctx =
+        aisix_gateway::BridgeContext::for_resources(request_id, model.into(), provider_key.into())
+            .with_resource_ids(model_id, provider_key_id);
     match client {
         Some(c) => ctx
             .with_client(c.caller.clone(), Some(c.headers.clone()))

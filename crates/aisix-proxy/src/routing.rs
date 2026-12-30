@@ -37,7 +37,7 @@
 
 use aisix_core::models::{LivePricingIndex, PricingIndex};
 use aisix_core::{
-    AisixSnapshot, HashOnType, Model, Routing, RoutingStrategy, RoutingTarget,
+    AisixSnapshot, HashOnType, Model, ResourceValue, Routing, RoutingStrategy, RoutingTarget,
     WhenAllUnavailablePolicy,
 };
 use aisix_gateway::BridgeError;
@@ -640,7 +640,7 @@ pub(crate) async fn dispatch_with_failover<T, P, U, F, Fut>(
     client: &crate::client_ip::ClientContext,
     credential_surface: crate::dispatch::CredentialSurface,
     requested_name: &str,
-    entry: &aisix_core::ResourceEntry<Model>,
+    entry: &std::sync::Arc<aisix_core::ResourceEntry<Model>>,
     telemetry: &mut crate::attempt::RoutingTelemetry,
     permit: P,
     unsupported: U,
@@ -663,7 +663,7 @@ where
         snapshot,
         requested_name,
         &entry.id,
-        &entry.value,
+        entry,
         RoutingRequest {
             tags: &client.routing_tags,
             headers: Some(&client.headers),
@@ -1357,7 +1357,7 @@ fn order_attempts_by_metric(
 #[derive(Clone)]
 pub(crate) struct AttemptModel {
     pub id: String,
-    pub model: Model,
+    pub model: ResourceValue<Model>,
     pub priority: i32,
     pub weight: u32,
 }
@@ -1703,27 +1703,28 @@ pub(crate) fn resolve_attempt_models(
     snapshot: &AisixSnapshot,
     virtual_name: &str,
     virtual_id: &str,
-    virtual_model: &Model,
+    virtual_model: impl Into<ResourceValue<Model>>,
     req: RoutingRequest<'_>,
 ) -> Result<Vec<AttemptModel>, ProxyError> {
+    let virtual_model = virtual_model.into();
     let Some(routing) = virtual_model.routing.as_ref() else {
         if let Some(filter) = req
             .target_filter
-            .filter(|f| !f.admits(snapshot, virtual_model))
+            .filter(|f| !f.admits(snapshot, &virtual_model))
         {
             return Err(filter.unavailable());
         }
         if let Some(gate) = req.budget {
             gate.check_model(
                 snapshot,
-                virtual_model,
+                &virtual_model,
                 &[req.checked_ancestor_tags],
                 req.client,
             )?;
         }
         return Ok(vec![AttemptModel {
             id: virtual_id.to_string(),
-            model: virtual_model.clone(),
+            model: virtual_model,
             priority: 0,
             weight: 1,
         }]);
@@ -1864,7 +1865,7 @@ pub(crate) fn resolve_attempt_models(
             .expect("picked name comes from routing.targets");
         resolved.push(AttemptModel {
             id: target_entry.id.clone(),
-            model: target_entry.value.clone(),
+            model: target_entry.into(),
             priority: target.priority_or_default(),
             weight: target.weight_or_default(),
         });
@@ -2236,7 +2237,12 @@ mod tests {
             &group,
             RoutingRequest::default(),
         )
-        .map(|attempts| attempts.into_iter().map(|a| a.model.display_name).collect())
+        .map(|attempts| {
+            attempts
+                .into_iter()
+                .map(|a| a.model.display_name.clone())
+                .collect()
+        })
     }
 
     #[test]
@@ -2426,7 +2432,7 @@ mod tests {
         )
         .unwrap()
         .into_iter()
-        .map(|a| a.model.display_name)
+        .map(|a| a.model.display_name.clone())
         .collect()
     }
 
@@ -2870,6 +2876,7 @@ mod tests {
                 .remove(0)
                 .model
                 .display_name
+                .clone()
         };
         let pinned = crate::context_pin::PinOrigin::ProviderKey("pk-1".into());
         assert_eq!(first(None), "a");
@@ -3621,7 +3628,7 @@ mod tests {
         .unwrap();
         AttemptModel {
             id: id.to_string(),
-            model,
+            model: (&model).into(),
             priority: 0,
             weight: 1,
         }
@@ -3665,7 +3672,7 @@ mod tests {
         .unwrap();
         AttemptModel {
             id: id.to_string(),
-            model,
+            model: (&model).into(),
             priority: 0,
             weight: 1,
         }
@@ -3819,7 +3826,7 @@ mod tests {
         .unwrap();
         AttemptModel {
             id: id.to_string(),
-            model,
+            model: (&model).into(),
             priority: 0,
             weight: 1,
         }

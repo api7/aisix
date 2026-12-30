@@ -40,7 +40,7 @@ pub(crate) async fn plan(
     state: &ProxyState,
     snapshot: &AisixSnapshot,
     model_name: &str,
-    entry: &ResourceEntry<Model>,
+    entry: &Arc<ResourceEntry<Model>>,
     semantic_routes: Option<crate::semantic::AuthorizedRoutes<'_>>,
     request_id: &str,
     prompt: impl FnOnce(crate::semantic::InjectedBlocks) -> String,
@@ -76,7 +76,7 @@ pub(crate) async fn plan(
         snapshot,
         model_name,
         &entry.id,
-        &entry.value,
+        entry,
         routing,
     )?;
     Ok(DispatchPlan {

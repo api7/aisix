@@ -2652,7 +2652,7 @@ async fn responses_cross_provider_to_target(
         model_id,
         Arc::new(model.clone()),
         &provider_key_id,
-        Arc::new(pk_entry.value.clone()),
+        &pk_entry,
         Some(client_ctx),
     );
     let connect_deadline = if is_stream {

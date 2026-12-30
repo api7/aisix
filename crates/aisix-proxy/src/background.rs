@@ -241,7 +241,7 @@ async fn check_direct_model(
         model_id,
         Arc::new(model.clone()),
         &pk_entry.id,
-        Arc::new(pk_entry.value.clone()),
+        &pk_entry,
         None,
     )
     .with_deadline(timeout(cfg));

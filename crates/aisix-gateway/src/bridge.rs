@@ -16,7 +16,7 @@
 //! The trait is deliberately `async_trait` rather than GATs — ergonomic
 //! wins outweigh the boxing cost on the provider path.
 
-use aisix_core::{HeaderVars, Model, ProviderKey};
+use aisix_core::{HeaderVars, Model, ProviderKey, ResourceValue};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use http::HeaderMap;
@@ -98,10 +98,10 @@ pub struct BridgeContext {
     pub request_id: String,
     /// The resolved Model — bridges read `model_name` (the upstream
     /// model id) and metadata (timeout, rate_limit) from here.
-    pub model: std::sync::Arc<Model>,
+    pub model: ResourceValue<Model>,
     /// The ProviderKey the Model references — bridges read `secret`
     /// (api key) and `api_base` (optional override) from here.
-    pub provider_key: std::sync::Arc<ProviderKey>,
+    pub provider_key: ResourceValue<ProviderKey>,
     /// Deadline for the entire upstream call. Bridges are expected to
     /// honour this by cancelling any in-flight HTTP request.
     ///
@@ -187,6 +187,15 @@ impl BridgeContext {
         request_id: impl Into<String>,
         model: std::sync::Arc<Model>,
         provider_key: std::sync::Arc<ProviderKey>,
+    ) -> Self {
+        Self::for_resources(request_id, model.into(), provider_key.into())
+    }
+
+    /// [`Self::new`] sharing what the snapshot holds.
+    pub fn for_resources(
+        request_id: impl Into<String>,
+        model: ResourceValue<Model>,
+        provider_key: ResourceValue<ProviderKey>,
     ) -> Self {
         Self {
             request_id: request_id.into(),
