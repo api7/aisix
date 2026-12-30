@@ -1270,7 +1270,10 @@ where
 fn observe_speech_events(observed: &mut StreamedTranscript, events: &[aisix_gateway::SseEvent]) {
     for value in events.iter().filter_map(transcript_event_value) {
         if let Some(usage) = speech_done_usage(&value) {
-            observed.usage = Some(usage);
+            observed.usage = Some(match &observed.usage {
+                Some(previous) => previous.max_fieldwise(&usage),
+                None => usage,
+            });
         }
     }
 }
@@ -1409,8 +1412,7 @@ fn relay_bytes_inner<S, F>(
     // polling a sized body once that many bytes are written, so the relay
     // never sees its own end: reaching the length IS the end.
     expected_len: Option<u64>,
-    // The upstream sent a `Content-Length` that is not relayed: a stall has to
-    // break the body, which no short length does for it.
+    // Whether to read token usage from speech SSE events.
     observe_speech_sse: bool,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
@@ -3762,7 +3764,10 @@ impl SpeechStreamReader {
 impl crate::token_estimate::StreamReader for SpeechStreamReader {
     fn observe(&mut self, event: &Value) -> bool {
         if let Some(usage) = speech_done_usage(event) {
-            self.usage = Some(usage);
+            self.usage = Some(match &self.usage {
+                Some(previous) => previous.max_fieldwise(&usage),
+                None => usage,
+            });
             return true;
         }
         event
@@ -5857,6 +5862,49 @@ event: speech.audio.done\ndata: {{\"type\":\"speech.audio.done\",\"usage\":{{\"i
             "audio": "AAAA"
         });
         assert_eq!(super::speech_done_usage(&delta), None);
+    }
+
+    #[test]
+    fn speech_stream_reader_accumulates_fieldwise_max_without_charging_tokens() {
+        use crate::token_estimate::StreamReader;
+
+        let done = |input: u32, output: u32, total: u32| {
+            serde_json::json!({
+                "type": "speech.audio.done",
+                "usage": {"input_tokens": input, "output_tokens": output, "total_tokens": total}
+            })
+        };
+        let frames = [done(3, 38, 41), done(3, 10, 13), done(5, 12, 17)];
+
+        let mut reader = super::SpeechStreamReader::new();
+        assert!(!reader.reported());
+        for frame in &frames[..2] {
+            assert!(reader.observe(frame));
+        }
+        assert!(reader.reported());
+
+        let mut observed = super::StreamedTranscript::default();
+        let events: Vec<_> = frames[..2]
+            .iter()
+            .map(|f| aisix_gateway::SseEvent::Data(f.to_string()))
+            .collect();
+        super::observe_speech_events(&mut observed, &events);
+        let native = observed.usage.unwrap();
+        assert_eq!(native.prompt_tokens, 3);
+        assert_eq!(native.completion_tokens, 38);
+        assert_eq!(native.upstream_total_tokens, 41);
+        assert_eq!(native.modality.completion_audio_tokens, Some(38));
+
+        assert!(reader.observe(&frames[2]));
+        assert!(reader.observe(&serde_json::json!({"type": "speech.audio.delta", "audio": "AAAA"})));
+        reader.observe(&serde_json::json!({"type": "speech.audio.done"}));
+
+        let settled = Box::new(reader).settle(true, true);
+        assert_eq!(settled.usage.prompt_tokens, 5);
+        assert_eq!(settled.usage.completion_tokens, 38);
+        assert_eq!(settled.usage.upstream_total_tokens, 41);
+        assert_eq!(settled.usage.modality.completion_audio_tokens, Some(38));
+        assert_eq!(settled.charged_tokens, 0);
     }
 
     /// gpt-4o-transcribe with a non-default `response_format` can return

@@ -2379,13 +2379,16 @@ fn forwarded_metering_protocol(
     upstream_url: &str,
 ) -> Metering {
     let inbound = metering_protocol(protocol, raw_shape, inbound_path);
-    if matches!(inbound, Metering::Embeddings | Metering::Images) {
-        return inbound;
-    }
     let Ok(upstream) = Url::parse(upstream_url) else {
         return inbound;
     };
     let forwarded = metering_protocol(protocol, raw_shape, upstream.path());
+    if forwarded == Metering::Speech {
+        return Metering::Speech;
+    }
+    if matches!(inbound, Metering::Embeddings | Metering::Images) {
+        return inbound;
+    }
     if forwarded == Metering::Speech || inbound == Metering::Speech {
         forwarded
     } else {
@@ -13341,6 +13344,51 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
 
         // Binary buffered speech response carries no usage.
         assert_eq!(response_usage(Metering::Speech, b"ID3\x03\x00"), None);
+    }
+
+    #[test]
+    fn forwarded_speech_overrides_inbound_embeddings_and_images() {
+        for body in [SPEECH_TYPED_REQUEST, SPEECH_RAW_REQUEST] {
+            let request = Bytes::from_static(body.as_bytes());
+            let protocol = detect_protocol(&request);
+            let raw_shape = detect_raw_usage_shape(protocol, &request);
+            for (inbound, expected) in [
+                ("/voice/embeddings", Metering::Embeddings),
+                ("/voice/images/generations", Metering::Images),
+                ("/voice/images/edits", Metering::Images),
+            ] {
+                let metering = forwarded_metering_protocol(
+                    protocol,
+                    raw_shape,
+                    inbound,
+                    "https://upstream.example/v1/audio/speech/?trace=1",
+                );
+                assert_eq!(metering, Metering::Speech, "{inbound}");
+                let mut record = StreamRecord::new(metering, "m", &request)
+                    .expect("forwarded speech must have a usage reader");
+                let done = SPEECH_DONE.as_bytes();
+                let event = frame_event(protocol, metering, done);
+                read_frame(protocol, metering, done, event.as_ref(), Some(&mut record));
+                assert!(record.reader.reported());
+                let settled = record.reader.settle(true, true);
+                assert_eq!(settled.usage.prompt_tokens, 3);
+                assert_eq!(settled.usage.completion_tokens, 38);
+                assert_eq!(settled.usage.upstream_total_tokens, 41);
+                assert_eq!(settled.charged_tokens, 0);
+
+                for upstream in [
+                    "https://upstream.example/v1/embeddings",
+                    "https://upstream.example/v1/images/generations",
+                    "https://upstream.example/v1/chat/completions?target=/v1/audio/speech",
+                    "not a url",
+                ] {
+                    let metering =
+                        forwarded_metering_protocol(protocol, raw_shape, inbound, upstream);
+                    assert_eq!(metering, expected, "{inbound} -> {upstream}");
+                    assert!(StreamRecord::new(metering, "m", &request).is_none());
+                }
+            }
+        }
     }
 
     const SPEECH_DELTA: &str =
