@@ -3171,7 +3171,7 @@ pub struct A2aCallOutcome {
     pub task_state: &'static str,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LatencyLabels<'a> {
     /// Route template, e.g. `/v1/chat/completions`. Bounded set.
     pub endpoint: &'a str,
@@ -4527,6 +4527,79 @@ mod tests {
             rendered.contains("42"),
             "expected total 42 in exposition, got:\n{rendered}"
         );
+    }
+
+    /// One call for a finished request leaves the scrape that a call for each
+    /// of its families leaves: the same series, labels and values.
+    #[test]
+    fn a_finished_request_renders_what_the_separate_calls_render() {
+        let lines = |m: &Metrics| {
+            let mut lines: Vec<_> = m.render().lines().map(str::to_string).collect();
+            lines.sort();
+            lines
+        };
+        let once = Metrics::new(false);
+        let each = Metrics::new(false);
+        // An unresolved request has no provider and no model.
+        for (provider, model) in [("openai", "gpt"), ("", "")] {
+            for (status, llm, e2e, stream) in [
+                (200, true, true, false),
+                (200, true, true, true),
+                (201, true, true, false),
+                (404, false, true, false),
+                (429, true, false, false),
+                (503, false, false, true),
+            ] {
+                let labels = RequestLabels {
+                    endpoint: "/v1/chat/completions",
+                    inbound_protocol: "openai",
+                    upstream_protocol: "anthropic",
+                    provider,
+                    model,
+                    upstream_model: "gpt-4o",
+                    provider_key_id: "pk-1",
+                    provider_key_name: "key one",
+                    api_key_id: "ak-1",
+                    api_key_name: "caller",
+                    team_id: "team-1",
+                    team_name: "team one",
+                    user_id: "user-1",
+                    user_name: "alice",
+                    stream,
+                    is_fallback: stream,
+                    status,
+                    outcome: RequestOutcome::from_status(status),
+                    error_source: ErrorSource::Upstream,
+                };
+                // Twice, as the second time takes the series from the cache.
+                for millis in [20, 900] {
+                    let took = Duration::from_millis(millis);
+                    once.record_finished_request(labels, took, llm, e2e);
+                    each.record_request(provider, model, status, labels.outcome, took);
+                    each.record_proxy_request(labels, took);
+                    if llm {
+                        each.record_llm_request(labels, took);
+                    }
+                    if e2e {
+                        each.record_request_e2e_latency(
+                            labels.latency(),
+                            LatencySide::Downstream,
+                            took,
+                        );
+                    }
+                }
+                assert_eq!(lines(&once), lines(&each), "status {status}");
+            }
+        }
+        for family in [
+            M_REQUESTS_TOTAL,
+            M_REQUEST_DURATION,
+            M_PROXY_FAILED_REQUESTS_TOTAL,
+            M_LLM_REQUEST_DURATION,
+            M_REQUEST_E2E_LATENCY_SECONDS,
+        ] {
+            assert!(once.render().contains(family), "{family} is not compared");
+        }
     }
 
     #[test]

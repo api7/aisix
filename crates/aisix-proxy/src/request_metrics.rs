@@ -1021,6 +1021,37 @@ mod tests {
         }
     }
 
+    /// The labels kept for the `upstream` side of a latency come back as they
+    /// went in, each in its own place.
+    #[test]
+    fn kept_latency_labels_come_back_unchanged() {
+        let labels = aisix_obs::LatencyLabels {
+            endpoint: "/v1/chat/completions",
+            model: "模型 one",
+            provider: "",
+            status: 503,
+            streaming: true,
+            details: UsageLabels {
+                endpoint: "/v1/messages",
+                inbound_protocol: "openai",
+                upstream_protocol: "anthropic",
+                provider: "vendor",
+                model: "",
+                upstream_model: "gpt-4o",
+                provider_key_id: "pk-1",
+                provider_key_name: "a \"quoted\" key",
+                api_key_id: "ak-1",
+                api_key_name: "caller",
+                team_id: "team-1",
+                team_name: "team one",
+                user_id: "user-1",
+                user_name: "",
+            },
+        };
+        let kept = OwnedLatencyLabels::from(labels);
+        assert_eq!(format!("{:?}", kept.as_labels()), format!("{labels:?}"));
+    }
+
     /// The vendor id reaches the label lowercased, because the success path
     /// lowercases at its own emit — a failure spelling it differently would
     /// put one provider on two series, which is the bug this recovers from.
