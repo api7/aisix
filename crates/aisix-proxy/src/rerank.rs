@@ -746,7 +746,9 @@ async fn dispatch(
     .await;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(&*body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(&*body).unwrap_or_default()
+    });
     let crate::routing::Dispatched {
         value: (upstream_headers, body_bytes, provider_label, pk_id, upstream_model),
         target,
@@ -814,14 +816,8 @@ async fn dispatch(
 
     // Content capture (#700): the relayed response bytes are the JSON the
     // caller sees; non-UTF-8 (unexpected) degrades to lossy text.
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &String::from_utf8_lossy(&body_bytes),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content =
+        captured_prompt.map(|request| request.answered(&String::from_utf8_lossy(&body_bytes)));
 
     let mut resp = axum::response::Response::new(axum::body::Body::from(body_bytes));
 

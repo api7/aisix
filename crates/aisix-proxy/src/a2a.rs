@@ -87,7 +87,6 @@ struct A2aCall {
     /// Kept on the call because a streamed emit may happen from `Drop`, long
     /// after the handler frame that resolved the chain has returned.
     applied_guardrails: Vec<aisix_core::AppliedGuardrail>,
-    guardrail_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
     guardrail_audit: crate::usage_attr::GuardrailAudit,
     /// Per-detector mask counts, both hooks.
     redactions: crate::redact::RedactionCounts,
@@ -118,7 +117,6 @@ impl A2aCall {
                 response: ResultText::default(),
             },
             applied_guardrails: Vec::new(),
-            guardrail_monitor_hits: Vec::new(),
             guardrail_audit: None,
             redactions: Default::default(),
             client,
@@ -127,8 +125,8 @@ impl A2aCall {
         }
     }
 
+    /// The monitor hits are left to the audit log, which holds them all.
     fn record(&mut self, found: Findings) {
-        self.guardrail_monitor_hits.extend(found.hits);
         crate::redact::merge_counts(&mut self.redactions, found.redactions);
     }
 
@@ -1542,7 +1540,7 @@ fn emit_a2a_usage_counted(
             .unwrap_or_default(),
         applied_guardrails: call.applied_guardrails.clone(),
         redacted_entity_counts: call.redactions.clone(),
-        guardrail_monitor_hits: call.guardrail_monitor_hits.clone(),
+        guardrail_monitor_hits: crate::usage_attr::monitor_hits(&call.guardrail_audit),
         guardrail_enforced_hits: crate::usage_attr::enforced_hits(&call.guardrail_audit),
         guardrail_scores: crate::usage_attr::guardrail_scores(&call.guardrail_audit),
         guardrail_bypassed_reason: crate::usage_attr::bypass_reason(&call.guardrail_audit),

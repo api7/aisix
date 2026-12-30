@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { WebSocket as WsClient, WebSocketServer } from "ws";
@@ -12,6 +12,7 @@ import {
   waitForLogLine,
   type SpawnedApp,
 } from "../harness/index.js";
+import { openFunAsr, recognize, runTask, startFunAsrUpstream } from "../harness/fun-asr.js";
 
 // E2E: a WebSocket upgrade (`/v1/realtime`) during a drain.
 //
@@ -24,12 +25,13 @@ import {
 //
 // An open session is in flight for the drain like a streaming response:
 // the drain does not end under it, and its usage is recorded when it
-// closes.
+// closes. A Fun-ASR connection carries tasks one after another, and only a
+// task is in flight: idle between two, it is like a pooled connection.
 
 const CALLER_PLAINTEXT = "sk-drain-ws-upgrade";
 const MODEL = "drain-ws-upgrade";
 
-function resources(port: number): string {
+function resources(port: number, funAsr = "http://127.0.0.1:1"): string {
   return `
 _format_version: "2"
 provider_keys:
@@ -39,7 +41,17 @@ provider_keys:
     adapter: openai
     api_key: sk-mock
     api_base: http://127.0.0.1:${port}/v1
+  - id: ${fileId(`provider_keys/drain-asr-pk`)}
+    display_name: drain-asr-pk
+    provider: alibaba
+    api_key: sk-mock
+    api_base: ${funAsr}
 models:
+  - id: ${fileId(`models/drain-asr`)}
+    display_name: drain-asr
+    provider: alibaba
+    model_name: fun-asr-mock
+    provider_key_id: ${fileId(`provider_keys/drain-asr-pk`)}
   - id: ${fileId(`models/${MODEL}`)}
     display_name: ${MODEL}
     provider: openai
@@ -49,7 +61,7 @@ api_keys:
   - id: ${fileId(`api_keys/drain-ws-upgrade-caller`)}
     display_name: drain-ws-upgrade-caller
     key_hash: ${keyHash(CALLER_PLAINTEXT)}
-    allowed_models: ["${MODEL}"]
+    allowed_models: ["${MODEL}", "drain-asr"]
 `;
 }
 
@@ -244,6 +256,41 @@ describe("drain: a WebSocket upgrade", () => {
       expect((await held).status).toBe(200);
       await waitForLogLine(app, (l) => l.includes("drain complete"), "the drain to end", 10_000);
       await app.waitForExit(20_000);
+    },
+    60_000,
+  );
+
+  test(
+    "a Fun-ASR connection holds the drain while a task runs, not between tasks",
+    async () => {
+      const vendor = await startFunAsrUpstream();
+      cleanup.push(() => vendor.close());
+      const app = await spawnApp({
+        logLevel: "info",
+        resourcesFile: resources(1, vendor.base),
+        extra: { shutdown: { min_drain_secs: 1 } },
+      });
+      cleanup.push(() => app.exit());
+      const idle = await openFunAsr(app.proxyUrl, CALLER_PLAINTEXT);
+      cleanup.push(async () => idle.ws.terminate());
+      await recognize(idle, "drain-asr");
+      const busy = await openFunAsr(app.proxyUrl, CALLER_PLAINTEXT);
+      cleanup.push(async () => busy.ws.terminate());
+      const id = randomUUID();
+      busy.ws.send(JSON.stringify(runTask(id, "drain-asr")));
+      expect((await busy.frame()).header.event).toBe("task-started");
+
+      app.signal("SIGTERM");
+      await new Promise((r) => setTimeout(r, 3_000));
+      expect(app.output()).not.toContain("drain complete");
+      // The connection between two tasks still takes a new one meanwhile.
+      expect((await recognize(idle, "drain-asr")).frames.at(-1).header.event).toBe("task-finished");
+
+      busy.ws.send(JSON.stringify({ header: { action: "finish-task", task_id: id }, payload: { input: {} } }));
+      expect((await busy.frame()).header.event).toBe("result-generated");
+      expect((await busy.frame()).header.event).toBe("task-finished");
+      // Neither client closes its connection.
+      await app.waitForExit(10_000);
     },
     60_000,
   );

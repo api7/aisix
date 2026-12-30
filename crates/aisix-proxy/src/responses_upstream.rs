@@ -286,6 +286,11 @@ fn request_headers(
 
 // ─── Token counting ─────────────────────────────────────────────────────────
 
+/// Whether `host` is OpenAI's own API, a regional endpoint included.
+pub(crate) fn is_openai_host(host: &str) -> bool {
+    host == "api.openai.com" || host.ends_with(".api.openai.com")
+}
+
 /// A vendor whose API counts a Responses request at
 /// `/responses/input_tokens`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,9 +303,8 @@ impl CountApi {
     /// The vendor whose own API host `host` is.
     pub(crate) fn of_host(host: &str) -> Option<Self> {
         match host {
-            "api.openai.com" => Some(Self::OpenAi),
             "api.mistral.ai" => Some(Self::Mistral),
-            _ if host.ends_with(".api.openai.com") => Some(Self::OpenAi),
+            _ if is_openai_host(host) => Some(Self::OpenAi),
             _ => None,
         }
     }
