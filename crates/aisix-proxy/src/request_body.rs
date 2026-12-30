@@ -250,10 +250,11 @@ impl RequestBody<ChatFormat> {
     }
 
     /// The request as an estimate of its tokens reads it, by `of` if it is
-    /// parsed.
+    /// parsed. A stream keeps it to the end, so it does not share the buffer
+    /// the request was read into, which may be much larger.
     pub(crate) fn prompt(&self, of: impl FnOnce(&ChatFormat) -> PromptInput) -> PromptInput {
         match self.unparsed() {
-            Some(body) => PromptInput::ChatWire(body.bytes.clone()),
+            Some(body) => PromptInput::ChatWire(Bytes::copy_from_slice(&body.bytes)),
             None => of(self.value()),
         }
     }
