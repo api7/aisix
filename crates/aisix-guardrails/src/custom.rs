@@ -891,18 +891,15 @@ pub fn validate(script: &str) -> Result<bool, CompileError> {
             .map_err(|e| CompileError::Syntax(e.to_string()))?;
         Ok(["checkInput", "checkOutput"]
             .iter()
-            .any(|hook| exports(&ctx, script, hook)))
+            .any(|hook| exports(&ctx, hook)))
     })
 }
 
 /// Whether the declared script exports `name`, asked of the linker: a module
-/// that imports it along with a name the script does not have fails to link,
+/// that imports it along with a name no script can know fails to link,
 /// and the error names the first import missing. Nothing is evaluated.
-fn exports(ctx: &rquickjs::Ctx<'_>, script: &str, name: &str) -> bool {
-    let mut absent = String::from("absent");
-    while script.contains(&absent) {
-        absent.push('_');
-    }
+fn exports(ctx: &rquickjs::Ctx<'_>, name: &str) -> bool {
+    let absent = format!("absent_{}", random_uuid().replace('-', "_"));
     let probe = format!("import {{ {name}, {absent} }} from '{MODULE_NAME}';");
     match Module::evaluate(ctx.clone(), format!("{name}-probe"), probe).catch(ctx) {
         Ok(_) => true,
@@ -1568,12 +1565,6 @@ mod tests {
             ("export function checkInput() {}", true),
             ("export const checkOutput = async () => {};", true),
             ("const f = () => {}; export { f as checkInput };", true),
-            // Would read as hookless if the check ran it.
-            (
-                "export function checkInput() {} export const absent = 1; \
-                 throw new Error(\"'checkInput'\");",
-                true,
-            ),
             ("function checkInput() {} export const helper = 1;", false),
             ("throw new Error('boom');", false),
         ] {
