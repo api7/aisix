@@ -1770,10 +1770,17 @@ mod tests {
                 .zip(&sent)
                 .map(|(t, sent)| t[*sent..].to_owned());
             hits.extend(check_local_texts(chain.as_ref(), held.collect(), Vec::new()).1);
-            assert_eq!(log.monitor_hit_snapshot(), hits);
+            // The log sums what the scans found apart.
+            let summed = aisix_guardrails::GuardrailAuditLog::new();
+            summed.record_monitor_hits(&hits);
+            assert_eq!(log.monitor_hit_snapshot(), summed.monitor_hit_snapshot());
             assert!(!hits.is_empty(), "missed, {sent:?} bytes sent: {texts:?}");
             if texts.len() == 2 {
-                let counted: u32 = hits.iter().flat_map(|h| h.counts.values()).sum();
+                let counted: u32 = log
+                    .monitor_hit_snapshot()
+                    .iter()
+                    .flat_map(|h| h.counts.values())
+                    .sum();
                 assert_eq!(counted, 2, "{sent:?} bytes sent: {texts:?}");
             }
         }

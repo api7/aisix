@@ -1643,7 +1643,7 @@ async fn authenticate(
                 .unwrap_or(Err(ProxyError::MissingAuth(
                     crate::auth::AUTHORIZATION_LABEL,
                 )))
-                .inspect_err(|_| denied("none", "missing_credentials"))?;
+                .inspect_err(|_| crate::auth::note_missing_credential(state, &ctx))?;
             crate::auth::authenticate_token(state, &token, ctx).await
         }
         PassthroughAuthMode::HeaderKey => {
@@ -1659,7 +1659,7 @@ async fn authenticate(
                 })
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| {
-                    denied("none", "missing_credentials");
+                    crate::auth::note_missing_credential(state, &ctx);
                     ProxyError::MissingRouteAuthHeader(name.to_string())
                 })?;
             crate::auth::authenticate_token(state, &token, ctx).await

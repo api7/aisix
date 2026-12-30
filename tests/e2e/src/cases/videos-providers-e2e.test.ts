@@ -162,7 +162,7 @@ describe("videos e2e: zhipu + ark + runway provider adapters", () => {
         // submit → only the task id (no status → queued)
         { nonStreamBody: { id: "rw-e2e-task-1" } },
         // poll → RUNNING (in_progress)
-        { nonStreamBody: { id: "rw-e2e-task-1", status: "RUNNING" } },
+        { nonStreamBody: { id: "rw-e2e-task-1", status: "RUNNING", progress: 0.42 } },
         // fetch poll → SUCCEEDED with an array of signed output URLs
         {
           nonStreamBody: {
@@ -171,6 +171,17 @@ describe("videos e2e: zhipu + ark + runway provider adapters", () => {
             createdAt: "2026-07-24T00:00:00Z",
             output: [
               "https://cdn.example.com/videos/runway-e2e.mp4?token=signed-jwt-blob",
+            ],
+          },
+        },
+        {
+          status: 400,
+          errorBody: {
+            error: "Validation of body failed",
+            docUrl: "https://docs.dev.runwayml.com/api",
+            issues: [
+              { code: "invalid_type", path: ["ratio"], message: "Required" },
+              { code: "too_small", path: ["images", 0, "uri"], message: "Too short" },
             ],
           },
         },
@@ -438,6 +449,7 @@ describe("videos e2e: zhipu + ark + runway provider adapters", () => {
     expect(poll.status).toBe(200);
     const polled = (await poll.json()) as Record<string, unknown>;
     expect(polled.status).toBe("in_progress");
+    expect(polled.progress).toBe(42);
     const pollReq = runwayUpstream!.receivedRequests[1]!;
     expect(pollReq.method).toBe("GET");
     expect(pollReq.path).toBe("/v1/tasks/rw-e2e-task-1");
@@ -458,5 +470,12 @@ describe("videos e2e: zhipu + ark + runway provider adapters", () => {
     expect(
       runwayUpstream!.receivedRequests.filter((r) => r.method === "POST").length,
     ).toBe(1);
+
+    // A refused submit says which fields are wrong.
+    const refused = await submit(RUNWAY_MODEL);
+    expect(refused.status).toBe(400);
+    expect(((await refused.json()) as { error: { message: string } }).error.message).toBe(
+      "Validation of body failed: ratio: Required; images.0.uri: Too short",
+    );
   });
 });

@@ -62,6 +62,10 @@ serde_json = { workspace = true, features = ["raw_value"] }
 tiktoken-rs.workspace = true
 futures.workspace = true
 tokio-tungstenite.workspace = true
+# The realtime sessions take over the upgraded connection themselves: axum's
+# `WebSocket` gives no access to the stream under it.
+hyper.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"] }
 async-trait.workspace = true
 async-stream = "0.3"
 dashmap.workspace = true
