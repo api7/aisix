@@ -7103,7 +7103,7 @@ impl StreamReading {
             || match protocol {
                 PassthroughProtocol::Raw => true,
                 PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
-                    anthropic_stream_frame(event).is_some()
+                    anthropic_stream_frame(event).is_some() && !is_completion_chunk(event)
                 }
                 PassthroughProtocol::OpenaiCompletions => event.get("choices").is_some(),
                 PassthroughProtocol::OpenaiResponses => event["type"]
@@ -7210,6 +7210,16 @@ fn anthropic_stream_frame(v: &serde_json::Value) -> Option<bool> {
         ) => Some(true),
         _ => None,
     }
+}
+
+/// Whether a frame's choices carry their answer as a legacy completion does,
+/// in `text`, and not in a chat `delta`.
+fn is_completion_chunk(v: &serde_json::Value) -> bool {
+    v["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|choice| choice.get("text").is_some() && choice.get("delta").is_none())
 }
 
 /// Wait until a distributed stream-concurrency renewal proves that this

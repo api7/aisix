@@ -64,6 +64,11 @@ const STREAMS: Record<string, (text: string) => string> = {
       { type: "response.output_text.delta", item_id: "i", output_index: 0, content_index: 0, delta: text },
       { type: "response.completed", response: { id: "r", status: "completed", output: [] } },
     ]),
+  completions: (text) =>
+    sse([
+      { id: "c", object: "text_completion", choices: [{ index: 0, text, finish_reason: null }] },
+      { id: "c", object: "text_completion", choices: [{ index: 0, text: "", finish_reason: "stop" }] },
+    ]) + "data: [DONE]\n\n",
   failed: () => sse([{ type: "error", error: { type: "overloaded_error", message: "busy" } }]),
 };
 
@@ -78,11 +83,14 @@ const REQUESTS: Record<string, { path: string; body: object }> = {
 const UNREAD = [
   ["chat", "cohere"],
   ["chat", "responses"],
+  ["chat", "completions"],
   ["messages", "cohere"],
   ["messages", "responses"],
+  ["messages", "completions"],
   ["responses", "cohere"],
   ["responses", "chat"],
   ["responses", "messages"],
+  ["responses", "completions"],
 ] as const;
 // A completions request refuses one unless its guardrails only observe.
 const UNREAD_COMPLETIONS = [
@@ -97,6 +105,7 @@ const READ = [
   ["messages", "messages"],
   ["messages", "chat"],
   ["responses", "responses"],
+  ["completions", "completions"],
   ["chat", "failed"],
   ["responses", "failed"],
 ] as const;
