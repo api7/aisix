@@ -80,10 +80,14 @@ counts chunks and measures first-byte against last-byte
 A mask is not part of a check's verdict, so a call site that only reads the
 verdict releases the content with no trace. Pick one:
 
-- The content can be rewritten: `redact::moderate_body` for a conversation,
-  `redact::screen_body` for any other body. `screen_body` hands all
-  texts over in one go, for endpoints that take thousands of them, except to
-  the built-in rules, which read each text on its own.
+- The content can be rewritten: `redact::Screening::run`, or its wrappers
+  `screen_request_body` (no conversation: embeddings, images, …) and
+  `screen_response`. It takes the rules in priority order and stops at the
+  first block; each rule reads the body as the earlier ones left it. So `whole`
+  must build its text from the body it is given, never from a copy taken before
+  the run, and anything derived from the body (a cache key, the upstream
+  request) is derived after it. `redact::moderate_body` alone is for what a
+  streaming window releases, where each rule scans on its own window.
 - It cannot (a relayed body, a job, a realtime frame):
   `check_{input,output}_unmaskable_observed`, which records the mask as
   `mask_unsupported`.

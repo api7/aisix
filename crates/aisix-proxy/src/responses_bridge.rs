@@ -41,6 +41,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use crate::attempt::RecordsStreamRefusal;
+use crate::stream_tail::StreamTail;
 
 /// Every top-level field of the Responses create request, and the Codex
 /// CLI's own `client_metadata`. The translation reads some of them
@@ -3605,6 +3606,7 @@ pub fn build_responses_bridge_stream(
     // Token-estimation fallback context (AISIX-Cloud#1074); see
     // `CompleteOnDrop::estimator`.
     estimator: Option<crate::token_estimate::Estimator>,
+    tail: StreamTail,
     on_complete: impl FnOnce(ResponsesStreamCompletion) + Send + 'static,
 ) -> axum::body::Body {
     use futures::StreamExt;
@@ -3625,11 +3627,14 @@ pub fn build_responses_bridge_stream(
             crate::chunk_window::ChunkWindow::new(&chain, &stream_policy)
         });
     let windowed = window.is_some();
+    // A chain that holds nothing back only observes what was sent.
+    let observes = output_guardrail.is_some() && !hold_back;
     // Masks the content capture's held text; records nothing on the request.
     let capture_chain = output_guardrail
         .as_ref()
         .filter(|_| content_cap.is_some())
         .map(|chain| chain.without_audit());
+    let wrapper = tail.clone();
     let stream = async_stream::stream! {
         let mut guard = CompleteOnDrop {
             slot: Some((on_complete, ResponsesStreamCompletion::default())),
@@ -3679,21 +3684,6 @@ pub fn build_responses_bridge_stream(
         // events went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
-        // A whole-response hold that stops on a refusal or an upstream error
-        // exports what it held as the chain's local rules mask it. Text a
-        // member outside the gateway masks may not have been to it yet, so it
-        // stays out.
-        macro_rules! mask_held_capture {
-            () => {
-                if let (true, Some(chain)) = (guard.comp().response_text_held, capture_chain.as_ref()) {
-                    if !chain.masks_output_remotely() {
-                        let comp = guard.comp();
-                        crate::redact::redact_captured_output(chain, &mut comp.response_text);
-                        comp.response_text_held = false;
-                    }
-                }
-            };
-        }
         'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
@@ -3864,10 +3854,6 @@ pub fn build_responses_bridge_stream(
                                 "guardrail blocked streaming /v1/responses (cross-provider) response (window)",
                             );
                             guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                            if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
-                                w.held_rewrites(&mut held_chunks);
-                                crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
-                            }
                             guard.count_ahead().await;
                             yield Ok(guardrail_failure_frames(
                                 &mut encoder,
@@ -3895,7 +3881,8 @@ pub fn build_responses_bridge_stream(
                             encoder.estimate_into_terminal(&mut events, &filled);
                         }
                     }
-                    for ev in events {
+                    let mut events = events.into_iter();
+                    while let Some(ev) = events.next() {
                         let b = bytes::Bytes::from(ev.to_sse_string());
                         if buffering {
                             held_content.hold(0, b.len());
@@ -3903,6 +3890,9 @@ pub fn build_responses_bridge_stream(
                             held.push(b);
                         } else {
                             downstream_mark!();
+                            if observes && events.len() == 0 && encoder.is_finished() {
+                                tail.terminal();
+                            }
                             yield Ok::<_, std::io::Error>(b);
                         }
                     }
@@ -3933,7 +3923,16 @@ pub fn build_responses_bridge_stream(
                 Err(e) => {
                     let message = e.stream_frame_message();
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
-                    mask_held_capture!();
+                    // What an upstream error leaves held goes to the capture
+                    // masked, except text a remote member may still have to
+                    // mask.
+                    if let (true, Some(chain)) = (guard.comp().response_text_held, capture_chain.as_ref()) {
+                        if !chain.masks_output_remotely() {
+                            let comp = guard.comp();
+                            crate::redact::redact_captured_output(chain, &mut comp.response_text);
+                            comp.response_text_held = false;
+                        }
+                    }
                     if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
                         w.held_rewrites(&mut held_chunks);
                         crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
@@ -4015,9 +4014,6 @@ pub fn build_responses_bridge_stream(
                         "guardrail blocked streaming /v1/responses (cross-provider) response",
                     );
                     guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                    if let (Some(chain), Some(cap)) = (capture_chain.as_ref(), content_cap) {
-                        crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
-                    }
                     guard.count_ahead().await;
                     yield Ok(guardrail_failure_frames(
                         &mut encoder,
@@ -4051,13 +4047,6 @@ pub fn build_responses_bridge_stream(
                 }
             }
             guard.comp().reached_end = true;
-        }
-        // A fail-closed window cap: what it held goes to the capture masked.
-        if let (true, Some(w), Some(chain), Some(cap)) =
-            (overflowed, window.as_mut(), capture_chain.as_ref(), content_cap)
-        {
-            w.held_rewrites(&mut held_chunks);
-            crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
         }
         // The upstream closed a stream that never carried a single piece of
         // a response. Completing it would hand the caller an empty answer
@@ -4126,7 +4115,8 @@ pub fn build_responses_bridge_stream(
         }
 
         if !overflowed && !encoder.is_finished() {
-            for ev in encoder.force_finish() {
+            let mut events = encoder.force_finish().into_iter();
+            while let Some(ev) = events.next() {
                 let b = bytes::Bytes::from(ev.to_sse_string());
                 if buffering {
                     held_content.hold(0, b.len());
@@ -4134,6 +4124,9 @@ pub fn build_responses_bridge_stream(
                     held.push(b);
                 } else {
                     downstream_mark!();
+                    if observes && events.len() == 0 {
+                        tail.terminal();
+                    }
                     yield Ok(b);
                 }
             }
@@ -4187,7 +4180,6 @@ pub fn build_responses_bridge_stream(
                 guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
-            mask_held_capture!();
             yield Ok(guardrail_failure_frames(
                 &mut encoder,
                 sent_downstream,
@@ -4221,72 +4213,74 @@ pub fn build_responses_bridge_stream(
             usage: UsageStats::new(0, 0),
             service_tier: None,
         };
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_output_non_segment_observed(
-                chain.as_ref(),
-                &synth,
-            )
-            .await;
-        guard.comp().monitor_hits.extend(hits);
-        // Segment pass over the held SSE frames: one Bedrock call; an
-        // ANONYMIZE disposition rewrites the held bytes (#932 bedrock
-        // follow-up).
         let mut seg_counts = crate::redact::RedactionCounts::new();
         let mut seg_hits = Vec::new();
-        let mut joined: Vec<u8> = Vec::with_capacity(held.iter().map(bytes::Bytes::len).sum());
-        for b in &held {
-            joined.extend_from_slice(b);
-        }
-        let mut seg_rewrote = false;
-        // Live-forward has no held frames to walk: the assembled message is
-        // judged the way the buffered walk would split it — the text, and
-        // each tool call's arguments — not the flattened text (#1027).
-        let live_segments = (!buffering).then(|| {
-            let mut probe = synth.clone();
-            crate::redact::collect_segments(|g| {
-                let _ = crate::redact::redact_chat_response(g, &mut probe);
-            })
-        });
-        let verdict = crate::redact::moderate_body_local_given(
-            chain.as_ref(),
-            crate::redact::Direction::Output,
-            None,
-            verdict,
-            &mut seg_counts,
-            &mut seg_hits,
-            live_segments,
-            |g| match crate::redact::redact_responses_sse(g, &joined) {
-                Some((rewritten, counts)) => {
-                    joined = rewritten;
-                    seg_rewrote = true;
-                    counts
-                }
-                None => crate::redact::RedactionCounts::new(),
-            },
-        )
-        .await;
-        guard.comp().monitor_hits.extend(seg_hits);
-        // Only the hold-back walk rewrites wire bytes; the live walk is
-        // read-only. Not read off the counts: a service may rewrite without
-        // naming anything.
-        if seg_rewrote {
-            // Bedrock masked the held bytes — rebuild the content-
-            // capture accumulator from the masked text channels,
-            // keeping the original soft cap (#932 × AISIX-Cloud#947).
-            if let Some(cap) = content_cap {
-                let mut rebuilt = crate::redact::responses_sse_text(&joined);
-                let mut cut = (cap as usize).min(rebuilt.len());
-                while cut < rebuilt.len() && !rebuilt.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                rebuilt.truncate(cut);
-                guard.comp().response_text = rebuilt;
+        let screened = if buffering {
+            let mut joined: Vec<u8> = Vec::with_capacity(held.iter().map(bytes::Bytes::len).sum());
+            for b in &held {
+                joined.extend_from_slice(b);
             }
-            crate::redact::merge_counts(
-                &mut guard.comp().redacted_entity_counts,
-                seg_counts,
-            );
-        }
+            let screened = crate::redact::screen_response(
+                chain.as_ref(),
+                &mut (&mut joined, synth),
+                &mut seg_counts,
+                &mut seg_hits,
+                |(joined, synth), rewritten| {
+                    if !rewritten {
+                        return crate::redact::chat_response_whole_text(synth, false);
+                    }
+                    let text = crate::responses::responses_sse_guardrail_text(joined);
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        crate::guardrail_stream::synth_chat_response(&synth.model, text),
+                    ))
+                },
+                |g, (joined, _)| match crate::redact::redact_responses_sse(g, joined) {
+                    Some((rewritten, counts)) => {
+                        **joined = rewritten;
+                        counts
+                    }
+                    None => crate::redact::RedactionCounts::new(),
+                },
+            )
+            .await;
+            if screened.rewritten {
+                // The held bytes were masked — rebuild the content-capture
+                // accumulator from their text channels, keeping the original
+                // soft cap (#932 × AISIX-Cloud#947).
+                if let Some(cap) = content_cap {
+                    let mut rebuilt = crate::redact::responses_sse_text(&joined);
+                    let mut cut = (cap as usize).min(rebuilt.len());
+                    while cut < rebuilt.len() && !rebuilt.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    rebuilt.truncate(cut);
+                    guard.comp().response_text = rebuilt;
+                }
+                held = vec![bytes::Bytes::from(joined)];
+                crate::redact::merge_counts(
+                    &mut guard.comp().redacted_entity_counts,
+                    seg_counts,
+                );
+            }
+            screened
+        } else {
+            // Live-forward has no held frames to walk: the assembled message
+            // is judged the way the buffered walk would split it — the text,
+            // and each tool call's arguments — not the flattened text (#1027).
+            let mut synth = synth;
+            tail.over();
+            crate::redact::screen_response(
+                chain.as_ref(),
+                &mut synth,
+                &mut seg_counts,
+                &mut seg_hits,
+                crate::redact::chat_response_whole_text,
+                crate::redact::redact_chat_response,
+            )
+            .await
+        };
+        guard.comp().monitor_hits.extend(seg_hits);
+        let verdict = screened.verdict;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -4300,7 +4294,6 @@ pub fn build_responses_bridge_stream(
                 "guardrail blocked streaming /v1/responses (cross-provider) response",
             );
             guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-            mask_held_capture!();
             // On the live-forward path the terminal event is already on
             // the wire; the error frame is all that can follow it.
             let terminal_sent = !buffering && encoder.is_finished();
@@ -4314,39 +4307,7 @@ pub fn build_responses_bridge_stream(
             return;
         }
         guard.comp().response_text_held = false;
-        if seg_rewrote {
-            held = vec![bytes::Bytes::from(joined)];
-        }
-        // Passed (#932): mask the held SSE frames (channel reassembly)
-        // before release, then hand them to the client.
-        if !held.is_empty() && aisix_guardrails::Guardrail::redacts_output(chain.as_ref()) {
-            let mut joined: Vec<u8> = Vec::with_capacity(held.iter().map(bytes::Bytes::len).sum());
-            for b in &held {
-                joined.extend_from_slice(b);
-            }
-            if let Some((rewritten, counts)) =
-                crate::redact::redact_responses_sse(chain.as_ref(), &joined)
-            {
-                // The wire bytes were masked — mask the content-capture
-                // accumulator too, or the exported content would carry
-                // PII the client never saw (#932 × AISIX-Cloud#947).
-                if let Some(chain) = capture_chain.as_ref() {
-                    crate::redact::redact_captured_output(
-                        chain,
-                        &mut guard.comp().response_text,
-                    );
-                }
-                crate::redact::merge_counts(
-                    &mut guard.comp().redacted_entity_counts,
-                    counts,
-                );
-                downstream_mark!();
-                guard.comp().reached_end = true;
-                yield Ok(bytes::Bytes::from(rewritten));
-                return;
-            }
-        }
-        // Release the held events verbatim.
+        // Release the held events, masked where a rule says so.
         let mut releasing = held.into_iter();
         while let Some(b) = releasing.next() {
             downstream_mark!();
@@ -4362,7 +4323,7 @@ pub fn build_responses_bridge_stream(
     // middleware returns, so the end-of-stream output-guardrail check
     // would otherwise log without a `request_id` (AISIX-Cloud#1060).
     axum::body::Body::from_stream(crate::sse_keepalive::with_heartbeat(
-        crate::request_id::in_request_span(stream),
+        wrapper.wrap(crate::request_id::in_request_span(stream)),
         crate::sse_keepalive::interval(),
     ))
 }
@@ -7623,6 +7584,7 @@ mod tests {
             "m".to_string(),
             None,
             None,
+            crate::stream_tail::StreamTail::new(&Default::default(), ()),
             move |comp| tx.send(comp).unwrap(),
         );
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();

@@ -35,7 +35,6 @@
 //! the live-relay plumbing (#998) is a follow-up, not a Phase 1 rider.
 
 use aisix_core::AppliedGuardrail;
-use aisix_gateway::ChatMessage;
 use aisix_obs::{content_capture_cap, CapturedContent};
 use axum::body::Bytes;
 use axum::extract::{Multipart, State};
@@ -424,13 +423,6 @@ async fn dispatch(
         // EVERY `prompt` field: multipart allows repeated names and the form
         // is rebuilt with all of them, so all are scanned — an empty first
         // field must not skip a later one.
-        let prompt_messages: Vec<ChatMessage> = fields
-            .iter()
-            .filter(|(name, ..)| name == "prompt")
-            .filter_map(|(.., data)| std::str::from_utf8(data).ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| ChatMessage::user(s.to_string()))
-            .collect();
         // The chain runs whether or not a `prompt` part was supplied.
         // Gating on "we found text" made the check a text matcher's
         // privilege: a guardrail that decides about the CALL — a policy
@@ -439,13 +431,14 @@ async fn dispatch(
         // so an operator's rule silently allowed exactly the requests
         // that carry nothing to match.
         {
-            let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let verdict = crate::redact::screen_body(
+            let verdict = crate::redact::screen_request_body(
                 &resolved_chain,
-                crate::redact::ScreenedText::Request(&chat),
+                &model_name,
+                &mut fields,
                 &mut redactions,
                 &mut monitor_hits,
-                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+                |fields| crate::dispatch::prompt_fields_to_chat(&model_name, fields),
+                |g, fields| crate::dispatch::mask_prompt_fields(g, fields),
             )
             .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
