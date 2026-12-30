@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
 import { WebSocket as WsClient, WebSocketServer } from "ws";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -56,6 +57,8 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
   let realtime: WebSocketServer | undefined;
+  let jobs: Server | undefined;
+  const batchesCreated: { input_file_id: string }[] = [];
   let etcdReachable = false;
   let callerId = "";
 
@@ -123,15 +126,23 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
       await seed.attachGuardrailToModel(gr.id, model.id);
     }
 
-    realtime = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    // Serves the wildcard's names: batch creation over HTTP, realtime over WebSocket.
+    jobs = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.method === "POST" && req.url === "/v1/batches") batchesCreated.push(JSON.parse(body));
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ id: "batch_1", object: "batch", status: "validating", input_file_id: "file-1" }));
+    });
+    realtime = new WebSocketServer({ server: jobs });
     realtime.on("connection", (socket) =>
       socket.on("message", () => socket.send(JSON.stringify({ type: "session.updated" }))),
     );
-    await new Promise<void>((resolve) => realtime!.on("listening", resolve));
+    await new Promise<void>((resolve) => jobs!.listen(0, "127.0.0.1", resolve));
     const realtimePk = await seed.createProviderKey({
       display_name: "csm-realtime-pk",
       api_key: "sk-mock",
-      api_base: `http://127.0.0.1:${(realtime.address() as { port: number }).port}/v1`,
+      api_base: `http://127.0.0.1:${(jobs.address() as { port: number }).port}/v1`,
     });
     const wild = await seed.createModel({
       display_name: "csm-wild/*",
@@ -161,7 +172,8 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
-    await new Promise<void>((resolve) => (realtime ? realtime.close(() => resolve()) : resolve()));
+    realtime?.close();
+    await new Promise<void>((resolve) => (jobs ? jobs.close(() => resolve()) : resolve()));
   });
 
   const post = (path: string, body: unknown): Promise<Response> =>
@@ -265,10 +277,10 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
     };
     const blocked = await create(WILD_BLOCKED);
     expect(blocked.status, blocked.body).toBe(422);
-    // Past the script: the mock behind these names speaks WebSocket only.
+    expect(batchesCreated).toEqual([]);
     const allowed = await create(WILD_ALLOWED);
-    expect(allowed.body).not.toContain("content_filter");
-    expect(allowed.status, allowed.body).not.toBe(422);
+    expect(allowed.status, allowed.body).toBe(200);
+    expect(batchesCreated).toMatchObject([{ input_file_id: "file-1" }]);
   });
 
   test("count_tokens: a script branching on ctx.model blocks only the addressed model", async (ctx) => {

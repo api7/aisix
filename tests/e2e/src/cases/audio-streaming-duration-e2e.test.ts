@@ -355,7 +355,7 @@ describe("streamed transcription duration cost basis", () => {
     ).toBe(0);
   });
 
-  test("an AAC upload is measured without its ID3v2 tag", async (ctx) => {
+  test.concurrent("an AAC upload is measured without its ID3v2 tag", async (ctx) => {
     if (!etcdReachable || !app) {
       ctx.skip();
       return;
@@ -367,7 +367,7 @@ describe("streamed transcription duration cost basis", () => {
     expect(await transcribe("stream-tokens", id3Tagged(audio, 12_000), true)).toBe(bare);
   });
 
-  test("an AAC upload whose frames declare no length is answered, unmeasured", async (ctx) => {
+  test.concurrent("an AAC upload whose frames declare no length is answered, unmeasured", async (ctx) => {
     if (!etcdReachable || !app) {
       ctx.skip();
       return;
@@ -375,7 +375,7 @@ describe("streamed transcription duration cost basis", () => {
     expect(await transcribe("stream-tokens", aacBytes(100, 7, 0), true)).toBe(0);
   });
 
-  test("Mistral's reported audio length prices a transcription of a URL", async (ctx) => {
+  test.concurrent("Mistral's reported audio length prices a transcription of a URL", async (ctx) => {
     if (!etcdReachable || !app) {
       ctx.skip();
       return;

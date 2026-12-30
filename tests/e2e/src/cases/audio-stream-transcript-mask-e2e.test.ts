@@ -477,18 +477,23 @@ describe("a streamed transcription under an output PII mask row", () => {
     },
   );
 
-  test("a transcript cut off before a script masked it is not captured", async (ctx) => {
+  test.concurrent.for([
+    { model: "audio-script", cut: false, status: "200", captured: "Please write to [CUSTOM] today." },
+    { model: "audio-script-cut", cut: true, status: "502", captured: "" },
+  ])("$model: a transcript is captured only once a script masked it", async ({ model, cut, status, captured }, ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
-    for (const [model, status, captured] of [
-      ["audio-script", "200", "Please write to [CUSTOM] today."],
-      ["audio-script-cut", "502", ""],
-    ]) {
-      const body = await transcribe(model!).then((res) => res.text()).catch(() => "");
-      expect(body).not.toContain(EMAIL);
-      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model!);
-      expect(row.get("status_code")).toBe(status);
-      expect(row.get("response") ?? "").toBe(captured);
-    }
+    const res = await transcribe(model);
+    let body = "";
+    const aborted = await (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of res.body!) body += decoder.decode(chunk, { stream: true });
+    })().then(() => false, () => true);
+    expect(aborted, body).toBe(cut);
+    expect(body).not.toContain(EMAIL);
+    if (!cut) expect(events(body).find((e) => e.type === "transcript.text.done")?.text).toBe(captured);
+    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+    expect(row.get("status_code")).toBe(status);
+    expect(row.get("response") ?? "").toBe(captured);
   });
 
   test.for(each("audio-mistral"))(

@@ -1647,9 +1647,14 @@ async fn run_session(
                             crate::quota::check_session_tokens(&state, &reservation).await
                         {
                             open.cancelled(&id);
-                            // A write failure here also ends the next read.
                             let cancel = Message::Text(cancelled.cancel(id));
-                            let _ = send_within(idle_cap, &mut up_tx, cancel).await;
+                            if let Err(SendEnd::Stalled) =
+                                send_within(idle_cap, &mut up_tx, cancel).await
+                            {
+                                stalled = Some(UPSTREAM_STALLED);
+                                break Some(None);
+                            }
+                            // Any other write failure also ends the next read.
                             let frame = token_limit_frame(&err, None);
                             match send_within(idle_cap, &mut client_tx, Message::Text(frame)).await
                             {
@@ -1750,7 +1755,7 @@ async fn run_session(
         match send_within(idle_cap, &mut up_tx, outbound).await {
             Ok(()) => {}
             Err(SendEnd::Stalled) => {
-                stalled = Some("the upstream read nothing within the stream idle budget");
+                stalled = Some(UPSTREAM_STALLED);
                 break Some(None);
             }
             Err(SendEnd::Failed(err)) => {
@@ -2019,6 +2024,7 @@ async fn run_session(
     await_client_close(&mut client_rx).await;
 }
 
+const UPSTREAM_STALLED: &str = "the upstream read nothing within the stream idle budget";
 const CLIENT_STALLED: &str = "the client read nothing within the stream idle budget";
 
 /// Why a frame did not go out.

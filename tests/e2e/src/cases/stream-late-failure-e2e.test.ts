@@ -589,7 +589,7 @@ describe("an upstream failure after the finished answer", () => {
     }
   });
 
-  test.for(["held-block", "window-block-stall"])("audio: a guardrail block still wins: %s", async (name, ctx) => {
+  test.concurrent.for(["held-block", "window-block-stall"])("audio: a guardrail block still wins: %s", async (name, ctx) => {
     if (!app) return ctx.skip();
     const { text, row } = await sendAudio("transcript", `transcript__${name}`);
     expect(text).not.toContain(EMAIL);

@@ -339,9 +339,9 @@ describe("/v1/realtime close handshake", () => {
     if (!ready(ctx)) return;
     const { s, received } = await responding({ endless: true });
     await delta(s);
+    const started = Date.now();
     s.ws.close(1000);
     await s.closed;
-    const started = Date.now();
     const row = await usage(s.requestId);
     expect(Date.now() - started).toBeLessThan(6_000);
     expect(row["http.response.status_code"]).toBe(200);
@@ -363,9 +363,9 @@ describe("/v1/realtime close handshake", () => {
     return { key, id, doc, models };
   }
 
-  const echoes = async (s: Session) => {
+  const echoes = async (s: Session, text = "") => {
     const before = s.events.length;
-    s.ws.send(JSON.stringify({ type: "test.echo" }));
+    s.ws.send(JSON.stringify({ type: "test.echo", delta: text }));
     await expect.poll(() => s.events.length).toBe(before + 1);
     expect(s.events[before].type).toBe("test.echo");
   };
@@ -417,7 +417,7 @@ describe("/v1/realtime close handshake", () => {
     });
     const probe = await newKey("after-guardrail");
     expect(await probe.models()).toEqual(["rt-close-model"]);
-    await echoes(s);
+    await echoes(s, "later-marker");
     await closeCleanly(s);
   });
 

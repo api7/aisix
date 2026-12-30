@@ -154,8 +154,8 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
 
   // The v1 route opens a transcription session when no model is named; it is
   // the default for one, since the dated default serves conversations.
-  test.each(versions)("realtime transcription session (%s)", async (version) => {
-    if (!etcdReachable || !app || !realtime) return;
+  test.for(versions)("realtime transcription session (%s)", async (version, ctx) => {
+    if (!etcdReachable || !app || !realtime) return ctx.skip();
     const hs = await handshake(version, "&intent=transcription");
     expect(hs.url).toBe(
       version === "dated"
@@ -166,8 +166,8 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
 
   // The caller's `api-version` wins over the key's on every route; the v1
   // route takes none. Nothing else of its query goes up.
-  test.each(versions)("the caller's api-version on every files, batches and fine-tuning call (%s)", async (version) => {
-    if (!etcdReachable || !app || !jobs) return;
+  test.for(versions)("the caller's api-version on every files, batches and fine-tuning call (%s)", async (version, ctx) => {
+    if (!etcdReachable || !app || !jobs) return ctx.skip();
     const file = signedJobId("file-1", `az-jobs-${version}`, callerId);
     const start = jobs.receivedRequests.length;
     const job = signedJobId(`job-${version}`, `az-jobs-${version}`, callerId);

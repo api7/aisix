@@ -129,7 +129,7 @@ describe("DashScope Fun-ASR native tasks", () => {
     } finally { client.ws.close(); }
   });
 
-  test("captures a sentence once, not each partial result of it", async ctx => {
+  test.concurrent("captures a sentence once, not each partial result of it", async ctx => {
     if (!app) return ctx.skip();
     const client = await openFunAsr(app.proxyUrl, caller);
     try {
@@ -417,7 +417,7 @@ describe("DashScope Fun-ASR native tasks", () => {
     }
   });
 
-  test.for(["deleted", "disabled", "forbidden"])("ends a running task when its key is %s", async (change, ctx) => {
+  test.concurrent.for(["deleted", "disabled", "forbidden"])("ends a running task when its key is %s", async (change, ctx) => {
     if (!app) return ctx.skip();
     const key = "sk-asr-" + change;
     const doc = { key_hash: keyHash(key), allowed_models: ["cn"] };
