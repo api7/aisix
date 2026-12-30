@@ -1547,6 +1547,37 @@ pub enum NativeMessages {
     Stream(BoxStream<'static, Result<bytes::Bytes, BridgeError>>),
 }
 
+/// Chat Completions requests that were not parsed: the bytes the client sent,
+/// with what [`ChatText::needs`] names replaced in them.
+#[async_trait]
+pub trait ChatText: Send + Sync {
+    /// `None` when requests to this key's upstream are the bridge's to write.
+    fn needs(&self, key: &ProviderKey) -> Option<ChatTextNeeds>;
+
+    /// [`Bridge::chat`]
+    async fn send(
+        &self,
+        body: bytes::Bytes,
+        ctx: &BridgeContext,
+    ) -> Result<ChatResponse, BridgeError>;
+
+    /// [`Bridge::chat_stream`]
+    async fn send_stream(
+        &self,
+        body: bytes::Bytes,
+        ctx: &BridgeContext,
+    ) -> Result<ChatChunkStream, BridgeError>;
+}
+
+/// Where an upstream differs from the client's Chat Completions request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTextNeeds {
+    /// It takes `max_tokens` under the name `max_completion_tokens`.
+    pub renamed_token_cap: bool,
+    /// It has no `developer` role.
+    pub no_developer_role: bool,
+}
+
 /// The provider-agnostic chat operation. Implementors live in the
 /// individual `aisix-provider-*` crates.
 #[async_trait]
@@ -1618,6 +1649,12 @@ pub trait Bridge: Send + Sync + 'static {
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
         self.chat_stream(&req, ctx).await
+    }
+
+    /// For a bridge whose upstream takes a client's Chat Completions
+    /// request in the client's own bytes.
+    fn chat_text(&self) -> Option<&dyn ChatText> {
+        None
     }
 
     /// Embedding call: text(s) → float vectors. Providers that do not

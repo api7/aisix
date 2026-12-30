@@ -43,10 +43,12 @@ use crate::chunk_window::{capture_held, push_captured, window_tool_scan, ChoiceT
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
-use crate::json::Json;
+use crate::json::Unread;
+use crate::request_body::{self, RequestBody};
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
 use crate::stream_tail::StreamTail;
+use crate::token_estimate::PromptInput;
 use crate::usage_attr::CapturedRequest;
 
 /// Header set on every non-streaming response indicating whether the
@@ -211,7 +213,7 @@ impl<'a> ChatTarget<'a> {
     /// sent it.
     async fn chat(
         &self,
-        req: &ChatFormat,
+        req: &RequestBody<ChatFormat>,
         ctx: &aisix_gateway::BridgeContext,
     ) -> Result<(ChatResponse, Option<Vec<u8>>), BridgeError> {
         match self {
@@ -222,19 +224,23 @@ impl<'a> ChatTarget<'a> {
             )
             .await
             .map(|(resp, raw)| (resp, Some(raw))),
-            Self::Bridge(_) if req.messages.is_empty() => Err(BridgeError::InvalidRequest(
+            Self::Bridge(_) if !req.has_messages() => Err(BridgeError::InvalidRequest(
                 "contents has no messages representable in Chat Completions".into(),
             )),
-            Self::Bridge(bridge) => bridge
-                .chat_cow(upstream_chat_request(req, ctx), ctx)
-                .await
-                .map(|resp| (resp, None)),
+            Self::Bridge(bridge) => match as_sent(bridge.as_ref(), req, ctx) {
+                Some((bridge, body)) => bridge.send(body, ctx).await,
+                None => {
+                    let req = upstream_chat_request(req.value(), ctx);
+                    bridge.chat_cow(req, ctx).await
+                }
+            }
+            .map(|resp| (resp, None)),
         }
     }
 
     async fn chat_stream(
         &self,
-        req: &ChatFormat,
+        req: &RequestBody<ChatFormat>,
         ctx: &aisix_gateway::BridgeContext,
     ) -> Result<Upstream, BridgeError> {
         match self {
@@ -245,15 +251,33 @@ impl<'a> ChatTarget<'a> {
             )
             .await
             .map(Upstream::Native),
-            Self::Bridge(_) if req.messages.is_empty() => Err(BridgeError::InvalidRequest(
+            Self::Bridge(_) if !req.has_messages() => Err(BridgeError::InvalidRequest(
                 "contents has no messages representable in Chat Completions".into(),
             )),
-            Self::Bridge(bridge) => bridge
-                .chat_stream_cow(upstream_chat_request(req, ctx), ctx)
-                .await
-                .map(Upstream::Chunks),
+            Self::Bridge(bridge) => match as_sent(bridge.as_ref(), req, ctx) {
+                Some((bridge, body)) => bridge.send_stream(body, ctx).await,
+                None => {
+                    let req = upstream_chat_request(req.value(), ctx);
+                    bridge.chat_stream_cow(req, ctx).await
+                }
+            }
+            .map(Upstream::Chunks),
         }
     }
+}
+
+/// The client's own bytes for the attempt, when nobody has read the request
+/// and `bridge` can send them.
+fn as_sent<'a>(
+    bridge: &'a dyn aisix_gateway::Bridge,
+    req: &RequestBody<ChatFormat>,
+    ctx: &aisix_gateway::BridgeContext,
+) -> Option<(&'a dyn aisix_gateway::ChatText, axum::body::Bytes)> {
+    let sent = req.unparsed()?;
+    let (bridge, needs) = request_body::forwards_chat(bridge, &ctx.model, &ctx.provider_key)?;
+    let body = sent.chat_for(ctx.model.upstream_model()?, needs)?;
+    ctx.note_chat_audio_format(sent.field("audio"));
+    Some((bridge, body))
 }
 
 /// A streaming attempt's upstream: normalised chunks the relay renders for
@@ -367,13 +391,18 @@ pub async fn chat_completions(
     // vs 422 sees different semantics here than it does talking to
     // api.openai.com. Same discriminate-then-map pattern as
     // messages.rs (#336) which already handles this for /v1/messages.
-    body: Result<Json<ChatFormat>, axum::extract::rejection::JsonRejection>,
+    body: Result<Unread<ChatFormat>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let started = crate::attribution::request_started();
     let method = "POST";
     let path = "/v1/chat/completions";
-    let mut req = match body {
-        Ok(Json(r)) => r,
+    let body = body.and_then(|body| {
+        RequestBody::read(body, request_body::CHAT_CONTENT, |bytes| {
+            request_body::may_forward_chat(&state, &auth, bytes)
+        })
+    });
+    let req = match body {
+        Ok(req) => req,
         // Classify the body-extractor failure (malformed JSON vs 413 cap
         // vs transport read error) via the shared helper, then answer
         // through `reject` so the rejection lands in the access log and
@@ -391,8 +420,6 @@ pub async fn chat_completions(
             );
         }
     };
-    req.thoughts_requested =
-        aisix_gateway::chat::effort_asks_for_thoughts(req.extra.get("reasoning_effort"));
     serve(&state, auth, client, req, None, started).await
 }
 
@@ -400,7 +427,7 @@ pub(crate) async fn serve(
     state: &ProxyState,
     auth: AuthenticatedKey,
     client: ClientContext,
-    mut req: ChatFormat,
+    mut req: RequestBody<ChatFormat>,
     native_body: Option<serde_json::Value>,
     started: Instant,
 ) -> Response {
@@ -408,8 +435,8 @@ pub(crate) async fn serve(
     let path = client.endpoint;
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
-    let model_name = req.model.clone();
-    crate::span_facts::note_request(&client, Some(crate::span_facts::chat_params(&req)));
+    let model_name = req.model().to_owned();
+    crate::span_facts::note_request(&client, Some(req.params()));
 
     // Filled by `dispatch` once the per-request guardrail chain resolves;
     // read below to attach `applied_guardrails` to the telemetry event on
@@ -781,7 +808,9 @@ pub(crate) async fn serve(
             // Every failure row of this request reports the (post-mask)
             // request body and, without an upstream answer, this error body
             // (AISIX-Cloud#1013, #1921).
-            crate::usage_attr::note_failure_request(&snapshot, || captured_request_json(&req));
+            crate::usage_attr::note_failure_request(&snapshot, || {
+                captured_request_json(req.value())
+            });
             let gemini_response = if matches!(path, gemini::ENDPOINT | gemini::STREAM_ENDPOINT) {
                 Some(err.gemini_response())
             } else {
@@ -1849,7 +1878,7 @@ async fn dispatch(
     // `&mut` so mask-action PII guardrails (#932) can rewrite the request
     // text in place before it reaches semantic routing, the cache key, or
     // the upstream.
-    req: &mut ChatFormat,
+    req: &mut RequestBody<ChatFormat>,
     mut native_body: Option<serde_json::Value>,
     request_id: &str,
     started: Instant,
@@ -1879,11 +1908,13 @@ async fn dispatch(
     // turn's `thinking_blocks`, comes off the Claude state it parsed as
     // before routing, caching or any target reads it.
     let envelope_key = crate::job_ids::envelope_key(state, snapshot);
-    crate::responses_upstream::open_replayed(req, envelope_key.as_ref());
-    if req.messages.is_empty() && !native_body.as_ref().is_some_and(gemini::has_execution) {
+    if req.found().gateway_state {
+        crate::responses_upstream::open_replayed(req.value_mut(), envelope_key.as_ref());
+    }
+    if !req.has_messages() && !native_body.as_ref().is_some_and(gemini::has_execution) {
         // Refused ahead of model resolution, but a resolvable name still
         // reports the model it addressed, like every later refusal.
-        let model_id = crate::model_resolve::resolve_model(snapshot, &req.model)
+        let model_id = crate::model_resolve::resolve_model(snapshot, req.model())
             .map(|entry| crate::model_resolve::dispatchable_entry_id(&entry).to_string());
         return Err(DispatchFailure::new(
             model_id,
@@ -1903,8 +1934,12 @@ async fn dispatch(
             .map(|e| &e.value),
     );
     let virtual_entry =
-        crate::model_resolve::resolve_model(snapshot, &req.model).ok_or_else(|| {
-            DispatchFailure::new(None, None, ProxyError::ModelNotFound(req.model.clone()))
+        crate::model_resolve::resolve_model(snapshot, req.model()).ok_or_else(|| {
+            DispatchFailure::new(
+                None,
+                None,
+                ProxyError::ModelNotFound(req.model().to_owned()),
+            )
         })?;
     let model_id = virtual_entry.id.clone();
 
@@ -1922,8 +1957,10 @@ async fn dispatch(
     let with_model =
         |e: ProxyError| DispatchFailure::new(Some(unattempted_model_id.clone()), None, e);
 
-    if !auth.key().can_access(snapshot, &req.model) {
-        return Err(with_model(ProxyError::ModelForbidden(req.model.clone())));
+    if !auth.key().can_access(snapshot, req.model()) {
+        return Err(with_model(ProxyError::ModelForbidden(
+            req.model().to_owned(),
+        )));
     }
 
     // Client-IP allowlist gate (#557): reject before any guardrail / upstream
@@ -1934,10 +1971,15 @@ async fn dispatch(
         crate::dispatch::refuse_ensemble(&virtual_entry.value).map_err(with_model)?;
     }
     let semantic_routes =
-        crate::semantic::authorize_routes(snapshot, &virtual_entry.value, &req.model, auth.key())
+        crate::semantic::authorize_routes(snapshot, &virtual_entry.value, req.model(), auth.key())
             .map_err(with_model)?;
-    crate::request_file_ids::open_chat(req, &crate::job_ids::IdOpener::new(state, snapshot, auth))
+    if req.found().gateway_state {
+        crate::request_file_ids::open_chat(
+            req.value_mut(),
+            &crate::job_ids::IdOpener::new(state, snapshot, auth),
+        )
         .map_err(with_model)?;
+    }
 
     // Resolve the per-request guardrail chain from the index.
     // Done once here; `resolved_chain` is reused for both the input
@@ -1981,55 +2023,61 @@ async fn dispatch(
     // + fail_open=true) doesn't short-circuit; the reason is stashed
     // and attached to the telemetry event when the request finishes.
     let mut bypass_reason: Option<String> = None;
-    let policy_req = native_body
-        .as_ref()
-        .filter(|raw| resolved_chain.runs_on_input() && gemini::needs_policy_input(raw))
-        .map(|raw| gemini::policy_input(&req.model, raw))
-        .transpose()
-        .map_err(&with_model)?;
-    // The segment walker below borrows `req` mutably, so the addressed
-    // model is taken first.
-    let addressed_model = req.model.clone();
-    let signed = crate::redact::chat_signed_reasoning_texts(req);
-    let screened = crate::redact::Screening {
-        chain: resolved_chain.as_ref(),
-        dir: crate::redact::Direction::Input,
-        model: Some(addressed_model.as_str()),
-        signed,
-        unreleased: Vec::new(),
-        joined: false,
-        redactions: redactions_out,
-        monitor_hits: monitor_hits_out,
-    }
-    .run(
-        &mut (&mut *req, native_body.as_mut(), policy_req),
-        |(req, native, policy_req), rewritten| {
-            use crate::redact::WholeText;
-            let Some(raw) = native.as_deref().filter(|_| rewritten) else {
-                return WholeText::Request(Cow::Borrowed(policy_req.as_ref().unwrap_or(req)));
-            };
-            let reread = if gemini::needs_policy_input(raw) {
-                gemini::policy_input(&req.model, raw)
-            } else {
-                gemini::translate(&req.model, req.is_streaming(), raw)
-            };
-            match reread {
-                Ok(chat) => WholeText::Request(Cow::Owned(chat)),
-                Err(_) => WholeText::raw_request(&req.model, raw),
-            }
-        },
-        |g, (req, native, _)| match native {
-            Some(raw) => gemini::redact(g, raw),
-            None => crate::redact::redact_chat_format(g, req),
-        },
-    )
-    .await;
-    // Everything downstream reads `req`: semantic routing, the cache keys and
-    // the captured content, so it carries the masks before any of them runs.
-    if let Some(raw) = native_body.as_ref().filter(|_| screened.rewritten) {
-        *req = gemini::translate(&req.model, req.is_streaming(), raw).map_err(&with_model)?;
-    }
-    let input_verdict = screened.verdict;
+    // A chain that is empty reads nothing, and the request can stay unparsed.
+    let input_verdict = if resolved_chain.is_empty() {
+        GuardrailVerdict::Allow
+    } else {
+        let req = req.value_mut();
+        let policy_req = native_body
+            .as_ref()
+            .filter(|raw| resolved_chain.runs_on_input() && gemini::needs_policy_input(raw))
+            .map(|raw| gemini::policy_input(&req.model, raw))
+            .transpose()
+            .map_err(&with_model)?;
+        // The segment walker below borrows `req` mutably, so the addressed
+        // model is taken first.
+        let addressed_model = req.model.clone();
+        let signed = crate::redact::chat_signed_reasoning_texts(req);
+        let screened = crate::redact::Screening {
+            chain: resolved_chain.as_ref(),
+            dir: crate::redact::Direction::Input,
+            model: Some(addressed_model.as_str()),
+            signed,
+            unreleased: Vec::new(),
+            joined: false,
+            redactions: redactions_out,
+            monitor_hits: monitor_hits_out,
+        }
+        .run(
+            &mut (&mut *req, native_body.as_mut(), policy_req),
+            |(req, native, policy_req), rewritten| {
+                use crate::redact::WholeText;
+                let Some(raw) = native.as_deref().filter(|_| rewritten) else {
+                    return WholeText::Request(Cow::Borrowed(policy_req.as_ref().unwrap_or(req)));
+                };
+                let reread = if gemini::needs_policy_input(raw) {
+                    gemini::policy_input(&req.model, raw)
+                } else {
+                    gemini::translate(&req.model, req.is_streaming(), raw)
+                };
+                match reread {
+                    Ok(chat) => WholeText::Request(Cow::Owned(chat)),
+                    Err(_) => WholeText::raw_request(&req.model, raw),
+                }
+            },
+            |g, (req, native, _)| match native {
+                Some(raw) => gemini::redact(g, raw),
+                None => crate::redact::redact_chat_format(g, req),
+            },
+        )
+        .await;
+        // Everything downstream reads `req`: semantic routing, the cache keys and
+        // the captured content, so it carries the masks before any of them runs.
+        if let Some(raw) = native_body.as_ref().filter(|_| screened.rewritten) {
+            *req = gemini::translate(&req.model, req.is_streaming(), raw).map_err(&with_model)?;
+        }
+        screened.verdict
+    };
     match input_verdict {
         GuardrailVerdict::Allow => {}
         GuardrailVerdict::Block {
@@ -2053,12 +2101,12 @@ async fn dispatch(
             // those entities were never locally detected.)
             // Neither recorded nor counted: `masked` means the request went on.
             if let Some(chain) = capture_chain.as_ref() {
-                crate::redact::redact_chat_format(chain.as_ref(), req);
+                crate::redact::redact_chat_format(chain.as_ref(), req.value_mut());
             }
             tracing::warn!(
                 guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                 guardrail_hook = "input",
-                model = %req.model,
+                model = %req.model(),
                 reason = %reason,
                 "guardrail blocked request"
             );
@@ -2073,12 +2121,17 @@ async fn dispatch(
         }
     }
 
+    if headroom.is_some() {
+        // Compression edits what the gateway writes.
+        req.value_mut();
+    }
+
     // Nothing changes the request from here on, so what a failure row reports
     // of it is also what the success paths capture. Boxed to keep this future
     // small: every request allocates it, with capture or without.
-    let req: &ChatFormat = req;
+    let req: &RequestBody<ChatFormat> = req;
     let captured_prompt =
-        CapturedRequest::new(content_cap, || captured_request_json(req)).map(Box::new);
+        CapturedRequest::new(content_cap, || captured_request_json(req.value())).map(Box::new);
     if let Some(request) = &captured_prompt {
         request.note_for_failure();
     }
@@ -2090,7 +2143,7 @@ async fn dispatch(
     // `mut` so a routing dispatch can fold the winning target's model-layer
     // reservation into it once the winner is known (AISIX-Cloud#1087).
     let model_rl = crate::quota::ModelRateLimit::from_model(
-        &req.model,
+        req.model(),
         &virtual_entry.id,
         &virtual_entry.value,
     );
@@ -2141,17 +2194,19 @@ async fn dispatch(
         None
     } else if let Some(raw) = native_body.as_ref() {
         crate::context_pin::gemini_contents(raw)
+    } else if req.found().gateway_state {
+        crate::context_pin::chat(req.value())
     } else {
-        crate::context_pin::chat(req)
+        None
     };
     let plan = crate::dispatch_plan::plan(
         state,
         snapshot,
-        &req.model,
+        req.model(),
         &virtual_entry,
         semantic_routes,
         request_id,
-        |blocks| crate::semantic::chat_prompt(req, blocks),
+        |blocks| crate::semantic::chat_prompt(req.value(), blocks),
         RoutingRequest {
             tags: &client.routing_tags,
             headers: Some(&client.headers),
@@ -2169,7 +2224,7 @@ async fn dispatch(
             client: Some(client),
         },
         crate::semantic::SessionRequest {
-            metadata: req.extra.get("metadata"),
+            metadata: req.extra("metadata"),
             updates_pins: true,
         },
     )
@@ -2234,7 +2289,7 @@ async fn dispatch(
             auth,
             snapshot,
             &virtual_entry,
-            req,
+            req.value(),
             request_id,
             now,
             reservation,
@@ -2301,7 +2356,7 @@ async fn dispatch(
         let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
         let mut target_gate = crate::quota::TargetGate::new(
             plan.quota_parent(&virtual_entry),
-            &req.model,
+            req.model(),
             credential_surface,
         );
 
@@ -2671,13 +2726,13 @@ async fn dispatch(
         let team_id_for_metrics = auth.key().team_id.clone();
         let user_id_for_metrics = auth.key().user_id.clone();
         let provider_for_metrics = provider.to_ascii_lowercase();
-        let model_for_metrics = req.model.clone();
+        let model_for_metrics = req.model().to_owned();
         // Latency histograms label with the BOUNDED model (emit-chokepoint
         // rule): a wildcard-served alias must not mint per-suffix series.
         let (bounded_model_for_metrics, bounded_upstream_for_metrics) = {
             let (m, u) = crate::usage_attr::metric_model_label_pair(
                 snapshot,
-                &req.model,
+                req.model(),
                 model.upstream_model().unwrap_or("unknown"),
             );
             (m.into_owned(), u.into_owned())
@@ -2735,7 +2790,7 @@ async fn dispatch(
             Some(StreamGuardrailContext {
                 chain: Arc::clone(&resolved_chain),
                 capture_chain: capture_chain.clone(),
-                model_name: req.model.clone(),
+                model_name: req.model().to_owned(),
             })
         };
         // Capture the prompt for content-capturing exporters; the response is
@@ -2753,7 +2808,7 @@ async fn dispatch(
         // only if the upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model_for_metrics,
-            crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::chat_text(req)),
+            crate::headroom::final_prompt(|| req.prompt(PromptInput::chat_text)),
         );
         let on_complete = move |comp: StreamCompletion| {
             // Rate-limit accounting (TPM cap) for all layers.
@@ -2945,7 +3000,7 @@ async fn dispatch(
             // The least_busy in-flight count has the same lifetime.
             tail_c.release();
         };
-        let answer_finish = AnswerFinish::for_request(&req.model, req);
+        let answer_finish = AnswerFinish::for_request(req.model(), req.extra("n"));
         let response = match upstream {
             Upstream::Chunks(upstream) => {
                 let upstream = if wire == Wire::OpenAi {
@@ -2961,7 +3016,7 @@ async fn dispatch(
                     stream_guardrail,
                     started,
                     winner_attempt_started,
-                    req.model.clone(),
+                    req.model().to_owned(),
                     content_cap,
                     client_requested_usage,
                     // Single upstream: nothing pre-incurred, so no usage to fold in.
@@ -3079,7 +3134,7 @@ async fn dispatch(
         .filter(|entry| !bypass_chat_cache && entry.value.enabled)
         .filter_map(|entry| {
             let applies_to = entry.value.parsed_applies_to(snapshot);
-            let matches = applies_to.matches(&req.model, &auth.entry.id)
+            let matches = applies_to.matches(req.model(), &auth.entry.id)
                 // A wildcard row is addressed by the names it serves.
                 || matches!(
                     &applies_to,
@@ -3132,7 +3187,7 @@ async fn dispatch(
                 CacheScope::Env => None,
             };
             Some(
-                CacheKey::from_request(req)
+                CacheKey::from_request(req.value())
                     .with_scope(&entry.id, entry.value.purge_generation, scope_api_key)
                     .with_context_compression(headroom.as_ref().map(|p| p.cache_key.as_str())),
             )
@@ -3164,7 +3219,7 @@ async fn dispatch(
                     .as_ref()?
                     .semantic_for_policy_backend(entry.value.backend, &entry.id, &entry.value.name)?
                     .clone();
-                let text = semantic_prompt_text(req)?;
+                let text = semantic_prompt_text(req.value())?;
                 let embedding_model = aisix_core::models::resolve_model_ref(
                     snapshot,
                     &cfg.embedding_model,
@@ -3314,7 +3369,7 @@ async fn dispatch(
                         tracing::warn!(
                             guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                             guardrail_hook = "output",
-                            model = %req.model,
+                            model = %req.model(),
                             reason = %reason,
                             "guardrail blocked cached response",
                         );
@@ -3407,7 +3462,7 @@ async fn dispatch(
                         // making.
                         let est = crate::token_estimate::Estimator::new(
                             entry_model.upstream_model().unwrap_or(&producer_model),
-                            crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+                            req.prompt(|req| PromptInput::Chat(Box::new(req.clone()))),
                         );
                         let filled = crate::token_estimate::fill_missing_pooled(
                             est,
@@ -3464,7 +3519,7 @@ async fn dispatch(
                     );
                 }
                 let (mut response, captured_content) =
-                    wire.unary(now, cached, req, captured_prompt.as_deref());
+                    wire.unary(now, cached, req.model(), captured_prompt.as_deref());
                 if state.expose_debug_headers {
                     response
                         .headers_mut()
@@ -3584,7 +3639,7 @@ async fn dispatch(
     let mut won_member_reservation: Option<aisix_ratelimit::MultiReservation> = None;
     let mut target_gate = crate::quota::TargetGate::new(
         plan.quota_parent(&virtual_entry),
-        &req.model,
+        req.model(),
         credential_surface,
     );
 
@@ -3880,7 +3935,7 @@ async fn dispatch(
     } = estimate_missing_chat_usage(
         &upstream,
         &upstream_model,
-        || crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+        || req.prompt(|req| PromptInput::Chat(Box::new(req.clone()))),
         || {
             crate::token_estimate::RateCommit::new(
                 &state.limiter,
@@ -4007,7 +4062,7 @@ async fn dispatch(
             tracing::warn!(
                 guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
                 guardrail_hook = "output",
-                model = %req.model,
+                model = %req.model(),
                 reason = %reason,
                 "guardrail blocked response"
             );
@@ -4189,7 +4244,7 @@ async fn dispatch(
     let capture = captured_prompt.as_deref();
     let (mut response, captured_content) = match native_raw {
         Some(raw) => gemini::native_unary(raw, upstream, capture),
-        None => winner_wire.unary(now, upstream, req, capture),
+        None => winner_wire.unary(now, upstream, req.model(), capture),
     };
     // Header only when the gate was open — policy-disabled requests have
     // no cache header at all so a user can tell at a glance whether the
@@ -5261,7 +5316,7 @@ async fn dispatch_ensemble(
         });
     outcome.response.usage = aggregate_usage.clone();
     let (response, _) =
-        Wire::for_target(client, false).unary(created_ts, outcome.response, req, None);
+        Wire::for_target(client, false).unary(created_ts, outcome.response, &req.model, None);
     Ok(Success {
         response,
         // No single provider/model/key governs an ensemble response.

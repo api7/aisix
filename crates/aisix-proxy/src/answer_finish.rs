@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use aisix_gateway::{BridgeError, ChatChunk, ChatChunkStream, ChatFormat, FinishReason};
+use aisix_gateway::{BridgeError, ChatChunk, ChatChunkStream, FinishReason};
 use futures::StreamExt as _;
 
 use crate::gemini::native::FrameStream;
@@ -31,9 +31,9 @@ impl AnswerFinish {
         Self::of(model, None)
     }
 
-    /// For the choices `req` asks for (`n`, Gemini's `candidateCount`).
-    pub(crate) fn for_request(model: &str, req: &ChatFormat) -> Self {
-        let n = req.extra.get("n").and_then(serde_json::Value::as_u64);
+    /// For the choices a request asks for (`n`, Gemini's `candidateCount`).
+    pub(crate) fn for_request(model: &str, n: Option<&serde_json::Value>) -> Self {
+        let n = n.and_then(serde_json::Value::as_u64);
         let n = n.map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
         Self::for_choices(model, n)
     }

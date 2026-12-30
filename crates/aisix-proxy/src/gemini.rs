@@ -3,7 +3,7 @@ pub(crate) mod native;
 mod request;
 mod response;
 
-use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse, GeminiAction};
+use aisix_gateway::{BridgeError, ChatChunk, ChatResponse, GeminiAction};
 use aisix_obs::{CapturedContent, OutputCollector, OutputWire};
 use axum::response::sse::{Event, KeepAlive};
 use axum::{
@@ -203,7 +203,7 @@ pub(crate) async fn entry(
     if action == GeminiAction::CountTokens {
         return crate::count_tokens::serve_gemini(&state, auth, client, chat, body, started).await;
     }
-    crate::chat::serve(&state, auth, client, chat, Some(body), started).await
+    crate::chat::serve(&state, auth, client, chat.into(), Some(body), started).await
 }
 
 pub(crate) fn google_status(code: u16) -> &'static str {
@@ -287,7 +287,7 @@ impl Wire {
         self,
         now: i64,
         resp: ChatResponse,
-        req: &ChatFormat,
+        model: &str,
         capture: Option<&CapturedRequest>,
     ) -> (Response, Option<CapturedContent>) {
         let capture = capture.map(|request| {
@@ -300,13 +300,13 @@ impl Wire {
                     c.with_output(crate::chat::chat_message_output(&resp.message, cap))
                 });
                 return (
-                    Json(crate::render::render_response(now, resp, &req.model)).into_response(),
+                    Json(crate::render::render_response(now, resp, model)).into_response(),
                     content,
                 );
             }
             // A native body goes out as `native_unary` renders it.
             Self::Native => {
-                let openai = crate::render::render_response(now, resp, &req.model);
+                let openai = crate::render::render_response(now, resp, model);
                 response::unary(
                     serde_json::to_value(openai).expect("serializable chat completion"),
                     None,
@@ -314,7 +314,7 @@ impl Wire {
                 )
             }
             Self::Converted { audio_mime, origin } => {
-                let openai = crate::render::render_response(now, resp, &req.model);
+                let openai = crate::render::render_response(now, resp, model);
                 response::unary(
                     serde_json::to_value(openai).expect("serializable chat completion"),
                     audio_mime,
