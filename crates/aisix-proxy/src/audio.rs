@@ -3256,24 +3256,6 @@ async fn speech_dispatch(
 
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
-    // Content capture (#700, LiteLLM parity): the post-redaction request
-    // body (the `input` text to synthesize) is the prompt; the binary audio
-    // response is NOT captured — LiteLLM logs no TTS response either.
-    let captured_content = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .entries()
-            .iter()
-            .map(|e| &e.value),
-    )
-    .map(|cap| {
-        CapturedContent::new(
-            &serde_json::to_string(&body).unwrap_or_default(),
-            "",
-            cap as usize,
-        )
-    });
-
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
     let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
@@ -3494,6 +3476,26 @@ async fn speech_dispatch(
     if let Some(member) = member_reservation {
         reservation.merge(member);
     }
+
+    // Content capture (#700, LiteLLM parity): the post-redaction request
+    // body (the `input` text to synthesize) is the prompt; the binary audio
+    // response is NOT captured — LiteLLM logs no TTS response either. Built once
+    // the upstream has answered: a copy made before would be held for the whole
+    // wait.
+    let captured_content = content_capture_cap(
+        snapshot
+            .observability_exporters
+            .entries()
+            .iter()
+            .map(|e| &e.value),
+    )
+    .map(|cap| {
+        CapturedContent::new(
+            &serde_json::to_string(&body).unwrap_or_default(),
+            "",
+            cap as usize,
+        )
+    });
 
     state.health.record_success(&target.model.display_name);
     state.runtime_status.mark_healthy(&target.id);
