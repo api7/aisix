@@ -849,7 +849,12 @@ fn choice_into_chat_choice(position: usize, c: OpenAiChoice, provider_key: &str)
 /// Write a tool call's `arguments` as the JSON text every reader expects:
 /// Mistral defines them as an object or a string.
 fn arguments_as_text(call: &mut Value) {
-    if let Some(arguments) = call.pointer_mut("/function/arguments") {
+    // Not `Value::pointer_mut`, which allocates for each step of the path: this
+    // runs for every fragment of a streamed tool call.
+    let arguments = call
+        .get_mut("function")
+        .and_then(|function| function.get_mut("arguments"));
+    if let Some(arguments) = arguments {
         if arguments.is_object() {
             *arguments = Value::String(arguments.to_string());
         }
@@ -2925,6 +2930,32 @@ mod tests {
                 .finish_reason,
             Some(FinishReason::Stop)
         );
+    }
+
+    #[test]
+    fn tool_call_arguments_sent_as_an_object_become_text() {
+        for (sent, want) in [
+            (serde_json::json!({"city": "Bern"}), r#"{"city":"Bern"}"#),
+            (serde_json::json!("{\"city\": "), "{\"city\": "),
+        ] {
+            let chunk = stream_chunk(serde_json::json!({"id": "x", "choices": [{"delta": {
+                "tool_calls": [{"id": "a", "function": {"name": "f", "arguments": sent}}]
+            }}]}));
+            let chunk = first_chunk(chunk, &mut ToolCallIndexer::default()).unwrap();
+            let calls = chunk.delta.tool_calls.unwrap();
+            assert_eq!(calls[0]["function"]["arguments"], want);
+        }
+        for odd in [
+            serde_json::json!({"id": "a"}),
+            serde_json::json!({"function": null}),
+            serde_json::json!({"function": [{"arguments": {}}]}),
+            serde_json::json!({"function": "arguments"}),
+            serde_json::json!(["function"]),
+        ] {
+            let mut read = odd.clone();
+            arguments_as_text(&mut read);
+            assert_eq!(read, odd);
+        }
     }
 
     #[test]

@@ -4789,7 +4789,11 @@ fn drain_anthropic_sse_frames_sealed(
                         late_failure: true,
                     };
                 }
-                if let Some(reason) = json.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                if let Some(reason) = json
+                    .get("delta")
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(Value::as_str)
+                {
                     finish.finished_with(0, reason);
                 }
                 update_anthropic_usage(acc, &json, attempt_started, first_token_seen);

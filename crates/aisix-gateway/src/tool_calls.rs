@@ -864,11 +864,13 @@ pub fn tool_call_origin_tag(call: &Value) -> Option<String> {
 /// Where Google's OpenAI-compatible endpoint puts a tool call's thought
 /// signature, on the response and on the replayed history alike.
 /// <https://ai.google.dev/gemini-api/docs/thought-signatures>
-const GOOGLE_SIGNATURE_POINTER: &str = "/extra_content/google/thought_signature";
-
 fn google_signature(call: &Value) -> Option<&str> {
-    call.pointer(GOOGLE_SIGNATURE_POINTER)
-        .and_then(Value::as_str)
+    // Not `Value::pointer`, which allocates for each step of the path: this
+    // runs for every fragment of a streamed tool call.
+    call.get("extra_content")?
+        .get("google")?
+        .get("thought_signature")?
+        .as_str()
         .filter(|s| !s.is_empty())
 }
 

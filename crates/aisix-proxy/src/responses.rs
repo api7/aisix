@@ -4074,7 +4074,8 @@ pub(crate) struct SseTextCapture {
     terminal: Option<String>,
     /// Reasoning, which only [`Self::estimate_text`] reads.
     reasoning: String,
-    /// The same events as a guardrail reads them, for [`Self::scan_text`].
+    /// The same events as a guardrail reads them, for [`Self::scan_text`];
+    /// kept with `event_segments` only.
     scan_deltas: crate::sse_window::ScanText,
     /// What the events that are not deltas carry, each text once in its
     /// role, for [`Self::offer`]; `None` when no monitor will read it.
@@ -4101,7 +4102,7 @@ impl SseTextCapture {
         }
     }
 
-    /// Keep what [`Self::offer`] reads.
+    /// Keep what [`Self::offer`] and [`Self::scan_text`] read.
     fn keep_segments(mut self) -> Self {
         self.event_segments = Some(EventSegments::default());
         self
@@ -4147,7 +4148,9 @@ impl SseTextCapture {
                         self.revision += 1;
                     }
                 }
-                push_responses_scan_text(&mut self.scan_deltas, json);
+                if self.event_segments.is_some() {
+                    push_responses_scan_text(&mut self.scan_deltas, json);
+                }
             }
             Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
                 if let Some(delta) = json.get("delta").and_then(Value::as_str) {
@@ -4157,7 +4160,9 @@ impl SseTextCapture {
             _ => {
                 if self.deltas.len() < self.cap {
                     push_responses_text(&mut self.deltas, json);
-                    push_responses_scan_text(&mut self.scan_deltas, json);
+                    if self.event_segments.is_some() {
+                        push_responses_scan_text(&mut self.scan_deltas, json);
+                    }
                 }
             }
         }
@@ -4167,7 +4172,9 @@ impl SseTextCapture {
     fn push_held(&mut self, text: &str) {
         if self.deltas.len() < self.cap {
             self.deltas.push(None, text);
-            self.scan_deltas.push(None, text);
+            if self.event_segments.is_some() {
+                self.scan_deltas.push(None, text);
+            }
         }
     }
 
@@ -4196,8 +4203,9 @@ impl SseTextCapture {
     /// All authoritative output carriers for the end-of-stream monitor.
     /// Capture retains its terminal preference, but a monitor must observe a
     /// visible standalone `.done`/item/part event even if the terminal
-    /// snapshot later disagrees with it.
+    /// snapshot later disagrees with it. Empty without [`Self::keep_segments`].
     fn scan_text(&self) -> String {
+        debug_assert!(self.event_segments.is_some(), "needs `keep_segments`");
         self.scan_deltas.text().into_owned()
     }
 }
@@ -5689,19 +5697,13 @@ fn responses_delta_key(event: &Value) -> Option<String> {
     ) {
         return None;
     }
+    let number = |field| event.get(field).and_then(Value::as_u64).unwrap_or(0);
     let item = match event.get("item_id").and_then(Value::as_str) {
-        Some(id) => id.to_owned(),
-        None => event
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .to_string(),
+        Some(id) => Cow::Borrowed(id),
+        None => Cow::Owned(number("output_index").to_string()),
     };
-    let part = event
-        .get("content_index")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    Some(format!("{kind}/{item}/{part}"))
+    let part = number("content_index").to_string();
+    Some([kind, &item, &part].join("/"))
 }
 
 /// Copy the upstream `content-type` onto the client response and stamp the
@@ -9258,7 +9260,7 @@ data: [DONE]\n\n";
             serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": "bar_x"}),
             serde_json::json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": "say SPLITVALUE do_foo"}),
         ];
-        let mut cap = super::SseTextCapture::new(1024);
+        let mut cap = super::SseTextCapture::new(1024).keep_segments();
         for e in &events {
             cap.observe(e);
         }
@@ -9273,6 +9275,13 @@ data: [DONE]\n\n";
             // The `.done` repeats the deltas, and is read once.
             assert_eq!(text.matches("SPLITVALUE").count(), 1, "{text:?}");
         }
+        cap.observe(
+            &serde_json::json!({"type": "response.completed", "response": {"output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "ONLY_IN_SNAPSHOT"}]}]}}),
+        );
+        let text = cap.scan_text();
+        assert!(text.contains("SPLITVALUE"), "{text:?}");
+        assert!(text.contains("ONLY_IN_SNAPSHOT"), "{text:?}");
     }
 
     /// AISIX-Cloud#947: delta accumulation is bounded to the capture cap so

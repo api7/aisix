@@ -333,12 +333,12 @@ impl<T> futures::Stream for InSpan<T> {
     type Item = T;
 
     fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
+        self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        let span = self.span.clone();
+        let Self { inner, span } = self.get_mut();
         let _entered = span.enter();
-        self.inner.as_mut().poll_next(cx)
+        inner.as_mut().poll_next(cx)
     }
 }
 

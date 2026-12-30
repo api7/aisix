@@ -51,12 +51,32 @@ pub(crate) struct Capture {
     _guard: tracing::subscriber::DefaultGuard,
 }
 
+/// Keep every callsite live, whichever test reaches it first.
+fn enable_callsites() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    });
+}
+
+/// Run `f` with the log at `level` on this thread, whatever global subscriber
+/// another test installed, and return what it answered and what it logged.
+pub(crate) fn logs_at<T>(level: tracing::Level, f: impl FnOnce() -> T) -> (T, String) {
+    enable_callsites();
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(level)
+        .with_writer(LogBuf(buf.clone()))
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    (out, text)
+}
+
 impl Capture {
     pub(crate) fn install() -> Self {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-        });
+        enable_callsites();
         let buf = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)

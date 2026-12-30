@@ -56,6 +56,7 @@ flate2.workspace = true
 ruzstd.workspace = true
 regex.workspace = true
 aho-corasick.workspace = true
+memchr = "2"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 # Token-estimation fallback for usage telemetry (token_estimate.rs).

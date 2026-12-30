@@ -521,6 +521,7 @@ dependencies = [
  "ipnet",
  "jsonwebtoken",
  "lofty",
+ "memchr",
  "moka",
  "percent-encoding",
  "rand 0.8.7",

@@ -4672,16 +4672,34 @@ pub fn chat_response_into_anthropic_json_with(
 #[derive(Debug, Clone)]
 pub struct AnthropicSseEvent {
     pub event: &'static str,
-    pub data: serde_json::Value,
+    data: EventData,
+}
+
+#[derive(Debug, Clone)]
+enum EventData {
+    Json(serde_json::Value),
+    /// JSON text, of a [`content_delta_event`].
+    Written(String),
 }
 
 impl AnthropicSseEvent {
+    fn new(event: &'static str, data: serde_json::Value) -> Self {
+        Self {
+            event,
+            data: EventData::Json(data),
+        }
+    }
+
     pub fn to_sse_string(&self) -> String {
-        format!(
-            "event: {}\ndata: {}\n\n",
-            self.event,
-            serde_json::to_string(&self.data).expect("serde_json::Value always serializes"),
-        )
+        let json;
+        let data = match &self.data {
+            EventData::Json(value) => {
+                json = serde_json::to_string(value).expect("serde_json::Value always serializes");
+                &json
+            }
+            EventData::Written(data) => data,
+        };
+        ["event: ", self.event, "\ndata: ", data, "\n\n"].concat()
     }
 }
 
@@ -5004,13 +5022,13 @@ impl AnthropicSseEncoder {
         if refusal.is_some() {
             self.refused = true;
         }
-        let text: Option<String> = match (
+        let text: Option<Cow<'_, str>> = match (
             chunk.delta.content.as_deref().filter(|s| !s.is_empty()),
             refusal,
         ) {
-            (Some(c), Some(r)) => Some(format!("{c}{r}")),
-            (Some(c), None) => Some(c.to_string()),
-            (None, Some(r)) => Some(r.to_string()),
+            (Some(c), Some(r)) => Some(format!("{c}{r}").into()),
+            (Some(c), None) => Some(c.into()),
+            (None, Some(r)) => Some(r.into()),
             (None, None) => None,
         };
         let has_content = text.is_some();
@@ -5052,17 +5070,10 @@ impl AnthropicSseEncoder {
                 self.close_open_blocks(&mut events);
                 self.open_thinking_block(&mut events, item);
             }
-            events.push(AnthropicSseEvent {
-                event: "content_block_delta",
-                data: serde_json::json!({
-                    "type": "content_block_delta",
-                    "index": self.thinking_block_index,
-                    "delta": {
-                        "type": "thinking_delta",
-                        "thinking": reasoning_text.unwrap_or_default(),
-                    },
-                }),
-            });
+            if let Some(idx) = self.thinking_block_index {
+                let text = reasoning_text.unwrap_or_default();
+                events.push(content_delta_event(idx, "thinking_delta", "thinking", text));
+            }
         }
         for delta in &claude_state {
             match &delta.item.block {
@@ -5085,14 +5096,14 @@ impl AnthropicSseEncoder {
                         self.close_open_blocks(&mut events);
                         self.open_thinking_block(&mut events, Some(delta.index));
                     }
-                    events.push(AnthropicSseEvent {
-                        event: "content_block_delta",
-                        data: serde_json::json!({
+                    events.push(AnthropicSseEvent::new(
+                        "content_block_delta",
+                        serde_json::json!({
                             "type": "content_block_delta",
                             "index": self.thinking_block_index,
                             "delta": {"type": "signature_delta", "signature": signature},
                         }),
-                    });
+                    ));
                 }
                 ReasoningBlock::Redacted { data } => {
                     self.close_open_blocks(&mut events);
@@ -5156,14 +5167,7 @@ impl AnthropicSseEncoder {
                 idx
             }
         };
-        events.push(AnthropicSseEvent {
-            event: "content_block_delta",
-            data: serde_json::json!({
-                "type": "content_block_delta",
-                "index": idx,
-                "delta": {"type": "text_delta", "text": text},
-            }),
-        });
+        events.push(content_delta_event(idx, "text_delta", "text", text));
     }
 
     /// Collect the fragments of streamed `tool_calls`, and write those of
@@ -5176,15 +5180,21 @@ impl AnthropicSseEncoder {
     ) {
         for tc in tool_calls {
             let index = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-            let field = |pointer| tc.pointer(pointer).and_then(serde_json::Value::as_str);
+            let id = tc.get("id").and_then(serde_json::Value::as_str);
+            let function = tc.get("function");
+            let field = |key| {
+                function
+                    .and_then(|f| f.get(key))
+                    .and_then(serde_json::Value::as_str)
+            };
             let state = self.tool_calls.entry(index).or_default();
-            if let Some(id) = field("/id").filter(|s| !s.is_empty()) {
+            if let Some(id) = id.filter(|s| !s.is_empty()) {
                 state.id = id.to_string();
             }
-            if let Some(name) = field("/function/name").filter(|s| !s.is_empty()) {
+            if let Some(name) = field("name").filter(|s| !s.is_empty()) {
                 state.name = name.to_string();
             }
-            if let Some(arguments) = field("/function/arguments") {
+            if let Some(arguments) = field("arguments") {
                 state.arguments.push_str(arguments);
             }
             if self.open_tool.is_none() && !state.started && state.is_named() {
@@ -5205,9 +5215,9 @@ impl AnthropicSseEncoder {
         self.content_started = true;
         let state = self.tool_calls.entry(index).or_default();
         state.started = true;
-        events.push(AnthropicSseEvent {
-            event: "content_block_start",
-            data: serde_json::json!({
+        events.push(AnthropicSseEvent::new(
+            "content_block_start",
+            serde_json::json!({
                 "type": "content_block_start",
                 "index": idx,
                 "content_block": {
@@ -5217,7 +5227,7 @@ impl AnthropicSseEncoder {
                     "input": {},
                 },
             }),
-        });
+        ));
         idx
     }
 
@@ -5226,17 +5236,13 @@ impl AnthropicSseEncoder {
         if state.arguments.is_empty() {
             return;
         }
-        events.push(AnthropicSseEvent {
-            event: "content_block_delta",
-            data: serde_json::json!({
-                "type": "content_block_delta",
-                "index": idx,
-                "delta": {
-                    "type": "input_json_delta",
-                    "partial_json": std::mem::take(&mut state.arguments),
-                },
-            }),
-        });
+        let arguments = std::mem::take(&mut state.arguments);
+        events.push(content_delta_event(
+            idx,
+            "input_json_delta",
+            "partial_json",
+            &arguments,
+        ));
     }
 
     fn take_block_index(&mut self) -> usize {
@@ -5284,7 +5290,9 @@ impl AnthropicSseEncoder {
         self.adopt_estimate(prompt_tokens, completion_tokens);
         let usage = self.closing_usage();
         for ev in events.iter_mut().filter(|ev| ev.event == "message_delta") {
-            ev.data["usage"] = serde_json::Value::Object(usage.clone());
+            if let EventData::Json(data) = &mut ev.data {
+                data["usage"] = serde_json::Value::Object(usage.clone());
+            }
         }
     }
 
@@ -5298,9 +5306,9 @@ impl AnthropicSseEncoder {
         let usage = self.closing_usage();
         self.finished = true;
         vec![
-            AnthropicSseEvent {
-                event: "message_delta",
-                data: serde_json::json!({
+            AnthropicSseEvent::new(
+                "message_delta",
+                serde_json::json!({
                     "type": "message_delta",
                     "delta": {
                         "stop_reason": stop_reason,
@@ -5308,11 +5316,8 @@ impl AnthropicSseEncoder {
                     },
                     "usage": serde_json::Value::Object(usage),
                 }),
-            },
-            AnthropicSseEvent {
-                event: "message_stop",
-                data: serde_json::json!({"type": "message_stop"}),
-            },
+            ),
+            AnthropicSseEvent::new("message_stop", serde_json::json!({"type": "message_stop"})),
         ]
     }
 
@@ -5393,14 +5398,14 @@ impl AnthropicSseEncoder {
     /// thinking block `idx` that holds another publisher's reasoning.
     fn sign_with_envelope(&mut self, events: &mut Vec<AnthropicSseEvent>, idx: usize) {
         if let Some(signature) = self.carrier.as_mut().and_then(StateCarrier::take) {
-            events.push(AnthropicSseEvent {
-                event: "content_block_delta",
-                data: serde_json::json!({
+            events.push(AnthropicSseEvent::new(
+                "content_block_delta",
+                serde_json::json!({
                     "type": "content_block_delta",
                     "index": idx,
                     "delta": {"type": "signature_delta", "signature": signature},
                 }),
-            });
+            ));
         }
     }
 
@@ -5416,14 +5421,14 @@ impl AnthropicSseEncoder {
         let idx = self.take_block_index();
         self.thinking_block_index = Some(idx);
         self.thinking_item = item;
-        events.push(AnthropicSseEvent {
-            event: "content_block_start",
-            data: serde_json::json!({
+        events.push(AnthropicSseEvent::new(
+            "content_block_start",
+            serde_json::json!({
                 "type": "content_block_start",
                 "index": idx,
                 "content_block": {"type": "thinking", "thinking": "", "signature": ""},
             }),
-        });
+        ));
     }
 
     /// Close the open content block. After a tool_use block, write the
@@ -5451,17 +5456,17 @@ impl AnthropicSseEncoder {
         }
         if !self.held_reasoning.is_empty() {
             let idx = self.take_block_index();
-            events.push(AnthropicSseEvent {
-                event: "content_block_start",
-                data: serde_json::json!({
+            events.push(AnthropicSseEvent::new(
+                "content_block_start",
+                serde_json::json!({
                     "type": "content_block_start",
                     "index": idx,
                     "content_block": {"type": "thinking", "thinking": "", "signature": ""},
                 }),
-            });
-            events.push(AnthropicSseEvent {
-                event: "content_block_delta",
-                data: serde_json::json!({
+            ));
+            events.push(AnthropicSseEvent::new(
+                "content_block_delta",
+                serde_json::json!({
                     "type": "content_block_delta",
                     "index": idx,
                     "delta": {
@@ -5469,16 +5474,16 @@ impl AnthropicSseEncoder {
                         "thinking": std::mem::take(&mut self.held_reasoning),
                     },
                 }),
-            });
+            ));
             if let Some(signature) = self.held_signature.take() {
-                events.push(AnthropicSseEvent {
-                    event: "content_block_delta",
-                    data: serde_json::json!({
+                events.push(AnthropicSseEvent::new(
+                    "content_block_delta",
+                    serde_json::json!({
                         "type": "content_block_delta",
                         "index": idx,
                         "delta": {"type": "signature_delta", "signature": signature},
                     }),
-                });
+                ));
             } else {
                 self.sign_with_envelope(events, idx);
             }
@@ -5500,21 +5505,21 @@ impl AnthropicSseEncoder {
 
     fn redacted_block(&mut self, events: &mut Vec<AnthropicSseEvent>, data: &str) {
         let idx = self.take_block_index();
-        events.push(AnthropicSseEvent {
-            event: "content_block_start",
-            data: serde_json::json!({
+        events.push(AnthropicSseEvent::new(
+            "content_block_start",
+            serde_json::json!({
                 "type": "content_block_start",
                 "index": idx,
                 "content_block": {"type": "redacted_thinking", "data": data},
             }),
-        });
+        ));
         events.push(content_block_stop_event(idx));
     }
 
     fn message_start_event(&self) -> AnthropicSseEvent {
-        AnthropicSseEvent {
-            event: "message_start",
-            data: serde_json::json!({
+        AnthropicSseEvent::new(
+            "message_start",
+            serde_json::json!({
                 "type": "message_start",
                 "message": {
                     "id": self.message_id,
@@ -5530,31 +5535,69 @@ impl AnthropicSseEncoder {
                     },
                 },
             }),
-        }
+        )
+    }
+}
+
+/// The `content_block_delta` that adds `text`, as the member `field` of a
+/// delta of type `kind`. Streams consist of these, so its JSON is written
+/// directly, with the keys in the order that the other events have them.
+fn content_delta_event(
+    index: usize,
+    kind: &'static str,
+    field: &'static str,
+    text: &str,
+) -> AnthropicSseEvent {
+    let text = serde_json::to_string(text).expect("a string always serializes");
+    let index = index.to_string();
+    let data = [
+        r#"{"type":"content_block_delta","index":"#,
+        &index,
+        r#","delta":{"type":""#,
+        kind,
+        r#"",""#,
+        field,
+        r#"":"#,
+        &text,
+        "}}",
+    ]
+    .concat();
+    AnthropicSseEvent {
+        event: "content_block_delta",
+        data: EventData::Written(data),
     }
 }
 
 fn content_block_start_event(index: usize) -> AnthropicSseEvent {
-    AnthropicSseEvent {
-        event: "content_block_start",
-        data: serde_json::json!({
+    AnthropicSseEvent::new(
+        "content_block_start",
+        serde_json::json!({
             "type": "content_block_start",
             "index": index,
             "content_block": {"type": "text", "text": ""},
         }),
-    }
+    )
 }
 
 fn content_block_stop_event(index: usize) -> AnthropicSseEvent {
-    AnthropicSseEvent {
-        event: "content_block_stop",
-        data: serde_json::json!({"type": "content_block_stop", "index": index}),
-    }
+    AnthropicSseEvent::new(
+        "content_block_stop",
+        serde_json::json!({"type": "content_block_stop", "index": index}),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl AnthropicSseEvent {
+        fn data(&self) -> serde_json::Value {
+            match &self.data {
+                EventData::Json(value) => value.clone(),
+                EventData::Written(json) => serde_json::from_str(json).unwrap(),
+            }
+        }
+    }
 
     const BILLING_LINE: &str =
         "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=7f3a91;";
@@ -7332,7 +7375,7 @@ mod tests {
         encoder.next_events(&chunk(content, None, None));
         encoder.next_events(&chunk(ChatDelta::default(), Some(FinishReason::Stop), None));
         let events = encoder.next_events(&chunk(ChatDelta::default(), None, Some(resp.usage)));
-        assert_eq!(events[0].data["usage"], counted);
+        assert_eq!(events[0].data()["usage"], counted);
     }
 
     /// A `system` message in the conversation can change the effort from
@@ -9304,11 +9347,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            events[0].data["message"]["usage"]["input_tokens"], 5,
+            events[0].data()["message"]["usage"]["input_tokens"],
+            5,
             "initial input_tokens echoed in message_start"
         );
-        assert_eq!(events[0].data["message"]["model"], "claude-alias");
-        assert_eq!(events[2].data["delta"]["text"], "hello");
+        assert_eq!(events[0].data()["message"]["model"], "claude-alias");
+        assert_eq!(events[2].data()["delta"]["text"], "hello");
     }
 
     #[test]
@@ -9318,7 +9362,7 @@ mod tests {
         let events = enc.next_events(&delta_chunk("lo"));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event, "content_block_delta");
-        assert_eq!(events[0].data["delta"]["text"], "lo");
+        assert_eq!(events[0].data()["delta"]["text"], "lo");
     }
 
     #[test]
@@ -9331,8 +9375,8 @@ mod tests {
             kinds,
             vec!["content_block_stop", "message_delta", "message_stop"]
         );
-        assert_eq!(events[1].data["delta"]["stop_reason"], "end_turn");
-        assert_eq!(events[1].data["usage"]["output_tokens"], 2);
+        assert_eq!(events[1].data()["delta"]["stop_reason"], "end_turn");
+        assert_eq!(events[1].data()["usage"]["output_tokens"], 2);
         assert!(enc.is_finished());
         // Subsequent chunks are silent.
         assert!(enc.next_events(&delta_chunk("ignored")).is_empty());
@@ -9381,9 +9425,9 @@ mod tests {
         let events = enc.next_events(&usage_only);
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         assert_eq!(kinds, vec!["message_delta", "message_stop"]);
-        assert_eq!(events[0].data["delta"]["stop_reason"], "end_turn");
-        assert_eq!(events[0].data["usage"]["input_tokens"], 17);
-        assert_eq!(events[0].data["usage"]["output_tokens"], 23);
+        assert_eq!(events[0].data()["delta"]["stop_reason"], "end_turn");
+        assert_eq!(events[0].data()["usage"]["input_tokens"], 17);
+        assert_eq!(events[0].data()["usage"]["output_tokens"], 23);
         assert!(enc.is_finished());
     }
 
@@ -9413,7 +9457,7 @@ mod tests {
         let events = enc.next_events(&trailing);
         assert_eq!(event_summary(&events), ["message_delta", "message_stop"]);
         assert_eq!(
-            events[0].data["usage"],
+            events[0].data()["usage"],
             serde_json::json!({
                 "input_tokens": 471,
                 "output_tokens": 8,
@@ -9438,8 +9482,8 @@ mod tests {
             .iter()
             .find(|e| e.event == "message_delta")
             .expect("closing pair emitted");
-        assert_eq!(delta.data["usage"]["input_tokens"], 31);
-        assert_eq!(delta.data["usage"]["output_tokens"], 7);
+        assert_eq!(delta.data()["usage"]["input_tokens"], 31);
+        assert_eq!(delta.data()["usage"]["output_tokens"], 7);
     }
 
     /// A usage frame that reported the input count and left the output
@@ -9464,8 +9508,8 @@ mod tests {
             .iter()
             .find(|e| e.event == "message_delta")
             .expect("closing pair emitted");
-        assert_eq!(delta.data["usage"]["input_tokens"], 5);
-        assert_eq!(delta.data["usage"]["output_tokens"], 9);
+        assert_eq!(delta.data()["usage"]["input_tokens"], 5);
+        assert_eq!(delta.data()["usage"]["output_tokens"], 9);
     }
 
     /// An input count the upstream reported as `0` reaches the client as
@@ -9487,8 +9531,8 @@ mod tests {
             .iter()
             .find(|e| e.event == "message_delta")
             .expect("closing pair emitted");
-        assert_eq!(delta.data["usage"]["input_tokens"], 0);
-        assert_eq!(delta.data["usage"]["output_tokens"], 2);
+        assert_eq!(delta.data()["usage"]["input_tokens"], 0);
+        assert_eq!(delta.data()["usage"]["output_tokens"], 2);
     }
 
     /// A closing pair built live, by the usage frame that released it, takes
@@ -9516,8 +9560,8 @@ mod tests {
             .iter()
             .find(|e| e.event == "message_delta")
             .expect("closing pair emitted");
-        assert_eq!(delta.data["usage"]["input_tokens"], 12);
-        assert_eq!(delta.data["usage"]["output_tokens"], 2);
+        assert_eq!(delta.data()["usage"]["input_tokens"], 12);
+        assert_eq!(delta.data()["usage"]["output_tokens"], 2);
     }
 
     /// AISIX-Cloud#1405, streaming half: an OpenAI-compatible upstream
@@ -9563,7 +9607,7 @@ mod tests {
             accounting_usage: None,
         };
         let events = enc.next_events(&usage_only);
-        let usage = &events[0].data["usage"];
+        let usage = &events[0].data()["usage"];
         assert_eq!(usage["input_tokens"], 8_274);
         assert_eq!(usage["cache_read_input_tokens"], 60_000);
         assert_eq!(usage["output_tokens"], 497);
@@ -9591,9 +9635,9 @@ mod tests {
             .iter()
             .find(|e| e.event == "message_delta")
             .expect("closing pair emitted");
-        assert_eq!(delta.data["usage"]["input_tokens"], 10);
-        assert_eq!(delta.data["usage"]["cache_creation_input_tokens"], 200);
-        assert_eq!(delta.data["usage"]["cache_read_input_tokens"], 800);
+        assert_eq!(delta.data()["usage"]["input_tokens"], 10);
+        assert_eq!(delta.data()["usage"]["cache_creation_input_tokens"], 200);
+        assert_eq!(delta.data()["usage"]["cache_read_input_tokens"], 800);
     }
 
     #[test]
@@ -9607,9 +9651,11 @@ mod tests {
             .iter()
             .find(|e| e.event == "message_delta")
             .expect("closing pair emitted");
-        assert_eq!(delta.data["usage"]["input_tokens"], 17);
-        assert!(delta.data["usage"].get("cache_read_input_tokens").is_none());
-        assert!(delta.data["usage"]
+        assert_eq!(delta.data()["usage"]["input_tokens"], 17);
+        assert!(delta.data()["usage"]
+            .get("cache_read_input_tokens")
+            .is_none());
+        assert!(delta.data()["usage"]
             .get("cache_creation_input_tokens")
             .is_none());
     }
@@ -9639,8 +9685,8 @@ mod tests {
         let events = enc.force_finish();
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         assert_eq!(kinds, vec!["message_delta", "message_stop"]);
-        assert_eq!(events[0].data["delta"]["stop_reason"], "tool_use");
-        assert_eq!(events[0].data["usage"]["output_tokens"], 0);
+        assert_eq!(events[0].data()["delta"]["stop_reason"], "tool_use");
+        assert_eq!(events[0].data()["usage"]["output_tokens"], 0);
         assert!(enc.is_finished());
     }
 
@@ -9684,12 +9730,41 @@ mod tests {
 
     #[test]
     fn sse_event_renders_as_event_data_pair() {
-        let ev = AnthropicSseEvent {
-            event: "content_block_delta",
-            data: serde_json::json!({"x": 1}),
-        };
+        let ev = AnthropicSseEvent::new("content_block_delta", serde_json::json!({"x": 1}));
         let s = ev.to_sse_string();
         assert_eq!(s, "event: content_block_delta\ndata: {\"x\":1}\n\n");
+    }
+
+    /// A content delta is written without a `Value`, byte for byte as one
+    /// is: the keys in its order, the text with its escapes.
+    #[test]
+    fn content_delta_event_writes_what_a_value_does() {
+        for text in [
+            "hello",
+            "",
+            "\"quoted\" back\\slash /",
+            "line\nline\r\n\ttab \u{0}\u{8}\u{c}\u{1f}\u{7f}",
+            "你好 🦀 \u{2028}\u{feff}",
+        ] {
+            for (kind, field) in [
+                ("text_delta", "text"),
+                ("thinking_delta", "thinking"),
+                ("input_json_delta", "partial_json"),
+            ] {
+                for index in [0, 7, 12345] {
+                    let mut value = serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": {"type": kind},
+                    });
+                    value["delta"][field] = text.into();
+                    assert_eq!(
+                        content_delta_event(index, kind, field, text).to_sse_string(),
+                        format!("event: content_block_delta\ndata: {value}\n\n"),
+                    );
+                }
+            }
+        }
     }
 
     // ─── Streaming tool_calls ──────────────────────────────────────
@@ -9762,12 +9837,12 @@ mod tests {
             ]
         );
         // content_block_start should be tool_use
-        assert_eq!(events[1].data["content_block"]["type"], "tool_use");
-        assert_eq!(events[1].data["content_block"]["id"], "call_1");
-        assert_eq!(events[1].data["content_block"]["name"], "get_weather");
+        assert_eq!(events[1].data()["content_block"]["type"], "tool_use");
+        assert_eq!(events[1].data()["content_block"]["id"], "call_1");
+        assert_eq!(events[1].data()["content_block"]["name"], "get_weather");
         // content_block_delta should be input_json_delta
-        assert_eq!(events[2].data["delta"]["type"], "input_json_delta");
-        assert_eq!(events[2].data["delta"]["partial_json"], "{\"loc");
+        assert_eq!(events[2].data()["delta"]["type"], "input_json_delta");
+        assert_eq!(events[2].data()["delta"]["partial_json"], "{\"loc");
     }
 
     #[test]
@@ -9777,7 +9852,7 @@ mod tests {
         let events = enc.next_events(&tool_call_chunk(0, "", "", "ation\"}"));
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
         assert_eq!(kinds, vec!["content_block_delta"]);
-        assert_eq!(events[0].data["delta"]["partial_json"], "ation\"}");
+        assert_eq!(events[0].data()["delta"]["partial_json"], "ation\"}");
     }
 
     #[test]
@@ -9816,9 +9891,9 @@ mod tests {
                 "message_stop",
             ]
         );
-        assert_eq!(events[1].data["content_block"]["id"], "call_2");
-        assert_eq!(events[2].data["delta"]["partial_json"], "{\"b\":2}");
-        assert_eq!(events[4].data["delta"]["stop_reason"], "tool_use");
+        assert_eq!(events[1].data()["content_block"]["id"], "call_2");
+        assert_eq!(events[2].data()["delta"]["partial_json"], "{\"b\":2}");
+        assert_eq!(events[4].data()["delta"]["stop_reason"], "tool_use");
     }
 
     #[test]
@@ -9858,8 +9933,8 @@ mod tests {
         let written = |block: u64, field: &str| -> String {
             events
                 .iter()
-                .filter(|e| e.event == "content_block_delta" && e.data["index"] == block)
-                .filter_map(|e| e.data["delta"][field].as_str())
+                .filter(|e| e.event == "content_block_delta" && e.data()["index"] == block)
+                .filter_map(|e| e.data()["delta"][field].as_str().map(str::to_owned))
                 .collect()
         };
         assert_eq!(written(0, "partial_json"), "{\"a\":1}");
@@ -9884,8 +9959,8 @@ mod tests {
                 "content_block_delta"
             ]
         );
-        assert_eq!(events[0].data["index"], 0);
-        assert_eq!(events[1].data["index"], 1);
+        assert_eq!(events[0].data()["index"], 0);
+        assert_eq!(events[1].data()["index"], 1);
         // Finish
         let events = finish(&mut enc, &tool_finish_chunk());
         let kinds: Vec<_> = events.iter().map(|e| e.event).collect();
@@ -9933,12 +10008,13 @@ mod tests {
             .map(|e| match e.event {
                 "content_block_start" => format!(
                     "start {} {}",
-                    e.data["index"], e.data["content_block"]["type"]
+                    e.data()["index"],
+                    e.data()["content_block"]["type"]
                 ),
                 "content_block_delta" => {
-                    format!("delta {} {}", e.data["index"], e.data["delta"]["type"])
+                    format!("delta {} {}", e.data()["index"], e.data()["delta"]["type"])
                 }
-                "content_block_stop" => format!("stop {}", e.data["index"]),
+                "content_block_stop" => format!("stop {}", e.data()["index"]),
                 other => other.to_string(),
             })
             .collect()
@@ -10049,10 +10125,10 @@ mod tests {
         let mut enc = AnthropicSseEncoder::new("msg_01", "m", 0);
         let mut events = enc.next_events(&reasoning_chunk("step 1"));
         assert_eq!(
-            events[1].data["content_block"],
+            events[1].data()["content_block"],
             serde_json::json!({"type": "thinking", "thinking": "", "signature": ""})
         );
-        assert_eq!(events[2].data["delta"]["thinking"], "step 1");
+        assert_eq!(events[2].data()["delta"]["thinking"], "step 1");
         events.extend(enc.next_events(&reasoning_chunk(" step 2")));
         events.extend(enc.next_events(&delta_chunk("answer")));
         events.extend(finish(&mut enc, &finish_chunk(3)));
@@ -10073,7 +10149,7 @@ mod tests {
         );
         assert!(events
             .iter()
-            .all(|e| e.data["delta"]["type"] != "signature_delta"));
+            .all(|e| e.data()["delta"]["type"] != "signature_delta"));
     }
 
     #[test]
@@ -10130,12 +10206,16 @@ mod tests {
         );
         let thinking: String = events
             .iter()
-            .filter_map(|e| e.data["delta"]["thinking"].as_str())
+            .filter_map(|e| e.data()["delta"]["thinking"].as_str().map(str::to_owned))
             .collect();
         assert_eq!(thinking, "hmm");
         let args: String = events
             .iter()
-            .filter_map(|e| e.data["delta"]["partial_json"].as_str())
+            .filter_map(|e| {
+                e.data()["delta"]["partial_json"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
             .collect();
         assert_eq!(args, "{\"tz\":\"UTC\"}");
     }
@@ -10323,7 +10403,7 @@ mod tests {
         ]
         .iter()
         .flat_map(|c| encoder.next_events(c))
-        .map(|e| e.data)
+        .map(|e| e.data())
         .collect();
         let shapes: Vec<serde_json::Value> = events
             .iter()
@@ -10425,7 +10505,7 @@ mod tests {
         let events: Vec<serde_json::Value> = chunks
             .iter()
             .flat_map(|c| encoder.next_events(c))
-            .map(|e| e.data)
+            .map(|e| e.data())
             .filter(|e| {
                 e["type"]
                     .as_str()

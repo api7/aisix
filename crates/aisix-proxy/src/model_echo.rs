@@ -34,9 +34,25 @@
 //! the selected path. A response that never had the field does not acquire
 //! one.
 
+use std::sync::LazyLock;
+
+use memchr::memmem::Finder;
 use serde_json::Value;
 
 use crate::json_splice::{self, PathSeg};
+
+static MODEL_KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new("\"model\""));
+static ESCAPED_KEY: LazyLock<Finder<'static>> = LazyLock::new(|| Finder::new("\\u00"));
+
+/// Whether the JSON in `frame` may have one of `keys`, each given with its
+/// quotes and made of ASCII letters, so `\u00..` is the only other way to
+/// spell it. Most frames of a stream have none, and finding that out here
+/// costs far less than reading the document does.
+pub(crate) fn may_have_key(frame: &[u8], keys: &[&Finder<'_>]) -> bool {
+    keys.iter()
+        .chain([&&*ESCAPED_KEY])
+        .any(|key| key.find(frame).is_some())
+}
 
 /// Restamp the top-level `model` of a parsed response body.
 ///
@@ -95,8 +111,9 @@ pub(crate) fn splice_model_value(
 
 /// Restamp the `model` value inside one SSE frame's `data:` payload.
 ///
-/// Returns the rewritten frame, or `None` when the frame carries no value at
-/// the selected path (the common case — most frames in a stream have no
+/// `selects_model` selects a value whose key is `model`. Returns the
+/// rewritten frame, or `None` when the frame carries no value at the
+/// selected path (the common case — most frames in a stream have no
 /// `model` at all) or when its payload is not splice-able JSON. A `None`
 /// caller forwards the original bytes.
 ///
@@ -112,6 +129,11 @@ pub(crate) fn restamp_sse_frame(
     client_facing_model: &str,
     selects_model: fn(&[PathSeg]) -> bool,
 ) -> Option<Vec<u8>> {
+    // At debug level every frame is read, for the line about one that is no
+    // valid JSON.
+    if !tracing::enabled!(tracing::Level::DEBUG) && !may_have_key(frame, &[&*MODEL_KEY]) {
+        return None;
+    }
     splice_sse_frame(frame, |payload| {
         restamp_json_bytes(payload, client_facing_model, selects_model)
     })
@@ -310,6 +332,56 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_log::logs_at;
+
+    #[test]
+    fn may_have_key_sees_every_spelling_of_a_key_and_no_text() {
+        let has = |frame: &[u8]| may_have_key(frame, &[&*MODEL_KEY]);
+        for frame in [
+            &br#"data: {"message":{"model":"m"}}"#[..],
+            br#"data: {"message" : { "model" : "m"}}"#,
+            br#"data: {"message":{"\u006dodel":"m"}}"#,
+            br#"data: {"message":{"mode\u006C":"m"}}"#,
+        ] {
+            assert!(has(frame), "{}", String::from_utf8_lossy(frame));
+        }
+        for frame in [
+            &br#"data: {"type":"content_block_delta","delta":{"text":"the \"model\" is"}}"#[..],
+            br#"data: {"models":["a"],"my_model":1,"text":"\u4f60 model"}"#,
+            b"event: ping",
+        ] {
+            assert!(!has(frame), "{}", String::from_utf8_lossy(frame));
+        }
+    }
+
+    #[test]
+    fn restamp_sse_frame_finds_an_escaped_key() {
+        let frame = b"data: {\"message\":{\"\\u006dodel\":\"up\",\"a\\nb\":1}}\n\n";
+        // At debug level the search does not decide.
+        let (out, _) = logs_at(tracing::Level::INFO, || {
+            restamp_sse_frame(frame, "alias", anthropic_message_model)
+        });
+        assert_eq!(
+            out.as_deref(),
+            Some(&b"data: {\"message\":{\"\\u006dodel\":\"alias\",\"a\\nb\":1}}\n\n"[..]),
+        );
+    }
+
+    #[test]
+    fn restamp_sse_frame_names_an_unreadable_frame_at_debug_level_only() {
+        let unreadable = b"data: {\"type\":\"content_block_delta\",\n\n";
+        for (level, lines) in [(tracing::Level::DEBUG, 1), (tracing::Level::INFO, 0)] {
+            let (out, logs) = logs_at(level, || {
+                restamp_sse_frame(unreadable, "alias", anthropic_message_model)
+            });
+            assert!(out.is_none());
+            assert_eq!(
+                logs.matches("model restamp skipped").count(),
+                lines,
+                "{logs}"
+            );
+        }
+    }
 
     #[test]
     fn restamp_body_replaces_whatever_the_upstream_reported() {

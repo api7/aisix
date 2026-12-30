@@ -329,7 +329,7 @@ fn splice_values(
         at,
         kind: SpliceErrorKind::Invalid,
     };
-    std::str::from_utf8(input).map_err(|error| err(error.valid_up_to()))?;
+    let text = std::str::from_utf8(input).map_err(|error| err(error.valid_up_to()))?;
     let mut splices: Vec<(Range<usize>, String)> = Vec::new();
     let mut path: Vec<PathSeg> = Vec::new();
     let mut frames: Vec<Frame> = Vec::new();
@@ -377,6 +377,12 @@ fn splice_values(
     };
     let decode_str = |range: Range<usize>| -> Result<String, SpliceError> {
         let at = range.start;
+        // `scan_string` has checked the rest: without an escape, the string
+        // is what stands between its quotes.
+        let inner = &text[range.start + 1..range.end - 1];
+        if !inner.contains('\\') {
+            return Ok(inner.to_owned());
+        }
         serde_json::from_slice::<String>(&input[range]).map_err(|_| SpliceError {
             at,
             kind: SpliceErrorKind::Invalid,
