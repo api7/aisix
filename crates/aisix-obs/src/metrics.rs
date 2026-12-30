@@ -12,7 +12,7 @@
 //!   response START for a streamed one; `aisix_request_e2e_latency_seconds`
 //!   is the series that is end-to-end on both. See `request_metrics`.
 //! - `aisix_ratelimit_rejections_total{scope,layer,policy_id}` — counter for
-//!   429 flows.
+//!   requests answered 429 by one of the gateway's own rate limits.
 //! - `aisix_tokens_consumed_total{provider,model}` — counter of
 //!   `usage.total_tokens` summed across completed calls. Streamed calls are
 //!   included: they contribute from the end-of-stream emit, not at response
@@ -1818,8 +1818,10 @@ impl Metrics {
     /// limit source (`api_key`/`model`/`mcp`/`policy`); `policy_id`
     /// identifies the offending policy on the `policy` layer (bounded
     /// by the configured policy count) and is empty elsewhere.
-    /// Recorded at the quota gate, the one point every endpoint funnels
-    /// through (AISIX-Cloud#892).
+    /// Recorded once per refused request: at the quota gate, the one point
+    /// every endpoint funnels through (AISIX-Cloud#892), or, when a limit
+    /// only ruled out one of a request's targets, once the request is
+    /// answered 429.
     ///
     /// `policy` is the offending policy's `(id, name)` pair. Both labels
     /// carry the same empty placeholder when there is none, so the name

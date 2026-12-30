@@ -850,6 +850,10 @@ async fn record_request_telemetry(
             &mut response,
         );
     }
+    guard.attribution.release_latency_probe();
+    if response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        guard.attribution.count_target_refusal(&state.metrics);
+    }
     guard.attribution.note_head_written();
     capture_streamed_output(&state, output_endpoint, &response, &guard.attribution);
     guard.attribution.sse_response_head(&response);

@@ -554,6 +554,15 @@ struct Cell {
     attempt_responses: std::collections::BTreeMap<u32, aisix_gateway::UpstreamResponseCapture>,
 }
 
+/// A target or ensemble member the request was refused under that target's
+/// own rate limit; see [`note_target_refusal`].
+struct TargetRefusal {
+    reset_secs: u64,
+    scope: String,
+    layer: &'static str,
+    policy: Option<(String, String)>,
+}
+
 /// How long this request has spent waiting on an upstream, measured from
 /// monotonic timestamps — the subtrahend of `UsageEvent::gateway_overhead_ms`.
 ///

@@ -234,6 +234,8 @@ describe("model group member rate limit e2e (AISIX-Cloud#1087)", () => {
     const delta = (name: string, want: Record<string, string>) =>
       metricDelta(metricsBefore, metricsAfter, name, want);
     expect(delta("aisix_deployment_requests_total", { model: "mgrl-limited" })).toBe(0);
+    // The request was served, so none was rejected.
+    expect(delta("aisix_ratelimit_rejections_total", {})).toBe(0);
     expect(
       delta("aisix_deployment_failure_responses_total", { model: "mgrl-limited" }),
     ).toBe(0);
@@ -279,6 +281,7 @@ describe("model group member rate limit e2e (AISIX-Cloud#1087)", () => {
     // them. `Retry-After` is the load-bearing half of that: a bare 429
     // makes clients retry immediately against a window that has not
     // reopened.
+    const metricsBefore = await scrapeMetrics(app!.metricsUrl);
     const third = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
       method: "POST",
       headers: {
@@ -308,6 +311,12 @@ describe("model group member rate limit e2e (AISIX-Cloud#1087)", () => {
     expect(Number.parseInt(third.headers.get("x-ratelimit-reset") ?? "", 10)).toBe(
       retryAfter,
     );
+    // One rejected request, whichever number of members refused it.
+    expect(
+      metricDelta(metricsBefore, await scrapeMetrics(app!.metricsUrl), "aisix_ratelimit_rejections_total", {
+        layer: "model",
+      }),
+    ).toBe(1);
   });
 
   test("winning member's TPM bucket is committed, throttling the next call", async (ctx) => {
