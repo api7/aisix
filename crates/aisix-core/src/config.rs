@@ -1500,10 +1500,10 @@ pub struct MetricsConfig {
     /// Remove the series of an API key (or of a user or a team, on the
     /// metrics that name no key) that has had no request for this many
     /// seconds, from `/metrics` and from memory. The gauges of a rate limit
-    /// or a budget go this long after the limit or the budget is gone. `0`,
-    /// the default, keeps every series until the gateway restarts. A request
-    /// counts when it ends, so this has to be longer than the longest one.
-    /// Read at startup.
+    /// go this long after the key or its limit is gone, those of a budget
+    /// this long after the key is gone. `0`, the default, keeps every series
+    /// until the gateway restarts. A request counts when it ends, so this
+    /// has to be longer than the longest one. Read at startup.
     pub series_idle_secs: u64,
 }
 

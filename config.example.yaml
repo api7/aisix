@@ -259,8 +259,9 @@ observability:
     # Remove the series of an API key that has had no request for this many
     # seconds, from /metrics and from memory. On a metric without a key label
     # the user or the team counts instead; a series that names none of them
-    # is never removed. The gauges of a rate limit or a budget stay for as
-    # long as the limit or the budget is there, and go this long after it.
+    # is never removed. The gauges of a rate limit stay for as long as the key
+    # has the limit, those of a budget for as long as the key is there, and go
+    # this long after it.
     # 0, the default, keeps every series until the gateway restarts, so
     # /metrics and memory grow with the number of keys ever used: about 180 KB
     # for a key that calls three models, 900 MB for 5,000 keys.
