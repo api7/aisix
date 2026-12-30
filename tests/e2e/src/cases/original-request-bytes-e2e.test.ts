@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   EtcdClient,
   SeedClient,
@@ -231,6 +231,7 @@ describe.each([MESSAGES, RESPONSES])("the client's own request on $path", (surfa
     await model("legal");
     await model("other");
     await model("forbidden");
+    await model("fenced", { allowed_cidrs: ["10.0.0.0/8"] });
     const group = async (name: string, targets: string[]) =>
       seed!.createModel({
         display_name: name,
@@ -290,7 +291,7 @@ describe.each([MESSAGES, RESPONSES])("the client's own request on $path", (surfa
       key_hash: sha256(CALLER),
       allowed_models: [
         "plain", "same-name", "no-usage", "rewritten", "effort", "chat-only", "masked", "blocked",
-        "later", "group", "mixed-group", "router", "legal", "other",
+        "later", "group", "mixed-group", "router", "legal", "other", "fenced",
       ],
     });
     await waitConfigPropagation(async () => {
@@ -460,6 +461,18 @@ describe.each([MESSAGES, RESPONSES])("the client's own request on $path", (surfa
       const names = got().map((body) => body.match(/"mod(e|\\u0065)l"\s*:\s*"[^"]*"/g));
       expect(names).toEqual(status === 200 ? [['"model":"up-plain"']] : []);
     }
+  });
+
+  test("counts against no upstream when the caller's address is not allowed", async () => {
+    expect((await send(surface.request("fenced", "hello"))).status).toBe(403);
+    expect((await send(surface.request("plain", "hello"))).status).toBe(200);
+    expect(got()).toHaveLength(1);
+    const metrics = await vi.waitFor(async () => {
+      const text = await (await fetch(`${app!.metricsUrl}/metrics`)).text();
+      expect(text).toContain('upstream_model="up-plain"');
+      return text;
+    });
+    expect(metrics).not.toContain('upstream_model="up-fenced"');
   });
 
   test("finds its model however the name is written", async () => {

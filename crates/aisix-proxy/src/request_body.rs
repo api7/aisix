@@ -463,21 +463,58 @@ pub(crate) fn may_forward(
             });
         !chain.is_empty() || chain.headroom().is_some()
     };
+    let worth_it = |model: &Model| {
+        forwards(snapshot, model, surface)
+            && !match surface {
+                ApiSurface::Responses => holds_gateway_state(bytes),
+                // Anthropic's own. What `dispatch` has for it records a target.
+                _ if model.provider.as_deref() == Some("anthropic") => {
+                    holds_unsigned_thinking(bytes)
+                }
+                _ => memmem::find(bytes, BILLING_LINE).is_some(),
+            }
+    };
     !guarded
         && match &entry.value.routing {
-            None => forwards(snapshot, &entry.value, surface),
+            None => worth_it(&entry.value),
             Some(routing) => routing.targets.iter().any(|target| {
                 let target = snapshot.models.get_by_name(&target.model_ref(snapshot));
-                target.is_some_and(|target| forwards(snapshot, &target.value, surface))
+                target.is_some_and(|target| worth_it(&target.value))
             }),
         }
 }
 
+// What some clients send with every request of a conversation, and what keeps
+// each of them from going on as it is. A search for it as those clients write
+// it costs a small part of a walk that would find it.
+
+/// Claude Code's, to every upstream.
+const BILLING_LINE: &[u8] = b"x-anthropic-billing-header:";
+
+/// Codex sends back the reasoning of all earlier turns, which the gateway has
+/// tagged; others the sealed id of the last response.
+fn holds_gateway_state(bytes: &[u8]) -> bool {
+    const NAME: &[u8] = b"aisix";
+    memmem::find_iter(bytes, NAME).any(|at| {
+        let rest = &bytes[at + NAME.len()..];
+        rest.starts_with(b"_enc_v1:") || rest.starts_with(b"-v2.")
+    })
+}
+
+/// The thinking of a model that does not sign it, in a history that goes on
+/// with Claude.
+fn holds_unsigned_thinking(bytes: &[u8]) -> bool {
+    strings_after(bytes, b"\"signature\"").any(str::is_empty)
+}
+
 /// The strings that follow a `"model":`.
 fn names_after_model(bytes: &[u8]) -> impl Iterator<Item = &str> {
-    const KEY: &[u8] = b"\"model\"";
-    memmem::find_iter(bytes, KEY).filter_map(|at| {
-        let rest = bytes[at + KEY.len()..].trim_ascii_start();
+    strings_after(bytes, b"\"model\"")
+}
+
+fn strings_after<'a>(bytes: &'a [u8], key: &'static [u8]) -> impl Iterator<Item = &'a str> {
+    memmem::find_iter(bytes, key).filter_map(|at| {
+        let rest = bytes[at + key.len()..].trim_ascii_start();
         let rest = rest.strip_prefix(b":")?.trim_ascii_start();
         let rest = rest.strip_prefix(b"\"")?;
         let end = memchr::memchr(b'"', rest)?;
@@ -884,6 +921,48 @@ mod tests {
         // Both sides of every flag were reached.
         assert!(left_alone.iter().all(|n| *n > 1_000), "{left_alone:?}");
         assert!(changed.iter().all(|n| *n > 50), "{changed:?}");
+    }
+
+    /// The search finds what the walk finds in what those clients send, and
+    /// nothing in what can go on.
+    #[test]
+    fn what_keeps_a_conversation_from_going_on_is_found_without_a_walk() {
+        let compact = |body: Value| body.to_string();
+        let spaced = |body: Value| serde_json::to_string_pretty(&body).unwrap();
+        let messages = |system: &str, signature: &str| {
+            let thinking = json!({"type": "thinking", "thinking": "t", "signature": signature});
+            json!({
+                "model": "aisix-m",
+                "messages": [{"role": "assistant", "content": [thinking]}],
+                "system": [{"type": "text", "text": system}],
+            })
+        };
+        let billing = "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli;";
+        let responses = |content: &str, id: &str| {
+            json!({
+                "model": "aisix-m",
+                "input": [{"type": "reasoning", "encrypted_content": content}],
+                "previous_response_id": id,
+            })
+        };
+        let tagged = responses_affinity::mark_encrypted_content("target", Some("pk"), "gAAA");
+        let sealed = job_ids::IdSigner::new(b"secret").sign_id("resp_1", &model(), &owner());
+        for text in [compact, spaced] {
+            for (system, signature) in [("Be brief.", "c2ln"), (billing, "c2ln"), ("aisix", "")] {
+                let text = text(messages(system, signature));
+                let found = walk(&text).unwrap().found;
+                let line = memmem::find(text.as_bytes(), BILLING_LINE).is_some();
+                assert_eq!(line, found.billing_line, "{text}");
+                let unsigned = holds_unsigned_thinking(text.as_bytes());
+                assert_eq!(unsigned, found.refused_by_claude, "{text}");
+            }
+            for (content, id) in [("gAAA", "resp_1"), (&*tagged, "resp_1"), ("gAAA", &*sealed)] {
+                let text = text(responses(content, id));
+                let found = walk(&text).unwrap().found.gateway_state;
+                assert_eq!(holds_gateway_state(text.as_bytes()), found, "{text}");
+                assert_eq!(found, (content, id) != ("gAAA", "resp_1"));
+            }
+        }
     }
 
     #[test]
