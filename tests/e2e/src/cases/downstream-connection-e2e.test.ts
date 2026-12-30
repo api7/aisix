@@ -123,14 +123,15 @@ function idleUntilClose(port: number, waitMs: number): Promise<number | null> {
   });
 }
 
-/** Read a streaming response body to completion as text. */
-async function readStream(res: Response): Promise<string> {
+/** Read a streaming response body to completion as text; `onFirst` runs on its first bytes. */
+async function readStream(res: Response, onFirst?: () => void): Promise<string> {
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
   let text = "";
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
+    if (!text) onFirst?.();
     text += decoder.decode(value, { stream: true });
   }
   return text;
@@ -244,10 +245,16 @@ describe("downstream idle timeout (AISIX-Cloud#1126)", () => {
   }, 30_000);
 });
 
+const GEMINI_EVENT = JSON.stringify({
+  candidates: [{ index: 0, content: { role: "model", parts: [{ text: "late reply" }] }, finishReason: "STOP" }],
+  usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 2, totalTokenCount: 3 },
+});
+
 describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
   let app: SpawnedApp | undefined;
   let chatUpstream: OpenAiUpstream | undefined;
   let responsesUpstream: OpenAiUpstream | undefined;
+  let geminiUpstream: OpenAiUpstream | undefined;
   let etcdReachable = false;
 
   beforeAll(async () => {
@@ -260,6 +267,10 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
     chatUpstream = await startOpenAiUpstream({
       firstEventDelayMs: FIRST_EVENT_DELAY_MS,
       streamEvents: [chatChunk("late reply"), chatFinish(), "[DONE]"],
+    });
+    geminiUpstream = await startOpenAiUpstream({
+      firstEventDelayMs: FIRST_EVENT_DELAY_MS,
+      streamEvents: [GEMINI_EVENT],
     });
     responsesUpstream = await startOpenAiUpstream({
       firstEventDelayMs: FIRST_EVENT_DELAY_MS,
@@ -290,6 +301,20 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
       model_name: "gpt-4o-mini",
       provider_key_id: chatPk,
     });
+    const geminiPk = (
+      await seed.createProviderKey({
+        display_name: "hb-gemini-pk",
+        api_key: "sk-mock",
+        api_base: `${geminiUpstream.baseUrl}/v1beta`,
+        apis: { gemini: {} },
+      })
+    ).id;
+    await seed.createModel({
+      display_name: "hb-gemini-model",
+      provider: "openai",
+      model_name: "gemini-x",
+      provider_key_id: geminiPk,
+    });
     await seed.createModel({
       display_name: "hb-responses-model",
       provider: "openai",
@@ -298,7 +323,7 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
     });
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: ["hb-chat-model", "hb-responses-model"],
+      allowed_models: ["hb-chat-model", "hb-responses-model", "hb-gemini-model"],
     });
     await waitConfigPropagation(async () => {
       const res = await fetch(`${app!.proxyUrl}/v1/models`, {
@@ -308,6 +333,7 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
       const body = (await res.json()) as { data?: Array<{ id: string }> };
       return (
         !!body.data?.some((m) => m.id === "hb-chat-model") &&
+        !!body.data?.some((m) => m.id === "hb-gemini-model") &&
         !!body.data?.some((m) => m.id === "hb-responses-model")
       );
     });
@@ -315,7 +341,7 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
 
   afterAll(async () => {
     await app?.exit();
-    await Promise.all([chatUpstream?.close(), responsesUpstream?.close()]);
+    await Promise.all([chatUpstream?.close(), responsesUpstream?.close(), geminiUpstream?.close()]);
   });
 
   test("chat completions heartbeat while the model is silent", async (ctx) => {
@@ -342,6 +368,30 @@ describe("downstream SSE heartbeat (AISIX-Cloud#1126)", () => {
     expect(sse).toContain("late reply");
     expect(sse).toContain("data: [DONE]");
   }, 30_000);
+
+  // Google's Python and Go SDKs fail the stream on an SSE comment, so the
+  // heartbeat there is a response with no candidates.
+  test.for(["hb-gemini-model", "hb-chat-model"])("Gemini streamGenerateContent (%s) heartbeats in data events only", { timeout: 30_000 }, async (model, ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const res = await fetch(`${app.proxyUrl}/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: { "x-goog-api-key": CALLER_PLAINTEXT, "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    });
+    expect(res.status).toBe(200);
+    let firstAt = 0;
+    const lines = (await readStream(res, () => (firstAt = Date.now()))).split(/\r?\n/).filter(Boolean);
+    // The heartbeat went out while the model was silent, not with its answer.
+    expect(Date.now() - firstAt).toBeGreaterThan(500);
+    expect(lines.filter((l) => !l.startsWith("data:"))).toEqual([]);
+    const events = lines.map((l) => JSON.parse(l.slice(5)) as { candidates: Array<{ content?: { parts?: Array<{ text?: string }> } }> });
+    expect(events[0]).toEqual({ candidates: [] });
+    const answer = events.flatMap((e) => e.candidates).flatMap((c) => c.content?.parts ?? []).map((p) => p.text ?? "").join("");
+    expect(answer).toBe("late reply");
+  });
 
   test("bridged /v1/messages heartbeats while the model is silent", async (ctx) => {
     if (!etcdReachable || !app) {

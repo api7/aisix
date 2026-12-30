@@ -47,6 +47,7 @@ pub(crate) fn choice_messages(
     let more = (1..)
         .zip(texts)
         .map(|(index, text)| aisix_gateway::chat::ChatChoice {
+            provider_fields: Default::default(),
             index,
             message: ChatMessage::assistant(text),
             finish_reason: FinishReason::Stop,

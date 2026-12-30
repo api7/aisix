@@ -510,9 +510,9 @@ fn convert_30_schema(schema: &mut Value, body: bool) {
         let Some(flag) = map.get(exclusive).and_then(Value::as_bool) else {
             continue;
         };
-        map.remove(exclusive);
+        map.shift_remove(exclusive);
         if flag {
-            if let Some(value) = map.remove(bound) {
+            if let Some(value) = map.shift_remove(bound) {
                 map.insert(exclusive.to_string(), value);
             }
         }
@@ -566,7 +566,7 @@ fn drop_required(schema: &mut Map<String, Value>, names: &HashSet<String>) {
     if let Some(Value::Array(required)) = schema.get_mut("required") {
         required.retain(|name| !name.as_str().is_some_and(|name| names.contains(name)));
         if required.is_empty() {
-            schema.remove("required");
+            schema.shift_remove("required");
         }
     }
     if let Some(Value::Array(branches)) = schema.get_mut("allOf") {
@@ -824,7 +824,7 @@ impl<'a> RefResolver<'a> {
         };
         if !assertions.is_empty() && UNEVALUATED_KEYWORDS.iter().any(|k| base.contains_key(*k)) {
             let mut all_of = vec![resolved];
-            if let Some(Value::Array(sibling)) = assertions.remove("allOf") {
+            if let Some(Value::Array(sibling)) = assertions.shift_remove("allOf") {
                 all_of.extend(sibling);
             }
             let mut wrapper = annotations;
@@ -834,7 +834,7 @@ impl<'a> RefResolver<'a> {
         }
         let mut unevaluated = Map::new();
         for key in UNEVALUATED_KEYWORDS {
-            if let Some(value) = assertions.remove(key) {
+            if let Some(value) = assertions.shift_remove(key) {
                 unevaluated.insert(key.to_string(), value);
             }
         }

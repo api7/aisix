@@ -51,7 +51,7 @@ pub(crate) fn unwrap_json_tool_call(resp: &mut ChatResponse) {
     }
     let json = json_parts.join("\n");
     if !real_calls_remain {
-        resp.message.extra.remove("tool_calls");
+        resp.message.extra.shift_remove("tool_calls");
         if resp.finish_reason == FinishReason::ToolCalls {
             resp.finish_reason = FinishReason::Stop;
         }

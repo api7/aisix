@@ -352,7 +352,7 @@ pub(super) fn function_response_part(
     let response = match response {
         Value::Object(mut wrapped) if failed => {
             let error = match wrapped.len() {
-                1 => wrapped.remove("content"),
+                1 => wrapped.shift_remove("content"),
                 _ => None,
             };
             json!({ "error": error.unwrap_or(Value::Object(wrapped)) })

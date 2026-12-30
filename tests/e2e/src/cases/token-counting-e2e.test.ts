@@ -37,6 +37,9 @@ const LOGSTORE = "token-counting";
 const REFUSED_TEXT = "fail-the-count";
 /** Makes the mock answer 429, on a count or on a real request. */
 const THROTTLED_TEXT = "throttle-this";
+/** Makes the mock take a second over its answer. */
+const SLOW_TEXT = "slow-to-count";
+const PIXEL = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 const BLOCKED_WORD = "countsentinel";
 
 const COUNTS = { openai: 101, mistral: 102, gemini: 103, anthropic: 104, deepseek: 105, bedrock: 106, vertexClaude: 107 };
@@ -116,12 +119,17 @@ describe("token counting on three ingresses", () => {
     mock = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
-      req.on("end", () => {
+      req.on("end", async () => {
         const path = decodeURIComponent((req.url ?? "/").split("?")[0]);
         const host = (req.headers.host ?? "").replace(/:\d+$/, "");
         const raw = Buffer.concat(chunks).toString("utf8");
         const body = raw ? JSON.parse(raw) : undefined;
         received.push({ host, path, headers: req.headers, body });
+        if (raw.includes(SLOW_TEXT) || path.includes("slow")) await new Promise((r) => setTimeout(r, 1000));
+        if (path.endsWith("pixel.png")) {
+          res.writeHead(200, { "content-type": "image/png" });
+          return res.end(PIXEL);
+        }
         const json = (status: number, value: unknown, headers: Record<string, string> = {}) => {
           res.writeHead(status, { "content-type": "application/json", ...headers });
           res.end(JSON.stringify(value));
@@ -183,6 +191,7 @@ describe("token counting on three ingresses", () => {
 
     sls = await startMockSls();
     app = await spawnApp({
+      extra: { outbound: { ssrf_protection: { allowed_hosts: [`localhost:${port}`] } } },
       extraEnv: { SLS_CRED_COUNT_AK_ID: "mock-ak-id", SLS_CRED_COUNT_AK_SECRET: "mock-ak-secret" },
     });
     const seed = new SeedClient(etcd, app.etcdPrefix);
@@ -231,6 +240,11 @@ describe("token counting on three ingresses", () => {
     await model("tc-studio-empty", "google", "gemini-3.5-flash", {
       ...vendor("generativelanguage.googleapis.com", "/v1beta/openai/chat/completions"), apis: { gemini: {} },
     });
+    await model("tc-gemini-only", "google", "gemini-3.5-flash", {
+      ...vendor("generativelanguage.googleapis.com", "/v1beta/openai"),
+      apis: { chat_completions: { enabled: false }, gemini: {} },
+      request: { default_body_fields: { labels: { team: "a" } }, drop_params: ["tools"] },
+    });
     await model("tc-gemini-custom", "google", "gemini-3.5-flash", {
       adapter: "openai", api_base: `${own}/custom/v1`, apis: { gemini: { base: `${own}/custom/v1beta` } },
     });
@@ -238,6 +252,7 @@ describe("token counting on three ingresses", () => {
     await model("tc-vertex-claude", "google-vertex", "claude-sonnet-4-5@20250929", vertex);
     await model("tc-vertex-llama", "google-vertex", "meta/llama-4-maverick-17b-128e-instruct-maas", vertex);
     await model("tc-claude", "anthropic", "claude-haiku-4-5", { adapter: "anthropic", api_base: own });
+    await model("tc-claude-deadline", "anthropic", "claude-haiku-4-5", { adapter: "anthropic", api_base: own }, { timeout: 1500 });
     await model("tc-claude-overrides", "anthropic", "claude-haiku-4-5", {
       adapter: "anthropic", api_base: own, request: GENERATION_OVERRIDES,
     });
@@ -463,10 +478,14 @@ describe("token counting on three ingresses", () => {
       expect(local.status, local.text).toBe(200);
       expect(local.json.totalTokens).toBeGreaterThan(20);
     }
-    const aliased = await post(
-      "/v1beta1/projects/p/locations/l/publishers/google/models/tc-studio:countTokens", flat,
-    );
-    expect(aliased.json.totalTokens, aliased.text).toBe(COUNTS.gemini);
+    for (const path of [
+      "/v1beta1/projects/p/locations/l/publishers/google/models/tc-studio:countTokens",
+      "/v1/models/tc-studio:countTokens",
+    ]) {
+      const aliased = await post(path, flat);
+      expect(aliased.json.totalTokens, aliased.text).toBe(COUNTS.gemini);
+      expect(aliased.sent[0].path).toBe("/v1beta/models/gemini-3.5-flash:countTokens");
+    }
   });
 
   test("OpenAI is sent a caller's own fields, and no generation field the gateway adds", async (ctx) => {
@@ -589,16 +608,58 @@ describe("token counting on three ingresses", () => {
     }
   });
 
-  test("Mistral is sent only the fields its count reads", async (ctx) => {
+  test("Mistral counts the request generation converts to, in the fields its count reads", async (ctx) => {
     if (!app) return ctx.skip();
     const { path, body } = REQUESTS.responses("tc-mistral");
     const r = await post(path, {
-      ...body, tool_choice: "auto", text: { format: { type: "text" } }, reasoning: { effort: "low" }, truncation: "auto",
+      ...body, tool_choice: "auto", reasoning: { effort: "low" }, truncation: "auto",
+      tools: [...body.tools as object[], { type: "custom", name: "patch", description: "Patch" }, { type: "web_search" }],
     });
     expect(r.status, r.text).toBe(200);
-    expect(r.sent[0].body).toEqual({
-      ...body, model: "mistral-small-latest", tool_choice: "auto", text: { format: { type: "text" } },
-    });
+    const sent = r.sent[0].body;
+    expect(Object.keys(sent).sort()).toEqual(["input", "model", "tool_choice", "tools"]);
+    expect(sent.input).toMatchObject([{ role: "system", content: "Be brief." }, { role: "user", content: TEXT }]);
+    expect(sent.tools.map((t: { type: string; name: string }) => [t.type, t.name])).toEqual([
+      ["function", "weather"], ["function", "patch"],
+    ]);
+  });
+
+  test("a key whose chat goes to the Gemini API is counted there with its overrides", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const ingress of INGRESSES) {
+      const r = await count(ingress, "tc-gemini-only");
+      expect(r.status, r.text).toBe(200);
+      const sent = r.sent[0].body.generateContentRequest;
+      expect(sent.labels, ingress).toEqual({ team: "a" });
+      expect(sent, ingress).not.toHaveProperty("tools");
+    }
+  });
+
+  test("an image URL is downloaded for a count on a platform that reads none", async (ctx) => {
+    if (!app) return ctx.skip();
+    const url = `http://localhost:${port}/pixel.png`;
+    const content = [{ type: "image", source: { type: "url", url } }, { type: "text", text: "What is this?" }];
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: PIXEL.toString("base64") } };
+    for (const [model, sentBody] of [
+      ["tc-vertex-claude", (b: any) => b],
+      ["tc-bedrock-claude", (b: any) => JSON.parse(Buffer.from(b.input.invokeModel.body, "base64").toString())],
+    ] as const) {
+      const r = await post("/v1/messages/count_tokens", { model, messages: [{ role: "user", content }] });
+      expect(r.status, r.text).toBe(200);
+      const body = sentBody(r.sent.at(-1)!.body);
+      expect(body.messages[0].content[0], model).toEqual(image);
+    }
+  });
+
+  test("a count's media download and upstream call share one deadline", async (ctx) => {
+    if (!app) return ctx.skip();
+    const ask = (image: string) => post("/v1/responses/input_tokens", { model: "tc-claude-deadline", input: [{
+      role: "user", content: [
+        { type: "input_text", text: SLOW_TEXT }, { type: "input_image", image_url: `http://localhost:${port}/${image}` },
+      ],
+    }] });
+    expect((await ask("pixel.png")).status).toBe(200);
+    expect((await ask("slow-pixel.png")).status).toBe(504);
   });
 
   test("a group counts on the member that would serve, and a platform's refusal moves on", async (ctx) => {

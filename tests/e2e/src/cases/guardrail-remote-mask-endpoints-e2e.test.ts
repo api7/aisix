@@ -237,6 +237,7 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
       const upstreamModel = e === "transcription-prompt" ? "quiet-transcriber" : "m";
       await model(`${e}-enforce`, upstreamModel);
       await model(`${e}-monitor`, upstreamModel);
+      await model(`${e}-rules`, upstreamModel);
     }
     for (const kind of MASK_KINDS) {
       await model(`embeddings-${kind}`);
@@ -264,6 +265,12 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     await guard(
       "rme-out-pii", "output", { kind: "pii", detectors: [{ type: "email", action: "mask" }] }, ["transcript-pii"],
     );
+    await model("transcript-rules");
+    const rules = { kind: "keyword", patterns: [
+      { kind: "regex", value: "^\\d anchored$" }, { kind: "regex", value: "^naïve.*today$" }, { kind: "regex", value: "apart\\s+(clean|\\d)" },
+    ] };
+    await guard("rme-rules-in", "input", rules, Object.keys(INPUTS).map((e) => `${e}-rules`));
+    await guard("rme-rules-out", "output", rules, ["transcript-rules"]);
     await model("transcript-monitor");
     await model("chat-counted");
     await guard("rme-counted", "input", services.row("aliyun_ai_guardrail"), ["chat-counted"]);
@@ -350,6 +357,21 @@ describe("a guardrail service's mask on the endpoints that are no conversation",
     expect(watched.sent[0]).toContain(EMAIL);
     const preview = await event(watched.requestId);
     expect(hits(preview, "guardrail_monitor_hits")).toEqual([{ hook: "input", action: "would_mask", counts }]);
+  });
+
+  test.for(Object.keys(INPUTS))("%s: a built-in rule reads each text on its own", async (name, ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { path, body } = INPUTS[name]!;
+    const whole = await post(path, body(`${name}-rules`, "anchored"));
+    expect(whole.status, whole.text).toBe(422);
+    const across = await post(path, body(`${name}-rules`, "apart"));
+    expect(across.status, across.text).toBe(200);
+  });
+
+  test("a built-in rule reads a transcript's text and each segment on its own", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await post("/v1/audio/transcriptions", form({ model: "transcript-rules" }, "file"));
+    expect(res.status, res.text).toBe(422);
   });
 
   test.for(Object.keys(INPUTS))("%s: a failed request is exported as masked, named or not", async (name, ctx) => {

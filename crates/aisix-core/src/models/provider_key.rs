@@ -622,7 +622,8 @@ pub struct RequestOverrides {
     /// "When the caller did not set them" includes the gateway itself:
     /// an entry naming the slot this ProviderKey's credential occupies
     /// is not applied. Use `forward_client_headers` to put the caller's
-    /// own credential there instead.
+    /// own credential there instead. `content-type` and `content-length` are
+    /// not applied: the gateway sets them from the body it sends.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub default_headers: HashMap<String, String>,
 

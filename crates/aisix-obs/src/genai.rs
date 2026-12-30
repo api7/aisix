@@ -1202,7 +1202,7 @@ mod tests {
         let c = structured_content(PromptWire::OpenAiResponses, &body.to_string(), "", None, "");
         assert_eq!(
             c.tool_definitions.as_deref(),
-            Some(r#"[{"description":"new","name":"w","type":"function"}]"#)
+            Some(r#"[{"type":"function","name":"w","description":"new"}]"#)
         );
     }
 
@@ -1256,12 +1256,12 @@ mod tests {
         assert_eq!(input[2]["role"], "tool");
         assert_eq!(
             c.system_instructions.as_deref(),
-            Some(r#"[{"content":"be kind","type":"text"}]"#)
+            Some(r#"[{"type":"text","content":"be kind"}]"#)
         );
         // A tool with no name cannot be a valid definition; it is left out.
         assert_eq!(
             c.tool_definitions.as_deref(),
-            Some(r#"[{"name":"w","type":"function"}]"#)
+            Some(r#"[{"type":"function","name":"w"}]"#)
         );
     }
 
@@ -1332,7 +1332,7 @@ mod tests {
         assert_eq!(input[1]["parts"][0]["response"], "a.txt");
         assert_eq!(
             c.tool_definitions.as_deref(),
-            Some(r#"[{"description":"Run a command","name":"exec","type":"custom"}]"#)
+            Some(r#"[{"type":"custom","name":"exec","description":"Run a command"}]"#)
         );
     }
 
@@ -1621,11 +1621,11 @@ mod tests {
         assert_eq!(input[2]["parts"][0]["type"], "tool_call_response");
         assert_eq!(
             c.system_instructions.as_deref(),
-            Some(r#"[{"content":"be brief","type":"text"}]"#)
+            Some(r#"[{"type":"text","content":"be brief"}]"#)
         );
         assert_eq!(
             c.tool_definitions.as_deref(),
-            Some(r#"[{"name":"get_weather","parameters":{},"type":"function"}]"#)
+            Some(r#"[{"type":"function","name":"get_weather","parameters":{}}]"#)
         );
         let output: Value = serde_json::from_str(c.output_messages.as_deref().unwrap()).unwrap();
         assert_eq!(output[0]["finish_reason"], "stop");

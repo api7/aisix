@@ -30,6 +30,7 @@
 use std::borrow::Cow;
 
 use aisix_core::models::{MidConversationSystem, Model};
+use aisix_gateway::chat::{ChatChoice, ProviderFields};
 use aisix_gateway::instructions;
 use aisix_gateway::tool_calls::{TOOL_RESULT_MEDIA_BOUNDARY, TOOL_RESULT_MEDIA_PLACEHOLDER};
 use aisix_gateway::{
@@ -356,7 +357,7 @@ pub fn drop_replayed_reasoning(messages: &mut Vec<OpenAiMessage<'_>>) {
         if message.role != "assistant" || !message.extra.contains_key("reasoning_content") {
             return true;
         }
-        message.extra.to_mut().remove("reasoning_content");
+        message.extra.to_mut().shift_remove("reasoning_content");
         let has_content = match &message.content {
             None => false,
             Some(OpenAiContent::Text(text)) => !text.is_empty(),
@@ -530,6 +531,18 @@ pub struct OpenAiResponse {
     /// cannot fail the whole response decode.
     #[serde(default)]
     pub service_tier: Option<serde_json::Value>,
+    /// Every other top-level field, relayed to the caller as sent.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// An answer's other top-level fields as the caller gets them: the renderer
+/// writes `object` and `created` of its own.
+fn relayed_fields(
+    mut extra: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    extra.retain(|key, _| !matches!(key.as_str(), "object" | "created"));
+    extra
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -561,7 +574,10 @@ pub struct OpenAiChoice {
     #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
+    /// Every other choice field, relayed to the caller as sent.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A message `content`: OpenAI's string, or the array of content parts
@@ -716,7 +732,8 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
         provider_key,
     );
     let mut choices = raw.choices.into_iter().enumerate().map(|(position, c)| {
-        let (index, mut message, finish, logprobs) = choice_into_parts(position, c, provider_key);
+        let mut choice = choice_into_chat_choice(position, c, provider_key);
+        let message = &mut choice.message;
         message.reasoning_blocks = message
             .content_blocks
             .iter()
@@ -734,44 +751,38 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
                 )
             })
             .collect();
-        (index, message, finish, logprobs)
+        choice
     });
-    let (message, finish, logprobs) = match choices.next() {
-        Some((_, message, finish, logprobs)) => (message, finish, logprobs),
-        None => (ChatMessage::assistant(""), FinishReason::Stop, None),
-    };
-    let more_choices = choices
-        .map(
-            |(index, message, finish_reason, logprobs)| aisix_gateway::chat::ChatChoice {
-                index,
-                message,
-                finish_reason,
-                logprobs,
-            },
-        )
-        .collect();
+    let first = choices.next().unwrap_or_else(|| ChatChoice {
+        index: 0,
+        message: ChatMessage::assistant(""),
+        finish_reason: FinishReason::Stop,
+        logprobs: None,
+        provider_fields: Default::default(),
+    });
+    let more_choices = choices.collect();
 
     let service_tier = served_tier(raw.service_tier.as_ref(), raw.usage.as_ref());
     let usage = raw.usage.map(into_usage).unwrap_or_default();
 
     ChatResponse {
-        provider_fields: Default::default(),
+        provider_fields: ProviderFields {
+            response: relayed_fields(raw.extra),
+            choice: first.provider_fields,
+            no_choice: false,
+        },
         id: raw.id,
         model: raw.model,
-        message,
-        finish_reason: finish,
-        logprobs,
+        message: first.message,
+        finish_reason: first.finish_reason,
+        logprobs: first.logprobs,
         more_choices,
         usage,
         service_tier,
     }
 }
 
-fn choice_into_parts(
-    position: usize,
-    c: OpenAiChoice,
-    provider_key: &str,
-) -> (u32, ChatMessage, FinishReason, Option<serde_json::Value>) {
+fn choice_into_chat_choice(position: usize, c: OpenAiChoice, provider_key: &str) -> ChatChoice {
     let mut extra = c.message.extra;
     let has_tool_calls = c.message.tool_calls.as_ref().is_some_and(|t| !t.is_empty());
     if let Some(mut tool_calls) = c.message.tool_calls {
@@ -818,12 +829,13 @@ fn choice_into_parts(
         tool_call_id: None,
         extra,
     };
-    (
-        c.index.unwrap_or(position as u32),
+    ChatChoice {
+        index: c.index.unwrap_or(position as u32),
         message,
-        turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
-        c.logprobs.filter(|l| !l.is_null()),
-    )
+        finish_reason: turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
+        logprobs: c.logprobs,
+        provider_fields: c.extra,
+    }
 }
 
 /// Write a tool call's `arguments` as the JSON text every reader expects:
@@ -968,8 +980,15 @@ fn turn_finish_reason(raw: Option<&str>, called_tools: bool) -> FinishReason {
     }
 }
 
+/// The finish reason an upstream stated. Some OpenAI-compatible servers send
+/// an empty string (StepFun), or the text `null`, on every chunk before the
+/// last, which states none.
+fn stated_finish_reason(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|r| !matches!(*r, "" | "null"))
+}
+
 fn finish_reason(raw: Option<&str>) -> FinishReason {
-    match raw {
+    match stated_finish_reason(raw) {
         Some("stop") | None => FinishReason::Stop,
         Some("length") => FinishReason::Length,
         Some("content_filter") => FinishReason::ContentFilter,
@@ -994,6 +1013,8 @@ pub struct OpenAiStreamChunk {
     pub usage: Option<OpenAiUsage>,
     /// See [`OpenAiResponse::service_tier`].
     pub service_tier: Option<serde_json::Value>,
+    /// See [`OpenAiResponse::extra`].
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1009,6 +1030,8 @@ struct RawStreamChunk {
     service_tier: Option<serde_json::Value>,
     #[serde(default)]
     error: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl TryFrom<RawStreamChunk> for OpenAiStreamChunk {
@@ -1032,6 +1055,7 @@ impl TryFrom<RawStreamChunk> for OpenAiStreamChunk {
             choices: raw.choices,
             usage: raw.usage,
             service_tier: raw.service_tier,
+            extra: raw.extra,
         })
     }
 }
@@ -1045,7 +1069,10 @@ pub struct OpenAiStreamChoice {
     #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
+    /// See [`OpenAiChoice::extra`].
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1225,7 +1252,7 @@ fn signed_reasoning_parts(
 }
 
 /// One gateway chunk per choice the frame carries, each keyed by its
-/// choice index; the frame's usage rides the last of them. A choice whose
+/// choice index; the frame's usage and top-level fields ride the last of them. A choice whose
 /// part-array content interleaves text and reasoning is one chunk per
 /// run, in order (see [`delta_runs`]). A frame with no choice is one chunk
 /// with an empty delta. Empty for a frame with no `choices` key and no
@@ -1304,11 +1331,10 @@ pub fn stream_chunk_into_chat_chunks(
             });
             last.delta.audio = c.delta.audio.filter(|a| !a.is_null());
             last.delta.extra = c.delta.extra;
-            last.finish_reason = c
-                .finish_reason
-                .as_deref()
+            last.finish_reason = stated_finish_reason(c.finish_reason.as_deref())
                 .map(|r| turn_finish_reason(Some(r), indexer.saw_tool_call()));
-            last.logprobs = c.logprobs.filter(|l| !l.is_null());
+            last.logprobs = c.logprobs;
+            last.provider_fields.choice = c.extra;
             chunks
         })
         .collect();
@@ -1316,7 +1342,10 @@ pub fn stream_chunk_into_chat_chunks(
     // relayed as one chunk.
     if chunks.is_empty() {
         chunks.push(ChatChunk {
-            provider_fields: Default::default(),
+            provider_fields: ProviderFields {
+                no_choice: true,
+                ..Default::default()
+            },
             id: raw.id,
             model: raw.model,
             choice_index: 0,
@@ -1330,6 +1359,7 @@ pub fn stream_chunk_into_chat_chunks(
     }
     if let Some(last) = chunks.last_mut() {
         last.usage = raw.usage.map(into_usage);
+        last.provider_fields.response = relayed_fields(raw.extra);
     }
     chunks
 }
@@ -1367,6 +1397,8 @@ pub struct OpenAiEmbedRequest<'a> {
     pub dimensions: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_types: Option<&'a serde_json::Value>,
     /// The caller's other fields (`user`, …).
     #[serde(flatten)]
     pub extra: &'a serde_json::Map<String, serde_json::Value>,
@@ -1448,6 +1480,7 @@ pub fn embed_request_body<'a>(
         encoding_format: req.encoding_format.as_deref(),
         dimensions: req.dimensions,
         input_type: None,
+        embedding_types: None,
         extra: &req.extra,
     }
 }

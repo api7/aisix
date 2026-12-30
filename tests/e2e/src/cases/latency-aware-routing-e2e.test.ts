@@ -75,6 +75,7 @@ describe("latency-aware (least_latency) routing e2e", () => {
       display_name: `${displayName}-pk`,
       api_key: "sk-mock",
       api_base: `${upstream.baseUrl}/v1`,
+      ...(extra.provider === "anthropic" ? { provider: "anthropic", adapter: "anthropic" } : {}),
     });
     await seed.createModel({
       display_name: displayName,
@@ -307,6 +308,50 @@ describe("latency-aware (least_latency) routing e2e", () => {
     for (let i = 0; i < 3; i++) expect((await stream()).text).toContain("[DONE]");
     expect(broken.receivedRequests.length).toBe(1);
     expect(working.receivedRequests.length).toBe(3);
+  });
+
+  // An upstream can answer 200 as soon as it accepts the request and only then
+  // start on the first token.
+  const chatEvent = JSON.stringify({
+    id: "c",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "gpt-4o-mini",
+    choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
+  });
+  const responseEvent = JSON.stringify({
+    type: "response.completed",
+    response: { id: "resp_1", object: "response", status: "completed", model: "m", output: [] },
+  });
+  const messageEvents = [
+    { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "m", content: [], usage: { input_tokens: 1, output_tokens: 1 } } },
+    { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+    { type: "message_stop" },
+  ].map((e) => JSON.stringify(e));
+  const anthropic = { provider: "anthropic", model_name: "claude" };
+  test.concurrent.for([
+    ["chat", "/v1/chat/completions", { messages }, [chatEvent, "[DONE]"], {}],
+    ["messages", "/v1/messages", { messages, max_tokens: 16 }, messageEvents, anthropic],
+    ["converted-messages", "/v1/messages", { messages, max_tokens: 16 }, [chatEvent, "[DONE]"], {}],
+    ["responses", "/v1/responses", { input: "hi" }, [responseEvent], {}],
+    ["converted-responses", "/v1/responses", { input: "hi" }, messageEvents, anthropic],
+  ] as const)("a %s stream is ranked by its first token, not its headers", async ([label, path, body, streamEvents, model], ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const name = `lat-ttft-${label}`;
+    const [slow, fast] = await createGroup(
+      name,
+      [
+        { streamEvents: [...streamEvents], firstEventDelayMs: 1_500 },
+        { streamEvents: [...streamEvents], responseDelayMs: 100 },
+      ],
+      model,
+    );
+    for (let i = 0; i < 5; i++) {
+      const res = await post(path, { model: name, stream: true, ...body });
+      expect(res.text).not.toContain("error\":{");
+    }
+    expect(slow.receivedRequests.length).toBe(1);
+    expect(fast.receivedRequests.length).toBe(4);
   });
 
   test.concurrent("a failed target gets one request once its retry is due", async () => {

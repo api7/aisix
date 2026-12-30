@@ -797,82 +797,83 @@ async fn prepare(
         );
     }
 
-    let (mut upstream_request, auth_name) = match pk_entry.value.adapter {
-        Some(Adapter::Openai) => {
-            let base = crate::dispatch::resolve_base_url(&pk_entry.value)?;
-            let url = crate::dispatch::build_openai_url(&base, "/realtime");
-            let url = format!(
-                "{}?model={}",
-                to_ws_scheme(&url)?,
-                urlencode(&upstream_model)
-            );
-            let mut req = url.as_str().into_client_request().map_err(|e| {
-                realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
-            })?;
-            req.headers_mut().insert(
-                "authorization",
-                format!("Bearer {secret}").parse().map_err(|_| {
-                    ProxyError::InvalidRequest("provider secret is not header-safe".into())
-                })?,
-            );
-            // Only when the CALLER opted into the legacy beta shape.
-            // OpenAI's GA `/v1/realtime` rejects the header outright
-            // (`beta_api_shape_disabled`) and closes the session, so
-            // sending it unconditionally broke every GA connection.
-            // LiteLLM parity (OpenAIRealtime._get_additional_headers):
-            // forward it iff the client asked for it.
-            if beta_realtime {
-                req.headers_mut()
-                    .insert("openai-beta", "realtime=v1".parse().unwrap());
+    let (mut upstream_request, auth_name) =
+        match crate::dispatch::openai_relay_adapter(&pk_entry.value) {
+            Some(Adapter::Openai) => {
+                let base = crate::dispatch::resolve_base_url(&pk_entry.value)?;
+                let url = crate::dispatch::build_openai_url(&base, "/realtime");
+                let url = format!(
+                    "{}?model={}",
+                    to_ws_scheme(&url)?,
+                    urlencode(&upstream_model)
+                );
+                let mut req = url.as_str().into_client_request().map_err(|e| {
+                    realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
+                })?;
+                req.headers_mut().insert(
+                    "authorization",
+                    format!("Bearer {secret}").parse().map_err(|_| {
+                        ProxyError::InvalidRequest("provider secret is not header-safe".into())
+                    })?,
+                );
+                // Only when the CALLER opted into the legacy beta shape.
+                // OpenAI's GA `/v1/realtime` rejects the header outright
+                // (`beta_api_shape_disabled`) and closes the session, so
+                // sending it unconditionally broke every GA connection.
+                // LiteLLM parity (OpenAIRealtime._get_additional_headers):
+                // forward it iff the client asked for it.
+                if beta_realtime {
+                    req.headers_mut()
+                        .insert("openai-beta", "realtime=v1".parse().unwrap());
+                }
+                (req, axum::http::header::AUTHORIZATION)
             }
-            (req, axum::http::header::AUTHORIZATION)
-        }
-        Some(Adapter::AzureOpenai) => {
-            let base = aisix_provider_azure_openai::AzureUpstreamRef::api_base_url(
-                pk_entry.value.api_base.as_deref(),
-            )
-            .map_err(ProxyError::Bridge)?;
-            // The v1 route names the deployment as `model` and takes no
-            // api-version; the dated route names it as `deployment`.
-            let url = match aisix_provider_azure_openai::dated_api_version(
-                pk_entry.value.api_version.as_deref(),
-                AZURE_REALTIME_API_VERSION,
-            ) {
-                Some(version) => format!(
-                    "{}/openai/realtime?api-version={version}&deployment={}",
-                    to_ws_scheme(&base)?,
-                    urlencode(&upstream_model)
-                ),
-                None => format!(
-                    "{}/openai/v1/realtime?model={}",
-                    to_ws_scheme(&base)?,
-                    urlencode(&upstream_model)
-                ),
-            };
-            let mut req = url.as_str().into_client_request().map_err(|e| {
-                realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
-            })?;
-            // A resource key goes out as `api-key`; an Entra ID
-            // client-credentials secret is exchanged for a bearer token.
-            let deadline =
-                crate::routing::effective_timeouts(model, None, state.default_timeouts).request;
-            let credential = aisix_provider_azure_openai::resolve_credential(&secret, deadline)
-                .await
+            Some(Adapter::AzureOpenai) => {
+                let base = aisix_provider_azure_openai::AzureUpstreamRef::api_base_url(
+                    pk_entry.value.api_base.as_deref(),
+                )
                 .map_err(ProxyError::Bridge)?;
-            let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
-                .map_err(ProxyError::Bridge)?;
-            req.headers_mut().insert(name.clone(), value);
-            (req, name)
-        }
-        _ => {
-            return Err(ProxyError::InvalidRequest(format!(
-                "model {requested_model:?} uses provider {:?} which does not speak the OpenAI \
+                // The v1 route names the deployment as `model` and takes no
+                // api-version; the dated route names it as `deployment`.
+                let url = match aisix_provider_azure_openai::dated_api_version(
+                    pk_entry.value.api_version.as_deref(),
+                    AZURE_REALTIME_API_VERSION,
+                ) {
+                    Some(version) => format!(
+                        "{}/openai/realtime?api-version={version}&deployment={}",
+                        to_ws_scheme(&base)?,
+                        urlencode(&upstream_model)
+                    ),
+                    None => format!(
+                        "{}/openai/v1/realtime?model={}",
+                        to_ws_scheme(&base)?,
+                        urlencode(&upstream_model)
+                    ),
+                };
+                let mut req = url.as_str().into_client_request().map_err(|e| {
+                    realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
+                })?;
+                // A resource key goes out as `api-key`; an Entra ID
+                // client-credentials secret is exchanged for a bearer token.
+                let deadline =
+                    crate::routing::effective_timeouts(model, None, state.default_timeouts).request;
+                let credential = aisix_provider_azure_openai::resolve_credential(&secret, deadline)
+                    .await
+                    .map_err(ProxyError::Bridge)?;
+                let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
+                    .map_err(ProxyError::Bridge)?;
+                req.headers_mut().insert(name.clone(), value);
+                (req, name)
+            }
+            _ => {
+                return Err(ProxyError::InvalidRequest(format!(
+                    "model {requested_model:?} uses provider {:?} which does not speak the OpenAI \
                  Realtime protocol; /v1/realtime supports OpenAI-compatible and Azure OpenAI \
                  providers",
-                pk_entry.value.provider
-            )));
-        }
-    };
+                    pk_entry.value.provider
+                )));
+            }
+        };
     // AFTER the per-adapter build, which is what lets a credential slot
     // the operator named displace the ProviderKey's own — the ordering
     // `apply` documents and every other face follows. It leaves any other
@@ -894,8 +895,7 @@ async fn prepare(
         (!caller_credential).then_some(pk_entry.as_ref()),
         Some(&pk_entry.id),
     )
-    .await?
-    .into_combined();
+    .await?;
 
     let provider_label = model.provider.clone().unwrap_or_default();
     Ok(Prepared {

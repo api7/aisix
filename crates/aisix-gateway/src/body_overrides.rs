@@ -43,7 +43,7 @@ pub fn apply_param_renames_tracking<'a>(
     let mut moves: Vec<_> = renames
         .iter()
         .filter(|(from, to)| from != to)
-        .filter_map(|(from, to)| Some((from, to, obj.remove(from)?)))
+        .filter_map(|(from, to)| Some((from, to, obj.shift_remove(from)?)))
         .collect();
     moves.sort_unstable_by(|a, b| b.0.cmp(a.0));
     let mut now_at = field.filter(|key| obj.contains_key(*key));
@@ -157,7 +157,7 @@ pub fn apply_drop_params(body: &mut Value, paths: &[String]) {
             last = key;
         }
         if let Some(obj) = node.and_then(Value::as_object_mut) {
-            obj.remove(last);
+            obj.shift_remove(last);
         }
     }
 }

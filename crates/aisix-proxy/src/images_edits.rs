@@ -524,17 +524,14 @@ async fn dispatch(
             async move {
                 let model = &target.model;
 
-                // Per #168's reasoning on generations: only OpenAI's API and Azure
-                // OpenAI serve the `/v1/images/edits` route + form shape. Routing
-                // another provider here would dispatch to an upstream that 404s —
-                // reject explicitly at the gateway boundary instead. Cross-provider
-                // editing wires (Gemini / Vertex / BFL) are the AISIX-Cloud#1360
-                // Phase 2 follow-up.
+                // The same restriction as `/v1/images/generations`.
+                // Cross-provider editing wires (Gemini / Vertex / BFL) are the
+                // AISIX-Cloud#1360 Phase 2 follow-up.
                 let azure = crate::dispatch::references_azure_key(snapshot, model);
-                if model.provider.as_deref() != Some("openai") && !azure {
+                if !crate::dispatch::speaks_openai_images(snapshot, model) {
                     return Err(ProxyError::InvalidRequest(format!(
                         "{} is not an OpenAI provider; \
-                         /v1/images/edits requires OpenAI or Azure OpenAI",
+                         /v1/images/edits requires OpenAI, Azure OpenAI or a provider key with the OpenAI adapter",
                         crate::routing::refused_model_label(model_name, model)
                     )));
                 }
@@ -1293,7 +1290,8 @@ mod tests {
         assert_eq!(
             v["error"]["message"],
             "request payload is invalid: model `mixed-group` (target `claude-img`) \
-             is not an OpenAI provider; /v1/images/edits requires OpenAI or Azure OpenAI"
+             is not an OpenAI provider; /v1/images/edits requires OpenAI, Azure OpenAI or a \
+             provider key with the OpenAI adapter"
         );
     }
 

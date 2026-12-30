@@ -486,6 +486,20 @@ fn blobs(count: usize, bytes: usize) -> impl Iterator<Item = String> {
     (0..count).map(move |i| base64_blob(bytes, i))
 }
 
+fn completions_body((count, bytes): (usize, usize)) -> String {
+    fill(
+        serde_json::json!({"model": "vision", "prompt": vec![SLOT; count]}),
+        blobs(count, bytes),
+    )
+}
+
+fn image_generation_body((count, bytes): (usize, usize)) -> String {
+    fill(
+        serde_json::json!({"model": "vision", "prompt": "x", "reference_images": vec![SLOT; count]}),
+        blobs(count, bytes),
+    )
+}
+
 /// Builds a request body of `(blocks, bytes per block)`.
 type BodyFn = fn((usize, usize)) -> String;
 
@@ -904,7 +918,10 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
     // fail-over and Model Group routing, plus the wire body reqwest holds
     // until the response head — 2x the body for a single upstream call.
     let families = [
-        Family::new("chat -> openai", "/v1/chat/completions", chat_body),
+        Family {
+            peak: Some(2.0 + MARGIN),
+            ..Family::new("chat -> openai", "/v1/chat/completions", chat_body)
+        },
         Family::new(
             "chat -> anthropic",
             "/v1/chat/completions",
@@ -1032,6 +1049,43 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             peak: Some(2.0 + MARGIN),
             capture_content: false,
             ..Family::new("rerank (no content capture)", "/v1/rerank", rerank_body)
+        },
+        Family {
+            peak: Some(2.0 + MARGIN),
+            capture_content: false,
+            ..Family::new(
+                "embeddings (no content capture)",
+                "/v1/embeddings",
+                embeddings_body,
+            )
+        },
+        // The converted request is a second copy until the wire bytes exist.
+        Family {
+            peak: Some(3.0 + MARGIN),
+            capture_content: false,
+            ..Family::new(
+                "messages -> openai (no content capture)",
+                "/v1/messages",
+                messages_to_openai_body,
+            )
+        },
+        Family {
+            peak: Some(2.0 + MARGIN),
+            capture_content: false,
+            ..Family::new(
+                "completions (no content capture)",
+                "/v1/completions",
+                completions_body,
+            )
+        },
+        Family {
+            peak: Some(2.0 + MARGIN),
+            capture_content: false,
+            ..Family::new(
+                "image generation (no content capture)",
+                "/v1/images/generations",
+                image_generation_body,
+            )
         },
         // One large string is written whole, so the next write doubles the
         // buffer: both this test's request string and the wire buffer reach
