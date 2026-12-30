@@ -16,6 +16,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
+use tracing::Instrument;
 
 use crate::health::LivezState;
 
@@ -38,6 +39,8 @@ pub(crate) struct StreamTail(Arc<Inner>);
 struct Inner {
     state: AtomicU8,
     livez: Arc<LivezState>,
+    /// The request's, for what the detached work logs.
+    span: tracing::Span,
     holds: Mutex<Option<Box<dyn Send>>>,
 }
 
@@ -50,6 +53,7 @@ impl StreamTail {
         Self(Arc::new(Inner {
             state: AtomicU8::new(SENDING),
             livez: Arc::clone(livez),
+            span: tracing::Span::current(),
             holds: Mutex::new(Some(Box::new(holds))),
         }))
     }
@@ -102,13 +106,22 @@ impl StreamTail {
         // The request stays counted: a drain waits for its usage record.
         let drain = crate::DrainGuard::new(Arc::clone(&self.0.livez));
         let work = async move {
-            let _ =
+            let drained =
                 tokio::time::timeout(TAIL_BOUND, async { while rest.next().await.is_some() {} })
                     .await;
+            if drained.is_err() {
+                tracing::warn!(
+                    guardrail_hook = "output",
+                    bound_secs = TAIL_BOUND.as_secs(),
+                    "the output check of a finished stream took too long; \
+                     its observations are incomplete",
+                );
+            }
             // The generator's completion, when the bound cut it, runs here.
             drop(rest);
             drop(drain);
-        };
+        }
+        .instrument(self.0.span.clone());
         let work: Pin<Box<dyn Future<Output = ()> + Send>> = match crate::attribution::handle() {
             Some(cell) => Box::pin(crate::attribution::scope(cell, work)),
             None => Box::pin(work),

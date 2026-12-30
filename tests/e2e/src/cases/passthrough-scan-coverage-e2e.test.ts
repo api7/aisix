@@ -541,10 +541,9 @@ describe("passthrough guardrail scan coverage", () => {
   test("output: a completions answer whose chat fields are empty is read and delivered", async (ctx) => {
     if (!ready(ctx)) return;
     const res = await call("completions-empty-delta", "/v1/completions", { model: "m", stream: true, prompt: "go" });
-    const body = await res.text();
-    expect(body).not.toContain("event: error");
-    expect(body).toContain("answer");
-    expect(body).toContain("[DONE]");
+    const data = (await res.text()).split("\n\n").filter(Boolean).map((f) => f.replace(/^data: /, ""));
+    expect(data.pop()).toBe("[DONE]");
+    expect(data.map((d) => (JSON.parse(d) as { choices: { text: string }[] }).choices[0].text).join("")).toBe("clean answer");
   });
 
   test("output: a buffered Responses refusal is source-scanned", async (ctx) => {

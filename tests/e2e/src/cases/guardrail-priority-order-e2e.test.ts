@@ -288,6 +288,7 @@ describe("guardrails apply in priority order", () => {
     return {
       status: res.status,
       answer,
+      bodies: upstream!.sent.slice(from[0]),
       sent: [...upstream!.sent.slice(from[0]), ...mcp!.received.slice(mcpFrom)].join("\n"),
       moderated: upstream!.moderated.slice(from[1]).map((raw) => (JSON.parse(raw) as { input: string }).input),
       guarded: services!.calls.slice(from[2]).map((c) => c.texts.join("\n")),
@@ -379,7 +380,13 @@ describe("guardrails apply in priority order", () => {
     const r = await call("mask-first", { path: "/v1/chat/completions", body: (t) => ({ model: "panel", messages: user(t) }) }, TEXT);
     expect(r.status, r.answer).toBe(200);
     expect(r.moderated[0]).toContain(MASKED);
-    expect(r.sent).toContain(MASKED);
+    // Two members, then the judge, whose first mention of it is the request.
+    expect(r.bodies).toHaveLength(3);
+    for (const body of r.bodies) {
+      expect(body).toContain(MASKED);
+      const answers = body.includes(TEXT) ? body.indexOf(TEXT) : body.length;
+      expect(body.indexOf(MASKED)).toBeLessThan(answers);
+    }
     expect(r.answer).not.toContain(EMAIL);
   });
 

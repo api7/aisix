@@ -700,6 +700,8 @@ pub(crate) fn redact(
     let mut walk = |turn: &mut Value, dir, role, at| {
         let model_turn = turn["role"] == "model";
         let role = if model_turn { Role::Assistant } else { role };
+        // What a turn's tools answered comes before what its user then says.
+        let (results_at, at) = (2 * at, 2 * at + 1);
         chain.enter_message(MessageRef { role, at });
         let Some(parts) = turn["parts"].as_array_mut() else {
             return;
@@ -754,10 +756,10 @@ pub(crate) fn redact(
                 ("functionResponse", "response"),
                 ("function_response", "response"),
             ] {
-                let role = if child == "response" {
-                    Role::Tool
+                let (role, at) = if child == "response" {
+                    (Role::Tool, results_at)
                 } else {
-                    role
+                    (role, at)
                 };
                 chain.enter_message(MessageRef { role, at });
                 crate::redact::offer_tool_name(

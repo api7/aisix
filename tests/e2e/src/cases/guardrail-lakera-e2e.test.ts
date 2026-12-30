@@ -287,18 +287,23 @@ describe("lakera guardrail e2e: injection blocks, PII-only masks, 5xx fail-open"
             { functionCall: { name: "look", args: { q: "rome" } } },
             { executableCode: { language: "PYTHON", code: "print(1)" } },
           ] },
-          { role: "user", parts: [{ functionResponse: { name: "look", response: { r: "found" } } }] },
-          { role: "user", parts: [{ text: "and now?" }] },
+          { role: "user", parts: [
+            { functionResponse: { name: "look", response: { r: "found" } } },
+            { text: "and now?" },
+          ] },
         ],
       },
     };
     for (const [path, body] of Object.entries(bodies)) {
       const before = lakera.requests.length;
-      await fetch(`${app.proxyUrl}${path}`, {
+      const res = await fetch(`${app.proxyUrl}${path}`, {
         method: "POST",
         headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
         body: JSON.stringify(body),
-      }).then((r) => r.text());
+      });
+      const answer = await res.text();
+      expect(res.status, `${path}: ${answer}`).toBe(200);
+      expect(answer, path).toContain("a safe and clean reply");
       const said = lakera.requests[before]!.messages.map((m) => `${m.role}: ${m.content}`);
       const at = (line: string) => said.indexOf(line);
       const order = [

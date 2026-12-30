@@ -445,9 +445,18 @@ export async function checkOutput(ctx) {
       body: JSON.stringify(body(HALF.name)),
       signal: controller.signal,
     });
-    const first = await res.body!.getReader().read();
-    expect(new TextDecoder().decode(first.value)).toContain(textOf(HALF.name));
-    controller.abort();
+    try {
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let received = "";
+      while (!received.includes(textOf(HALF.name))) {
+        const { done, value } = await reader.read();
+        expect(done, received).toBe(false);
+        received += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      controller.abort();
+    }
 
     const rows = () =>
       slsLogsFor(sls!, LOGSTORE).filter((row) => row.get("api_key_id") === keyIds[HALF.name]);
