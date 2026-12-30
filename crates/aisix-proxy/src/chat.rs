@@ -4366,19 +4366,22 @@ async fn dispatch_ensemble(
             bypass,
         );
     };
-    // Failure exits bill every successful panel member even when the
-    // upstream omitted usage. Share the same normalized accounting used by
+    // Failure exits bill every sub-call the upstream did, even when it
+    // omitted usage. Share the same normalized accounting used by
     // UsageEvent emission so quota and telemetry cannot diverge.
-    let survivor_charge = |panel: &[crate::ensemble::PanelOutcome]| {
-        panel
-            .iter()
-            .fold(aisix_ratelimit::TokenCharge::NONE, |acc, member| {
+    let billed_charge = |panel: &[crate::ensemble::PanelOutcome],
+                         failed: &[crate::ensemble::SubcallFailure],
+                         judge: Option<&crate::ensemble::SubcallFailure>| {
+        crate::ensemble::billed_calls(panel, failed.iter().chain(judge)).fold(
+            aisix_ratelimit::TokenCharge::NONE,
+            |acc, member| {
                 let effective = effective_panel_member_usage(member);
                 aisix_ratelimit::TokenCharge::new(
                     acc.tokens + u64::from(effective.usage.total_tokens),
                     acc.estimated || effective.estimated,
                 )
-            })
+            },
+        )
     };
 
     let caller = crate::ensemble::ProxyModelCaller {
@@ -4473,7 +4476,9 @@ async fn dispatch_ensemble(
                         "ensemble panel did not reach the required number of responses",
                     )),
                 );
-                reservation.commit_tokens(survivor_charge(&panel)).await;
+                reservation
+                    .commit_tokens(billed_charge(&panel, &failed, None))
+                    .await;
                 return Err(failure);
             }
             // `run_ensemble_panel` never returns `Judge` (it stops before
@@ -4485,7 +4490,9 @@ async fn dispatch_ensemble(
                 judge,
             }) => {
                 let failure = emit_panel_then_fail(&panel, &failed, Some(&judge), source);
-                reservation.commit_tokens(survivor_charge(&panel)).await;
+                reservation
+                    .commit_tokens(billed_charge(&panel, &failed, Some(&judge)))
+                    .await;
                 return Err(failure);
             }
         };
@@ -4494,14 +4501,13 @@ async fn dispatch_ensemble(
         // the client-facing terminal usage chunk via build_sse_stream's
         // `base_usage`, so a streamed ensemble reports the full panel+judge
         // aggregate — matching the non-streaming path.
-        let panel_usage_sum = panel
-            .iter()
+        let panel_usage_sum = crate::ensemble::billed_calls(&panel, &failed)
             .fold(aisix_gateway::chat::UsageStats::default(), |acc, p| {
                 acc.saturating_add(&p.usage)
             });
         // From here to the stream's completion the published
         // `PendingEnsemble` still speaks for the panel if the caller leaves.
-        let panel_spent = survivor_charge(&panel);
+        let panel_spent = billed_charge(&panel, &failed, None);
 
         // The judge's prompt renders the caller's messages, so it is rebuilt
         // where it is needed (`build_judge_req` below) rather than held
@@ -4756,8 +4762,7 @@ async fn dispatch_ensemble(
             state,
             snapshot,
             reservation.keys(),
-            panel
-                .iter()
+            crate::ensemble::billed_calls(&panel, &failed)
                 .fold(aisix_gateway::chat::UsageStats::default(), |acc, p| {
                     acc.saturating_add(&p.effective_usage)
                 }),
@@ -5007,11 +5012,13 @@ async fn dispatch_ensemble(
                 emit_panel_rows(
                     &panel,
                     &failed,
-                    judge_failed.as_ref(),
+                    judge_failed.as_deref(),
                     /* blocked */ false,
                     input_bypass,
                 );
-                reservation.commit_tokens(survivor_charge(&panel)).await;
+                reservation
+                    .commit_tokens(billed_charge(&panel, &failed, judge_failed.as_deref()))
+                    .await;
                 return Err(DispatchFailure::new(
                     Some(model_id.to_string()),
                     None,
@@ -5024,11 +5031,10 @@ async fn dispatch_ensemble(
     // + judge) counts against quota, since each one already hit an
     // upstream. Commit once against the single entry-level reservation.
     let judge_usage = outcome.response.usage.clone();
-    let effective_panel: Vec<EffectiveSubcallUsage> = outcome
-        .panel
-        .iter()
-        .map(effective_panel_member_usage)
-        .collect();
+    let effective_panel: Vec<EffectiveSubcallUsage> =
+        crate::ensemble::billed_calls(&outcome.panel, &outcome.failed)
+            .map(effective_panel_member_usage)
+            .collect();
     let effective_judge = EffectiveSubcallUsage {
         usage: outcome.judge_effective_usage.clone(),
         estimated: outcome.judge_usage_estimated,
@@ -5050,7 +5056,7 @@ async fn dispatch_ensemble(
     // Emit one usage event per sub-call (each panel member + the judge),
     // all sharing `request_id`. `attempt_kind` is `"panel"` / `"judge"`;
     // `attempt_index` is the member's slot for the panel and the panel size
-    // for the judge. A member that failed gets its zero-token row at its slot.
+    // for the judge. A member that failed gets its own row at its slot.
     //
     // This MUST run before the output-guardrail check on BOTH paths
     // (allow and block): the panel + judge tokens are already committed
@@ -5225,9 +5231,7 @@ async fn dispatch_ensemble(
     // breakdown stays in the usage events emitted above (`judge_usage` carried
     // the judge-only count for its event; starting the fold from it adds the
     // judge once, then every panel member).
-    let aggregate_usage = outcome
-        .panel
-        .iter()
+    let aggregate_usage = crate::ensemble::billed_calls(&outcome.panel, &outcome.failed)
         .fold(judge_usage.clone(), |acc, p| acc.saturating_add(&p.usage));
     let metric_usage = effective_panel
         .iter()
@@ -6177,15 +6181,33 @@ struct EnsembleRowCtx {
 }
 
 /// A failed ensemble sub-call's row: the zero-token row a failed routing
-/// attempt gets (`emit_failed_attempts`), naming the member's own model and
-/// key, at `index`.
+/// attempt gets (`emit_failed_attempts`), or one with the usage of an answer
+/// the upstream broke off, naming the member's own model and key, at `index`.
 fn emit_failed_subcall(
     state: &ProxyState,
     snap: &AisixSnapshot,
     ctx: &EnsembleRowCtx,
     failure: &crate::ensemble::SubcallFailure,
     index: u32,
+    bypass: &str,
 ) {
+    if let Some(billed) = &failure.billed {
+        let sub = EnsembleSubcall::of(snap, billed);
+        let extras = UsageExtras {
+            error_class: failure.error_class.to_string(),
+            error_message: failure.error_message.clone(),
+            ..sub.extras(ctx, failure.kind, index, bypass)
+        };
+        sub.emit_extras(
+            state,
+            snap,
+            ctx,
+            failure.status,
+            extras,
+            /* blocked */ false,
+        );
+        return;
+    }
     let target = snap.models.get_by_name(&failure.model);
     let target_model_id = target
         .as_ref()
@@ -6254,11 +6276,11 @@ fn emit_ensemble_rows(
     for (index, row) in rows {
         match row {
             Ok(row) => row.emit(state, snap, ctx, "panel", index, blocked, bypass),
-            Err(failure) => emit_failed_subcall(state, snap, ctx, failure, index),
+            Err(failure) => emit_failed_subcall(state, snap, ctx, failure, index, bypass),
         }
     }
     if let Some(judge) = judge_failed {
-        emit_failed_subcall(state, snap, ctx, judge, judge.index);
+        emit_failed_subcall(state, snap, ctx, judge, judge.index, bypass);
     }
 }
 
@@ -6299,7 +6321,7 @@ impl EnsembleSubcall {
         bypass: &str,
     ) {
         let extras = self.extras(ctx, attempt_kind, attempt_index, bypass);
-        self.emit_extras(state, snap, ctx, extras, blocked);
+        self.emit_extras(state, snap, ctx, 200, extras, blocked);
     }
 
     fn extras(
@@ -6337,6 +6359,7 @@ impl EnsembleSubcall {
         state: &ProxyState,
         snap: &AisixSnapshot,
         ctx: &EnsembleRowCtx,
+        status: u16,
         extras: UsageExtras,
         blocked: bool,
     ) {
@@ -6350,7 +6373,7 @@ impl EnsembleSubcall {
             &self.model_id,
             &ctx.client_model,
             &ctx.api_key_id,
-            200,
+            status,
             ctx.started.elapsed(),
             self.usage.prompt_tokens,
             self.usage.completion_tokens,
@@ -6610,9 +6633,14 @@ pub(crate) fn emit_abandoned_ensemble(
     if panel.is_empty() && judge.is_none() {
         return first_index;
     }
-    // Failed members cost nothing; with no answered sub-call there is no
-    // charge to settle, exactly as when nothing had returned.
-    let charged = judge.is_some() || panel.iter().any(Result::is_ok);
+    // With no sub-call the upstream billed there is no charge to settle,
+    // exactly as when nothing had returned.
+    let charged = judge.is_some()
+        || panel.iter().any(|member| {
+            member
+                .as_ref()
+                .map_or_else(|f| f.billed.is_some(), |_| true)
+        });
     let mut index = first_index;
     let mut usage = aisix_gateway::chat::UsageStats::default();
     let mut usage_estimated = false;
@@ -6631,7 +6659,13 @@ pub(crate) fn emit_abandoned_ensemble(
                     &pending.bypass,
                 );
             }
-            Err(failure) => emit_failed_subcall(state, snap, &pending.ctx, &failure, index),
+            Err(failure) => {
+                if let Some(billed) = &failure.billed {
+                    usage = usage.saturating_add(&billed.effective_usage);
+                    usage_estimated |= billed.usage_estimated;
+                }
+                emit_failed_subcall(state, snap, &pending.ctx, &failure, index, &pending.bypass);
+            }
         }
         index += 1;
     }
@@ -6647,7 +6681,14 @@ pub(crate) fn emit_abandoned_ensemble(
             finish_reason: finish_reason_label(&judge.finish_reason),
             ..sub.extras(&pending.ctx, "judge", index, &pending.bypass)
         };
-        sub.emit_extras(state, snap, &pending.ctx, extras, /* blocked */ false);
+        sub.emit_extras(
+            state,
+            snap,
+            &pending.ctx,
+            200,
+            extras,
+            /* blocked */ false,
+        );
         index += 1;
     }
     if !charged {
