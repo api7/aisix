@@ -1826,7 +1826,11 @@ pub(crate) fn note_attempt_started(attempt: InFlightAttempt) {
 /// is kept whole (`won`).
 pub(crate) fn note_attempt_settled(rec: &AttemptRecord) {
     let _ = CURRENT.try_with(|a| {
-        let response = a.response_tap.take();
+        let response = if rec.success {
+            a.response_tap.take()
+        } else {
+            a.response_tap.take_failed()
+        };
         let mut cell = a.lock();
         cell.attempts_settled = true;
         cell.upstream_clock.settle(Instant::now(), rec.success);

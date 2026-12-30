@@ -1026,13 +1026,14 @@ impl EventError {
 /// rerank, images, audio and video submits.
 ///
 /// Every event names the target it actually hit (`model_id`, ProviderKey,
-/// `attempt_*`) and carries no tokens and no cost: a failed attempt bills
-/// nothing, exactly as on chat. The winner, if any, is the handler's own
-/// event. When there is none, pass `terminal_last` and the LAST failed
-/// attempt in `attempts` becomes the request's terminal event — the one carrying the
-/// request-scoped guardrail attribution (`guardrail_blocked`, the enforced
-/// and monitor hits, mask counts, scores), read off `audit`, which the
-/// superseded attempts never repeat. No-op when nothing failed.
+/// `attempt_*`) and carries no tokens of its own: [`emit_usage`] adds what
+/// the upstream had reported before the attempt failed. The winner, if any,
+/// is the handler's own event. When there is none, pass `terminal_last` and
+/// the LAST failed attempt in `attempts` becomes the request's terminal event
+/// — the one carrying the request-scoped guardrail attribution
+/// (`guardrail_blocked`, the enforced and monitor hits, mask counts, scores),
+/// read off `audit`, which the superseded attempts never repeat. No-op when
+/// nothing failed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_failed_attempts(
     state: &ProxyState,
@@ -1563,6 +1564,13 @@ pub(crate) fn emit_usage(
     };
     if is_failure_row(&event) && event.prompt_tokens == 0 {
         event.prompt_tokens = response.billed_prompt_tokens;
+        if let Some(usage) = response.started_usage.take() {
+            crate::token_estimate::CancelledUsage {
+                usage,
+                ..Default::default()
+            }
+            .apply(&mut event);
+        }
     }
     if response.caller_credential {
         event.provider_key_id.clear();

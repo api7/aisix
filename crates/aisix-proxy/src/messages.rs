@@ -989,6 +989,7 @@ async fn dispatch(
                 Err(e) => {
                     target_gate
                         .settle_failed(
+                            reservation.get_or_insert_with(Default::default),
                             member_reservation.take(),
                             crate::attempt::spent_a_request_from_proxy(&e),
                         )
