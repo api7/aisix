@@ -74,7 +74,8 @@ interface RealtimeUpstream {
 }
 
 /** Mock OpenAI Realtime upstream: records the handshake, then answers the
- * first client event with a usage-bearing `response.done` frame. */
+ * client events with a usage-bearing `response.done` frame, or a committed
+ * audio buffer with a transcription billed by its length. */
 async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
   const handshakes: RealtimeUpstream["handshakes"] = [];
   const frames: string[] = [];
@@ -93,6 +94,21 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
     });
     socket.on("message", (data) => {
       frames.push(data.toString());
+      const event = JSON.parse(data.toString()) as { type?: string; session?: { type?: string } };
+      if (event.type === "session.update" && event.session?.type === "transcription") {
+        socket.send(JSON.stringify({ type: "session.updated", session: event.session }));
+        return;
+      }
+      if (data.toString().includes("input_audio_buffer.commit")) {
+        socket.send(
+          JSON.stringify({
+            type: "conversation.item.input_audio_transcription.completed",
+            transcript: "hello",
+            usage: { type: "duration", seconds: 2.5 },
+          }),
+        );
+        return;
+      }
       socket.send(
         JSON.stringify({
           type: "response.done",
@@ -194,6 +210,7 @@ describe("realtime e2e: /v1/realtime WebSocket relay (#721)", () => {
   let idp: MockIdp | undefined;
   let otlp: MockOtlp | undefined;
   let restrictedKey: { id: string } | undefined;
+  let pkId = "";
   let etcdReachable = false;
 
   beforeAll(async () => {
@@ -222,6 +239,7 @@ describe("realtime e2e: /v1/realtime WebSocket relay (#721)", () => {
       api_key: "sk-upstream-realtime",
       api_base: `http://127.0.0.1:${upstream.port}/v1`,
     });
+    pkId = pk.id;
     await seed.createModel({
       display_name: "realtime-e2e-model",
       provider: "openai",
@@ -410,6 +428,44 @@ describe("realtime e2e: /v1/realtime WebSocket relay (#721)", () => {
     expect(sessionLine).toContain("prompt_tokens=9");
     expect(sessionLine).toContain("completion_tokens=4");
     expect(sessionLine).toContain("total_tokens=13");
+    expect(sessionLine).toContain('upstream_model="gpt-realtime-mock"');
+    expect(sessionLine).toContain(`provider_key_id="${pkId}"`);
+  });
+
+  test("a transcription session records the audio length its transcriptions report", async (ctx) => {
+    if (!etcdReachable || !app || !otlp) return ctx.skip();
+    const run = async (query: string, session?: object) => {
+      const before = upstream!.handshakes.length;
+      const ws = new WsClient(
+        `${app!.proxyUrl.replace("http", "ws")}/v1/realtime?model=realtime-e2e-model${query}`,
+        { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } },
+      );
+      let requestId = "";
+      ws.once("upgrade", (res) => (requestId = String(res.headers["x-aisix-request-id"])));
+      await new Promise((resolve, reject) => ws.once("open", resolve).once("error", reject));
+      const commit = { type: "input_audio_buffer.commit" };
+      for (const event of [...(session ? [{ type: "session.update", session }] : []), commit, commit]) {
+        const answered = new Promise((r) => ws.once("message", r));
+        ws.send(JSON.stringify(event));
+        await answered;
+      }
+      expect(upstream!.handshakes[before].headers["x-aisix-request-id"]).toBe(requestId);
+      ws.close();
+      const row = () =>
+        otlp!.spans.find(
+          (s) =>
+            s.attributes["aisix.request_id"] === requestId &&
+            s.attributes["gen_ai.usage.input_tokens"] !== undefined,
+        );
+      await expect.poll(row, { timeout: 15_000 }).toBeDefined();
+      return row()!.attributes["aisix.audio.duration_seconds"];
+    };
+    expect(await run("&intent=transcription")).toBe(5);
+    // What the upstream says the session is counts like the query.
+    expect(await run("", { type: "transcription" })).toBe(5);
+    // Elsewhere the transcription is another model's, not the session's.
+    expect(await run("")).toBeUndefined();
+    expect(await run("", { type: "realtime" })).toBeUndefined();
   });
 
   test("a caller that did not opt in gets NO openai-beta header upstream", async (ctx) => {
@@ -740,6 +796,56 @@ describe("realtime e2e: /v1/realtime WebSocket relay (#721)", () => {
       )
       .toEqual({ legacy: 1, proxy: 1 });
   });
+
+  test("the upstream credential stays out of the log at trace level", async (ctx) => {
+    if (!etcdReachable || !upstream) {
+      ctx.skip();
+      return;
+    }
+    // A span directive enables everything inside a request, whatever the
+    // level set for a target.
+    const traced = await spawnApp({ logLevel: "trace,[request]=trace" });
+    try {
+      const tracedSeed = new SeedClient(new EtcdClient(), traced.etcdPrefix);
+      const pk = await tracedSeed.createProviderKey({
+        display_name: "realtime-e2e-trace-pk",
+        api_key: "sk-upstream-trace-marker",
+        api_base: `http://127.0.0.1:${upstream.port}/v1`,
+      });
+      await tracedSeed.createModel({
+        display_name: "realtime-e2e-trace-model",
+        provider: "openai",
+        model_name: "gpt-realtime-mock",
+        provider_key_id: pk.id,
+      });
+      await tracedSeed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] });
+      await waitConfigPropagation(async () => {
+        const res = await fetch(`${traced.proxyUrl}/v1/models`, {
+          headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
+        });
+        await res.text();
+        return res.status === 200;
+      });
+      const before = upstream.handshakes.length;
+      const ws = new WsClient(
+        `${traced.proxyUrl.replace("http", "ws")}/v1/realtime?model=realtime-e2e-trace-model`,
+        { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } },
+      );
+      await new Promise<void>((resolve, reject) => {
+        ws.on("open", () => ws.send(JSON.stringify({ type: "response.create" })));
+        ws.on("message", () => resolve());
+        ws.on("error", reject);
+      });
+      ws.close();
+      expect(upstream.handshakes[before]!.authorization).toBe("Bearer sk-upstream-trace-marker");
+      // The frame relayed after the upgrade request is in the log.
+      await waitForLogLine(traced, (line) => line.includes("received frame"), "a relayed frame");
+      const exposed = traced.output().split("\n").filter((l) => l.includes("sk-upstream-trace-marker"));
+      expect(exposed).toEqual([]);
+    } finally {
+      await traced.exit();
+    }
+  }, 60_000);
 
   test("bad credentials reject the upgrade handshake", async (ctx) => {
     if (!etcdReachable || !app) {

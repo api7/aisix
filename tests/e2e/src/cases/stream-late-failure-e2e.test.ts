@@ -47,6 +47,7 @@ const SCENARIOS: Record<string, Scenario> = {
   "held-block": { usage: true, guard: "held", text: `write to ${EMAIL} now` },
   cut: { finish: "cut" },
   "cut-stall": { finish: "cut", then: "stall" },
+  "window-block-stall": { finish: "cut", guard: "window", then: "stall", text: `write to ${EMAIL} now` },
   "cut-window-stall": { finish: "cut", guard: "window", then: "stall" },
   "cut-sized-stall": { finish: "cut", then: "stall", sized: true },
   sized: { usage: true, sized: true },
@@ -576,24 +577,27 @@ describe("an upstream failure after the finished answer", () => {
   });
 
   const audioCuts = audio.flatMap((wire) =>
-    ["cut", "cut-stall", ...(wire === "speech" ? ["cut-sized-stall"] : ["cut-in-band", "cut-window-stall", "cut-held-in-band", "cut-held", "cut-held-stall"])].map((name) => [wire, name] as const));
+    ["cut", "cut-stall", "cut-in-band", ...(wire === "speech" ? ["cut-sized-stall"] : ["cut-window-stall", "cut-held-in-band", "cut-held", "cut-held-stall"])].map((name) => [wire, name] as const));
   test.concurrent.for(audioCuts)("audio %s: a failure before the finish is an error and cools the target down: %s", async ([wire, name], ctx) => {
     if (!app) return ctx.skip();
     const sent = await sendAudio(wire, `${wire}__${name}`);
     await expectFailure(sent);
     expect(await cooling(`${wire}__${name}`)).toBe(true);
-    if (wire === "speech" && name !== "cut") {
+    if (wire === "speech" && name.endsWith("stall")) {
       expect(sent.row.get("status_code")).toBe("504");
       expect(sent.aborted).toBe(true);
     }
   });
 
-  test("audio: a guardrail block still wins", async (ctx) => {
+  test.concurrent.for(["held-block", "window-block-stall"])("audio: a guardrail block still wins: %s", async (name, ctx) => {
     if (!app) return ctx.skip();
-    const { text, row } = await sendAudio("transcript", "transcript__held-block");
+    const { text, row } = await sendAudio("transcript", `transcript__${name}`);
     expect(text).not.toContain(EMAIL);
     expect(text).toContain("blocked by content policy");
     expect(row.get("guardrail_blocked")).toBe("true");
+    expect(row.get("status_code")).toBe("422");
+    expect(row.get("error_class")).toBe("content_filter");
+    expect(row.get("error_message")).toContain("blocked by content policy");
   });
 
   test("a whole held transcript is not retried, and one that stalls before its end is", async (ctx) => {

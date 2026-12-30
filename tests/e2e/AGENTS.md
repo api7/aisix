@@ -81,10 +81,11 @@ otherwise copy:
   `AISIX_E2E_ETCD*` or writing a loopback literal on a port CI publishes
   its etcd clusters on; any other port passes it.
 
-- **`ping()` throws on CI**, so the familiar
-  `if (!(await etcd.ping())) ctx.skip()` prologue is a local-only escape
-  hatch there; do not add a second `if (process.env.CI) throw` beside
-  it. The skip exists for a developer with no etcd running. On CI a
+- **`ping()` throws on CI**, and locally once an endpoint is named in the
+  environment, so the familiar
+  `if (!(await etcd.ping())) ctx.skip()` prologue is an escape hatch only
+  for a developer with no etcd running; do not add a second
+  `if (process.env.CI) throw` beside it. On CI a
   skipped file contributes no assertions while the leg still reports
   green, and with a cluster per fork one dead endpoint would take out
   only the share of the suite bound to it — quietly.

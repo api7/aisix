@@ -669,17 +669,44 @@ pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
     aisix_obs::content_capture_cap(snap.observability_exporters.rows().iter().map(|e| &e.value))
 }
 
+/// The request side of a content capture, held while the upstream answers.
+/// Cut to the cap at once: a request body can be far larger than what is
+/// exported of it.
+#[derive(Clone)]
+pub(crate) struct CapturedRequest {
+    content: aisix_obs::CapturedContent,
+    pub(crate) cap: usize,
+}
+
+impl CapturedRequest {
+    /// `prompt` runs only under a full-content export.
+    pub(crate) fn new(content_cap: Option<u32>, prompt: impl FnOnce() -> String) -> Option<Self> {
+        let cap = content_cap? as usize;
+        Some(Self {
+            content: aisix_obs::CapturedContent::new(&prompt(), "", cap),
+            cap,
+        })
+    }
+
+    /// The capture once `response` is known.
+    pub(crate) fn answered(self, response: &str) -> aisix_obs::CapturedContent {
+        self.content.with_response(response, self.cap)
+    }
+
+    /// Hold this request for the failure rows, as [`note_failure_request`]
+    /// does.
+    pub(crate) fn note_for_failure(&self) {
+        crate::attribution::note_failure_request(self.content.clone());
+    }
+}
+
 /// Hold the request body every failure row of this request reports, in the
 /// representation the endpoint's success path captures. `prompt` runs only
 /// under a full-content export. Call again once a guardrail has masked the
 /// request: the latest note is the one reported.
 pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -> String) {
-    if let Some(cap) = content_cap(snap) {
-        crate::attribution::note_failure_request(aisix_obs::CapturedContent::new(
-            &prompt(),
-            "",
-            cap as usize,
-        ));
+    if let Some(request) = CapturedRequest::new(content_cap(snap), prompt) {
+        request.note_for_failure();
     }
 }
 

@@ -45,6 +45,7 @@ use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
+use crate::usage_attr::CapturedRequest;
 
 /// Header set on every non-streaming response indicating whether the
 /// response came from the cache (`hit`), the upstream (`miss`), or the
@@ -2076,15 +2077,14 @@ async fn dispatch(
         );
     }
     // Nothing changes the request from here on, so what a failure row reports
-    // of it is also what the success paths capture. Boxed, because this future
-    // is just below 32 KB, the largest size that jemalloc's thread cache holds:
-    // a few more bytes make every request slower, with capture or without.
+    // of it is also what the success paths capture. Boxed to keep this future
+    // small: every request allocates it, with capture or without.
     let req: &ChatFormat = req;
-    let captured_prompt = content_cap.map(|cap| {
-        let prompt = CapturedContent::new(&captured_request_json(req), "", cap as usize);
-        crate::attribution::note_failure_request(prompt.clone());
-        Box::new(prompt)
-    });
+    let captured_prompt =
+        CapturedRequest::new(content_cap, || captured_request_json(req)).map(Box::new);
+    if let Some(request) = &captured_prompt {
+        request.note_for_failure();
+    }
 
     // Key-level budgets, decided from the pushed budget documents.
     crate::budget::enforce_key(state, snapshot, auth).map_err(&with_model)?;
@@ -2830,9 +2830,7 @@ async fn dispatch(
                 &client_for_telem,
                 // Prompt captured up front, response assembled across the
                 // stream into `comp.response_text`; both gated on the cap.
-                captured_prompt_for_telem
-                    .zip(content_cap)
-                    .map(|(prompt, cap)| prompt.with_response(&comp.response_text, cap as usize)),
+                captured_prompt_for_telem.map(|request| request.answered(&comp.response_text)),
                 // The stream's Drop-guard emit IS the request's end —
                 // body EOF or client drop.
                 /* terminal */
@@ -3438,12 +3436,8 @@ async fn dispatch(
                         envelope_key.as_ref(),
                     );
                 }
-                let (mut response, captured_content) = wire.unary(
-                    now,
-                    cached,
-                    req,
-                    captured_prompt.as_deref().zip(content_cap),
-                );
+                let (mut response, captured_content) =
+                    wire.unary(now, cached, req, captured_prompt.as_deref());
                 if state.expose_debug_headers {
                     response
                         .headers_mut()
@@ -4159,7 +4153,7 @@ async fn dispatch(
     if winner_wire == Wire::OpenAi {
         crate::responses_upstream::seal_message(&mut upstream.message, envelope_key.as_ref());
     }
-    let capture = captured_prompt.as_deref().zip(content_cap);
+    let capture = captured_prompt.as_deref();
     let (mut response, captured_content) = match native_raw {
         Some(raw) => gemini::native_unary(raw, upstream, capture),
         None => winner_wire.unary(now, upstream, req, capture),
@@ -5571,7 +5565,7 @@ pub(crate) fn answer_with_refusal(
 
 pub(crate) fn chat_message_output(
     message: &aisix_gateway::ChatMessage,
-    cap: u32,
+    cap: usize,
 ) -> Option<aisix_obs::OutputCapture> {
     let reasoning = message.reasoning_text();
     let refusal = refusal_text(message);
@@ -5590,7 +5584,7 @@ pub(crate) fn chat_message_output(
     let body = serde_json::json!({"choices": [{"index": 0, "message": message}]});
     Some(aisix_obs::OutputCollector::from_body(
         aisix_obs::OutputWire::OpenAiChat,
-        cap as usize,
+        cap,
         &body,
     ))
 }
