@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   agentClaims,
   EtcdClient,
+  outputUpTo,
   ProxyClient,
   SeedClient,
   signHs,
@@ -573,10 +574,11 @@ describe("jwt auth e2e: shared-secret (HMAC) trust providers", () => {
     // Drive both an accepted and a refused token first, so every log
     // line the verification path can write has been written.
     await (await chat(app!, signHs(SECRET_FIRST, hmacClaims()))).text();
-    await (await chat(app!, signHs(SECRET_UNKNOWN, hmacClaims()))).text();
+    const refused = await chat(app!, signHs(SECRET_UNKNOWN, hmacClaims()));
+    await refused.text();
 
     const status = await (await fetch(`${app!.metricsUrl}/status/config`)).text();
-    const log = app!.output();
+    const log = await outputUpTo(app!, refused);
     for (const secret of [SECRET_FIRST, SECRET_SECOND, SECRET_PINNED]) {
       expect(status.includes(secret), "secret leaked into /status/config").toBe(false);
       expect(log.includes(secret), "secret leaked into the process log").toBe(false);

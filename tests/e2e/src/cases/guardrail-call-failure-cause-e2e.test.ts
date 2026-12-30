@@ -416,7 +416,14 @@ describe("guardrail call failure logs its underlying cause", () => {
     });
     // fail_open: the caller is served despite the unreachable guardrail.
     expect(res.status).toBe(200);
-    return waitForLogLine(app!, matches, `the ${model} guardrail's failure line`);
+    const line = await waitForLogLine(app!, matches, `the ${model} guardrail's failure line`);
+    // The request's last line, so that `expectNoSecrets` sees all of them.
+    await waitForLogLine(
+      app!,
+      (l) => l.includes("proxy request completed") && l.includes(res.requestId),
+      `the access-log line of ${res.requestId}`,
+    );
+    return line;
   }
 
   function expectNoSecrets() {
