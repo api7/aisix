@@ -71,7 +71,7 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use aisix_core::{AisixSnapshot, ApiKey};
-use aisix_obs::{ErrorSource, LatencySide, LlmUsage, RequestLabels, RequestOutcome, UsageLabels};
+use aisix_obs::{ErrorSource, LlmUsage, RequestLabels, RequestOutcome, UsageLabels};
 
 use crate::auth::AuthenticatedKey;
 use crate::state::ProxyState;
@@ -555,7 +555,8 @@ fn record_bounded(
 #[derive(Clone, Copy)]
 enum E2eSides {
     /// `downstream` now, and `upstream` once the request's terminal attempt
-    /// is known to have been dispatched (see [`record_e2e_downstream`]).
+    /// is known to have been dispatched (see
+    /// `attribution::note_e2e_downstream`).
     Both,
     /// An ensemble's response comes from no single attempt — its terminal
     /// event is the judge's own call, only the last step — so it has no
@@ -568,7 +569,7 @@ enum E2eSides {
 
 impl E2eSides {
     fn for_request(snap: &AisixSnapshot) -> Self {
-        if crate::attribution::current().is_some_and(|r| is_ensemble(snap, &r.requested_model)) {
+        if crate::attribution::requested_model().is_some_and(|name| is_ensemble(snap, &name)) {
             Self::DownstreamOnly
         } else {
             Self::Both
@@ -598,8 +599,6 @@ fn emit(
     elapsed: Duration,
     e2e: E2eSides,
 ) {
-    let outcome = RequestOutcome::from_status(status);
-    metrics.record_request(upstream.provider, upstream.model, status, outcome, elapsed);
     let labels = RequestLabels {
         endpoint,
         // Derived from the endpoint rather than passed in, so the detailed
@@ -624,28 +623,21 @@ fn emit(
         stream: upstream.stream,
         is_fallback: upstream.is_fallback,
         status,
-        outcome,
+        outcome: RequestOutcome::from_status(status),
         error_source,
     };
-    if llm {
-        metrics.record_proxy_and_llm_request(labels, elapsed);
-    } else {
-        metrics.record_proxy_request(labels, elapsed);
-    }
-    if NO_E2E_ENDPOINTS.contains(&endpoint) {
-        return;
-    }
-    let latency = latency_labels(endpoint, caller, upstream, status);
+    let e2e = (!NO_E2E_ENDPOINTS.contains(&endpoint)).then_some(e2e);
+    let e2e_now = matches!(e2e, Some(E2eSides::Both | E2eSides::DownstreamOnly));
+    metrics.record_finished_request(labels, elapsed, llm, e2e_now);
+    let latency = || OwnedLatencyLabels::from(labels.latency());
     match e2e {
-        E2eSides::Both => record_e2e_downstream(metrics, latency, elapsed),
-        E2eSides::DownstreamOnly => {
-            metrics.record_request_e2e_latency(latency, LatencySide::Downstream, elapsed)
+        Some(E2eSides::Both) => {
+            crate::attribution::note_e2e_downstream(metrics.clone(), latency(), elapsed)
         }
-        E2eSides::AtBodyEnd(started) => crate::attribution::note_e2e_at_body_end(
-            metrics.clone(),
-            OwnedLatencyLabels::from(latency),
-            started,
-        ),
+        Some(E2eSides::AtBodyEnd(started)) => {
+            crate::attribution::note_e2e_at_body_end(metrics.clone(), latency(), started)
+        }
+        Some(E2eSides::DownstreamOnly) | None => {}
     }
 }
 
@@ -824,90 +816,80 @@ fn latency_labels<'a>(
     }
 }
 
-/// Observe a request's `downstream` end-to-end latency, and note its labels
-/// on the request's cell so that its `upstream` sibling — the terminal
-/// attempt's own duration, which the terminal usage event carries — is
-/// recorded under the same labels. Recorded only when the request's
-/// terminal attempt was dispatched to an upstream; see
-/// `attribution::note_e2e_downstream`.
-pub(crate) fn record_e2e_downstream(
-    metrics: &std::sync::Arc<aisix_obs::Metrics>,
-    labels: aisix_obs::LatencyLabels<'_>,
-    elapsed: Duration,
-) {
-    metrics.record_request_e2e_latency(labels, LatencySide::Downstream, elapsed);
-    crate::attribution::note_e2e_downstream(
-        metrics.clone(),
-        OwnedLatencyLabels::from(labels),
-        elapsed,
-    );
-}
-
 /// An owned [`aisix_obs::LatencyLabels`], held on the request's cell
-/// between the two sides of its end-to-end observation.
+/// between the two sides of its end-to-end observation: every value in one
+/// buffer, with where each one ends.
 pub(crate) struct OwnedLatencyLabels {
-    endpoint: String,
-    model: String,
-    provider: String,
+    values: String,
+    ends: [u32; 17],
     status: u16,
     streaming: bool,
-    details: [String; 14],
 }
 
 impl From<aisix_obs::LatencyLabels<'_>> for OwnedLatencyLabels {
     fn from(l: aisix_obs::LatencyLabels<'_>) -> Self {
         let d = l.details;
+        let values = [
+            l.endpoint,
+            l.model,
+            l.provider,
+            d.endpoint,
+            d.inbound_protocol,
+            d.upstream_protocol,
+            d.provider,
+            d.model,
+            d.upstream_model,
+            d.provider_key_id,
+            d.provider_key_name,
+            d.api_key_id,
+            d.api_key_name,
+            d.team_id,
+            d.team_name,
+            d.user_id,
+            d.user_name,
+        ];
+        let mut end = 0;
         Self {
-            endpoint: l.endpoint.to_owned(),
-            model: l.model.to_owned(),
-            provider: l.provider.to_owned(),
+            values: values.concat(),
+            ends: values.map(|value| {
+                end += value.len() as u32;
+                end
+            }),
             status: l.status,
             streaming: l.streaming,
-            details: [
-                d.endpoint,
-                d.inbound_protocol,
-                d.upstream_protocol,
-                d.provider,
-                d.model,
-                d.upstream_model,
-                d.provider_key_id,
-                d.provider_key_name,
-                d.api_key_id,
-                d.api_key_name,
-                d.team_id,
-                d.team_name,
-                d.user_id,
-                d.user_name,
-            ]
-            .map(str::to_owned),
         }
     }
 }
 
 impl OwnedLatencyLabels {
     pub(crate) fn as_labels(&self) -> aisix_obs::LatencyLabels<'_> {
-        let d = &self.details;
+        let mut start = 0;
+        let values = self.ends.map(|end| {
+            let value = &self.values[start..end as usize];
+            start = end as usize;
+            value
+        });
         aisix_obs::LatencyLabels {
-            endpoint: &self.endpoint,
-            model: &self.model,
-            provider: &self.provider,
+            endpoint: values[0],
+            model: values[1],
+            provider: values[2],
             status: self.status,
             streaming: self.streaming,
             details: UsageLabels {
-                endpoint: &d[0],
-                inbound_protocol: &d[1],
-                upstream_protocol: &d[2],
-                provider: &d[3],
-                model: &d[4],
-                upstream_model: &d[5],
-                provider_key_id: &d[6],
-                provider_key_name: &d[7],
-                api_key_id: &d[8],
-                api_key_name: &d[9],
-                team_id: &d[10],
-                team_name: &d[11],
-                user_id: &d[12],
-                user_name: &d[13],
+                endpoint: values[3],
+                inbound_protocol: values[4],
+                upstream_protocol: values[5],
+                provider: values[6],
+                model: values[7],
+                upstream_model: values[8],
+                provider_key_id: values[9],
+                provider_key_name: values[10],
+                api_key_id: values[11],
+                api_key_name: values[12],
+                team_id: values[13],
+                team_name: values[14],
+                user_id: values[15],
+                user_name: values[16],
             },
         }
     }
