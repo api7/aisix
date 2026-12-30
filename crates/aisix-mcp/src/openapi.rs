@@ -292,10 +292,14 @@ impl OpenApiBridge {
         drop(args);
         // A minted or exchanged token the REST API rejects is dropped and
         // obtained afresh, once, as `bridge.rs` does for an MCP server.
-        let renewable = matches!(
-            server.auth_type,
-            McpAuthType::OAuth2 | McpAuthType::OAuth2TokenExchange
-        ) && !aisix_core::brings_api_credential(&self.forwarded_client_headers);
+        let forwarded = &self.forwarded_client_headers;
+        let renewable = match server.auth_type {
+            McpAuthType::OAuth2 => !aisix_core::brings_api_credential(forwarded),
+            McpAuthType::OAuth2TokenExchange => {
+                !forwarded.iter().any(|(name, _)| name == "authorization")
+            }
+            _ => false,
+        };
         let attempts = if renewable { 2 } else { 1 };
         let mut attempt = 0;
         let response = loop {
