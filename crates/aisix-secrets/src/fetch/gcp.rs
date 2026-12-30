@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aisix_core::credential::trimmed;
 use aisix_core::models::{GcpStoreAuth, GcpStoreConfig, SecretErrorClass};
 use aisix_provider_vertex::{process_env, EnvReader, GoogleLogin};
 use async_trait::async_trait;
@@ -75,8 +74,7 @@ impl Gcp {
             GcpStoreAuth::ServiceAccount {
                 service_account_json,
             } => {
-                let key = trimmed(service_account_json);
-                GoogleLogin::service_account(http.clone(), key).map_err(|_| {
+                GoogleLogin::service_account(http.clone(), service_account_json).map_err(|_| {
                     error(
                         SecretErrorClass::NotConfigured,
                         "`gcp.auth.service_account_json` is not a service account key file",

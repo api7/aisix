@@ -940,7 +940,7 @@ describe("a credential behind a byte order mark", () => {
       entra: application("canary-file"),
       "cut-off": application("canary-cut-off").slice(0, -1),
       plain: "sk-plain",
-      members: JSON.stringify({ key: "sk-member" }),
+      members: JSON.stringify({ key: "\ufeff\u00a0sk-member\u200b" }),
     })) {
       await writeFile(join(dir, name), `\ufeff${text}\n`);
     }

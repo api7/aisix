@@ -2916,6 +2916,16 @@ mod tests {
     }
 
     #[test]
+    fn azure_secret_behind_anything_else_is_refused_and_not_a_key() {
+        for front in ["\u{200e}", "\u{2060}", "'", "\""] {
+            assert!(matches!(
+                AzureSecret::parse(&format!("{front}{}", aad_secret_json())).unwrap_err(),
+                BridgeError::InvalidUpstreamCredentials(_)
+            ));
+        }
+    }
+
+    #[test]
     fn azure_secret_parses_default_chain_with_and_without_a_client_id() {
         assert!(matches!(
             AzureSecret::parse(r#"{"auth_type":"default_chain"}"#).unwrap(),
