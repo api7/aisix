@@ -41,6 +41,36 @@ pub fn seal_object_schemas(schema: &mut serde_json::Value) {
     walk_object_schemas(schema, false);
 }
 
+/// Recursively add `additionalProperties: false` to every object schema that
+/// says nothing about `additionalProperties`, changing nothing else: for an
+/// upstream that requires a closed object and whose schema subset is not
+/// known, so what the caller wrote goes out as written.
+pub fn close_unstated_object_schemas(schema: &mut serde_json::Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    let composed =
+        !obj.contains_key("properties") && COMPOSED.iter().any(|key| obj.contains_key(*key));
+    if is_object_schema(obj) && !composed {
+        obj.entry("additionalProperties")
+            .or_insert(serde_json::Value::Bool(false));
+    }
+    for_each_subschema(obj, &mut close_unstated_object_schemas);
+}
+
+/// The request's OpenAI `response_format`, refused unless it is an object.
+pub fn response_format(
+    req: &crate::ChatFormat,
+) -> Result<Option<&serde_json::Value>, crate::BridgeError> {
+    match req.extra.get("response_format") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(format @ serde_json::Value::Object(_)) => Ok(Some(format)),
+        Some(_) => Err(crate::BridgeError::InvalidRequest(
+            "response_format must be an object".into(),
+        )),
+    }
+}
+
 /// Recursively make every object schema satisfy OpenAI **strict** mode:
 /// `additionalProperties: false`, and every declared property listed in
 /// `required`. Strict mode defines optionality through a nullable type

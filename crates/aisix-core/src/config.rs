@@ -283,12 +283,12 @@ pub struct ManagedConfig {
     /// additional trust root for outbound calls to the CP and the etcd
     /// v3 gRPC connection.
     ///
-    /// In production the CP terminates TLS with a public-CA-issued
-    /// certificate that the system trust store already covers, so
-    /// this is `None`. In e2e / dev / on-prem deployments the CP
-    /// often serves a self-signed or private-CA-signed cert; pointing
-    /// this at the issuing CA's PEM bundle lets the DP trust it
-    /// without disabling verification entirely.
+    /// Needed whenever another CA than the one in the certificate bundle
+    /// this DP was issued signed the server certificate, whether that CA
+    /// is self-signed, private or public. The etcd connection trusts the
+    /// bundle's CA and this file only, never the system trust store: a
+    /// public-CA certificate on the CP's etcd port without this set
+    /// leaves the DP heartbeating but receiving no configuration.
     ///
     /// The file is read at boot — rotation requires a DP restart.
     /// When set but unreadable the boot fails fast with the path so

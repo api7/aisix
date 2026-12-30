@@ -342,7 +342,7 @@ describe("a remote guardrail's mid-stream mask is written into the streamed resp
   });
 });
 
-describe("a remote guardrail's mask still held when a stream stops is in the content capture", () => {
+describe("a remote guardrail's mask still held when a stream stops reaches the content capture only on an upstream error", () => {
   let app: SpawnedApp | undefined;
   let aig: AigMock | undefined;
   let sls: MockSls | undefined;
@@ -426,7 +426,7 @@ describe("a remote guardrail's mask still held when a stream stops is in the con
     await sls?.close();
   });
 
-  test.for(Object.keys(cases))("%s: the capture carries the masked value, never the original", async (model, ctx) => {
+  test.for(Object.keys(cases))("%s: the capture never carries the original value", async (model, ctx) => {
     if (!app || !sls) return ctx.skip();
     const prompt = `capture-${model}-prompt-tok`;
     const from = sls.requests.length;
@@ -441,7 +441,8 @@ describe("a remote guardrail's mask still held when a stream stops is in the con
     expect(wire).toContain('"error"');
     await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
     const captured = decodedTextFor(sls, LOGSTORE, from);
-    expect(captured).toContain("[MASKED]");
+    if (model === "rc-block") expect(captured).not.toContain("[MASKED]");
+    else expect(captured).toContain("[MASKED]");
     expect(captured).not.toContain(MASK_MARKER);
   });
 });

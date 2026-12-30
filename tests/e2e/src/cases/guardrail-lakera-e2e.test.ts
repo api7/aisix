@@ -252,6 +252,70 @@ describe("lakera guardrail e2e: injection blocks, PII-only masks, 5xx fail-open"
     expect(guardReq?.projectId).toBe("project-e2e");
   });
 
+  // Lakera trusts `system`, reads the last user and assistant turns and takes
+  // `tool` for untrusted content, so who said what decides what it finds.
+  test("every message reaches Lakera in order, with its own role", async (ctx) => {
+    if (!etcdReachable || !app || !lakera) {
+      ctx.skip();
+      return;
+    }
+    await ensureGuardrailLive();
+    const model = "lakera-e2e";
+    const call = { id: "c", type: "function", function: { name: "look", arguments: '{"q":"rome"}' } };
+    const bodies = {
+      "/v1/chat/completions": { model, messages: [
+        { role: "system", content: "be kind" }, { role: "user", content: "hi" },
+        { role: "assistant", tool_calls: [call] }, { role: "tool", tool_call_id: "c", content: "found" },
+        { role: "user", content: "and now?" },
+      ] },
+      "/v1/messages": { model, max_tokens: 9, system: "be kind", messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: [{ type: "tool_use", id: "c", name: "look", input: { q: "rome" } }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "c", content: "found" }, { type: "text", text: "and now?" }] },
+      ] },
+      "/v1/responses": { model, instructions: "be kind", input: [
+        { role: "user", content: "hi" },
+        { type: "function_call", call_id: "c", name: "look", arguments: '{"q":"rome"}' },
+        { type: "function_call_output", call_id: "c", output: "found" },
+        { role: "user", content: "and now?" },
+      ] },
+      [`/v1beta/models/${model}:generateContent`]: {
+        systemInstruction: { parts: [{ text: "be kind" }] },
+        contents: [
+          { role: "user", parts: [{ text: "hi" }] },
+          { role: "model", parts: [
+            { functionCall: { name: "look", args: { q: "rome" } } },
+            { executableCode: { language: "PYTHON", code: "print(1)" } },
+          ] },
+          { role: "user", parts: [
+            { functionResponse: { name: "look", response: { r: "found" } } },
+            { text: "and now?" },
+          ] },
+        ],
+      },
+    };
+    for (const [path, body] of Object.entries(bodies)) {
+      const before = lakera.requests.length;
+      const res = await fetch(`${app.proxyUrl}${path}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const answer = await res.text();
+      expect(res.status, `${path}: ${answer}`).toBe(200);
+      expect(answer, path).toContain("a safe and clean reply");
+      const said = lakera.requests[before]!.messages.map((m) => `${m.role}: ${m.content}`);
+      const at = (line: string) => said.indexOf(line);
+      const order = [
+        at("system: be kind"), at("user: hi"), at("assistant: rome"), at("tool: found"), at("user: and now?"),
+      ];
+      expect(order, `${path}: ${said.join(" | ")}`).not.toContain(-1);
+      expect(order, path).toEqual([...order].sort((a, b) => a - b));
+      expect(said.at(-1), path).toBe("user: and now?");
+      if (path.startsWith("/v1beta/")) expect(said).toContain("assistant: print(1)");
+    }
+  });
+
   test("clean prompt → 200 via upstream", async (ctx) => {
     if (!etcdReachable || !app || !upstream) {
       ctx.skip();

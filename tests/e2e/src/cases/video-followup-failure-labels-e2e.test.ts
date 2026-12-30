@@ -25,6 +25,7 @@ const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 const VIDEO_REFUSED = "followup-video-refused";
 const VIDEO_PENDING = "followup-video-pending";
+const VIDEO_GROUP = "followup-video-group";
 const VIDEO_IP_LOCKED = "followup-video-ip-locked";
 const REALTIME_MODEL = "followup-realtime";
 const REALTIME_NO_PROTOCOL = "followup-realtime-no-protocol";
@@ -123,6 +124,11 @@ describe("failure labels on the routes that resolve their model mid-request", ()
     const pendingModel = await seedVideoModel(VIDEO_PENDING, pending.baseUrl);
     const ipLockedModel = await seedVideoModel(VIDEO_IP_LOCKED, refusing.baseUrl, {
       allowed_cidrs: ["203.0.113.0/24"],
+    });
+
+    await seed.createModel({
+      display_name: VIDEO_GROUP,
+      routing: { strategy: "failover", targets: [{ model: VIDEO_PENDING }] },
     });
 
     const realtimePk = await seed.createProviderKey({
@@ -233,6 +239,30 @@ describe("failure labels on the routes that resolve their model mid-request", ()
     expect(
       metricDelta(before, after, REQUESTS, { provider: "zhipuai", model: VIDEO_PENDING, status: "400" }),
     ).toBe(1);
+  });
+
+  test("a task submitted through a Model Group carries the group's name throughout", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const before = await scrapeMetrics(app.metricsUrl);
+    const submitted = await fetch(`${app.proxyUrl}/v1/videos`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: VIDEO_GROUP, prompt: "a paper boat" }),
+    });
+    expect(submitted.status).toBe(200);
+    const { id } = (await submitted.json()) as { id: string };
+    const poll = await getVideo(id);
+    expect(poll.status).toBe(200);
+    const content = await getVideo(id, "/content");
+    expect(content.status).toBe(400);
+
+    for (const requestId of [submitted.headers.get("x-aisix-request-id") ?? "", poll.requestId, content.requestId]) {
+      expect(field(await lineOf(requestId), "requested_model")).toBe(VIDEO_GROUP);
+    }
+    const after = await scrapeMetrics(app.metricsUrl);
+    expect(metricDelta(before, after, REQUESTS, { model: VIDEO_GROUP, status: "200" })).toBe(2);
+    expect(metricDelta(before, after, REQUESTS, { model: VIDEO_GROUP, status: "400" })).toBe(1);
+    expect(metricDelta(before, after, REQUESTS, { model: VIDEO_PENDING })).toBe(0);
   });
 
   test("a poll the model's IP restriction refuses carries the model", async (ctx) => {

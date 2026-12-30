@@ -82,7 +82,8 @@ export async function startFunAsrUpstream() {
           } };
           socket.send(JSON.stringify(frame).replace("测试词", "\\u6d4b\\u8bd5\\u8bcd"));
         } else {
-          send("result-generated", { output: { sentence: { text: "你好" } }, usage: { duration: 2 } });
+          const partial = call.model === "vendor-partials" && { sentence_end: false };
+          send("result-generated", { output: { sentence: { text: "你好", ...partial } }, usage: { duration: 2 } });
         }
         return;
       }

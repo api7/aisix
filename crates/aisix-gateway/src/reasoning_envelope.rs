@@ -212,12 +212,17 @@ impl TurnState {
         struct Sealed<'a> {
             #[serde(skip_serializing_if = "Vec::is_empty")]
             items: Vec<Cow<'a, ReasoningItem>>,
+            /// Apart from `items`: a gateway that does not know them sends
+            /// every item it opens upstream.
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            phases: Vec<Cow<'a, ReasoningItem>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             fields: &'a Option<CarriedFields>,
         }
-        let items = self
-            .items
-            .iter()
+        let (phases, items): (Vec<_>, Vec<_>) =
+            self.items.iter().partition(|item| item.is_message_phase());
+        let items = items
+            .into_iter()
             .map(|item| match &item.block {
                 ReasoningBlock::Raw {
                     wire: RawWire::Gemini,
@@ -234,6 +239,7 @@ impl TurnState {
             .collect();
         let mut sealed = serde_json::to_vec(&Sealed {
             items,
+            phases: phases.into_iter().map(Cow::Borrowed).collect(),
             fields: &self.fields,
         })
         .ok()?;
@@ -260,7 +266,21 @@ impl TurnState {
             .key
             .open_in_place(nonce, Aad::from(PREFIX.as_bytes()), &mut sealed)
             .ok()?;
-        serde_json::from_slice(plain).ok()
+        #[derive(Deserialize)]
+        struct Opened {
+            #[serde(default)]
+            items: Vec<ReasoningItem>,
+            #[serde(default)]
+            phases: Vec<ReasoningItem>,
+            fields: Option<CarriedFields>,
+        }
+        let Opened {
+            mut items,
+            phases,
+            fields,
+        } = serde_json::from_slice(plain).ok()?;
+        items.extend(phases);
+        Some(Self { items, fields })
     }
 
     #[cfg(not(feature = "fips"))]

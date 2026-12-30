@@ -276,6 +276,16 @@ pub(crate) fn realtime_session_model(path: &[PathSeg]) -> bool {
     path.len() == 2 && path[0].is_key("session") && path[1].is_key("model")
 }
 
+/// The transcription model a Realtime session names, in the GA and in the beta
+/// spelling. In a transcription session it is the session's one model.
+pub(crate) fn realtime_transcription_model(path: &[PathSeg]) -> bool {
+    let is = |keys: &[&str]| {
+        path.len() == keys.len() && path.iter().zip(keys).all(|(seg, key)| seg.is_key(key))
+    };
+    is(&["session", "audio", "input", "transcription", "model"])
+        || is(&["session", "input_audio_transcription", "model"])
+}
+
 /// `message.model` on an Anthropic `message_start` frame.
 ///
 /// The path alone identifies the frame: `message_start` is the only Anthropic

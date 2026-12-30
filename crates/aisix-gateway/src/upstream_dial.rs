@@ -16,9 +16,12 @@ use std::io;
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use http::Uri;
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::proxy::Tunnel;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::proxy::matcher::Matcher;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -55,7 +58,51 @@ pub async fn connect(host: &str, port: u16, secure: bool) -> io::Result<Upstream
 }
 
 async fn tcp(host: &str, port: u16) -> io::Result<TcpStream> {
-    TcpStream::connect((bare(host), port)).await
+    let budget = crate::upstream_http::config().connect_timeout;
+    tcp_resolved(GaiResolver::new(), budget, host, port).await
+}
+
+/// How long sent data may stay unacknowledged; reqwest's own default.
+#[cfg(target_os = "linux")]
+const UNACKNOWLEDGED_LIMIT: Duration = Duration::from_secs(30);
+
+/// Connect the way the HTTP clients do: the IPv6 and IPv4 addresses of a name
+/// race, and each address gets its share of `budget`, so one that never answers
+/// leaves time for the others. The socket options are theirs too: small frames
+/// go out at once, and sent data nobody acknowledges ends the connection.
+async fn tcp_resolved<R, A>(
+    resolver: R,
+    budget: Option<Duration>,
+    host: &str,
+    port: u16,
+) -> io::Result<TcpStream>
+where
+    R: Service<Name, Response = A> + Clone + Send + Sync + 'static,
+    R::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    R::Future: Send,
+    A: Iterator<Item = std::net::SocketAddr>,
+{
+    let host = bare(host);
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let target: Uri = format!("http://{authority}/")
+        .parse()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut connector = HttpConnector::new_with_resolver(resolver);
+    connector.set_connect_timeout(budget);
+    connector.set_nodelay(true);
+    #[cfg(target_os = "linux")]
+    connector.set_tcp_user_timeout(Some(UNACKNOWLEDGED_LIMIT));
+    let stream = connector.call(target).await.map_err(|e| {
+        let kind = std::error::Error::source(&e)
+            .and_then(|cause| cause.downcast_ref::<io::Error>())
+            .map_or(io::ErrorKind::Other, io::Error::kind);
+        io::Error::new(kind, e)
+    })?;
+    Ok(stream.into_inner())
 }
 
 /// Run the deployment's outbound TLS over a stream from [`connect`]. `host` is
@@ -106,5 +153,83 @@ impl Service<Uri> for ToProxy {
             };
             Ok(TokioIo::new(stream))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::net::{TcpListener, TcpSocket};
+
+    #[derive(Clone)]
+    struct Addresses(Vec<SocketAddr>);
+
+    impl Service<Name> for Addresses {
+        type Response = std::vec::IntoIter<SocketAddr>;
+        type Error = io::Error;
+        type Future = std::future::Ready<io::Result<Self::Response>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: Name) -> Self::Future {
+            std::future::ready(Ok(self.0.clone().into_iter()))
+        }
+    }
+
+    /// Linux drops the SYNs of a listener whose accept queue is full, which is
+    /// what an address nothing answers on looks like.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_address_that_never_answers_leaves_time_for_the_next() {
+        let answering = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering_addr = answering.local_addr().unwrap();
+        let silent = TcpSocket::new_v4().unwrap();
+        silent
+            .bind(SocketAddr::new(
+                [127, 0, 0, 2].into(),
+                answering_addr.port(),
+            ))
+            .unwrap();
+        let silent = silent.listen(0).unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let _queued = std::net::TcpStream::connect(silent_addr).unwrap();
+        let budget = Duration::from_millis(600);
+        let probe = tokio::time::timeout(budget, TcpStream::connect(silent_addr)).await;
+        assert!(probe.is_err(), "the silent address answered: {probe:?}");
+
+        let addresses = Addresses(vec![silent_addr, answering_addr]);
+        let connected = tokio::time::timeout(
+            budget,
+            tcp_resolved(
+                addresses,
+                Some(budget),
+                "upstream.test",
+                answering_addr.port(),
+            ),
+        )
+        .await
+        .expect("the second address was never tried")
+        .unwrap();
+        assert_eq!(connected.peer_addr().unwrap(), answering_addr);
+        assert!(connected.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_connect_keeps_the_kind_of_its_cause() {
+        let port = {
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            closed.local_addr().unwrap().port()
+        };
+        let error = tcp_resolved(GaiResolver::new(), None, "127.0.0.1", port)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            crate::upstream_http::transport_diagnostic(&error),
+            Some("connection refused")
+        );
     }
 }

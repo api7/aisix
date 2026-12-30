@@ -895,7 +895,7 @@ pub fn build_request<'a>(
     if let Some(top_k) = req.top_k {
         extras.entry("top_k").or_insert(top_k.into());
     }
-    if let Some((tools, choice)) = aisix_gateway::tool_calls::allowed_tools_only(&extras) {
+    if let Some((tools, choice)) = aisix_gateway::tool_calls::allowed_tools_only(&extras)? {
         extras.insert("tools".into(), tools);
         extras.insert("tool_choice".into(), choice);
     }
@@ -903,9 +903,10 @@ pub fn build_request<'a>(
     let max_tokens = max_tokens
         .or(budget_max_tokens)
         .or_else(|| native_budget_max_tokens(&extras));
-    let tools = extras
-        .shift_remove("tools")
-        .and_then(translate_openai_tools_to_anthropic);
+    let tools = match extras.shift_remove("tools") {
+        Some(tools) => translate_openai_tools_to_anthropic(tools)?,
+        None => None,
+    };
     let requested_tool_choice = extras.shift_remove("tool_choice");
     if tools.is_none() && requested_tool_choice.is_some() {
         tracing::debug!("dropping tool_choice: no tool survived translation to Anthropic");
@@ -947,6 +948,7 @@ pub fn build_request<'a>(
     // parameter. Its schema goes in `output_config.format`, for every
     // model. It reaches this bridge from a chat caller and from the
     // `/v1/responses` translation of `text.format`.
+    aisix_gateway::structured_output::response_format(req)?;
     let structured_output = structured_output_schema(req);
     extras.shift_remove("response_format");
     if let Some(schema) = structured_output {
@@ -1152,12 +1154,17 @@ pub fn structured_output_schema(req: &ChatFormat) -> Option<serde_json::Value> {
 /// emits declares `strict: true`.
 fn response_format_schema(response_format: &serde_json::Value) -> Option<serde_json::Value> {
     let mut schema = json_schema_from_response_format(response_format)?;
-    seal_object_schemas(&mut schema);
-    // Anthropic compiles the schema into a decoding grammar and 400s on
-    // any keyword outside its documented subset, so the constraints it
-    // cannot take are moved into the descriptions the model reads.
-    apply_schema_limits(&mut schema, &ANTHROPIC_SCHEMA_LIMITS);
+    claude_strict_schema(&mut schema);
     Some(schema)
+}
+
+/// Bring `schema` within what Claude compiles into a decoding grammar, for
+/// structured output and for a strict tool's `input_schema` alike: every
+/// object closed, and the constraints Claude refuses moved into the
+/// descriptions the model reads.
+pub fn claude_strict_schema(schema: &mut serde_json::Value) {
+    seal_object_schemas(schema);
+    apply_schema_limits(schema, &ANTHROPIC_SCHEMA_LIMITS);
 }
 
 /// Rewrite an OpenAI-shape `reasoning_effort` into Anthropic's thinking
@@ -1289,6 +1296,7 @@ pub fn inject_cache_breakpoints(req: &mut AnthropicRequest<'_>, ttl: &str) {
     if request_has_cache_control(req) {
         return;
     }
+    aisix_gateway::headroom::note_auto_cache_markers();
     let marker = cache_control_marker(ttl);
     if let Some(system) = req.system.as_mut() {
         system.mark_last_block(marker.clone());
@@ -1422,24 +1430,36 @@ fn block_has_cache_control(block: &serde_json::Value) -> bool {
 /// Only `type: "function"` tools translate today; OpenAI's other
 /// tool kinds (`code_interpreter`, `file_search`, …) have no
 /// Anthropic equivalent and are dropped silently. Returns `None`
-/// when the input isn't an array or when no entries translated —
-/// keeping the field absent from the upstream wire shape so
-/// Anthropic doesn't reject for empty-tools.
+/// when no entries translated — keeping the field absent from the
+/// upstream wire shape so Anthropic doesn't reject for empty-tools.
+/// A function tool OpenAI's contract does not allow is refused,
+/// naming the field.
 pub fn translate_openai_tools_to_anthropic(
     tools: serde_json::Value,
-) -> Option<Vec<serde_json::Value>> {
-    let arr = tools.as_array()?;
-    let translated: Vec<serde_json::Value> = arr
+) -> Result<Option<Vec<serde_json::Value>>, BridgeError> {
+    let arr = match &tools {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Array(arr) => arr,
+        _ => return Err(BridgeError::InvalidRequest("tools must be an array".into())),
+    };
+    let translated = arr
         .iter()
-        .filter_map(|t| {
-            // OpenAI: `{type: "function", function: {name, description,
-            // parameters}}`. Skip entries that don't fit this shape
-            // (defensive — non-function tools have no Anthropic mapping).
-            if t.get("type").and_then(|v| v.as_str()) != Some("function") {
-                return None;
-            }
-            let function = t.get("function")?.as_object()?;
-            let name = function.get("name")?.as_str()?;
+        .enumerate()
+        .filter(|(_, t)| {
+            t.get("type")
+                .and_then(|v| v.as_str())
+                .is_none_or(|kind| kind == "function")
+        })
+        .map(|(i, t)| {
+            let invalid = |what: &str| BridgeError::InvalidRequest(format!("tools[{i}].{what}"));
+            let function = t
+                .get("function")
+                .and_then(serde_json::Value::as_object)
+                .ok_or_else(|| invalid("function is required"))?;
+            let name = function
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| invalid("function.name is required"))?;
             let mut anthropic_tool = serde_json::Map::new();
             anthropic_tool.insert("name".into(), name.into());
             if let Some(desc) = function.get("description") {
@@ -1452,17 +1472,24 @@ pub fn translate_openai_tools_to_anthropic(
             // are JSON Schema. Anthropic requires the field, with
             // `type: "object"`; OpenAI lets a function without parameters
             // leave either out.
-            let schema = match function.get("parameters") {
+            let mut schema = match function.get("parameters") {
                 None | Some(serde_json::Value::Null) => {
                     serde_json::json!({"type": "object", "properties": {}})
                 }
-                Some(serde_json::Value::Object(params)) if !params.contains_key("type") => {
+                Some(serde_json::Value::Object(params)) => {
                     let mut params = params.clone();
-                    params.insert("type".into(), "object".into());
+                    params
+                        .entry("type")
+                        .or_insert_with(|| serde_json::json!("object"));
                     serde_json::Value::Object(params)
                 }
-                Some(params) => params.clone(),
+                Some(_) => return Err(invalid("function.parameters must be an object")),
             };
+            // Claude compiles a strict tool's schema the way it compiles
+            // `output_config.format`, and refuses the same keywords in it.
+            if function.get("strict").and_then(serde_json::Value::as_bool) == Some(true) {
+                claude_strict_schema(&mut schema);
+            }
             anthropic_tool.insert("input_schema".into(), schema);
             // Anthropic tools accept a `cache_control` prompt-cache
             // marker on the tool entry
@@ -1478,14 +1505,10 @@ pub fn translate_openai_tools_to_anthropic(
             {
                 anthropic_tool.insert("cache_control".into(), cc.clone());
             }
-            Some(serde_json::Value::Object(anthropic_tool))
+            Ok(serde_json::Value::Object(anthropic_tool))
         })
-        .collect();
-    if translated.is_empty() {
-        None
-    } else {
-        Some(translated)
-    }
+        .collect::<Result<Vec<_>, BridgeError>>()?;
+    Ok((!translated.is_empty()).then_some(translated))
 }
 
 /// Translate the caller's OpenAI-shape `tool_choice` to Anthropic's.
@@ -2316,7 +2339,7 @@ fn anthropic_stop_reason(reason: &FinishReason, refused: bool) -> &'static str {
         FinishReason::ContentFilter => "refusal",
         _ if refused => "refusal",
         FinishReason::ToolCalls => "tool_use",
-        FinishReason::Stop | FinishReason::Other(_) => "end_turn",
+        FinishReason::Stop | FinishReason::Other(_) | FinishReason::Failed(_) => "end_turn",
     }
 }
 
@@ -2451,10 +2474,11 @@ pub fn body_in_band_error(body: &serde_json::Value) -> Option<BridgeError> {
 /// instead.
 pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
+    started: std::time::Instant,
 ) -> Result<T, BridgeError> {
     let body = aisix_gateway::upstream_body(resp)
         .await
-        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))?;
+        .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))?;
     if let Some(err) = aisix_gateway::in_band_error_body(&body)
         .as_ref()
         .and_then(body_in_band_error)
@@ -2850,15 +2874,21 @@ impl StreamState {
     /// as [`ChatChunk::accounting_usage`]. The client sees them only on the
     /// terminal `message_delta` usage, but a stream that stops before that
     /// event is still accounted with the input and cache counts the
-    /// upstream reported, rather than an estimate.
+    /// upstream reported, rather than an estimate. One that stops before
+    /// even a first chunk is accounted from
+    /// [`aisix_gateway::response_tap::note_started_usage`].
     ///
     /// The first chunk that shows the client something (its answer, or how
     /// it ended) opens the message with its `role`: OpenAI SDKs that
     /// accumulate a stream fail without one.
     pub fn next_chunk(&mut self, event: &AnthropicStreamEvent) -> Option<ChatChunk> {
         self.update(event);
+        if matches!(event, AnthropicStreamEvent::MessageStart { .. }) {
+            aisix_gateway::response_tap::note_started_usage(self.start_usage.clone());
+        }
         let mut chunk = self.to_chunk(event)?;
         if let Some(start) = self.start_usage.take() {
+            aisix_gateway::response_tap::note_started_usage(None);
             if chunk.usage.is_none() {
                 chunk.accounting_usage = Some(start);
             }
@@ -3865,17 +3895,6 @@ fn parse_inbound(
     Ok(chat)
 }
 
-/// OpenAI function-name length cap; LiteLLM truncates the same way
-/// (`truncate_tool_name`).
-const OPENAI_TOOL_NAME_MAX: usize = 64;
-
-fn truncate_tool_name(name: &str) -> &str {
-    match name.char_indices().nth(OPENAI_TOOL_NAME_MAX) {
-        Some((byte_idx, _)) => &name[..byte_idx],
-        None => name,
-    }
-}
-
 /// Preserve instruction blocks on the targets that read cache markers.
 fn system_block_message(system: &serde_json::Value, markers: CacheMarkers) -> Option<ChatMessage> {
     let blocks = system.as_array()?;
@@ -4077,7 +4096,7 @@ fn scanned_apart(block: &serde_json::Value, purpose: InboundUse) -> bool {
 
 /// Translate one Anthropic assistant `tool_use` block into an OpenAI
 /// `tool_calls[]` entry (`arguments` is the JSON-*encoded* input). The scan
-/// reads a block no upstream could be sent, and a name in full.
+/// reads a block no upstream could be sent.
 fn tool_call_from_tool_use(
     block: &serde_json::Value,
     purpose: InboundUse,
@@ -4090,7 +4109,6 @@ fn tool_call_from_tool_use(
     };
     let id = field("id")?;
     let name = field("name")?;
-    let name = if scan { name } else { truncate_tool_name(name) };
     let input = block
         .get("input")
         .cloned()
@@ -5099,13 +5117,18 @@ impl AnthropicSseEncoder {
             // State that came without readable reasoning goes ahead of the
             // content block it preceded, where Claude puts thinking: a
             // client reads the turn's last block as its answer.
-            if self.text_block_index.is_none()
-                && !tool_block_open
-                && self
-                    .carrier
-                    .as_ref()
-                    .is_some_and(StateCarrier::has_unsent_state)
+            // The phase of the turn's next message splits the text there.
+            let text_open = self.text_block_index.is_some();
+            if !tool_block_open
+                && self.carrier.as_ref().is_some_and(|carrier| {
+                    if text_open {
+                        carrier.unsent_items().any(ReasoningItem::is_message_phase)
+                    } else {
+                        carrier.has_unsent_state()
+                    }
+                })
             {
+                self.close_open_blocks(&mut events);
                 self.flush_carrier(&mut events);
             }
         }
@@ -5470,6 +5493,8 @@ impl AnthropicSseEncoder {
             self.redacted_block(events, &data);
         }
         if !self.held_text.is_empty() {
+            // Ahead of the text, which stays the turn's last block.
+            self.flush_carrier(events);
             let text = std::mem::take(&mut self.held_text);
             self.write_text(events, &text);
             if let Some(idx) = self.text_block_index.take() {
@@ -6566,7 +6591,7 @@ mod tests {
              "function": {"name": "b", "cache_control": {"type": "ephemeral", "ttl": "1h"}}},
             {"type": "function", "function": {"name": "c"}},
         ]);
-        let translated = translate_openai_tools_to_anthropic(tools).unwrap();
+        let translated = translate_openai_tools_to_anthropic(tools).unwrap().unwrap();
         assert_eq!(
             translated[0]["cache_control"],
             serde_json::json!({"type": "ephemeral"})
@@ -7411,6 +7436,7 @@ mod tests {
             "type": "function",
             "function": {"name": "f", "strict": true, "parameters": {"type": "object"}},
         }]))
+        .unwrap()
         .unwrap();
         assert_eq!(tools[0]["strict"], true);
     }
@@ -10870,17 +10896,20 @@ mod tests {
     }
 
     #[test]
-    fn inbound_tool_name_truncates_to_openai_64_char_cap() {
+    fn a_long_tool_name_reads_the_same_in_history_and_definition() {
         let long = "x".repeat(80);
         let body = serde_json::json!({
             "model": "claude",
             "messages": [{"role": "assistant", "content": [
                 {"type": "tool_use", "id": "t1", "name": long, "input": {}},
             ]}],
+            "tools": [{"name": long, "input_schema": {"type": "object"}}],
         });
-        let chat = parse_inbound_request(&body).unwrap();
+        let mut chat = parse_inbound_request(&body).unwrap();
+        translate_extras_to_openai_shape(&mut chat.extra, MappedEffort::AsWritten);
         let calls = chat.messages[0].extra["tool_calls"].as_array().unwrap();
-        assert_eq!(calls[0]["function"]["name"].as_str().unwrap().len(), 64);
+        assert_eq!(calls[0]["function"]["name"], long);
+        assert_eq!(chat.extra["tools"][0]["function"]["name"], long);
     }
 
     #[test]

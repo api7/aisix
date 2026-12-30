@@ -210,7 +210,7 @@ async fn handle(
     client: ClientContext,
     body: Result<Bytes, ProxyError>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let reject = |err: ProxyError| {
         crate::reject::reject_before_dispatch(
             &state,
@@ -556,8 +556,8 @@ async fn dispatch(
                         client_ctx,
                     )
                     .with_forwarded_prefixes(forwarded_prefixes),
-                )
-                .note_auth_source(auth_name.as_str());
+                    auth_name.as_str(),
+                );
 
                 let mut request_timeout = timeouts.request;
                 let mut asked = None;
@@ -673,7 +673,7 @@ async fn dispatch(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
-                                aisix_gateway::upstream_body_read_error(&e),
+                                aisix_gateway::upstream_body_read_error(&e, send_started),
                             ))
                         })?;
                 // A converted answer is read here, inside the attempt, so a 200
@@ -719,7 +719,9 @@ async fn dispatch(
         },
     )
     .await;
-    let captured_prompt = content_cap.map(|_| String::from_utf8_lossy(raw).into_owned());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        String::from_utf8_lossy(raw).into_owned()
+    });
     let crate::routing::Dispatched {
         value: (body_bytes, answers, upstream, provider, pk_id, upstream_model),
         target,
@@ -792,14 +794,8 @@ async fn dispatch(
         .unwrap_or(body_bytes),
     };
 
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &String::from_utf8_lossy(&client_body),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content =
+        captured_prompt.map(|request| request.answered(&String::from_utf8_lossy(&client_body)));
 
     let mut resp = Response::new(axum::body::Body::from(client_body));
     resp.headers_mut().insert(

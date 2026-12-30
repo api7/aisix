@@ -393,14 +393,6 @@ describe.each(["full", "metadata_only"] as const)(
         false,
       ],
       [
-        "an openapi tool that does not exist",
-        "erp__nosuchtool",
-        "erp",
-        "tool_not_found",
-        "MCP tool not found",
-        false,
-      ],
-      [
         "JSON-RPC error inside a 200",
         "faulty__rpcerror",
         "faulty",
@@ -434,7 +426,17 @@ describe.each(["full", "metadata_only"] as const)(
         "tool 'erp__failalways' is not available",
         "permission_denied", "MCP tool access denied",
       ],
-    ] as const)("invalid tool namespace %s %s", async ([path, name, message, errorClass, errorMessage], ctx) => {
+      [
+        "/mcp", "erp__nosuchtool",
+        "unknown tool 'erp__nosuchtool'",
+        "tool_not_found", "MCP tool not found",
+      ],
+      [
+        "/mcp/erp", "nosuchtool",
+        "unknown tool 'nosuchtool'",
+        "tool_not_found", "MCP tool not found",
+      ],
+    ] as const)("invalid tool name %s %s", async ([path, name, message, errorClass, errorMessage], ctx) => {
       if (!etcdReachable) return ctx.skip();
       const answer = await rpc("tools/call", { name, arguments: {} }, CALLER, path);
       expect(answer.status).toBe(200);

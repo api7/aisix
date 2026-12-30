@@ -42,7 +42,8 @@
 //!
 //! Management calls emit zero-token UsageEvents (parity with
 //! `/passthrough`, #699). When a **batch retrieve or list** first observes
-//! `status == "completed"`, the gateway downloads the output JSONL once
+//! a finished batch (completed, or failed, expired or cancelled with some
+//! lines run), the gateway downloads the output JSONL once
 //! (per-process dedup + a deterministic UUIDv5 `request_id` derived
 //! from the batch identity — the telemetry contract requires a UUID),
 //! aggregates per-line `usage`, and
@@ -61,7 +62,7 @@ use aisix_core::resource::ResourceEntry;
 use aisix_core::{Model, ProviderKey};
 use aisix_obs::{AccessLog, UsageEvent};
 use axum::body::Body;
-use axum::extract::{Multipart, Query, State};
+use axum::extract::{Multipart, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -70,7 +71,8 @@ use serde_json::Value;
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
-use crate::job_ids::{IdSigner, Owner, OWNER_METADATA_KEY};
+use crate::form_body::FormBody;
+use crate::job_ids::{IdSigner, JobModel, Owner, OWNER_METADATA_KEY};
 use crate::reject::AisixPath;
 use crate::state::ProxyState;
 
@@ -83,8 +85,8 @@ use crate::state::ProxyState;
 const AZURE_JOBS_API_VERSION: &str = "2024-10-21";
 
 /// Timeout for the background output-file download of the batch cost
-/// attribution task. Deliberately generous — completed batch output
-/// files can be large, and the task runs detached from any caller.
+/// attribution task. Deliberately generous — a batch's output file can be
+/// large, and the task runs detached from any caller.
 const BATCH_ATTRIBUTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 // ─────────────────────────── id codec ───────────────────────────
@@ -117,6 +119,9 @@ pub(crate) fn require_safe_upstream_id(raw: &str) -> Result<(), ProxyError> {
 /// The Model + ProviderKey a jobs request routes through.
 pub(crate) struct JobTarget {
     pub model_entry: Arc<ResourceEntry<Model>>,
+    /// The name the request addressed the Model by: the one it sent, or the
+    /// one recorded in the id it sent. A wildcard row serves many.
+    requested: String,
     pub pk_entry: Arc<ResourceEntry<ProviderKey>>,
     pub secret: String,
     pub adapter: Adapter,
@@ -137,19 +142,19 @@ impl JobTarget {
     fn display_name(&self) -> &str {
         &self.model_entry.value.display_name
     }
+    /// What an object created through this target records.
+    fn job_model(&self) -> JobModel {
+        JobModel {
+            name: self.requested.clone(),
+            id: Some(self.model_entry.id.clone()),
+        }
+    }
     fn provider_label(&self) -> &str {
         self.model_entry.value.provider.as_deref().unwrap_or("")
     }
 
     fn configured_credential(&self) -> Option<&ResourceEntry<ProviderKey>> {
-        let slot = if self.adapter == Adapter::AzureOpenai
-            && !aisix_provider_azure_openai::uses_entra_credentials(&self.secret)
-        {
-            "api-key"
-        } else {
-            "authorization"
-        };
-        (!self.forwarded_client.claims(slot)).then_some(self.pk_entry.as_ref())
+        (!self.forwarded_client.brings_credential()).then_some(self.pk_entry.as_ref())
     }
 }
 
@@ -168,16 +173,16 @@ fn explicit_model(params: &HashMap<String, String>, headers: &HeaderMap) -> Opti
     }
     headers
         .get("x-aisix-model")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
+        // A Model name is UTF-8; a header that is not names no Model, which
+        // is not the same as naming none.
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_string())
         .filter(|m| !m.is_empty())
-        .map(str::to_string)
 }
 
 /// Resolve the routing target for a jobs request.
 ///
 /// `wanted = None` falls back to the first non-routing Model the key can
-/// access whose ProviderKey uses a supported adapter (LiteLLM's
+/// access from its address whose ProviderKey uses a supported adapter (LiteLLM's
 /// `custom_llm_provider="openai"` default). Deterministic operation
 /// should pass an explicit model — documented in the proxy docs.
 pub(crate) fn resolve_target(
@@ -186,37 +191,40 @@ pub(crate) fn resolve_target(
     wanted: Option<&str>,
     client_ctx: &ClientContext,
 ) -> Result<JobTarget, ProxyError> {
-    let model_entry = match wanted {
+    let (model_entry, requested) = match wanted {
         Some(name) => {
             let entry = crate::model_resolve::resolve_model(snapshot, name)
                 .ok_or_else(|| ProxyError::ModelNotFound(name.to_string()))?;
-            if !auth.key().can_access(snapshot, name) {
-                return Err(ProxyError::ModelForbidden(name.to_string()));
-            }
-            let m = &entry.value;
-            if m.is_routing() || m.is_ensemble() || m.is_semantic() {
-                return Err(ProxyError::InvalidRequest(format!(
-                    "model {name:?} is a virtual router; files/batches/fine-tuning \
-                     requests must route to a direct model"
-                )));
-            }
-            entry
+            check_addressed_model(snapshot, auth, name, &entry.value)?;
+            (entry, name.to_string())
         }
-        None => snapshot
-            .models
-            .entries()
-            .into_iter()
-            .find(|e| {
-                let m = &e.value;
-                !m.is_routing()
-                    && !m.is_ensemble()
-                    && !m.is_semantic()
-                    && !m.display_name.contains('*')
-                    && auth.key().can_access(snapshot, &m.display_name)
-                    && m.provider_key_id
-                        .as_deref()
-                        .and_then(|id| snapshot.provider_keys.get_by_id(id))
-                        .is_some_and(|pk| supported_adapter(&pk.value).is_some())
+        None => {
+            let usable: Vec<_> = snapshot
+                .models
+                .entries()
+                .into_iter()
+                .filter(|e| {
+                    let m = &e.value;
+                    !m.is_routing()
+                        && !m.is_ensemble()
+                        && !m.is_semantic()
+                        && !m.display_name.contains('*')
+                        && auth.key().can_access(snapshot, &m.display_name)
+                        && m.provider_key_id
+                            .as_deref()
+                            .and_then(|id| snapshot.provider_keys.get_by_id(id))
+                            .is_some_and(|pk| supported_adapter(&pk.value).is_some())
+                })
+                .collect();
+            usable
+                .iter()
+                .find(|e| e.value.ip_allowed(&client_ctx.source_ip))
+                // Refused by its address, not told there is no such Model.
+                .or(usable.first())
+                .cloned()
+            .map(|entry| {
+                let name = entry.value.display_name.clone();
+                (entry, name)
             })
             .ok_or_else(|| {
                 ProxyError::InvalidRequest(
@@ -224,10 +232,54 @@ pub(crate) fn resolve_target(
                      pass `model` (query/header/form field) to select the routing model"
                         .into(),
                 )
-            })?,
+            })?
+        }
     };
     crate::attribution::note_requested_model(&model_entry.value.display_name, &model_entry.id);
 
+    target_through(snapshot, model_entry, requested, client_ctx)
+}
+
+/// The target of a request that names an object by id: the Model the object
+/// was created through, whatever it is called by now.
+fn resolve_recorded_target(
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    recorded: &JobModel,
+    client_ctx: &ClientContext,
+) -> Result<JobTarget, ProxyError> {
+    let (entry, name) =
+        crate::model_resolve::find_recorded_model(snapshot, recorded.id.as_deref(), &recorded.name)
+            .ok_or_else(|| ProxyError::ModelNotFound(recorded.name.clone()))?;
+    crate::model_resolve::note_addressed_model(&name, &entry);
+    check_addressed_model(snapshot, auth, &name, &entry.value)?;
+    target_through(snapshot, entry, name, client_ctx)
+}
+
+fn check_addressed_model(
+    snapshot: &aisix_core::AisixSnapshot,
+    auth: &AuthenticatedKey,
+    name: &str,
+    model: &Model,
+) -> Result<(), ProxyError> {
+    if !auth.key().can_access(snapshot, name) {
+        return Err(ProxyError::ModelForbidden(name.to_string()));
+    }
+    if model.is_routing() || model.is_ensemble() || model.is_semantic() {
+        return Err(ProxyError::InvalidRequest(format!(
+            "model {name:?} is a virtual router; files/batches/fine-tuning \
+             requests must route to a direct model"
+        )));
+    }
+    Ok(())
+}
+
+fn target_through(
+    snapshot: &aisix_core::AisixSnapshot,
+    model_entry: Arc<ResourceEntry<Model>>,
+    requested: String,
+    client_ctx: &ClientContext,
+) -> Result<JobTarget, ProxyError> {
     let model = &model_entry.value;
     crate::dispatch::check_ip_access(model, &client_ctx.source_ip)?;
 
@@ -253,6 +305,7 @@ pub(crate) fn resolve_target(
     let extra_headers = aisix_gateway::resolve_default_headers(&header_ctx);
     Ok(JobTarget {
         model_entry,
+        requested,
         pk_entry,
         secret,
         adapter,
@@ -286,56 +339,63 @@ fn upstream_url(target: &JobTarget, path: &str, query: &str) -> Result<String, P
                 target.pk_entry.value.api_base.as_deref(),
             )
             .map_err(ProxyError::Bridge)?;
-            let has_api_version = query
-                .split('&')
-                .any(|pair| pair.split('=').next() == Some("api-version"));
-            let mut url = azure_jobs_url(
+            Ok(azure_jobs_url(
                 &base,
                 target.pk_entry.value.api_version.as_deref(),
                 path,
-                has_api_version,
-            );
-            // The v1 route takes no api-version, the caller's included.
-            let query = if aisix_provider_azure_openai::dated_api_version(
-                target.pk_entry.value.api_version.as_deref(),
-                "",
-            )
-            .is_none()
-            {
-                query
-                    .split('&')
-                    .filter(|pair| pair.split('=').next() != Some("api-version"))
-                    .collect::<Vec<_>>()
-                    .join("&")
-            } else {
-                query.to_string()
-            };
-            if !query.is_empty() {
-                url.push(if url.contains('?') { '&' } else { '?' });
-                url.push_str(&query);
-            }
-            Ok(url)
+                query,
+            ))
         }
         // resolve_target only admits the two adapters above.
         _ => unreachable!("unsupported adapter reached upstream_url"),
     }
 }
 
-/// The Azure jobs URL for `path`, before the client's query: the dated
-/// route `{base}/openai{path}?api-version=…` (the key's `api_version`, else
-/// [`AZURE_JOBS_API_VERSION`]; left off when the client sent its own), or
-/// the v1 route `{base}/openai/v1{path}` with none.
-fn azure_jobs_url(
-    base: &str,
-    api_version: Option<&str>,
-    path: &str,
-    client_sent_api_version: bool,
-) -> String {
-    match aisix_provider_azure_openai::dated_api_version(api_version, AZURE_JOBS_API_VERSION) {
-        Some(_) if client_sent_api_version => format!("{base}/openai{path}"),
-        Some(version) => format!("{base}/openai{path}?api-version={version}"),
-        None => format!("{base}/openai/v1{path}"),
+/// The Azure jobs URL for `path` and the client's `query`: the dated route
+/// `{base}/openai{path}?api-version=…` (the client's version, else the key's
+/// `api_version`, else [`AZURE_JOBS_API_VERSION`]), or the v1 route
+/// `{base}/openai/v1{path}`, which takes none, the client's included.
+fn azure_jobs_url(base: &str, api_version: Option<&str>, path: &str, query: &str) -> String {
+    let is_version = |pair: &&str| pair.split('=').next() == Some("api-version");
+    let dated = aisix_provider_azure_openai::dated_api_version(api_version, AZURE_JOBS_API_VERSION);
+    let (mut url, query) = match dated {
+        Some(_) if query.split('&').any(|pair| is_version(&pair)) => {
+            (format!("{base}/openai{path}"), query.to_string())
+        }
+        Some(version) => (
+            format!("{base}/openai{path}?api-version={version}"),
+            query.to_string(),
+        ),
+        None => (
+            format!("{base}/openai/v1{path}"),
+            query
+                .split('&')
+                .filter(|pair| !is_version(pair))
+                .collect::<Vec<_>>()
+                .join("&"),
+        ),
+    };
+    if !query.is_empty() {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(&query);
     }
+    url
+}
+
+/// The client's `api-version` pair of `raw_query`, for a call that forwards
+/// nothing else of it. Only Azure takes one.
+fn api_version_query(adapter: Adapter, raw_query: Option<&str>) -> &str {
+    if adapter != Adapter::AzureOpenai {
+        return "";
+    }
+    raw_query
+        .unwrap_or("")
+        .split('&')
+        .find(|pair| {
+            pair.strip_prefix("api-version=")
+                .is_some_and(|v| !v.is_empty())
+        })
+        .unwrap_or("")
 }
 
 /// Client query pairs forwarded upstream — routing hints are gateway-only.
@@ -354,7 +414,7 @@ fn forwardable_query(raw_query: Option<&str>) -> String {
 enum UpstreamBody {
     Empty,
     Json(Bytes),
-    Multipart(reqwest::multipart::Form),
+    Multipart(FormBody),
 }
 
 /// How the wait for an upstream is bounded.
@@ -400,6 +460,7 @@ async fn send_upstream(
     body: UpstreamBody,
     request_id: &str,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
+    let started = Instant::now();
     let resp = open_upstream(
         state,
         target,
@@ -410,7 +471,7 @@ async fn send_upstream(
         ReadBudget::Whole,
     )
     .await?;
-    read_upstream(state, target, resp, None).await
+    read_upstream(state, target, resp, None, started).await
 }
 
 /// Send one upstream request with per-adapter auth and cooldown accounting
@@ -433,12 +494,34 @@ async fn open_upstream(
         url,
     );
 
-    // Gateway-owned headers go into the map first; the operator / client set
-    // is merged on top and skips any name already there.
+    // Gateway-owned headers, the body's own among them, go into the map
+    // first; the operator / client set is merged on top and skips any name
+    // already there.
     // `RequestBuilder::header` APPENDS on a repeat name, so building the map
     // is what keeps a colliding operator header from putting two values of
     // e.g. `x-aisix-request-id` on the wire.
     let mut headers = HeaderMap::new();
+    let body = match body {
+        // The client sends no length for a request without a body, and some
+        // upstreams answer these methods 411 without one.
+        UpstreamBody::Empty => {
+            if matches!(method, Method::POST | Method::PUT | Method::PATCH) {
+                headers.insert(header::CONTENT_LENGTH, HeaderValue::from(0));
+            }
+            None
+        }
+        UpstreamBody::Json(bytes) => {
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            Some(bytes.into())
+        }
+        UpstreamBody::Multipart(form) => {
+            form.insert_headers(&mut headers);
+            Some(form.into_body())
+        }
+    };
     let deadline = match budget {
         ReadBudget::Whole => {
             crate::routing::effective_timeouts(
@@ -451,55 +534,25 @@ async fn open_upstream(
         ReadBudget::PerChunk => stream_budget(state, target),
     };
     let token_started = Instant::now();
-    let auth_header = match target.adapter {
-        // An Entra ID client-credentials secret is exchanged for a bearer
-        // token, as on every other Azure route; a resource key goes out as
-        // `api-key`.
-        Adapter::AzureOpenai => {
-            let credential =
-                aisix_provider_azure_openai::resolve_credential(&target.secret, deadline)
-                    .await
-                    .map_err(ProxyError::Bridge)?;
-            let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
-                .map_err(ProxyError::Bridge)?;
-            headers.insert(name.clone(), value);
-            name
-        }
-        _ => {
-            if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {}", target.secret)) {
-                headers.insert(header::AUTHORIZATION, v);
-            }
-            header::AUTHORIZATION
-        }
-    };
-    let deadline = deadline.map(|d| d.saturating_sub(token_started.elapsed()));
     if let Ok(v) = axum::http::HeaderValue::from_str(request_id) {
         headers.insert(axum::http::HeaderName::from_static("x-aisix-request-id"), v);
     }
-    for (name, value) in &target.extra_headers {
-        if !headers.contains_key(name) {
-            headers.insert(name.clone(), value.clone());
-        }
-    }
-    // Last, and overwriting: an operator who forwards the caller's own
-    // credential into the slot the gateway just filled is choosing it over
-    // the gateway's, and the upstream must receive exactly one.
-    target.forwarded_client.apply(&mut headers);
+    insert_account_headers(
+        &mut headers,
+        target.adapter,
+        &target.secret,
+        &target.extra_headers,
+        &target.forwarded_client,
+        deadline,
+    )
+    .await
+    .map_err(ProxyError::Bridge)?;
+    let deadline = deadline.map(|d| d.saturating_sub(token_started.elapsed()));
 
     builder = builder.headers(headers);
-
-    builder = match body {
-        // The client sends no length for a request without a body, and some
-        // upstreams answer these methods 411 without one.
-        UpstreamBody::Empty if matches!(method, Method::POST | Method::PUT | Method::PATCH) => {
-            builder.header(header::CONTENT_LENGTH, 0)
-        }
-        UpstreamBody::Empty => builder,
-        UpstreamBody::Json(bytes) => builder
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(bytes),
-        UpstreamBody::Multipart(form) => builder.multipart(form),
-    };
+    if let Some(body) = body {
+        builder = builder.body::<reqwest::Body>(body);
+    }
 
     let head_deadline = match budget {
         ReadBudget::Whole => {
@@ -512,7 +565,7 @@ async fn open_upstream(
     };
 
     crate::attribution::note_upstream_wait_begin();
-    let caller_credential = target.forwarded_client.claims(auth_header.as_str());
+    let caller_credential = target.forwarded_client.brings_credential();
     aisix_gateway::response_tap::note_upstream_credential(caller_credential);
     let send_started = Instant::now();
     let sent = async {
@@ -546,6 +599,47 @@ async fn open_upstream(
     )
 }
 
+/// Add what identifies the upstream account to `headers`, which already hold
+/// the gateway's own: the credential, then the ProviderKey's configured
+/// headers.
+async fn insert_account_headers(
+    headers: &mut HeaderMap,
+    adapter: Adapter,
+    secret: &str,
+    extra: &[(header::HeaderName, HeaderValue)],
+    forwarded: &aisix_gateway::ForwardedClientHeaders,
+    deadline: Option<Duration>,
+) -> Result<(), aisix_gateway::BridgeError> {
+    let slot = match adapter {
+        // An Entra ID client-credentials secret is exchanged for a bearer
+        // token, as on every other Azure route; a resource key goes out as
+        // `api-key`.
+        Adapter::AzureOpenai => {
+            let credential =
+                aisix_provider_azure_openai::resolve_credential(secret, deadline).await?;
+            let (name, value) = aisix_provider_azure_openai::auth_header(&credential)?;
+            headers.insert(name.clone(), value);
+            name
+        }
+        _ => {
+            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {secret}")) {
+                headers.insert(header::AUTHORIZATION, v);
+            }
+            header::AUTHORIZATION
+        }
+    };
+    for (name, value) in extra {
+        if !headers.contains_key(name) {
+            headers.insert(name.clone(), value.clone());
+        }
+    }
+    // Last, and overwriting: an operator who forwards the caller's own
+    // credential into the slot the gateway just filled is choosing it over
+    // the gateway's, and the upstream must receive exactly one.
+    forwarded.apply(headers, slot.as_str());
+    Ok(())
+}
+
 fn timed_out(after: Duration) -> aisix_gateway::BridgeError {
     aisix_gateway::BridgeError::Timeout {
         elapsed_ms: after.as_millis() as u64,
@@ -560,13 +654,14 @@ async fn read_upstream(
     target: &JobTarget,
     resp: reqwest::Response,
     deadline: Option<Duration>,
+    started: Instant,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
     let status = resp.status();
     let headers = resp.headers().clone();
     let read = async {
         aisix_gateway::upstream_body(resp).await.map_err(|e| {
             if status.is_success() {
-                aisix_gateway::upstream_body_read_error(&e)
+                aisix_gateway::upstream_body_read_error(&e, started)
             } else {
                 aisix_gateway::BridgeError::upstream_body_unread(status.as_u16(), &e)
             }
@@ -601,8 +696,25 @@ async fn read_upstream(
 /// keys, syntax or escape sequences. A body that is not one JSON document
 /// within the scanner's limits is read as sent.
 fn job_body_text(body: &[u8]) -> String {
-    crate::json_splice::collect_string_values(body)
+    use crate::json_splice::PathSeg;
+    // The owner token the gateway writes is no text of the caller's or the
+    // provider's.
+    let owner_token = |path: &[PathSeg]| {
+        let key = |seg: &PathSeg, name: &str| matches!(seg, PathSeg::Key(k) if k == name);
+        let object = match path {
+            [data, PathSeg::Index(_), object @ ..] if key(data, "data") => object,
+            object => object,
+        };
+        matches!(object, [m, k] if key(m, "metadata") && key(k, OWNER_METADATA_KEY))
+    };
+    crate::json_splice::collect_string_values_where(body, |path| !owner_token(path))
         .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned())
+}
+
+fn remove_owner_token(v: &mut Value) {
+    if let Some(Value::Object(metadata)) = v.get_mut("metadata") {
+        metadata.shift_remove(OWNER_METADATA_KEY);
+    }
 }
 
 /// Run the resolved input-guardrail chain over an opaque blob (whole-body
@@ -634,7 +746,7 @@ async fn scan_input_blob(
         *applied = chain.applied().to_vec();
     }
     let chat = aisix_gateway::ChatFormat::new(
-        target.display_name(),
+        target.requested.as_str(),
         vec![aisix_gateway::ChatMessage::user(job_body_text(blob))],
     );
     let (verdict, hits) =
@@ -718,7 +830,7 @@ async fn scan_output_blob(
         logprobs: None,
         more_choices: Vec::new(),
         id: String::new(),
-        model: target.display_name().to_string(),
+        model: target.requested.clone(),
         message: aisix_gateway::ChatMessage::assistant(job_body_text(blob)),
         finish_reason: aisix_gateway::FinishReason::Stop,
         usage: aisix_gateway::UsageStats::default(),
@@ -779,12 +891,15 @@ const ID_FIELDS: &[&str] = &[
 /// caller that happens to read it.
 #[derive(Clone, Copy)]
 struct Rewrite<'a> {
-    model: &'a str,
+    model: &'a JobModel,
     owner: &'a Owner,
     signer: &'a IdSigner,
 }
 
 fn rewrite_response_ids(v: &mut Value, rewrite: Rewrite<'_>) {
+    // The owner token is the gateway's bookkeeping, not the caller's
+    // metadata.
+    remove_owner_token(v);
     let Some(obj) = v.as_object_mut() else { return };
     let sign = |s: &mut String| {
         if !s.is_empty() {
@@ -803,11 +918,6 @@ fn rewrite_response_ids(v: &mut Value, rewrite: Rewrite<'_>) {
                 sign(s);
             }
         }
-    }
-    // The owner token is the gateway's bookkeeping, not the caller's
-    // metadata.
-    if let Some(Value::Object(metadata)) = obj.get_mut("metadata") {
-        metadata.shift_remove(OWNER_METADATA_KEY);
     }
 }
 
@@ -901,6 +1011,8 @@ fn emit_job_usage_event(
     status_code: u16,
     // What cut a relayed body short after its head went out.
     relay_failure: Option<crate::attempt::StreamFailure>,
+    // Since the handler had the request's body, and since the request arrived.
+    upstream_elapsed: Duration,
     elapsed: Duration,
     client: &ClientContext,
     guardrail_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -934,9 +1046,8 @@ fn emit_job_usage_event(
         // `requested_model` names here, including the auto-selected one.
         requested_model_id: target.model_entry.id.clone(),
         status_code,
-        // Single-attempt endpoint: the attempt spans the whole request, so
-        // the upstream figure and what the caller waited for coincide.
-        upstream_latency_ms: crate::attempt::measured_ms(elapsed),
+        // Single-attempt endpoint: the attempt spans the handler's whole run.
+        upstream_latency_ms: crate::attempt::measured_ms(upstream_elapsed),
         downstream_latency_ms: crate::attempt::measured_ms(elapsed),
         inbound_protocol: "openai".to_string(),
         client_source_ip: client.source_ip.clone(),
@@ -1030,7 +1141,8 @@ fn finish(
     path: String,
     auth: &AuthenticatedKey,
     client: &ClientContext,
-    started: Instant,
+    // When the handler had the request's body.
+    dispatch_started: Instant,
     request_id: String,
     result: Result<(Response, JobTarget), ProxyError>,
     monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -1039,6 +1151,7 @@ fn finish(
     bypass: String,
     applied: Vec<aisix_core::AppliedGuardrail>,
 ) -> Response {
+    let started = crate::attribution::request_started();
     let elapsed = started.elapsed();
     // `path` carries the real job/file id — bounded route template only.
     let endpoint = crate::normalize_endpoint_label(&path);
@@ -1099,6 +1212,7 @@ fn finish(
                         &target,
                         if ended == 200 { status } else { ended },
                         failure,
+                        dispatch_started.elapsed(),
                         started.elapsed(),
                         &client,
                         monitor_hits,
@@ -1141,6 +1255,7 @@ fn finish(
                 &target,
                 status,
                 None,
+                dispatch_started.elapsed(),
                 elapsed,
                 client,
                 monitor_hits,
@@ -1255,6 +1370,7 @@ pub(crate) async fn create_file(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
@@ -1378,10 +1494,10 @@ pub(crate) async fn create_file(
             .zip(target.model_entry.value.model_name.as_deref())
             .filter(|(alias, upstream)| alias != upstream);
         let ids = crate::job_ids::IdOpener::new(&state, snapshot, &auth);
-        let mut form = reqwest::multipart::Form::new();
+        let mut form = FormBody::new();
         for part in parts {
-            form = match part {
-                FilePart::Text(name, value) => form.text(name, value),
+            match part {
+                FilePart::Text(name, value) => form.part(&name, None, None, Bytes::from(value)),
                 FilePart::File {
                     name,
                     content_type,
@@ -1402,18 +1518,14 @@ pub(crate) async fn create_file(
                         None => None,
                     };
                     let bytes = renamed.map_or(bytes, Bytes::from);
-                    // Over the `Bytes` itself, not a `Vec` copy of the file.
-                    let len = bytes.len() as u64;
-                    let mut part =
-                        reqwest::multipart::Part::stream_with_length(bytes, len).file_name(name);
-                    if let Some(ct) = content_type {
-                        part = part.mime_str(&ct).map_err(|e| {
+                    if let Some(ct) = &content_type {
+                        crate::form_body::check_media_type(ct).map_err(|e| {
                             ProxyError::InvalidRequest(format!("invalid file content-type: {e}"))
                         })?;
                     }
-                    form.part("file", part)
+                    form.part("file", Some(&name), content_type.as_deref(), bytes);
                 }
-            };
+            }
         }
 
         let _reservation = crate::quota::enforce_single_attempt(
@@ -1421,7 +1533,7 @@ pub(crate) async fn create_file(
             snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                wanted.as_deref().unwrap_or(target.display_name()),
+                &target.requested,
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -1431,7 +1543,11 @@ pub(crate) async fn create_file(
         )
         .await?;
 
-        let url = upstream_url(&target, "/files", "")?;
+        let url = upstream_url(
+            &target,
+            "/files",
+            api_version_query(target.adapter, query.as_deref()),
+        )?;
         let (status, resp_headers, bytes) = send_upstream(
             &state,
             &target,
@@ -1442,7 +1558,7 @@ pub(crate) async fn create_file(
         )
         .await?;
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &target.job_model(),
             owner: &Owner::of(&auth),
             signer: &signer,
         };
@@ -1508,6 +1624,7 @@ pub(crate) async fn get_file(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -1520,6 +1637,7 @@ pub(crate) async fn get_file(
             log_path: format!("/v1/files/{id}"),
             upstream_path: "/files/{id}",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -1531,6 +1649,7 @@ pub(crate) async fn delete_file(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -1543,6 +1662,7 @@ pub(crate) async fn delete_file(
             log_path: format!("/v1/files/{id}"),
             upstream_path: "/files/{id}",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -1554,6 +1674,7 @@ pub(crate) async fn file_content(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     method: Method,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
@@ -1567,6 +1688,7 @@ pub(crate) async fn file_content(
             log_path: format!("/v1/files/{id}/content"),
             upstream_path: "/files/{id}/content",
             id,
+            query,
             rewrite_ids: false,
             relay_raw_body: Some(method),
         },
@@ -1589,25 +1711,32 @@ async fn check_input_models(
     auth: &AuthenticatedKey,
     target: &JobTarget,
     raw_file_id: &str,
-    source_ip: &str,
-    request_id: &str,
+    query: Option<&str>,
+    client: &ClientContext,
 ) -> Result<Option<(StatusCode, HeaderMap, Bytes)>, ProxyError> {
     use std::ops::ControlFlow;
 
-    let url = upstream_url(target, &format!("/files/{raw_file_id}/content"), "")?;
+    let url = upstream_url(
+        target,
+        &format!("/files/{raw_file_id}/content"),
+        api_version_query(target.adapter, query),
+    )?;
+    let started = Instant::now();
     let resp = open_upstream(
         state,
         target,
         Method::GET,
         &url,
         UpstreamBody::Empty,
-        request_id,
+        &client.request_id,
         ReadBudget::PerChunk,
     )
     .await?;
     let budget = stream_budget(state, target);
     if !resp.status().is_success() {
-        return read_upstream(state, target, resp, budget).await.map(Some);
+        return read_upstream(state, target, resp, budget, started)
+            .await
+            .map(Some);
     }
     // The file is not the answer to this request, so no failure row may
     // report it as one.
@@ -1625,8 +1754,8 @@ async fn check_input_models(
         match usable.first() {
             None if any_model => None,
             None => Some(ProxyError::BatchLineModelForbidden { model, line }),
-            Some(_) if usable.iter().any(|m| m.value.ip_allowed(source_ip)) => None,
-            Some(entry) => crate::dispatch::check_ip_access(&entry.value, source_ip)
+            Some(_) if usable.iter().any(|m| m.value.ip_allowed(&client.source_ip)) => None,
+            Some(entry) => crate::dispatch::check_ip_access(&entry.value, &client.source_ip)
                 .err()
                 .map(|_| ProxyError::BatchLineModelIpRestricted { model, line }),
         }
@@ -1657,7 +1786,7 @@ async fn check_input_models(
         ControlFlow::Continue(())
     })
     .await
-    .map_err(|e| aisix_gateway::upstream_body_read_error(&e));
+    .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started));
     let refused = match stalled.fired() {
         Some(timeout) => Err(timeout),
         None => refused,
@@ -1672,6 +1801,7 @@ pub(crate) async fn create_batch(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     // Result-wrapped so an extractor-layer 413 (chunked body over the
     // cap) maps to the OpenAI envelope instead of axum's stock
     // text/plain rejection — see completions.rs.
@@ -1727,8 +1857,9 @@ pub(crate) async fn create_batch(
         let signer = IdSigner::resolve(&state, &snapshot)?;
         let file = signer.open_for(&input_file_id, &auth)?;
         require_safe_upstream_id(&file.raw)?;
-        let target = resolve_target(&snapshot, &auth, Some(&file.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &file.model, &client)?;
         let owner = Owner::of(&auth);
+        let job_model = target.job_model();
 
         // Forward the provider wire shape: raw file id, no gateway-only
         // routing fields.
@@ -1738,12 +1869,14 @@ pub(crate) async fn create_batch(
             obj.shift_remove("provider");
         }
         if carries_owner_metadata(&target, crate::operation::BATCHES) {
-            stamp_owner(
-                &mut req_json,
-                signer.sign_owner(target.display_name(), &owner),
-            )?;
+            stamp_owner(&mut req_json, signer.sign_owner(&job_model, &owner))?;
+        } else {
+            // No caller's text either: it would go unscreened.
+            remove_owner_token(&mut req_json);
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
+        // Several times the size of the body, and nothing below reads it.
+        drop(req_json);
 
         scan_input_blob(
             &state,
@@ -1762,7 +1895,7 @@ pub(crate) async fn create_batch(
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                &target.requested,
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -1772,7 +1905,11 @@ pub(crate) async fn create_batch(
         )
         .await?;
 
-        let url = upstream_url(&target, "/batches", "")?;
+        let url = upstream_url(
+            &target,
+            "/batches",
+            api_version_query(target.adapter, query.as_deref()),
+        )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         // The lines, not the batch, name the models that run.
         let unreadable = if auth.key().can_access_all_models(&snapshot)
@@ -1789,8 +1926,8 @@ pub(crate) async fn create_batch(
                 &auth,
                 &target,
                 &file.raw,
-                &client.source_ip,
-                &request_id,
+                query.as_deref(),
+                &client,
             )
             .await?
         };
@@ -1821,7 +1958,7 @@ pub(crate) async fn create_batch(
         .await?;
         let (status, resp_headers, bytes) = response;
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &job_model,
             owner: &owner,
             signer: &signer,
         };
@@ -1853,6 +1990,7 @@ pub(crate) async fn get_batch(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     let started = Instant::now();
@@ -1870,13 +2008,13 @@ pub(crate) async fn get_batch(
         let signer = IdSigner::resolve(&state, &snapshot)?;
         let batch = signer.open_for(&id, &auth)?;
         require_safe_upstream_id(&batch.raw)?;
-        let target = resolve_target(&snapshot, &auth, Some(&batch.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &batch.model, &client)?;
         let _reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                &target.requested,
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -1886,7 +2024,11 @@ pub(crate) async fn get_batch(
         )
         .await?;
 
-        let url = upstream_url(&target, &format!("/batches/{}", batch.raw), "")?;
+        let url = upstream_url(
+            &target,
+            &format!("/batches/{}", batch.raw),
+            api_version_query(target.adapter, query.as_deref()),
+        )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let response = send_upstream(
             &state,
@@ -1908,7 +2050,7 @@ pub(crate) async fn get_batch(
                     &snapshot,
                     &batch.owner,
                     &client,
-                    BillingTarget::of(&target),
+                    BillingTarget::of(&target, query.as_deref()),
                     &batch.raw,
                     &v,
                 );
@@ -1928,7 +2070,7 @@ pub(crate) async fn get_batch(
         let (status, resp_headers, bytes) = response;
 
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &batch.model,
             owner: &batch.owner,
             signer: &signer,
         };
@@ -1960,6 +2102,7 @@ pub(crate) async fn cancel_batch(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -1972,6 +2115,7 @@ pub(crate) async fn cancel_batch(
             log_path: format!("/v1/batches/{id}/cancel"),
             upstream_path: "/batches/{id}/cancel",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -2007,6 +2151,7 @@ pub(crate) async fn create_ft_job(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     // Result-wrapped so an extractor-layer 413 (chunked body over the
     // cap) maps to the OpenAI envelope instead of axum's stock
     // text/plain rejection — see completions.rs.
@@ -2072,27 +2217,31 @@ pub(crate) async fn create_ft_job(
             }
             None => None,
         };
-        let target = resolve_target(&snapshot, &auth, Some(&training.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &training.model, &client)?;
         // Both files go to the training file's upstream account, which only
         // knows the validation file if it was uploaded there too.
         let validation = match validation {
             Some(v) => {
-                let same_account = crate::model_resolve::resolve_model(&snapshot, &v.model)
-                    .and_then(|m| m.value.provider_key_id.clone())
-                    .and_then(|pk| snapshot.provider_keys.get_by_id(&pk))
-                    .is_some_and(|pk| {
-                        let (a, b) = (&pk.value, &target.pk_entry.value);
-                        pk.id == target.pk_entry.id
-                            || (a.provider == b.provider
-                                && a.adapter == b.adapter
-                                && a.api_base == b.api_base
-                                && a.api_key == b.api_key)
-                    });
+                let same_account = crate::model_resolve::find_recorded_model(
+                    &snapshot,
+                    v.model.id.as_deref(),
+                    &v.model.name,
+                )
+                .and_then(|(m, _)| m.value.provider_key_id.clone())
+                .and_then(|pk| snapshot.provider_keys.get_by_id(&pk))
+                .is_some_and(|pk| {
+                    let (a, b) = (&pk.value, &target.pk_entry.value);
+                    pk.id == target.pk_entry.id
+                        || (a.provider == b.provider
+                            && a.adapter == b.adapter
+                            && a.api_base == b.api_base
+                            && a.api_key == b.api_key)
+                });
                 if !same_account {
                     return Err(ProxyError::InvalidRequest(format!(
                         "`validation_file` was uploaded through model {:?}, whose provider \
                          account differs from that of `training_file` (model {:?})",
-                        v.model, training.model
+                        v.model.name, training.model.name
                     )));
                 }
                 Some(v.raw)
@@ -2100,6 +2249,7 @@ pub(crate) async fn create_ft_job(
             None => None,
         };
         let owner = Owner::of(&auth);
+        let job_model = target.job_model();
 
         if let Some(obj) = req_json.as_object_mut() {
             obj.insert("training_file".into(), Value::String(training.raw));
@@ -2109,12 +2259,14 @@ pub(crate) async fn create_ft_job(
             obj.shift_remove("provider");
         }
         if carries_owner_metadata(&target, crate::operation::FINE_TUNING) {
-            stamp_owner(
-                &mut req_json,
-                signer.sign_owner(target.display_name(), &owner),
-            )?;
+            stamp_owner(&mut req_json, signer.sign_owner(&job_model, &owner))?;
+        } else {
+            // No caller's text either: it would go unscreened.
+            remove_owner_token(&mut req_json);
         }
         let out_body = Bytes::from(serde_json::to_vec(&req_json).unwrap_or_default());
+        // Several times the size of the body, and nothing below reads it.
+        drop(req_json);
 
         scan_input_blob(
             &state,
@@ -2133,7 +2285,7 @@ pub(crate) async fn create_ft_job(
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                &target.requested,
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -2143,7 +2295,11 @@ pub(crate) async fn create_ft_job(
         )
         .await?;
 
-        let url = upstream_url(&target, "/fine_tuning/jobs", "")?;
+        let url = upstream_url(
+            &target,
+            "/fine_tuning/jobs",
+            api_version_query(target.adapter, query.as_deref()),
+        )?;
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
         let response = send_upstream(
             &state,
@@ -2167,7 +2323,7 @@ pub(crate) async fn create_ft_job(
         .await?;
         let (status, resp_headers, bytes) = response;
         let rewrite = Rewrite {
-            model: target.display_name(),
+            model: &job_model,
             owner: &owner,
             signer: &signer,
         };
@@ -2199,6 +2355,7 @@ pub(crate) async fn get_ft_job(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -2211,6 +2368,7 @@ pub(crate) async fn get_ft_job(
             log_path: format!("/v1/fine_tuning/jobs/{id}"),
             upstream_path: "/fine_tuning/jobs/{id}",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -2222,6 +2380,7 @@ pub(crate) async fn cancel_ft_job(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
     client: ClientContext,
+    RawQuery(query): RawQuery,
     AisixPath(id): AisixPath<String>,
 ) -> Response {
     forward_simple(
@@ -2234,6 +2393,7 @@ pub(crate) async fn cancel_ft_job(
             log_path: format!("/v1/fine_tuning/jobs/{id}/cancel"),
             upstream_path: "/fine_tuning/jobs/{id}/cancel",
             id,
+            query,
             rewrite_ids: true,
             relay_raw_body: None,
         },
@@ -2283,7 +2443,7 @@ const LIST_MAX_LIMIT: usize = 100;
 /// each rewritten with ids signed for its own owner. A page is read until
 /// `limit` entries are kept, the upstream runs out, or
 /// [`MAX_LIST_PAGES`] pages have been read; `after` takes the id of the
-/// last entry the caller received. Every completed batch seen on the way
+/// last entry the caller received. Every finished batch seen on the way
 /// is settled for its creator, so a list followed by a download bills the
 /// batch like a retrieve does.
 #[allow(clippy::too_many_arguments)]
@@ -2356,7 +2516,7 @@ async fn list_owned(
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                wanted.as_deref().unwrap_or(target.display_name()),
+                &target.requested,
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -2370,10 +2530,13 @@ async fn list_owned(
         // an upstream body is held back from failure rows until it has
         // been screened.
         let output_chain = state.resolve_output_guardrails(&job_guardrail_context(&auth, &target));
+        let listed_through = target.job_model();
         let mut kept: Vec<Value> = Vec::new();
+        // The Model and owner each of `kept` signs its ids for.
+        let mut kept_for: Vec<(Option<JobModel>, Owner)> = Vec::new();
         let mut has_more = false;
         let mut budget_spent = false;
-        let mut settle: Vec<(String, Owner, String, Value)> = Vec::new();
+        let mut settle: Vec<(JobModel, Owner, String, Value)> = Vec::new();
         let mut envelope: Option<(StatusCode, HeaderMap, serde_json::Map<String, Value>)> = None;
         for page_no in 1..=MAX_LIST_PAGES {
             let mut query = passed.clone();
@@ -2419,7 +2582,7 @@ async fn list_owned(
                 .unwrap_or_default();
             let upstream_more = page.get("has_more").and_then(Value::as_bool) == Some(true);
             envelope = Some((status, resp_headers, page));
-            for mut entry in entries {
+            for entry in entries {
                 let Some(raw) = entry.get("id").and_then(Value::as_str).map(str::to_string) else {
                     continue;
                 };
@@ -2446,18 +2609,8 @@ async fn list_owned(
                 if let (true, Some(model)) = (surface == crate::operation::BATCHES, &model) {
                     settle.push((model.clone(), owner.clone(), raw.clone(), entry.clone()));
                 }
-                // A token with no room for its Model: the ids are minted
-                // for the Model this list went through, which reaches the
-                // same upstream account.
-                rewrite_response_ids(
-                    &mut entry,
-                    Rewrite {
-                        model: model.as_deref().unwrap_or(target.display_name()),
-                        owner: &owner,
-                        signer: &signer,
-                    },
-                );
                 kept.push(entry);
+                kept_for.push((model, owner));
             }
             if kept.len() == limit {
                 has_more |= upstream_more;
@@ -2474,35 +2627,24 @@ async fn list_owned(
         let Some((status, resp_headers, mut page)) = envelope else {
             unreachable!("MAX_LIST_PAGES reads at least one page");
         };
-        let first = kept.first().and_then(|e| e.get("id")).cloned();
-        let last = kept.last().and_then(|e| e.get("id")).cloned();
-        if page.contains_key("first_id") {
-            page.insert("first_id".into(), first.unwrap_or(Value::Null));
-        }
-        match (budget_spent, &after) {
-            // Scanning stopped short: `last_id` resumes where it did, so a
-            // caller whose entries lie further down still reaches them.
-            (true, Some(scanned)) => {
-                page.insert("last_id".into(), signer.sign_cursor(scanned, &auth).into());
-            }
-            _ if page.contains_key("last_id") => {
-                page.insert("last_id".into(), last.unwrap_or(Value::Null));
-            }
-            _ => {}
-        }
-        page.insert("data".into(), Value::Array(kept));
+        // What the caller receives is screened, not the whole account, and
+        // by the provider's ids, not the gateway's long signed ones.
         page.insert("has_more".into(), Value::Bool(has_more));
+        let has_first_id = page.shift_remove("first_id").is_some();
+        let has_last_id = page.shift_remove("last_id").is_some();
+        page.insert("data".into(), Value::Array(std::mem::take(&mut kept)));
         let response = (
             status,
             resp_headers,
             Bytes::from(serde_json::to_vec(&page).unwrap_or_default()),
         );
         for (model, owner, raw, entry) in &settle {
-            if let Some(billing) = BillingTarget::resolve(&snapshot, model) {
+            if let Some(billing) =
+                BillingTarget::resolve(&snapshot, model, &client, raw_query.as_deref())
+            {
                 maybe_attribute_batch(&state, &snapshot, owner, &client, billing, raw, entry);
             }
         }
-        // What the caller receives is screened, not the whole account.
         scan_output_blob(
             &output_chain,
             &target,
@@ -2514,7 +2656,41 @@ async fn list_owned(
             &mut applied,
         )
         .await?;
-        let (status, resp_headers, bytes) = response;
+        let (status, resp_headers, _) = response;
+        if let Some(Value::Array(screened)) = page.shift_remove("data") {
+            kept = screened;
+        }
+        for (entry, (model, owner)) in kept.iter_mut().zip(&kept_for) {
+            // A token with no room for its Model: the ids are minted for the
+            // Model this list went through, which reaches the same upstream
+            // account.
+            rewrite_response_ids(
+                entry,
+                Rewrite {
+                    model: model.as_ref().unwrap_or(&listed_through),
+                    owner,
+                    signer: &signer,
+                },
+            );
+        }
+        let first = kept.first().and_then(|e| e.get("id")).cloned();
+        let last = kept.last().and_then(|e| e.get("id")).cloned();
+        if has_first_id {
+            page.insert("first_id".into(), first.unwrap_or(Value::Null));
+        }
+        match (budget_spent, &after) {
+            // Scanning stopped short: `last_id` resumes where it did, so a
+            // caller whose entries lie further down still reaches them.
+            (true, Some(scanned)) => {
+                page.insert("last_id".into(), signer.sign_cursor(scanned, &auth).into());
+            }
+            _ if has_last_id => {
+                page.insert("last_id".into(), last.unwrap_or(Value::Null));
+            }
+            _ => {}
+        }
+        page.insert("data".into(), Value::Array(kept));
+        let bytes = Bytes::from(serde_json::to_vec(&page).unwrap_or_default());
         Ok((json_response(status, &resp_headers, bytes, None), target))
     }
     .await;
@@ -2547,6 +2723,8 @@ struct FwdSpec {
     upstream_path: &'static str,
     /// The id as the caller sent it; verified before anything else.
     id: String,
+    /// The caller's query string.
+    query: Option<String>,
     rewrite_ids: bool,
     /// Relay the upstream body verbatim (file content download) instead
     /// of JSON id rewriting: the caller's method, a `HEAD` being served as
@@ -2565,6 +2743,7 @@ async fn relay_file(
     request_id: &str,
     reservation: aisix_ratelimit::MultiReservation,
 ) -> Result<Response, ProxyError> {
+    let started = Instant::now();
     let upstream = open_upstream(
         state,
         target,
@@ -2606,7 +2785,7 @@ async fn relay_file(
             .as_ref()
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, move |outcome| {
+        let body = crate::audio::relay_bytes(chunks, stalled, expected_len, None, move |outcome| {
             let on_end = ended.0.lock().ok().and_then(|mut slot| slot.take());
             if let Some(f) = on_end {
                 f(outcome.reached_end, outcome.failure);
@@ -2629,7 +2808,8 @@ async fn relay_file(
         }
         resp
     } else {
-        let (status, headers, bytes) = read_upstream(state, target, upstream, budget).await?;
+        let (status, headers, bytes) =
+            read_upstream(state, target, upstream, budget, started).await?;
         let mut resp = Response::new(Body::from(bytes));
         *resp.status_mut() = status;
         if let Some(ct) = headers.get(header::CONTENT_TYPE) {
@@ -2673,14 +2853,14 @@ async fn forward_simple(
         let signer = IdSigner::resolve(&state, &snapshot)?;
         let owned = signer.open_for(&spec.id, &auth)?;
         require_safe_upstream_id(&owned.raw)?;
-        let target = resolve_target(&snapshot, &auth, Some(&owned.model), &client)?;
+        let target = resolve_recorded_target(&snapshot, &auth, &owned.model, &client)?;
 
         let reservation = crate::quota::enforce_single_attempt(
             &state,
             &snapshot,
             &auth,
             Some(&crate::quota::ModelRateLimit::from_model(
-                target.display_name(),
+                &target.requested,
                 &target.model_entry.id,
                 &target.model_entry.value,
             )),
@@ -2690,7 +2870,11 @@ async fn forward_simple(
         )
         .await?;
 
-        let url = upstream_url(&target, &spec.upstream_path.replace("{id}", &owned.raw), "")?;
+        let url = upstream_url(
+            &target,
+            &spec.upstream_path.replace("{id}", &owned.raw),
+            api_version_query(target.adapter, spec.query.as_deref()),
+        )?;
         if let Some(asked) = &spec.relay_raw_body {
             let resp = relay_file(&state, &target, &url, asked, &request_id, reservation).await?;
             return Ok((resp, target));
@@ -2727,7 +2911,7 @@ async fn forward_simple(
 
         let (status, resp_headers, bytes) = response;
         let rewrite = spec.rewrite_ids.then_some(Rewrite {
-            model: target.display_name(),
+            model: &owned.model,
             owner: &owned.owner,
             signer: &signer,
         });
@@ -2805,8 +2989,8 @@ fn batch_attribution_request_id(raw_batch_id: &str, idx: usize, multi: bool) -> 
 /// Batch output downloads in flight at once, process-wide.
 const MAX_CONCURRENT_ATTRIBUTIONS: usize = 8;
 
-static ATTRIBUTION_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ATTRIBUTIONS)));
+static ATTRIBUTION_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_ATTRIBUTIONS);
 
 /// The Model and credential a batch's usage is attributed and downloaded
 /// through.
@@ -2816,24 +3000,38 @@ struct BillingTarget {
     pk_entry: Arc<ResourceEntry<ProviderKey>>,
     secret: String,
     adapter: Adapter,
+    extra_headers: Vec<(header::HeaderName, HeaderValue)>,
+    forwarded_client: aisix_gateway::ForwardedClientHeaders,
+    /// [`api_version_query`] of the call that found the batch finished.
+    version_query: String,
 }
 
 impl BillingTarget {
-    fn of(target: &JobTarget) -> Self {
+    fn of(target: &JobTarget, raw_query: Option<&str>) -> Self {
         Self {
             model_id: target.model_entry.id.clone(),
             display_name: target.display_name().to_string(),
             pk_entry: target.pk_entry.clone(),
             secret: target.secret.clone(),
             adapter: target.adapter,
+            extra_headers: target.extra_headers.clone(),
+            forwarded_client: target.forwarded_client.clone(),
+            version_query: api_version_query(target.adapter, raw_query).to_string(),
         }
     }
 
     /// The batch's own Model, named by its owner token. Resolved without
     /// the observer's access check: billing follows the batch, not the
-    /// caller that listed it.
-    fn resolve(snapshot: &aisix_core::AisixSnapshot, model: &str) -> Option<Self> {
-        let model_entry = crate::model_resolve::resolve_model(snapshot, model)?;
+    /// caller that listed it. For the same reason none of that caller's own
+    /// headers are forwarded.
+    fn resolve(
+        snapshot: &aisix_core::AisixSnapshot,
+        model: &JobModel,
+        client: &ClientContext,
+        raw_query: Option<&str>,
+    ) -> Option<Self> {
+        let (model_entry, _) =
+            crate::model_resolve::find_recorded_model(snapshot, model.id.as_deref(), &model.name)?;
         let m = &model_entry.value;
         if m.is_routing() || m.is_ensemble() || m.is_semantic() {
             return None;
@@ -2847,12 +3045,23 @@ impl BillingTarget {
         let secret = crate::dispatch::require_api_key(&pk_entry.value, m)
             .ok()?
             .to_string();
+        let extra_headers =
+            aisix_gateway::resolve_default_headers(&crate::dispatch::upstream_header_ctx(
+                &pk_entry.value,
+                &pk_entry.id,
+                m,
+                &model_entry.id,
+                client,
+            ));
         Some(Self {
             model_id: model_entry.id.clone(),
             display_name: m.display_name.clone(),
             pk_entry,
             secret,
             adapter,
+            extra_headers,
+            forwarded_client: Default::default(),
+            version_query: api_version_query(adapter, raw_query).to_string(),
         })
     }
 }
@@ -2887,7 +3096,7 @@ fn creator_identity(
     caller
 }
 
-/// First-completed-observation hook: claim the batch in the process-lifetime
+/// Claim a finished batch when it is first observed, in the process-lifetime
 /// billed set (so this process attributes it once), then attribute usage in
 /// a detached task. Re-emission from a restarted process or another replica
 /// is deduplicated by the control plane on the deterministic `request_id`
@@ -2905,7 +3114,12 @@ fn maybe_attribute_batch(
     raw_batch_id: &str,
     batch: &Value,
 ) {
-    if batch.get("status").and_then(Value::as_str) != Some("completed") {
+    // Whatever ended it: the provider charges for the lines it ran, and has
+    // an output file only when there are any.
+    if !matches!(
+        batch.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "expired" | "cancelled")
+    ) {
         return;
     }
     let Some(output_file_id) = batch
@@ -2920,17 +3134,8 @@ fn maybe_attribute_batch(
         tracing::warn!(batch_id = %raw_batch_id, "batch output_file_id failed charset guard; skipping attribution");
         return;
     }
-    if state.billed_batches.contains(raw_batch_id) {
-        return; // already attributed by this process
-    }
-    // Each download reads a whole output file; past the bound the batch is
-    // left unclaimed, so a later retrieve or list settles it.
-    let Ok(slot) = Arc::clone(&ATTRIBUTION_SLOTS).try_acquire_owned() else {
-        tracing::debug!(batch_id = %raw_batch_id, "batch attribution deferred: downloads at capacity");
-        return;
-    };
     if !state.billed_batches.insert(raw_batch_id.to_string()) {
-        return;
+        return; // already attributed, or about to be, by this process
     }
 
     let state = state.clone();
@@ -2940,15 +3145,6 @@ fn maybe_attribute_batch(
     let api_key_id = caller.api_key_id.clone();
     let request_headers = client.request_headers.clone();
     let client_type = client.client_type().to_owned();
-    let BillingTarget {
-        model_id,
-        display_name,
-        pk_entry,
-        secret,
-        adapter,
-    } = billing;
-    let pk_id = pk_entry.id.to_string();
-    let pk_conn = pk_entry.value.upstream_connection();
     let raw_batch_id = raw_batch_id.to_string();
     let usage_request = state
         .usage_sink
@@ -2957,7 +3153,9 @@ fn maybe_attribute_batch(
 
     let livez = Arc::clone(&state.livez);
     livez.spawn_background(async move {
-        let _slot = slot;
+        // Each download reads a whole output file. Waited for here: nobody may
+        // ask about this batch again.
+        let _slot = ATTRIBUTION_SLOTS.acquire().await;
         if let Err(e) = attribute_batch_usage(
             &state,
             &resource_tags,
@@ -2966,13 +3164,7 @@ fn maybe_attribute_batch(
             &caller,
             &request_headers,
             &client_type,
-            &model_id,
-            &display_name,
-            &pk_id,
-            &secret,
-            adapter,
-            &pk_entry.value,
-            pk_conn.as_ref(),
+            &billing,
             &raw_batch_id,
             &output_file_id,
             usage_request.as_ref(),
@@ -2990,7 +3182,7 @@ fn maybe_attribute_batch(
     });
 }
 
-/// Download the completed batch's output JSONL and emit aggregated
+/// Download the finished batch's output JSONL and emit aggregated
 /// UsageEvents (one per provider-billed model appearing in the lines).
 /// LiteLLM parity: `_handle_completed_batch` → per-line usage/cost.
 #[allow(clippy::too_many_arguments)]
@@ -3002,18 +3194,14 @@ async fn attribute_batch_usage(
     caller: &aisix_gateway::CallerIdentity,
     request_headers: &std::collections::BTreeMap<String, String>,
     client_type: &str,
-    model_id: &str,
-    display_name: &str,
-    pk_id: &str,
-    secret: &str,
-    adapter: Adapter,
-    provider_key: &ProviderKey,
-    conn: Option<&aisix_core::models::provider_key::UpstreamConnection>,
+    billing: &BillingTarget,
     raw_batch_id: &str,
     output_file_id: &str,
     usage_request: Option<&Arc<aisix_obs::UsageRequest>>,
 ) -> Result<(), String> {
-    let url = match adapter {
+    let provider_key = &billing.pk_entry.value;
+    let pk_id = &billing.pk_entry.id;
+    let url = match billing.adapter {
         Adapter::AzureOpenai => {
             let base = aisix_provider_azure_openai::AzureUpstreamRef::api_base_url(
                 provider_key.api_base.as_deref(),
@@ -3023,7 +3211,7 @@ async fn attribute_batch_usage(
                 &base,
                 provider_key.api_version.as_deref(),
                 &format!("/files/{output_file_id}/content"),
-                false,
+                &billing.version_query,
             )
         }
         _ => {
@@ -3033,23 +3221,21 @@ async fn attribute_batch_usage(
         }
     };
 
-    let client = crate::http_client::client_for(conn);
-    let mut builder = client.get(&url).timeout(BATCH_ATTRIBUTION_TIMEOUT);
-    builder = match adapter {
-        Adapter::AzureOpenai => {
-            let credential = aisix_provider_azure_openai::resolve_credential(
-                secret,
-                Some(BATCH_ATTRIBUTION_TIMEOUT),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let (name, value) =
-                aisix_provider_azure_openai::auth_header(&credential).map_err(|e| e.to_string())?;
-            builder.header(name, value)
-        }
-        _ => builder.header(header::AUTHORIZATION, format!("Bearer {secret}")),
-    };
-    let resp = builder
+    let mut headers = HeaderMap::new();
+    insert_account_headers(
+        &mut headers,
+        billing.adapter,
+        &billing.secret,
+        &billing.extra_headers,
+        &billing.forwarded_client,
+        Some(BATCH_ATTRIBUTION_TIMEOUT),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let resp = crate::http_client::client_for(provider_key.upstream_connection().as_ref())
+        .get(&url)
+        .timeout(BATCH_ATTRIBUTION_TIMEOUT)
+        .headers(headers)
         .send()
         .await
         .map_err(|e| aisix_gateway::transport_error_message(&e))?;
@@ -3115,7 +3301,7 @@ async fn attribute_batch_usage(
     .map_err(|e| aisix_gateway::transport_error_message(&e))?;
 
     if per_model.is_empty() {
-        tracing::info!(batch_id = %raw_batch_id, "completed batch output contained no usage lines");
+        tracing::info!(batch_id = %raw_batch_id, "batch output contained no usage lines");
         return Ok(());
     }
 
@@ -3133,14 +3319,14 @@ async fn attribute_batch_usage(
             request_id,
             usage_request: usage_request.cloned(),
             occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
-            model_id: model_id.to_string(),
+            model_id: billing.model_id.clone(),
             api_key_id: api_key_id.to_string(),
-            requested_model: display_name.to_string(),
+            requested_model: billing.display_name.clone(),
             // A batch dispatches to one direct model, which is the entry
             // its caller addressed. Taken from the batch's own record, not
             // looked up by name: the poll runs long after the request, and
             // the model may have been renamed since.
-            requested_model_id: model_id.to_string(),
+            requested_model_id: billing.model_id.clone(),
             prompt_tokens: agg.prompt.min(u32::MAX as u64) as u32,
             completion_tokens: agg.completion.min(u32::MAX as u64) as u32,
             total_tokens: agg.total.recorded(),
@@ -3206,7 +3392,7 @@ async fn attribute_batch_usage(
             prompt_tokens = agg.prompt,
             completion_tokens = agg.completion,
             lines = agg.lines,
-            "attributed completed batch usage",
+            "attributed batch usage",
         );
     }
     Ok(())
@@ -3303,11 +3489,18 @@ mod tests {
         IdSigner::new(TEST_SIGNING_SECRET.as_bytes())
     }
 
+    fn recorded(model: &str) -> JobModel {
+        JobModel {
+            name: model.into(),
+            id: None,
+        }
+    }
+
     /// An id the gateway would have handed key `k-1` ([`apikey_entry`]).
     fn signed(raw: &str, model: &str) -> String {
         signer().sign_id(
             raw,
-            model,
+            &recorded(model),
             &Owner {
                 key_id: "k-1".into(),
                 team_id: None,
@@ -3317,7 +3510,7 @@ mod tests {
     }
 
     fn opened(id: &str) -> Option<(String, String)> {
-        signer().open_id(id).map(|o| (o.raw, o.model))
+        signer().open_id(id).map(|o| (o.raw, o.model.name))
     }
 
     fn build_app_with_sink(
@@ -3605,21 +3798,26 @@ mod tests {
     fn azure_jobs_url_follows_the_key_api_version() {
         let b = "https://acme.openai.azure.com";
         assert_eq!(
-            azure_jobs_url(b, None, "/files", false),
+            azure_jobs_url(b, None, "/files", ""),
             format!("{b}/openai/files?api-version={AZURE_JOBS_API_VERSION}")
         );
         assert_eq!(
-            azure_jobs_url(b, Some("2025-03-01-preview"), "/batches", false),
-            format!("{b}/openai/batches?api-version=2025-03-01-preview")
+            azure_jobs_url(b, Some("2025-03-01-preview"), "/batches", "after=b1"),
+            format!("{b}/openai/batches?api-version=2025-03-01-preview&after=b1")
         );
         // The client's own api-version is the one sent.
         assert_eq!(
-            azure_jobs_url(b, Some("2025-03-01-preview"), "/batches", true),
-            format!("{b}/openai/batches")
+            azure_jobs_url(
+                b,
+                Some("2025-03-01-preview"),
+                "/batches",
+                "api-version=2024-10-21"
+            ),
+            format!("{b}/openai/batches?api-version=2024-10-21")
         );
         for v in ["v1", "preview", "latest"] {
             assert_eq!(
-                azure_jobs_url(b, Some(v), "/fine_tuning/jobs", false),
+                azure_jobs_url(b, Some(v), "/fine_tuning/jobs", "api-version=2024-10-21"),
                 format!("{b}/openai/v1/fine_tuning/jobs")
             );
         }
@@ -4268,7 +4466,7 @@ mod tests {
 
         // The caller's own batch lies just past where the scan stopped.
         let mine = signer().sign_owner(
-            "jobs-a",
+            &recorded("jobs-a"),
             &Owner {
                 key_id: "k-1".into(),
                 team_id: None,

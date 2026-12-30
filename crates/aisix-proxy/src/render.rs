@@ -529,6 +529,7 @@ fn finish_to_str(f: &FinishReason) -> &str {
         FinishReason::ContentFilter => "content_filter",
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::Other(s) => s.as_str(),
+        FinishReason::Failed(_) => "error",
     }
 }
 

@@ -575,7 +575,9 @@ pub struct OpenAiChoice {
     pub finish_reason: Option<String>,
     #[serde(default)]
     pub logprobs: Option<aisix_gateway::Logprobs>,
-    /// Every other choice field, relayed to the caller as sent.
+    /// Every other choice field, relayed to the caller as sent. `error` among
+    /// them is the failure an aggregator (OpenRouter) reports when the
+    /// provider behind it broke off, beside `finish_reason: "error"`.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -832,7 +834,13 @@ fn choice_into_chat_choice(position: usize, c: OpenAiChoice, provider_key: &str)
     ChatChoice {
         index: c.index.unwrap_or(position as u32),
         message,
-        finish_reason: turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
+        finish_reason: match aisix_gateway::choice_failure(
+            c.finish_reason.as_deref(),
+            c.extra.get("error"),
+        ) {
+            Some(error) => FinishReason::Failed(error),
+            None => turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
+        },
         logprobs: c.logprobs,
         provider_fields: c.extra,
     }

@@ -1,5 +1,5 @@
 import { connect } from "node:net";
-import { EtcdClient, etcdEndpoint, etcdEndpointForPool, onCI } from "./etcd.js";
+import { EtcdClient, etcdEndpoint, etcdEndpointForPool, etcdRequired } from "./etcd.js";
 import { configuredEtcdEndpoints, forkBudget } from "./forks.js";
 
 /**
@@ -72,9 +72,8 @@ async function requireNamedRedis(): Promise<void> {
  *
  *   - on CI, every configured endpoint must answer. A skipped file on CI
  *     is a coverage hole, not a convenience.
- *   - locally, the same applies as soon as MORE THAN ONE endpoint is
- *     configured, because that is the partial-loss shape. A developer
- *     with no etcd at all, or one, keeps the quiet skip.
+ *   - locally, the same applies as soon as an endpoint is named in the
+ *     environment. A developer who names none keeps the quiet skip.
  */
 export async function setup(): Promise<void> {
   await requireNamedRedis();
@@ -94,7 +93,7 @@ export async function setup(): Promise<void> {
   const configured = configuredEtcdEndpoints().filter((e) => inUse.has(e));
   const endpoints = configured.length > 0 ? configured : [etcdEndpoint()];
 
-  if (!onCI() && endpoints.length < 2) return;
+  if (!etcdRequired()) return;
 
   const probes = await Promise.all(
     endpoints.map(async (endpoint) => ({
