@@ -1446,6 +1446,14 @@ pub(crate) fn current() -> Option<Resolved> {
     CURRENT.try_with(|a| a.get()).ok()
 }
 
+/// The name the current request addressed, empty when it resolved none yet.
+/// `None` outside a request.
+pub(crate) fn requested_model() -> Option<String> {
+    CURRENT
+        .try_with(|a| a.lock().resolved.requested_model.clone())
+        .ok()
+}
+
 pub(crate) fn sse_request() -> Option<Arc<crate::sse_diagnostics::SseRequest>> {
     CURRENT.try_with(|a| a.sse.clone()).ok().flatten()
 }
@@ -2605,11 +2613,13 @@ mod tests {
             ..Default::default()
         };
         scope(Arc::new(RequestAttribution::default()), async {
-            crate::request_metrics::record_e2e_downstream(
-                &metrics,
+            let downstream = Duration::from_millis(306);
+            metrics.record_request_e2e_latency(
                 labels,
-                Duration::from_millis(306),
+                aisix_obs::LatencySide::Downstream,
+                downstream,
             );
+            note_e2e_downstream(metrics.clone(), labels.into(), downstream);
             note_terminal_upstream(Duration::from_millis(307));
         })
         .await;
