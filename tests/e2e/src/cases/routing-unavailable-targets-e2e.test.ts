@@ -22,7 +22,7 @@ import {
 
 const CALLER = "sk-routing-unavailable-targets";
 const THRIFTY = "sk-routing-unavailable-targets-two-a-minute";
-const ONCE = "sk-routing-unavailable-targets-one-a-minute";
+const once = (router: string, endpoint: string) => `sk-once-${router}-${endpoint}`;
 // Targets no request can be served by: absent, on an absent key, or of a kind
 // a router does not dispatch to.
 const UNSERVABLE = ["ghost", "keyless", "embedder", "router"];
@@ -92,6 +92,14 @@ const ENDPOINTS: Record<string, [string, Record<string, unknown>]> = {
   responses: ["/v1/responses", { input: "hi" }],
   "count tokens": ["/v1/messages/count_tokens", { messages }],
   embeddings: ["/v1/embeddings", { input: "hi" }],
+};
+/** The endpoints a semantic router serves. */
+const ROUTED: Record<string, [string, Record<string, unknown>]> = {
+  chat: ENDPOINTS.chat!,
+  "chat-stream": ["/v1/chat/completions", { messages, stream: true }],
+  messages: ENDPOINTS.messages!,
+  responses: ENDPOINTS.responses!,
+  gemini: ["/v1beta/models/{model}:generateContent", { contents: [{ role: "user", parts: [{ text: "hi" }] }] }],
 };
 
 describe("model group targets that cannot serve", () => {
@@ -169,13 +177,23 @@ describe("model group targets that cannot serve", () => {
         routes: [{ name: "only", target: "good", examples: ["hi"] }],
       },
     });
+    // A key whose provider the gateway has no adapter for.
+    const noAdapter = await seed.createProviderKey({
+      display_name: "no-adapter-pk", provider: "in-house", adapter: undefined,
+      api_key: "sk-mock", api_base: upstream.url,
+    });
+    await direct("no-adapter", { provider_key_id: noAdapter.id });
+    await router("router-to-no-adapter", "no-adapter", "no-adapter");
     await direct("minute-limited", { rate_limit: { rpm: 1 } });
     await direct("day-limited", { rate_limit: { rpd: 1 } });
     await group("limited", ["minute-limited", "day-limited"]);
 
     for (const [key, extra] of [
       [CALLER, {}],
-      [ONCE, { rate_limit: { rpm: 1 } }],
+      ...Object.keys(ROUTED).flatMap((endpoint) =>
+        ["router-to-nothing", "router-to-no-adapter"].map(
+          (name) => [once(name, endpoint), { rate_limit: { rpm: 1 } }] as const,
+        )),
       [THRIFTY, { rate_limit: { rpm: 2 } }],
     ] as const) {
       await seed.createApiKey({
@@ -192,8 +210,8 @@ describe("model group targets that cannot serve", () => {
   });
 
   async function post(model: string, endpoint = "chat", extra: Record<string, unknown> = {}, key = CALLER) {
-    const [path, body] = ENDPOINTS[endpoint]!;
-    const res = await fetch(`${app!.proxyUrl}${path}`, {
+    const [path, body] = (ENDPOINTS[endpoint] ?? ROUTED[endpoint])!;
+    const res = await fetch(`${app!.proxyUrl}${path.replace("{model}", model)}`, {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
       body: JSON.stringify({ model, ...body, ...extra }),
@@ -358,13 +376,26 @@ describe("model group targets that cannot serve", () => {
     expect(statuses).toEqual([200, 200, 429]);
   });
 
-  test("a request whose router asked the deciding model counts, whatever became of it", async (ctx) => {
+  test.for(Object.keys(ROUTED))("a request whose router asked the deciding model and found no target counts: %s", async (endpoint, ctx) => {
     if (!app) return ctx.skip();
     await awaitWindowHeadroom();
+    const key = once("router-to-nothing", endpoint);
     // Refused before any call: its deciding model is not configured.
-    expect((await post("undecided", "messages", {}, ONCE)).status).toBe(503);
-    expect((await post("router-to-nothing", "messages", {}, ONCE)).status).toBe(500);
-    expect((await post("router-to-nothing", "messages", {}, ONCE)).status).toBe(429);
+    expect((await post("undecided", endpoint, {}, key)).status).toBe(503);
+    expect((await post("router-to-nothing", endpoint, {}, key)).status).toBe(500);
+    expect((await post("router-to-nothing", endpoint, {}, key)).status).toBe(429);
+  });
+
+  // Responses reaches such a target without an adapter, and Gemini finds it
+  // incompatible while it still looks for a target.
+  test.for(["chat", "chat-stream", "messages"])("a request whose routed target has no adapter does not count: %s", async (endpoint, ctx) => {
+    if (!app) return ctx.skip();
+    await awaitWindowHeadroom();
+    const key = once("router-to-no-adapter", endpoint);
+    for (let i = 0; i < 2; i++) {
+      const { status, text } = await post("router-to-no-adapter", endpoint, {}, key);
+      expect(status, text).toBe(503);
+    }
   });
 
   test("a model addressed directly still names the key it lacks", async (ctx) => {
