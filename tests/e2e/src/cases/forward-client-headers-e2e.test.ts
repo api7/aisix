@@ -965,7 +965,7 @@ describe("forward_client_headers e2e: one capability across every proxy face", (
     expect(seen.headers["content-type"]).toBe("application/json");
     expect(seen.headers[PLAIN_HEADER]).toBe("kept");
 
-    for (const version of [{}, { "anthropic-version": "2023-01-01" }]) {
+    for (const version of [{}, { "anthropic-version": "2023-01-01" }] as Record<string, string>[]) {
       const anthropic = await callRoute("configured-anthropic", { ...spoofed, ...version });
       expect(anthropic.headers["anthropic-version"]).toBe("2023-02-02");
       expect(occurrences(anthropic, "anthropic-version")).toBe(1);
