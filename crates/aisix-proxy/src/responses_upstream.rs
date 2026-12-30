@@ -1952,6 +1952,27 @@ mod tests {
         serde_json::from_value(body).unwrap()
     }
 
+    /// A client may merge two turns into one message, whose phases then name
+    /// positions in each turn's own text.
+    #[test]
+    fn phases_of_merged_turns_never_repeat_text() {
+        let mut before = TextSoFar::default();
+        let mut phases = Vec::new();
+        for text in ["", "Looking."] {
+            before.push(text);
+            phases.push(
+                json!({"phase": "commentary", "start": before.len, "before": before.digest()}),
+            );
+        }
+        phases.push(json!({"phase": "final_answer", "start": 0, "before": phases[0]["before"]}));
+        assert_eq!(
+            phased_messages("Looking.Found.Done.", &phases),
+            [
+                json!({"type": "message", "role": "assistant", "content": "Looking.Found.Done.", "phase": "final_answer"})
+            ]
+        );
+    }
+
     /// The events that end a response repeat its text and `logprobs`. However
     /// large they are, the answer that already streamed ends normally.
     #[tokio::test]

@@ -4786,16 +4786,12 @@ impl StateCarrier {
     /// Gemini answer signature or an annotation arriving after that is
     /// dropped: it could only be sealed after the answer, and a client reads
     /// the turn's last block as its answer. Gemini accepts the answer
-    /// replayed without its signature. `tool_open`: a tool_use block is open,
-    /// so text is held until the turn's end and a message's phase would
-    /// follow it; it is dropped too.
-    fn fold(&mut self, delta: &ChatDelta, content_started: bool, tool_open: bool) {
+    /// replayed without its signature.
+    fn fold(&mut self, delta: &ChatDelta, content_started: bool) {
         for item in &delta.reasoning_blocks {
             let position = (item.index as usize).min(self.items.len());
             aisix_gateway::reasoning_state::fold_delta(&mut self.items, item);
-            if (content_started && item.item.is_gemini_answer_signature())
-                || (tool_open && item.item.is_message_phase())
-            {
+            if content_started && item.item.is_gemini_answer_signature() {
                 self.dropped.push(position);
             }
         }
@@ -4970,7 +4966,7 @@ impl AnthropicSseEncoder {
 
         let mut events = Vec::new();
         if let Some(carrier) = self.carrier.as_mut() {
-            carrier.fold(&chunk.delta, self.content_started, self.open_tool.is_some());
+            carrier.fold(&chunk.delta, self.content_started);
         }
 
         // Claude's own thinking streams from its reasoning state, whose
@@ -5492,6 +5488,8 @@ impl AnthropicSseEncoder {
             self.redacted_block(events, &data);
         }
         if !self.held_text.is_empty() {
+            // Ahead of the text, which stays the turn's last block.
+            self.flush_carrier(events);
             let text = std::mem::take(&mut self.held_text);
             self.write_text(events, &text);
             if let Some(idx) = self.text_block_index.take() {

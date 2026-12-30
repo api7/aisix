@@ -180,7 +180,7 @@ class ResponsesUpstream {
     };
     const output: any[] = text.includes("cite a page") ? CITED
       : text.includes("without reasoning") ? [message]
-      : text.includes("think aloud and answer") ? [reasoning, message, {
+      : text.includes("think aloud and answer") ? [reasoning, message, ...(text.includes("around a call") ? [call] : []), {
         ...message, id: `msg_final_${n}`, phase: "final_answer",
         content: [{ type: "output_text", text: "All done.", annotations: [] }],
       }]
@@ -635,15 +635,16 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(kept.input.map((i: any) => i.type).slice(0, 4)).toEqual(["message", "reasoning", "message", "function_call"]);
         expect(kept.input[2]).toEqual({ type: "message", role: "assistant", content: "Hello there.", phase: "commentary" });
 
-        // Each message of one answer gets its own phase.
-        const both = await turn("think aloud and answer");
-        expect(both.input.slice(2, 4)).toEqual([
-          { type: "message", role: "assistant", content: "Hello there.", phase: "commentary" },
-          { type: "message", role: "assistant", content: "All done.", phase: "final_answer" },
-        ]);
-
-        // The answer stays the last block a Messages client reads.
-        if (!chat) expect(both.blocks.at(-1).type).toBe("text");
+        // Each message of one answer gets its own phase, and a streamed
+        // answer stays the last block a Messages client reads.
+        for (const ask of ["think aloud and answer", "think aloud and answer around a call"]) {
+          const both = await turn(ask);
+          expect(both.input.slice(2, 4), ask).toEqual([
+            { type: "message", role: "assistant", content: "Hello there.", phase: "commentary" },
+            { type: "message", role: "assistant", content: "All done.", phase: "final_answer" },
+          ]);
+          if (!chat && stream) expect(both.blocks.at(-1).type, ask).toBe("text");
+        }
 
         // Text rewritten since no longer divides where the messages did.
         const rewritten = await turn("think aloud and answer", (text) => text.replace("Hello there.", "Hi."));
