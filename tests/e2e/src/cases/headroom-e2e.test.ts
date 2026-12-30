@@ -13,7 +13,7 @@ import {
 } from "../harness/headroom-fixture.js";
 import {
   EtcdClient, ProxyClient, SeedClient, metricDelta, scrapeMetrics, slsLogsFor, spawnApp, startMockSls,
-  waitConfigPropagation, waitForSlsLog, type MockSls, type SpawnedApp,
+  waitConfigPropagation, waitForLogLine, waitForSlsLog, type MockSls, type SpawnedApp,
 } from "../harness/index.js";
 
 const CALLER_KEY = "sk-headroom-e2e-caller";
@@ -77,6 +77,7 @@ describe("Headroom compression and remote CCR", () => {
     app = await spawnApp({
       admin: false,
       exposeDebugHeaders: true,
+      logLevel: "info",
       extraEnv: { SLS_CRED_MOCK_AK_ID: "fixture-ak", SLS_CRED_MOCK_AK_SECRET: "fixture-secret" },
     });
     const seed = new SeedClient(etcd, app.etcdPrefix);
@@ -818,18 +819,56 @@ describe("Headroom compression and remote CCR", () => {
       .toEqual([{ type: "text", text: expect.stringContaining(SUMMARY) }]);
   });
 
-  // Claude checks a signed thinking block against everything before it.
-  test("nothing a signed thinking block covers is compressed", async (ctx) => {
+  // Claude signs its thinking over the tools and everything before it, and
+  // checks that on every later turn. Which texts are compressed changes as a
+  // conversation grows, so a turn it may sign has to go out as sent.
+  const signed = (thinking: string) => ({ type: "thinking", thinking, signature: "c2lnbmVk" });
+  test.for([
+    {
+      name: "thinking is on", surface: SURFACES[1], entry: SURFACES[1].entry,
+      extra: { thinking: { type: "adaptive" } }, first: [],
+    },
+    {
+      name: "an earlier turn holds signed thinking", surface: SURFACES[1], entry: SURFACES[1].entry,
+      extra: {}, first: [signed("The logs come first.")],
+    },
+    {
+      name: "a Chat request turns thinking on", surface: CHAT, entry: BRIDGED_MESSAGES,
+      extra: { thinking: { type: "adaptive" } }, first: [],
+    },
+  ])("a conversation Claude signs is sent as it is: $name", async ({ surface, entry, extra, first }, ctx) => {
     if (!app) return ctx.skip();
-    const block = { type: "thinking", thinking: "The record is unusual.", signature: "c2lnbmVk" };
-    const response = await generate(SURFACES[1], SURFACES[1].entry, {
-      history: (rows) => (rows as Array<{ content: unknown }>).map((row) =>
-        row.content === ASSISTANT_HISTORY ? { ...row, content: [block, { type: "text", text: ASSISTANT_HISTORY }] } : row),
-    });
-    expect(response.status, await response.text()).toBe(200);
+    type Row = { role: string; content: unknown };
+    const { wire } = surface;
+    // The caller's own cache marker would keep the history from compression.
+    const turn = (rows: unknown[]) => (rows as Row[]).map((row) =>
+      row.role === "assistant" && row.content !== ASSISTANT_HISTORY && first.length > 0
+        ? { ...row, content: [...first, ...(row.content as unknown[])] }
+        : row.role === "user" && JSON.stringify(row.content).includes("cache_control") ? { ...row, content: PREFIX } : row);
+    const answer = { role: "assistant", content: [signed("Now the answer."), { type: "text", text: "Done." }] };
+    for (const later of [[], [answer, { role: "user", content: "Continue." }]]) {
+      const response = await generate(surface, entry, { extra, history: (rows) => [...turn(rows), ...later] });
+      expect(response.status, await response.text()).toBe(200);
+    }
     expect(headroom.calls).toHaveLength(0);
-    expect(upstream.calls[0].body.messages).toContainEqual(expect.objectContaining({ content: expect.arrayContaining([block]) }));
-    expect(toolResult("messages", upstream.calls[0].body, "read_logs")).toBe(LOGS);
+    const [before, after] = upstream.calls.map((call) => call.body as Record<string, unknown> & { messages: unknown[] });
+    expect(after.messages.length).toBe(before.messages.length + 2);
+    if (wire === "messages") expect(JSON.stringify(after.messages.at(-2))).toContain("Now the answer.");
+    expect(JSON.stringify(after.messages.slice(0, -2))).toBe(JSON.stringify(before.messages));
+    expect(JSON.stringify([after.system, after.tools])).toBe(JSON.stringify([before.system, before.tools]));
+    expect(toolResult("messages", before, "read_logs") ?? JSON.stringify(before)).toContain(
+      wire === "messages" ? LOGS : DIAGNOSTIC,
+    );
+    await waitForLogLine(app, (line) => line.includes("Headroom left the request uncompressed"), "the reason");
+  });
+
+  test("on Converse, a request that turns thinking on is sent as it is", async (ctx) => {
+    if (!app) return ctx.skip();
+    await (await generate(CHAT, AUTO_CACHED_CONVERSE, { stream: true, extra: { thinking: { type: "enabled", budget_tokens: 1024 } } })).text();
+    expect(headroom.calls).toHaveLength(0);
+    const sent = converseBodies.at(-1);
+    expect(sent.additionalModelRequestFields.thinking).toMatchObject({ type: "enabled" });
+    expect(JSON.stringify(sent)).toContain(DIAGNOSTIC);
   });
 
   test("a mid-conversation instruction sent as a user message leaves the user turn protected", async (ctx) => {

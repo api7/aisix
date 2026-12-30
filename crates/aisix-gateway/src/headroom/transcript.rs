@@ -174,6 +174,21 @@ impl Transcript {
         })
     }
 
+    /// Whether Claude may sign thinking over this request, or already has. A
+    /// signed block holds only for the tools and the history it was produced
+    /// after, and Claude checks that on every later turn. Which texts are
+    /// compressed changes from one turn to the next, so such a request has to
+    /// go out as sent.
+    pub(super) fn is_signed_over(&self) -> bool {
+        let thinking = match self.wire {
+            Wire::Messages => &self.original["thinking"],
+            Wire::Converse => &self.original["additionalModelRequestFields"]["thinking"],
+            Wire::Chat | Wire::Responses | Wire::Gemini => return false,
+        };
+        thinking["type"].as_str().is_some_and(|t| t != "disabled")
+            || self.rows().iter().any(holds_signed_thinking)
+    }
+
     pub(super) fn allows_retrieval(&self) -> bool {
         let o = &self.original;
         let tools = o["tools"].as_array();
@@ -1177,55 +1192,67 @@ mod tests {
         }
     }
 
-    /// Nothing before the last signed thinking is offered; an unsigned block
-    /// protects nothing.
+    /// Claude checks what it signed against everything before it, so a
+    /// request it signs over, or already has, is not offered at all.
     #[test]
-    fn the_history_a_signed_thinking_block_covers_is_not_offered() {
-        let messages = |thinking: Value| {
+    fn a_request_claude_signs_thinking_over_is_told_apart() {
+        let history = |reply: Value| {
             json!({"messages": [
-                {"role": "user", "content": "older question"},
-                {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "read", "input": {}}]},
-                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "older result"}]},
-                {"role": "assistant", "content": [thinking, {"type": "text", "text": "a"}]},
+                {"role": "user", "content": [{"type": "text", "text": "older question"}]},
+                {"role": "assistant", "content": [reply, {"type": "text", "text": "a"}]},
                 {"role": "user", "content": [{"type": "text", "text": "later question"}]},
                 {"role": "assistant", "content": "a"},
                 {"role": "user", "content": "current prompt"}]})
         };
-        for (wire, signed) in [
-            (
-                Wire::Messages,
-                json!({"type": "thinking", "thinking": "t", "signature": "s"}),
-            ),
+        let signed_over = |wire, body| {
+            Transcript::new(wire, body, None, false)
+                .unwrap()
+                .is_signed_over()
+        };
+        let signed = json!({"type": "thinking", "thinking": "t", "signature": "s"});
+        let unsigned = json!({"type": "thinking", "thinking": "t"});
+        for (wire, reply, expected) in [
+            (Wire::Messages, signed.clone(), true),
             (
                 Wire::Messages,
                 json!({"type": "redacted_thinking", "data": "d"}),
+                true,
             ),
+            (Wire::Messages, unsigned.clone(), false),
             (
                 Wire::Converse,
                 json!({"reasoningContent": {"reasoningText": {"text": "t", "signature": "s"}}}),
+                true,
             ),
             (
                 Wire::Converse,
                 json!({"reasoningContent": {"redactedContent": "d"}}),
+                true,
             ),
+            (
+                Wire::Converse,
+                json!({"reasoningContent": {"reasoningText": {"text": "t"}}}),
+                false,
+            ),
+            (Wire::Chat, signed.clone(), false),
         ] {
-            let sent = payload_of(wire, messages(signed), None);
-            assert_eq!(sent["config"]["frozen_message_count"], 3);
-            let sent = sent.to_string();
-            for covered in ["older question", "older result"] {
-                assert!(!sent.contains(covered), "{sent}");
-            }
-            assert!(sent.contains("later question"), "{sent}");
+            assert_eq!(
+                signed_over(wire, history(reply.clone())),
+                expected,
+                "{reply}"
+            );
         }
-        // The gateway's own breakpoint, at the end, freezes nothing further.
-        let mut marked = messages(json!({"type": "thinking", "thinking": "t", "signature": "s"}));
-        marked["messages"][6]["content"] = json!([{"type": "text", "text": "current prompt",
-            "cache_control": {"type": "ephemeral"}}]);
-        let transcript = Transcript::new(Wire::Messages, marked, None, true).unwrap();
-        assert_eq!(transcript.frozen, 3);
-        let unsigned = json!({"type": "thinking", "thinking": "t"});
-        let sent = payload_of(Wire::Messages, messages(unsigned), None).to_string();
-        assert!(sent.contains("older result"), "{sent}");
+        for (kind, expected) in [("enabled", true), ("adaptive", true), ("disabled", false)] {
+            let mut messages = history(unsigned.clone());
+            messages["thinking"] = json!({"type": kind});
+            assert_eq!(signed_over(Wire::Messages, messages), expected, "{kind}");
+            let mut converse = history(unsigned.clone());
+            converse["additionalModelRequestFields"] = json!({"thinking": {"type": kind}});
+            assert_eq!(signed_over(Wire::Converse, converse), expected, "{kind}");
+        }
+        // A Chat upstream keeps what comes before the last signed part.
+        let chat = Transcript::new(Wire::Chat, history(signed), None, false).unwrap();
+        assert_eq!(chat.frozen, 1);
     }
 
     #[test]

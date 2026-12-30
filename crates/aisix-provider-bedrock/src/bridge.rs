@@ -2297,47 +2297,11 @@ struct ConverseParts {
 impl ConverseParts {
     async fn compress(&mut self, model: &str) -> Result<(), BridgeError> {
         use aisix_gateway::headroom;
-        use serde_json::{json, Value};
+        use serde_json::Value;
         if !headroom::is_active() {
             return Ok(());
         }
-        // Project just the textual slots and tool/cache structure. The SDK
-        // serializes and signs the original typed request with these slots
-        // updated, keeping media and other blocks in their original forms.
-        let messages = self
-            .messages
-            .iter()
-            .map(|row| {
-                let content = row
-                    .content()
-                    .iter()
-                    .map(|block| match block {
-                        ContentBlock::Text(text) => json!({"text": text}),
-                        ContentBlock::ToolUse(tool) => json!({"toolUse": {
-                            "toolUseId": tool.tool_use_id(), "name": tool.name(),
-                        }}),
-                        ContentBlock::ToolResult(tool) => json!({"toolResult": {
-                            "toolUseId": tool.tool_use_id(),
-                            "content": tool.content().iter().map(|part| match part {
-                                ToolResultContentBlock::Text(text) => json!({"text": text}),
-                                _ => json!({}),
-                            }).collect::<Vec<_>>(),
-                        }}),
-                        ContentBlock::CachePoint(_) => json!({"cachePoint": {}}),
-                        _ => json!({}),
-                    })
-                    .collect::<Vec<_>>();
-                json!({"role": row.role().as_str(), "content": content})
-            })
-            .collect::<Vec<_>>();
-        let mut projected = json!({"messages": messages});
-        // Claude places this checkpoint itself, after the final message.
-        if let Some(fields) = self.additional.as_ref().and_then(|d| d.as_object()) {
-            if fields.contains_key("cache_control") {
-                projected["cache_control"] = json!({});
-            }
-        }
-        let body = aisix_gateway::json_body(&projected)
+        let body = aisix_gateway::json_body(&self.headroom_projection())
             .map_err(|_| BridgeError::Config("could not encode Converse context".into()))?;
         let body = headroom::marker_free_body(headroom::Wire::Converse, model, body).await?;
         let compressed: Value = serde_json::from_slice(&body)
@@ -2365,6 +2329,65 @@ impl ConverseParts {
             }
         }
         Ok(())
+    }
+
+    /// The textual slots of the request and what decides how they may be
+    /// compressed: its tool and cache structure and Claude's thinking. The SDK
+    /// serializes and signs the original typed request with the slots
+    /// updated, keeping media and other blocks in their original forms.
+    fn headroom_projection(&self) -> serde_json::Value {
+        use serde_json::json;
+        let messages = self
+            .messages
+            .iter()
+            .map(|row| {
+                let content = row
+                    .content()
+                    .iter()
+                    .map(|block| match block {
+                        ContentBlock::Text(text) => json!({"text": text}),
+                        ContentBlock::ToolUse(tool) => json!({"toolUse": {
+                            "toolUseId": tool.tool_use_id(), "name": tool.name(),
+                        }}),
+                        ContentBlock::ToolResult(tool) => json!({"toolResult": {
+                            "toolUseId": tool.tool_use_id(),
+                            "content": tool.content().iter().map(|part| match part {
+                                ToolResultContentBlock::Text(text) => json!({"text": text}),
+                                _ => json!({}),
+                            }).collect::<Vec<_>>(),
+                        }}),
+                        ContentBlock::CachePoint(_) => json!({"cachePoint": {}}),
+                        ContentBlock::ReasoningContent(reasoning) => json!({
+                            "reasoningContent": match reasoning {
+                                ReasoningContentBlock::ReasoningText(text) => json!({
+                                    "reasoningText": {"signature": text.signature()},
+                                }),
+                                ReasoningContentBlock::RedactedContent(_) => {
+                                    json!({"redactedContent": ""})
+                                }
+                                _ => json!({}),
+                            },
+                        }),
+                        _ => json!({}),
+                    })
+                    .collect::<Vec<_>>();
+                json!({"role": row.role().as_str(), "content": content})
+            })
+            .collect::<Vec<_>>();
+        let mut projected = json!({"messages": messages});
+        // Claude places this checkpoint itself, after the final message.
+        if let Some(fields) = self.additional.as_ref().and_then(|d| d.as_object()) {
+            if fields.contains_key("cache_control") {
+                projected["cache_control"] = json!({});
+            }
+            if let Some(kind) = fields
+                .get("thinking")
+                .and_then(|thinking| thinking.as_object()?.get("type")?.as_string())
+            {
+                projected["additionalModelRequestFields"] = json!({"thinking": {"type": kind}});
+            }
+        }
+        projected
     }
 
     fn build(
@@ -7291,6 +7314,51 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].content, [text("a"), checkpoint(), text("b")]);
         assert_eq!(merged[1].content, [text(" "), text("")]);
+    }
+
+    /// Headroom decides on the projection alone, so it has to say that Claude
+    /// thinks and which blocks it signed.
+    #[test]
+    fn the_headroom_projection_shows_claude_s_thinking() {
+        let parts = |content: Vec<ContentBlock>, additional: serde_json::Value| ConverseParts {
+            systems: Vec::new(),
+            messages: vec![BedrockMessage::builder()
+                .role(ConversationRole::Assistant)
+                .set_content(Some(content))
+                .build()
+                .unwrap()],
+            inference: None,
+            additional: Some(json_to_document(&additional)),
+            sampling: Default::default(),
+        };
+        let shown = parts(
+            vec![
+                ContentBlock::ReasoningContent(ReasoningContentBlock::ReasoningText(
+                    ReasoningTextBlock::builder()
+                        .text("t")
+                        .signature("s")
+                        .build()
+                        .unwrap(),
+                )),
+                ContentBlock::ReasoningContent(ReasoningContentBlock::RedactedContent(Blob::new(
+                    b"d",
+                ))),
+                ContentBlock::Text("a".into()),
+            ],
+            serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+        )
+        .headroom_projection();
+        assert_eq!(
+            shown,
+            serde_json::json!({
+                "messages": [{"role": "assistant", "content": [
+                    {"reasoningContent": {"reasoningText": {"signature": "s"}}},
+                    {"reasoningContent": {"redactedContent": ""}},
+                    {"text": "a"},
+                ]}],
+                "additionalModelRequestFields": {"thinking": {"type": "enabled"}},
+            })
+        );
     }
 
     /// The same skip for a turn whose only payload is reasoning content
