@@ -1587,6 +1587,10 @@ mod tests {
     fn concurrent_records_removals_and_scrapes_preserve_all_samples() {
         const WRITERS: usize = 4;
         const ROUNDS: usize = 4_000;
+        /// The test is about removals: without many it proves nothing. On a
+        /// busy machine they take longer, and the writers go on until then.
+        const REMOVALS: usize = 100;
+        let started = std::time::Instant::now();
         let recorder = Arc::new(Recorder::new(distributions()));
         let requests = key_of("requests", &[("api_key_id", "a")]);
         let latency = key_of("latency", &[("api_key_id", "a")]);
@@ -1599,26 +1603,30 @@ mod tests {
             histogram(&recorder, &duration),
         );
         let done = Arc::new(AtomicBool::new(false));
+        let removed = Arc::new(AtomicUsize::new(0));
         let removals = {
-            let (recorder, done) = (recorder.clone(), done.clone());
+            let (recorder, done, removed) = (recorder.clone(), done.clone(), removed.clone());
             std::thread::spawn(move || {
                 let mut now = std::time::Instant::now();
-                let mut removed = 0;
                 while !done.load(Ordering::Acquire) {
                     // Every caller is idle at every pass that finds no new
                     // sample.
                     now += IDLE;
-                    removed += upkeep(&recorder, now);
+                    removed.fetch_add(upkeep(&recorder, now), Ordering::Relaxed);
                 }
-                removed
             })
         };
         let writers = (0..WRITERS)
             .map(|writer| {
-                let recorder = recorder.clone();
+                let (recorder, removed) = (recorder.clone(), removed.clone());
                 let keys = (requests.clone(), latency.clone(), duration.clone());
                 std::thread::spawn(move || {
-                    for round in 0..ROUNDS {
+                    let mut round = 0;
+                    while round < ROUNDS
+                        || removed.load(Ordering::Relaxed) < REMOVALS
+                            && started.elapsed() < Duration::from_secs(60)
+                    {
+                        round += 1;
                         let handles = (
                             counter(&recorder, &keys.0),
                             histogram(&recorder, &keys.1),
@@ -1633,18 +1641,17 @@ mod tests {
                             }
                         }
                     }
+                    round * 3
                 })
             })
             .collect::<Vec<_>>();
         for _ in 0..50 {
             recorder.render();
         }
-        for writer in writers {
-            writer.join().unwrap();
-        }
+        let total: usize = writers.into_iter().map(|w| w.join().unwrap()).sum();
         done.store(true, Ordering::Release);
-        // The test is about removals: without many it proves nothing.
-        assert!(removals.join().unwrap() > 100);
+        removals.join().unwrap();
+        assert!(removed.load(Ordering::Relaxed) >= REMOVALS);
         recorder.settle_removed();
         // Whatever the last pass removed comes back with the next use.
         held.0.increment(0);
@@ -1653,14 +1660,13 @@ mod tests {
             histogram(&recorder, &latency),
             histogram(&recorder, &duration),
         );
-        let total = WRITERS * ROUNDS * 3;
         let output = recorder.render();
         for line in [
             format!("requests{{api_key_id=\"a\"}} {total}"),
             format!("latency_count{{api_key_id=\"a\"}} {total}"),
-            format!("latency_sum{{api_key_id=\"a\"}} {}", total / 2),
+            format!("latency_sum{{api_key_id=\"a\"}} {}", total as f64 / 2.0),
             format!("duration_count{{api_key_id=\"a\"}} {total}"),
-            format!("duration_sum{{api_key_id=\"a\"}} {}", total / 2),
+            format!("duration_sum{{api_key_id=\"a\"}} {}", total as f64 / 2.0),
         ] {
             assert!(output.lines().any(|l| l == line), "{line}\n{output}");
         }

@@ -1501,8 +1501,9 @@ pub struct MetricsConfig {
     /// metrics that name no key) that has had no request for this many
     /// seconds, from `/metrics` and from memory. The gauges of a rate limit
     /// or a budget go this long after the limit or the budget is gone. `0`,
-    /// the default, keeps every series until the gateway restarts. Read at
-    /// startup.
+    /// the default, keeps every series until the gateway restarts. A request
+    /// counts when it ends, so this has to be longer than the longest one.
+    /// Read at startup.
     pub series_idle_secs: u64,
 }
 

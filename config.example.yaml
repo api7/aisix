@@ -269,6 +269,12 @@ observability:
     # one day still take too much, first drop the labels no dashboard uses
     # (`labels` above), then shorten this to a few hours. 1 to 59 is refused.
     #
+    # Keep it longer than the longest request, stream or realtime session: a
+    # request counts when it ends, and until then its key can look idle. Where
+    # `labels` is set, name the key by the same label on every metric. A
+    # metric that has only `api_key_name` left is judged by the metrics that
+    # have `api_key_name`, not by those that have only `api_key_id`.
+    #
     # A key used again counts from 0, like a new one: `increase()` can miss
     # what it did before the first scrape. The shorter this is, the more often
     # that happens to keys that are only used now and then.
