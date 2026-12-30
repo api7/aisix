@@ -406,14 +406,7 @@ impl Observed {
 pub(crate) struct Step {
     /// Go out now, in order.
     pub(crate) events: Vec<Value>,
-    pub(crate) refusal: Option<Refused>,
-}
-
-pub(crate) struct Refused {
-    pub(crate) error: ProxyError,
-    /// The events that never go out, masked by the chain's local rules, for
-    /// the content capture.
-    pub(crate) withheld: Vec<Value>,
+    pub(crate) refusal: Option<ProxyError>,
 }
 
 /// The output hook over a streamed A2A answer.
@@ -511,7 +504,7 @@ impl OutputRelay {
             let replaced = !chunk.append && self.open.remove(&chunk.artifact_id).is_some();
             if replaced && !self.holds_text() {
                 if let Some(block) = self.settle(&mut out).await {
-                    return self.refuse(out, block, Some(event));
+                    return self.refuse(out, block);
                 }
             }
             match self.channel_of(&chunk) {
@@ -525,7 +518,7 @@ impl OutputRelay {
         }
         if !whole.is_empty() {
             if let Some(block) = self.screen(&mut event, &whole).await {
-                return self.refuse(out, block, Some(event));
+                return self.refuse(out, block);
             }
         }
         for (id, texts) in complete {
@@ -535,12 +528,12 @@ impl OutputRelay {
         if let Some((name, chunk)) = &channel {
             if let Some(context) = self.context(name, chunk) {
                 if let Some(block) = self.hold(context, &mut out).await {
-                    return self.refuse(out, block, Some(event));
+                    return self.refuse(out, block);
                 }
             }
         }
         if let Some(block) = self.hold(frame(frame_channel, event), &mut out).await {
-            return self.refuse(out, block, None);
+            return self.refuse(out, block);
         }
         if let Some((_, chunk)) = channel {
             if let Some(open) = self.open.get_mut(&chunk.artifact_id) {
@@ -552,7 +545,7 @@ impl OutputRelay {
         }
         if !self.holds_text() {
             if let Some(block) = self.settle(&mut out).await {
-                return self.refuse(out, block, None);
+                return self.refuse(out, block);
             }
         }
         Step::out(out)
@@ -575,16 +568,12 @@ impl OutputRelay {
     /// when the answer carried nothing to judge.
     async fn end(&mut self, mut out: Vec<Value>, failed: bool) -> Step {
         if let Some(block) = self.settle(&mut out).await {
-            return self.refuse(out, block, None);
+            return self.refuse(out, block);
         }
         self.all_released();
         if !self.ran && !failed && !matches!(self.mode, Mode::Live) {
             if let Some(block) = self.screen(&mut Value::Null, &[]).await {
-                let mut step = self.refuse(Vec::new(), block, None);
-                if let Some(refused) = &mut step.refusal {
-                    refused.withheld = out;
-                }
-                return step;
+                return self.refuse(Vec::new(), block);
             }
         }
         Step::out(out)
@@ -860,12 +849,6 @@ impl OutputRelay {
         };
         self.ran = true;
         if let Some(block) = Block::of(verdict) {
-            // Back where a refusal reads what never went out.
-            self.mode = Mode::Buffer {
-                raw,
-                held: HeldBuffer::default(),
-                share: HeldBytes::default(),
-            };
             return Some(block);
         }
         self.unwrap(&raw, out);
@@ -873,47 +856,14 @@ impl OutputRelay {
         None
     }
 
-    /// End the stream on `block`, `events` having passed and `event` (whole)
-    /// not.
-    fn refuse(&mut self, events: Vec<Value>, block: Block, event: Option<Value>) -> Step {
+    /// End the stream on `block`, `events` having passed.
+    fn refuse(&mut self, events: Vec<Value>, block: Block) -> Step {
         self.ran = true;
-        let mut withheld = self.take_held();
-        if let Some(mut event) = event {
-            let contents = whole_content(&event);
-            mask(
-                &self.chain.without_audit(),
-                Direction::Output,
-                &mut event,
-                &contents,
-            );
-            withheld.push(event);
-        }
+        self.mode = Mode::Live;
         Step {
             events,
-            refusal: Some(Refused {
-                error: block.into_error(false, &self.agent),
-                withheld,
-            }),
+            refusal: Some(block.into_error(false, &self.agent)),
         }
-    }
-
-    /// Take the events held back, masked by the chain's local rules.
-    fn take_held(&mut self) -> Vec<Value> {
-        let mut raw = match std::mem::replace(&mut self.mode, Mode::Live) {
-            Mode::Window(mut window) => {
-                window.place_held_rewrites();
-                window.take_held()
-            }
-            Mode::Buffer { raw, .. } => raw,
-            Mode::Observe(_) | Mode::Live => Vec::new(),
-        };
-        let quiet = self.chain.without_audit();
-        if let Some((masked, _)) = crate::sse_window::redact_frames(&raw, classify, &quiet) {
-            raw = masked;
-        }
-        let mut held = Vec::new();
-        self.unwrap(&raw, &mut held);
-        held
     }
 
     /// The events `raw`'s frames carry, noting what the client now has of each
@@ -1273,8 +1223,7 @@ mod tests {
             .await;
         assert!(step.events.is_empty());
         let refused = step.refusal.expect("blocked");
-        assert!(refused.error.is_guardrail_block());
-        assert_eq!(texts(&refused.withheld), "it is topsecret stuff");
+        assert!(refused.is_guardrail_block());
         assert!(relay.ran());
     }
 
@@ -1400,7 +1349,7 @@ mod tests {
         let mut relay = OutputRelay::new(&chain(pii(16, false)), "a").unwrap();
         run(&mut relay, &big[..1]).await;
         let step = relay.offer(big[1].clone(), false, false).await;
-        let error = step.refusal.expect("fails closed").error;
+        let error = step.refusal.expect("fails closed");
         assert!(matches!(
             error,
             ProxyError::ContentFiltered { unavailable: Some(tag), .. }

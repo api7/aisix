@@ -4057,6 +4057,9 @@ pub(crate) struct SseTextCapture {
     /// What the events that are not deltas carry, each text once in its
     /// role, for [`Self::offer`]; `None` when no monitor will read it.
     event_segments: Option<EventSegments>,
+    /// Text a refusal withheld: generated, so [`Self::estimate_text`] reads
+    /// it, and never sent, so the capture does not.
+    withheld: String,
     /// Bumped each time a terminal snapshot replaces the text
     /// [`Self::estimate_text`] returns, which can leave its length unchanged.
     revision: u32,
@@ -4071,6 +4074,7 @@ impl SseTextCapture {
             reasoning: String::new(),
             scan_deltas: crate::sse_window::ScanText::default(),
             event_segments: None,
+            withheld: String::new(),
             revision: 0,
         }
     }
@@ -4137,7 +4141,7 @@ impl SseTextCapture {
         }
     }
 
-    /// Append text a window still held when the stream stopped.
+    /// Append text a window still held when the upstream failed.
     fn push_held(&mut self, text: &str) {
         if self.deltas.len() < self.cap {
             self.deltas.push(None, text);
@@ -4155,9 +4159,13 @@ impl SseTextCapture {
     /// What the model generated, for the token estimate: the reasoning, then
     /// what [`Self::into_text`] returns.
     fn estimate_text(&self) -> Cow<'_, str> {
-        let text = self.terminal.as_deref().unwrap_or(self.deltas.plain());
+        let text: Cow<'_, str> = match &self.terminal {
+            Some(terminal) => terminal.into(),
+            None if self.withheld.is_empty() => self.deltas.plain().into(),
+            None => format!("{}{}", self.deltas.plain(), self.withheld).into(),
+        };
         if self.reasoning.is_empty() {
-            text.into()
+            text
         } else {
             format!("{}\n{text}", self.reasoning).into()
         }
@@ -4784,9 +4792,8 @@ impl VerbatimWindow {
                     reason = %reason,
                     "guardrail blocked streaming /v1/responses response",
                 );
-                // What the capture reads of the held text.
                 let (_, text) = self.hold.finish(&held, &|_| None);
-                self.push_held(guard, text);
+                Self::withhold(guard, &text);
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) =
@@ -4814,14 +4821,14 @@ impl VerbatimWindow {
         None
     }
 
-    /// Text that never goes out, into the accumulator a stream that stops
-    /// here is estimated and exported from: the upstream generated it, and an
-    /// export, if there is one, gets it masked by the chain's local rules.
-    fn push_held<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
-        &self,
+    /// The held text of a stream an upstream error stops, masked by the
+    /// chain's local rules, into the accumulator the stream is estimated and
+    /// exported from.
+    fn capture_held<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
+        &mut self,
         guard: &mut ResponsesUsageGuard<F>,
-        mut text: String,
     ) {
+        let mut text = self.hold.held_text();
         if let Some(chain) = self.capture_chain.as_ref() {
             crate::redact::redact_captured_output(chain, &mut text);
         }
@@ -4830,14 +4837,14 @@ impl VerbatimWindow {
         }
     }
 
-    /// [`Self::push_held`] of the text a stream that stops on a refusal or an
-    /// upstream error still holds.
-    fn capture_held<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
-        &mut self,
+    /// Count the text a refusal withholds, which the capture leaves out.
+    fn withhold<F: FnOnce(ResponseUsage, String, StreamOutputOutcome)>(
         guard: &mut ResponsesUsageGuard<F>,
+        text: &str,
     ) {
-        let text = self.hold.held_text();
-        self.push_held(guard, text);
+        if let (_, Some(capture)) = guard.parts() {
+            crate::token_estimate::push_capped(&mut capture.withheld, text);
+        }
     }
 
     /// Record the refusal and render the frames that end the stream on it:
@@ -4849,7 +4856,7 @@ impl VerbatimWindow {
         guardrail_name: Option<&str>,
         unavailable: Option<&str>,
     ) -> bytes::Bytes {
-        self.capture_held(guard);
+        Self::withhold(guard, &self.hold.held_text());
         guard
             .outcome
             .refusal
@@ -7616,7 +7623,6 @@ mod tests {
     #[tokio::test]
     async fn monitor_scan_finishes_after_the_response_ended() {
         use aisix_obs::UsageSink;
-        use futures::StreamExt;
         let upstream = MockServer::builder().start().await;
         let sse = "event: response.output_text.delta\n\
                    data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello there\"}\n\n\

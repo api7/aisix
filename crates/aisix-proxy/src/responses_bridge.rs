@@ -3657,21 +3657,6 @@ pub fn build_responses_bridge_stream(
         // events went out unscanned and the rest of the response streams
         // live, with no output scan.
         let mut released = false;
-        // A whole-response hold that stops on a refusal or an upstream error
-        // exports what it held as the chain's local rules mask it. Text a
-        // member outside the gateway masks may not have been to it yet, so it
-        // stays out.
-        macro_rules! mask_held_capture {
-            () => {
-                if let (true, Some(chain)) = (guard.comp().response_text_held, capture_chain.as_ref()) {
-                    if !chain.masks_output_remotely() {
-                        let comp = guard.comp();
-                        crate::redact::redact_captured_output(chain, &mut comp.response_text);
-                        comp.response_text_held = false;
-                    }
-                }
-            };
-        }
         'relay: while let Some(item) = upstream.next().await {
             match item {
                 Ok(chunk) => {
@@ -3856,10 +3841,6 @@ pub fn build_responses_bridge_stream(
                                 "guardrail blocked streaming /v1/responses (cross-provider) response (window)",
                             );
                             guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                            if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
-                                w.held_rewrites(&mut held_chunks);
-                                crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
-                            }
                             guard.count_ahead().await;
                             yield Ok(guardrail_failure_frames(
                                 &mut encoder,
@@ -3929,7 +3910,16 @@ pub fn build_responses_bridge_stream(
                 Err(e) => {
                     let message = e.stream_frame_message();
                     crate::attempt::StreamFailure::record(&mut guard.comp().failure, &e);
-                    mask_held_capture!();
+                    // What an upstream error leaves held goes to the capture
+                    // masked, except text a remote member may still have to
+                    // mask.
+                    if let (true, Some(chain)) = (guard.comp().response_text_held, capture_chain.as_ref()) {
+                        if !chain.masks_output_remotely() {
+                            let comp = guard.comp();
+                            crate::redact::redact_captured_output(chain, &mut comp.response_text);
+                            comp.response_text_held = false;
+                        }
+                    }
                     if let (Some(w), Some(chain), Some(cap)) = (window.as_mut(), capture_chain.as_ref(), content_cap) {
                         w.held_rewrites(&mut held_chunks);
                         crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
@@ -4011,9 +4001,6 @@ pub fn build_responses_bridge_stream(
                         "guardrail blocked streaming /v1/responses (cross-provider) response",
                     );
                     guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                    if let (Some(chain), Some(cap)) = (capture_chain.as_ref(), content_cap) {
-                        crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
-                    }
                     guard.count_ahead().await;
                     yield Ok(guardrail_failure_frames(
                         &mut encoder,
@@ -4047,13 +4034,6 @@ pub fn build_responses_bridge_stream(
                 }
             }
             guard.comp().reached_end = true;
-        }
-        // A fail-closed window cap: what it held goes to the capture masked.
-        if let (true, Some(w), Some(chain), Some(cap)) =
-            (overflowed, window.as_mut(), capture_chain.as_ref(), content_cap)
-        {
-            w.held_rewrites(&mut held_chunks);
-            crate::chunk_window::capture_held(&mut guard.comp().response_text, &held_chunks, chain, cap as usize);
         }
         // The upstream closed a stream that never carried a single piece of
         // a response. Completing it would hand the caller an empty answer
@@ -4187,7 +4167,6 @@ pub fn build_responses_bridge_stream(
                 guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                 aisix_guardrails::Guardrail::record_output_buffer_exceeded(chain.as_ref());
             }
-            mask_held_capture!();
             yield Ok(guardrail_failure_frames(
                 &mut encoder,
                 sent_downstream,
@@ -4302,7 +4281,6 @@ pub fn build_responses_bridge_stream(
                 "guardrail blocked streaming /v1/responses (cross-provider) response",
             );
             guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-            mask_held_capture!();
             // On the live-forward path the terminal event is already on
             // the wire; the error frame is all that can follow it.
             let terminal_sent = !buffering && encoder.is_finished();

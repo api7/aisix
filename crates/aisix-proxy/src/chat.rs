@@ -7090,11 +7090,12 @@ where
                 encoder.chunk(wire, created, chunk, &client_facing_model)
             }};
         }
-        // A block or an upstream error left text held: the content capture
-        // ends with it as the mask rules rewrite it (a window member's
-        // rewrites first; they never went out, so they count for nothing),
-        // never as generated. Taken before the refusal or error frame, since
-        // a client that closes on it drops the stream at that yield.
+        // An upstream error left text held: the content capture ends with it
+        // as the mask rules rewrite it (a window member's rewrites first;
+        // they never went out, so they count for nothing), never as
+        // generated. Taken before the error frame, since a client that
+        // closes on it drops the stream at that yield. What a guardrail
+        // refused is not captured at all.
         macro_rules! capture_held_once {
             () => {
                 if let (Some(cap), Some(chain), false) = (
@@ -7254,7 +7255,6 @@ where
                     errored = true;
                     guard.comp().record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                     ctx.chain.record_output_buffer_exceeded();
-                    capture_held_once!();
                     yield Ok::<_, Infallible>(gemini::guardrail_event(
                         wire, None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
                     ));
@@ -7326,7 +7326,6 @@ where
                             );
                             errored = true;
                             guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                            capture_held_once!();
                             yield Ok::<_, Infallible>(gemini::guardrail_event(
                                 wire, guardrail_name.as_deref(), unavailable.as_deref(),
                             ));
@@ -7397,7 +7396,6 @@ where
                         if let Some(ctx) = output_guardrail.as_ref() {
                             ctx.chain.record_output_buffer_exceeded();
                         }
-                        capture_held_once!();
                         yield Ok::<_, Infallible>(gemini::guardrail_event(
                             wire, None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED),
                         ));
@@ -7607,7 +7605,6 @@ where
                                 );
                                 errored = true;
                                 guard.comp().record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                                capture_held_once!();
                                 yield Ok::<_, Infallible>(gemini::guardrail_event(
                                     wire, guardrail_name.as_deref(), unavailable.as_deref(),
                                 ));
@@ -7652,7 +7649,6 @@ where
                 }
             }
         }
-        capture_held_once!();
         // Stream completed normally. Yield [DONE] BEFORE the guard
         // drops at end-of-scope so the SSE sentinel reaches the
         // client before the on_complete telemetry fan-out. (Any
@@ -7853,9 +7849,10 @@ where
                 }
             }};
         }
-        // A stream that stops on a refusal or an upstream error ends its
-        // content capture with the text still held, as the mask rules
-        // rewrite it. Taken before that frame goes out.
+        // A stream that stops on an upstream error ends its content capture
+        // with the text still held, as the mask rules rewrite it. Taken
+        // before that frame goes out. What a guardrail refused is not
+        // captured at all.
         macro_rules! capture_held_once {
             () => {
                 if let (Some(_), Some(chain), false, true) = (
@@ -7879,7 +7876,6 @@ where
                 let (name, unavailable): (Option<String>, Option<String>) = ($name, $unavailable);
                 errored = true;
                 guard.comp().record_refusal(name.as_deref(), unavailable.as_deref());
-                capture_held_once!();
                 yield Ok::<_, Infallible>(sse_data_frame(gemini::stream_error_body(
                     422,
                     crate::error::guardrail_block_frame_payload(name.as_deref(), unavailable.as_deref()),
@@ -8169,13 +8165,6 @@ where
                                 reason = %reason,
                                 "guardrail blocked streaming response",
                             );
-                            // What the capture reads of the held text.
-                            let (_, mut text) = w.finish(&frames, &|_| None);
-                            if let Some(chain) = ctx.capture_chain.as_ref() {
-                                crate::redact::redact_captured_output(chain.as_ref(), &mut text);
-                                push_capture(&mut guard.comp().response_text, content_cap, &text);
-                            }
-                            held_captured = true;
                             refusal = Some((guardrail_name, unavailable));
                         }
                         verdict => {
@@ -9564,16 +9553,14 @@ mod refusal_capture_tests {
     }
 
     #[tokio::test]
-    async fn the_held_text_is_captured_once_before_a_refusal_frame() {
+    async fn the_text_a_refusal_withheld_is_not_captured() {
         for close_at_refusal in [true, false] {
-            // The held text, its email masked, exactly once.
             let text = capture(close_at_refusal).await;
-            let once = |s: &str| text.matches(s).count() == 1;
+            assert!(text.starts_with("hello"), "{close_at_refusal}: {text:?}");
             assert!(
-                once("bomb") && once("[EMAIL_REDACTED]"),
+                !text.contains("bomb") && !text.contains("jo@") && !text.contains("REDACTED"),
                 "{close_at_refusal}: {text:?}"
             );
-            assert!(!text.contains("jo@example.com"), "{text:?}");
         }
     }
 }

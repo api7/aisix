@@ -7388,7 +7388,6 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
-                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7457,7 +7456,6 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
-                            capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7489,7 +7487,6 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         blocked = true;
@@ -7598,7 +7595,6 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
-                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 pending.clear();
                                 pending_held.clear();
                                 yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7632,7 +7628,6 @@ fn stream_response(
                                     );
                                     blocked = true;
                                     telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                                    capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                     yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
@@ -7711,7 +7706,6 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
-                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
@@ -7801,7 +7795,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -7874,7 +7867,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -7917,7 +7909,6 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
@@ -7983,7 +7974,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -8049,7 +8039,6 @@ fn stream_response(
                             reason = %reason,
                             "guardrail blocked passthrough-route stream (end)",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
@@ -8085,7 +8074,6 @@ fn stream_response(
                             // Held frames are dropped (fail closed); content already
                             // forwarded under EndOfStreamCheck cannot be unsent —
                             // the error frame is the caller-visible signal either way.
-                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());

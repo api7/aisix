@@ -670,10 +670,16 @@ describe("pii guardrail window mode: the content capture matches what the client
     if (!model.startsWith("pc-buffer")) expect(wire).toContain("[EMAIL_REDACTED]");
     await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
     const captured = decodedTextFor(sls, LOGSTORE, from);
-    // What went out as the client saw it, then the text still held, masked.
-    expect(captured).toContain("[EMAIL_REDACTED]");
+    // What went out as the client saw it, then, on an upstream error, the
+    // text still held, masked. A refused answer that never went out is not
+    // captured.
+    if (model === "pc-buffer-block") {
+      expect(captured).not.toContain("_REDACTED]");
+    } else {
+      expect(captured).toContain("[EMAIL_REDACTED]");
+      expect(captured).toContain("[API_KEY_REDACTED] done.");
+    }
     expect(captured).not.toContain(EMAIL);
-    expect(captured).toContain("[API_KEY_REDACTED] done.");
     expect(captured).not.toContain(KEY.slice(24));
     if (model.endsWith("-error")) expect(captured).toContain("Reach [EMAIL_REDACTED]");
     // Nothing reached the client masked, so the request records no mask:

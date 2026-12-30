@@ -1139,8 +1139,8 @@ pub(crate) struct StreamedTranscript {
     /// End-of-stream monitor observations (AISIX-Cloud#1010), or a window
     /// hold's.
     output_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    /// Under a window hold: the transcript as it went out (the held text
-    /// masked, when a refusal or failure stopped it), bounded by the
+    /// Under a window hold: the transcript as it went out (plus the held text,
+    /// masked, when an upstream failure stopped it), bounded by the
     /// content cap.
     wire: Option<String>,
     /// Set when a window refused the stream.
@@ -1789,11 +1789,6 @@ impl TranscriptWindow {
                     reason = %reason,
                     "guardrail blocked streaming audio transcript",
                 );
-                let (_, mut text) = self.hold.finish(&held, &|_| None);
-                if let Some(c) = self.capture_chain.as_ref() {
-                    crate::redact::redact_captured_output(c, &mut text);
-                    obs.push_wire(&text, self.content_cap);
-                }
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) = self.hold.redact_frames(&held, self.chain.as_ref()) {
@@ -1813,7 +1808,7 @@ impl TranscriptWindow {
     }
 
     /// The held text, masked by the chain's local rules, into the content
-    /// capture of a stream that stops on a refusal or an upstream error.
+    /// capture of a stream an upstream error stops.
     fn capture_held(&mut self, obs: &mut StreamedTranscript) {
         let Some(chain) = self.capture_chain.as_ref() else {
             return;
@@ -1830,7 +1825,6 @@ impl TranscriptWindow {
         guardrail_name: Option<&str>,
         unavailable: Option<&str>,
     ) -> Bytes {
-        self.capture_held(obs);
         let refusal = obs
             .refusal
             .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
