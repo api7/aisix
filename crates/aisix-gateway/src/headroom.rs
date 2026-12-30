@@ -371,13 +371,6 @@ async fn compress(
     ) else {
         return Ok(None);
     };
-    if transcript.is_signed_over() {
-        tracing::info!(
-            guardrail = %context.policy.name,
-            "Headroom left the request uncompressed: Claude signs its thinking over the history and the tools"
-        );
-        return Ok(None);
-    }
     let redrive = wire.allows_redrive()
         && !context.streaming
         && context.policy.config.ccr_retrieval
