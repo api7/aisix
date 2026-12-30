@@ -435,7 +435,7 @@ export async function checkOutput(ctx) {
     });
   }
 
-  test("gemini, one candidate of two finished: 499", async (ctx) => {
+  test.concurrent("gemini, one candidate of two finished: 499", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     const { path, body } = ROUTES[HALF.route];
     const controller = new AbortController();
