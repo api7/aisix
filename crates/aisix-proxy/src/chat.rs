@@ -3035,32 +3035,31 @@ async fn dispatch(
     // `snapshot.cache_policies` (see aisix-etcd). Stage 4 will add
     // per-policy `ttl_seconds` propagation into the cache backend.
     //
-    // Match order: first enabled policy whose `parsed_applies_to()`
-    // accepts (req.model, auth.entry.id) wins. We grab the WHOLE
+    // Among the enabled policies whose `parsed_applies_to()` accepts
+    // (req.model, auth.entry.id), one naming a model or a key goes before
+    // one for every request, then the lowest id. We grab the WHOLE
     // matching entry (not just `any`) so the backend selection and the
     // post-call write below can use that policy's `backend` and
-    // `ttl_seconds`. When multiple policies match the same request,
-    // the entry-table iteration order decides — that's an
-    // unspecified-but-stable tiebreak we'll formalise (probably
-    // "narrowest scope wins") in a follow-up if operators ever care.
+    // `ttl_seconds`.
     let matched_policy = snapshot
         .cache_policies
         .entries()
-        .iter()
-        .find(|entry| {
+        .into_iter()
+        .filter(|entry| !bypass_chat_cache && entry.value.enabled)
+        .filter_map(|entry| {
             let applies_to = entry.value.parsed_applies_to(snapshot);
-            !bypass_chat_cache
-                && entry.value.enabled
-                && (applies_to.matches(&req.model, &auth.entry.id)
-                    // A wildcard row is addressed by the names it serves.
-                    || matches!(
-                        &applies_to,
-                        aisix_core::models::AppliesTo::Model(name)
-                            if snapshot.models.get_by_name(name)
-                                .is_some_and(|row| row.id == virtual_entry.id)
-                    ))
+            let matches = applies_to.matches(&req.model, &auth.entry.id)
+                // A wildcard row is addressed by the names it serves.
+                || matches!(
+                    &applies_to,
+                    aisix_core::models::AppliesTo::Model(name)
+                        if snapshot.models.get_by_name(name)
+                            .is_some_and(|row| row.id == virtual_entry.id)
+                );
+            matches.then(|| (applies_to == aisix_core::models::AppliesTo::All, entry))
         })
-        .cloned();
+        .min_by(|(a_all, a), (b_all, b)| a_all.cmp(b_all).then_with(|| a.id.cmp(&b.id)))
+        .map(|(_, entry)| entry);
 
     // #519 B.8: the matched policy's `backend` selects the cache
     // instance. `memory` always resolves; `redis` resolves only when
