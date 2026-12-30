@@ -14,6 +14,7 @@
 //! Only OpenAI models support this endpoint. Non-OpenAI models receive a
 //! 400 with an explanatory message.
 
+use aisix_core::ApiSurface;
 use aisix_gateway::{ChatFormat, ChatMessage, Role};
 use aisix_obs::{
     content_capture_cap, AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels,
@@ -38,7 +39,8 @@ use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::guardrail_stream::{synth_chat_response, EosOutputScan};
-use crate::json::Json;
+use crate::json::{Json, Unread};
+use crate::request_body::{self, RequestBody, Unparsed};
 use crate::sse_window::ToolPiece;
 use crate::state::ProxyState;
 use crate::stream_tail::StreamTail;
@@ -217,11 +219,16 @@ pub async fn responses(
     client: ClientContext,
     // Result-wrapped so an extractor-layer 413 maps to the OpenAI
     // envelope — see completions.rs.
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    body: Result<Unread<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let started = crate::attribution::request_started();
-    let Json(mut body) = match body {
-        Ok(json) => json,
+    let body = body.and_then(|body| {
+        RequestBody::read(body, request_body::RESPONSES_CONTENT, |bytes| {
+            request_body::may_forward(&state, &auth, ApiSurface::Responses, bytes)
+        })
+    });
+    let mut body = match body {
+        Ok(body) => body,
         // Answer through `reject` — see completions.rs.
         Err(rej) => {
             return crate::reject::reject_before_dispatch(
@@ -240,18 +247,22 @@ pub async fn responses(
     let snapshot = state.load_dispatch_snapshot();
     // Before anything reads the body: no gateway context tag or sealed id
     // may reach a guardrail, a log, or an upstream.
-    let (affinity, opened) = crate::responses_affinity::ContextAffinity::open_request(
-        &mut body,
-        &crate::job_ids::IdOpener::new(&state, &snapshot, &auth),
-    );
+    let (affinity, opened) = if body.found().gateway_state {
+        crate::responses_affinity::ContextAffinity::open_request(
+            body.value_mut(),
+            &crate::job_ids::IdOpener::new(&state, &snapshot, &auth),
+        )
+    } else {
+        (Default::default(), Ok(()))
+    };
     let request_id = client.request_id.clone();
     crate::span_facts::note_request(
         &client,
-        body.as_object()
-            .map(aisix_obs::GenAiRequestParams::from_openai_responses),
+        body.is_object()
+            .then(|| aisix_obs::GenAiRequestParams::from_openai_responses(&body)),
     );
     if let Some(trace) = &client.trace {
-        if aisix_gateway::tool_calls::responses_declares_additional_tools(&body) {
+        if declares_additional_tools(&body) {
             trace.note_declares_additional_tools();
         }
     }
@@ -514,7 +525,7 @@ pub async fn responses(
             // Every failure row of this request reports the (post-mask)
             // request body and, without an upstream answer, this error body
             // (AISIX-Cloud#1013, #1921).
-            crate::usage_attr::note_failure_request(&snapshot, || captured_request(&body));
+            crate::usage_attr::note_failure_request(&snapshot, || captured_request(body.value()));
             crate::usage_attr::note_client_error(&snapshot, &err);
             // Per #655: emit one zero-token UsageEvent per FAILED attempt so
             // the dashboard's Logs tab surfaces each failed upstream try.
@@ -582,7 +593,7 @@ async fn dispatch(
     auth: &AuthenticatedKey,
     // `&mut` so mask-action PII guardrails (#932) can rewrite the request
     // text in place before it reaches the upstream.
-    body: &mut Value,
+    body: &mut RequestBody,
     // The context tags `responses` removed from `body`.
     affinity: &crate::responses_affinity::ContextAffinity,
     // Whether the caller may use the stored objects `body` names.
@@ -651,11 +662,12 @@ async fn dispatch(
     // response body (which outlives this handler) for end-of-stream output
     // guardrails (#825), mirroring /v1/messages.
     let resolved_chain = Arc::new(state.resolve_output_guardrails(&guardrail_ctx));
-    let headroom = (body["background"] != true)
+    let headroom = (body.get("background") != Some(&Value::Bool(true)))
         .then(|| crate::headroom::policy(&resolved_chain, client))
         .flatten();
     *audit_out = resolved_chain.audit_log();
     if aisix_guardrails::Guardrail::runs_on_input(resolved_chain.as_ref()) {
+        let body = body.value_mut();
         let verdict = crate::redact::Screening {
             chain: resolved_chain.as_ref(),
             dir: crate::redact::Direction::Input,
@@ -709,7 +721,11 @@ async fn dispatch(
         }
     }
 
-    crate::usage_attr::note_failure_request(snapshot, || captured_request(body));
+    crate::usage_attr::note_failure_request(snapshot, || captured_request(body.value()));
+    if headroom.is_some() {
+        // Compression edits what the gateway writes.
+        body.value_mut();
+    }
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
@@ -723,15 +739,19 @@ async fn dispatch(
     // A semantic router picks its target here, shared with
     // /v1/chat/completions; a model-group target then selects its members
     // with the same context affinity a caller addressing it gets.
-    let declares_additional_tools =
-        aisix_gateway::tool_calls::responses_declares_additional_tools(body);
+    let declares_additional_tools = declares_additional_tools(body);
     let credential_surface = crate::dispatch::CredentialSurface::Responses {
         additional_tools: declares_additional_tools,
     };
     let budget_gate =
         crate::budget::gate(state, snapshot).with_credential_surface(credential_surface);
-    let pin = crate::context_pin::may_route(&model_entry.value)
-        .then(|| affinity.pin(body, crate::job_ids::envelope_key(state, snapshot).as_ref()))
+    let pin = (crate::context_pin::may_route(&model_entry.value) && body.found().gateway_state)
+        .then(|| {
+            affinity.pin(
+                body.value(),
+                crate::job_ids::envelope_key(state, snapshot).as_ref(),
+            )
+        })
         .flatten();
     let plan = crate::dispatch_plan::plan(
         state,
@@ -740,7 +760,7 @@ async fn dispatch(
         &model_entry,
         semantic_routes,
         request_id,
-        |blocks| crate::semantic::responses_prompt(body, blocks),
+        |blocks| crate::semantic::responses_prompt(body.value(), blocks),
         crate::routing::RoutingRequest {
             tags: &client.routing_tags,
             headers: Some(&client.headers),
@@ -814,12 +834,18 @@ async fn dispatch(
         // tagged ciphertext gets the request without it, rather than a
         // certain 400. Built once per target: every same-target retry sends
         // the same body.
-        let stripped_body = affinity.body_for_target(
-            snapshot,
-            body,
-            &target.id,
-            target.model.provider_key_id.as_deref(),
-        );
+        let stripped_body = body
+            .found()
+            .gateway_state
+            .then(|| {
+                affinity.body_for_target(
+                    snapshot,
+                    body.value(),
+                    &target.id,
+                    target.model.provider_key_id.as_deref(),
+                )
+            })
+            .flatten();
         for attempt_idx in 0..=budget.attempts {
             // Upstream `Retry-After` when the last failure carried one, else
             // exponential backoff + jitter, before re-hitting the SAME target
@@ -883,7 +909,7 @@ async fn dispatch(
                     continue 'targets;
                 }
             };
-            let attempt_body = stripped_body.as_ref().unwrap_or(body);
+            let attempt_body = || stripped_body.as_ref().unwrap_or_else(|| body.value());
             let mark = affinity.response_mark(
                 &target.id,
                 target.model.provider_key_id.as_deref(),
@@ -899,7 +925,7 @@ async fn dispatch(
                 model_id: &target.id,
                 provider_key_id: &pk_id,
                 reservations: [reservation.as_ref(), member_reservation.as_ref()],
-                streaming: body["stream"] == true,
+                streaming: body.streams(),
             }
             .bind(headroom.as_ref());
             let result = crate::headroom::scope(compression, async {
@@ -908,12 +934,28 @@ async fn dispatch(
                     &target.model,
                     declares_additional_tools,
                 ) {
-                    let native_body =
-                        crate::responses_affinity::strip_state_envelopes(attempt_body);
+                    let native_body;
+                    let as_sent = body.unparsed().filter(|sent| {
+                        !sent.found.gateway_state
+                            && !sent.found.additional_tools
+                            && !sent.found.image_tool
+                            && request_body::forwards(
+                                snapshot,
+                                &target.model,
+                                ApiSurface::Responses,
+                            )
+                    });
+                    let body = if let Some(sent) = as_sent {
+                        TargetBody::AsSent(sent)
+                    } else {
+                        let body = attempt_body();
+                        native_body = crate::responses_affinity::strip_state_envelopes(body);
+                        TargetBody::Written(native_body.as_ref().unwrap_or(body))
+                    };
                     responses_to_target(
                         state,
                         snapshot,
-                        native_body.as_ref().unwrap_or(attempt_body),
+                        body,
                         mark.sealed(sealer.clone(), &target.model.display_name),
                         &target.model,
                         &target.id,
@@ -936,7 +978,7 @@ async fn dispatch(
                     responses_cross_provider_to_target(
                         state,
                         snapshot,
-                        attempt_body,
+                        attempt_body(),
                         mark,
                         &target.model,
                         &target.id,
@@ -1328,6 +1370,20 @@ fn responses_value_text(v: &Value) -> String {
     }
 }
 
+/// The request that goes to one target.
+#[derive(Clone, Copy)]
+enum TargetBody<'a> {
+    /// The client's own bytes, but for the name of the model.
+    AsSent(&'a Unparsed),
+    Written(&'a Value),
+}
+
+/// Whether the request declares tools in its input.
+fn declares_additional_tools(body: &RequestBody) -> bool {
+    body.found().additional_tools
+        && aisix_gateway::tool_calls::responses_declares_additional_tools(body.value())
+}
+
 /// Dispatch one concrete target's Responses-API passthrough. The caller
 /// has already confirmed the target serves `/v1/responses` natively
 /// ([`crate::dispatch::responses_served_natively`]) — which its vendor id implies
@@ -1337,7 +1393,7 @@ fn responses_value_text(v: &Value) -> String {
 async fn responses_to_target(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
-    body: &Value,
+    body: TargetBody<'_>,
     // The context tags this attempt's response carries back.
     mark: crate::responses_affinity::ResponseMark,
     model: &aisix_core::Model,
@@ -1399,7 +1455,15 @@ async fn responses_to_target(
     // body for fail-over, and reqwest holds these until the response head,
     // so a `Value` copy alive across the await would be a third copy of the
     // request (see `crate::util::outbound_json`).
-    let (body_bytes, is_stream) = {
+    let (body_bytes, is_stream) = 'body: {
+        let body = match body {
+            TargetBody::AsSent(sent) => {
+                // No image tool in it.
+                crate::attribution::note_image_tool_request(&Value::Null);
+                break 'body (sent.with_model(&upstream_model), sent.streams());
+            }
+            TargetBody::Written(body) => body,
+        };
         let mapped = crate::effort_mapping::responses_request(body, model);
         // The common case only renames `model`: serialize the caller's body
         // with that one field swapped instead of deep-cloning it first, which
@@ -1575,8 +1639,10 @@ async fn responses_to_target(
     .map_err(ProxyError::Bridge)?;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
-        serde_json::to_string(body).unwrap_or_default()
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || match body {
+        TargetBody::Written(body) => serde_json::to_string(body).unwrap_or_default(),
+        // Not under a content cap: noting the failure request parsed it.
+        TargetBody::AsSent(_) => crate::util::outbound_text(&body_bytes),
     });
 
     let status = upstream_resp.status();

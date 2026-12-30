@@ -660,6 +660,11 @@ impl<'a> IdOpener<'a> {
     }
 }
 
+/// Whether a string is a sealed id of either kind, whether or not it opens.
+pub(crate) fn is_sealed(text: &str) -> bool {
+    text.starts_with(ID_PREFIX) || text.starts_with(RESPONSE_ID_PREFIX)
+}
+
 /// Whether `text` could hold a sealed `/v1/responses` id.
 pub(crate) fn mentions_sealed_response_id(text: &[u8]) -> bool {
     mentions(text, RESPONSE_ID_PREFIX)

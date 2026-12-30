@@ -39,18 +39,43 @@ impl<T: JsonRequest, S: Send + Sync> FromRequest<S> for Json<T> {
     type Rejection = JsonRejection;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, JsonRejection> {
+        Ok(Self(Unread::from_request(req, state).await?.read()?))
+    }
+}
+
+/// A request body that [`Json`] takes, before it is parsed.
+pub(crate) enum Unread<T> {
+    Bytes(Bytes),
+    /// axum has parsed it.
+    Value(T),
+}
+
+impl<T: JsonRequest> Unread<T> {
+    pub(crate) fn read(self) -> Result<T, JsonRejection> {
+        let body = match self {
+            Self::Bytes(body) => body,
+            Self::Value(value) => return Ok(value),
+        };
+        if let Some(value) = std::str::from_utf8(&body).ok().and_then(T::read) {
+            return Ok(value);
+        }
+        let axum::Json(value) = axum::Json::from_bytes(&body)?;
+        Ok(value)
+    }
+}
+
+#[axum::async_trait]
+impl<T: JsonRequest, S: Send + Sync> FromRequest<S> for Unread<T> {
+    type Rejection = JsonRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, JsonRejection> {
         let content_type = req.headers().get(header::CONTENT_TYPE);
         if content_type.is_none_or(|value| value != "application/json") {
             // Another spelling, or none: axum's to judge.
             let axum::Json(value) = axum::Json::from_request(req, state).await?;
-            return Ok(Self(value));
+            return Ok(Self::Value(value));
         }
-        let body = Bytes::from_request(req, state).await?;
-        if let Some(value) = std::str::from_utf8(&body).ok().and_then(T::read) {
-            return Ok(Self(value));
-        }
-        let axum::Json(value) = axum::Json::from_bytes(&body)?;
-        Ok(Self(value))
+        Ok(Self::Bytes(Bytes::from_request(req, state).await?))
     }
 }
 

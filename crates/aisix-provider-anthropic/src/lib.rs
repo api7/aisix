@@ -45,7 +45,8 @@ pub use wire::{
     chat_response_into_anthropic_json, chat_response_into_anthropic_json_with, claude_history,
     messages_turn_envelope, parse_inbound_request, parse_inbound_request_for_scan,
     parse_inbound_request_replaying, replay_envelopes, seal_reasoning_blocks, seal_reasoning_event,
-    strip_billing_header_attribution, translate_anthropic_tool_choice_to_openai,
-    translate_anthropic_tools_to_openai, translate_extras_to_openai_shape, AnthropicInboundError,
-    AnthropicSseEncoder, AnthropicSseEvent, EnvelopeReplay, EnvelopeTarget,
+    starts_with_billing_header, strip_billing_header_attribution,
+    translate_anthropic_tool_choice_to_openai, translate_anthropic_tools_to_openai,
+    translate_extras_to_openai_shape, AnthropicInboundError, AnthropicSseEncoder,
+    AnthropicSseEvent, EnvelopeReplay, EnvelopeTarget,
 };

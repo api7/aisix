@@ -137,6 +137,14 @@ fn decode_response_id(value: &str) -> Option<(String, String)> {
     (!origin.is_empty()).then(|| (origin.to_string(), original.to_string()))
 }
 
+/// Whether a string is something this module tagged, or carried reasoning
+/// state, whether or not it decodes.
+pub(crate) fn is_tagged(text: &str) -> bool {
+    text.starts_with(ENC_PREFIX)
+        || aisix_gateway::reasoning_envelope::is_envelope(text)
+        || decode_response_id(text).is_some()
+}
+
 /// The targets that can read context produced by one origin: the origin
 /// model itself, whatever key it is on now; every target on the provider key
 /// the tag recorded, whether or not the origin still exists; and every
