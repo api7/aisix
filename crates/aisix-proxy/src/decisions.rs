@@ -251,7 +251,7 @@ async fn handle(
         &auth,
         &client,
         &raw,
-        &doc,
+        doc,
         &mut routing,
     )
     .await
@@ -415,11 +415,11 @@ async fn dispatch(
     auth: &AuthenticatedKey,
     client_ctx: &ClientContext,
     raw: &Bytes,
-    doc: &Json,
+    doc: Json,
     routing_out: &mut crate::attempt::RoutingTelemetry,
 ) -> Result<Success, ProxyError> {
     crate::usage_attr::note_failure_request(snapshot, || String::from_utf8_lossy(raw).into_owned());
-    if !matches!(doc, Json::Object(_)) {
+    if !matches!(&doc, Json::Object(_)) {
         return Err(ProxyError::InvalidRequest(
             "request body must be a JSON object".into(),
         ));
@@ -428,6 +428,9 @@ async fn dispatch(
         .model()
         .ok_or_else(|| ProxyError::InvalidRequest("`model` field missing".into()))?
         .to_string();
+    // Only a target that needs the request converted reads it again, from
+    // the bytes: nothing parsed is kept while an upstream answers.
+    drop(doc);
     let model_entry = crate::model_resolve::resolve_model(snapshot, &model_name)
         .ok_or_else(|| ProxyError::ModelNotFound(model_name.clone()))?;
     if !auth.key().can_access(snapshot, &model_name) {
@@ -441,14 +444,6 @@ async fn dispatch(
             kind,
         ));
     }
-
-    // The caller's request in the intermediate shape, for a target whose
-    // upstream speaks the other format. Read once; a body it cannot convert
-    // is only an error for such a target.
-    let converted = match endpoint.format {
-        Format::SystemOne => convert::parse_systemone_request(doc),
-        Format::Decisions => convert::parse_decisions_request(doc),
-    };
 
     let content_cap = content_capture_cap(
         snapshot
@@ -479,7 +474,6 @@ async fn dispatch(
         |_| None,
         |target, timeouts| {
             let model_name = &model_name;
-            let converted = &converted;
             async move {
                 let model = &target.model;
                 let label = || crate::routing::refused_model_label(model_name, model);
@@ -566,7 +560,7 @@ async fn dispatch(
                 .note_auth_source(auth_name.as_str());
 
                 let mut request_timeout = timeouts.request;
-                let mut fetched = None;
+                let mut asked = None;
                 let outbound = if upstream.format() == endpoint.format {
                     // Verbatim but for `model`, spliced so every other byte
                     // the caller wrote goes out as written.
@@ -579,7 +573,10 @@ async fn dispatch(
                         // A `model` key the byte scanner does not match
                         // (an escaped spelling, a duplicate) still has to
                         // carry the upstream model.
-                        || serde_json::to_vec(&doc.with_model(&upstream_model)).map(Bytes::from),
+                        || {
+                            let doc: Json = serde_json::from_slice(raw)?;
+                            serde_json::to_vec(&doc.with_model(&upstream_model)).map(Bytes::from)
+                        },
                         |spliced| Ok(Bytes::from(spliced)),
                     )
                     .map_err(|e| {
@@ -588,16 +585,16 @@ async fn dispatch(
                         )))
                     })?
                 } else {
-                    let request = converted
-                        .as_ref()
-                        .map_err(|msg| ProxyError::InvalidRequest(msg.clone()))?;
+                    let request =
+                        parse_request(endpoint.format, raw).map_err(ProxyError::InvalidRequest)?;
+                    let mut fetched = None;
                     let doc = match upstream.format() {
                         Format::SystemOne => {
                             let mut images = convert::Images {
                                 opted_in: convert::Images::opted_in(&headers),
                                 fetched: None,
                             };
-                            let remote = convert::remote_images(request);
+                            let remote = convert::remote_images(&request);
                             if images.opted_in && !remote.is_empty() {
                                 let ctx = fetch_context(
                                     request_id,
@@ -617,16 +614,17 @@ async fn dispatch(
                                 fetched = Some(media);
                             }
                             images.fetched = fetched.as_ref();
-                            convert::to_systemone_request(&upstream_model, request, &images)
+                            convert::to_systemone_request(&upstream_model, &request, &images)
                                 .map_err(ProxyError::InvalidRequest)
                         }
                         Format::Decisions => convert::to_decisions_request(
                             &upstream_model,
-                            request,
+                            &request,
                             state.request_body_limit_bytes,
                             raw.len(),
                         ),
                     }?;
+                    asked = Some(request.questions_only());
                     Bytes::from(serde_json::to_vec(&doc).map_err(|e| {
                         ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
                             "serialize request body: {e}"
@@ -682,27 +680,32 @@ async fn dispatch(
                 // that is not JSON, or whose answers lack a field their type
                 // requires, counts against the target like any other upstream
                 // fault instead of after it was marked healthy.
-                let answers = match converted {
-                    Ok(request) if upstream.format() != endpoint.format => {
+                let answers = match asked {
+                    Some(request) => {
                         let read = serde_json::from_slice::<Value>(&body_bytes)
                             .map_err(|_| {
                                 "the decision upstream answered with a body that is not JSON"
                                     .to_string()
                             })
                             .and_then(|v| match upstream.format() {
-                                Format::SystemOne => convert::answers_from_systemone(&v, request),
-                                Format::Decisions => convert::answers_from_decisions(&v, request),
+                                Format::SystemOne => convert::answers_from_systemone(
+                                    &v,
+                                    &request,
+                                    upstream == Upstream::OpenRouter,
+                                ),
+                                Format::Decisions => convert::answers_from_decisions(&v, &request),
                             });
-                        Some(read.map_err(|msg| {
+                        let answers = read.map_err(|msg| {
                             ProxyError::Bridge(crate::cooldown::note_failure(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
                                 aisix_gateway::BridgeError::UpstreamDecodeWithPublicMessage(msg),
                             ))
-                        })?)
+                        })?;
+                        Some((request, answers))
                     }
-                    _ => None,
+                    None => None,
                 };
                 Ok((
                     body_bytes,
@@ -770,19 +773,19 @@ async fn dispatch(
         ))
         .await;
 
-    let client_body = match (answers, &converted) {
-        (Some(answers), Ok(request)) => {
+    let client_body = match answers {
+        Some((request, answers)) => {
             let doc = match endpoint.format {
                 Format::Decisions => {
-                    convert::to_decisions_response(&model_name, request, &answers, &usage)
+                    convert::to_decisions_response(&model_name, &request, &answers, &usage)
                 }
                 Format::SystemOne => {
-                    convert::to_systemone_response(&model_name, request, &answers, &usage)
+                    convert::to_systemone_response(&model_name, &request, &answers, &usage)
                 }
             };
             Bytes::from(serde_json::to_vec(&doc).unwrap_or_default())
         }
-        _ => crate::model_echo::restamp_json_bytes(
+        None => crate::model_echo::restamp_json_bytes(
             &body_bytes,
             &model_name,
             crate::model_echo::top_level_model,
@@ -815,6 +818,17 @@ async fn dispatch(
         usage,
         captured_content,
     })
+}
+
+/// The caller's request in the intermediate shape, for a target whose
+/// upstream speaks the other format.
+fn parse_request(format: Format, raw: &[u8]) -> Result<convert::Request, String> {
+    let doc: Json =
+        serde_json::from_slice(raw).map_err(|_| "invalid JSON request body".to_string())?;
+    match format {
+        Format::SystemOne => convert::parse_systemone_request(&doc),
+        Format::Decisions => convert::parse_decisions_request(&doc),
+    }
 }
 
 /// Client headers a System One upstream receives without an allowlist:

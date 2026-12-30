@@ -101,6 +101,7 @@ async function startMediaServer(): Promise<MediaServer> {
     switch (path) {
       case "/cat.png":
         return send(200, "image/png", PNG);
+      case "/clip":
       case "/untyped":
         return send(200, "application/octet-stream", PNG);
       case "/doc.pdf":
@@ -281,11 +282,25 @@ describe("chat media content parts → native provider media shapes", () => {
       provider_key_id: bedrockPk.id,
     });
 
+    const chatPk = await seed.createProviderKey({
+      display_name: "media-chat-pk",
+      provider: "openai",
+      api_key: "sk-mock",
+      api_base: `${upstream.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "media-chat",
+      provider: "openai",
+      model_name: "gpt-4.1",
+      provider_key_id: chatPk.id,
+    });
+
     // Seeded last, so this key authenticating implies the whole seed set
     // has reached the gateway's snapshot.
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
       allowed_models: [
+        "media-chat",
         "media-claude",
         "media-gemini",
         "media-vertex-claude",
@@ -414,6 +429,47 @@ describe("chat media content parts → native provider media shapes", () => {
         inlineData: { mimeType: "image/png", data: PNG_B64 },
       });
     }
+  });
+
+  test("a file a /v1/responses request names by file_url reaches Gemini and Claude", async (ctx) => {
+    if (!ready(ctx)) return;
+    const ask = (model: string) => forwarded("/v1/responses", {
+      model,
+      input: [
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "Summarize." },
+            { type: "input_file", file_url: "https://files.example/r.pdf" },
+          ],
+        },
+      ],
+    });
+    expect((await ask("media-gemini")).contents[0].parts).toEqual([
+      { text: "Summarize." },
+      { fileData: { mimeType: "application/pdf", fileUri: "https://files.example/r.pdf" } },
+    ]);
+    expect((await ask("media-claude")).messages[0].content).toEqual([
+      { type: "text", text: "Summarize." },
+      { type: "document", source: { type: "url", url: "https://files.example/r.pdf" } },
+    ]);
+  });
+
+  test("audio a Gemini request names by fileUri reaches a Chat Completions upstream as input_audio", async (ctx) => {
+    if (!ready(ctx)) return;
+    // The media server reports no useful type; the request declares it.
+    const body = await forwarded("/v1beta/models/media-chat:generateContent", {
+      contents: [{ role: "user", parts: [
+        { text: "Transcribe." },
+        { fileData: { mimeType: "audio/mpeg", fileUri: allowed("/clip") } },
+        { fileData: { mimeType: "application/pdf", fileUri: allowed("/doc.pdf") } },
+      ] }],
+    });
+    expect(body.messages[0].content).toEqual([
+      text("Transcribe."),
+      { type: "input_audio", input_audio: { data: PNG_B64, format: "mp3" } },
+      { type: "file", file: { file_data: `data:application/pdf;base64,${PDF_B64}`, filename: "doc.pdf" } },
+    ]);
   });
 
   test("gemini: parts it cannot take are refused, not dropped", async (ctx) => {

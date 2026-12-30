@@ -896,7 +896,7 @@ mod tests {
         .to_string();
         assert_eq!(
             collect_string_values(doc.as_bytes()).unwrap(),
-            "kept\nimage/png"
+            "image/png\nkept"
         );
 
         for text in [

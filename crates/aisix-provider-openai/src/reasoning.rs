@@ -16,7 +16,7 @@ pub fn apply_max_completion_tokens(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
-    let Some(max_tokens) = obj.remove("max_tokens").filter(|cap| !cap.is_null()) else {
+    let Some(max_tokens) = obj.shift_remove("max_tokens").filter(|cap| !cap.is_null()) else {
         return;
     };
     // A null is a parameter not sent.
@@ -42,7 +42,7 @@ pub fn apply_default_token_cap(
         return;
     };
     if let Some(obj) = body.as_object_mut() {
-        if let Some(cap) = obj.remove("max_completion_tokens") {
+        if let Some(cap) = obj.shift_remove("max_completion_tokens") {
             // A caller's cap already renamed there outranks the default.
             obj.entry(to.clone()).or_insert(cap);
         }

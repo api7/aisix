@@ -1084,6 +1084,7 @@ mod tests {
         let g = build_with(c, GuardrailHookPoint::Output, false, stub.clone());
         let mut two = resp("your refund is on its way");
         two.more_choices.push(aisix_gateway::chat::ChatChoice {
+            provider_fields: Default::default(),
             index: 1,
             message: ChatMessage::assistant("the weather is fine"),
             finish_reason: FinishReason::Stop,

@@ -1855,7 +1855,7 @@ jyxumGxNpoIV8LlzsMsaWQ==
     #[test]
     fn validate_requires_exp() {
         let mut c = valid_claims();
-        c.as_object_mut().unwrap().remove("exp");
+        c.as_object_mut().unwrap().shift_remove("exp");
         let (reason, _) = validate_with_keys(
             &sign(&c),
             Algorithm::RS256,
@@ -1869,7 +1869,7 @@ jyxumGxNpoIV8LlzsMsaWQ==
     #[test]
     fn validate_requires_audience_presence_and_match() {
         let mut missing = valid_claims();
-        missing.as_object_mut().unwrap().remove("aud");
+        missing.as_object_mut().unwrap().shift_remove("aud");
         let (reason, _) = validate_with_keys(
             &sign(&missing),
             Algorithm::RS256,
@@ -2042,7 +2042,7 @@ jyxumGxNpoIV8LlzsMsaWQ==
 
         // A missing bound claim denies — never a silent pass.
         let mut missing = good.clone();
-        missing.as_object_mut().unwrap().remove("department");
+        missing.as_object_mut().unwrap().shift_remove("department");
         assert_eq!(
             check_provider_claims(&missing, &prov),
             Err(ClaimsRejection::BoundClaim)

@@ -114,7 +114,7 @@ fn best_wildcard_row(
     snapshot: &AisixSnapshot,
     requested: &str,
 ) -> Option<(Arc<ResourceEntry<Model>>, String)> {
-    let mut best: Option<(usize, Arc<ResourceEntry<Model>>, String)> = None;
+    let mut best = None::<(_, Arc<ResourceEntry<Model>>, String)>;
     for entry in snapshot.models.entries() {
         let model = &entry.value;
         if !model.display_name.contains('*') {
@@ -128,8 +128,12 @@ fn best_wildcard_row(
         let Some(capture) = wildcard_capture(&model.display_name, requested) else {
             continue;
         };
-        // Specificity = literal (non-`*`) length; longest wins, first on a tie.
-        let specificity = model.display_name.len() - 1;
+        // Specificity = literal (non-`*`) length, then the literal in front of
+        // the `*`. Rows that tie on both cannot both match one name.
+        let specificity = (
+            model.display_name.len() - 1,
+            model.display_name.find('*').unwrap_or_default(),
+        );
         if best.as_ref().is_none_or(|(s, _, _)| specificity > *s) {
             let upstream = resolve_upstream_model_name(model, &capture);
             best = Some((specificity, entry.clone(), upstream));
@@ -520,6 +524,17 @@ mod tests {
         assert_eq!(resolved.id, "m-narrow");
         // `openai/gpt-*` captures only `4o`.
         assert_eq!(resolved.value.model_name.as_deref(), Some("4o"));
+    }
+
+    #[test]
+    fn equally_long_wildcards_prefer_the_longer_prefix() {
+        for rows in [["tie-*", "*-end"], ["*-end", "tie-*"]] {
+            let snap = snapshot_with(
+                rows.map(|name| (name, direct_model(name, Some("m"))))
+                    .to_vec(),
+            );
+            assert_eq!(resolve_model(&snap, "tie-x-end").unwrap().id, "tie-*");
+        }
     }
 
     #[test]

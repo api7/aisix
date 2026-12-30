@@ -57,7 +57,7 @@ pub(crate) fn chat_request<'a>(request: &'a ChatFormat, model: &Model) -> Cow<'a
         }
         EffortAction::Remove => {
             let mut outbound = request.clone();
-            outbound.extra.remove("reasoning_effort");
+            outbound.extra.shift_remove("reasoning_effort");
             Cow::Owned(outbound)
         }
     }
@@ -143,13 +143,13 @@ fn message_efforts<'a>(body: Cow<'a, Value>, model: &Model, disabled: bool) -> C
                     config.insert("effort".to_string(), mapped);
                     return true;
                 }
-                None => config.remove("effort"),
+                None => config.shift_remove("effort"),
             };
             if !config.is_empty() {
                 return true;
             }
             if let Some(fields) = message.as_object_mut() {
-                fields.remove("output_config");
+                fields.shift_remove("output_config");
             }
             match message.get("content") {
                 None | Some(Value::Null) => false,
@@ -228,9 +228,9 @@ fn json_request<'a>(
                 .as_object_mut()
                 .expect("a non-object body reads as Foreign, which never reaches here");
             if let Some(Value::Object(nested)) = root.get_mut(parent) {
-                nested.remove(leaf);
+                nested.shift_remove(leaf);
                 if nested.is_empty() {
-                    root.remove(parent);
+                    root.shift_remove(parent);
                 }
             }
             (Cow::Owned(outbound), MappedEffort::Removed)

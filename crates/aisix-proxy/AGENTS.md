@@ -23,7 +23,9 @@ A `text/event-stream` body needs a second wrapper for the same reason — nothin
 errors when it is missed. Pass it through `sse_keepalive::with_heartbeat(…,
 sse_keepalive::interval())` (or, on an axum `Sse`, `keep_alive` with that
 interval) so a model that is slow to its first token doesn't look like an
-abandoned connection to a proxy in front. Only for SSE: the same wrapper on an
+abandoned connection to a proxy in front. A response in Gemini's format takes
+`with_gemini_heartbeat` / `gemini::Wire::keep_alive` instead: Google's SDKs fail
+the stream on a comment line. Only for SSE: the same wrapper on an
 opaque binary passthrough (audio, images) corrupts it.
 
 ## Turning a buffered relay into a streamed one moves four things, not one
@@ -79,8 +81,9 @@ A mask is not part of a check's verdict, so a call site that only reads the
 verdict releases the content with no trace. Pick one:
 
 - The content can be rewritten: `redact::moderate_body` for a conversation,
-  `redact::screen_body` for any other body. `screen_body` checks all texts in
-  one go, for endpoints that take thousands of them.
+  `redact::screen_body` for any other body. `screen_body` hands all
+  texts over in one go, for endpoints that take thousands of them, except to
+  the built-in rules, which read each text on its own.
 - It cannot (a relayed body, a job, a realtime frame):
   `check_{input,output}_unmaskable_observed`, which records the mask as
   `mask_unsupported`.
