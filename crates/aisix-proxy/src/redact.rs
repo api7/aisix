@@ -1688,9 +1688,8 @@ fn redact_tool_output(
     output: &mut Value,
     counts: &mut RedactionCounts,
 ) {
-    let items = match output {
-        Value::Array(items) => items.as_mut_slice(),
-        output => std::slice::from_mut(output),
+    let Value::Array(items) = output else {
+        return redact_value_strings(chain, dir, output, counts);
     };
     for item in items {
         if !crate::responses::is_tool_output_part(item) {

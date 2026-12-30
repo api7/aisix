@@ -1278,7 +1278,9 @@ fn item_arguments(item: &Value) -> Option<Cow<'_, str>> {
 
 /// The text of a function or custom tool's result: a string, the text of
 /// its content parts, and any other JSON the tool returned (an object, a
-/// list of records) read as a call's arguments are.
+/// list of records) read as a call's arguments are. Content parts come in a
+/// list: an object on its own is JSON whatever its `type`, and the bridge
+/// sends all of it.
 fn tool_output_scan_text(output: &Value) -> String {
     let element = |item: &Value| {
         if is_tool_output_part(item) {
@@ -1295,12 +1297,12 @@ fn tool_output_scan_text(output: &Value) -> String {
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
-        output => element(output),
+        output => aisix_gateway::tool_calls::arguments_value_scan_text(output),
     }
 }
 
-/// Whether a tool result, or one element of it, is a content part rather
-/// than JSON the tool returned.
+/// Whether one element of a tool result's list is a content part rather than
+/// JSON the tool returned.
 pub(crate) fn is_tool_output_part(item: &Value) -> bool {
     item.is_object() && crate::responses_bridge::is_content_part(item)
 }

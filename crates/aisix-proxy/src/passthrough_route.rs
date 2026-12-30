@@ -3530,25 +3530,27 @@ fn append_tool_output(
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
     if !raw.get().starts_with('[') {
-        return append_tool_output_element(out, raw, scan_error);
+        return append_tool_output_value(out, raw, false, scan_error);
     }
     for element in &raw_array_items(raw)? {
-        append_tool_output_element(out, element, scan_error)?;
+        append_tool_output_value(out, element, true, scan_error)?;
     }
     Some(())
 }
 
-fn append_tool_output_element(
+fn append_tool_output_value(
     out: &mut String,
     raw: &RawJson<'_>,
+    in_list: bool,
     scan_error: &mut Option<crate::json_splice::SpliceError>,
 ) -> Option<()> {
     if raw.get().starts_with('"') {
         return append_raw_string_value(out, raw);
     }
     if raw_is_object(raw) {
-        let is_part = serde_json::from_str(raw.get())
-            .is_ok_and(|value| crate::responses::is_tool_output_part(&value));
+        let is_part = in_list
+            && serde_json::from_str(raw.get())
+                .is_ok_and(|value| crate::responses::is_tool_output_part(&value));
         // Read by value below, a repeated `text` would show only its last.
         if is_part || raw_top_level_values(raw.get().as_bytes(), "text")?.len() > 1 {
             append_raw_top_level_strings(out, raw.get().as_bytes(), "text")?;

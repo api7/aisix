@@ -49,6 +49,10 @@ const SHAPES: Record<string, [string, Body]> = {
     call("custom_tool_call", { name: "lookup", input: "go" }),
     call("custom_tool_call_output", { output: { text: "Refund policy", source: { owner: EMAIL } } }),
   ),
+  "a function result that is an object with a content part type": responses(
+    call("function_call", { name: "lookup", arguments: "{}" }),
+    call("function_call_output", { output: { type: "text", text: "Refund policy", source: EMAIL } }),
+  ),
   "a function result of parts": responses(
     call("function_call", { name: "lookup", arguments: "{}" }),
     call("function_call_output", { output: [{ type: "input_text", text: EMAIL }, { type: "input_image", image_url: PIXEL }] }),
