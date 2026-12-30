@@ -1,7 +1,8 @@
 //! HashiCorp Vault: the KV secrets engine, versions 1 and 2.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use aisix_core::models::{SecretErrorClass, VaultAuth, VaultStoreConfig};
@@ -36,6 +37,9 @@ pub(super) struct VaultFetcher {
     address: Url,
     service_account_token: PathBuf,
     login: tokio::sync::Mutex<Login>,
+    /// By secret: the logins its refusals have cost since it could last be
+    /// read, and when the next one may be.
+    relogins: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 /// The gateway's own login, one at a time per store.
@@ -45,10 +49,6 @@ struct Login {
     failures: u32,
     /// Why the last login failed, until it may be tried again.
     failed: Option<SecretError>,
-    /// The logins made in a row because of a plain refusal, and when the next
-    /// one may be.
-    relogins: u32,
-    relogin_at: Option<Instant>,
 }
 
 struct Token {
@@ -151,6 +151,7 @@ impl VaultFetcher {
             address,
             service_account_token,
             login: Default::default(),
+            relogins: Default::default(),
         });
         tokio::spawn(keep_renewed(Arc::downgrade(&fetcher)));
         Ok(fetcher)
@@ -213,20 +214,26 @@ impl VaultFetcher {
         own.as_deref().or(self.config.namespace.as_deref())
     }
 
-    /// A login token, signing in when there is none or the one `refused` a
-    /// read is no longer any good.
-    async fn token(&self, refused: Option<(&str, &Answer)>) -> Result<String, SecretError> {
+    /// Whether the refusal to read `name` is worth another login by now.
+    fn may_log_in_again(&self, name: &str) -> bool {
+        let mut relogins = self.relogins.lock().expect("Vault relogins");
+        let now = Instant::now();
+        let (made, next) = relogins.entry(name.to_owned()).or_insert((0, now));
+        if now < *next {
+            return false;
+        }
+        let delay = RELOGIN_DELAY * 2u32.pow((*made).min(6));
+        (*made, *next) = (*made + 1, now + delay.min(MAX_RELOGIN_DELAY));
+        true
+    }
+
+    /// A login token, signing in when there is none or it is `refused`.
+    async fn token(&self, refused: Option<&str>) -> Result<String, SecretError> {
         let mut login = self.login.lock().await;
-        let mut relogins = 0;
-        if let Some(token) = login.token.as_ref().filter(|token| token.is_live()) {
-            let refused = refused.filter(|(value, _)| *value == token.value);
-            let replace = refused.is_some_and(|(_, answer)| {
-                is_invalid_token(answer) || login.relogin_at.is_none_or(|at| Instant::now() >= at)
-            });
-            if !replace {
+        if let Some(token) = &login.token {
+            if token.is_live() && refused != Some(token.value.as_str()) {
                 return Ok(token.value.clone());
             }
-            relogins = login.relogins + 1;
         }
         if let Some(failed) = &login.failed {
             if failed.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -246,12 +253,8 @@ impl VaultFetcher {
         match signed_in {
             Ok(token) => {
                 let value = token.value.clone();
-                let delay = RELOGIN_DELAY * 2u32.pow(relogins.saturating_sub(1).min(6));
                 *login = Login {
                     token: Some(token),
-                    relogins,
-                    relogin_at: (relogins > 0)
-                        .then(|| Instant::now() + delay.min(MAX_RELOGIN_DELAY)),
                     ..Login::default()
                 };
                 Ok(value)
@@ -430,12 +433,15 @@ impl SecretFetcher for VaultFetcher {
         let (mut status, mut answer) = self.read(name, &token).await?;
         let refused = |status| matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
         // The token may have been revoked, or lack a policy added since.
-        if refused(status) && !matches!(self.config.auth, VaultAuth::Token { .. }) {
-            let current = self.token(Some((&token, &answer))).await?;
-            if current != token {
-                token = current;
-                (status, answer) = self.read(name, &token).await?;
-            }
+        if refused(status)
+            && !matches!(self.config.auth, VaultAuth::Token { .. })
+            && (is_invalid_token(&answer) || self.may_log_in_again(name))
+        {
+            token = self.token(Some(&token)).await?;
+            (status, answer) = self.read(name, &token).await?;
+        }
+        if !refused(status) {
+            self.relogins.lock().expect("Vault relogins").remove(name);
         }
         if refused(status) {
             return Err(if is_invalid_token(&answer) {
@@ -595,18 +601,50 @@ mod tests {
         drop(t1);
         assert_eq!(read(&fetcher).await.unwrap(), "b");
         assert_eq!(requests(&server, LOGIN).await, 2);
-        // Refused with a fresh login: it is the policy, however often it is
-        // asked again.
+        // Refused with another login too: it is the policy, however often it
+        // is asked again.
         for _ in 0..5 {
             assert_eq!(read(&fetcher).await, Err("permission_denied"));
         }
-        assert_eq!(requests(&server, LOGIN).await, 2);
+        assert_eq!(requests(&server, LOGIN).await, 3);
         // A policy the role got since is found, at growing intervals.
-        for (wait, logins) in [(61, 3), (61, 3), (60, 4), (121, 4)] {
+        for (wait, logins) in [(61, 4), (61, 4), (60, 5), (121, 5)] {
             elapse(wait).await;
             assert_eq!(read(&fetcher).await, Err("permission_denied"));
             assert_eq!(requests(&server, LOGIN).await, logins);
         }
+    }
+
+    #[tokio::test]
+    async fn one_forbidden_secret_does_not_delay_the_next_one() {
+        let server = MockServer::builder().start().await;
+        for token in ["t1", "t2", "t3"] {
+            Mock::given(path(LOGIN))
+                .respond_with(login(token, 3600))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        // The role got the policy for it after the second login.
+        Mock::given(path("/v1/secret/data/other"))
+            .and(header("X-Vault-Token", "t3"))
+            .respond_with(secret("b"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(403).set_body_json(json!({"errors": ["permission denied"]})),
+            )
+            .mount(&server)
+            .await;
+        let fetcher = fetcher(&config(&server, approle()));
+        assert_eq!(read(&fetcher).await, Err("permission_denied"));
+        let other = fetcher.fetch("other").await.unwrap();
+        assert_eq!(other.select(Some("key")).unwrap(), "b");
+        assert_eq!(requests(&server, LOGIN).await, 3);
+        assert_eq!(read(&fetcher).await, Err("permission_denied"));
+        assert_eq!(requests(&server, LOGIN).await, 3);
+        assert!(!fetcher.relogins.lock().unwrap().contains_key("other"));
     }
 
     #[tokio::test]
