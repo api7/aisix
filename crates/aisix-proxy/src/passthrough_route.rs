@@ -3522,6 +3522,40 @@ fn decoded_chat_request_scan(
     Some(scan)
 }
 
+/// A function or custom tool's result, read from source as
+/// `/v1/responses` reads it (`responses::tool_output_scan_text`).
+fn append_tool_output(
+    out: &mut String,
+    raw: &RawJson<'_>,
+    scan_error: &mut Option<crate::json_splice::SpliceError>,
+) -> Option<()> {
+    if !raw.get().starts_with('[') {
+        return append_tool_output_element(out, raw, scan_error);
+    }
+    for element in &raw_array_items(raw)? {
+        append_tool_output_element(out, element, scan_error)?;
+    }
+    Some(())
+}
+
+fn append_tool_output_element(
+    out: &mut String,
+    raw: &RawJson<'_>,
+    scan_error: &mut Option<crate::json_splice::SpliceError>,
+) -> Option<()> {
+    if raw.get().starts_with('"') {
+        return append_raw_string_value(out, raw);
+    }
+    if raw_is_object(raw) {
+        append_raw_top_level_strings(out, raw.get().as_bytes(), "text")?;
+        let is_part = |value| crate::responses::is_tool_output_part(&value);
+        if serde_json::from_str(raw.get()).is_ok_and(is_part) {
+            return Some(());
+        }
+    }
+    append_scan_text(out, &arguments_source_text(raw, scan_error)?)
+}
+
 fn append_responses_item_strings(
     out: &mut String,
     item: &RawJson<'_>,
@@ -3556,6 +3590,12 @@ fn append_responses_item_strings(
     // reasoning or compaction item.
     let kind = raw_top_level_unique_type(item_body).ok().flatten();
     let kind = kind.as_deref().unwrap_or_default();
+    let tool_output = raw_top_level_values(item_body, "type")?.iter().any(|kind| {
+        matches!(
+            serde_json::from_str::<String>(kind.get()).as_deref(),
+            Ok("function_call_output" | "custom_tool_call_output")
+        )
+    });
     let mut excluded = text_keys.to_vec();
     excluded.extend(["call_id", "approval_request_id"]);
     if matches!(raw_top_level_unique_string(item_body, "role"), Ok(Some(_))) {
@@ -3588,6 +3628,8 @@ fn append_responses_item_strings(
         for value in raw_top_level_values(item_body, key)? {
             if key == "arguments" {
                 append_scan_text(out, &arguments_source_text(&value, scan_error)?)?;
+            } else if key == "output" && tool_output {
+                append_tool_output(out, &value, scan_error)?;
             } else {
                 append_raw_text_value(out, &value, key == "content", scan_error)?;
             }
@@ -7081,6 +7123,69 @@ fn frame_capture_text(protocol: PassthroughProtocol, frame: &[u8], scan: &str) -
     scan.to_string()
 }
 
+/// Whether a stream speaks the protocol its request was detected as. The
+/// output guardrails read nothing of one that speaks another.
+#[derive(Default)]
+struct StreamReading {
+    own: bool,
+    foreign: bool,
+}
+
+impl StreamReading {
+    fn event(
+        &mut self,
+        protocol: PassthroughProtocol,
+        frame: &[u8],
+        event: Option<&serde_json::Value>,
+    ) {
+        let Some(event) = event.filter(|_| !self.own) else {
+            return;
+        };
+        // Any protocol can end on an error, which tells nothing about what
+        // came before it.
+        if frame_in_band_error(protocol, event).is_some()
+            || event["type"] == "error"
+            || aisix_gateway::in_band_error_reported(&event["error"])
+        {
+            return;
+        }
+        // Where a choice has its answer tells a chat chunk from a completion
+        // one and from a whole answer sent as an event. A frame whose choices
+        // have none, such as one that only reports usage, tells nothing.
+        let choices = event["choices"].as_array();
+        let carries = |member| choices.is_some_and(|c| c.iter().any(|c| c.get(member).is_some()));
+        if choices.is_some()
+            && protocol != PassthroughProtocol::OpenaiResponses
+            && !["delta", "text", "message"].into_iter().any(carries)
+        {
+            return;
+        }
+        let own = match protocol {
+            PassthroughProtocol::Raw => true,
+            PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
+                carries("delta") || anthropic_stream_frame(event) == Some(true)
+            }
+            PassthroughProtocol::OpenaiCompletions => carries("text"),
+            PassthroughProtocol::OpenaiResponses => event["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("response.")),
+        } || crate::redact::frame_payload(frame)
+            .is_some_and(|payload| image_event_has_no_text(payload.trim().as_bytes()));
+        self.own = own;
+        self.foreign |= !own;
+    }
+
+    /// Text a guardrail is given was read, whatever frame it came in.
+    fn text(&mut self, text: &StreamGuardrailText) {
+        self.own |= text.continuations.iter().any(|c| !c.text.is_empty())
+            || text.supplemental.iter().any(|value| !value.is_empty());
+    }
+
+    fn is_foreign(&self) -> bool {
+        self.foreign && !self.own
+    }
+}
+
 /// The SSE error frames appended when an output guardrail blocks mid-relay, in
 /// the protocol of the stream they end: what the typed endpoint of that
 /// protocol emits for the same refusal.
@@ -7409,6 +7514,7 @@ fn stream_response(
         // What the upstream's stream broke off on, before its end.
         let mut broken: Option<(aisix_gateway::BridgeError, axum::BoxError)> = None;
         let mut refusal = RefusalFrames::new(protocol);
+        let mut reading = StreamReading::default();
 
         'outer: loop {
             let chunk = match tokio::select! {
@@ -7500,6 +7606,9 @@ fn stream_response(
                 } else {
                     parts.held()
                 };
+                if output_guardrail_active {
+                    reading.event(protocol, &frame, event.as_ref());
+                }
                 drop(event);
                 let delta = parts.scan;
                 if let Some(u) = usage {
@@ -7544,6 +7653,9 @@ fn stream_response(
                 }
                 let guardrail_text = (output_guardrail_active && !fail_opened)
                     .then(|| stream_guardrail_text(protocol, &frame, delta.clone()));
+                if let Some(text) = &guardrail_text {
+                    reading.text(text);
+                }
                 let unevaluable_output = guardrail_text.as_ref().is_some_and(|text| {
                     text.unevaluable
                         || stream_continuation_identity_conflicts(&continuation_bufs, text)
@@ -7913,6 +8025,9 @@ fn stream_response(
                 } else {
                     parts.held()
                 };
+                if output_guardrail_active {
+                    reading.event(protocol, &rest, event.as_ref());
+                }
                 drop(event);
                 let delta = parts.scan;
                 if let Some(u) = usage {
@@ -7969,6 +8084,9 @@ fn stream_response(
                         let guardrail_text =
                             (output_guardrail_active && !fail_opened)
                                 .then(|| stream_guardrail_text(protocol, &rest, delta.clone()));
+                        if let Some(text) = &guardrail_text {
+                            reading.text(text);
+                        }
                         let unevaluable_output = guardrail_text.as_ref().is_some_and(|text| {
                     text.unevaluable
                         || stream_continuation_identity_conflicts(&continuation_bufs, text)
@@ -8095,9 +8213,10 @@ fn stream_response(
             // of it, and one that leaves during the checks below abandoned
             // nothing.
             telemetry.reached_end |= pending.is_empty();
+            let foreign = output_guardrail_active && !fail_opened && reading.is_foreign();
             if let (Some(w), true, false) = (
                 window.as_mut(),
-                matches!(policy, StreamOutputPolicy::Window { .. }),
+                matches!(policy, StreamOutputPolicy::Window { .. }) && !foreign,
                 fail_opened,
             ) {
                 // Each member scans what it has not; then what is held goes
@@ -8134,13 +8253,15 @@ fn stream_response(
                 if !candidates.is_empty() || sealed_guardrail_epochs.is_empty() {
                     sealed_guardrail_epochs.push(candidates);
                 }
+                let unread = foreign.then(|| chain.for_unread_content());
+                let chain = unread.as_ref().unwrap_or(&chain);
                 for candidates in sealed_guardrail_epochs {
                     if output_guardrail_active {
                         if let GuardrailVerdict::Block {
                             reason,
                             guardrail_name,
                             unavailable,
-                        } = scan_output_candidates(&chain, &route_name, &candidates, &mut telemetry).await
+                        } = scan_output_candidates(chain, &route_name, &candidates, &mut telemetry).await
                         {
                             tracing::warn!(
                                 guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
@@ -8160,6 +8281,16 @@ fn stream_response(
                             return;
                         }
                     }
+                }
+            }
+            if foreign {
+                tracing::warn!(
+                    guardrail_hook = "output",
+                    route = %route_name,
+                    "the upstream streamed in another protocol than the request's; its output guardrails did not check the response",
+                );
+                if !unscanned_recorded {
+                    chain.record_bypass(crate::error::TAG_UNSCANNABLE_BODY);
                 }
             }
             let mut released = pending.drain(..);
@@ -11026,6 +11157,22 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         // green above means the reasoning item was skipped rather than the
         // whole walk having come back empty.
         assert!(!scanned.contains("\"output\""), "got {scanned:?}");
+    }
+
+    /// A repeated `type` reaches the upstream as sent, and which one it takes
+    /// is its own choice.
+    #[test]
+    fn a_tool_result_with_a_repeated_type_is_request_scan_text() {
+        for types in [
+            r#""type":"message","type":"function_call_output""#,
+            r#""type":"custom_tool\u005fcall_output","type":"message""#,
+        ] {
+            let body =
+                format!(r#"{{"input":[{{{types},"call_id":"c","output":[{{"stdout":"HIT"}}]}}]}}"#);
+            let scan =
+                request_guardrail_text(PassthroughProtocol::OpenaiResponses, body.as_bytes());
+            assert!(scan.contains("HIT"), "{body}");
+        }
     }
 
     /// Tool-call ids are opaque handles and never scan text, on either

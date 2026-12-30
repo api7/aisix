@@ -322,6 +322,13 @@ impl TokenMinter {
         if let Some(path) = &exe.output_file {
             command.env("GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE", path);
         }
+        #[cfg(unix)]
+        // SAFETY: the closure runs in the child between `fork` and `exec`,
+        // where it makes one system call and neither allocates nor locks.
+        #[allow(unsafe_code)]
+        unsafe {
+            command.pre_exec(aisix_core::fd_limit::restore_inherited);
+        }
         let output = tokio::time::timeout(Duration::from_millis(timeout_ms), command.output())
             .await
             .map_err(|_| credential_error("the credential executable timed out"))?
@@ -821,6 +828,58 @@ mod tests {
         ]);
         assert_eq!(
             allowed.get_default_chain_token().await.unwrap(),
+            "from-executable"
+        );
+    }
+
+    /// The gateway raises its own open-file limit; the program it runs starts
+    /// under the one the gateway was given.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_executable_runs_under_the_inherited_open_file_limit() {
+        use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+        let hard = getrlimit(Resource::Nofile).maximum;
+        let given = Rlimit {
+            current: Some(512),
+            maximum: hard,
+        };
+        setrlimit(Resource::Nofile, given).unwrap();
+        aisix_core::fd_limit::raise().unwrap();
+        assert_eq!(aisix_core::fd_limit::soft(), hard);
+
+        let server = MockServer::builder().start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("issue-token.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '{\"version\":1,\"success\":true,\"token_type\":\"urn:ietf:params:oauth:token-type:jwt\",\"id_token\":\"limit-%s-\",\"expiration_time\":%s}' \"$(ulimit -Sn)\" \"$(($(date +%s)+600))\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = write_config(
+            dir.path(),
+            serde_json::json!({
+                "type": "external_account",
+                "audience": "aud",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "token_url": format!("{}/v1/token", server.uri()),
+                "credential_source": {"executable": {"command": script, "timeout_millis": 5000}}
+            }),
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/token"))
+            .and(body_string_contains("subject_token=limit-512-"))
+            .respond_with(token_reply("from-executable"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let minter = minter(&[
+            ("GOOGLE_APPLICATION_CREDENTIALS", &config),
+            ("GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES", "1"),
+        ]);
+        assert_eq!(
+            minter.get_default_chain_token().await.unwrap(),
             "from-executable"
         );
     }

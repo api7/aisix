@@ -2496,6 +2496,7 @@ async fn dispatch(
                         drop(in_flight);
                         target_gate
                             .settle_failed(
+                                &reservation,
                                 member_reservation,
                                 crate::attempt::spent_a_request(&err),
                             )
@@ -3727,7 +3728,11 @@ async fn dispatch(
                 }
                 Err(err) => {
                     target_gate
-                        .settle_failed(member_reservation, crate::attempt::spent_a_request(&err))
+                        .settle_failed(
+                            &reservation,
+                            member_reservation,
+                            crate::attempt::spent_a_request(&err),
+                        )
                         .await;
                     routing.record(
                         state,

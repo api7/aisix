@@ -20,6 +20,8 @@ pub mod config;
 pub mod config_status;
 pub mod error;
 pub mod error_redaction;
+#[cfg(unix)]
+pub mod fd_limit;
 pub mod forwarded_headers;
 pub mod header_template;
 pub mod host;
