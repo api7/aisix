@@ -73,6 +73,7 @@ mod images;
 mod images_edits;
 mod job_ids;
 mod jobs;
+mod json;
 mod json_splice;
 mod jwt;
 mod jwt_index;

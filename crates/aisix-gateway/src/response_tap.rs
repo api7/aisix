@@ -1077,7 +1077,7 @@ pub async fn upstream_json<T: serde::de::DeserializeOwned>(
     let body = upstream_body(response)
         .await
         .map_err(|e| crate::upstream_body_read_error(&e, started))?;
-    serde_json::from_slice(&body)
+    crate::json::from_slice(&body)
         .map_err(|_| crate::BridgeError::UpstreamDecode("error decoding response body".to_string()))
 }
 

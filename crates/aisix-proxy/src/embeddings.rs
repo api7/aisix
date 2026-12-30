@@ -22,7 +22,6 @@ use aisix_gateway::{
 use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::sync::Arc;
@@ -31,6 +30,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::{not_implemented_response, ProxyError};
+use crate::json::Json;
 use crate::state::ProxyState;
 
 /// The request body accepted by `POST /v1/embeddings`.

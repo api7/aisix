@@ -753,6 +753,15 @@ const REPLAYED_SIGNATURE_SLOTS: [(&str, &str); 3] = [
     ("/function/provider_specific_fields", "thought_signature"),
 ];
 
+/// [`Value::pointer`] for one of the paths above, which name object members
+/// only. `pointer` allocates two strings for each step, and this runs for
+/// every tool call of a replayed history.
+fn value_at<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('/')
+        .skip(1)
+        .try_fold(value, |value, key| value.get(key))
+}
+
 /// `req` with every tagged thought signature in an assistant tool call
 /// ([`REPLAYED_SIGNATURE_SLOTS`]) resolved for `target_provider_key`: the
 /// original signature when that key issued it; otherwise Google's
@@ -766,7 +775,7 @@ pub fn chat_with_tagged_thought_signatures_resolved<'a>(
 ) -> Cow<'a, ChatFormat> {
     let tagged = |call: &Value| {
         REPLAYED_SIGNATURE_SLOTS.iter().any(|(parent, key)| {
-            call.pointer(parent)
+            value_at(call, parent)
                 .and_then(|p| p.get(key))
                 .and_then(Value::as_str)
                 .is_some_and(|s| untag_thought_signature(s).is_some())
@@ -852,7 +861,7 @@ pub fn tool_call_origin_tag(call: &Value) -> Option<String> {
     REPLAYED_SIGNATURE_SLOTS
         .iter()
         .find_map(|(parent, key)| {
-            let value = call.pointer(parent)?.get(key)?.as_str()?;
+            let value = value_at(call, parent)?.get(key)?.as_str()?;
             untag_thought_signature(value).map(|(origin, _)| origin)
         })
         .or_else(|| {

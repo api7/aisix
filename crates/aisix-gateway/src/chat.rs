@@ -172,6 +172,121 @@ struct ChatMessageRaw {
     extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A [`ChatFormat`], and its messages, read in one pass.
+///
+/// The derived `Deserialize` holds the fields it has no name for, such as
+/// `tools` and `tool_calls`, in a tree of serde's own until it has seen all
+/// the others, and builds their `Value`s from it afterwards. These visitors
+/// read them as `Value`s at once. What the derived code refuses they refuse
+/// too, but not in its words: see [`ChatFormat::read`].
+struct ReadChat;
+struct ReadMessage(ChatMessage);
+#[derive(Deserialize)]
+struct Key<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+/// Set a field that a request may name once.
+fn set_once<T, E: serde::de::Error>(slot: &mut Option<T>, value: T) -> Result<(), E> {
+    match slot.replace(value) {
+        None => Ok(()),
+        Some(_) => Err(E::custom("a field is there twice")),
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ReadChat {
+    type Value = ChatFormat;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a chat request")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<ChatFormat, A::Error> {
+        let (mut model, mut messages) = (None::<String>, None::<Vec<ReadMessage>>);
+        let (mut temperature, mut top_p) = (None, None);
+        let (mut max_tokens, mut stream) = (None, None);
+        let mut extra = serde_json::Map::new();
+        while let Some(Key(key)) = map.next_key()? {
+            match &*key {
+                "model" => set_once(&mut model, map.next_value()?)?,
+                "messages" => set_once(&mut messages, map.next_value()?)?,
+                "temperature" => set_once(&mut temperature, map.next_value()?)?,
+                "top_p" => set_once(&mut top_p, map.next_value()?)?,
+                "max_tokens" => set_once(&mut max_tokens, map.next_value()?)?,
+                "stream" => set_once(&mut stream, map.next_value()?)?,
+                _ => {
+                    extra.insert(key.into_owned(), map.next_value()?);
+                }
+            }
+        }
+        let missing = || serde::de::Error::custom("a field is missing");
+        let messages = messages.ok_or_else(missing)?;
+        // Each field by name, not `..ChatFormat::new(..)`: one that is added
+        // to `ChatFormat` must not compile until it is read here as well.
+        Ok(ChatFormat {
+            model: model.ok_or_else(missing)?,
+            messages: messages.into_iter().map(|ReadMessage(m)| m).collect(),
+            temperature: temperature.flatten(),
+            top_p: top_p.flatten(),
+            max_tokens: max_tokens.flatten(),
+            stream: stream.flatten(),
+            extra,
+            gateway_strict_schema: false,
+            top_k: None,
+            thinking_budget_tokens: None,
+            thoughts_requested: false,
+            translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
+            responses_store: None,
+            responses_reasoning_summary: None,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for ReadMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = ChatMessageRaw;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a chat message")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ChatMessageRaw, A::Error> {
+                let (mut role, mut content, mut content_blocks) = (None, None, None);
+                let (mut name, mut tool_call_id) = (None, None);
+                let mut extra = serde_json::Map::new();
+                while let Some(Key(key)) = map.next_key()? {
+                    match &*key {
+                        "role" => set_once(&mut role, map.next_value()?)?,
+                        "content" => set_once(&mut content, map.next_value()?)?,
+                        "content_blocks" => set_once(&mut content_blocks, map.next_value()?)?,
+                        "name" => set_once(&mut name, map.next_value()?)?,
+                        "tool_call_id" => set_once(&mut tool_call_id, map.next_value()?)?,
+                        _ => {
+                            extra.insert(key.into_owned(), map.next_value()?);
+                        }
+                    }
+                }
+                Ok(ChatMessageRaw {
+                    role: role.ok_or_else(|| serde::de::Error::custom("a field is missing"))?,
+                    content: content.unwrap_or_default(),
+                    _content_blocks: content_blocks.unwrap_or_default(),
+                    name: name.flatten(),
+                    tool_call_id: tool_call_id.flatten(),
+                    extra,
+                })
+            }
+        }
+        let raw = deserializer.deserialize_map(Fields)?;
+        let message = raw.try_into().map_err(serde::de::Error::custom)?;
+        Ok(Self(message))
+    }
+}
+
 impl TryFrom<ChatMessageRaw> for ChatMessage {
     type Error = String;
 
@@ -651,6 +766,16 @@ impl ChatFormat {
             responses_store: None,
             responses_reasoning_summary: None,
         }
+    }
+
+    /// The request a JSON text begins with, as `Deserialize` reads it and
+    /// with fewer instructions. `None` for a text `Deserialize` refuses: only
+    /// its error names what is wrong the way callers know it.
+    pub fn read(json: &str) -> Option<Self> {
+        use serde::Deserializer as _;
+        serde_json::Deserializer::from_str(json)
+            .deserialize_map(ReadChat)
+            .ok()
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -2461,6 +2586,132 @@ pub struct EmbeddingUsage {
 
 #[cfg(test)]
 mod tests {
+
+    /// `ChatFormat::read` against the derived `Deserialize`, which it must
+    /// follow in what it accepts and in every value.
+    #[track_caller]
+    fn read_as_derived(json: &str) -> bool {
+        let mut derived = serde_json::Deserializer::from_str(json);
+        let derived = ChatFormat::deserialize(&mut derived).ok();
+        let read = ChatFormat::read(json);
+        assert_eq!(format!("{read:?}"), format!("{derived:?}"), "{json}");
+        read.is_some()
+    }
+
+    const FULL_REQUEST: &str = r#"{
+        "model": "m\u00e9", "temperature": 0.7, "top_p": null, "max_tokens": 5, "stream": false,
+        "messages": [
+            {"role": "system", "content": "a \"b\"\n", "name": "n"},
+            {"role": "user", "content": [{"type": "text", "text": "t"}], "content_blocks": [1, {"x": 2}]},
+            {"role": "assistant", "content": null, "refusal": null, "thinking_blocks": [{"type": "thinking", "thinking": "h", "signature": "s"}],
+             "tool_calls": [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{\"a\": 1}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "r"},
+            {"role": "developer", "n\u0061me": "escaped key", "x": -0.0, "x": 1e400000}
+        ],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": {"b": 1, "a": [1.5, 18446744073709551615, -9]}}}],
+        "seed": 1, "seed": 2, "gateway_strict_schema": true, "top_k": 3, "stream_options": {"include_usage": true}
+    } and what follows"#;
+
+    #[test]
+    fn a_request_is_read_as_the_derived_code_reads_it() {
+        let full = FULL_REQUEST.replace(", \"x\": 1e400000", "");
+        assert!(read_as_derived(&full));
+        for refused in [
+            FULL_REQUEST,
+            "",
+            "[]",
+            "null",
+            "{}",
+            r#"{"model": "m"}"#,
+            r#"{"messages": []}"#,
+            r#"["m", []]"#,
+            r#"{"model": null, "messages": []}"#,
+            r#"{"model": "m", "messages": [], "model": "m"}"#,
+            r#"{"model": "m", "messages": [], "stream": null, "stream": null}"#,
+            r#"{"model": "m", "messages": [], "stream": "true"}"#,
+            r#"{"model": "m", "messages": [], "max_tokens": -1}"#,
+            r#"{"model": "m", "messages": [], "max_tokens": 1.0}"#,
+            r#"{"model": "m", "messages": [], "tools": [}"#,
+            r#"{"model": "m", "messages": [{}]}"#,
+            r#"{"model": "m", "messages": [["user", "x"]]}"#,
+            r#"{"model": "m", "messages": [{"role": "robot", "content": "x"}]}"#,
+            r#"{"model": "m", "messages": [{"role": "user", "content": 1}]}"#,
+            r#"{"model": "m", "messages": [{"role": "user", "content": "x", "content": "x"}]}"#,
+            r#"{"model": "m", "messages": [{"role": "user", "content_blocks": 1, "content_blocks": 1}]}"#,
+            r#"{"model": "m", "messages": [{"role": "user", "name": 1}]}"#,
+        ] {
+            assert!(!read_as_derived(refused), "{refused}");
+        }
+        let deep = |n| {
+            format!(
+                r#"{{"model": "m", "messages": [], "x": {}1{}}}"#,
+                "[".repeat(n),
+                "]".repeat(n)
+            )
+        };
+        assert!(read_as_derived(&deep(126)));
+        assert!(!read_as_derived(&deep(127)));
+    }
+
+    #[test]
+    fn a_named_field_that_is_there_twice_is_refused() {
+        let request = [
+            r#""model": "m""#,
+            r#""messages": []"#,
+            r#""temperature": 1"#,
+            r#""top_p": 1"#,
+            r#""max_tokens": 1"#,
+            r#""stream": true"#,
+        ];
+        let message = [
+            r#""role": "user""#,
+            r#""content": null"#,
+            r#""content_blocks": null"#,
+            r#""name": "n""#,
+            r#""tool_call_id": "c""#,
+        ];
+        let of_message = |m: String| format!(r#"{{"model": "m", "messages": [{{{m}}}]}}"#);
+        assert!(read_as_derived(&format!("{{{}}}", request.join(","))));
+        assert!(read_as_derived(&of_message(message.join(","))));
+        for again in request {
+            let twice = format!("{{{}, {again}}}", request.join(","));
+            assert!(!read_as_derived(&twice), "{twice}");
+        }
+        for again in message {
+            let twice = of_message(format!("{}, {again}", message.join(",")));
+            assert!(!read_as_derived(&twice), "{twice}");
+        }
+    }
+
+    /// The same for texts nobody thought of: the request above with bytes
+    /// taken out, doubled and swapped.
+    #[test]
+    fn a_damaged_request_is_read_as_the_derived_code_reads_it() {
+        let full = FULL_REQUEST.replace(", \"x\": 1e400000", "");
+        let mut state = 7u64;
+        let mut random = |below: usize| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let mut accepted = 0;
+        for _ in 0..4000 {
+            let mut chars: Vec<char> = full.chars().collect();
+            let (from, length) = (random(chars.len() - 80), random(80));
+            let part: Vec<char> = chars[from..from + length].to_vec();
+            match random(3) {
+                0 => drop(chars.drain(from..from + length)),
+                1 => drop(chars.splice(from..from, part)),
+                _ => {
+                    let to = random(chars.len());
+                    chars.swap(from, to);
+                }
+            }
+            accepted += usize::from(read_as_derived(&String::from_iter(chars)));
+        }
+        assert!((50..3950).contains(&accepted), "{accepted}");
+    }
 
     /// A chunk whose only payload is state a Chat Completions caller is
     /// not shown is no frame; one with a Claude signature fragment is.

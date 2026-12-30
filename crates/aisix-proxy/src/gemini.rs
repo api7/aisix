@@ -10,13 +10,12 @@ use axum::{
     extract::{FromRequestParts, State},
     http::Method,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde_json::{json, Value};
 
 use crate::{
-    auth::AuthenticatedKey, client_ip::ClientContext, usage_attr::CapturedRequest, ProxyError,
-    ProxyState,
+    auth::AuthenticatedKey, client_ip::ClientContext, json::Json, usage_attr::CapturedRequest,
+    ProxyError, ProxyState,
 };
 
 /// Labels name the method, not the API version the caller's path spells:

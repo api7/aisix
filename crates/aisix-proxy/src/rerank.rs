@@ -15,13 +15,13 @@ use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
+use crate::json::Json;
 use crate::state::ProxyState;
 
 /// Per-request payload from a successful dispatch — carries the

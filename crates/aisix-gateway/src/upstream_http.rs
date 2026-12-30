@@ -522,7 +522,7 @@ pub async fn with_deadline<T>(
 /// that can carry tens of MB of base64 images. `to_vec` grows its buffer by
 /// doubling, so the spare capacity is handed back before the buffer is held.
 pub fn json_body<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<bytes::Bytes> {
-    let mut buf = serde_json::to_vec(value)?;
+    let mut buf = crate::json::to_vec(value)?;
     buf.shrink_to_fit();
     Ok(bytes::Bytes::from(buf))
 }

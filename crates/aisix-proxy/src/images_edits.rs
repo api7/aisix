@@ -40,13 +40,13 @@ use axum::body::Bytes;
 use axum::extract::{Multipart, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
+use crate::json::Json;
 use crate::state::ProxyState;
 
 const ENDPOINT: &str = "/v1/images/edits";
