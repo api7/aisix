@@ -18,6 +18,10 @@
 //! once in a warning; a gap in the log that the log itself does not
 //! account for would be worse than the gap.
 //!
+//! While lines keep coming, the writer looks for them every few
+//! milliseconds and writes what has gathered in one `write`. Waking it for
+//! each line would cost the request thread a syscall per request.
+//!
 //! Two things deliberately stay synchronous. A panic still goes straight
 //! to stderr, because the default panic hook writes there itself rather
 //! than through the subscriber — nothing here may change that, though it
@@ -28,7 +32,8 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_queue::ArrayQueue;
@@ -59,6 +64,16 @@ pub(crate) const CAPACITY: usize = 32_768;
 /// drop counter and the shutdown flag.
 const IDLE_POLL: Duration = Duration::from_millis(100);
 
+/// How long lines gather before the writer thread writes them together.
+const GATHER: Duration = Duration::from_millis(5);
+
+/// After this many looks in a row that found nothing, the writer thread
+/// parks for [`IDLE_POLL`] and the next line has to wake it.
+const QUIET_LOOKS: u32 = 20;
+
+/// Size of one `write`. The line that reaches it still goes along whole.
+const BATCH_BYTES: usize = 64 * 1024;
+
 struct Shared {
     queue: ArrayQueue<Vec<u8>>,
     /// Bytes of the lines in `queue`.
@@ -73,9 +88,11 @@ struct Shared {
     writing: AtomicBool,
     /// Set once, on the way out, to wake and retire the writer thread.
     stopping: AtomicBool,
-    /// Guards nothing; paired with `wake` so the writer can sleep.
-    idle: Mutex<()>,
-    wake: Condvar,
+    /// Whether the writer is parked after a quiet time, so that a line has
+    /// to wake it.
+    parked: AtomicBool,
+    /// The writer thread, set by itself before it first parks.
+    writer: OnceLock<Thread>,
 }
 
 impl Shared {
@@ -106,17 +123,83 @@ impl Shared {
             self.unwarned.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // Cheap when nobody is parked, which is the case whenever the
-        // sink is keeping up. A notification that lands in the window
-        // between the writer's emptiness check and its park is lost, and
-        // costs that line up to `IDLE_POLL`; closing it would need the
-        // producer to take a lock, which is the thing this must not do.
-        self.wake.notify_one();
+        // Only a load while lines keep coming, since the writer then looks
+        // by itself. No wake-up is lost: the writer raises the flag before
+        // it checks the queue one last time, and an `unpark` that comes
+        // before the park makes the park return at once.
+        if self.parked.load(Ordering::SeqCst) && self.parked.swap(false, Ordering::SeqCst) {
+            self.wake();
+        }
+    }
+
+    fn wake(&self) {
+        if let Some(writer) = self.writer.get() {
+            writer.unpark();
+        }
     }
 
     /// Nothing queued and nothing in flight.
     fn drained(&self) -> bool {
         self.queue.is_empty() && !self.writing.load(Ordering::Acquire)
+    }
+}
+
+/// Lines taken off the queue together, to go out in one `write`.
+#[derive(Default)]
+struct Batch {
+    bytes: Vec<u8>,
+    /// Where each line in `bytes` ends.
+    ends: Vec<usize>,
+}
+
+impl Batch {
+    /// Replace the content with the next lines of the queue, `most` at the
+    /// most, and return how many there are.
+    fn take(&mut self, shared: &Shared, most: usize) -> usize {
+        self.bytes.clear();
+        // Does nothing unless a very long line has grown it.
+        self.bytes.shrink_to(2 * BATCH_BYTES);
+        self.ends.clear();
+        while self.ends.len() < most && self.bytes.len() < BATCH_BYTES {
+            let Some(line) = shared.queue.pop() else {
+                break;
+            };
+            self.bytes.extend_from_slice(&line);
+            self.ends.push(self.bytes.len());
+        }
+        shared
+            .queued_bytes
+            .fetch_sub(self.bytes.len(), Ordering::Relaxed);
+        self.ends.len()
+    }
+
+    /// Write the lines. One that the sink refuses is dropped and counted in
+    /// `failed`, and the next one gets its own try. Once a line gets through,
+    /// `failed` moves to `unreported`: before that the report would be lost
+    /// too.
+    fn write_to(&self, sink: &mut impl Write, failed: &mut u64, unreported: &mut u64) {
+        let (mut at, mut line) = (0, 0);
+        while line < self.ends.len() {
+            match sink.write(&self.bytes[at..]) {
+                Ok(n) if n > 0 => {
+                    at += n;
+                    let first = line;
+                    while self.ends.get(line).is_some_and(|end| *end <= at) {
+                        line += 1;
+                    }
+                    if line > first {
+                        *unreported += std::mem::take(failed);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                _ => {
+                    *failed += 1;
+                    DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    at = self.ends[line];
+                    line += 1;
+                }
+            }
+        }
     }
 }
 
@@ -216,8 +299,8 @@ impl LogWriter {
             unwarned: AtomicU64::new(0),
             writing: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            idle: Mutex::new(()),
-            wake: Condvar::new(),
+            parked: AtomicBool::new(false),
+            writer: OnceLock::new(),
         });
         let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -226,28 +309,33 @@ impl LogWriter {
                 // Deliberately NOT demoted: this thread is the only way a
                 // queued line reaches the log, and anything waiting on it
                 // is holding memory.
+                let _ = worker.writer.set(std::thread::current());
                 let mut unreported = 0_u64;
                 // Lines the sink refused since it last accepted one.
                 let mut failed = 0_u64;
+                let mut batch = Batch::default();
+                // Looks in a row that found nothing.
+                let mut quiet = QUIET_LOOKS;
                 loop {
                     // Raised before the pop, so the flag is never false
                     // with a line already taken off the queue.
                     worker.writing.store(true, Ordering::Release);
-                    let mut wrote = false;
-                    while let Some(line) = worker.queue.pop() {
-                        worker.queued_bytes.fetch_sub(line.len(), Ordering::Relaxed);
-                        match sink.write_all(&line) {
-                            // Reported only once lines get through again:
-                            // before that the report would be lost too.
-                            Ok(()) => unreported += std::mem::take(&mut failed),
-                            Err(_) => {
-                                failed += 1;
-                                DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        wrote = true;
+                    // The line that ends a quiet time goes out by itself, at
+                    // once. Otherwise all lines that are there now: those
+                    // that come while they are written gather for the next
+                    // look, or each would get a `write` of its own.
+                    let mut left = if quiet < QUIET_LOOKS {
+                        worker.queue.len()
+                    } else {
+                        1
+                    };
+                    quiet = (quiet + 1).min(QUIET_LOOKS);
+                    while let lines @ 1.. = batch.take(&worker, left) {
+                        batch.write_to(&mut sink, &mut failed, &mut unreported);
+                        left -= lines;
+                        quiet = 0;
                     }
-                    if wrote {
+                    if quiet == 0 {
                         let _ = sink.flush();
                     }
                     unreported += worker.unwarned.swap(0, Ordering::Relaxed);
@@ -261,28 +349,40 @@ impl LogWriter {
                     // `push` would discard the very line that accounts
                     // for the gap.
                     //
+                    // Until the sink has caught up there is no wait either.
+                    //
                     // The `continue` below skips the stop check, so this
                     // loop terminates only because `push` never feeds
                     // `unwarned` once `stopping` is set: the counter
                     // freezes there, one more report drains it, and the
                     // pass after that returns. Teaching that branch to
                     // count into `unwarned` would spin here forever.
-                    if unreported > 0 && worker.queue.is_empty() {
-                        tracing::warn!(
-                            dropped = unreported,
-                            "log sink fell behind; dropped log events",
-                        );
-                        unreported = 0;
+                    if unreported > 0 {
+                        if worker.queue.is_empty() {
+                            tracing::warn!(
+                                dropped = unreported,
+                                "log sink fell behind; dropped log events",
+                            );
+                            unreported = 0;
+                        }
                         continue;
                     }
                     worker.writing.store(false, Ordering::Release);
-                    if worker.stopping.load(Ordering::Acquire) && worker.queue.is_empty() {
-                        return;
+                    if worker.stopping.load(Ordering::Acquire) {
+                        if worker.queue.is_empty() {
+                            return;
+                        }
+                        continue;
                     }
+                    if quiet < QUIET_LOOKS {
+                        std::thread::park_timeout(GATHER);
+                        continue;
+                    }
+                    worker.parked.store(true, Ordering::SeqCst);
                     if worker.queue.is_empty() {
-                        let guard = worker.idle.lock().expect("log writer idle lock");
-                        let _ = worker.wake.wait_timeout(guard, IDLE_POLL);
+                        std::thread::park_timeout(IDLE_POLL);
                     }
+                    worker.parked.store(false, Ordering::SeqCst);
                 }
             })
             .expect("spawn the log writer thread");
@@ -310,7 +410,7 @@ impl LogWriter {
             if Instant::now() >= until {
                 return false;
             }
-            self.shared.wake.notify_one();
+            self.shared.wake();
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -328,7 +428,7 @@ impl LogWriter {
     pub(crate) fn shutdown(&self, deadline: Duration) -> bool {
         let drained = self.flush(deadline);
         self.shared.stopping.store(true, Ordering::Release);
-        self.shared.wake.notify_one();
+        self.shared.wake();
         if !drained {
             return false;
         }
@@ -352,6 +452,7 @@ impl LogWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Condvar;
 
     /// A sink that blocks in `write_all` until it is released, standing in
     /// for a container log pipe nobody is draining.
@@ -602,6 +703,103 @@ mod tests {
             started.elapsed(),
         );
         sink.release();
+    }
+
+    #[test]
+    fn lines_that_gathered_go_out_together_whole_and_in_order() {
+        #[derive(Clone)]
+        struct Writes {
+            sink: BlockedSink,
+            sizes: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.ends_with(b"\n"), "a line was split");
+                self.sizes.lock().unwrap().push(bytes.len());
+                self.sink.write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = BlockedSink::new();
+        let sizes = Arc::<Mutex<Vec<usize>>>::default();
+        let writes = Writes {
+            sink: sink.clone(),
+            sizes: Arc::clone(&sizes),
+        };
+        let (queue, writer) = LogWriter::start(writes, 1024);
+        let mut sent = String::new();
+        for n in 0..1000 {
+            let line = format!("{n:0>1023}\n");
+            queue.make_writer().write_all(line.as_bytes()).unwrap();
+            sent.push_str(&line);
+        }
+        sink.release();
+        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert!(sink.text() == sent, "every line once, in order");
+        let sizes = sizes.lock().unwrap();
+        assert!(sizes.len() <= 20, "1000 lines took {} writes", sizes.len());
+        assert!(
+            sizes.iter().all(|size| *size <= BATCH_BYTES + 1024),
+            "{sizes:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_line_costs_only_itself_in_a_batch() {
+        /// Takes six bytes, then refuses one `write`, then takes all.
+        struct Hiccup(Vec<u8>, u32);
+        impl Write for Hiccup {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                let n = match self.1 {
+                    1 => 6,
+                    2 => return Err(std::io::ErrorKind::StorageFull.into()),
+                    _ => bytes.len(),
+                };
+                self.0.extend_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let _counter = owning_the_drop_counter();
+        let before = dropped_total();
+        let batch = Batch {
+            bytes: b"aaa\nbbb\nccc\n".to_vec(),
+            ends: vec![4, 8, 12],
+        };
+        let (mut sink, mut failed, mut unreported) = (Hiccup(Vec::new(), 0), 0, 0);
+        batch.write_to(&mut sink, &mut failed, &mut unreported);
+        assert_eq!(sink.0, b"aaa\nbbccc\n");
+        assert_eq!((failed, unreported, dropped_total() - before), (0, 1, 1));
+    }
+
+    #[test]
+    fn a_line_after_a_quiet_time_does_not_wait_for_the_idle_poll() {
+        let sink = BlockedSink::new();
+        sink.release();
+        let (queue, writer) = LogWriter::start(sink.clone(), 64);
+        // The fastest of a few, since a busy machine can delay any of them.
+        let fastest = (0..5)
+            .map(|n| {
+                while !writer.shared.parked.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                let sent = Instant::now();
+                queue.make_writer().write_all(&line(n)).unwrap();
+                while !sink.text().contains(&format!("line-{n}\n")) {
+                    std::thread::yield_now();
+                }
+                sent.elapsed()
+            })
+            .min();
+        assert!(fastest < Some(IDLE_POLL / 4), "took {fastest:?}");
+        assert!(writer.shutdown(Duration::from_secs(5)));
     }
 
     #[test]
