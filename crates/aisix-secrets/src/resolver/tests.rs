@@ -855,12 +855,17 @@ async fn start_up_waits_for_a_reference_written_after_its_secret_was_read() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn start_up_waits_for_a_store_that_was_missing_or_refused_before() {
-    for before in [None, Some(SecretErrorClass::AuthFailed)] {
+async fn start_up_waits_for_a_store_that_was_missing_or_of_no_use_before() {
+    let refused = SecretError::new(SecretErrorClass::AuthFailed, "it failed");
+    let without_key = SecretValue::Members(Default::default());
+    let answers = [None, Some(Err(refused)), Some(Ok(without_key))];
+    for (case, before) in answers.into_iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         let mut bench = Bench::new(Some(dir.path()));
-        if let Some(class) = before {
-            bench.fail("a", class);
+        if let Some(answer) = before {
+            let mut secrets = bench.store.secrets.lock().unwrap();
+            secrets.insert("a".into(), answer);
+            drop(secrets);
             bench.stage(STORE, "s", vault("old"));
         }
         // Another secret holds the start-up back.
@@ -880,7 +885,7 @@ async fn start_up_waits_for_a_store_that_was_missing_or_refused_before() {
         bench.delete_key("k2");
         soon().await;
         assert!(bench.api_key("k").is_err());
-        assert!(!bench.resolver.has_started(), "{before:?}");
+        assert!(!bench.resolver.has_started(), "case {case}");
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert_eq!(bench.api_key("k").unwrap(), "v");
         assert!(bench.resolver.has_started());

@@ -631,6 +631,9 @@ impl State {
             if secret.epoch != store.epoch {
                 secret.epoch = store.epoch;
                 secret.outcome_is_current = false;
+                if after.is_some() {
+                    secret.last_read = None;
+                }
                 secret.in_flight = false;
                 secret.failures = 0;
                 secret.due = (!store.awaits_credential()).then_some(now);
@@ -644,8 +647,8 @@ impl State {
 
     /// Whether every secret was read once, or its last read was refused. What
     /// was read before a row that waits for the secret was written says
-    /// nothing about that row, and a refusal nothing about a store that was
-    /// changed since.
+    /// nothing about that row, and what a store answered nothing about it
+    /// after it was changed.
     fn every_secret_answered(&self) -> bool {
         self.secrets.0.values().all(|secret| {
             let counts = |read: u64| secret.awaited.is_none_or(|after| read > after);
