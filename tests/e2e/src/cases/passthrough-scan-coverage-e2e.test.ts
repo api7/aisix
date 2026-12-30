@@ -181,6 +181,10 @@ const STREAMS: Record<string, string[]> = {
     JSON.stringify({ choices: [{ index: 0, text: "answer", delta: { content: null, tool_calls: [] }, finish_reason: "stop" }] }),
     "[DONE]",
   ],
+  "completions-repeated-content": [
+    `{"choices":[{"index":0,"text":"ok","delta":{"content":"${OUT_LIT}","content":""},"finish_reason":"stop"}]}`,
+    "[DONE]",
+  ],
   "responses-tool": [
     JSON.stringify({ type: "response.created", response: { id: "r", status: "in_progress", output: [] } }),
     JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc", output_index: 0, delta: `{"q":"${OUT_LIT}"}` }),
@@ -522,6 +526,14 @@ describe("passthrough guardrail scan coverage", () => {
     const res = await call("chat-tool", "/v1/completions", { model: "m", stream: true, prompt: "go" });
     const body = await res.text();
     expect(body).toContain("event: error");
+    expect(body).toContain("guardrail_unavailable");
+    expect(body).not.toContain(OUT_LIT);
+  });
+
+  test("output: every value of a repeated chat field is looked at", async (ctx) => {
+    if (!ready(ctx)) return;
+    const res = await call("completions-repeated-content", "/v1/completions", { model: "m", stream: true, prompt: "go" });
+    const body = await res.text();
     expect(body).toContain("guardrail_unavailable");
     expect(body).not.toContain(OUT_LIT);
   });

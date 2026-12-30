@@ -2933,7 +2933,8 @@ async fn dispatch(
             }
             Upstream::Native(frames) => {
                 let relay = build_native_relay(
-                    complete_frames(frames, answer_finish),
+                    complete_frames(frames, answer_finish.clone()),
+                    answer_finish,
                     stream_guardrail,
                     started,
                     winner_attempt_started,
@@ -7773,6 +7774,7 @@ fn sse_data_frame(data: String) -> bytes::Bytes {
 #[allow(clippy::too_many_arguments, unused_assignments)]
 fn build_native_relay<F>(
     upstream: gemini::native::FrameStream,
+    mut answer_finish: AnswerFinish,
     output_guardrail: Option<StreamGuardrailContext>,
     started: Instant,
     attempt_started: Instant,
@@ -7830,8 +7832,6 @@ where
         let mut first_chunk_seen = false;
         let mut errored = false;
         let mut held_captured = false;
-        // Each candidate seen, and whether it has finished.
-        let mut candidates: std::collections::HashMap<u32, bool> = Default::default();
         macro_rules! emit {
             ($bytes:expr) => {{
                 let bytes: Vec<u8> = $bytes;
@@ -7915,11 +7915,10 @@ where
                     comp.service_tier = Some(tier.as_str().to_owned());
                 }
                 comp.answered |= carries_answer(chunk);
+                answer_finish.observe(chunk);
                 // The output message describes candidate zero, including its finish reason.
-                let ended = candidates.entry(chunk.choice_index).or_insert(false);
                 if let Some(fr) = chunk.finish_reason.as_ref() {
                     finished = true;
-                    *ended = true;
                     if chunk.choice_index == 0 {
                         comp.finish_reason = finish_reason_label(fr);
                     }
@@ -8001,7 +8000,7 @@ where
                 }
                 if finished {
                     guard.count_ahead(true).await;
-                    if output_guardrail.is_some() && !released && candidates.values().all(|ended| *ended) {
+                    if output_guardrail.is_some() && !released && answer_finish.is_complete() {
                         tail.terminal();
                     }
                 }

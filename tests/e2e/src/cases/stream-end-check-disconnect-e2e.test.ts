@@ -91,14 +91,13 @@ const STREAMS: Record<string, (text: string) => string> = {
       candidates: [{ index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
       usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 },
     }),
-  // The second candidate is still being written: [text] is all of the first.
+  // All of the first candidate, and nothing of the second yet.
   geminiTwo: (text) =>
     frame({
       responseId: "gem_ec",
       modelVersion: "m",
       candidates: [
         { index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" },
-        { index: 1, content: { role: "model", parts: [{ text: "still" }] } },
       ],
     }),
   // A lone message ends no task, so only the connection closing ends it.
