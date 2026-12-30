@@ -512,6 +512,15 @@ describe("passthrough guardrail scan coverage", () => {
     expect(upstream.receivedRequests.length).toBe(before + 1);
   });
 
+  test("output: chat frames answering a completions request cannot be read, so they are refused", async (ctx) => {
+    if (!ready(ctx)) return;
+    const res = await call("chat-tool", "/v1/completions", { model: "m", stream: true, prompt: "go" });
+    const body = await res.text();
+    expect(body).toContain("event: error");
+    expect(body).toContain("guardrail_unavailable");
+    expect(body).not.toContain(OUT_LIT);
+  });
+
   test("output: a buffered Responses refusal is source-scanned", async (ctx) => {
     if (!ready(ctx)) return;
     const route = "responses-refusal-buffered";

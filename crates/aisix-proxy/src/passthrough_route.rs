@@ -6288,6 +6288,17 @@ fn completions_source_continuations(payload: &[u8]) -> SourceContinuations {
             Ok(Some(index)) if choice_indexes.insert(index) => index.to_string(),
             _ => return SourceContinuations::Unevaluable,
         };
+        // A chat-shaped answer: what it says is not where this envelope has it.
+        for carrier in ["delta", "message"] {
+            let filled = raw_top_level_values(choice_body, carrier).is_none_or(|values| {
+                values
+                    .iter()
+                    .any(|value| !matches!(value.get(), "null" | "{}"))
+            });
+            if filled {
+                return SourceContinuations::Unevaluable;
+            }
+        }
         let text = match raw_top_level_unique_string(choice_body, "text") {
             Ok(Some(text)) => vec![text],
             Ok(None) => Vec::new(),
@@ -11398,6 +11409,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 .as_slice(),
             br#"{"choices":["not-a-choice"]}"#.as_slice(),
             br#"{"choices":[{"index":0,"text":"clean","text":"other"}]}"#.as_slice(),
+            br#"{"choices":[{"index":0,"delta":{"content":"other"}}]}"#.as_slice(),
+            br#"{"choices":[{"index":0,"message":{"content":"other"}}]}"#.as_slice(),
         ] {
             assert!(matches!(
                 stream_source_continuations(PassthroughProtocol::OpenaiCompletions, payload),
