@@ -7099,13 +7099,24 @@ impl StreamReading {
         let Some(event) = event.filter(|_| !self.own) else {
             return;
         };
+        // Where a choice has its answer tells a chat chunk from a completion
+        // one and from a whole answer sent as an event. A frame whose choices
+        // have none, such as one that only reports usage, tells nothing.
+        let choices = event["choices"].as_array();
+        let carries = |member| choices.is_some_and(|c| c.iter().any(|c| c.get(member).is_some()));
+        if choices.is_some()
+            && protocol != PassthroughProtocol::OpenaiResponses
+            && !["delta", "text", "message"].into_iter().any(carries)
+        {
+            return;
+        }
         let own = frame_in_band_error(protocol, event).is_some()
             || match protocol {
                 PassthroughProtocol::Raw => true,
                 PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
-                    anthropic_stream_frame(event).is_some() && !is_completion_chunk(event)
+                    carries("delta") || anthropic_stream_frame(event) == Some(true)
                 }
-                PassthroughProtocol::OpenaiCompletions => event.get("choices").is_some(),
+                PassthroughProtocol::OpenaiCompletions => carries("text"),
                 PassthroughProtocol::OpenaiResponses => event["type"]
                     .as_str()
                     .is_some_and(|kind| kind.starts_with("response.")),
@@ -7210,16 +7221,6 @@ fn anthropic_stream_frame(v: &serde_json::Value) -> Option<bool> {
         ) => Some(true),
         _ => None,
     }
-}
-
-/// Whether a frame's choices carry their answer as a legacy completion does,
-/// in `text`, and not in a chat `delta`.
-fn is_completion_chunk(v: &serde_json::Value) -> bool {
-    v["choices"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|choice| choice.get("text").is_some() && choice.get("delta").is_none())
 }
 
 /// Wait until a distributed stream-concurrency renewal proves that this
@@ -8164,18 +8165,10 @@ fn stream_response(
             // of it, and one that leaves during the checks below abandoned
             // nothing.
             telemetry.reached_end |= pending.is_empty();
-            if output_guardrail_active && !fail_opened && reading.is_foreign() {
-                tracing::warn!(
-                    guardrail_hook = "output",
-                    route = %route_name,
-                    "the upstream streamed in another protocol than the request's; its output guardrails did not check the response",
-                );
-                if !unscanned_recorded {
-                    chain.record_bypass(crate::error::TAG_UNSCANNABLE_BODY);
-                }
-            } else if let (Some(w), true, false) = (
+            let foreign = output_guardrail_active && !fail_opened && reading.is_foreign();
+            if let (Some(w), true, false) = (
                 window.as_mut(),
-                matches!(policy, StreamOutputPolicy::Window { .. }),
+                matches!(policy, StreamOutputPolicy::Window { .. }) && !foreign,
                 fail_opened,
             ) {
                 // Each member scans what it has not; then what is held goes
@@ -8212,13 +8205,15 @@ fn stream_response(
                 if !candidates.is_empty() || sealed_guardrail_epochs.is_empty() {
                     sealed_guardrail_epochs.push(candidates);
                 }
+                let unread = foreign.then(|| chain.for_unread_content());
+                let chain = unread.as_ref().unwrap_or(&chain);
                 for candidates in sealed_guardrail_epochs {
                     if output_guardrail_active {
                         if let GuardrailVerdict::Block {
                             reason,
                             guardrail_name,
                             unavailable,
-                        } = scan_output_candidates(&chain, &route_name, &candidates, &mut telemetry).await
+                        } = scan_output_candidates(chain, &route_name, &candidates, &mut telemetry).await
                         {
                             tracing::warn!(
                                 guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
@@ -8238,6 +8233,16 @@ fn stream_response(
                             return;
                         }
                     }
+                }
+            }
+            if foreign {
+                tracing::warn!(
+                    guardrail_hook = "output",
+                    route = %route_name,
+                    "the upstream streamed in another protocol than the request's; its output guardrails did not check the response",
+                );
+                if !unscanned_recorded {
+                    chain.record_bypass(crate::error::TAG_UNSCANNABLE_BODY);
                 }
             }
             let mut released = pending.drain(..);

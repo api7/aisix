@@ -69,6 +69,20 @@ const STREAMS: Record<string, (text: string) => string> = {
       { id: "c", object: "text_completion", choices: [{ index: 0, text, finish_reason: null }] },
       { id: "c", object: "text_completion", choices: [{ index: 0, text: "", finish_reason: "stop" }] },
     ]) + "data: [DONE]\n\n",
+  azureCompletions: (text) =>
+    sse([
+      { id: "c", object: "text_completion", choices: [], prompt_filter_results: [] },
+      { id: "c", object: "text_completion", choices: [{ index: 0, text, finish_reason: null }] },
+      { id: "c", object: "text_completion", choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } },
+    ]) + "data: [DONE]\n\n",
+  // Normal frames of a chat stream that carry no text.
+  chatNoText: () =>
+    sse([
+      { id: "c", object: "chat.completion.chunk", choices: [{ index: 0, finish_reason: "stop" }] },
+      { id: "c", object: "chat.completion.chunk", choices: [], usage: { prompt_tokens: 1, completion_tokens: 0, total_tokens: 1 } },
+    ]) + "data: [DONE]\n\n",
+  wholeMessage: (text) =>
+    sse([{ id: "c", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: text } }] }]),
   failed: () => sse([{ type: "error", error: { type: "overloaded_error", message: "busy" } }]),
 };
 
@@ -84,16 +98,23 @@ const UNREAD = [
   ["chat", "cohere"],
   ["chat", "responses"],
   ["chat", "completions"],
+  ["chat", "azureCompletions"],
+  ["chat", "wholeMessage"],
   ["messages", "cohere"],
   ["messages", "responses"],
   ["messages", "completions"],
+  ["messages", "azureCompletions"],
+  ["messages", "wholeMessage"],
   ["responses", "cohere"],
   ["responses", "chat"],
   ["responses", "messages"],
   ["responses", "completions"],
+  ["responses", "wholeMessage"],
 ] as const;
 // A completions request refuses one unless its guardrails only observe.
 const UNREAD_COMPLETIONS = [
+  ["completions", "chat"],
+  ["completions", "wholeMessage"],
   ["completions", "cohere"],
   ["completions", "messages"],
   ["completions", "responses"],
@@ -101,11 +122,14 @@ const UNREAD_COMPLETIONS = [
 const READ = [
   ["chat", "chat"],
   ["chat", "chatEmpty"],
+  ["chat", "chatNoText"],
+  ["messages", "chatNoText"],
   ["chat", "messages"],
   ["messages", "messages"],
   ["messages", "chat"],
   ["responses", "responses"],
   ["completions", "completions"],
+  ["completions", "azureCompletions"],
   ["chat", "failed"],
   ["responses", "failed"],
 ] as const;
@@ -116,6 +140,17 @@ describe("a passthrough stream in another protocol than the request", () => {
     window: { stream_processing_mode: "window", window_size: 1000 },
     buffer_full: { stream_processing_mode: "buffer_full" },
     monitor: { enforcement_mode: "monitor" },
+  };
+  const BLOCKS_ANY = {
+    kind: "custom",
+    patterns: undefined,
+    script: `export function checkOutput() { return { action: "block" }; }`,
+    timeout_ms: 5000,
+  };
+  const ROWS = {
+    ...MODES,
+    window_any: { ...MODES.window, ...BLOCKS_ANY },
+    buffer_full_any: { ...MODES.buffer_full, ...BLOCKS_ANY },
   };
   let etcdReachable = false;
   let app: SpawnedApp | undefined;
@@ -159,7 +194,7 @@ describe("a passthrough stream in another protocol than the request", () => {
       target_url: base,
       provider_key_id: pk.id,
     });
-    for (const [mode, row] of Object.entries(MODES)) {
+    for (const [mode, row] of Object.entries(ROWS)) {
       const key = await seed.createApiKey({
         key_hash: sha256(`sk-pt-unread-${mode}`),
         allowed_models: ["*"],
@@ -183,7 +218,8 @@ describe("a passthrough stream in another protocol than the request", () => {
         priority: 1,
       });
     }
-    const proxy = new ProxyClient(app.proxyUrl, "sk-pt-unread-monitor");
+    await seed.createApiKey({ key_hash: sha256("sk-pt-unread-gate"), allowed_models: ["*"] });
+    const proxy = new ProxyClient(app.proxyUrl, "sk-pt-unread-gate");
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
 
@@ -238,4 +274,15 @@ describe("a passthrough stream in another protocol than the request", () => {
       expect(await bypasses()).toBe(before);
     });
   }
+
+  test.for(["window_any", "buffer_full_any"])("%s: a rule that blocks whatever the text still blocks one", async (mode, ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const before = await bypasses();
+    const { received, row } = await send(mode, "chat", "cohere", LITERAL);
+    // A window holds only frames it read text in.
+    if (mode === "buffer_full_any") expect(received).not.toContain(LITERAL);
+    expect(received).toContain("content_filter");
+    expect(String(row.get("guardrail_blocked"))).toBe("true");
+    expect(await bypasses()).toBe(before);
+  });
 });
