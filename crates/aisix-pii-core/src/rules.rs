@@ -95,26 +95,45 @@ impl Matcher {
     /// The spans this matcher replaces and validates, in order: whole
     /// matches, or group 1 of each match for a group-scoped regex. After a
     /// group-scoped match the search resumes at the end of group 1, so the
-    /// boundary character it consumed after one value can open the next.
+    /// boundary character it consumed after one value can open the next; for
+    /// an operator's regex only when the next value starts past the whole
+    /// match, as what it matched after group 1 is text it meant to leave.
     fn targets<'t>(&self, text: &'t str) -> Vec<regex::Match<'t>> {
+        (self.matches(text).into_iter())
+            .map(|(target, _)| target)
+            .collect()
+    }
+
+    /// [`Self::targets`], each with the whole match it is in.
+    fn matches<'t>(&self, text: &'t str) -> Vec<(regex::Match<'t>, regex::Match<'t>)> {
         if !self.group_scoped {
-            return self.regex.find_iter(text).collect();
+            return self.regex.find_iter(text).map(|m| (m, m)).collect();
         }
         let mut out = Vec::new();
         let mut at = 0;
+        // Where the last whole match ended, while the search is back at the end
+        // of its group 1.
+        let mut floor = 0;
         while at <= text.len() {
-            let Some(caps) = self.regex.captures_at(text, at) else {
+            let caps = self.regex.captures_at(text, at);
+            if at < floor {
+                let next = caps.as_ref().and_then(|c| self.target_span(c));
+                if next.is_none_or(|g| g.start() < floor) {
+                    at = floor;
+                    continue;
+                }
+            }
+            let Some(caps) = caps else {
                 break;
             };
             let whole = caps.get(0).expect("group 0 always participates");
             let next = match self.target_span(&caps) {
                 Some(g) => {
-                    out.push(g);
-                    if self.resume_after_group {
-                        g.end()
-                    } else {
-                        whole.end()
+                    out.push((g, whole));
+                    if !self.resume_after_group {
+                        floor = whole.end();
                     }
+                    g.end()
                 }
                 None => whole.end(),
             };
@@ -142,15 +161,24 @@ impl Matcher {
     }
 
     /// Byte ranges the stream window must not cut inside: every raw match
-    /// (the spans [`Self::targets`] yields, so a value whose leading boundary
-    /// the previous match consumed is held too),
+    /// (those [`Self::targets`] yields a span of, so a value whose leading
+    /// boundary the previous match consumed is held too),
     /// and for a keyword-scoped matcher every keyword and value close
     /// enough to pair, a value that text still to come could pair with, and
     /// the last stretch of `text`. A range open to text still to come ends at
     /// `usize::MAX`.
     fn hold_ranges(&self, text: &str, out: &mut Vec<(usize, usize)>) {
         let Some((keywords, within)) = &self.context else {
-            out.extend(self.targets(text).iter().map(|m| (m.start(), m.end())));
+            // An operator's regex finds the value by all it matches, so a cut
+            // between the value and its label would hide it.
+            out.extend((self.matches(text).iter()).map(|(target, whole)| {
+                let held = if self.resume_after_group {
+                    target
+                } else {
+                    whole
+                };
+                (held.start(), held.end())
+            }));
             return;
         };
         let reach = within + 64;
@@ -258,6 +286,12 @@ impl PiiRule {
         validate: Option<MatchValidator>,
     ) -> Result<Self, regex::Error> {
         Self::with_matchers(name, &[(pattern, None)], action, validate)
+    }
+
+    /// Whether the rule's expression spells `word`, lower case, out in any
+    /// case.
+    pub fn pattern_contains(&self, word: &str) -> bool {
+        (self.matchers.iter()).any(|m| m.regex.as_str().to_ascii_lowercase().contains(word))
     }
 
     fn with_matchers(
@@ -487,15 +521,18 @@ pub const BUILTIN_DETECTORS: &[BuiltinDetector] = &[
         r"(?-u:\b)\d{17}[0-9Xx](?-u:\b)",
         china_id_checksum,
     ),
-    // 13–19 digit PAN (bank/credit card), Luhn-verified: an unbroken run of any
-    // prefix, or the 4-4-4-4(-3), 4-6-5 and 4-6-4 groups separated by spaces or
-    // hyphens. A grouped number must start like a card (2[2-7]xx or 3, 4, 5, 6,
-    // 8, 9), because the match cannot be retried from a later group: a leading
+    // 13–19 digit PAN (bank/credit card), Luhn-verified: an unbroken run, or the
+    // 4-4-4-4(-3), 4-6-5 and 4-6-4 groups separated by spaces or hyphens. No
+    // card network issues numbers starting with 0, and those starting with 1
+    // are UATP's (airline travel accounts) only: a run starting with either is
+    // left alone, because a millisecond timestamp starts with 1 and one in ten
+    // passes Luhn. A grouped number must start like a card (2[2-7]xx or 3, 4,
+    // 5, 6, 8, 9), because the match cannot be retried from a later group: a leading
     // 4-digit number such as a year would otherwise swallow the card after it
     // and fail Luhn. A leading number with a card's prefix still does.
     checked(
         "bank_card",
-        r"(?-u:\b)(?:\d{13,19}|(?:2[2-7]\d{2}|[3-689]\d{3})(?:[ -]\d{4}){3}(?:[ -]\d{3})?|(?:2[2-7]\d{2}|[3-689]\d{3})[ -]\d{6}[ -]\d{4,5})(?-u:\b)",
+        r"(?-u:\b)(?:[2-9]\d{12,18}|(?:2[2-7]\d{2}|[3-689]\d{3})(?:[ -]\d{4}){3}(?:[ -]\d{3})?|(?:2[2-7]\d{2}|[3-689]\d{3})[ -]\d{6}[ -]\d{4,5})(?-u:\b)",
         bank_card_checksum,
     ),
     d("us_ssn", r"(?-u:\b)\d{3}-\d{2}-\d{4}(?-u:\b)"),
@@ -1105,6 +1142,10 @@ impl PiiRules {
 
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PiiRule> {
+        self.rules.iter()
     }
 
     pub fn get(&self, idx: usize) -> &PiiRule {

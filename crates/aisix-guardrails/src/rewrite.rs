@@ -90,6 +90,30 @@ pub fn align_rewrite(original: &str, rewritten: &str) -> Option<Vec<RewriteSpan>
             _ => spans.push((ai..a.len(), bi..b.len())),
         }
     }
+    // A diff keeps what a mask left in place wherever it finds it, also in the
+    // characters that were masked: 184 ahead of 1184 and `****` reads as 1841
+    // removed, 184 kept and `****` added. Such an addition belongs to the
+    // removal beside it, if the kept text reads the same on its other side.
+    let mut n = 0;
+    while n + 1 < spans.len() {
+        let ((xa, xb), (ya, yb)) = (spans[n].clone(), spans[n + 1].clone());
+        let kept = ya.start - xa.end;
+        let same = |from: usize, to: usize| (0..kept).all(|i| a[from + i].1 == a[to + i].1);
+        let joined = if xb.is_empty() && ya.is_empty() && same(xa.start, xa.end) {
+            Some((xa.start + kept..ya.end, xb.start + kept..yb.end))
+        } else if xa.is_empty() && yb.is_empty() && same(xa.end, ya.end - kept) {
+            Some((xa.start..ya.end - kept, xb.start..xb.end))
+        } else {
+            None
+        };
+        match joined {
+            Some(span) => {
+                spans[n] = span;
+                spans.remove(n + 1);
+            }
+            None => n += 1,
+        }
+    }
     spans
         .into_iter()
         .map(|(x, y)| {
@@ -334,6 +358,31 @@ mod tests {
         assert_eq!(&o[spans[0].from.clone()], "1234");
         assert_eq!(&r[spans[0].to.clone()], "****");
         assert_eq!(apply(o, r), r);
+    }
+
+    /// What was masked may repeat what was kept beside it.
+    #[test]
+    fn a_mask_over_repeated_characters_is_one_span() {
+        for (o, r) in [
+            ("call 18411845678 now", "call 184****5678 now"),
+            ("call 13856785678 now", "call 138****5678 now"),
+            ("id 1111111", "id 111***1"),
+        ] {
+            let spans = align_rewrite(o, r).unwrap_or_else(|| panic!("{o} -> {r}"));
+            assert_eq!(spans.len(), 1, "{spans:?}");
+            assert_eq!(apply(o, r), r);
+        }
+        // The same whatever the digits are.
+        for n in 0..3u32.pow(7) {
+            let digits: String = (0..7)
+                .map(|i| char::from(b'0' + (n / 3u32.pow(i) % 3) as u8))
+                .collect();
+            let (o, r) = (
+                format!("n {}{}", &digits, &digits[..4]),
+                format!("n {}****{}", &digits[..3], &digits[..4]),
+            );
+            assert_eq!(apply(&o, &r), r);
+        }
     }
 
     #[test]

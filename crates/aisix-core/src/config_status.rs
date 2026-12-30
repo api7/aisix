@@ -41,11 +41,12 @@
 //! equal; a rejection makes them diverge, with `rejected[]` (or, for a
 //! `kind` segment this build does not know, `unknown_kinds[]`) as the
 //! authoritative per-resource explanation. A row rejected later by a
-//! runtime builder is removed from the reported count and derives a stable
-//! effective hash from that loader hash plus the sorted rejected identities;
-//! this keeps the source/applied hashes divergent without retaining a second
-//! copy of every source document in the status handle. A resources file is
-//! hashed the same way, over the rows it is read as.
+//! runtime builder is removed from the reported count, unless its last
+//! good version still serves, and derives a stable effective hash from
+//! that loader hash plus the sorted rejected identities; this keeps the
+//! source/applied hashes divergent without retaining a second copy of
+//! every source document in the status handle. A resources file is hashed
+//! the same way, over the rows it is read as.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use ring::digest::{Context, SHA256};
@@ -527,6 +528,8 @@ struct ConfigStatusInner {
     // a watch event unrelated to the broken row must not clear its signal.
     build_rejected: BTreeMap<String, RetainedRejection>,
     build_rejected_counts: BTreeMap<String, usize>,
+    /// The part of `build_rejected_counts` whose last good version serves.
+    build_stale_served_counts: BTreeMap<String, usize>,
     build_rejected_identity_hash: Option<String>,
     // What a runtime builder found in a snapshot that is about to be
     // published; the `record_load` of that snapshot puts it in effect.
@@ -581,6 +584,7 @@ impl ConfigStatus {
                 unknown_kind_counts: BTreeMap::new(),
                 build_rejected: BTreeMap::new(),
                 build_rejected_counts: BTreeMap::new(),
+                build_stale_served_counts: BTreeMap::new(),
                 build_rejected_identity_hash: None,
                 staged_build_rejections: None,
                 partially_compatible: Vec::new(),
@@ -926,8 +930,14 @@ impl ConfigStatusInner {
             all_rejected.insert(rejection.identity.clone(), rejection);
         }
         let mut counts = BTreeMap::new();
+        let mut stale_served = BTreeMap::new();
         for rejection in all_rejected.values() {
             *counts.entry(rejection.resource_kind.clone()).or_insert(0) += 1;
+            if rejection.serving_stale_since.is_some() {
+                *stale_served
+                    .entry(rejection.resource_kind.clone())
+                    .or_insert(0) += 1;
+            }
         }
         let identity_hash = if all_rejected.is_empty() {
             None
@@ -963,6 +973,7 @@ impl ConfigStatusInner {
         }
         self.build_rejected = merged;
         self.build_rejected_counts = counts;
+        self.build_stale_served_counts = stale_served;
         self.build_rejected_identity_hash = identity_hash;
     }
 
@@ -1014,8 +1025,9 @@ impl ConfigStatusInner {
     fn effective_resource_counts(&self) -> BTreeMap<String, usize> {
         let mut counts = self.resource_counts.clone();
         for (kind, rejected) in &self.build_rejected_counts {
+            let served = self.build_stale_served_counts.get(kind).unwrap_or(&0);
             let count = counts.entry(kind.clone()).or_default();
-            *count = count.saturating_sub(*rejected);
+            *count = count.saturating_sub(rejected - served);
         }
         counts
     }
@@ -1139,6 +1151,10 @@ impl ConfigStatusInner {
         for (kind, count) in &self.build_rejected_counts {
             *rejected_by_kind.entry(kind.clone()).or_insert(0) += count;
         }
+        let mut stale_served_by_kind = self.stale_served_rows_by_kind.clone();
+        for (kind, count) in &self.build_stale_served_counts {
+            *stale_served_by_kind.entry(kind.clone()).or_insert(0) += count;
+        }
         let metrics = ConfigMetricsView {
             source_kind: self.source_kind,
             last_reload_successful: self.last_reload_successful,
@@ -1148,7 +1164,7 @@ impl ConfigStatusInner {
             rejected_by_kind,
             unknown_kind_by_kind: self.unknown_kind_counts.clone(),
             partially_compatible_by_kind: self.partially_compatible_rows_by_kind.clone(),
-            stale_served_by_kind: self.stale_served_rows_by_kind.clone(),
+            stale_served_by_kind,
             observed_revision: if etcd { self.observed_revision } else { None },
             applied_revision: if etcd { self.applied_revision } else { None },
             config_hash: None,
