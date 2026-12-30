@@ -41,7 +41,7 @@ describe("DashScope Fun-ASR native tasks", () => {
     }
     for (const alias of [
       "cn", "intl", "failure", "drop", "reset", "over-budget", "refuse", "refuse-no-id", "guard-control",
-      "guard-output", "tls", "resolve", "idle", "unread-terminal", "slow-finish",
+      "guard-output", "partials", "tls", "resolve", "idle", "unread-terminal", "slow-finish",
     ]) {
       const provider = alias === "cn" ? "alibaba-cn" : "alibaba";
       const base = alias === "resolve" ? vendor.base.replace("127.0.0.1", "localhost") : vendor.base;
@@ -127,6 +127,60 @@ describe("DashScope Fun-ASR native tasks", () => {
       expect(meta.get("response")).toBeUndefined();
       expect(meta.get("prompt")).toBeUndefined();
     } finally { client.ws.close(); }
+  });
+
+  test.concurrent("captures a sentence once, not each partial result of it", async ctx => {
+    if (!app) return ctx.skip();
+    const client = await openFunAsr(app.proxyUrl, caller);
+    try {
+      const { frames } = await recognize(client, "partials");
+      expect(frames.map(frame => frame.payload.output?.sentence.text)).toEqual([undefined, "你好", "你好世界", undefined]);
+      const captured = (await log(client.requestId)).get("response")!;
+      expect(captured.match(/"text":"[^"]*"/g)).toEqual(['"text":"你好世界"']);
+    } finally { client.ws.close(); }
+  });
+
+  const closeOf = (ws: { once(event: "close", cb: (code: number, reason: Buffer) => void): unknown }) =>
+    new Promise(resolve => ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() })));
+
+  test("answers a client's close, between two tasks and during one", async ctx => {
+    if (!app) return ctx.skip();
+    for (const running of [false, true]) {
+      const client = await openFunAsr(app.proxyUrl, caller);
+      const closed = closeOf(client.ws);
+      if (running) {
+        client.ws.send(JSON.stringify(runTask(randomUUID(), "cn")));
+        expect((await client.frame()).header.event).toBe("task-started");
+      } else {
+        await recognize(client, "cn");
+      }
+      client.ws.close(1000, "done");
+      expect(await closed).toEqual({ code: 1000, reason: "done" });
+    }
+  });
+
+  test("records a connection that starts no task, and ends one that stays idle", async ctx => {
+    if (!app) return ctx.skip();
+    const idle = await spawnApp({ logLevel: "info", extra: { upstream: { timeout_ms: 1_000 } } });
+    try {
+      await new SeedClient(new EtcdClient(), idle.etcdPrefix).createApiKey({ key_hash: keyHash(caller), allowed_models: ["*"] });
+      const probe = new ProxyClient(idle.proxyUrl, caller);
+      await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+      const before = await scrapeMetrics(idle.metricsUrl);
+      for (const how of ["closes", "idles"]) {
+        const client = await openFunAsr(idle.proxyUrl, caller);
+        const closed = closeOf(client.ws);
+        if (how === "closes") client.ws.close(1000);
+        expect(await closed).toEqual(how === "closes"
+          ? { code: 1000, reason: "" } : { code: 1001, reason: "idle timeout" });
+        const line = await waitForLogLine(idle, l => l.includes("proxy request completed") && l.includes(client.requestId),
+          "the unused connection's access-log line");
+        expect(line).toContain("status_code=200");
+      }
+      const after = await scrapeMetrics(idle.metricsUrl);
+      expect(metricDelta(before, after, "aisix_proxy_requests_total", { endpoint: funAsrPath, status: "200" })).toBe(2);
+      expect(metricDelta(before, after, "aisix_usage_events_emitted_total", {})).toBe(0);
+    } finally { await idle.exit(); }
   });
 
   test("keeps the vendor request id, selected headers and refusal body on a refused upgrade", async ctx => {
@@ -363,6 +417,37 @@ describe("DashScope Fun-ASR native tasks", () => {
     }
   });
 
+  test.concurrent.for(["deleted", "disabled", "forbidden"])("ends a running task when its key is %s", async (change, ctx) => {
+    if (!app) return ctx.skip();
+    const key = "sk-asr-" + change;
+    const doc = { key_hash: keyHash(key), allowed_models: ["cn"] };
+    const { id: keyId } = await seed.createApiKey(doc);
+    const probe = new ProxyClient(app.proxyUrl, key);
+    await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+    const client = await openFunAsr(app.proxyUrl, key);
+    try {
+      const closed = new Promise(resolve =>
+        client.ws.once("close", (code, reason) => resolve({ code, reason: reason.toString() })));
+      const id = randomUUID();
+      client.ws.send(JSON.stringify(runTask(id, "cn")));
+      expect((await client.frame()).header.event).toBe("task-started");
+      client.ws.send(Buffer.from([0, 128]));
+      expect((await client.frame()).header.event).toBe("result-generated");
+      const failure = client.frame();
+      if (change === "deleted") await seed.delete("api_keys", keyId);
+      else await seed.update("api_keys", keyId, change === "disabled"
+        ? { ...doc, disabled: true } : { ...doc, allowed_models: ["intl"] });
+      const reason = { deleted: "invalid API key", disabled: "API key has been disabled",
+        forbidden: 'API key is not allowed to use model "cn"' }[change];
+      expect((await failure).header).toMatchObject({ task_id: id, event: "task-failed", error_message: reason });
+      expect(await closed).toEqual({ code: 1008, reason });
+      expect((await usage(id)).attributes).toMatchObject({
+        "http.response.status_code": change === "forbidden" ? 403 : 401, "aisix.audio.duration_seconds": 2,
+        "aisix.error_message": reason,
+      });
+    } finally { client.ws.close(); }
+  });
+
   test("checks the newly selected provider key budget on the second task", async ctx => {
     if (!app) return ctx.skip();
     const client = await openFunAsr(app.proxyUrl, caller);
@@ -457,6 +542,20 @@ describe("DashScope Fun-ASR native tasks", () => {
     } finally {
       client.ws.close();
     }
+  });
+
+  test("relays 20 MiB of audio sent as one frame", async ctx => {
+    if (!app) return ctx.skip();
+    const client = await openFunAsr(app.proxyUrl, caller);
+    try {
+      const id = randomUUID();
+      client.ws.send(JSON.stringify(runTask(id, "cn")));
+      expect((await client.frame()).header.event).toBe("task-started");
+      const audio = Buffer.alloc(20 * 1024 * 1024, 7);
+      client.ws.send(audio);
+      expect((await client.frame()).header.event).toBe("result-generated");
+      expect(vendor.calls.find(call => call.id === id)!.audio.map(sent => sent.equals(audio))).toEqual([true]);
+    } finally { client.ws.close(); }
   });
 
   test("records partial duration when the client closes an active task", async ctx => {

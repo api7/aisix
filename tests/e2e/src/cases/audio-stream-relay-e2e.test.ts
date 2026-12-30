@@ -45,6 +45,12 @@ const TRANSCRIPT_FRAMES = [
   })}\n\n`,
   "data: [DONE]\n\n",
 ];
+/** Speech as events, silent for a while inside one and between two. */
+const SPEECH_EVENT_CHUNKS = [
+  'data: {"type":"speech.audio.delta",',
+  '"audio":"AAEC"}\n\n',
+  'data: {"type":"speech.audio.done","usage":{"input_tokens":14,"output_tokens":101,"total_tokens":115}}\n\n',
+];
 const SPEECH_CHUNKS = ["ID3", "audio-part-1", "audio-part-2", "audio-part-3"];
 
 /** One measured read loop over a response body. */
@@ -84,6 +90,7 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
   let transcribeUpstream: OpenAiUpstream | undefined;
   let speechUpstream: OpenAiUpstream | undefined;
   let wholeSpeechUpstream: OpenAiUpstream | undefined;
+  let speechEventUpstream: OpenAiUpstream | undefined;
   let etcdReachable = false;
 
   beforeAll(async () => {
@@ -109,7 +116,13 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
       rawContentType: "audio/mpeg",
     });
 
-    app = await spawnApp();
+    speechEventUpstream = await startOpenAiUpstream({
+      rawBodyChunks: SPEECH_EVENT_CHUNKS,
+      rawContentType: "text/event-stream",
+      eventDelayMs: 1_500,
+    });
+
+    app = await spawnApp({ extra: { downstream: { sse_keepalive_interval_secs: 1 } } });
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const transcribePk = await seed.createProviderKey({
       display_name: "issue998-transcribe-pk",
@@ -144,9 +157,21 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
       model_name: "tts-1",
       provider_key_id: wholeSpeechPk.id,
     });
+    const speechEventPk = await seed.createProviderKey({
+      display_name: "issue998-speech-event-pk",
+      api_key: "sk-openai-mock",
+      api_base: `${speechEventUpstream.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "event-tts",
+      provider: "openai",
+      model_name: "gpt-4o-mini-tts",
+      provider_key_id: speechEventPk.id,
+      rate_limit: { tpm: 100 },
+    });
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: ["relay-transcribe", "relay-tts", "whole-tts"],
+      allowed_models: ["relay-transcribe", "relay-tts", "whole-tts", "event-tts"],
     });
   });
 
@@ -155,9 +180,11 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
     await transcribeUpstream?.close();
     await speechUpstream?.close();
     await wholeSpeechUpstream?.close();
+    await speechEventUpstream?.close();
   });
 
-  test("a streamed transcription arrives frame by frame", async (ctx) => {
+  // The form carries `stream` as text, which an upstream may read leniently.
+  test.for(["true", "True", "1"])("a streamed transcription arrives frame by frame (stream=%s)", async (stream, ctx) => {
     if (!etcdReachable || !app) {
       ctx.skip();
       return;
@@ -165,7 +192,7 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
     const call = () => {
       const form = new FormData();
       form.set("model", "relay-transcribe");
-      form.set("stream", "true");
+      form.set("stream", stream);
       form.set(
         "file",
         new Blob([new Uint8Array([0x49, 0x44, 0x33])], { type: "audio/mpeg" }),
@@ -255,6 +282,27 @@ describe("the audio endpoints relay their response as it arrives (#998)", () => 
       "a player must be able to start before the whole file exists",
     ).toBeGreaterThan(CHUNK_DELAY_MS);
   });
+
+  test("speech events are kept alive between two of them, and add nothing to token limits", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const call = () =>
+      fetch(`${app!.proxyUrl}/v1/audio/speech`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "event-tts", input: "Hi", voice: "alloy", stream_format: "sse" }),
+      });
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` } });
+      return res.status === 200 && (await res.text()).includes("event-tts");
+    });
+    const res = await call();
+    expect(res.status).toBe(200);
+    // A heartbeat inside an event would end it early.
+    const [first, second, done] = SPEECH_EVENT_CHUNKS;
+    expect((await res.text()).replace(/(:\n\n)+/g, ":\n\n")).toBe(`${first}${second}:\n\n${done}:\n\n`);
+    // The 115 tokens they report are no part of the model's 100 a minute.
+    expect((await call()).status).toBe(200);
+  }, 40_000);
 
   // Relaying the body must not cost the caller the size of the download:
   // an upstream that declares a Content-Length still has it declared

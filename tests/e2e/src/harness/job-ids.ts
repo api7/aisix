@@ -69,7 +69,8 @@ function legacySeal(secret: string, domain: Domain, payload: unknown[]): string 
  * object `raw` routed through Model `model` on the files / batches /
  * fine-tuning surface — for a case whose subject is not that surface's id
  * scheme but which needs an id the gateway accepts without first creating
- * the object through it.
+ * the object through it. It records the model by name alone, as every release
+ * did before ids carried the model's own id too.
  */
 export function signedJobId(
   raw: string,

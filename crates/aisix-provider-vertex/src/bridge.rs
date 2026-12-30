@@ -255,7 +255,11 @@ impl VertexBridge {
             return Ok(b.clone());
         }
         if let Some(b) = ctx_api_base.map(str::trim).filter(|s| !s.is_empty()) {
-            if !(b.starts_with("https://") || b.starts_with("http://")) {
+            // The scheme is case-insensitive (RFC 3986 §3.1).
+            let scheme = b.split_once("://").map(|(scheme, _)| scheme);
+            if !scheme
+                .is_some_and(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+            {
                 return Err(BridgeError::invalid_upstream_endpoint(
                     "vertex provider_key api_base must use http:// or https:// scheme",
                     b,
@@ -2437,6 +2441,16 @@ mod tests {
             .resolve_api_base("us-central1", Some("http://ignored-ctx:8001"))
             .unwrap();
         assert_eq!(resolved, "http://wiremock:9999");
+    }
+
+    #[test]
+    fn an_api_base_scheme_in_capitals_is_a_scheme() {
+        assert_eq!(
+            VertexBridge::new()
+                .resolve_api_base("us-central1", Some("HTTPS://mock-vertex:8001"))
+                .unwrap(),
+            "HTTPS://mock-vertex:8001"
+        );
     }
 
     // ─── SSRF / credential-embed validation of api_base (PR #392 audit M1) ──

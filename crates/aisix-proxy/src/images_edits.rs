@@ -41,7 +41,6 @@ use axum::body::Bytes;
 use axum::extract::{Multipart, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use reqwest::multipart;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -493,9 +492,10 @@ async fn dispatch(
             .iter()
             .map(|e| &e.value),
     );
-    let captured_prompt = content_cap.map(|_| captured_edit_fields(&fields));
+    let captured_prompt =
+        crate::usage_attr::CapturedRequest::new(content_cap, || captured_edit_fields(&fields));
     if let Some(prompt) = &captured_prompt {
-        crate::usage_attr::note_failure_request(snapshot, || prompt.clone());
+        prompt.note_for_failure();
     }
 
     let model_rl =
@@ -591,48 +591,34 @@ async fn dispatch(
                         .sends_body_model(&pk_entry.value);
                 let provider_label = provider.to_ascii_lowercase();
 
-                // Rebuild the multipart form with `model` rewritten. A `multipart::Form`
-                // is single-use (sending consumes it), so this is a closure: each retry
-                // attempt below builds a fresh one. That is only possible because every
-                // part is built over an in-memory `Bytes`.
-                let build_form = || {
-                    let mut form = multipart::Form::new();
-                    for (name, file_name, content_type, data) in fields {
-                        if name == "model" && !send_model {
-                            continue;
-                        }
-                        let field_data = if name == "model" {
-                            Bytes::copy_from_slice(upstream_model.as_bytes())
-                        } else {
-                            data.clone()
-                        };
-
-                        // Over the refcounted `Bytes` itself: `Part::bytes` would
-                        // copy each file into a `Vec` that the form holds for the
-                        // whole upstream wait, next to the request's own copy.
-                        let len = field_data.len() as u64;
-                        let new_part =
-                            || multipart::Part::stream_with_length(field_data.clone(), len);
-                        let mut part = if let Some(ct) = content_type {
-                            new_part().mime_str(ct).unwrap_or_else(|_| new_part())
-                        } else {
-                            new_part()
-                        };
-                        if let Some(fname) = file_name {
-                            part = part.file_name(fname.clone());
-                        }
-                        form = form.part(name.clone(), part);
+                // The upload's form with `model` rewritten.
+                let mut form = crate::form_body::FormBody::new();
+                for (name, file_name, content_type, data) in fields {
+                    if name == "model" && !send_model {
+                        continue;
                     }
-                    form
-                };
+                    let data = if name == "model" {
+                        Bytes::copy_from_slice(upstream_model.as_bytes())
+                    } else {
+                        data.clone()
+                    };
+                    form.part(
+                        name,
+                        file_name.as_deref(),
+                        content_type
+                            .as_deref()
+                            .filter(|ct| crate::form_body::check_media_type(ct).is_ok()),
+                        data,
+                    );
+                }
 
                 // Headers built explicitly so the PK's `request.default_headers` and
                 // `request.forward_client_headers` apply (AISIX-Cloud#867). The body is
                 // a multipart form, so JSON body-field overrides don't apply — only
-                // headers do. Content-Type is left to `.multipart()` (it sets the
-                // boundary). Reserved auth headers are protected by
+                // headers do. Content-Type is the form's own. Reserved auth headers are protected by
                 // `apply_request_headers`.
                 let mut headers = axum::http::HeaderMap::new();
+                form.insert_headers(&mut headers);
                 headers.insert(auth.0.clone(), auth.1);
                 let rid_hv = header::HeaderValue::from_str(request_id).map_err(|e| {
                     ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
@@ -668,7 +654,7 @@ async fn dispatch(
                         .clone()
                         .post_on(&client)
                         .headers(headers.clone())
-                        .multipart(build_form());
+                        .body(form.into_body());
                     if let Some(d) = request_budget {
                         req = req.timeout(d.saturating_sub(token_wait));
                     }
@@ -779,14 +765,8 @@ async fn dispatch(
         .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
         .await;
 
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &crate::images::captured_image_response(&resp_json),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content = captured_prompt
+        .map(|request| request.answered(&crate::images::captured_image_response(&resp_json)));
 
     Ok(EditsDispatchSuccess {
         response: Json(resp_json).into_response(),
