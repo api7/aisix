@@ -77,6 +77,7 @@ mod json;
 mod json_splice;
 mod jwt;
 mod jwt_index;
+mod layers;
 mod mcp;
 mod mcp_auth;
 mod mcp_oauth;
@@ -143,10 +144,12 @@ pub use request_body_account::in_flight_request_bodies;
 pub use request_id::DownstreamScheme;
 pub use state::{CacheBackends, ProxyState, SemanticRedisCell};
 
+use std::future::Future;
+
 use aisix_obs::{AccessLog, CancelledLabels};
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Request};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
@@ -336,48 +339,13 @@ pub fn build_router(state: ProxyState) -> Router {
     // original host), so it must not fall into a typed route that
     // happens to share the path. URL rewriting runs before this dispatch,
     // so both host and path routes see the rewritten URI.
-    // Wrapped unconditionally: routes arrive dynamically via the
-    // snapshot, and the per-request probe is one arc-swap load plus a
-    // scan of the (typically tiny) route table. Matched requests go to
-    // `host_entry_stack`, which carries the same shared layers as the
-    // main stack (see above).
-    let router = Router::new()
-        .fallback_service(router)
-        .layer(middleware::from_fn_with_state(
-            (state.clone(), host_entry_stack),
-            passthrough_route::host_dispatch,
-        ));
-
-    // Pre-routing URL rewriting (`proxy.url_rewrites`). `Router::layer`
-    // middleware runs AFTER route matching, so a URI rewritten there could
-    // never change which route matches. Wrapping the whole router as the
-    // fallback of an outer router — whose "routing" trivially resolves to
-    // that fallback — gives the rewrite layer a genuine pre-routing seat:
-    // it mutates the URI, then the inner router matches on the rewritten
-    // path. Built only when rules are configured, so the default path pays
-    // nothing. See rewrite.rs.
-    let router = if state.url_rewrites.is_empty() {
-        router
-    } else {
-        Router::new()
-            .fallback_service(router)
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                rewrite::rewrite_request_uri,
-            ))
-    };
-
-    // Outermost: mint the request id into the request extensions
-    // before any handler/extractor runs — including the rewrite layer,
-    // whose fired/failed log lines must carry the request span — and
-    // stamp it onto every response (including the short-circuited 4xx
-    // from the layers above) so the whole proxy family carries
-    // `x-aisix-request-id` and it equals the telemetry request_id. See
-    // request_id.rs.
-    router.layer(middleware::from_fn_with_state(
-        state,
-        request_id::ensure_request_id,
-    ))
+    //
+    // `Router::layer` middleware runs AFTER route matching, so a URI
+    // rewritten there could never change which route matches. Serving the
+    // whole router as the fallback of an outer router — whose "routing"
+    // trivially resolves to that fallback — gives everything that comes
+    // before routing a genuine seat in front of it.
+    Router::new().fallback_service(layers::BeforeRouting::new(state, router, host_entry_stack))
 }
 
 /// The per-request layers every proxy-listener path shares, applied to the
@@ -411,22 +379,16 @@ fn apply_shared_proxy_layers(
     state: &ProxyState,
     body_limit: usize,
 ) -> Router<ProxyState> {
-    // One `layer` call for all four: each one boxes the service and its
-    // future once more. A `ServiceBuilder` lists them outermost first.
+    // One `layer` call for all: each one boxes the service and its future
+    // once more. A `ServiceBuilder` lists them outermost first.
     router.layer(
         ServiceBuilder::new()
             .layer(SetResponseHeaderLayer::overriding(
                 header::SERVER,
                 SERVER_HEADER_VALUE.clone(),
             ))
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                record_request_telemetry,
-            ))
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                enforce_request_body_limit,
-            ))
+            // `record_request_telemetry` around `enforce_request_body_limit`.
+            .layer(layers::RequestLayers::layer(state.clone()))
             .layer(if body_limit > 0 {
                 axum::extract::DefaultBodyLimit::max(body_limit)
             } else {
@@ -710,10 +672,10 @@ const CLIENT_DISCONNECTED_KIND: &str = "client_disconnected";
 /// cell (`attribution::emit_access_log`), and the guard writes it when it
 /// drops — the body fully handed to the server or dropped, or no head at
 /// all — which is the first moment both sizes are final.
-async fn record_request_telemetry(
-    State(state): State<ProxyState>,
+async fn record_request_telemetry<F: Future<Output = Response>>(
+    state: &ProxyState,
     request: Request<axum::body::Body>,
-    next: Next,
+    next: impl FnOnce(Request<axum::body::Body>) -> F,
 ) -> Response {
     // Normalize to a bounded route template BEFORE using the path as a
     // metric label. This middleware runs before authentication and before
@@ -743,7 +705,7 @@ async fn record_request_telemetry(
     let started = std::time::Instant::now();
     let surface = operation::surface_for_endpoint(endpoint);
     let sse = sse_diagnostics::SseRequest::new(
-        &state,
+        state,
         &snapshot,
         surface,
         &request_id,
@@ -838,7 +800,7 @@ async fn record_request_telemetry(
     }
     let handled = tokio::select! {
         biased;
-        response = attribution::scope(attribution, next.run(request)) => Some(response),
+        response = attribution::scope(attribution, next(request)) => Some(response),
         // Drops the handler, as hyper does when the caller leaves later.
         Ok(()) = abandoned => None,
     };
@@ -863,7 +825,7 @@ async fn record_request_telemetry(
         guard.attribution.count_target_refusal(&state.metrics);
     }
     guard.attribution.note_head_written();
-    capture_streamed_output(&state, output_endpoint, &response, &guard.attribution);
+    capture_streamed_output(state, output_endpoint, &response, &guard.attribution);
     guard.attribution.sse_response_head(&response);
     guard.phase = GuardPhase::Body {
         owed: response.status().is_success()
@@ -1485,10 +1447,10 @@ impl ClientCancelGuard {
 /// every other terminal path emits — the handler it never reached can't
 /// do it. The logged latency spans the body drain below, which is what
 /// an oversize request actually costs the gateway.
-async fn enforce_request_body_limit(
-    State(state): State<ProxyState>,
+async fn enforce_request_body_limit<F: Future<Output = Response>>(
+    state: &ProxyState,
     request: Request<axum::body::Body>,
-    next: Next,
+    next: impl FnOnce(Request<axum::body::Body>) -> F,
 ) -> Response {
     let started = std::time::Instant::now();
     // /v1/messages must emit the Anthropic-shape error envelope
@@ -1539,7 +1501,7 @@ async fn enforce_request_body_limit(
     let first = content_lengths.next();
     if content_lengths.next().is_some() {
         return reject::reject_before_dispatch(
-            &state,
+            state,
             request.method().as_str(),
             endpoint,
             &request_id_of(&request),
@@ -1580,7 +1542,7 @@ async fn enforce_request_body_limit(
                 drain_body(request.into_body()).await
             };
             record_body_limit_rejection(
-                &state,
+                state,
                 endpoint,
                 method.as_str(),
                 &request_id,
@@ -1589,7 +1551,7 @@ async fn enforce_request_body_limit(
                 started,
             );
             return reject::reject_before_dispatch(
-                &state,
+                state,
                 method.as_str(),
                 endpoint,
                 &request_id,
@@ -1617,7 +1579,7 @@ async fn enforce_request_body_limit(
     };
     let (body, account) = request_body_account::counted(body);
     parts.extensions.insert(account);
-    let handled = next.run(Request::from_parts(parts, body));
+    let handled = next(Request::from_parts(parts, body));
     let Some((limit, stalled)) = stalled else {
         return handled.await;
     };
@@ -1626,7 +1588,7 @@ async fn enforce_request_body_limit(
         response = handled => response,
         // Drops the handler, which is waiting for a body that is not coming.
         () = stalled => reject::reject_before_dispatch(
-            &state,
+            state,
             method.as_str(),
             endpoint,
             &request_id,

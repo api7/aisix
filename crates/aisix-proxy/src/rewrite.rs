@@ -18,10 +18,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::Request;
 use axum::http;
-use axum::middleware::Next;
-use axum::response::Response;
 use regex::Regex;
 
 use aisix_core::UrlRewriteRule;
@@ -69,13 +67,9 @@ pub fn compile(rules: &[UrlRewriteRule]) -> Arc<[CompiledRewrite]> {
         .collect()
 }
 
-/// Middleware: apply the first matching rewrite rule to the request path.
-pub async fn rewrite_request_uri(
-    State(state): State<ProxyState>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let host = crate::host::inbound_host(&request);
+/// Apply the first matching rewrite rule to the request path.
+pub fn rewrite_request_uri(state: &ProxyState, request: &mut Request) {
+    let host = crate::host::inbound_host(request);
     let fired = state.url_rewrites.iter().find_map(|rule| {
         if let Some(hosts) = &rule.hosts {
             if !host
@@ -109,7 +103,6 @@ pub async fn rewrite_request_uri(
             }
         }
     }
-    next.run(request).await
 }
 
 /// `uri` with its path replaced by `new_path`, query preserved. A rule that
