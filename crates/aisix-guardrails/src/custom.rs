@@ -1593,6 +1593,7 @@ mod tests {
                 role: crate::SegmentRole::Rewritable,
                 in_latest_turn: true,
                 signed: false,
+                message: crate::MessageRef::default(),
             };
             let marks = vec![mark; texts.len()];
             g.moderate_joined_segments(&texts, &marks, false, None)
@@ -2139,6 +2140,7 @@ mod tests {
             role,
             in_latest_turn: true,
             signed,
+            message: crate::MessageRef::default(),
         });
         for input in [true, false] {
             let outcome = guardrail(&cfg, false)
@@ -2161,6 +2163,7 @@ mod tests {
             role: crate::SegmentRole::Unwritable,
             in_latest_turn: true,
             signed: false,
+            message: crate::MessageRef::default(),
         };
         for input in [true, false] {
             let outcome = guardrail(&cfg, false)

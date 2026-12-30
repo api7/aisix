@@ -20,7 +20,7 @@ use crate::reasoning_state::{ReasoningDelta, ReasoningItem};
 
 /// Role of a chat message. Provider bridges are responsible for preserving
 /// roles that their upstream accepts and translating the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     System,

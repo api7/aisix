@@ -977,6 +977,7 @@ mod tests {
             role: crate::SegmentRole::Rewritable,
             in_latest_turn: true,
             signed: false,
+            message: crate::MessageRef::default(),
         }];
         for out in [
             g.moderate_input_segments(&texts).await,

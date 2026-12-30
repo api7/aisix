@@ -1950,6 +1950,7 @@ async fn responses_to_target(
                     text: text.clone(),
                     role: aisix_guardrails::SegmentRole::ScanOnly,
                     in_latest_turn: true,
+                    message: aisix_guardrails::MessageRef::default(),
                 })
                 .collect();
             let verdict = crate::redact::Screening {

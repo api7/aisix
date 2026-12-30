@@ -5918,6 +5918,7 @@ where
                         text: t.clone(),
                         role: aisix_guardrails::SegmentRole::ScanOnly,
                         in_latest_turn: true,
+                        message: aisix_guardrails::MessageRef::default(),
                     })
                     .collect();
                 let holding = hold.is_some();

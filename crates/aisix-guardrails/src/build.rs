@@ -2707,6 +2707,7 @@ mod tests {
                 signed: false,
                 role,
                 in_latest_turn: true,
+                message: crate::MessageRef::default(),
             })
         };
         let some = marks([
@@ -3074,6 +3075,7 @@ mod tests {
             text: text.to_owned(),
             role,
             in_latest_turn: true,
+            message: crate::MessageRef::default(),
         }
     }
 

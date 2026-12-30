@@ -140,6 +140,7 @@ const SEGMENT_APPLY_MARKER: &str = "__segment_apply__";
 #[derive(Default)]
 struct SegmentCollector {
     segments: std::sync::Mutex<Vec<aisix_guardrails::ScanSegment>>,
+    message: std::sync::Mutex<aisix_guardrails::MessageRef>,
 }
 
 impl SegmentCollector {
@@ -156,6 +157,7 @@ impl SegmentCollector {
                 text: text.to_owned(),
                 role,
                 in_latest_turn,
+                message: *self.message.lock().expect("collector poisoned"),
             });
     }
 
@@ -206,6 +208,9 @@ impl Guardrail for SegmentCollector {
     fn redact_output_echo(&self, text: &str) -> Option<aisix_guardrails::Redaction> {
         self.push(text, aisix_guardrails::SegmentRole::Echo, true);
         None
+    }
+    fn enter_message(&self, message: aisix_guardrails::MessageRef) {
+        *self.message.lock().expect("collector poisoned") = message;
     }
 }
 
@@ -437,6 +442,17 @@ pub(crate) fn chat_response_whole_text(resp: &ChatResponse, _rewritten: bool) ->
     WholeText::Response(Cow::Borrowed(resp))
 }
 
+/// A signed reasoning text of a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedText {
+    pub text: String,
+    /// See [`aisix_guardrails::ScanSegment::in_latest_turn`].
+    pub in_latest_turn: bool,
+    /// The place of its message, as the walk over the same body gives it to
+    /// [`Guardrail::enter_message`].
+    pub at: usize,
+}
+
 /// What a chain run by [`Screening::run`] decided.
 pub(crate) struct Screened {
     pub verdict: aisix_guardrails::GuardrailVerdict,
@@ -451,11 +467,10 @@ pub(crate) struct Screening<'a> {
     pub dir: Direction,
     /// See [`moderate_body`].
     pub model: Option<&'a str>,
-    /// Signed reasoning texts, each with whether it sits in the latest-turn
-    /// window: judged like a slot the walk offers, and never rewritten, since
-    /// the signature covers them. The walk cannot carry them, because it is
-    /// also what writes a mask back.
-    pub signed: Vec<(String, bool)>,
+    /// Signed reasoning texts: judged like a slot the walk offers, and never
+    /// rewritten, since the signature covers them. The walk cannot carry
+    /// them, because it is also what writes a mask back.
+    pub signed: Vec<SignedText>,
     /// Texts only the local kinds judge here, because no frame of the body
     /// carries them: what a held stream excised and will never release. The
     /// whole text carries them for the kinds that read it.
@@ -615,7 +630,7 @@ async fn moderate_body_inner(
     non_segment_verdict: aisix_guardrails::GuardrailVerdict,
     counts_out: &mut RedactionCounts,
     monitor_hits_out: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
-    scan_only: Vec<(String, bool)>,
+    scan_only: Vec<SignedText>,
     local: LocalSegments,
     joined: bool,
     mut walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
@@ -658,10 +673,11 @@ async fn moderate_body_inner(
             std::mem::take(&mut collected)
         };
         if let Some(extra) = local_extra {
-            segments.extend(scan_only.iter().map(|(text, in_latest_turn)| ScanSegment {
-                text: text.clone(),
+            segments.extend(scan_only.iter().map(|signed| ScanSegment {
+                text: signed.text.clone(),
                 role: SegmentRole::Unwritable,
-                in_latest_turn: *in_latest_turn,
+                in_latest_turn: signed.in_latest_turn,
+                message: aisix_guardrails::MessageRef::default(),
             }));
             segments.extend(extra);
         }
@@ -675,10 +691,11 @@ async fn moderate_body_inner(
     if !remote {
         return verdict;
     }
-    let mark = |role, in_latest_turn| SegmentMark {
+    let mark = |s: &ScanSegment| SegmentMark {
         signed: false,
-        role,
-        in_latest_turn,
+        role: s.role,
+        in_latest_turn: s.in_latest_turn,
+        message: s.message,
     };
     let mut texts: Vec<String> = Vec::with_capacity(collected.len());
     let mut marks: Vec<SegmentMark> = Vec::with_capacity(collected.len());
@@ -709,8 +726,8 @@ async fn moderate_body_inner(
                     sent.entry(s.text.clone()).or_insert(texts.len());
                 }
                 slots.push(texts.len());
+                marks.push(mark(&s));
                 texts.push(s.text);
-                marks.push(mark(s.role, s.in_latest_turn));
             }
             SegmentRole::Unwritable | SegmentRole::ScanOnly => unwritable.push(s),
         }
@@ -719,21 +736,34 @@ async fn moderate_body_inner(
     // writable texts so none of them moves; the apply walk only ever offers
     // the first `writable` texts back.
     let writable = texts.len();
-    for (text, in_turn) in scan_only {
-        texts.push(text);
+    for signed in scan_only {
+        texts.push(signed.text);
         marks.push(SegmentMark {
             signed: true,
-            ..mark(SegmentRole::Rewritable, in_turn)
+            role: SegmentRole::Rewritable,
+            in_latest_turn: signed.in_latest_turn,
+            message: aisix_guardrails::MessageRef {
+                role: Role::Assistant,
+                at: signed.at,
+            },
         });
     }
     // Arguments repeat their parameter names call after call, and a kind may
-    // pay a provider call per text: each distinct one is read once.
-    let mut seen = std::collections::HashSet::new();
+    // pay a provider call per text: each distinct one is read once, as of the
+    // last message that has it.
+    let mut seen: std::collections::HashMap<(String, bool), usize> =
+        std::collections::HashMap::new();
     for s in unwritable {
-        let m = mark(s.role, s.in_latest_turn);
-        if seen.insert((s.text.clone(), s.in_latest_turn)) {
-            texts.push(s.text);
-            marks.push(m);
+        let m = mark(&s);
+        match seen.entry((s.text, s.in_latest_turn)) {
+            std::collections::hash_map::Entry::Occupied(at) => {
+                marks[*at.get()].message = m.message;
+            }
+            std::collections::hash_map::Entry::Vacant(at) => {
+                texts.push(at.key().0.clone());
+                marks.push(m);
+                at.insert(texts.len() - 1);
+            }
         }
     }
     let mut outcome = if joined {
@@ -939,6 +969,10 @@ pub fn redact_chat_format(chain: &dyn Guardrail, req: &mut ChatFormat) -> Redact
     let window_from = chat_latest_turn_start(&req.messages);
     for (i, msg) in req.messages.iter_mut().enumerate() {
         let dir = Direction::input_window(i >= window_from && !msg.role.is_instruction());
+        chain.enter_message(aisix_guardrails::MessageRef {
+            role: msg.role,
+            at: i,
+        });
         if let Some(content) = msg.content.as_mut() {
             apply_to_string(chain, dir, content, &mut counts);
         }
@@ -1097,6 +1131,10 @@ pub fn redact_anthropic_request(chain: &dyn Guardrail, body: &mut Value) -> Reda
     }
     // The top-level `system` prompt is never in the window.
     if let Some(system) = body.get_mut("system") {
+        chain.enter_message(aisix_guardrails::MessageRef {
+            role: Role::System,
+            at: 0,
+        });
         redact_anthropic_content(chain, Direction::InputHistory, system, &mut counts);
     }
     if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
@@ -1107,8 +1145,27 @@ pub fn redact_anthropic_request(chain: &dyn Guardrail, body: &mut Value) -> Reda
             // it sits, so it stays out of the window like the field above.
             let is_system = msg.get("role").and_then(Value::as_str) == Some("system");
             let dir = Direction::input_window(i >= window_from && !is_system);
-            if let Some(content) = msg.get_mut("content") {
-                redact_anthropic_content(chain, dir, content, &mut counts);
+            let role = match msg.get("role").and_then(Value::as_str) {
+                Some("system") => Role::System,
+                Some("assistant") => Role::Assistant,
+                _ => Role::User,
+            };
+            let at = i + 1;
+            chain.enter_message(aisix_guardrails::MessageRef { role, at });
+            match msg.get_mut("content") {
+                Some(Value::Array(blocks)) => {
+                    for block in blocks {
+                        // A tool's answer rides the caller's message here.
+                        let role = match block.get("type").and_then(Value::as_str) {
+                            Some("tool_result" | "mcp_tool_result") => Role::Tool,
+                            _ => role,
+                        };
+                        chain.enter_message(aisix_guardrails::MessageRef { role, at });
+                        redact_anthropic_block(chain, dir, block, &mut counts);
+                    }
+                }
+                Some(content) => redact_anthropic_content(chain, dir, content, &mut counts),
+                None => {}
             }
         }
     }
@@ -1170,50 +1227,60 @@ fn redact_anthropic_content(
         Value::String(_) => apply_to_value_string(chain, dir, content, counts),
         Value::Array(blocks) => {
             for block in blocks {
-                match block.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(text) = block.get_mut("text") {
-                            apply_to_value_string(chain, dir, text, counts);
-                        }
-                    }
-                    Some("tool_result") => {
-                        if let Some(inner) = block.get_mut("content") {
-                            redact_anthropic_content(chain, dir, inner, counts);
-                        }
-                    }
-                    // A hosted tool's result is out of the output scope.
-                    Some("mcp_tool_result") if dir.is_input() => {
-                        if let Some(inner) = block.get_mut("content") {
-                            redact_anthropic_content(chain, dir, inner, counts);
-                        }
-                    }
-                    Some("document") if dir.is_input() => {
-                        redact_anthropic_document(chain, dir, block, counts);
-                    }
-                    Some("search_result") if dir.is_input() => {
-                        if let Some(title) = block.get_mut("title") {
-                            apply_to_value_string(chain, dir, title, counts);
-                        }
-                        if let Some(inner) = block.get_mut("content") {
-                            redact_anthropic_content(chain, dir, inner, counts);
-                        }
-                    }
-                    Some(ty @ ("tool_use" | "mcp_tool_use" | "server_tool_use"))
-                        if ty != "server_tool_use" || !dir.is_input() =>
-                    {
-                        offer_tool_name(chain, dir, block.get("name"));
-                        if let Some(input) = block.get_mut("input") {
-                            redact_value_strings(chain, dir, input, counts);
-                        }
-                    }
-                    // Generated reasoning is out of the output scope.
-                    Some("thinking") if dir.is_input() && !is_signed_thinking(block) => {
-                        if let Some(text) = block.get_mut("thinking") {
-                            apply_to_value_string(chain, dir, text, counts);
-                        }
-                    }
-                    _ => {}
-                }
+                redact_anthropic_block(chain, dir, block, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One block of [`redact_anthropic_content`].
+fn redact_anthropic_block(
+    chain: &dyn Guardrail,
+    dir: Direction,
+    block: &mut Value,
+    counts: &mut RedactionCounts,
+) {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => {
+            if let Some(text) = block.get_mut("text") {
+                apply_to_value_string(chain, dir, text, counts);
+            }
+        }
+        Some("tool_result") => {
+            if let Some(inner) = block.get_mut("content") {
+                redact_anthropic_content(chain, dir, inner, counts);
+            }
+        }
+        // A hosted tool's result is out of the output scope.
+        Some("mcp_tool_result") if dir.is_input() => {
+            if let Some(inner) = block.get_mut("content") {
+                redact_anthropic_content(chain, dir, inner, counts);
+            }
+        }
+        Some("document") if dir.is_input() => {
+            redact_anthropic_document(chain, dir, block, counts);
+        }
+        Some("search_result") if dir.is_input() => {
+            if let Some(title) = block.get_mut("title") {
+                apply_to_value_string(chain, dir, title, counts);
+            }
+            if let Some(inner) = block.get_mut("content") {
+                redact_anthropic_content(chain, dir, inner, counts);
+            }
+        }
+        Some(ty @ ("tool_use" | "mcp_tool_use" | "server_tool_use"))
+            if ty != "server_tool_use" || !dir.is_input() =>
+        {
+            offer_tool_name(chain, dir, block.get("name"));
+            if let Some(input) = block.get_mut("input") {
+                redact_value_strings(chain, dir, input, counts);
+            }
+        }
+        // Generated reasoning is out of the output scope.
+        Some("thinking") if dir.is_input() && !is_signed_thinking(block) => {
+            if let Some(text) = block.get_mut("thinking") {
+                apply_to_value_string(chain, dir, text, counts);
             }
         }
         _ => {}
@@ -1260,7 +1327,7 @@ fn redact_anthropic_document(
 ///
 /// Each text carries whether its message sits in the latest-turn window,
 /// judged as [`redact_chat_format`] judges the slots it does offer.
-pub fn chat_signed_reasoning_texts(req: &ChatFormat) -> Vec<(String, bool)> {
+pub fn chat_signed_reasoning_texts(req: &ChatFormat) -> Vec<SignedText> {
     let window_from = chat_latest_turn_start(&req.messages);
     req.messages
         .iter()
@@ -1288,7 +1355,11 @@ pub fn chat_signed_reasoning_texts(req: &ChatFormat) -> Vec<(String, bool)> {
                     } if !signature.is_empty() && !text.is_empty() => Some(text.clone()),
                     _ => None,
                 });
-            parts.chain(state).map(move |text| (text, in_turn))
+            parts.chain(state).map(move |text| SignedText {
+                text,
+                in_latest_turn: in_turn,
+                at: i,
+            })
         })
         .collect()
 }
@@ -1318,7 +1389,7 @@ fn is_signed_thinking(block: &Value) -> bool {
 ///
 /// Each text carries whether its message sits in the latest-turn window,
 /// judged as [`redact_anthropic_request`] judges the slots it does offer.
-pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
+pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<SignedText> {
     body.get("messages")
         .and_then(Value::as_array)
         .map(|msgs| {
@@ -1328,14 +1399,18 @@ pub fn anthropic_signed_reasoning_texts(body: &Value) -> Vec<(String, bool)> {
                 .filter_map(|(i, m)| {
                     let is_system = m.get("role").and_then(Value::as_str) == Some("system");
                     let blocks = m.get("content").and_then(Value::as_array)?;
-                    Some((i >= window_from && !is_system, blocks))
+                    Some((i, i >= window_from && !is_system, blocks))
                 })
-                .flat_map(|(in_turn, blocks)| blocks.iter().map(move |b| (in_turn, b)))
-                .filter(|(_, b)| b.get("type").and_then(Value::as_str) == Some("thinking"))
-                .filter(|(_, b)| is_signed_thinking(b))
-                .filter_map(|(in_turn, b)| Some((in_turn, b.get("thinking")?.as_str()?)))
-                .filter(|(_, t)| !t.is_empty())
-                .map(|(in_turn, t)| (t.to_owned(), in_turn))
+                .flat_map(|(i, in_turn, blocks)| blocks.iter().map(move |b| (i, in_turn, b)))
+                .filter(|(.., b)| b.get("type").and_then(Value::as_str) == Some("thinking"))
+                .filter(|(.., b)| is_signed_thinking(b))
+                .filter_map(|(i, in_turn, b)| Some((i, in_turn, b.get("thinking")?.as_str()?)))
+                .filter(|(.., t)| !t.is_empty())
+                .map(|(i, in_turn, t)| SignedText {
+                    text: t.to_owned(),
+                    in_latest_turn: in_turn,
+                    at: i + 1,
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1371,11 +1446,19 @@ pub fn redact_responses_request(chain: &dyn Guardrail, body: &mut Value) -> Reda
     }
     // `instructions` is this API's system prompt — never in the window.
     if let Some(instructions) = body.get_mut("instructions") {
+        chain.enter_message(aisix_guardrails::MessageRef {
+            role: Role::System,
+            at: 0,
+        });
         apply_to_value_string(chain, Direction::InputHistory, instructions, &mut counts);
     }
     match body.get_mut("input") {
         // A bare-string `input` is the whole current turn.
         Some(v @ Value::String(_)) => {
+            chain.enter_message(aisix_guardrails::MessageRef {
+                role: Role::User,
+                at: 1,
+            });
             apply_to_value_string(chain, Direction::Input, v, &mut counts)
         }
         Some(Value::Array(items)) => {
@@ -1383,6 +1466,10 @@ pub fn redact_responses_request(chain: &dyn Guardrail, body: &mut Value) -> Reda
             for (i, item) in items.iter_mut().enumerate() {
                 let dir =
                     Direction::input_window(i >= window_from && !responses_item_is_system(item));
+                chain.enter_message(aisix_guardrails::MessageRef {
+                    role: crate::responses::responses_item_role(item),
+                    at: i + 1,
+                });
                 redact_responses_item(chain, dir, item, &mut counts);
             }
         }
@@ -3657,7 +3744,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            chat_signed_reasoning_texts(&req),
+            chat_signed_reasoning_texts(&req)
+                .into_iter()
+                .map(|s| (s.text, s.in_latest_turn))
+                .collect::<Vec<_>>(),
             vec![
                 ("signed b@x.com".to_string(), false),
                 ("signed f@x.com".to_string(), false),
@@ -5522,6 +5612,7 @@ mod tests {
             text: text.to_owned(),
             role,
             in_latest_turn: true,
+            message: aisix_guardrails::MessageRef::default(),
         };
         let stub = StubSegments::masker();
         let seen = stub.seen.clone();

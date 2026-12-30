@@ -1499,6 +1499,7 @@ async fn moderate_selected_segments(
         signed: false,
         role,
         in_latest_turn: true,
+        message: aisix_guardrails::MessageRef::default(),
     };
     let mut marks = vec![mark(aisix_guardrails::SegmentRole::Rewritable); texts.len()];
     let mut seen = std::collections::HashSet::new();
@@ -1612,6 +1613,7 @@ fn check_local_json(
         text,
         role,
         in_latest_turn: true,
+        message: aisix_guardrails::MessageRef::default(),
     };
     let mut segments: Vec<ScanSegment> = Vec::new();
     if let Err(err) = crate::json_splice::rewrite_string_values(body, pred, |t| {

@@ -211,6 +211,7 @@ async fn screen(
                 text,
                 role: SegmentRole::ScanOnly,
                 in_latest_turn: true,
+                message: aisix_guardrails::MessageRef::default(),
             })
             .collect();
         let verdict = crate::redact::Screening {
@@ -393,6 +394,7 @@ impl Observed {
                     text,
                     role: SegmentRole::Rewritable,
                     in_latest_turn: true,
+                    message: aisix_guardrails::MessageRef::default(),
                 });
             }
         }

@@ -691,12 +691,16 @@ pub(crate) fn redact(
     body: &mut Value,
 ) -> crate::redact::RedactionCounts {
     use crate::redact::{redact_value_strings, Direction, RedactionCounts};
+    use aisix_gateway::Role;
+    use aisix_guardrails::MessageRef;
     let mut counts = RedactionCounts::new();
     if !chain.redacts_input() {
         return counts;
     }
-    let mut walk = |turn: &mut Value, dir| {
+    let mut walk = |turn: &mut Value, dir, role, at| {
         let model_turn = turn["role"] == "model";
+        let role = if model_turn { Role::Assistant } else { role };
+        chain.enter_message(MessageRef { role, at });
         let Some(parts) = turn["parts"].as_array_mut() else {
             return;
         };
@@ -749,6 +753,12 @@ pub(crate) fn redact(
                 ("functionResponse", "response"),
                 ("function_response", "response"),
             ] {
+                let role = if child == "response" {
+                    Role::Tool
+                } else {
+                    role
+                };
+                chain.enter_message(MessageRef { role, at });
                 crate::redact::offer_tool_name(
                     chain,
                     dir,
@@ -762,7 +772,7 @@ pub(crate) fn redact(
     };
     for key in ["systemInstruction", "system_instruction"] {
         if let Some(system) = body.get_mut(key).filter(|v| !v.is_null()) {
-            walk(system, Direction::InputHistory);
+            walk(system, Direction::InputHistory, Role::System, 0);
         }
     }
     if let Some(contents) = body.get_mut("contents") {
@@ -780,10 +790,12 @@ pub(crate) fn redact(
                     } else {
                         Direction::Input
                     },
+                    Role::User,
+                    i + 1,
                 );
             }
         } else {
-            walk(contents, Direction::Input);
+            walk(contents, Direction::Input, Role::User, 1);
         }
     }
     counts

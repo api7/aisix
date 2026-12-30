@@ -2758,6 +2758,7 @@ mod tests {
                 signed: false,
                 role: crate::SegmentRole::Rewritable,
                 in_latest_turn,
+                message: crate::MessageRef::default(),
             })
             .collect()
     }
@@ -3556,6 +3557,7 @@ mod tests {
             text: "clean".to_owned(),
             role: crate::SegmentRole::Rewritable,
             in_latest_turn: true,
+            message: crate::MessageRef::default(),
         }];
         let texts = ["clean".to_owned()];
 
