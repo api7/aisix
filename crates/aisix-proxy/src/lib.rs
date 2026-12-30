@@ -39,6 +39,7 @@ mod cancel;
 mod chat;
 mod chunk_window;
 mod client_ip;
+mod coalesce;
 mod completions;
 mod context_pin;
 pub(crate) mod cooldown;
@@ -55,6 +56,7 @@ mod error;
 mod error_translate;
 mod estimate_pool;
 mod form_body;
+mod raw_body;
 pub use estimate_pool::configure as configure_estimate_pool;
 mod gemini;
 #[cfg(test)]
@@ -935,6 +937,15 @@ fn hold_until_body_done(
         _drain: drain,
         guard,
     });
+    let is_sse = parts
+        .headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_some_and(|ct| ct.as_bytes().starts_with(b"text/event-stream"));
+    let body = if is_sse {
+        axum::body::Body::new(coalesce::Coalesce::new(body))
+    } else {
+        body
+    };
     Response::from_parts(parts, body)
 }
 

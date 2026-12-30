@@ -504,6 +504,10 @@ fn chat_body(
 ) -> Result<(Bytes, bool), BridgeError> {
     let key = &ctx.provider_key;
     let renames_token_cap = renames_token_cap(ctx);
+    if let Some(raw) = &req.raw {
+        ctx.note_chat_audio_format(req.extra.get("audio"));
+        return Ok((raw_chat_body(raw, &typed, renames_token_cap), false));
+    }
     if let Some(body) = unrewritten_chat_body(req, typed.clone(), renames_token_cap, key) {
         ctx.note_chat_audio_format(req.extra.get("audio"));
         return body;
@@ -520,6 +524,27 @@ fn chat_body(
         outbound_bytes(&outbound)?,
         translated_chat_has_mid_instruction(req, &outbound, messages_field),
     ))
+}
+
+/// The client's own bytes, with what the gateway changes in every chat request.
+fn raw_chat_body(
+    raw: &aisix_gateway::raw_request::RawRequest,
+    typed: &OpenAiRequest<'_>,
+    renames_token_cap: bool,
+) -> Bytes {
+    use aisix_gateway::raw_request::Edit;
+    let mut edits = vec![Edit::Value("model", Value::from(typed.model).to_string())];
+    if renames_token_cap {
+        edits.push(Edit::Key("max_tokens", "max_completion_tokens"));
+    }
+    if let Some(options) = &typed.stream_options {
+        let options = options.to_string();
+        edits.push(match raw.get("stream_options") {
+            Some(_) => Edit::Value("stream_options", options),
+            None => Edit::Add("stream_options", options),
+        });
+    }
+    raw.with(&edits)
 }
 
 /// The override pipeline [`prepare_outbound_body`] runs, on a body the

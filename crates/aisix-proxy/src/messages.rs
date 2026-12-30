@@ -75,11 +75,20 @@ pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub async fn messages(
     State(state): State<ProxyState>,
     AnthropicAuth(auth): AnthropicAuth,
-    client: ClientContext,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    mut client: ClientContext,
+    body: Result<crate::json::Unread<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let started = crate::attribution::request_started();
-    let Json(mut body) = match body {
+    let body = body.and_then(|body| {
+        if let crate::json::Unread::Bytes(bytes) = &body {
+            if let Some((raw, outline)) = crate::raw_body::messages(&state.snapshot.load(), bytes) {
+                client.raw = Some(raw);
+                return Ok(outline);
+            }
+        }
+        body.read()
+    });
+    let mut body = match body {
         Ok(j) => j,
         Err(rej) => {
             // Classify the body-extractor failure (malformed JSON vs
@@ -1258,7 +1267,14 @@ async fn anthropic_passthrough_dispatch(
             }
             _ => None,
         };
-        if let Some(fields) = only_model_renamed {
+        if let Some(raw) = &client_ctx.raw {
+            let is_stream = body.get("stream").and_then(Value::as_bool);
+            (
+                raw.with_model(&upstream_model),
+                is_stream.unwrap_or(false),
+                None,
+            )
+        } else if let Some(fields) = only_model_renamed {
             let is_stream = fields
                 .get("stream")
                 .and_then(Value::as_bool)

@@ -42,6 +42,7 @@ pub mod instructions;
 pub mod json;
 pub mod json_keep;
 pub mod media_fetch;
+pub mod raw_request;
 pub mod reasoning_envelope;
 pub mod reasoning_state;
 pub mod response_tap;

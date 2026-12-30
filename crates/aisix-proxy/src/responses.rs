@@ -214,13 +214,23 @@ struct ResponseUsage {
 pub async fn responses(
     State(state): State<ProxyState>,
     auth: AuthenticatedKey,
-    client: ClientContext,
+    mut client: ClientContext,
     // Result-wrapped so an extractor-layer 413 maps to the OpenAI
     // envelope — see completions.rs.
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    body: Result<crate::json::Unread<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let started = crate::attribution::request_started();
-    let Json(mut body) = match body {
+    let body = body.and_then(|body| {
+        if let crate::json::Unread::Bytes(bytes) = &body {
+            if let Some((raw, outline)) = crate::raw_body::responses(&state.snapshot.load(), bytes)
+            {
+                client.raw = Some(raw);
+                return Ok(outline);
+            }
+        }
+        body.read()
+    });
+    let mut body = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
         Err(rej) => {
@@ -1410,7 +1420,11 @@ async fn responses_to_target(
             }
             _ => None,
         };
-        if let Some(fields) = only_model_renamed {
+        if let Some(raw) = &client_ctx.raw {
+            crate::attribution::note_image_tool_request(&mapped);
+            let is_stream = mapped.get("stream").and_then(|v| v.as_bool());
+            (raw.with_model(&upstream_model), is_stream.unwrap_or(false))
+        } else if let Some(fields) = only_model_renamed {
             crate::attribution::note_image_tool_request(&mapped);
             let wire = crate::util::ModelRenamed {
                 fields,

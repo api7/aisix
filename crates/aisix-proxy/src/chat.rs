@@ -43,7 +43,6 @@ use crate::chunk_window::{capture_held, push_captured, window_tool_scan, ChoiceT
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::gemini::{self, Wire};
-use crate::json::Json;
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
 use crate::stream_tail::StreamTail;
@@ -365,13 +364,21 @@ pub async fn chat_completions(
     // vs 422 sees different semantics here than it does talking to
     // api.openai.com. Same discriminate-then-map pattern as
     // messages.rs (#336) which already handles this for /v1/messages.
-    body: Result<Json<ChatFormat>, axum::extract::rejection::JsonRejection>,
+    body: Result<crate::json::Unread<ChatFormat>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let started = crate::attribution::request_started();
     let method = "POST";
     let path = "/v1/chat/completions";
+    let body = body.and_then(|body| {
+        if let crate::json::Unread::Bytes(bytes) = &body {
+            if let Some(req) = crate::raw_body::chat(&state.snapshot.load(), bytes) {
+                return Ok(req);
+            }
+        }
+        body.read()
+    });
     let mut req = match body {
-        Ok(Json(r)) => r,
+        Ok(r) => r,
         // Classify the body-extractor failure (malformed JSON vs 413 cap
         // vs transport read error) via the shared helper, then answer
         // through `reject` so the rejection lands in the access log and
@@ -2751,7 +2758,7 @@ async fn dispatch(
         // only if the upstream never reports usage.
         let estimator = crate::token_estimate::Estimator::new(
             &upstream_model_for_metrics,
-            crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::chat_text(req)),
+            crate::headroom::final_prompt(|| crate::token_estimate::PromptInput::of_chat(req)),
         );
         let on_complete = move |comp: StreamCompletion| {
             // Rate-limit accounting (TPM cap) for all layers.
@@ -3878,7 +3885,7 @@ async fn dispatch(
     } = estimate_missing_chat_usage(
         &upstream,
         &upstream_model,
-        || crate::token_estimate::PromptInput::Chat(Box::new(req.clone())),
+        || crate::token_estimate::PromptInput::of_chat(req),
         || {
             crate::token_estimate::RateCommit::new(
                 &state.limiter,

@@ -54,6 +54,40 @@ impl<T: JsonRequest, S: Send + Sync> FromRequest<S> for Json<T> {
     }
 }
 
+/// The body of a request that [`Json`] takes, before it is read.
+pub(crate) enum Unread<T> {
+    Bytes(Bytes),
+    Value(T),
+}
+
+impl<T: JsonRequest> Unread<T> {
+    pub(crate) fn read(self) -> Result<T, JsonRejection> {
+        let body = match self {
+            Self::Value(value) => return Ok(value),
+            Self::Bytes(body) => body,
+        };
+        if let Some(value) = std::str::from_utf8(&body).ok().and_then(T::read) {
+            return Ok(value);
+        }
+        let axum::Json(value) = axum::Json::from_bytes(&body)?;
+        Ok(value)
+    }
+}
+
+#[axum::async_trait]
+impl<T: JsonRequest, S: Send + Sync> FromRequest<S> for Unread<T> {
+    type Rejection = JsonRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, JsonRejection> {
+        let content_type = req.headers().get(header::CONTENT_TYPE);
+        if content_type.is_none_or(|value| value != "application/json") {
+            let axum::Json(value) = axum::Json::from_request(req, state).await?;
+            return Ok(Self::Value(value));
+        }
+        Ok(Self::Bytes(Bytes::from_request(req, state).await?))
+    }
+}
+
 impl<T: Serialize> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
         match aisix_gateway::json_body(&self.0) {

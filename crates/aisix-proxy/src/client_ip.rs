@@ -209,6 +209,9 @@ pub struct ClientContext {
     /// The inbound body's byte count, read at dispatch time (the handler
     /// has the whole body by then). `None` outside the body-limit layer.
     pub(crate) inbound_body: Option<crate::request_body_account::InboundBody>,
+    /// The bytes of the request, when nothing needs its content. What the
+    /// handlers have of it is only an outline then.
+    pub(crate) raw: Option<Arc<aisix_gateway::raw_request::RawRequest>>,
 }
 
 impl ClientContext {
@@ -395,6 +398,7 @@ where
                 .get::<Arc<aisix_obs::RequestTraceBundle>>()
                 .cloned(),
             request_headers: capture_request_headers(&parts.headers, &proxy_state.snapshot.load()),
+            raw: None,
             inbound_body: parts
                 .extensions
                 .get::<crate::request_body_account::InboundBody>()

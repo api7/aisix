@@ -139,6 +139,14 @@ pub enum PromptInput {
 /// where a second parsed copy costs many times the text for a request made
 /// of small values.
 impl PromptInput {
+    /// Shares the client's bytes where they are what goes upstream.
+    pub(crate) fn of_chat(req: &aisix_gateway::chat::ChatFormat) -> Self {
+        match &req.raw {
+            Some(raw) => Self::ChatWire(raw.body().clone()),
+            None => Self::chat_text(req),
+        }
+    }
+
     pub(crate) fn chat_text(req: &aisix_gateway::chat::ChatFormat) -> Self {
         Self::ChatWire(json_text(&ChatPrompt(req)))
     }

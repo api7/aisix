@@ -238,6 +238,7 @@ impl<'de> serde::de::Visitor<'de> for ReadChat {
             failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
+            raw: None,
         })
     }
 }
@@ -736,6 +737,10 @@ pub struct ChatFormat {
     /// chat wire the same way; only a Responses-API chat upstream sends it.
     #[serde(skip)]
     pub responses_reasoning_summary: Option<serde_json::Value>,
+    /// The bytes of the request, when nothing needs its content. `messages`
+    /// and `tools` are placeholders then, and the bridge sends these bytes.
+    #[serde(skip)]
+    pub raw: Option<std::sync::Arc<crate::raw_request::RawRequest>>,
 }
 
 /// Whether a `reasoning_effort` or `reasoning.effort` value, as the caller
@@ -765,6 +770,7 @@ impl ChatFormat {
             failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
+            raw: None,
         }
     }
 
@@ -2885,6 +2891,7 @@ mod tests {
             failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
+            raw: None,
             gateway_strict_schema: false,
             top_k: None,
             thinking_budget_tokens: None,
