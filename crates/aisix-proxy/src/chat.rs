@@ -47,6 +47,7 @@ use crate::gemini::{self, Wire};
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
 use crate::stream_tail::StreamTail;
+use crate::usage_attr::CapturedRequest;
 
 /// Header set on every non-streaming response indicating whether the
 /// response came from the cache (`hit`), the upstream (`miss`), or the
@@ -1895,7 +1896,7 @@ async fn dispatch(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );
@@ -2070,7 +2071,15 @@ async fn dispatch(
         }
     }
 
-    crate::usage_attr::note_failure_request(snapshot, || captured_request_json(req));
+    // Nothing changes the request from here on, so what a failure row reports
+    // of it is also what the success paths capture. Boxed to keep this future
+    // small: every request allocates it, with capture or without.
+    let req: &ChatFormat = req;
+    let captured_prompt =
+        CapturedRequest::new(content_cap, || captured_request_json(req)).map(Box::new);
+    if let Some(request) = &captured_prompt {
+        request.note_for_failure();
+    }
 
     // Key-level budgets, decided from the pushed budget documents.
     crate::budget::enforce_key(state, snapshot, auth).map_err(&with_model)?;
@@ -2730,8 +2739,7 @@ async fn dispatch(
         // Capture the prompt for content-capturing exporters; the response is
         // assembled inside the stream into `comp.response_text`. Both gated on
         // `content_cap` (None on the common content-free path).
-        let captured_prompt_for_telem =
-            crate::usage_attr::CapturedRequest::new(content_cap, || captured_request_json(req));
+        let captured_prompt_for_telem = captured_prompt.clone();
         // #790: the bridge sets `stream_options.include_usage` on every
         // streaming upstream leg, whatever the client sent — the usage that
         // produces is for the gateway's own accounting. It reaches the
@@ -3453,7 +3461,8 @@ async fn dispatch(
                         envelope_key.as_ref(),
                     );
                 }
-                let (mut response, captured_content) = wire.unary(now, cached, req, content_cap);
+                let (mut response, captured_content) =
+                    wire.unary(now, cached, req, captured_prompt.as_deref());
                 if state.expose_debug_headers {
                     response
                         .headers_mut()
@@ -4175,9 +4184,10 @@ async fn dispatch(
     if winner_wire == Wire::OpenAi {
         crate::responses_upstream::seal_message(&mut upstream.message, envelope_key.as_ref());
     }
+    let capture = captured_prompt.as_deref();
     let (mut response, captured_content) = match native_raw {
-        Some(raw) => gemini::native_unary(raw, upstream, req, content_cap),
-        None => winner_wire.unary(now, upstream, req, content_cap),
+        Some(raw) => gemini::native_unary(raw, upstream, capture),
+        None => winner_wire.unary(now, upstream, req, capture),
     };
     // Header only when the gate was open — policy-disabled requests have
     // no cache header at all so a user can tell at a glance whether the
@@ -5586,7 +5596,7 @@ pub(crate) fn answer_with_refusal(
 
 pub(crate) fn chat_message_output(
     message: &aisix_gateway::ChatMessage,
-    cap: u32,
+    cap: usize,
 ) -> Option<aisix_obs::OutputCapture> {
     let reasoning = message.reasoning_text();
     let refusal = refusal_text(message);
@@ -5605,7 +5615,7 @@ pub(crate) fn chat_message_output(
     let body = serde_json::json!({"choices": [{"index": 0, "message": message}]});
     Some(aisix_obs::OutputCollector::from_body(
         aisix_obs::OutputWire::OpenAiChat,
-        cap as usize,
+        cap,
         &body,
     ))
 }

@@ -219,7 +219,9 @@ impl SinkContent {
 /// reach the control plane.
 #[derive(Debug, Clone)]
 pub struct CapturedContent {
-    pub prompt: String,
+    /// Shared, because a request holds it for a possible failure row and for
+    /// its result alike.
+    pub prompt: Arc<str>,
     pub response: String,
     pub truncated: bool,
     /// Which side the capture cap cut; `truncated` is their OR.
@@ -253,8 +255,7 @@ impl CapturedContent {
         self
     }
 
-    /// Set the response of a failure row, under the same cap and cut rule as
-    /// [`Self::new`].
+    /// Set the response, under the same cap and cut rule as [`Self::new`].
     pub fn with_response(self, response: &str, max_bytes: usize) -> Self {
         self.with_response_format(response, max_bytes, ResponseFormat::Text)
     }
@@ -320,7 +321,7 @@ impl CapturedContent {
         let (prompt, p_cut) = truncate_without_media(prompt, max_bytes);
         let (response, r_cut) = truncate_content(response, max_bytes);
         Self {
-            prompt: prompt.into_owned(),
+            prompt: prompt.into(),
             response: response.into_owned(),
             truncated: p_cut || r_cut,
             prompt_truncated: p_cut,
@@ -340,8 +341,9 @@ pub struct SinkRecord {
     /// Canonical schema version. See [`SCHEMA_VERSION`].
     pub schema_version: &'static str,
     /// The per-request metadata (flattened into the record on the wire).
-    #[serde(flatten)]
-    pub usage: UsageEvent,
+    /// Shared by every exporter's record of the event.
+    #[serde(flatten, serialize_with = "serialize_shared")]
+    pub usage: Arc<UsageEvent>,
     /// Opt-in captured content; omitted entirely under `metadata_only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<SinkContent>,
@@ -422,11 +424,14 @@ impl SinkRecord {
     /// captured content escaped into JSON inside a JSON value.
     pub(crate) fn encoded_bytes(&self) -> usize {
         fn escaped(text: &str) -> usize {
-            text.len()
-                + 3 * text
-                    .bytes()
-                    .filter(|b| matches!(b, b'"' | b'\\' | 0..0x20))
-                    .count()
+            // A count that fits a byte is added up for many bytes at once.
+            let in_run = |run: &[u8]| {
+                run.iter()
+                    .map(|b| u8::from(matches!(b, b'"' | b'\\' | 0..0x20)))
+                    .sum::<u8>()
+            };
+            let escapes = text.as_bytes().chunks(255).map(in_run);
+            text.len() + 3 * escapes.map(usize::from).sum::<usize>()
         }
         let content = self.content.as_ref().map_or(0, |content| {
             let output = content
@@ -470,10 +475,10 @@ impl SinkRecord {
     }
 
     /// Build a metadata-only record (no content captured).
-    pub fn metadata_only(usage: UsageEvent) -> Self {
+    pub fn metadata_only(usage: impl Into<Arc<UsageEvent>>) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
-            usage,
+            usage: usage.into(),
             content: None,
             content_omitted: None,
             content_queue_permit: None,
@@ -521,6 +526,13 @@ impl SinkRecord {
         self.trace = trace;
         self
     }
+}
+
+fn serialize_shared<S: serde::Serializer>(
+    usage: &Arc<UsageEvent>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    usage.as_ref().serialize(serializer)
 }
 
 fn serialize_shared_capture<S: serde::Serializer>(
@@ -722,7 +734,7 @@ mod tests {
     #[test]
     fn captured_content_new_bounds_each_field() {
         let cc = CapturedContent::new("hello", "world", 128);
-        assert_eq!(cc.prompt, "hello");
+        assert_eq!(&*cc.prompt, "hello");
         assert_eq!(cc.response, "world");
         assert!(!cc.truncated);
 

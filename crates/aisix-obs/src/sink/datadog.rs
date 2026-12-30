@@ -211,7 +211,7 @@ impl DatadogSink {
 
         // Flatten the usage metadata, remapping each field to its GenAI semconv
         // (or `aisix.`) key. Empty strings are skipped; numeric 0 / false stay.
-        if let Ok(Value::Object(fields)) = aisix_core::json::to_value(&record.usage) {
+        if let Ok(Value::Object(fields)) = aisix_core::json::to_value(record.usage.as_ref()) {
             for (key, value) in fields {
                 let Some(rendered) = render_scalar(&value) else {
                     continue;

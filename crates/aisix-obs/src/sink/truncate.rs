@@ -24,7 +24,6 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::LazyLock;
 
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -622,23 +621,73 @@ pub fn omit_base64_media_in_response_json(s: &str) -> Cow<'_, str> {
     omit_base64_media_in_serialized(s, true)
 }
 
-/// One case-insensitive expression for every needle, so a long prompt is read
-/// once instead of once per needle.
-fn any_of(needles: &[&str]) -> regex::bytes::Regex {
-    let alternatives: Vec<String> = needles.iter().map(|n| regex::escape(n)).collect();
-    regex::bytes::RegexBuilder::new(&alternatives.join("|"))
-        .case_insensitive(true)
-        .unicode(false)
-        .build()
-        .expect("escaped literals")
+/// Whether two neighbouring bytes are one of the pairs that
+/// [`contains_media_marker`] looks for. Every marker holds one, whatever its
+/// case, and they are rare in prompts. Without a branch, so that a block of
+/// bytes is tested at once.
+const fn is_marker_pair(a: u8, b: u8) -> bool {
+    let (letter, next) = (a | 0x20, b | 0x20);
+    ((a == b'_') & (next >= b'a') & (next <= b'g'))
+        | ((a == b'"') & ((next == b'b') | (next == b'm')))
+        | ((a == b'\\') & (next == b'u'))
+        | ((a == b'6') & (b == b'4'))
+        | ((letter == b'n') & (next == b'l'))
+        | ((letter == b'u') & (next == b'd'))
+        | ((letter == b'd') & ((next == b'c') | (b == b'_')))
+}
+
+/// Each marker beside where its pair is. A marker without one does not compile.
+const fn with_pairs<const N: usize>(markers: [&'static str; N]) -> [(&'static str, usize); N] {
+    let mut out = [("", 0); N];
+    let mut i = 0;
+    while i < N {
+        let marker = markers[i].as_bytes();
+        let mut at = 0;
+        while !is_marker_pair(marker[at], marker[at + 1]) {
+            at += 1;
+        }
+        out[i] = (markers[i], at);
+        i += 1;
+    }
+    out
 }
 
 fn contains_media_marker(s: &str, response: bool) -> bool {
-    static REQUEST: LazyLock<regex::bytes::Regex> = LazyLock::new(|| any_of(&MEDIA_NEEDLES));
-    static RESPONSE: LazyLock<regex::bytes::Regex> =
-        LazyLock::new(|| any_of(&[MEDIA_NEEDLES.as_slice(), &RESPONSE_MEDIA_MARKERS].concat()));
-    let markers = if response { &RESPONSE } else { &REQUEST };
-    markers.is_match(s.as_bytes())
+    const REQUEST: [(&str, usize); 12] = with_pairs(MEDIA_NEEDLES);
+    const RESPONSE: [(&str, usize); 6] = with_pairs(RESPONSE_MEDIA_MARKERS);
+    const BLOCK: usize = 32;
+
+    let bytes = s.as_bytes();
+    let response_markers = if response { RESPONSE.as_slice() } else { &[] };
+    // `at` is where a pair was found.
+    let marker_around = |at: usize| {
+        REQUEST
+            .iter()
+            .chain(response_markers)
+            .any(|(marker, pair)| {
+                let marker = marker.as_bytes();
+                marker[pair + 1].eq_ignore_ascii_case(&bytes[at + 1])
+                    && at
+                        .checked_sub(*pair)
+                        .and_then(|start| bytes.get(start..start + marker.len()))
+                        .is_some_and(|text| text.eq_ignore_ascii_case(marker))
+            })
+    };
+    let mut start = 0;
+    while let Some(block) = bytes[start..].first_chunk::<{ BLOCK + 1 }>() {
+        let mut found = [false; BLOCK];
+        for i in 0..BLOCK {
+            found[i] = is_marker_pair(block[i], block[i + 1]);
+        }
+        if found != [false; BLOCK] && (0..BLOCK).any(|i| found[i] && marker_around(start + i)) {
+            return true;
+        }
+        start += BLOCK;
+    }
+    bytes[start..]
+        .windows(2)
+        .enumerate()
+        .any(|(i, pair)| is_marker_pair(pair[0], pair[1]) && marker_around(start + i))
 }
 
 /// Where text that does not parse as a response's JSON may already be inside a
@@ -804,6 +853,60 @@ mod tests {
             out.len()
         );
         serde_json::from_str(out).expect("truncated JSON content must stay valid JSON")
+    }
+
+    /// The search finds what one case-insensitive expression of all markers
+    /// finds, wherever a marker, or a text one byte short of it, lies in the
+    /// blocks that it reads.
+    #[test]
+    fn media_marker_search_agrees_with_a_regex() {
+        let regex_of = |markers: &[&str]| {
+            let any: Vec<String> = markers.iter().map(|m| regex::escape(m)).collect();
+            regex::RegexBuilder::new(&any.join("|"))
+                .case_insensitive(true)
+                .unicode(false)
+                .build()
+                .unwrap()
+        };
+        let all = [MEDIA_NEEDLES.as_slice(), &RESPONSE_MEDIA_MARKERS].concat();
+        let (request, response) = (regex_of(&MEDIA_NEEDLES), regex_of(&all));
+        let agree = |text: &str| {
+            for (is_response, regex) in [(false, &request), (true, &response)] {
+                let found = contains_media_marker(text, is_response);
+                assert_eq!(found, regex.is_match(text), "{is_response} {text:?}");
+            }
+        };
+        for marker in &all {
+            for form in [
+                (*marker).to_owned(),
+                marker.to_ascii_uppercase(),
+                marker.to_ascii_lowercase(),
+                marker[1..].to_owned(),
+                marker[..marker.len() - 1].to_owned(),
+                format!("{}~{}", &marker[..1], &marker[1..]),
+                marker.replace('_', "-"),
+            ] {
+                assert!(contains_media_marker(marker, true), "{marker}");
+                for before in 0..70 {
+                    for after in [0, 1, 40] {
+                        // Neighbours that are pairs themselves, or not ASCII.
+                        for fill in [" ", "_", "n", "\"", "\u{fc}"] {
+                            let (before, after) = (fill.repeat(before), fill.repeat(after));
+                            agree(&format!("{before}{form}{after}"));
+                        }
+                    }
+                }
+            }
+        }
+        // Every pair of bytes a pair could be confused with.
+        for a in 0..128u8 {
+            for b in 0..128u8 {
+                agree(&format!("in{}{}ineData", char::from(a), char::from(b)));
+                agree(&format!("b{}{}", char::from(a), char::from(b)));
+                agree(&format!("{}{}", char::from(a), char::from(b)));
+            }
+        }
+        agree("");
     }
 
     #[test]

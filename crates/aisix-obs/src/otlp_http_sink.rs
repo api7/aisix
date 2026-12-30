@@ -45,6 +45,7 @@
 //!   actually asks for it; the JSON-over-HTTP form works against every
 //!   receiver in the wild and avoids pulling in tonic on the hot path.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,7 +57,8 @@ use aisix_core::models::{
 use aisix_core::snapshot::SnapshotHandle;
 use aisix_core::ResourceEntry;
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 
 use crate::metrics::Metrics;
 use crate::sink::is_mcp;
@@ -267,7 +269,7 @@ impl OtlpHttpFanOut {
     /// the usage-event wire.
     pub fn fan_out<'a, I>(
         &self,
-        event: &UsageEvent,
+        event: &Arc<UsageEvent>,
         content: Option<&CapturedContent>,
         trace: Option<&crate::trace::TraceEmission>,
         facts: Option<&Arc<crate::genai::SpanFacts>>,
@@ -280,7 +282,7 @@ impl OtlpHttpFanOut {
 
     pub fn fan_out_with_sse<'a, I>(
         &self,
-        event: &UsageEvent,
+        event: &Arc<UsageEvent>,
         content: Option<&CapturedContent>,
         trace: Option<&crate::trace::TraceEmission>,
         facts: Option<&Arc<crate::genai::SpanFacts>>,
@@ -297,11 +299,11 @@ impl OtlpHttpFanOut {
         {
             event
         } else {
-            settled = UsageEvent {
+            settled = Arc::new(UsageEvent {
                 cache_creation_ttl: ttl,
                 requested_model: requested_model.to_string(),
-                ..event.clone()
-            };
+                ..UsageEvent::clone(event)
+            });
             &settled
         };
         // The shared metadata-only record, built once on first sighting and
@@ -339,25 +341,24 @@ impl OtlpHttpFanOut {
                     {
                         continue;
                     }
-                    let fingerprint = fingerprint_otlp(cfg);
-                    let name = exp.name.clone();
-                    let endpoint = cfg.endpoint.clone();
-                    let headers = cfg.headers.clone();
-                    let service_name = self
-                        .inner
-                        .service_name
-                        .get()
-                        .cloned()
-                        .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string());
                     self.inner.exporters.get_or_create_if(
                         &entry.id,
                         &exp.name,
-                        fingerprint,
+                        fingerprint_otlp(cfg),
                         || self.admits(&entry.id),
-                        move || {
+                        || {
+                            let service_name = self.inner.service_name.get().cloned();
                             Arc::new(
-                                OtlpSink::new(name, endpoint, headers, client)
-                                    .with_service_name(service_name),
+                                OtlpSink::new(
+                                    exp.name.clone(),
+                                    cfg.endpoint.clone(),
+                                    cfg.headers.clone(),
+                                    self.inner.client.clone(),
+                                )
+                                .with_service_name(
+                                    service_name
+                                        .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string()),
+                                ),
                             ) as Arc<dyn ObservabilitySink>
                         },
                     )
@@ -466,7 +467,7 @@ impl OtlpHttpFanOut {
                 .unwrap_or_else(|| {
                     if selects_headers {
                         return Arc::new(
-                            SinkRecord::metadata_only(event.clone())
+                            SinkRecord::metadata_only(Arc::clone(event))
                                 .with_trace(trace.cloned())
                                 .with_facts(facts.cloned())
                                 .with_exporter_headers(
@@ -477,7 +478,7 @@ impl OtlpHttpFanOut {
                     }
                     Arc::clone(metadata_record.get_or_insert_with(|| {
                         Arc::new(
-                            SinkRecord::metadata_only(event.clone())
+                            SinkRecord::metadata_only(Arc::clone(event))
                                 .with_trace(trace.cloned())
                                 .with_facts(facts.cloned()),
                         )
@@ -720,7 +721,7 @@ fn fingerprint_sls(cfg: &AliyunSlsConfig) -> u64 {
 /// the handler already applied at capture time.
 fn content_record(
     kind: &ExporterKind,
-    event: &UsageEvent,
+    event: &Arc<UsageEvent>,
     content: Option<&CapturedContent>,
     trace: Option<&crate::trace::TraceEmission>,
     facts: Option<&Arc<crate::genai::SpanFacts>>,
@@ -739,7 +740,7 @@ fn content_record(
     }
     let sc = content?.for_exporter(max_bytes as usize);
     Some(Arc::new(
-        SinkRecord::metadata_only(event.clone())
+        SinkRecord::metadata_only(Arc::clone(event))
             .with_content(sc)
             .with_trace(trace.cloned())
             .with_facts(facts.cloned()),
@@ -881,13 +882,12 @@ impl ObservabilitySink for OtlpSink {
         }
         // One export request carrying every record's spans — one POST, one
         // atomic retry unit (vs. the per-event fan-out's N spawns).
-        let spans: Vec<Value> = batch
+        let spans: Vec<Span<'_>> = batch
             .records
             .iter()
             .flat_map(|record| build_otlp_spans(record, &self.name))
             .collect();
-        let body = otlp_export_request(spans, &self.service_name);
-        let bytes = serde_json::to_vec(&body)
+        let bytes = serde_json::to_vec(&otlp_export_request(spans, &self.service_name))
             .map_err(|e| SinkError::Permanent(format!("otlp encode: {e}")))?;
 
         let mut req = self
@@ -977,7 +977,7 @@ async fn partial_success(resp: reqwest::Response) -> Option<String> {
 /// (semantic-conventions v1.41.1, `docs/gen-ai/gen-ai-spans.md`). Being the
 /// only span, it also carries the inbound-request attributes a SERVER span
 /// would otherwise hold.
-fn build_otlp_span(record: &SinkRecord, exporter_name: &str) -> Value {
+fn build_otlp_span<'a>(record: &'a SinkRecord, exporter_name: &'a str) -> Span<'a> {
     let event = &record.usage;
     let (trace_id, span_id) = record_ids(event);
 
@@ -994,31 +994,36 @@ fn build_otlp_span(record: &SinkRecord, exporter_name: &str) -> Value {
 
     let mut attributes = event_attributes(record, exporter_name);
     merge_attributes(&mut attributes, inbound_request_attributes(record));
-    let error = client_error_type(event);
-    if let Some(error_type) = &error {
-        attributes.push(attr_string("error.type", error_type));
-    }
-    let mut span = json!({
-        "traceId": trace_id,
-        "spanId":  span_id,
-        "name":    operation_span_name(record),
+    let status = push_error_type(&mut attributes, client_error_type(event));
+    Span {
+        trace_id,
+        span_id,
+        name: operation_span_name(record),
         // SPAN_KIND_CLIENT: the gateway is the client of a remote model,
         // agent or MCP server.
-        "kind":    3,
-        "startTimeUnixNano": start_unix_nano.to_string(),
-        "endTimeUnixNano":   end_unix_nano.to_string(),
-    });
-    // Moved in: `json!` would serialize a second copy.
-    span["attributes"] = Value::Array(attributes);
-    if error.is_some() {
-        span["status"] = json!({ "code": STATUS_ERROR });
+        kind: 3,
+        start_time_unix_nano: start_unix_nano.to_string(),
+        end_time_unix_nano: end_unix_nano.to_string(),
+        flags: None,
+        attributes,
+        status,
+        parent_span_id: None,
+        trace_state: None,
     }
-    span
 }
 
 /// OTLP `Status.code` for a failed operation. A successful one leaves the
 /// status unset, which the recording-errors convention requires.
 const STATUS_ERROR: i64 = 2;
+
+/// Name the failure on the span and return the status that goes with it.
+fn push_error_type<'a>(
+    attributes: &mut Vec<Attribute<'a>>,
+    error: Option<Cow<'a, str>>,
+) -> Option<SpanStatus> {
+    attributes.push(attr_string("error.type", error?));
+    Some(SpanStatus { code: STATUS_ERROR })
+}
 
 /// Encode one sink record into its OTLP span set.
 ///
@@ -1041,7 +1046,7 @@ const STATUS_ERROR: i64 = 2;
 /// - A **logical** span that is not the carrier groups the attempts and
 ///   carries only the joining `aisix.*` keys — no `gen_ai.*`, which would
 ///   make it read as a second model call.
-fn build_otlp_spans(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
+fn build_otlp_spans<'a>(record: &'a SinkRecord, exporter_name: &'a str) -> Vec<Span<'a>> {
     use crate::trace::SpanRole;
 
     let Some(trace) = &record.trace else {
@@ -1081,7 +1086,7 @@ fn build_otlp_spans(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
                     };
                     let kind = if span.role == SpanRole::Unsent {
                         // The provider got no call to be counted against.
-                        attributes.retain(|a| a["key"] != "gen_ai.provider.name");
+                        attributes.retain(|a| a.key != "gen_ai.provider.name");
                         1
                     } else {
                         3
@@ -1094,33 +1099,24 @@ fn build_otlp_spans(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
                     )
                 }
             };
-            if let Some(error_type) = &error {
-                attributes.push(attr_string("error.type", error_type));
+            let status = push_error_type(&mut attributes, error);
+            Span {
+                trace_id: trace_id.clone(),
+                span_id: span.span_id.to_hex(),
+                name,
+                kind,
+                start_time_unix_nano: span.start_unix_nano.to_string(),
+                end_time_unix_nano: span.end_unix_nano.to_string(),
+                flags: Some(span_flags(span, trace)),
+                attributes,
+                status,
+                parent_span_id: span.parent_span_id.map(|parent| parent.to_hex()),
+                // The caller's tracestate belongs to the propagated context;
+                // it rides the SERVER span, the one that continues it.
+                trace_state: (span.role == SpanRole::Server)
+                    .then_some(trace.tracestate.as_deref())
+                    .flatten(),
             }
-            let mut json = json!({
-                "traceId": trace_id,
-                "spanId": span.span_id.to_hex(),
-                "name": name,
-                "kind": kind,
-                "startTimeUnixNano": span.start_unix_nano.to_string(),
-                "endTimeUnixNano": span.end_unix_nano.to_string(),
-                "flags": span_flags(span, trace),
-            });
-            json["attributes"] = Value::Array(attributes);
-            if error.is_some() {
-                json["status"] = json!({ "code": STATUS_ERROR });
-            }
-            if let Some(parent) = span.parent_span_id {
-                json["parentSpanId"] = Value::String(parent.to_hex());
-            }
-            // The caller's tracestate belongs to the propagated context;
-            // it rides the SERVER span, the one that continues it.
-            if span.role == SpanRole::Server {
-                if let Some(state) = &trace.tracestate {
-                    json["traceState"] = Value::String(state.clone());
-                }
-            }
-            json
         })
         .collect()
 }
@@ -1154,7 +1150,7 @@ fn span_flags(span: &crate::trace::SpanEmit, trace: &crate::trace::TraceEmission
 /// any status: a tool call or a stream can fail behind a `200`. The exception
 /// is 499: a caller that hung up cancelled the call on purpose, which the
 /// conventions say not to record as an error.
-fn client_error_type(event: &UsageEvent) -> Option<String> {
+fn client_error_type(event: &UsageEvent) -> Option<Cow<'_, str>> {
     let status = event.status_code;
     if status == CLIENT_CLOSED_REQUEST || (status < 400 && event.error_class.is_empty()) {
         return None;
@@ -1164,17 +1160,17 @@ fn client_error_type(event: &UsageEvent) -> Option<String> {
 
 /// `error.type` of the SERVER span: only a 5xx is the server's own failure;
 /// a 4xx leaves a SERVER span's status unset (HTTP span status rules).
-fn server_error_type(event: &UsageEvent) -> Option<String> {
+fn server_error_type(event: &UsageEvent) -> Option<Cow<'_, str>> {
     (event.status_code >= 500).then(|| error_type_value(event))
 }
 
 /// The gateway's own bounded error class when it named one, else the
 /// status code as a string — both values the conventions allow.
-fn error_type_value(event: &UsageEvent) -> String {
+fn error_type_value(event: &UsageEvent) -> Cow<'_, str> {
     if event.error_class.is_empty() {
-        event.status_code.to_string()
+        event.status_code.to_string().into()
     } else {
-        event.error_class.clone()
+        event.error_class.as_str().into()
     }
 }
 
@@ -1257,17 +1253,16 @@ fn upstream(record: &SinkRecord) -> Option<&crate::genai::UpstreamFacts> {
 }
 
 /// Append `extra`, skipping any key `attributes` already carries.
-fn merge_attributes(attributes: &mut Vec<Value>, extra: Vec<Value>) {
+fn merge_attributes<'a>(attributes: &mut Vec<Attribute<'a>>, extra: Vec<Attribute<'a>>) {
     for attr in extra {
-        let key = attr["key"].as_str().unwrap_or_default();
-        if !attributes.iter().any(|a| a["key"] == key) {
+        if !attributes.iter().any(|a| a.key == attr.key) {
             attributes.push(attr);
         }
     }
 }
 
 /// The keys every span of a request shares, so a backend can group them.
-fn joining_attributes(event: &UsageEvent, exporter_name: &str) -> Vec<Value> {
+fn joining_attributes<'a>(event: &'a UsageEvent, exporter_name: &'a str) -> Vec<Attribute<'a>> {
     let mut attributes = vec![
         attr_string("aisix.exporter_name", exporter_name),
         attr_string("aisix.request_id", &event.request_id),
@@ -1284,7 +1279,7 @@ fn joining_attributes(event: &UsageEvent, exporter_name: &str) -> Vec<Value> {
 /// What the caller's HTTP request looked like, under the HTTP and client
 /// conventions' names: the resolved caller address, its `User-Agent`, and
 /// the operator-selected request headers.
-fn inbound_request_attributes(record: &SinkRecord) -> Vec<Value> {
+fn inbound_request_attributes(record: &SinkRecord) -> Vec<Attribute<'_>> {
     let event = &record.usage;
     let mut attributes = Vec::new();
     if !event.client_source_ip.is_empty() {
@@ -1297,7 +1292,7 @@ fn inbound_request_attributes(record: &SinkRecord) -> Vec<Value> {
     // here, because repeated occurrences were already joined into one value.
     for (name, value) in &record.request_headers {
         attributes.push(attr_string_array(
-            &format!("http.request.header.{name}"),
+            format!("http.request.header.{name}"),
             std::slice::from_ref(value),
         ));
     }
@@ -1307,7 +1302,7 @@ fn inbound_request_attributes(record: &SinkRecord) -> Vec<Value> {
 /// The SERVER span's attributes: the HTTP server convention's request
 /// shape, the response status, the inbound-request attributes, and the
 /// joining keys.
-fn server_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
+fn server_attributes<'a>(record: &'a SinkRecord, exporter_name: &'a str) -> Vec<Attribute<'a>> {
     let event = &record.usage;
     let mut attributes = Vec::new();
     if let Some(http) = record.facts.as_ref().and_then(|f| f.http.as_ref()) {
@@ -1337,7 +1332,7 @@ fn server_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
 
 /// The GenAI operation span's attributes: the event's full attribute set,
 /// plus captured content when the record carries it.
-fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
+fn event_attributes<'a>(record: &'a SinkRecord, exporter_name: &'a str) -> Vec<Attribute<'a>> {
     let event = &record.usage;
     let facts = record.facts.as_deref();
     let upstream = facts.and_then(|f| f.upstream.as_ref());
@@ -1349,13 +1344,13 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
     if let Some(summary) = &record.sse_summary {
         attributes.push(attr_string(
             "sse_summary",
-            &serde_json::to_string(summary).unwrap_or_default(),
+            serde_json::to_string(summary).unwrap_or_default(),
         ));
     }
     if let Some(capture) = &record.sse_capture {
         attributes.push(attr_string(
             "sse_capture",
-            &serde_json::to_string(capture.as_ref()).unwrap_or_default(),
+            serde_json::to_string(capture.as_ref()).unwrap_or_default(),
         ));
     }
     if let Some(operation) = operation {
@@ -1442,12 +1437,12 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
     // key — the same `aisix.tags.<key>` path the Datadog log's nested
     // `aisix.tags` object facets on.
     for (key, value) in &event.tags {
-        attributes.push(attr_string(&format!("aisix.tags.{key}"), value));
+        attributes.push(attr_string(format!("aisix.tags.{key}"), value));
     }
     for (resource, tags) in event.resource_tags.maps() {
         for (key, value) in tags {
             attributes.push(attr_string(
-                &format!("aisix.resource_tags.{resource}.{key}"),
+                format!("aisix.resource_tags.{resource}.{key}"),
                 value,
             ));
         }
@@ -1500,7 +1495,7 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
     // selected it.
     for (name, value) in &record.upstream_response_headers {
         attributes.push(attr_string_array(
-            &format!("http.response.header.{name}"),
+            format!("http.response.header.{name}"),
             std::slice::from_ref(value),
         ));
     }
@@ -1625,9 +1620,9 @@ fn event_attributes(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
 
 /// The request parameters the inference conventions list, as the caller
 /// sent them.
-fn push_request_params(
-    attributes: &mut Vec<Value>,
-    params: &crate::genai::GenAiRequestParams,
+fn push_request_params<'a>(
+    attributes: &mut Vec<Attribute<'a>>,
+    params: &'a crate::genai::GenAiRequestParams,
     upstream: Option<&crate::genai::UpstreamFacts>,
 ) {
     if let Some(v) = params.max_tokens {
@@ -1684,7 +1679,7 @@ fn push_request_params(
 /// every cached token and output includes reasoning, whatever shape the
 /// upstream reported them in. The cache and reasoning breakdowns appear only
 /// when the upstream reported them. An embeddings span has no output.
-fn push_usage(attributes: &mut Vec<Value>, event: &UsageEvent, operation: Option<&str>) {
+fn push_usage(attributes: &mut Vec<Attribute<'_>>, event: &UsageEvent, operation: Option<&str>) {
     // Beside the counts it qualifies, on every span that carries them.
     if event.usage_estimated {
         attributes.push(attr_bool("aisix.usage_estimated", true));
@@ -1784,29 +1779,39 @@ fn push_usage(attributes: &mut Vec<Value>, event: &UsageEvent, operation: Option
 /// that does not convert — stays under `aisix.content.prompt` /
 /// `aisix.content.response`, with `aisix.content_truncated` when cut, so a
 /// `gen_ai.*` content attribute is never malformed or partial.
-fn push_content(attributes: &mut Vec<Value>, event: &UsageEvent, content: &SinkContent) {
+fn push_content<'a>(
+    attributes: &mut Vec<Attribute<'a>>,
+    event: &'a UsageEvent,
+    content: &'a SinkContent,
+) {
     let enc = content.encode(event);
     for (key, value) in [
-        ("gen_ai.tool.call.arguments", enc.tool_call_arguments),
-        ("gen_ai.tool.call.result", enc.tool_call_result),
+        (
+            "gen_ai.tool.call.arguments",
+            enc.tool_call_arguments.map(Cow::from),
+        ),
+        (
+            "gen_ai.tool.call.result",
+            enc.tool_call_result.map(Cow::from),
+        ),
         (
             "gen_ai.input.messages",
-            enc.structured.input_messages.as_deref(),
+            enc.structured.input_messages.map(Cow::from),
         ),
         (
             "gen_ai.system_instructions",
-            enc.structured.system_instructions.as_deref(),
+            enc.structured.system_instructions.map(Cow::from),
         ),
         (
             "gen_ai.tool.definitions",
-            enc.structured.tool_definitions.as_deref(),
+            enc.structured.tool_definitions.map(Cow::from),
         ),
         (
             "gen_ai.output.messages",
-            enc.structured.output_messages.as_deref(),
+            enc.structured.output_messages.map(Cow::from),
         ),
-        ("aisix.content.prompt", enc.raw_prompt),
-        ("aisix.content.response", enc.raw_response),
+        ("aisix.content.prompt", enc.raw_prompt.map(Cow::from)),
+        ("aisix.content.response", enc.raw_response.map(Cow::from)),
     ] {
         if let Some(value) = value {
             attributes.push(attr_string(key, value));
@@ -1817,46 +1822,129 @@ fn push_content(attributes: &mut Vec<Value>, event: &UsageEvent, content: &SinkC
     }
 }
 
+/// The parts of an `ExportTraceServiceRequest` this sink writes, in OTLP's JSON
+/// mapping. The fields are written in the order in which they are declared.
+/// Text is borrowed from the record it reports.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportRequest<'a> {
+    resource_spans: [ResourceSpans<'a>; 1],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceSpans<'a> {
+    resource: SpanResource<'a>,
+    scope_spans: [ScopeSpans<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct SpanResource<'a> {
+    attributes: [Attribute<'a>; 2],
+}
+
+#[derive(Serialize)]
+struct ScopeSpans<'a> {
+    scope: Scope<'a>,
+    spans: Vec<Span<'a>>,
+}
+
+#[derive(Serialize)]
+struct Scope<'a> {
+    name: &'static str,
+    version: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Span<'a> {
+    trace_id: String,
+    span_id: String,
+    name: String,
+    kind: u8,
+    start_time_unix_nano: String,
+    end_time_unix_nano: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flags: Option<u32>,
+    attributes: Vec<Attribute<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<SpanStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_span_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_state: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SpanStatus {
+    code: i64,
+}
+
+#[derive(Serialize)]
+struct Attribute<'a> {
+    key: Cow<'a, str>,
+    value: AttributeValue<'a>,
+}
+
+#[derive(Serialize)]
+enum AttributeValue<'a> {
+    #[serde(rename = "stringValue")]
+    String(Cow<'a, str>),
+    // A string in OTLP/JSON, to avoid the precision loss of a JS Number.
+    #[serde(rename = "intValue", serialize_with = "as_text")]
+    Int(i64),
+    #[serde(rename = "doubleValue")]
+    Double(f64),
+    #[serde(rename = "boolValue")]
+    Bool(bool),
+    #[serde(rename = "arrayValue")]
+    Strings {
+        #[serde(serialize_with = "string_values")]
+        values: &'a [String],
+    },
+}
+
+fn as_text<S: Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(value)
+}
+
+fn string_values<S: Serializer>(values: &&[String], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(
+        values
+            .iter()
+            .map(|value| AttributeValue::String(value.into())),
+    )
+}
+
 /// Wrap one or more spans into an OTLP/HTTP-JSON `ExportTraceServiceRequest`.
 /// `service.name` is the gateway's configured `observability.service_name`;
 /// the service and instrumentation-scope versions are the build's.
-fn otlp_export_request(spans: Vec<Value>, service_name: &str) -> Value {
+fn otlp_export_request<'a>(spans: Vec<Span<'a>>, service_name: &'a str) -> ExportRequest<'a> {
     let version = &*aisix_core::BUILD_VERSION;
-    let mut request = json!({
-        "resourceSpans": [{
-            "resource": {
-                "attributes": [
+    ExportRequest {
+        resource_spans: [ResourceSpans {
+            resource: SpanResource {
+                attributes: [
                     attr_string("service.name", service_name),
                     attr_string("service.version", version),
                 ],
             },
-            "scopeSpans": [{
-                "scope": { "name": "aisix-obs.otlp_http_sink", "version": version },
+            scope_spans: [ScopeSpans {
+                scope: Scope {
+                    name: "aisix-obs.otlp_http_sink",
+                    version,
+                },
+                spans,
             }],
         }],
-    });
-    request["resourceSpans"][0]["scopeSpans"][0]["spans"] = Value::Array(spans);
-    request
+    }
 }
 
-/// One event -> one-span export request over a metadata-only record (the
-/// default shape). Test-only helper for the payload assertions; production
-/// paths build spans via [`build_otlp_span`] and batch them through
-/// [`otlp_export_request`] inside [`OtlpSink`].
-#[cfg(test)]
-fn build_otlp_traces_payload(event: &UsageEvent, exporter_name: &str) -> Value {
-    let record = SinkRecord::metadata_only(event.clone());
-    otlp_export_request(
-        vec![build_otlp_span(&record, exporter_name)],
-        DEFAULT_SERVICE_NAME,
-    )
-}
-
-fn attr_string(key: &str, value: &str) -> Value {
-    json!({
-        "key": key,
-        "value": { "stringValue": value },
-    })
+fn attr_string<'a>(key: impl Into<Cow<'a, str>>, value: impl Into<Cow<'a, str>>) -> Attribute<'a> {
+    Attribute {
+        key: key.into(),
+        value: AttributeValue::String(value.into()),
+    }
 }
 
 /// Longest caller-supplied attribute value carried on a span.
@@ -1878,37 +1966,36 @@ fn capped_utf8(value: &str, max_bytes: usize) -> &str {
 
 /// [`attr_string`] for a value a caller controls, cut to
 /// [`MAX_PROTOCOL_ATTR_BYTES`] on a UTF-8 boundary.
-fn attr_string_capped(key: &str, value: &str) -> Value {
+fn attr_string_capped<'a>(key: &'static str, value: &'a str) -> Attribute<'a> {
     attr_string(key, capped_utf8(value, MAX_PROTOCOL_ATTR_BYTES))
 }
 
-fn attr_int(key: &str, value: i64) -> Value {
-    json!({
-        "key": key,
-        // OTLP/JSON encodes int as a string to avoid JS Number precision loss.
-        "value": { "intValue": value.to_string() },
-    })
+fn attr_int(key: &'static str, value: i64) -> Attribute<'static> {
+    Attribute {
+        key: key.into(),
+        value: AttributeValue::Int(value),
+    }
 }
 
-fn attr_double(key: &str, value: f64) -> Value {
-    json!({
-        "key": key,
-        "value": { "doubleValue": value },
-    })
+fn attr_double(key: &'static str, value: f64) -> Attribute<'static> {
+    Attribute {
+        key: key.into(),
+        value: AttributeValue::Double(value),
+    }
 }
 
-fn attr_bool(key: &str, value: bool) -> Value {
-    json!({
-        "key": key,
-        "value": { "boolValue": value },
-    })
+fn attr_bool(key: &'static str, value: bool) -> Attribute<'static> {
+    Attribute {
+        key: key.into(),
+        value: AttributeValue::Bool(value),
+    }
 }
 
-fn attr_string_array(key: &str, values: &[String]) -> Value {
-    let mut attr = json!({ "key": key, "value": { "arrayValue": {} } });
-    attr["value"]["arrayValue"]["values"] =
-        values.iter().map(|v| json!({"stringValue": v})).collect();
-    attr
+fn attr_string_array<'a>(key: impl Into<Cow<'a, str>>, values: &'a [String]) -> Attribute<'a> {
+    Attribute {
+        key: key.into(),
+        value: AttributeValue::Strings { values },
+    }
 }
 
 /// 16 random bytes as 32 lowercase-hex chars per OTLP/JSON spec.
@@ -2036,6 +2123,77 @@ fn _ensure_arc_clone(_: Arc<()>) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// `encoded` as the tests read it. What goes out is written without
+    /// building this tree.
+    fn tree(encoded: impl Serialize) -> Value {
+        serde_json::to_value(encoded).unwrap()
+    }
+
+    #[test]
+    fn an_export_request_is_this_text() {
+        let texts = ["x".to_string(), "y\"".to_string()];
+        let span = Span {
+            trace_id: "t".into(),
+            span_id: "s".into(),
+            name: "n".into(),
+            kind: 3,
+            start_time_unix_nano: "1".into(),
+            end_time_unix_nano: "2".into(),
+            flags: Some(257),
+            attributes: vec![
+                attr_string("text", "v"),
+                attr_int("int", -7),
+                attr_double("double", 1.0),
+                attr_bool("bool", true),
+                attr_string_array("texts", &texts),
+            ],
+            status: Some(SpanStatus { code: STATUS_ERROR }),
+            parent_span_id: Some("p".into()),
+            trace_state: Some("k=v"),
+        };
+        let version = &*aisix_core::BUILD_VERSION;
+        assert_eq!(
+            serde_json::to_string(&otlp_export_request(vec![span], "svc")).unwrap(),
+            [
+                r#"{"resourceSpans":[{"resource":{"attributes":["#,
+                r#"{"key":"service.name","value":{"stringValue":"svc"}},"#,
+                r#"{"key":"service.version","value":{"stringValue":"VERSION"}}]},"#,
+                r#""scopeSpans":[{"scope":{"name":"aisix-obs.otlp_http_sink","version":"VERSION"},"#,
+                r#""spans":[{"traceId":"t","spanId":"s","name":"n","kind":3,"#,
+                r#""startTimeUnixNano":"1","endTimeUnixNano":"2","flags":257,"attributes":["#,
+                r#"{"key":"text","value":{"stringValue":"v"}},"#,
+                r#"{"key":"int","value":{"intValue":"-7"}},"#,
+                r#"{"key":"double","value":{"doubleValue":1.0}},"#,
+                r#"{"key":"bool","value":{"boolValue":true}},"#,
+                r#"{"key":"texts","value":{"arrayValue":{"values":["#,
+                r#"{"stringValue":"x"},{"stringValue":"y\""}]}}}],"#,
+                r#""status":{"code":2},"parentSpanId":"p","traceState":"k=v"}]}]}]}"#,
+            ]
+            .concat()
+            .replace("VERSION", version)
+        );
+    }
+
+    fn build_otlp_span(record: &SinkRecord, exporter_name: &str) -> Value {
+        tree(super::build_otlp_span(record, exporter_name))
+    }
+
+    fn build_otlp_spans(record: &SinkRecord, exporter_name: &str) -> Vec<Value> {
+        let spans = super::build_otlp_spans(record, exporter_name);
+        spans.into_iter().map(tree).collect()
+    }
+
+    /// One event -> one-span export request over a metadata-only record (the
+    /// default shape).
+    fn build_otlp_traces_payload(event: &UsageEvent, exporter_name: &str) -> Value {
+        let record = SinkRecord::metadata_only(event.clone());
+        tree(otlp_export_request(
+            vec![super::build_otlp_span(&record, exporter_name)],
+            DEFAULT_SERVICE_NAME,
+        ))
+    }
 
     fn sample_event() -> UsageEvent {
         UsageEvent {
@@ -2147,7 +2305,7 @@ mod tests {
             protected_upstream: false,
         };
         fan_out.fan_out_with_sse(
-            &UsageEvent::default(),
+            &Arc::default(),
             None,
             None,
             None,
@@ -2183,8 +2341,12 @@ mod tests {
         let spans = build_otlp_spans(&record, "exp-1");
         assert_eq!(spans.len(), 3);
 
-        for span in &spans {
+        let recorded = &record.trace.as_ref().unwrap().spans;
+        for (span, recorded) in spans.iter().zip(recorded) {
             assert_eq!(span["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736");
+            let (start, end) = (recorded.start_unix_nano, recorded.end_unix_nano);
+            assert_eq!(span["startTimeUnixNano"], start.to_string());
+            assert_eq!(span["endTimeUnixNano"], end.to_string());
         }
         let server = &spans[0];
         let logical = &spans[1];
@@ -2508,6 +2670,7 @@ mod tests {
     fn chat_content_is_structured_unless_the_capture_was_cut() {
         let mut event = sample_event();
         event.operation = "chat".into();
+        let event = Arc::new(event);
         let prompt =
             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).to_string();
         let record = |cap: u32| {
@@ -2566,6 +2729,7 @@ mod tests {
     fn structured_output_parts_become_the_output_message() {
         let mut event = sample_event();
         event.operation = "chat".into();
+        let event = Arc::new(event);
         let prompt =
             json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).to_string();
         let body = json!({"choices": [{"index": 0, "message": {
@@ -2696,7 +2860,7 @@ mod tests {
 
     #[test]
     fn export_resource_names_the_service_and_build() {
-        let body = otlp_export_request(vec![], "edge-gw");
+        let body = tree(otlp_export_request(vec![], "edge-gw"));
         let resource = &body["resourceSpans"][0]["resource"]["attributes"];
         assert_eq!(resource[0]["key"], "service.name");
         assert_eq!(resource[0]["value"]["stringValue"], "edge-gw");
@@ -2726,7 +2890,19 @@ mod tests {
         let spans = build_otlp_spans(&record, "exp-1");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0]["kind"], 3);
-        assert!(spans[0].get("parentSpanId").is_none());
+        let keys: Vec<_> = spans[0].as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "traceId",
+                "spanId",
+                "name",
+                "kind",
+                "startTimeUnixNano",
+                "endTimeUnixNano",
+                "attributes",
+            ]
+        );
     }
 
     fn otlp_kind(content_mode: SlsContentMode, max_bytes: u32) -> ExporterKind {
@@ -2753,7 +2929,7 @@ mod tests {
 
     #[test]
     fn content_record_targets_only_full_capture_sls() {
-        let event = sample_event();
+        let event = Arc::new(sample_event());
         let captured = CapturedContent::new("the prompt", "the response", 1024);
 
         // otlp on its default (metadata_only) never carries content, even
@@ -2870,7 +3046,7 @@ mod tests {
 
     #[test]
     fn span_carries_content_attrs_only_for_content_bearing_records() {
-        let event = sample_event();
+        let event = Arc::new(sample_event());
 
         // Metadata-only record (the default): no content keys on the span.
         let meta = SinkRecord::metadata_only(event.clone());
@@ -3632,10 +3808,10 @@ mod tests {
             &["x-sub-user".to_string(), "x-department".to_string()],
             &["x-upstream-region".to_string()],
         );
-        let body = otlp_export_request(
-            vec![build_otlp_span(&record, "test-exp")],
+        let body = tree(otlp_export_request(
+            vec![super::build_otlp_span(&record, "test-exp")],
             DEFAULT_SERVICE_NAME,
-        );
+        ));
         let attrs = body["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
             .as_array()
             .unwrap();
@@ -3799,10 +3975,11 @@ mod tests {
             let mut event = sample_event();
             event.operation = "chat".into();
             let mut attributes = Vec::new();
-            push_content(&mut attributes, &event, &content.for_exporter(exporter_cap));
+            let content = content.for_exporter(exporter_cap);
+            push_content(&mut attributes, &event, &content);
             attributes
                 .iter()
-                .any(|a| a["key"] == "aisix.content_truncated")
+                .any(|a| a.key == "aisix.content_truncated")
         };
         assert!(!truncated(&call, "ok", 4096, 4096));
         assert!(truncated(&call, "ok", 100, 4096), "cut while captured");
@@ -4061,7 +4238,13 @@ mod tests {
         // can't easily count spawned tasks, but if the call returned
         // and the test process didn't hang, we're good.
         let f = OtlpHttpFanOut::new();
-        f.fan_out(&sample_event(), None, None, None, std::iter::empty());
+        f.fan_out(
+            &Arc::new(sample_event()),
+            None,
+            None,
+            None,
+            std::iter::empty(),
+        );
     }
 
     #[test]
@@ -4076,7 +4259,7 @@ mod tests {
         exp.enabled = false;
         let f = OtlpHttpFanOut::new();
         f.fan_out(
-            &sample_event(),
+            &Arc::new(sample_event()),
             None,
             None,
             None,
@@ -4115,7 +4298,13 @@ mod tests {
         let control = mk("control", &ctrl_srv.uri(), None);
 
         let f = OtlpHttpFanOut::new();
-        f.fan_out(&sample_event(), None, None, None, [&zero, &control]);
+        f.fan_out(
+            &Arc::new(sample_event()),
+            None,
+            None,
+            None,
+            [&zero, &control],
+        );
 
         // The control's span lands after the 1s flush…
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -4161,7 +4350,7 @@ mod tests {
 
         let f = OtlpHttpFanOut::new();
         f.fan_out(
-            &sample_event(),
+            &Arc::new(sample_event()),
             None,
             None,
             None,
@@ -4209,13 +4398,19 @@ mod tests {
         let f = OtlpHttpFanOut::new();
         let rows = [entry(0, "same"), entry(1, "same")];
         for _ in 0..5 {
-            f.fan_out(&sample_event(), None, None, None, &rows);
+            f.fan_out(&Arc::new(sample_event()), None, None, None, &rows);
         }
         assert_eq!(f.inner.exporters.len(), 2);
         let queued: u64 = f.exporter_queue_depths().iter().map(|(_, n)| n).sum();
         assert_eq!(queued, 10, "no pipeline was rebuilt between the events");
 
-        f.fan_out(&sample_event(), None, None, None, [&entry(1, "renamed")]);
+        f.fan_out(
+            &Arc::new(sample_event()),
+            None,
+            None,
+            None,
+            [&entry(1, "renamed")],
+        );
         let mut names: Vec<_> = f.exporter_stats().into_keys().collect();
         names.sort();
         assert_eq!(names, ["renamed", "same"]);
@@ -4267,7 +4462,7 @@ mod tests {
         let f = OtlpHttpFanOut::new();
         let live = handle.load().observability_exporters.entries();
         f.fan_out(
-            &sample_event(),
+            &Arc::new(sample_event()),
             None,
             None,
             None,
@@ -4295,7 +4490,7 @@ mod tests {
         // A request that loaded the snapshot before the publish emits after
         // the reap: the removed exporters' pipelines stay stopped.
         f.fan_out(
-            &sample_event(),
+            &Arc::new(sample_event()),
             None,
             None,
             None,

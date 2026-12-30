@@ -431,7 +431,7 @@ async fn dispatch(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );

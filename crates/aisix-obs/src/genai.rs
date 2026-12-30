@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use aisix_gateway::url_cache::{cached_url, EndpointUrl};
 use serde_json::{json, Map, Value};
 
 /// Export-only facts about one usage event's request. Every field is
@@ -190,7 +191,7 @@ impl UpstreamFacts {
     /// The port is the explicit one, else the scheme's default; a URL that
     /// does not parse leaves both unset rather than guessing.
     pub fn with_base_url(mut self, base: &str) -> Self {
-        if let Ok(url) = reqwest::Url::parse(base.trim()) {
+        if let EndpointUrl::Parsed(url) = cached_url(base.trim()) {
             if let Some(host) = url.host_str() {
                 self.server_address = host.trim_matches(['[', ']']).to_string();
                 self.server_port = url.port_or_known_default();

@@ -77,5 +77,5 @@ pub use models::{
 pub use resource::{Resource, ResourceEntry};
 pub use sched::{demote_current_thread, run_demoted};
 pub use similarity::{best_similarity, best_similarity_by, cosine_similarity};
-pub use snapshot::{PrepareSnapshot, ResourceTable, SnapshotHandle};
+pub use snapshot::{PrepareSnapshot, ResourceTable, Rows, SnapshotHandle};
 pub use version::{BUILD_VERSION, HEARTBEAT_VERSION};

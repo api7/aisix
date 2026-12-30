@@ -1623,7 +1623,7 @@ async fn anthropic_passthrough_dispatch(
         let content_cap = content_capture_cap(
             snapshot
                 .observability_exporters
-                .entries()
+                .rows()
                 .iter()
                 .map(|e| &e.value),
         );
@@ -1986,7 +1986,7 @@ async fn anthropic_passthrough_dispatch(
                 .snapshot
                 .load()
                 .observability_exporters
-                .entries()
+                .rows()
                 .iter()
                 .map(|e| &e.value),
         )
@@ -2632,7 +2632,7 @@ async fn cross_provider_dispatch(
         let content_cap = content_capture_cap(
             snapshot
                 .observability_exporters
-                .entries()
+                .rows()
                 .iter()
                 .map(|e| &e.value),
         );
@@ -3013,7 +3013,7 @@ async fn cross_provider_dispatch(
     let captured_content = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     )

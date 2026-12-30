@@ -14,7 +14,10 @@ use axum::{
 };
 use serde_json::{json, Value};
 
-use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyState};
+use crate::{
+    auth::AuthenticatedKey, client_ip::ClientContext, usage_attr::CapturedRequest, ProxyError,
+    ProxyState,
+};
 
 /// Labels name the method, not the API version the caller's path spells:
 /// `/v1/models/{model}:{method}` is the same endpoint as `/v1beta/models/…`.
@@ -286,15 +289,11 @@ impl Wire {
         now: i64,
         resp: ChatResponse,
         req: &ChatFormat,
-        content_cap: Option<u32>,
+        capture: Option<&CapturedRequest>,
     ) -> (Response, Option<CapturedContent>) {
-        let capture = content_cap.map(|cap| {
-            let content = CapturedContent::new(
-                &crate::chat::captured_request_json(req),
-                &crate::chat::answer_with_refusal(&resp.message),
-                cap as usize,
-            );
-            (content, cap)
+        let capture = capture.map(|request| {
+            let text = crate::chat::answer_with_refusal(&resp.message);
+            (request.clone().answered(&text), request.cap)
         });
         let body = match self {
             Self::OpenAi => {
@@ -327,7 +326,7 @@ impl Wire {
         let content = capture.map(|(c, cap)| {
             c.with_output(Some(OutputCollector::from_body(
                 OutputWire::Gemini,
-                cap as usize,
+                cap,
                 &body,
             )))
         });
@@ -341,21 +340,18 @@ impl Wire {
 pub(crate) fn native_unary(
     raw: Vec<u8>,
     resp: ChatResponse,
-    req: &ChatFormat,
-    content_cap: Option<u32>,
+    capture: Option<&CapturedRequest>,
 ) -> (Response, Option<CapturedContent>) {
     let body = native::render_body(raw, &resp);
-    let content = content_cap.map(|cap| {
-        CapturedContent::new(
-            &crate::chat::captured_request_json(req),
-            &resp.message.content_str(),
-            cap as usize,
-        )
-        .with_output(
-            serde_json::from_slice(&body)
-                .ok()
-                .map(|v| OutputCollector::from_body(OutputWire::Gemini, cap as usize, &v)),
-        )
+    let content = capture.map(|request| {
+        request
+            .clone()
+            .answered(&resp.message.content_str())
+            .with_output(
+                serde_json::from_slice(&body)
+                    .ok()
+                    .map(|v| OutputCollector::from_body(OutputWire::Gemini, request.cap, &v)),
+            )
     });
     let response = (
         [(

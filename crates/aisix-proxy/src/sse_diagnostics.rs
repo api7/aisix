@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use aisix_core::error_redaction::ErrorRedactor;
 use aisix_core::forwarded_headers::{CREDENTIAL_SLOT_HEADERS, GATEWAY_CREDENTIAL_HEADER};
-use aisix_core::{AisixSnapshot, ObservabilityExporter, ProviderKey, ResourceEntry};
+use aisix_core::{AisixSnapshot, ObservabilityExporter, ProviderKey, Rows};
 use aisix_gateway::response_tap::{
     has_content_encoding, is_sse, SseCredential, SseHttpTap, SseModelScope,
 };
@@ -102,7 +102,7 @@ struct Output {
 pub(crate) struct SseRequest {
     snapshot: aisix_core::snapshot::SnapshotHandle<AisixSnapshot>,
     fan_out: aisix_obs::OtlpHttpFanOut,
-    exporters: Vec<Arc<ResourceEntry<ObservabilityExporter>>>,
+    exporters: Rows<ObservabilityExporter>,
     raw_enabled: bool,
     started: Instant,
     operation: &'static str,
@@ -123,15 +123,13 @@ impl SseRequest {
         started: Instant,
     ) -> Option<Arc<Self>> {
         let surface = surface?;
-        let exporters = snapshot
-            .observability_exporters
-            .matching_entries(|e| e.value.enabled);
-        if exporters.is_empty() {
+        let exporters = snapshot.observability_exporters.rows();
+        if !exporters.iter().any(|e| e.value.enabled) {
             return None;
         }
         let raw_enabled = exporters
             .iter()
-            .any(|e| e.sse_tail.is_some() || e.sse_debug.is_some())
+            .any(|e| e.value.enabled && (e.sse_tail.is_some() || e.sse_debug.is_some()))
             && secrets_fit(headers, uri);
         let mut redactor = ErrorRedactor::default();
         if raw_enabled {
@@ -216,7 +214,7 @@ impl SseRequest {
             let now = chrono::Utc::now();
             let live = self.snapshot.load();
             let condition = scope.condition_input();
-            for exporter in &self.exporters {
+            for exporter in self.exporters.iter().filter(|e| e.value.enabled) {
                 if !live
                     .observability_exporters
                     .get_by_id(&exporter.id)

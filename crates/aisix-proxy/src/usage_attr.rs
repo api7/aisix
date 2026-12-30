@@ -430,11 +430,11 @@ impl Default for PkLabels<'_> {
 pub(crate) fn live_exporters(
     state: &ProxyState,
     snap: &AisixSnapshot,
-) -> Vec<Arc<ResourceEntry<aisix_core::ObservabilityExporter>>> {
+) -> aisix_core::Rows<aisix_core::ObservabilityExporter> {
     if snap.observability_exporters.is_empty() {
-        return Vec::new();
+        return aisix_core::Rows::default();
     }
-    state.snapshot.load().observability_exporters.entries()
+    state.snapshot.load().observability_exporters.rows()
 }
 
 /// Total token cost of a request as committed against TPM/TPD rate limits
@@ -666,12 +666,7 @@ pub(crate) fn apply_jwt_identity(
 /// The content cap the snapshot's enabled exporters ask for, `None` when none
 /// of them runs at `content_mode: full`.
 pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
-    aisix_obs::content_capture_cap(
-        snap.observability_exporters
-            .entries()
-            .iter()
-            .map(|e| &e.value),
-    )
+    aisix_obs::content_capture_cap(snap.observability_exporters.rows().iter().map(|e| &e.value))
 }
 
 /// The request side of a content capture, held while the upstream answers.
@@ -1689,6 +1684,8 @@ pub(crate) fn emit_usage(
         }
         return;
     }
+    // Shared by the records of every exporter.
+    let event = Arc::new(event);
     // A streamed response's parts were read off the frames the caller got;
     // they belong to the event that ends the request.
     let streamed;
@@ -1749,7 +1746,7 @@ pub(crate) fn emit_usage(
             let children = emit_internal_calls(state, snap, surface, &event, trace, true);
             let fan_out = state.otlp_fan_out.clone();
             let live = state.snapshot.clone();
-            let exported = event.clone();
+            let exported = Arc::clone(&event);
             let exported_content = content.cloned();
             sse_request.deliver_at_end(Box::new(move |request, downstream| {
                 let diagnostics = request.export(
@@ -1758,7 +1755,7 @@ pub(crate) fn emit_usage(
                     exported.guardrail_blocked,
                     protected,
                 );
-                let exporters = live.load().observability_exporters.entries();
+                let exporters = live.load().observability_exporters.rows();
                 fan_out.fan_out_with_sse(
                     &exported,
                     exported_content.as_ref(),
@@ -1843,7 +1840,7 @@ pub(crate) fn stamp_client_disconnect(status: u16, class: &mut String, message: 
 }
 
 struct InternalCallExport {
-    event: UsageEvent,
+    event: Arc<UsageEvent>,
     emission: Option<aisix_obs::trace::TraceEmission>,
     facts: Option<Arc<aisix_obs::SpanFacts>>,
 }
@@ -1935,7 +1932,7 @@ fn emit_internal_calls(
                 })
             });
         let export = InternalCallExport {
-            event,
+            event: Arc::new(event),
             emission,
             facts,
         };
@@ -2046,7 +2043,7 @@ mod tests {
             let captured = capture_rejected_request_body(body, export_cap, body_limit)
                 .await
                 .unwrap();
-            assert_eq!(captured.prompt, "abcd");
+            assert_eq!(&*captured.prompt, "abcd");
             assert!(captured.prompt_truncated);
             assert!(captured.truncated);
         }
@@ -2057,7 +2054,7 @@ mod tests {
         let complete = capture_rejected_request_body(Body::from("abcd"), 4, 8)
             .await
             .unwrap();
-        assert_eq!(complete.prompt, "abcd");
+        assert_eq!(&*complete.prompt, "abcd");
         assert!(!complete.prompt_truncated);
         assert!(!complete.truncated);
 
@@ -2067,7 +2064,7 @@ mod tests {
         ];
         let body = Body::from_stream(futures::stream::iter(frames));
         let partial = capture_rejected_request_body(body, 4, 8).await.unwrap();
-        assert_eq!(partial.prompt, "ab");
+        assert_eq!(&*partial.prompt, "ab");
         assert!(partial.prompt_truncated);
         assert!(partial.truncated);
         assert!(capture_rejected_request_body(Body::empty(), 4, 8)
@@ -2089,7 +2086,7 @@ mod tests {
         .await
         .expect("capture ends within its read deadline")
         .expect("capture keeps the bytes it has read");
-        assert_eq!(captured.prompt, "ab");
+        assert_eq!(&*captured.prompt, "ab");
         assert!(captured.prompt_truncated);
         assert!(captured.truncated);
     }

@@ -2257,7 +2257,7 @@ async fn multipart_dispatch(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );
@@ -3500,7 +3500,7 @@ async fn speech_dispatch(
     let captured_content = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     )
