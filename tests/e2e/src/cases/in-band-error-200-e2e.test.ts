@@ -509,6 +509,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
     ["/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] }],
     ["/v1/messages", { max_tokens: 64, messages: [{ role: "user", content: "hi" }] }],
     ["/v1/responses", { input: "hi" }],
+    ["/v1/completions", { prompt: "hi" }],
   ] as const) {
     test(`${path}: an answer the provider broke off is a failure that keeps its usage`, async (ctx) => {
       if (!etcdReachable || !app || !sls) return ctx.skip();
@@ -528,6 +529,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
       }
     });
 
+    if (path === "/v1/completions") continue; // answers whole only
     test(`${path}: a stream the provider broke off ends in its error, and no other target answers`, async (ctx) => {
       if (!etcdReachable || !app || !sls) return ctx.skip();
       const res = await post(path, { model: BROKEN_OFF_STREAM_GROUP, stream: true, ...request });

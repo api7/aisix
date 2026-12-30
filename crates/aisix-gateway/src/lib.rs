@@ -71,10 +71,10 @@ pub use bridge::{
     MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
 };
 pub use chat::{
-    CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
-    FinishReason, Logprobs, ModalityTokens, OpenAiUsageDetails, ReportedCounts, Role, ServiceTier,
-    TokenInput, UsageStats,
+    broken_off_error, choice_failure, CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat,
+    ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Logprobs, ModalityTokens,
+    OpenAiUsageDetails, ReportedCounts, Role, ServiceTier, TokenInput, UsageStats,
 };
 pub use credential::credential_fingerprint;
 pub use hub::{upstream_protocol, Hub, UPSTREAM_PROTOCOL_UNKNOWN};

@@ -834,15 +834,11 @@ fn choice_into_chat_choice(position: usize, c: OpenAiChoice, provider_key: &str)
     ChatChoice {
         index: c.index.unwrap_or(position as u32),
         message,
-        finish_reason: match c
-            .extra
-            .get("error")
-            .filter(|error| aisix_gateway::in_band_error_reported(error))
-        {
-            Some(error) => FinishReason::Failed(error.clone()),
-            None if c.finish_reason.as_deref() == Some("error") => {
-                FinishReason::Failed(serde_json::Value::Null)
-            }
+        finish_reason: match aisix_gateway::choice_failure(
+            c.finish_reason.as_deref(),
+            c.extra.get("error"),
+        ) {
+            Some(error) => FinishReason::Failed(error),
             None => turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
         },
         logprobs: c.logprobs,
