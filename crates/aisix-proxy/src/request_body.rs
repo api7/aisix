@@ -92,6 +92,9 @@ pub(crate) struct Unparsed {
     model: Range<usize>,
     /// The key `max_tokens` in `bytes`, quotes included.
     token_cap: Option<Range<usize>>,
+    /// Where the role of each of the assistant's messages without a `content`
+    /// is. The gateway writes one, with nothing in it.
+    no_content: Vec<Range<usize>>,
     /// The top-level fields that are not content.
     fields: Map<String, Value>,
     content: &'static [&'static str],
@@ -305,6 +308,7 @@ impl Unparsed {
             bytes: bytes.clone(),
             model: quoted(walked.model),
             token_cap: walked.token_cap.map(quoted),
+            no_content: walked.no_content.into_iter().map(quoted).collect(),
             fields: walked.fields,
             content,
             found: walked.found,
@@ -313,7 +317,7 @@ impl Unparsed {
 
     /// The client's bytes with the name the upstream knows the model by.
     pub(crate) fn with_model(&self, model: &str) -> Bytes {
-        self.with([(self.model.clone(), Value::from(model).to_string())])
+        self.with(&[(self.model.clone(), Value::from(model).to_string())])
     }
 
     /// A Chat Completions request as the gateway sends it to an upstream with
@@ -335,24 +339,25 @@ impl Unparsed {
                 Some(_) => return None,
             }
         }
-        let name = (self.model.clone(), name);
-        let token_cap = self.token_cap.clone().filter(|_| needs.renamed_token_cap);
-        let Some(token_cap) = token_cap else {
-            return Some(self.with([name]));
-        };
-        if self.fields.contains_key("max_completion_tokens") {
-            return None;
+        let mut places = vec![(self.model.clone(), name)];
+        if let Some(token_cap) = self.token_cap.clone().filter(|_| needs.renamed_token_cap) {
+            if self.fields.contains_key("max_completion_tokens") {
+                return None;
+            }
+            places.push((token_cap, r#""max_completion_tokens""#.to_owned()));
         }
-        let token_cap = (token_cap, r#""max_completion_tokens""#.to_owned());
-        Some(if name.0.start < token_cap.0.start {
-            self.with([name, token_cap])
-        } else {
-            self.with([token_cap, name])
-        })
+        let null = r#""assistant","content":null"#;
+        places.extend(
+            self.no_content
+                .iter()
+                .map(|role| (role.clone(), null.into())),
+        );
+        places.sort_by_key(|(place, _)| place.start);
+        Some(self.with(&places))
     }
 
     /// The client's bytes with other text in some places, given in order.
-    fn with<const N: usize>(&self, places: [(Range<usize>, String); N]) -> Bytes {
+    fn with(&self, places: &[(Range<usize>, String)]) -> Bytes {
         if places
             .iter()
             .all(|(place, text)| self.bytes[place.clone()] == *text.as_bytes())
@@ -392,6 +397,8 @@ struct Walked<'de> {
     found: Found,
     /// The keys of every object the walk is in.
     keys: Vec<&'de str>,
+    /// The roles of the assistant's messages without a `content`.
+    no_content: Vec<&'de str>,
 }
 
 impl<'de> Walked<'de> {
@@ -426,6 +433,7 @@ struct TopLevel {
 struct Top<'de> {
     model: &'de str,
     token_cap: Option<&'de str>,
+    no_content: Vec<&'de str>,
     fields: Map<String, Value>,
     found: Found,
 }
@@ -474,6 +482,7 @@ impl<'de> Visitor<'de> for TopLevel {
         Ok(Top {
             model: model.ok_or_else(|| A::Error::missing_field("model"))?,
             token_cap,
+            no_content: walked.no_content,
             fields,
             found: walked.found,
         })
@@ -566,7 +575,10 @@ impl<'de> Visitor<'de> for ChatMessage<'_, 'de> {
                 kind != Kind::Null
             }
             (Some("assistant"), Some(_)) => true,
-            // The gateway writes a content that is not there.
+            (Some(role @ "assistant"), None) => {
+                walked.no_content.push(role);
+                true
+            }
             _ => false,
         };
         if usual {
@@ -820,6 +832,14 @@ pub(crate) fn may_forward(
 ) -> bool {
     may_forward_to(state, auth, bytes, |snapshot, model| {
         forwards(snapshot, model, surface)
+            && !match surface {
+                ApiSurface::Responses => holds_gateway_state(bytes),
+                // Anthropic's own. What `dispatch` has for it records a target.
+                _ if model.provider.as_deref() == Some("anthropic") => {
+                    holds_unsigned_thinking(bytes)
+                }
+                _ => memmem::find(bytes, BILLING_LINE).is_some(),
+            }
     })
 }
 
@@ -831,7 +851,8 @@ pub(crate) fn may_forward_chat(state: &ProxyState, auth: &AuthenticatedKey, byte
         && may_forward_to(state, auth, bytes, |snapshot, model| {
             provider_key(snapshot, model).is_some_and(|key| {
                 crate::dispatch::resolve_chat_bridge(&state.hub, &key.value)
-                    .is_some_and(|bridge| forwards_chat(&*bridge, model, &key.value).is_some())
+                    .and_then(|bridge| Some(forwards_chat(&*bridge, model, &key.value)?.1))
+                    .is_some_and(|needs| !(needs.no_developer_role && holds_developer_role(bytes)))
             })
         })
 }
@@ -875,11 +896,42 @@ fn may_forward_to(
         }
 }
 
+// What some clients send with every request of a conversation, and what keeps
+// each of them from going on as it is. A search for it as those clients write
+// it costs a small part of a walk that would find it.
+
+/// Claude Code's, to every upstream.
+const BILLING_LINE: &[u8] = b"x-anthropic-billing-header:";
+
+/// Codex sends back the reasoning of all earlier turns, which the gateway has
+/// tagged; others the sealed id of the last response.
+fn holds_gateway_state(bytes: &[u8]) -> bool {
+    const NAME: &[u8] = b"aisix";
+    memmem::find_iter(bytes, NAME).any(|at| {
+        let rest = &bytes[at + NAME.len()..];
+        rest.starts_with(b"_enc_v1:") || rest.starts_with(b"-v2.")
+    })
+}
+
+/// What newer clients call the system prompt.
+fn holds_developer_role(bytes: &[u8]) -> bool {
+    memmem::find(bytes, b"\"developer\"").is_some()
+}
+
+/// The thinking of a model that does not sign it, in a history that goes on
+/// with Claude.
+fn holds_unsigned_thinking(bytes: &[u8]) -> bool {
+    strings_after(bytes, b"\"signature\"").any(str::is_empty)
+}
+
 /// The strings that follow a `"model":`.
 fn names_after_model(bytes: &[u8]) -> impl Iterator<Item = &str> {
-    const KEY: &[u8] = b"\"model\"";
-    memmem::find_iter(bytes, KEY).filter_map(|at| {
-        let rest = bytes[at + KEY.len()..].trim_ascii_start();
+    strings_after(bytes, b"\"model\"")
+}
+
+fn strings_after<'a>(bytes: &'a [u8], key: &'static [u8]) -> impl Iterator<Item = &'a str> {
+    memmem::find_iter(bytes, key).filter_map(|at| {
+        let rest = bytes[at + key.len()..].trim_ascii_start();
         let rest = rest.strip_prefix(b":")?.trim_ascii_start();
         let rest = rest.strip_prefix(b"\"")?;
         let end = memchr::memchr(b'"', rest)?;
@@ -1391,6 +1443,16 @@ mod tests {
             assert_eq!(sent(&text, needs).is_some(), forwarded, "{text}");
         }
         let message = |fields: &str| format!(r#"{{"model":"m","messages":[{{{fields}}}]}}"#);
+        assert_eq!(
+            sent(&message(r#""role" : "assistant" ,"tool_calls":[]"#), OPENAI).unwrap(),
+            message(r#""role" : "assistant","content":null ,"tool_calls":[]"#)
+                .replace(r#""m""#, r#""up","stream":false"#)
+        );
+        for (role, found) in [("developer", true), ("system", false)] {
+            let text = message(&format!(r#""role" : "{role}","content":"\"developer\"""#));
+            assert_eq!(chat(&text).unwrap().found.developer_role, found);
+            assert_eq!(holds_developer_role(text.as_bytes()), found, "{text}");
+        }
         for text in [
             r#"{"model":"m"}"#.to_owned(),
             r#"{"model":"m","messages":[]}"#.to_owned(),
@@ -1405,7 +1467,7 @@ mod tests {
             message(r#""role":"user","content":null"#),
             message(r#""role":"user","content":7"#),
             message(r#""role":"system","content":{"text":"hi"}"#),
-            message(r#""role":"assistant""#),
+            message(r#""role":"Assistant""#),
             message(r#""role":"user","content":"hi","name":null"#),
             message(r#""role":"user","content":"hi","name":7"#),
             message(r#""role":"tool","content":"hi","tool_call_id":null"#),
@@ -1665,6 +1727,48 @@ mod tests {
 
     fn unread_chat(text: &str) -> Unread<ChatFormat> {
         Unread::Bytes(Bytes::copy_from_slice(text.as_bytes()))
+    }
+
+    /// The search finds what the walk finds in what those clients send, and
+    /// nothing in what can go on.
+    #[test]
+    fn what_keeps_a_conversation_from_going_on_is_found_without_a_walk() {
+        let compact = |body: Value| body.to_string();
+        let spaced = |body: Value| serde_json::to_string_pretty(&body).unwrap();
+        let messages = |system: &str, signature: &str| {
+            let thinking = json!({"type": "thinking", "thinking": "t", "signature": signature});
+            json!({
+                "model": "aisix-m",
+                "messages": [{"role": "assistant", "content": [thinking]}],
+                "system": [{"type": "text", "text": system}],
+            })
+        };
+        let billing = "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli;";
+        let responses = |content: &str, id: &str| {
+            json!({
+                "model": "aisix-m",
+                "input": [{"type": "reasoning", "encrypted_content": content}],
+                "previous_response_id": id,
+            })
+        };
+        let tagged = responses_affinity::mark_encrypted_content("target", Some("pk"), "gAAA");
+        let sealed = job_ids::IdSigner::new(b"secret").sign_id("resp_1", &model(), &owner());
+        for text in [compact, spaced] {
+            for (system, signature) in [("Be brief.", "c2ln"), (billing, "c2ln"), ("aisix", "")] {
+                let text = text(messages(system, signature));
+                let found = walk(&text).unwrap().found;
+                let line = memmem::find(text.as_bytes(), BILLING_LINE).is_some();
+                assert_eq!(line, found.billing_line, "{text}");
+                let unsigned = holds_unsigned_thinking(text.as_bytes());
+                assert_eq!(unsigned, found.refused_by_claude, "{text}");
+            }
+            for (content, id) in [("gAAA", "resp_1"), (&*tagged, "resp_1"), ("gAAA", &*sealed)] {
+                let text = text(responses(content, id));
+                let found = walk(&text).unwrap().found.gateway_state;
+                assert_eq!(holds_gateway_state(text.as_bytes()), found, "{text}");
+                assert_eq!(found, (content, id) != ("gAAA", "resp_1"));
+            }
+        }
     }
 
     #[test]
