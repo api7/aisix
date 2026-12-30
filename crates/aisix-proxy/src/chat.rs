@@ -105,7 +105,7 @@ fn record_unusable_target(
         target_model: if is_routing_request { name } else { "" },
         model_id: &attempt.id,
     };
-    let (index, kind) = routing.begin_attempt(target);
+    let (index, kind) = routing.begin_attempt(&state.runtime_status, target);
     routing.record(
         state,
         AttemptRecord {
@@ -120,6 +120,7 @@ fn record_unusable_target(
             error_message: attempt_error_message(err),
             latency_ms: 0,
             dispatched: false,
+            request_error: false,
         },
     );
     crate::routing::log_attempt_failure(request_id, name, 1, err, true, fallback_statuses);
@@ -1151,7 +1152,6 @@ async fn cache_semantic_embed(
     request_id: &str,
 ) -> Option<Vec<f32>> {
     let started = Instant::now();
-    let texts = [sem.text.clone()];
     // Same deadline chain as the semantic router's embed call: the
     // policy knob wins, then the embedding model's own `timeout`, then
     // the deployment default — a hung embedding upstream must not stall
@@ -1167,7 +1167,7 @@ async fn cache_semantic_embed(
         embed_deadline,
         request_id,
         aisix_obs::InternalCallPurpose::SemanticCacheEmbedding,
-        &texts,
+        vec![sem.text.clone()],
     )
     .await
     {
@@ -2287,7 +2287,8 @@ async fn dispatch(
                     target_model: &target_model,
                     model_id: &attempt.id,
                 };
-                let (idx, kind) = stream_routing.begin_attempt(attempt_target);
+                let (idx, kind) =
+                    stream_routing.begin_attempt(&state.runtime_status, attempt_target);
                 // Check budget and rate limits before contacting this target.
                 let member_reservation = match target_gate
                     .reserve(
@@ -2327,7 +2328,8 @@ async fn dispatch(
                                 crate::quota::retry_after_of(&e).map(Duration::from_secs),
                             ));
                         }
-                        last_reserve_reject = Some(e);
+                        last_reserve_reject =
+                            Some(crate::quota::sooner_refusal(last_reserve_reject, e));
                         continue 'targets;
                     }
                 };
@@ -2407,6 +2409,7 @@ async fn dispatch(
                                 error_message: String::new(),
                                 latency_ms,
                                 dispatched: true,
+                                request_error: false,
                             },
                         );
                         won = Some(StreamWin {
@@ -2438,6 +2441,7 @@ async fn dispatch(
                                 error_message: attempt_error_message(&err),
                                 latency_ms,
                                 dispatched: err.reached_upstream(),
+                                request_error: crate::attempt::names_a_request_error(&err),
                             },
                         );
                         let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
@@ -2450,7 +2454,7 @@ async fn dispatch(
                             moves_on,
                             fallback_statuses,
                         );
-                        if retryable {
+                        if retryable && !crate::attempt::names_a_request_error(&err) {
                             state.health.record_failure(&model.display_name);
                         }
                         if let Some((ttl, reason)) =
@@ -2646,6 +2650,13 @@ async fn dispatch(
             // Rate-limit accounting (TPM cap) for all layers.
             for key in &post_stream_keys {
                 limiter.add_tokens_post_stream(key, comp.token_charge());
+            }
+            if let Some(failure) = &comp.failure {
+                failure.count_against(
+                    &state_for_telem,
+                    &model_id_for_telem,
+                    winner_attempt_started,
+                );
             }
             // A stream can outlive several config generations, so the
             // terminal emits read a FRESH snapshot rather than the one
@@ -2961,12 +2972,17 @@ async fn dispatch(
         .entries()
         .iter()
         .find(|entry| {
+            let applies_to = entry.value.parsed_applies_to(snapshot);
             !bypass_chat_cache
                 && entry.value.enabled
-                && entry
-                    .value
-                    .parsed_applies_to(snapshot)
-                    .matches(&req.model, &auth.entry.id)
+                && (applies_to.matches(&req.model, &auth.entry.id)
+                    // A wildcard row is addressed by the names it serves.
+                    || matches!(
+                        &applies_to,
+                        aisix_core::models::AppliesTo::Model(name)
+                            if snapshot.models.get_by_name(name)
+                                .is_some_and(|row| row.id == virtual_entry.id)
+                    ))
         })
         .cloned();
 
@@ -3536,7 +3552,8 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &attempt.id,
             };
-            let (attempt_index, kind) = routing.begin_attempt(attempt_target);
+            let (attempt_index, kind) =
+                routing.begin_attempt(&state.runtime_status, attempt_target);
 
             // Check budget and rate limits before contacting this target.
             let member_reservation = match target_gate
@@ -3577,7 +3594,8 @@ async fn dispatch(
                             crate::quota::retry_after_of(&e).map(Duration::from_secs),
                         ));
                     }
-                    last_reserve_reject = Some(e);
+                    last_reserve_reject =
+                        Some(crate::quota::sooner_refusal(last_reserve_reject, e));
                     continue 'targets;
                 }
             };
@@ -3638,6 +3656,7 @@ async fn dispatch(
                             error_message: String::new(),
                             latency_ms: attempt_latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
                     won_member_reservation = member_reservation;
@@ -3660,6 +3679,7 @@ async fn dispatch(
                             error_message: attempt_error_message(&err),
                             latency_ms: attempt_latency_ms,
                             dispatched: err.reached_upstream(),
+                            request_error: crate::attempt::names_a_request_error(&err),
                         },
                     );
                     let retryable = is_retryable(&err, retry_on_429, fallback_statuses);
@@ -3672,7 +3692,7 @@ async fn dispatch(
                         moves_on,
                         fallback_statuses,
                     );
-                    if retryable {
+                    if retryable && !crate::attempt::names_a_request_error(&err) {
                         state.health.record_failure(&model.display_name);
                     }
                     // Cooldown decision is independent of retry — a
@@ -6050,6 +6070,7 @@ fn emit_failed_subcall(
             error_message: failure.error_message.clone(),
             latency_ms: failure.latency_ms,
             dispatched: failure.dispatched,
+            request_error: false,
         }],
         /* terminal_last */ false,
         &ctx.audit,
@@ -7220,7 +7241,7 @@ where
                                     yield Ok::<_, Infallible>(ev);
                                 }
                             }
-                            pending_bytes.set(pending.iter().map(crate::held_content::chat_chunk_raw).sum());
+                            pending_bytes.set(w.held_raw());
                         }
                     }
                 } else if let aisix_guardrails::StreamOutputPolicy::BufferFull {
@@ -7400,15 +7421,14 @@ where
                     let rest = match window.as_mut() {
                         Some(w) => w.scan_rest(&tc_part, &synth).await,
                         None => {
-                            let content_part = content_buffer.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
-                            let final_text = if tc_part.is_empty() {
-                                content_part
-                            } else if content_part.is_empty() {
-                                tc_part.to_string()
-                            } else {
-                                format!("{content_part}\n{tc_part}")
-                            };
-                            Some(ctx.chain.check_output_non_segment_observed(&synth(final_text)).await)
+                            let none = ChoiceTexts::default();
+                            let whole = whole_scan_response(
+                                guard.comp(),
+                                content_buffer.as_ref().unwrap_or(&none),
+                                tool_calls_buf.as_ref().unwrap_or(&none),
+                                "",
+                            );
+                            Some(ctx.chain.check_output_non_segment_observed(&whole).await)
                         }
                     };
                     // The segment pass still reads text a member holds even
@@ -7499,25 +7519,13 @@ where
                 (content_buffer.as_ref(), output_guardrail.as_ref())
             {
                 // EndOfStreamCheck: scan content + tool-call text (#448 parity).
-                let tc_part = tool_calls_buf.as_ref().map(ChoiceTexts::joined).unwrap_or_default();
-                let scan_text = join_lines(&content.joined(), &tc_part);
-                let synthesized = aisix_gateway::ChatResponse { provider_fields: Default::default(), logprobs: None, more_choices: Vec::new(),
-                    id: guard.comp().provider_request_id.clone(),
-                    model: guard.comp().provider_model_version.clone(),
-                    message: aisix_gateway::ChatMessage::assistant(scan_text),
-                    finish_reason: aisix_gateway::FinishReason::Stop,
-                    usage: aisix_gateway::UsageStats::new(
-                        guard.comp().prompt_tokens,
-                        guard.comp().completion_tokens,
-                    ),
-                    service_tier: None,
-                };
+                let none = ChoiceTexts::default();
+                let calls = tool_calls_buf.as_ref().unwrap_or(&none);
+                let synthesized = whole_scan_response(guard.comp(), content, calls, "");
                 // Every kind that reads slots judges the ones the buffered
                 // branch's mask walker would rewrite, not the joined text
                 // above (#1027), so a monitor observes what `block` would do.
                 let segments = crate::redact::collect_segments(|g| {
-                    let none = ChoiceTexts::default();
-                    let calls = tool_calls_buf.as_ref().unwrap_or(&none);
                     ChoiceTexts::offer(content, calls, g);
                 });
                 let verdict = check_sent_output(
@@ -7629,6 +7637,27 @@ fn stream_scan_response(comp: &StreamCompletion) -> impl Fn(String) -> ChatRespo
         finish_reason: aisix_gateway::FinishReason::Stop,
         usage: usage.clone(),
         service_tier: None,
+    }
+}
+
+/// What the output guardrails read of a streamed response at its end: a
+/// message per choice, and `extra` with the first.
+fn whole_scan_response(
+    comp: &StreamCompletion,
+    content: &ChoiceTexts,
+    calls: &ChoiceTexts,
+    extra: &str,
+) -> ChatResponse {
+    let mut texts = ChoiceTexts::joined_by_choice(content, calls);
+    match texts.first_mut() {
+        Some(first) => *first = join_lines(first, extra),
+        None => texts.push(extra.to_owned()),
+    }
+    let (message, more_choices) = crate::guardrail_stream::choice_messages(texts);
+    ChatResponse {
+        message,
+        more_choices,
+        ..stream_scan_response(comp)(String::new())
     }
 }
 
@@ -8066,15 +8095,8 @@ where
             } else if hold_back {
                 // `buffer_full`: scan the whole response, then mask and
                 // release it.
-                let tc = join_lines(&tool_calls.joined(), &partial_args.text());
-                let text = content.joined();
-                let final_text = match (text.is_empty(), tc.is_empty()) {
-                    (_, true) => text,
-                    (true, false) => tc,
-                    (false, false) => format!("{text}\n{tc}"),
-                };
-                let synth = stream_scan_response(guard.comp());
-                let (verdict, hits) = ctx.chain.check_output_non_segment_observed(&synth(final_text)).await;
+                let whole = whole_scan_response(guard.comp(), &content, &tool_calls, &partial_args.text());
+                let (verdict, hits) = ctx.chain.check_output_non_segment_observed(&whole).await;
                 guard.comp().monitor_hits.extend(hits);
                 let mut seg_counts = crate::redact::RedactionCounts::new();
                 let mut seg_hits = Vec::new();
@@ -8133,18 +8155,14 @@ where
                 }
             } else {
                 // A chain that does not hold: one check of what went out.
-                let scan_text = join_lines(
-                    &join_lines(&content.joined(), &tool_calls.joined()),
-                    &partial_args.text(),
-                );
-                let synth = stream_scan_response(guard.comp());
+                let whole = whole_scan_response(guard.comp(), &content, &tool_calls, &partial_args.text());
                 let segments = crate::redact::collect_segments(|g| {
                     ChoiceTexts::offer(&content, &tool_calls, g);
                     partial_args.offer(g);
                 });
                 let verdict = check_sent_output(
                     ctx.chain.as_ref(),
-                    &synth(scan_text),
+                    &whole,
                     segments,
                     &mut guard.comp().monitor_hits,
                 )

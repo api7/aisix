@@ -73,6 +73,29 @@ const chatFrames = [
   "data: [DONE]\n\n",
 ];
 
+// A tool call whose arguments carry the address, with its tokens in the
+// choice's log probabilities.
+const CALL_PIECES = ['{"to":"', EMAIL, '"}'];
+const toolCall = (args: string) => ({ index: 0, id: "call_lp", type: "function", function: { name: "send_mail", arguments: args } });
+const toolBody = {
+  ...chatBody,
+  choices: [
+    {
+      index: 0,
+      message: { role: "assistant", content: null, tool_calls: [{ ...toolCall(CALL_PIECES.join("")), index: undefined }] },
+      finish_reason: "tool_calls",
+      logprobs: { content: CALL_PIECES.map(chatToken), refusal: null },
+    },
+    chatBody.choices[1],
+  ],
+};
+const toolFrames = [
+  chatChunk({ role: "assistant" }, null),
+  ...CALL_PIECES.map((p) => chatChunk({ tool_calls: [toolCall(p)] }, { content: [chatToken(p)], refusal: null })),
+  chatChunk({}, null, "tool_calls"),
+  "data: [DONE]\n\n",
+];
+
 const completionsBody = {
   id: "cmpl-lp",
   object: "text_completion",
@@ -194,6 +217,19 @@ const SURFACES: Record<string, Surface> = {
       sseEvents(raw)
         .filter((e) => at(e, "choices", 0, "delta", "content") === FILLER)
         .map((e) => at(e, "choices", 0, "logprobs")),
+  },
+  "chat-tool-call": {
+    upstream: { nonStreamBody: toolBody },
+    send: (app, m) => post(app, "/v1/chat/completions", chatReq(m, false)),
+    masked: (raw) => [at(json(raw), "choices", 0, "logprobs")],
+    empty: null,
+    kept: (raw) => [at(json(raw), "choices", 1, "logprobs")],
+  },
+  "chat-tool-call-stream": {
+    upstream: { rawStreamFrames: toolFrames },
+    send: (app, m) => post(app, "/v1/chat/completions", chatReq(m, true)),
+    masked: (raw) => sseEvents(raw).map((e) => at(e, "choices", 0, "logprobs")),
+    empty: null,
   },
   "completions": {
     upstream: { nonStreamBody: completionsBody },

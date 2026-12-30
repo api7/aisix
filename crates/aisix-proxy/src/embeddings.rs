@@ -15,12 +15,15 @@
 //! `"type": "not_implemented"`.
 
 use aisix_core::AppliedGuardrail;
-use aisix_gateway::{BridgeCapability, BridgeError, ChatFormat, ChatMessage, EmbeddingRequest};
+use aisix_gateway::{
+    BridgeCapability, BridgeError, ChatFormat, ChatMessage, EmbeddingRequest, TokenInput,
+};
 use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,7 +63,7 @@ fn captured_embeddings_prompt(req: &EmbeddingRequest) -> String {
     enum Input<'a> {
         Single(&'a str),
         Multi(&'a [String]),
-        Tokens(&'a serde_json::Value),
+        Tokens(&'a TokenInput),
     }
     #[derive(serde::Serialize)]
     struct Body<'a> {
@@ -93,42 +96,91 @@ fn captured_embeddings_prompt(req: &EmbeddingRequest) -> String {
 }
 
 /// The token ids in a token-id `input`, nested arrays included.
-fn token_id_count(tokens: &serde_json::Value) -> u32 {
-    match tokens {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .fold(0u32, |acc, item| acc.saturating_add(token_id_count(item))),
-        _ => 1,
-    }
+fn token_id_count(tokens: &TokenInput) -> u32 {
+    let count = match tokens {
+        TokenInput::One(ids) => ids.len(),
+        TokenInput::Many(inputs) => inputs.iter().map(Vec::len).sum(),
+    };
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Deserialises every form of the OpenAI embeddings `input` field: a
 /// string, an array of strings, an array of token ids, or an array of
 /// token-id arrays.
-#[derive(Debug, Deserialize, serde::Serialize)]
+///
+/// Read straight into the form its first element says it has: an array can
+/// hold very many short items, which `untagged` would buffer whole first.
+#[derive(Debug, serde::Serialize)]
 #[serde(untagged)]
 pub enum InputField {
     Single(String),
     Multi(Vec<String>),
-    Tokens(Vec<u64>),
-    TokenArrays(Vec<Vec<u64>>),
+    Tokens(TokenInput),
+}
+
+impl<'de> Deserialize<'de> for InputField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(InputVisitor)
+    }
+}
+
+struct InputVisitor;
+
+impl<'de> Visitor<'de> for InputVisitor {
+    type Value = InputField;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string, an array of strings, or an array of token ids or of arrays of them")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<InputField, E> {
+        Ok(InputField::Single(text.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, text: String) -> Result<InputField, E> {
+        Ok(InputField::Single(text))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<InputField, A::Error> {
+        Ok(match seq.next_element::<FirstItem>()? {
+            None => InputField::Multi(Vec::new()),
+            Some(FirstItem::Text(text)) => InputField::Multi(items_after(text, seq)?),
+            Some(FirstItem::Id(id)) => InputField::Tokens(TokenInput::One(items_after(id, seq)?)),
+            Some(FirstItem::Ids(ids)) => {
+                InputField::Tokens(TokenInput::Many(items_after(ids, seq)?))
+            }
+        })
+    }
+}
+
+/// The first item of an array `input`, which says what the others are.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FirstItem {
+    Text(String),
+    Id(u64),
+    Ids(Vec<u64>),
+}
+
+fn items_after<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
+    first: T,
+    mut seq: A,
+) -> Result<Vec<T>, A::Error> {
+    let mut items = vec![first];
+    while let Some(item) = seq.next_element()? {
+        items.push(item);
+    }
+    Ok(items)
 }
 
 impl InputField {
-    /// The text inputs; token ids have none.
-    pub fn into_vec(self) -> Vec<String> {
+    /// The text inputs, and the token ids as the caller sent them: one of the
+    /// two is empty.
+    fn into_parts(self) -> (Vec<String>, Option<TokenInput>) {
         match self {
-            InputField::Single(s) => vec![s],
-            InputField::Multi(v) => v,
-            InputField::Tokens(_) | InputField::TokenArrays(_) => Vec::new(),
-        }
-    }
-
-    /// The token ids as the caller sent them, `None` for text input.
-    fn token_input(&self) -> Option<serde_json::Value> {
-        match self {
-            InputField::Tokens(_) | InputField::TokenArrays(_) => serde_json::to_value(self).ok(),
-            InputField::Single(_) | InputField::Multi(_) => None,
+            InputField::Single(s) => (vec![s], None),
+            InputField::Multi(v) => (v, None),
+            InputField::Tokens(tokens) => (Vec::new(), Some(tokens)),
         }
     }
 }
@@ -147,7 +199,7 @@ fn embeddings_input_to_chat(model: &str, input: &InputField) -> ChatFormat {
             .map(|s| ChatMessage::user(s.clone()))
             .collect(),
         // Token ids carry no text to scan.
-        InputField::Tokens(_) | InputField::TokenArrays(_) => Vec::new(),
+        InputField::Tokens(_) => Vec::new(),
     };
     ChatFormat::new(model, messages)
 }
@@ -161,7 +213,7 @@ fn mask_input(
     let texts = match input {
         InputField::Single(s) => std::slice::from_mut(s),
         InputField::Multi(items) => items.as_mut_slice(),
-        InputField::Tokens(_) | InputField::TokenArrays(_) => return redactions,
+        InputField::Tokens(_) => return redactions,
     };
     if !chain.redacts_input() {
         return redactions;
@@ -508,7 +560,7 @@ async fn dispatch(
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
-    if !resolved_chain.is_empty() {
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
         let chat = embeddings_input_to_chat(&body.model, &body.input);
         // A mask rewrites the input in place, so the masked text is what gets
         // embedded and the matched values never reach the provider (#932).
@@ -587,16 +639,18 @@ async fn dispatch(
     // bulk of a large request, and a copy per attempt is held for the
     // whole upstream wait. Bridges take the upstream id from the target's
     // context, like chat.
+    let (input, token_input) = body.input.into_parts();
     let req = EmbeddingRequest {
         model: client_facing_model.clone(),
-        token_input: body.input.token_input(),
-        input: body.input.into_vec(),
+        token_input,
+        input,
         input_was_single,
         encoding_format: body.encoding_format,
         dimensions: body.dimensions,
         input_type: body.input_type,
         embedding_types: body.embedding_types,
         extra: body.extra,
+        reject_truncation: false,
     };
 
     // A Model Group walks its targets (AISIX-Cloud#1111); every per-target
@@ -873,7 +927,7 @@ fn estimated_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
 /// Token-estimation fallback (AISIX-Cloud#1074): count the request `input`
 /// of a call whose upstream reported neither count.
 async fn estimate_prompt_tokens(
-    token_input: Option<&serde_json::Value>,
+    token_input: Option<&TokenInput>,
     input: &[String],
     upstream_model: &str,
     rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
@@ -942,10 +996,10 @@ pub(crate) async fn read_relayed_answer(
     let Some((call, input)) = input else {
         return Default::default();
     };
-    let token_input = input.token_input();
+    let (input, token_input) = input.into_parts();
     let prompt = estimate_prompt_tokens(
         token_input.as_ref(),
-        &input.into_vec(),
+        &input,
         call.model,
         || call.rate(estimated_committed_tokens),
         Some(call.attempt_started),
@@ -1116,21 +1170,61 @@ mod tests {
             r#"{"model":"e","input":"one"}"#,
             r#"{"model":"e","input":["one"]}"#,
             r#"{"model":"e","input":["one","two"],"encoding_format":"base64","dimensions":8}"#,
+            r#"{"model":"e","input":[1,2]}"#,
+            r#"{"model":"e","input":[[1,2],[],[3]]}"#,
         ] {
             let body: super::EmbeddingRequestBody = serde_json::from_str(raw).unwrap();
             let expected = serde_json::to_string(&body).unwrap();
+            let input_was_single = matches!(body.input, super::InputField::Single(_));
+            let (input, token_input) = body.input.into_parts();
             let req = aisix_gateway::EmbeddingRequest {
                 model: body.model.clone(),
-                input_was_single: matches!(body.input, super::InputField::Single(_)),
-                token_input: body.input.token_input(),
-                input: body.input.into_vec(),
+                input_was_single,
+                token_input,
+                input,
                 encoding_format: body.encoding_format,
                 dimensions: body.dimensions,
                 input_type: body.input_type,
                 embedding_types: body.embedding_types,
                 extra: body.extra,
+                reject_truncation: false,
             };
             assert_eq!(super::captured_embeddings_prompt(&req), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn input_is_one_form_throughout() {
+        for (input, count) in [
+            ("\"\"", None),
+            ("[]", None),
+            (r#"["a",""]"#, None),
+            ("[7]", Some(1)),
+            ("[[]]", Some(0)),
+            ("[[1,2],[3]]", Some(3)),
+        ] {
+            let (texts, tokens) = serde_json::from_str::<super::InputField>(input)
+                .unwrap()
+                .into_parts();
+            assert_eq!(tokens.as_ref().map(super::token_id_count), count, "{input}");
+            assert!(tokens.is_none() || texts.is_empty(), "{input}");
+        }
+        for input in [
+            "null",
+            "3",
+            "{}",
+            "[null]",
+            r#"["a",1]"#,
+            r#"[1,"a"]"#,
+            "[1,[2]]",
+            "[[1],2]",
+            r#"[["a"]]"#,
+            "[-1]",
+            "[1.5]",
+            "[1,2.0]",
+            "[[1],[1.5]]",
+        ] {
+            serde_json::from_str::<super::InputField>(input).expect_err(input);
         }
     }
 

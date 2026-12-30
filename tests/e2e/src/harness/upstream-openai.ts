@@ -18,6 +18,8 @@ export interface OpenAiUpstreamOptions {
   rawStreamFrames?: string[];
   /** Inserted before the response is written (delays status + headers). */
   responseDelayMs?: number;
+  /** Holds the response, status and headers included, until it resolves. */
+  respondAfter?: Promise<void>;
   /**
    * Inserted AFTER the SSE headers are flushed but BEFORE the first event.
    * Models "connection + headers fast, first token slow", i.e. the TTFT
@@ -101,6 +103,8 @@ export interface OpenAiUpstreamStep {
   /** See `OpenAiUpstreamOptions.rawStreamFrames`. */
   rawStreamFrames?: string[];
   responseDelayMs?: number;
+  /** Holds the response, status and headers included, until it resolves. */
+  respondAfter?: Promise<void>;
   /** See `OpenAiUpstreamOptions.firstEventDelayMs`. */
   firstEventDelayMs?: number;
   afterFirstEvent?: Promise<void>;
@@ -205,6 +209,7 @@ export async function startOpenAiUpstream(
       index = received.length - 1;
 
       if (step.responseDelayMs) await sleep(step.responseDelayMs);
+      await step.respondAfter;
 
       const extraHeaders = {
         ...(opts.responseHeaders ?? {}),

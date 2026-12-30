@@ -650,7 +650,7 @@ async fn dispatch(
         .then(|| crate::headroom::policy(&resolved_chain, client))
         .flatten();
     *audit_out = resolved_chain.audit_log();
-    if !resolved_chain.is_empty() {
+    if aisix_guardrails::Guardrail::runs_on_input(resolved_chain.as_ref()) {
         let chat = responses_input_to_chat(&model_name, body);
         let (verdict, hits) = aisix_guardrails::Guardrail::check_input_non_segment_observed(
             resolved_chain.as_ref(),
@@ -762,7 +762,7 @@ async fn dispatch(
         },
     )
     .await;
-    let plan = crate::quota::refund_budget_refusal(plan, &mut reservation).await?;
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation).await?;
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await?;
     // The winning streaming attempt takes the reservation into its
@@ -842,7 +842,7 @@ async fn dispatch(
                 target_model: &target_model,
                 model_id: &target.id,
             };
-            let (idx, kind) = routing.begin_attempt(attempt_target);
+            let (idx, kind) = routing.begin_attempt(&state.runtime_status, attempt_target);
             let attempt_started = Instant::now();
             // Winning-attempt classification (#655) for the streaming path's
             // end-of-stream UsageEvent. The non-streaming / buffered paths emit
@@ -880,7 +880,7 @@ async fn dispatch(
                         &pk_id,
                         &e,
                     );
-                    last_err = Some(e);
+                    last_err = Some(crate::quota::sooner_refusal(last_err, e));
                     continue 'targets;
                 }
             };
@@ -987,8 +987,13 @@ async fn dispatch(
                             error_message,
                             latency_ms,
                             dispatched: true,
+                            request_error: false,
                         },
                     );
+                    // A live stream counts its own when it ends.
+                    if let Some(failure) = failure {
+                        failure.count_against(state, &target.id, attempt_started);
+                    }
                     success.routing = routing;
                     // #911 [21]: TPM/TPD is enforced for /v1/responses like
                     // chat + embeddings. A buffered attempt that reached its
@@ -1022,6 +1027,9 @@ async fn dispatch(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    if retryable && !crate::attempt::is_request_error(&e) {
+                        state.health.record_failure(&target.model.display_name);
+                    }
                     let moves_on =
                         retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
@@ -1047,6 +1055,7 @@ async fn dispatch(
                             error_message,
                             latency_ms: ms_since(attempt_started),
                             dispatched: attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     // See `RetryBudget::covers`: a default budget skips
@@ -1639,6 +1648,12 @@ async fn responses_to_target(
                         break;
                     }
                     Err(err) => {
+                        crate::attempt::count_held_stream_cut(
+                            &err,
+                            state,
+                            model_id,
+                            attempt_started,
+                        );
                         return Err(ProxyError::Bridge(crate::cooldown::note_failure(
                             &state.runtime_status,
                             model_id,
@@ -2039,7 +2054,7 @@ async fn responses_to_target(
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
         let wrapped: std::pin::Pin<
             Box<dyn futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send>,
-        > = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        > = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             upstream_body,
             stream_budget,
             read_timeout.clone(),
@@ -2068,7 +2083,9 @@ async fn responses_to_target(
                     return Err(ProxyError::Bridge(err));
                 }
                 None => {
-                    let err = aisix_gateway::BridgeError::StreamAborted;
+                    let err = read_timeout
+                        .fired()
+                        .unwrap_or(aisix_gateway::BridgeError::StreamAborted);
                     if let Some((ttl, reason)) =
                         crate::cooldown::decide_cooldown(&err, model.cooldown.as_ref())
                     {
@@ -2180,6 +2197,9 @@ async fn responses_to_target(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &usage.failure {
+                    failure.count_against(&state_c, &model_id_c, attempt_started);
+                }
                 // Content capture (AISIX-Cloud#947): prompt captured up front,
                 // output text assembled by the stream wrapper (empty when no
                 // exporter wants content).
@@ -2778,6 +2798,9 @@ async fn responses_cross_provider_to_target(
                 // least_busy: stream over — this target is no longer
                 // in-flight.
                 drop(in_flight);
+                if let Some(failure) = &comp.failure {
+                    failure.count_against(&state_c, &model_id_c, attempt_started);
+                }
                 let usage = ResponseUsage {
                     reached_end: comp.reached_end,
                     prompt_tokens: comp.prompt_tokens,
@@ -4161,6 +4184,22 @@ fn sse_has_terminal_event(raw: &[u8]) -> bool {
     })
 }
 
+/// The window channel of the message part whose `ty` deltas frame `v` is of.
+pub(crate) fn text_channel(ty: &str, v: &Value) -> String {
+    let item = v
+        .get("item_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            v.get("output_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .to_string()
+        });
+    let part = v.get("content_index").and_then(Value::as_u64).unwrap_or(0);
+    format!("{ty}/{item}/{part}")
+}
+
 /// How a window hold reads a Responses frame: each message part's text and
 /// refusal is a channel; reasoning is never scanned; a tool call's
 /// arguments (and a custom tool's input) are scanned whole with every
@@ -4207,22 +4246,9 @@ fn responses_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         })
     };
     match ty {
-        "response.output_text.delta" | "response.refusal.delta" => FrameClass::text(
-            format!(
-                "{ty}/{}/{}",
-                v.get("item_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        .to_string()),
-                v.get("content_index").and_then(Value::as_u64).unwrap_or(0)
-            ),
-            delta(),
-            &["delta"],
-        ),
+        "response.output_text.delta" | "response.refusal.delta" => {
+            FrameClass::text(text_channel(ty, v), delta(), &["delta"])
+        }
         t if t.starts_with("response.reasoning") => reasoning(),
         "response.output_item.added" | "response.output_item.done"
             if item_type == Some("reasoning") =>
@@ -4700,7 +4726,7 @@ fn build_responses_passthrough_stream<S, F>(
     // clean.
     mut window: Option<VerbatimWindow>,
     on_complete: F,
-) -> impl futures::Stream<Item = reqwest::Result<bytes::Bytes>>
+) -> impl futures::Stream<Item = Result<bytes::Bytes, axum::BoxError>>
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
     F: FnOnce(ResponseUsage, String, StreamOutputOutcome) + Send + 'static,
@@ -4903,11 +4929,14 @@ where
             }
             if let Some(win) = window.as_mut() {
                 win.capture_held(&mut guard);
-                yield item;
+                yield item.map_err(Into::into);
                 return;
             }
-            yield item;
+            yield item.map_err(Into::into);
         }
+        // An answer the upstream stopped part-way through ends as a transport
+        // failure does, once what it did send has gone out.
+        let mut cut_short: Option<axum::BoxError> = None;
         if let Some(e) = read_timeout.fired() {
             if finish.completes_despite(&e) {
                 late_failure = true;
@@ -4917,6 +4946,7 @@ where
                     &mut usage_acc.get_or_insert_with(Default::default).failure,
                     &e,
                 );
+                cut_short = Some(e.into());
             }
         }
         if late_failure {
@@ -4988,6 +5018,9 @@ where
             }
             guard.count_ahead().await;
             guard.complete();
+            if let Some(err) = cut_short {
+                yield Err(crate::passthrough_route::abort_relay(err).await);
+            }
             return;
         }
         if !buf.is_empty() {
@@ -5099,6 +5132,9 @@ where
         guard.outcome.hits.extend(hits);
         guard.count_ahead().await;
         guard.complete();
+        if let Some(err) = cut_short {
+            yield Err(crate::passthrough_route::abort_relay(err).await);
+        }
     })
 }
 

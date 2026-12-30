@@ -5072,11 +5072,10 @@ fn body_model_rate_limit(
     provider_lower: &str,
     body: &[u8],
 ) -> Option<crate::quota::ModelRateLimit> {
-    #[derive(serde::Deserialize)]
-    struct BodyModelProbe {
-        model: Option<String>,
-    }
-    let name = serde_json::from_slice::<BodyModelProbe>(body).ok()?.model?;
+    // The last of repeated `model` keys, like the recorded model name
+    // ([`body_model_name`]).
+    let [model] = raw_top_level_last(body, ["model"])?;
+    let name = &*serde_json::from_str::<String>(model?.get()).ok()?;
     let matches_provider = |m: &aisix_core::Model| {
         m.provider
             .as_deref()
@@ -5084,7 +5083,7 @@ fn body_model_rate_limit(
     };
     let entry = snapshot
         .models
-        .get_by_name(&name)
+        .get_by_name(name)
         .filter(|e| matches_provider(&e.value))
         .or_else(|| {
             snapshot
@@ -5093,7 +5092,7 @@ fn body_model_rate_limit(
                 .into_iter()
                 .filter(|e| {
                     matches_provider(&e.value)
-                        && e.value.model_name.as_deref() == Some(name.as_str())
+                        && e.value.model_name.as_deref() == Some(name)
                         && !e.value.display_name.contains('*')
                 })
                 .min_by_key(|e| e.id.clone())
@@ -7155,7 +7154,7 @@ async fn wait_for_stream_lease_loss(receiver: &mut tokio::sync::watch::Receiver<
 /// client does not take a cut answer for a complete one. The frames released
 /// before it are written out first: the connection drops what it still buffers
 /// when the body fails.
-async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
+pub(crate) async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
     tokio::task::yield_now().await;
     err
 }
@@ -7187,7 +7186,7 @@ fn stream_opaque_response(
         let mut relayed = 0;
         let mut aborted: Option<axum::BoxError> = None;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
-        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream_resp),
             stream_read_timeout,
             read_timeout.clone(),
@@ -7322,7 +7321,7 @@ fn stream_response(
         // client cancels it, rather than when the response headers are built.
         let _stream_hold = stream_hold;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
-        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream_resp),
             stream_read_timeout,
             read_timeout.clone(),
@@ -7653,6 +7652,12 @@ fn stream_response(
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
+                            w.end(|key| {
+                                key.starts_with(WINDOW_SUPPLEMENTAL)
+                                    || closed_continuation_prefixes
+                                        .iter()
+                                        .any(|prefix| key.starts_with(prefix))
+                            });
                             let (args_text, args_covered) = window_args.window_scan();
                             let scanned = w
                                 .scan_due(&args_text, args_covered, route_synth(&route_name))
