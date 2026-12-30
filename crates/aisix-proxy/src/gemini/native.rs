@@ -15,8 +15,8 @@ use aisix_gateway::{
     media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding},
     tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
     url_cache::EndpointUrl,
-    Bridge, BridgeCapability, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta,
-    ChatFormat, ChatMessage, ChatResponse, FinishReason, GeminiAction, ServiceTier, SseEvent,
+    Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
+    ChatMessage, ChatResponse, FinishReason, GeminiAction, ServiceTier, SseEvent,
     UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
@@ -371,22 +371,7 @@ async fn send_chat(
     action: GeminiAction,
     platform: Option<&dyn Bridge>,
 ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
-    if req
-        .extra
-        .get("modalities")
-        .and_then(Value::as_array)
-        .is_some_and(|modalities| {
-            modalities.iter().any(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("audio"))
-            })
-        })
-    {
-        return Err(BridgeError::UnsupportedCapability(
-            BridgeCapability::ChatAudioOutput,
-        ));
-    }
+    gemini_chat::refuse_audio_output(&req)?;
     let (req, legacy) = legacy_functions_as_tools(req)?;
     let fetched = fetch_media_urls(
         &req,

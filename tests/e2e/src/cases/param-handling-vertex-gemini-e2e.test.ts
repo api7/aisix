@@ -517,6 +517,27 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     });
   });
 
+  test("audio output is refused before anything is sent, whatever the protocol", async (ctx) => {
+    if (skip(ctx)) return;
+    for (const [path, body] of [
+      ["/v1/chat/completions", { messages: HI }],
+      ["/v1/responses", { input: "hi" }],
+    ] as const) {
+      for (const stream of [false, true]) {
+        const { result, sent } = await capture(() =>
+          post(path, { model: "pg-25-flash", ...body, stream, modalities: ["text", "audio"] }),
+        );
+        expect(result.status, `${path} stream=${stream}`).toBe(501);
+        expect(sent).toEqual([]);
+      }
+    }
+    // The Messages API has no such field, so a request never asks for audio.
+    const { sent } = await capture(() =>
+      post("/v1/messages", { model: "pg-25-flash", messages: HI, max_tokens: 10, modalities: ["audio"] }),
+    );
+    expect(sent[0].body.generationConfig).toEqual({ maxOutputTokens: 10 });
+  });
+
   test("the provider key's temperature range applies to generationConfig", async (ctx) => {
     if (skip(ctx)) return;
     for (const stream of [false, true]) {

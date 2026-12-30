@@ -142,6 +142,27 @@ enum GeminiJsonOutput {
     JsonSchema(serde_json::Value),
 }
 
+/// Refuse a chat request for audio output: a Chat answer has no place for the
+/// audio Gemini returns, so it would be generated, billed and lost.
+pub fn refuse_audio_output(req: &ChatFormat) -> Result<(), BridgeError> {
+    let asks_for_audio = req
+        .extra
+        .get("modalities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|modalities| {
+            modalities
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|name| name.eq_ignore_ascii_case("audio"))
+        });
+    if asks_for_audio {
+        return Err(BridgeError::UnsupportedCapability(
+            crate::bridge::BridgeCapability::ChatAudioOutput,
+        ));
+    }
+    Ok(())
+}
+
 /// Decide what `response_format` becomes.
 ///
 /// A `response_format` that is not an OpenAI one — not an object, or a

@@ -1071,6 +1071,7 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
+        gemini_chat::refuse_audio_output(&req)?;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         // Validate all URL-path tokens to keep operator-supplied
         // strings from injecting path segments / query params.
@@ -1974,6 +1975,7 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatChunkStream, BridgeError> {
+        gemini_chat::refuse_audio_output(&req)?;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
