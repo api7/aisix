@@ -463,6 +463,7 @@ dependencies = [
  "http 1.4.0",
  "jsonwebtoken",
  "reqwest 0.12.28",
+ "rustix",
  "rustls-pemfile",
  "serde",
  "serde_json",
