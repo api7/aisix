@@ -49,7 +49,7 @@
 //! - Vertex publishers index — <https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models>
 //! - Google Gemini Python SDK — <https://github.com/google-gemini/generative-ai-python>
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
 mod adc;

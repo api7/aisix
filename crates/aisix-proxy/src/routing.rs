@@ -765,7 +765,7 @@ where
                     let dispatched = refusal.is_none();
                     if !dispatched {
                         target_gate
-                            .settle_failed(member_reservation.take(), false)
+                            .settle_failed(request_reservation, member_reservation.take(), false)
                             .await;
                         target_gate.refund_unserved(request_reservation).await;
                     }
@@ -808,20 +808,11 @@ where
                     });
                 }
                 Err(e) => {
-                    // Several upstream calls can make one attempt; what the
-                    // ones before the failure cost counts as any usage does.
-                    let billed = aisix_gateway::response_tap::billed_prompt_tokens();
-                    if billed > 0 {
-                        let charge = aisix_ratelimit::TokenCharge::reported(u64::from(billed));
-                        request_reservation.add_tokens(charge);
-                        if let Some(member) = member_reservation.take() {
-                            member.commit_tokens(charge).await;
-                        }
-                    }
                     target_gate
                         .settle_failed(
+                            request_reservation,
                             member_reservation.take(),
-                            billed > 0 || crate::attempt::spent_a_request_from_proxy(&e),
+                            crate::attempt::spent_a_request_from_proxy(&e),
                         )
                         .await;
                     let (retryable, budget_covers) = match &e {

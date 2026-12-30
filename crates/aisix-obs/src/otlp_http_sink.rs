@@ -2101,7 +2101,7 @@ mod tests {
         bundle.end_attempt(1, true);
         let mut event = sample_event();
         event.attempt_index = 1;
-        SinkRecord::metadata_only(event).with_trace(Some(bundle.emission(true, 1, 250, true)))
+        SinkRecord::metadata_only(event).with_trace(Some(bundle.emission(true, 1, 250, true, None)))
     }
 
     #[tokio::test]
@@ -2258,7 +2258,7 @@ mod tests {
         bundle.start_attempt(0);
         bundle.end_attempt(0, true);
         let record = SinkRecord::metadata_only(event)
-            .with_trace(Some(bundle.emission(true, 0, 10, true)))
+            .with_trace(Some(bundle.emission(true, 0, 10, true, None)))
             .with_facts(Some(Arc::new(facts)));
         build_otlp_spans(&record, "exp-1")
     }
@@ -2476,8 +2476,8 @@ mod tests {
             // the SERVER span, then the only span of a traceless record.
             let mut spans = hierarchy_with(event.clone(), chat_facts());
             for dispatched in [true, false] {
-                let emission =
-                    crate::trace::RequestTraceBundle::new(None).emission(true, 0, 10, dispatched);
+                let emission = crate::trace::RequestTraceBundle::new(None)
+                    .emission(true, 0, 10, dispatched, None);
                 let record = SinkRecord::metadata_only(event.clone()).with_trace(Some(emission));
                 spans.extend(build_otlp_spans(&record, "x"));
             }

@@ -45,6 +45,7 @@ http.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 url.workspace = true
+rustix.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time", "test-util"] }
 wiremock.workspace = true
 tracing-subscriber.workspace = true

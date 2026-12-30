@@ -258,6 +258,10 @@ async fn async_main(cfg: Config) -> anyhow::Result<()> {
         );
     }
 
+    // Before the first listener or connection pool.
+    #[cfg(unix)]
+    raise_open_file_limit();
+
     // Keys that name no setting, and setting values that do nothing. Warned
     // about only now, because the subscriber above is what makes a warning
     // visible at all. An ignored key is reported whatever the log level: it
@@ -3159,6 +3163,61 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// client does not.
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Raise the open-file limit to the most this process may have. Failing to
+/// leaves the gateway serving under the limit it was started with.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use aisix_core::fd_limit;
+    let shown = |limit: Option<u64>| limit.map_or_else(|| "unlimited".into(), |n| n.to_string());
+    let before = shown(fd_limit::soft());
+    match fd_limit::raise() {
+        Ok(()) => tracing::info!(
+            before = %before,
+            after = %shown(fd_limit::soft()),
+            "open-file limit set to the hard limit"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            limit = %before,
+            "could not raise the open-file limit; the gateway keeps the one it was started with"
+        ),
+    }
+}
+
+/// How often [`warn_out_of_file_descriptors`] repeats itself. Every worker's
+/// listener fails to accept many times a second while descriptors are short.
+#[cfg(unix)]
+const OUT_OF_FDS_WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Report an accept that failed for want of a file descriptor, which clients
+/// see only as a gateway that does not respond. False for any other failure.
+#[cfg(unix)]
+fn warn_out_of_file_descriptors(label: &'static str, error: &std::io::Error) -> bool {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let cause = match error.raw_os_error() {
+        Some(libc::EMFILE) => "the gateway process is out of file descriptors",
+        Some(libc::ENFILE) => "the host is out of file descriptors",
+        _ => return false,
+    };
+    let now = std::time::Instant::now();
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    if last.is_some_and(|at| now.duration_since(at) < OUT_OF_FDS_WARN_INTERVAL) {
+        return true;
+    }
+    *last = Some(now);
+    drop(last);
+    let limit = aisix_core::fd_limit::soft()
+        .map_or_else(|| "unlimited".to_string(), |limit| limit.to_string());
+    tracing::warn!(
+        label,
+        %error,
+        limit = %limit,
+        "cannot accept new connections: {cause}; raise the open-file limit (nofile) or lower the \
+         number of open connections"
+    );
+    true
+}
+
 /// Accept and serve on `listener` until the drain ends, then wait for
 /// the connections still open to finish.
 ///
@@ -3243,7 +3302,13 @@ async fn accept_loop(
             // the SYN and the accept. Backing off keeps a listener that
             // cannot accept from spinning a core.
             Err(e) => {
-                tracing::debug!(label, error = %e, "accept failed");
+                #[cfg(unix)]
+                let reported = warn_out_of_file_descriptors(label, &e);
+                #[cfg(not(unix))]
+                let reported = false;
+                if !reported {
+                    tracing::debug!(label, error = %e, "accept failed");
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }

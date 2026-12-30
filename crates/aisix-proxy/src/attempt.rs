@@ -2,9 +2,10 @@
 //! endpoints (#655).
 //!
 //! Each upstream attempt — the initial try, a same-target retry, or a
-//! fallback to a different target — becomes its own `UsageEvent`. Failed
-//! attempts carry zero tokens + error info; the winning attempt carries
-//! the real tokens/cost. All attempts of one request share `request_id`
+//! fallback to a different target — becomes its own `UsageEvent`. A failed
+//! attempt carries its error info and the usage its upstream had reported
+//! by then, usually none; the winning attempt carries the answer's
+//! tokens/cost. All attempts of one request share `request_id`
 //! (the trace/group key) and are ordered by `index` — each attempt
 //! is its own per-call log event.
 //!
