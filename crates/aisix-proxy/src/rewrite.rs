@@ -236,6 +236,43 @@ mod tests {
         assert_eq!(get(router, "/livez").await, 200);
     }
 
+    /// Every answer passes the layers around the router and around its routes,
+    /// one that no handler gave included, and with the path rewritten first.
+    #[tokio::test]
+    async fn every_answer_carries_the_headers_of_every_layer() {
+        use tower::ServiceExt;
+
+        let router = router_with_rules(vec![rule("^/old/(.*)$", "/$1")]);
+        for prefix in ["", "/old"] {
+            for (method, path, expected, allow) in [
+                ("GET", "/livez", 200, None),
+                ("GET", "/no/such/path", 404, None),
+                ("GET", "/v1/chat/completions", 405, Some("POST")),
+                ("POST", "/v1/chat/completions", 401, None),
+            ] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("{prefix}{path}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                let header = |name| response.headers().get(name).map(|v| v.to_str().unwrap());
+                let case = format!("{method} {prefix}{path}");
+                assert_eq!(response.status(), expected, "{case}");
+                assert_eq!(header("allow"), allow, "{case}");
+                assert_eq!(
+                    header("x-aisix-request-id").map(str::len),
+                    Some(36),
+                    "{case}"
+                );
+                assert!(
+                    header("server").is_some_and(|v| v.starts_with("AISIX/")),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn host_scoping_uses_inbound_authority_and_first_complete_match_once() {
         use tower::ServiceExt;

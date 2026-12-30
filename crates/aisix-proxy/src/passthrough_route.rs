@@ -172,13 +172,20 @@ const DESCRIBES_RELAYED_BODY: &[&str] = &["content-encoding", "content-length", 
 /// `true` when any enabled route's `hosts` matches the request's inbound
 /// host. The cheap pre-routing probe [`host_dispatch`] uses to decide
 /// whether the request belongs to a foreign-host route at all.
-fn has_host_match(snapshot: &aisix_core::AisixSnapshot, host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
+///
+/// The request's host is only read when a route asks for one.
+fn has_host_match(snapshot: &aisix_core::AisixSnapshot, req: &Request) -> bool {
+    let mut host = None;
     snapshot
         .passthrough_routes
         .entries()
         .iter()
-        .any(|e| e.value.enabled && e.value.matches_host(host))
+        .filter(|e| e.value.enabled && e.value.hosts.is_some())
+        .any(|e| {
+            host.get_or_insert_with(|| inbound_host(req))
+                .as_deref()
+                .is_some_and(|host| e.value.matches_host(host))
+        })
 }
 
 #[derive(Clone)]
@@ -190,7 +197,7 @@ pub(crate) struct PassthroughDispatch;
 pub(crate) fn host_dispatch(state: &ProxyState, req: &mut Request) -> bool {
     let snapshot = state.snapshot.load();
     let path = req.uri().path();
-    let matched = has_host_match(&snapshot, inbound_host(req).as_deref())
+    let matched = has_host_match(&snapshot, req)
         || (req.method() == axum::http::Method::POST
             && crate::gemini::path(path).is_some()
             && match_route(&snapshot, None, path).is_some());
