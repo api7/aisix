@@ -16,7 +16,6 @@ use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::auth::AuthenticatedKey;
@@ -469,9 +468,9 @@ async fn dispatch(
                 let mut ctx = crate::dispatch::bridge_ctx(
                     request_id,
                     &target.id,
-                    Arc::new(target.model.clone()),
+                    target.model.clone(),
                     &pk_entry.id,
-                    Arc::new(pk_entry.value.clone()),
+                    &pk_entry,
                     Some(client_ctx),
                 );
                 if let Some(d) = timeouts.request {

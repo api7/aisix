@@ -1122,13 +1122,14 @@ pub(crate) fn require_api_key<'a>(
 pub(crate) fn bridge_ctx(
     request_id: &str,
     model_id: &str,
-    model: Arc<Model>,
+    model: impl Into<aisix_core::ResourceValue<Model>>,
     provider_key_id: &str,
-    provider_key: Arc<ProviderKey>,
+    provider_key: impl Into<aisix_core::ResourceValue<ProviderKey>>,
     client: Option<&crate::client_ip::ClientContext>,
 ) -> aisix_gateway::BridgeContext {
-    let ctx = aisix_gateway::BridgeContext::new(request_id, model, provider_key)
-        .with_resource_ids(model_id, provider_key_id);
+    let ctx =
+        aisix_gateway::BridgeContext::for_resources(request_id, model.into(), provider_key.into())
+            .with_resource_ids(model_id, provider_key_id);
     match client {
         Some(c) => ctx
             .with_client(c.caller.clone(), Some(c.headers.clone()))
@@ -1236,21 +1237,22 @@ pub(crate) fn upstream_body_is_sse(headers: &axum::http::HeaderMap) -> bool {
 /// that used to bound it lives only on the SSE branch. Pass the streaming
 /// budget here for that case; `None` where the request-level timeout is
 /// already in force.
-pub(crate) async fn json_body_within(
+pub(crate) fn json_body_within(
     resp: reqwest::Response,
     deadline: Option<std::time::Duration>,
     started: Instant,
-) -> Result<serde_json::Value, BridgeError> {
+) -> impl std::future::Future<Output = Result<serde_json::Value, BridgeError>> {
+    use futures::future::{Either, FutureExt};
     let read = aisix_gateway::upstream_json(resp, started);
     match deadline {
-        Some(d) => tokio::time::timeout(d, read)
-            .await
-            .map_err(|_| BridgeError::Timeout {
+        Some(d) => Either::Left(tokio::time::timeout(d, read).map(move |read| {
+            read.map_err(|_| BridgeError::Timeout {
                 elapsed_ms: d.as_millis() as u64,
                 cause: "upstream answered a streaming request with a JSON body that stalled"
                     .to_string(),
-            })?,
-        None => read.await,
+            })?
+        })),
+        None => Either::Right(read),
     }
 }
 

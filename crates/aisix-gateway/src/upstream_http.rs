@@ -519,12 +519,24 @@ pub async fn with_deadline<T>(
 /// arrives, which for a non-streaming call is the whole upstream wait, and
 /// the handler still holds its parsed request for retry and fallback; every
 /// other copy alive across that await is one more multiple of a request
-/// that can carry tens of MB of base64 images. `to_vec` grows its buffer by
-/// doubling, so the spare capacity is handed back before the buffer is held.
+/// that can carry tens of MB of base64 images. The text is written to a
+/// buffer the thread keeps, unless it was a large one, and copied once.
 pub fn json_body<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<bytes::Bytes> {
-    let mut buf = crate::json::to_vec(value)?;
-    buf.shrink_to_fit();
-    Ok(bytes::Bytes::from(buf))
+    const KEPT: usize = 64 * 1024;
+    thread_local! {
+        static BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut buf = BUF.take();
+    buf.clear();
+    let written = crate::json::append(&mut buf, value);
+    if buf.capacity() > KEPT {
+        written?;
+        buf.shrink_to_fit();
+        return Ok(bytes::Bytes::from(buf));
+    }
+    let body = written.map(|()| bytes::Bytes::copy_from_slice(&buf));
+    BUF.set(buf);
+    body
 }
 
 /// Same as [`transport_error_message`] for error types that aren't
@@ -589,6 +601,24 @@ mod tests {
         // included.
         let len = body.len();
         assert_eq!(Vec::from(body).capacity(), len);
+    }
+
+    #[test]
+    fn json_body_carries_nothing_over_from_the_body_before_it() {
+        struct Broken;
+        impl serde::Serialize for Broken {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+                s.serialize_seq(None)?.serialize_element("written")?;
+                Err(serde::ser::Error::custom("broken"))
+            }
+        }
+        let long = serde_json::json!({"model": "m", "input": "x".repeat(1_000)});
+        let short = serde_json::json!({"model": "m"});
+        json_body(&long).unwrap();
+        assert_eq!(json_body(&short).unwrap(), r#"{"model":"m"}"#);
+        assert!(json_body(&Broken).is_err());
+        assert_eq!(json_body(&short).unwrap(), r#"{"model":"m"}"#);
     }
 
     #[test]

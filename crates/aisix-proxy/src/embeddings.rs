@@ -24,7 +24,6 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::auth::AuthenticatedKey;
@@ -687,9 +686,9 @@ async fn dispatch(
                 let mut ctx = crate::dispatch::bridge_ctx(
                     request_id,
                     &target.id,
-                    Arc::new(target.model.clone()),
+                    target.model.clone(),
                     &pk_entry.id,
-                    Arc::new(pk_entry.value.clone()),
+                    &pk_entry,
                     Some(client_ctx),
                 );
                 if let Some(d) = timeouts.request {

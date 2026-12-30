@@ -39,6 +39,11 @@ pub(crate) fn to_vec<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>> {
 /// Compact JSON at the end of a buffer. `AS` is the place it is written to.
 struct Writer<'a, const AS: u8>(&'a mut Vec<u8>);
 
+/// [`to_vec`] at the end of `buf`.
+pub(crate) fn append<T: Serialize + ?Sized>(buf: &mut Vec<u8>, value: &T) -> Result<()> {
+    value.serialize(Writer::<VALUE>(buf))
+}
+
 const VALUE: u8 = 0;
 /// The key of an object, always a string.
 const KEY: u8 = 1;

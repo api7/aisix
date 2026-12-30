@@ -27,10 +27,12 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::ops::Range;
 
 use aisix_gateway::{ChatChunk, ChatFormat, ChatResponse, Logprobs, Role};
 use aisix_guardrails::Guardrail;
+use futures::future::Either;
 use serde_json::Value;
 
 /// detector name → masked-span count. Mirrors
@@ -484,7 +486,7 @@ pub(crate) struct Screening<'a> {
     pub monitor_hits: &'a mut Vec<aisix_core::models::GuardrailMonitorHit>,
 }
 
-impl Screening<'_> {
+impl<'a> Screening<'a> {
     /// Run the chain's members over `body` in chain order: a block ends it, so
     /// no later member runs or calls its service, and a mask is written into
     /// `body` before the next member reads it.
@@ -492,7 +494,26 @@ impl Screening<'_> {
     /// `whole` renders `body` as one text, told whether a mask has changed it
     /// since the call. `walk` rewrites the body's text slots with the
     /// guardrail it is given and returns the counts.
-    pub(crate) async fn run<B>(
+    pub(crate) fn run<'s, B, W, M>(
+        self,
+        body: &'s mut B,
+        whole: W,
+        walk: M,
+    ) -> impl Future<Output = Screened> + use<'a, 's, B, W, M>
+    where
+        W: for<'b> FnMut(&'b B, bool) -> WholeText<'b>,
+        M: FnMut(&dyn Guardrail, &mut B) -> RedactionCounts,
+    {
+        if self.chain.is_empty() {
+            return Either::Left(std::future::ready(Screened {
+                verdict: aisix_guardrails::GuardrailVerdict::Allow,
+                rewritten: false,
+            }));
+        }
+        Either::Right(Box::pin(self.run_steps(body, whole, walk)))
+    }
+
+    async fn run_steps<B>(
         self,
         body: &mut B,
         mut whole: impl for<'b> FnMut(&'b B, bool) -> WholeText<'b>,

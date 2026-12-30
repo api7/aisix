@@ -478,9 +478,9 @@ async fn dispatch(
                     let mut ctx = crate::dispatch::bridge_ctx(
                         request_id,
                         &target.id,
-                        std::sync::Arc::new(model.clone()),
+                        model.clone(),
                         &pk_entry.id,
-                        std::sync::Arc::new(pk_entry.value.clone()),
+                        &pk_entry,
                         Some(client_ctx),
                     );
                     ctx.deadline = timeouts.request;

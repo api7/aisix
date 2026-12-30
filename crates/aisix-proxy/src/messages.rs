@@ -898,9 +898,10 @@ async fn dispatch(
                 streaming: body["stream"] == true,
             }
             .bind(headroom.as_ref());
-            match crate::headroom::scope(
-                compression,
-                dispatch_to_target(
+            let caller = crate::request_metrics::Owned::from_auth(auth);
+            let answer = {
+                // Pinned here: `scope` would move it twice more.
+                let attempt = std::pin::pin!(dispatch_to_target(
                     state,
                     snapshot,
                     body,
@@ -911,7 +912,7 @@ async fn dispatch(
                     started,
                     attempt_started,
                     &auth.entry.id,
-                    &crate::request_metrics::Owned::from_auth(auth),
+                    &caller,
                     resolved_chain.clone(),
                     client,
                     AttemptInfo {
@@ -924,10 +925,10 @@ async fn dispatch(
                     &mut member_reservation,
                     redactions_out.clone(),
                     monitor_hits_out.clone(),
-                ),
-            )
-            .await
-            {
+                ));
+                crate::headroom::scope(compression, attempt).await
+            };
+            match answer {
                 Ok(mut outcome) => {
                     let latency_ms = crate::attribution::answered_attempt_ms(attempt_started);
                     // Feed the least_latency EWMA for this target. A stream
@@ -1157,7 +1158,7 @@ async fn dispatch_to_target(
     let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
 
     if !speaks_anthropic {
-        return cross_provider_dispatch(
+        return Box::pin(cross_provider_dispatch(
             state,
             snapshot,
             &body,
@@ -1180,7 +1181,7 @@ async fn dispatch_to_target(
             member_reservation,
             input_redactions,
             input_monitor_hits,
-        )
+        ))
         .await;
     }
 
@@ -2159,13 +2160,13 @@ async fn fill_missing_anthropic_metrics(
         upstream_model,
         crate::headroom::final_prompt(prompt),
     );
-    let filled = crate::token_estimate::fill_missing_recorded(
+    let filled = Box::pin(crate::token_estimate::fill_missing_recorded(
         est,
         metrics.usage_stats(),
         Some(output_text()),
         rate,
         attempt_started,
-    )
+    ))
     .await;
     if filled.estimated {
         metrics.prompt_tokens = filled.prompt_tokens;

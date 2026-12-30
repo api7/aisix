@@ -912,62 +912,65 @@ async fn dispatch(
                 streaming: body["stream"] == true,
             }
             .bind(headroom.as_ref());
-            let result = crate::headroom::scope(compression, async {
-                if crate::dispatch::responses_served_natively(
-                    snapshot,
-                    &target.model,
-                    declares_additional_tools,
-                ) {
-                    let native_body =
-                        crate::responses_affinity::strip_state_envelopes(attempt_body);
-                    responses_to_target(
-                        state,
+            let result = {
+                // Pinned here: `scope` would move it twice more.
+                let attempt = std::pin::pin!(async {
+                    if crate::dispatch::responses_served_natively(
                         snapshot,
-                        native_body.as_ref().unwrap_or(attempt_body),
-                        mark.sealed(sealer.clone(), &target.model.display_name),
                         &target.model,
-                        &target.id,
-                        timeouts,
-                        request_id,
-                        resolved_chain.clone(),
-                        started,
-                        attempt_started,
-                        &model_name,
-                        &auth.entry.id,
-                        client,
-                        attempt,
-                        &mut reservation,
-                        &mut member_reservation,
-                        redactions_out.clone(),
-                        monitor_hits_out.clone(),
-                    )
-                    .await
-                } else {
-                    responses_cross_provider_to_target(
-                        state,
-                        snapshot,
-                        attempt_body,
-                        mark,
-                        &target.model,
-                        &target.id,
-                        timeouts,
-                        request_id,
-                        resolved_chain.clone(),
-                        started,
-                        attempt_started,
-                        &model_name,
-                        &auth.entry.id,
-                        client,
-                        attempt,
-                        &mut reservation,
-                        &mut member_reservation,
-                        redactions_out.clone(),
-                        monitor_hits_out.clone(),
-                    )
-                    .await
-                }
-            })
-            .await;
+                        declares_additional_tools,
+                    ) {
+                        let native_body =
+                            crate::responses_affinity::strip_state_envelopes(attempt_body);
+                        responses_to_target(
+                            state,
+                            snapshot,
+                            native_body.as_ref().unwrap_or(attempt_body),
+                            mark.sealed(sealer.clone(), &target.model.display_name),
+                            &target.model,
+                            &target.id,
+                            timeouts,
+                            request_id,
+                            resolved_chain.clone(),
+                            started,
+                            attempt_started,
+                            &model_name,
+                            &auth.entry.id,
+                            client,
+                            attempt,
+                            &mut reservation,
+                            &mut member_reservation,
+                            redactions_out.clone(),
+                            monitor_hits_out.clone(),
+                        )
+                        .await
+                    } else {
+                        Box::pin(responses_cross_provider_to_target(
+                            state,
+                            snapshot,
+                            attempt_body,
+                            mark,
+                            &target.model,
+                            &target.id,
+                            timeouts,
+                            request_id,
+                            resolved_chain.clone(),
+                            started,
+                            attempt_started,
+                            &model_name,
+                            &auth.entry.id,
+                            client,
+                            attempt,
+                            &mut reservation,
+                            &mut member_reservation,
+                            redactions_out.clone(),
+                            monitor_hits_out.clone(),
+                        ))
+                        .await
+                    }
+                });
+                crate::headroom::scope(compression, attempt).await
+            };
             match result {
                 Ok(mut success) => {
                     let latency_ms = crate::attribution::answered_attempt_ms(attempt_started);
@@ -1466,7 +1469,7 @@ async fn responses_to_target(
 
     let azure = crate::dispatch::is_azure_key(&pk_entry.value);
     let (url, (auth_name, auth_hv), token_wait) = if azure {
-        crate::dispatch::azure_upstream(
+        Box::pin(crate::dispatch::azure_upstream(
             &pk_entry,
             &upstream_model,
             aisix_provider_azure_openai::AzureOperation::Responses,
@@ -1475,7 +1478,7 @@ async fn responses_to_target(
             } else {
                 timeouts.request
             },
-        )
+        ))
         .await
         .map_err(|e| {
             ProxyError::Bridge(crate::cooldown::note_failure(

@@ -16,7 +16,7 @@
 //! The trait is deliberately `async_trait` rather than GATs — ergonomic
 //! wins outweigh the boxing cost on the provider path.
 
-use aisix_core::{HeaderVars, Model, ProviderKey};
+use aisix_core::{HeaderVars, Model, ProviderKey, ResourceValue};
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use http::HeaderMap;
@@ -98,10 +98,10 @@ pub struct BridgeContext {
     pub request_id: String,
     /// The resolved Model — bridges read `model_name` (the upstream
     /// model id) and metadata (timeout, rate_limit) from here.
-    pub model: std::sync::Arc<Model>,
+    pub model: ResourceValue<Model>,
     /// The ProviderKey the Model references — bridges read `secret`
     /// (api key) and `api_base` (optional override) from here.
-    pub provider_key: std::sync::Arc<ProviderKey>,
+    pub provider_key: ResourceValue<ProviderKey>,
     /// Deadline for the entire upstream call. Bridges are expected to
     /// honour this by cancelling any in-flight HTTP request.
     ///
@@ -187,6 +187,15 @@ impl BridgeContext {
         request_id: impl Into<String>,
         model: std::sync::Arc<Model>,
         provider_key: std::sync::Arc<ProviderKey>,
+    ) -> Self {
+        Self::for_resources(request_id, model.into(), provider_key.into())
+    }
+
+    /// [`Self::new`] sharing what the snapshot holds.
+    pub fn for_resources(
+        request_id: impl Into<String>,
+        model: ResourceValue<Model>,
+        provider_key: ResourceValue<ProviderKey>,
     ) -> Self {
         Self {
             request_id: request_id.into(),
@@ -937,11 +946,11 @@ pub async fn upstream_error_within<F: std::future::Future<Output = BridgeError>>
     read: impl FnOnce(reqwest::Response) -> F,
 ) -> BridgeError {
     let Some(d) = deadline else {
-        return read(resp).await;
+        return Box::pin(read(resp)).await;
     };
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
-    tokio::time::timeout(d, read(resp))
+    tokio::time::timeout(d, Box::pin(read(resp)))
         .await
         .unwrap_or_else(|_| {
             let reason = format!("timed out after {}ms", d.as_millis());
@@ -1214,19 +1223,22 @@ impl<'de> serde::Deserialize<'de> for TopLevelError {
 /// Read a 2xx body and decode it as the success shape `T`, unless it
 /// reports an in-band error ([`in_band_error_in_body`]), which is returned
 /// instead. A body that is neither is [`BridgeError::UpstreamDecode`].
-pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
+pub fn decode_success_body<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     wire: UpstreamWire,
     started: std::time::Instant,
-) -> Result<T, BridgeError> {
-    let body = crate::upstream_body(resp)
-        .await
-        .map_err(|e| crate::upstream_http::upstream_body_read_error(&e, started))?;
-    if let Some(err) = in_band_error_in_body(&body, wire) {
-        return Err(err);
+) -> impl std::future::Future<Output = Result<T, BridgeError>> {
+    let body = crate::upstream_body(resp);
+    async move {
+        let body = body
+            .await
+            .map_err(|e| crate::upstream_http::upstream_body_read_error(&e, started))?;
+        if let Some(err) = in_band_error_in_body(&body, wire) {
+            return Err(err);
+        }
+        crate::json::from_slice(&body)
+            .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
     }
-    crate::json::from_slice(&body)
-        .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
 }
 
 /// [`capture_in_band_error`] over an already-parsed payload.
