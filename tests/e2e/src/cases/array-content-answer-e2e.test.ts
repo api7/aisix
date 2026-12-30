@@ -76,6 +76,16 @@ const reasoningReply = (part: unknown, withUsage = true) => ({
   ...(withUsage ? { usage: { prompt_tokens: 7, completion_tokens: 30, total_tokens: 37 } } : {}),
 });
 
+const REFUSAL = "I can't help with that.";
+const refusalReply = {
+  ...arrayReply(ANSWER),
+  choices: [{
+    index: 0,
+    message: { role: "assistant", content: null, refusal: REFUSAL, reasoning_content: THINKING },
+    finish_reason: "stop",
+  }],
+};
+
 // Long enough that its tokens dominate the estimate of an answer that
 // reports no usage.
 const LONG_THINKING = "Considering every European capital in turn before settling on one. ".repeat(20);
@@ -176,6 +186,7 @@ describe("an answer whose content is an array of parts", () => {
     up.mistral = await startOpenAiUpstream({ nonStreamBody: reasoningReply(REASONING_PARTS.mistral) });
     up.databricks = await startOpenAiUpstream({ nonStreamBody: reasoningReply(REASONING_PARTS.databricks) });
     up.mistralCached = await startOpenAiUpstream({ nonStreamBody: reasoningReply(REASONING_PARTS.mistral) });
+    up.refusal = await startOpenAiUpstream({ nonStreamBody: refusalReply });
     up.noUsage = await startOpenAiUpstream({
       nonStreamBody: reasoningReply({ type: "thinking", thinking: [{ type: "text", text: LONG_THINKING }] }, false),
     });
@@ -203,6 +214,7 @@ describe("an answer whose content is an array of parts", () => {
     await model("ac-cached", up.cached);
     await model("ac-mistral", up.mistral);
     await model("ac-databricks", up.databricks);
+    await model("ac-refusal", up.refusal);
     await model("ac-no-usage", up.noUsage);
     await model("ac-mistral-cached", up.mistralCached);
     await seed.createCachePolicy({ name: "ac-cache", enabled: true, applies_to: "model:ac-cached" });
@@ -282,6 +294,18 @@ describe("an answer whose content is an array of parts", () => {
     expect(span["aisix.content.response"]).toBeDefined();
     expect(span["aisix.content.response"].startsWith("array-answer-array-answer-")).toBe(true);
     expect(span["aisix.content_truncated"]).toBe("true");
+  });
+
+  test("a refusal reaches the content exporter as the answer", async (ctx) => {
+    if (!etcdReachable || !app || !otlpWide) return ctx.skip();
+    const probe = "refusal-capture-probe";
+    const res = await post(app, "/v1/chat/completions", {
+      model: "ac-refusal",
+      messages: [{ role: "user", content: probe }],
+    });
+    expect(res.status, await res.text()).toBe(200);
+    const [span] = await waitForSpans(otlpWide, (a) => promptOf(a).includes(probe), 1);
+    expect(span["gen_ai.output.messages"]).toContain(REFUSAL);
   });
 
   test("reaches the content exporter from a response-cache hit", async (ctx) => {

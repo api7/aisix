@@ -991,18 +991,18 @@ fn build_otlp_span<'a>(record: &'a SinkRecord, exporter_name: &'a str) -> Span<'
     merge_attributes(&mut attributes, inbound_request_attributes(record));
     let status = push_error_type(&mut attributes, client_error_type(event));
     Span {
-        attributes,
-        end_time_unix_nano: end_unix_nano.to_string(),
-        flags: None,
+        trace_id,
+        span_id,
+        name: operation_span_name(record),
         // SPAN_KIND_CLIENT: the gateway is the client of a remote model,
         // agent or MCP server.
         kind: 3,
-        name: operation_span_name(record),
-        parent_span_id: None,
-        span_id,
         start_time_unix_nano: start_unix_nano.to_string(),
+        end_time_unix_nano: end_unix_nano.to_string(),
+        flags: None,
+        attributes,
         status,
-        trace_id,
+        parent_span_id: None,
         trace_state: None,
     }
 }
@@ -1089,16 +1089,16 @@ fn build_otlp_spans<'a>(record: &'a SinkRecord, exporter_name: &'a str) -> Vec<S
             };
             let status = push_error_type(&mut attributes, error);
             Span {
-                attributes,
+                trace_id: trace_id.clone(),
+                span_id: span.span_id.to_hex(),
+                name,
+                kind,
+                start_time_unix_nano: span.start_unix_nano.to_string(),
                 end_time_unix_nano: span.end_unix_nano.to_string(),
                 flags: Some(span_flags(span, trace)),
-                kind,
-                name,
-                parent_span_id: span.parent_span_id.map(|parent| parent.to_hex()),
-                span_id: span.span_id.to_hex(),
-                start_time_unix_nano: span.start_unix_nano.to_string(),
+                attributes,
                 status,
-                trace_id: trace_id.clone(),
+                parent_span_id: span.parent_span_id.map(|parent| parent.to_hex()),
                 // The caller's tracestate belongs to the propagated context;
                 // it rides the SERVER span, the one that continues it.
                 trace_state: (span.role == SpanRole::Server)
@@ -1811,8 +1811,8 @@ fn push_content<'a>(
 }
 
 /// The parts of an `ExportTraceServiceRequest` this sink writes, in OTLP's JSON
-/// mapping. The fields are declared, and so written, in the order of their
-/// names. Text is borrowed from the record it reports.
+/// mapping. The fields are written in the order in which they are declared.
+/// Text is borrowed from the record it reports.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportRequest<'a> {
@@ -1846,19 +1846,19 @@ struct Scope<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Span<'a> {
-    attributes: Vec<Attribute<'a>>,
+    trace_id: String,
+    span_id: String,
+    name: String,
+    kind: u8,
+    start_time_unix_nano: String,
     end_time_unix_nano: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     flags: Option<u32>,
-    kind: u8,
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent_span_id: Option<String>,
-    span_id: String,
-    start_time_unix_nano: String,
+    attributes: Vec<Attribute<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<SpanStatus>,
-    trace_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_span_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_state: Option<&'a str>,
 }
@@ -2114,12 +2114,54 @@ mod tests {
     use serde_json::json;
 
     /// `encoded` as the tests read it. What goes out is written without
-    /// building this tree, whose keys are sorted: both have to be one text.
+    /// building this tree.
     fn tree(encoded: impl Serialize) -> Value {
-        let text = serde_json::to_string(&encoded).unwrap();
-        let tree: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(tree.to_string(), text);
-        tree
+        serde_json::to_value(encoded).unwrap()
+    }
+
+    #[test]
+    fn an_export_request_is_this_text() {
+        let texts = ["x".to_string(), "y\"".to_string()];
+        let span = Span {
+            trace_id: "t".into(),
+            span_id: "s".into(),
+            name: "n".into(),
+            kind: 3,
+            start_time_unix_nano: "1".into(),
+            end_time_unix_nano: "2".into(),
+            flags: Some(257),
+            attributes: vec![
+                attr_string("text", "v"),
+                attr_int("int", -7),
+                attr_double("double", 1.0),
+                attr_bool("bool", true),
+                attr_string_array("texts", &texts),
+            ],
+            status: Some(SpanStatus { code: STATUS_ERROR }),
+            parent_span_id: Some("p".into()),
+            trace_state: Some("k=v"),
+        };
+        let version = &*aisix_core::BUILD_VERSION;
+        assert_eq!(
+            serde_json::to_string(&otlp_export_request(vec![span], "svc")).unwrap(),
+            [
+                r#"{"resourceSpans":[{"resource":{"attributes":["#,
+                r#"{"key":"service.name","value":{"stringValue":"svc"}},"#,
+                r#"{"key":"service.version","value":{"stringValue":"VERSION"}}]},"#,
+                r#""scopeSpans":[{"scope":{"name":"aisix-obs.otlp_http_sink","version":"VERSION"},"#,
+                r#""spans":[{"traceId":"t","spanId":"s","name":"n","kind":3,"#,
+                r#""startTimeUnixNano":"1","endTimeUnixNano":"2","flags":257,"attributes":["#,
+                r#"{"key":"text","value":{"stringValue":"v"}},"#,
+                r#"{"key":"int","value":{"intValue":"-7"}},"#,
+                r#"{"key":"double","value":{"doubleValue":1.0}},"#,
+                r#"{"key":"bool","value":{"boolValue":true}},"#,
+                r#"{"key":"texts","value":{"arrayValue":{"values":["#,
+                r#"{"stringValue":"x"},{"stringValue":"y\""}]}}}],"#,
+                r#""status":{"code":2},"parentSpanId":"p","traceState":"k=v"}]}]}]}"#,
+            ]
+            .concat()
+            .replace("VERSION", version)
+        );
     }
 
     fn build_otlp_span(record: &SinkRecord, exporter_name: &str) -> Value {
@@ -2632,11 +2674,11 @@ mod tests {
         let span = build_otlp_span(&record(4096), "x");
         assert_eq!(
             attr(&span, "gen_ai.input.messages").unwrap()["stringValue"],
-            r#"[{"parts":[{"content":"hi","type":"text"}],"role":"user"}]"#
+            r#"[{"role":"user","parts":[{"type":"text","content":"hi"}]}]"#
         );
         assert_eq!(
             attr(&span, "gen_ai.output.messages").unwrap()["stringValue"],
-            r#"[{"finish_reason":"stop","parts":[{"content":"hello there","type":"text"}],"role":"assistant"}]"#
+            r#"[{"role":"assistant","parts":[{"type":"text","content":"hello there"}],"finish_reason":"stop"}]"#
         );
         assert!(attr(&span, "aisix.content.prompt").is_none());
 
@@ -2728,7 +2770,7 @@ mod tests {
         let cut = span(content(6));
         assert_eq!(
             attr(&cut, "gen_ai.output.messages").unwrap()["stringValue"],
-            r#"[{"finish_reason":"stop","parts":[{"content":"hello","type":"text"}],"role":"assistant"}]"#
+            r#"[{"role":"assistant","parts":[{"type":"text","content":"hello"}],"finish_reason":"stop"}]"#
         );
     }
 

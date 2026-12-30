@@ -95,6 +95,11 @@ pub enum InternalCallPurpose {
     SemanticCacheEmbedding,
     GuardrailEmbedding,
     HeadroomRedrive,
+    /// The images OpenAI's hosted `image_generation` tool made inside a
+    /// Responses answer. The upstream made this call, not the gateway: the
+    /// event names the image model and its tokens, which the answer's own
+    /// usage leaves out.
+    ImageGenerationTool,
 }
 
 impl InternalCallPurpose {
@@ -105,6 +110,7 @@ impl InternalCallPurpose {
             Self::SemanticCacheEmbedding => "semantic_cache_embedding",
             Self::GuardrailEmbedding => "guardrail_embedding",
             Self::HeadroomRedrive => "headroom_redrive",
+            Self::ImageGenerationTool => "image_generation_tool",
         }
     }
 }
@@ -432,8 +438,8 @@ pub struct UsageEvent {
     /// there — read it together with `attempt_index` before attributing
     /// the difference to anything.
     ///
-    /// Absent (0) on the non-terminal attempts of a request, and on any
-    /// path that never reached response delivery.
+    /// Absent (0) on the non-terminal attempts of a request, and on one the
+    /// client left before anything was delivered.
     ///
     /// `/a2a` is the one exception to the streaming rule above: it records
     /// the WHOLE stream, because an agent's stream of task updates is the
@@ -2456,6 +2462,11 @@ mod tests {
                 InternalCallPurpose::GuardrailEmbedding,
                 "guardrail_embedding",
             ),
+            (InternalCallPurpose::HeadroomRedrive, "headroom_redrive"),
+            (
+                InternalCallPurpose::ImageGenerationTool,
+                "image_generation_tool",
+            ),
         ] {
             assert_eq!(purpose.as_str(), wire);
             let ev = UsageEvent {
@@ -2663,17 +2674,15 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            // Alphabetical: the JSON object is read back through a sorted
-            // map, so this pins the field SET, which is the point.
             vec![
-                "direction",
-                "embedding_model",
                 "guardrail_name",
                 "hook",
-                "matched",
+                "direction",
                 "score",
                 "threshold",
+                "matched",
                 "top_example_index",
+                "embedding_model",
             ],
             "the entry has no field that could hold a text",
         );

@@ -449,19 +449,13 @@ async fn dispatch(
         |target, timeouts| {
             let body = &body;
             async move {
-                // Per #168: only OpenAI's API and Azure OpenAI serve the
-                // documented `/v1/images/generations` route + body shape.
-                // Anthropic has no image-generation API at all; Gemini's image
-                // generation lives at a different URL with a different body
-                // shape; DeepSeek doesn't expose image generation. Routing any
-                // other Model here would dispatch to an upstream that 404s, so
-                // reject explicitly with 400 at the gateway boundary.
-                if target.model.provider.as_deref() != Some("openai")
-                    && !crate::dispatch::references_azure_key(snapshot, &target.model)
-                {
+                // Per #168: a target whose key does not speak OpenAI's
+                // protocol has no `/v1/images/generations` to send this to,
+                // so it is refused here rather than by an upstream 404.
+                if !crate::dispatch::speaks_openai_images(snapshot, &target.model) {
                     return Err(ProxyError::InvalidRequest(format!(
                         "{} is not an OpenAI provider; \
-                         /v1/images/generations requires OpenAI or Azure OpenAI",
+                         /v1/images/generations requires OpenAI, Azure OpenAI or a provider key with the OpenAI adapter",
                         crate::routing::refused_model_label(model_name, &target.model)
                     )));
                 }

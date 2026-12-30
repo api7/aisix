@@ -18,9 +18,7 @@
 //! Reduction walks [`LADDER`] until the serialized result fits the cap.
 //! Non-JSON content — and pathological JSON that cannot fit even at the
 //! tightest rung — falls back to the historical UTF-8-safe byte cut, so
-//! the byte cap is always honored. Re-serialization orders object keys
-//! alphabetically (serde_json map ordering); accepted for over-cap
-//! payloads in exchange for keeping the structure intact.
+//! the byte cap is always honored.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -493,7 +491,7 @@ fn omit_media(v: &mut Value, response: bool) -> bool {
                     map.get_mut("data").is_some_and(omit_bare_base64)
                 }
                 Some("reasoning" | "compaction") if response => {
-                    map.remove("encrypted_content").is_some()
+                    map.shift_remove("encrypted_content").is_some()
                 }
                 _ => false,
             };

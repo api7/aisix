@@ -22,6 +22,8 @@ pub enum Wire {
     /// Bedrock Converse, its `additionalModelRequestFields` included (they
     /// merge into the model's own request body).
     Converse,
+    /// The OpenAI Responses body.
+    Responses,
 }
 
 impl Wire {
@@ -31,6 +33,7 @@ impl Wire {
             Self::OpenAiChat => &["messages"],
             Self::Anthropic => &["messages", "system"],
             Self::Converse => &["messages", "system"],
+            Self::Responses => &["input", "instructions", "prompt"],
         }
     }
 }
