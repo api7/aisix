@@ -261,7 +261,7 @@
           "type": "string"
         },
         "regex": {
-          "description": "Regular expression AISIX compiles when building the guardrail chain. An invalid pattern makes AISIX log and skip the guardrail.\n\nWhen the expression declares at least one capture group, a `mask` action rewrites only the first capture group of each match and keeps the rest of the match unchanged. Use this to replace a value while preserving its surrounding key or label, for example `\"version\"\\s*:\\s*\"([^\"]*)\"`. Without capture groups, the whole match is rewritten.",
+          "description": "Regular expression AISIX compiles when building the guardrail chain. With an invalid pattern, AISIX logs a warning and keeps the guardrail's last valid configuration in force. A guardrail that has none, because it is new or the gateway restarted, does not run.\n\nWhen the expression declares at least one capture group, a `mask` action rewrites only the first capture group of each match and keeps the rest of the match unchanged. Use this to replace a value while preserving its surrounding key or label, for example `\"version\"\\s*:\\s*\"([^\"]*)\"`. Without capture groups, the whole match is rewritten.",
           "minLength": 1,
           "type": "string"
         },
