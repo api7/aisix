@@ -612,7 +612,7 @@ describe("Headroom compression and remote CCR", () => {
     expect(metricDelta(before, after, "aisix_deployment_cooled_down_total", { model: SLOW_PROVIDER })).toBe(1);
   });
 
-  test("a CCR provider body deadline after success headers does not retry or cool the target", async (ctx) => {
+  test("a CCR provider body deadline after success headers fails over and cools the target", async (ctx) => {
     if (!app) return ctx.skip();
     const before = await scrapeMetrics(app.metricsUrl);
     const response = await generate(CHAT, SLOW_PROVIDER_BODY, { signal: AbortSignal.timeout(5_000) });
@@ -621,13 +621,9 @@ describe("Headroom compression and remote CCR", () => {
       status: response.status,
       upstreamModels: upstream.calls.map((call) => call.body.model),
       cooldowns: metricDelta(before, after, "aisix_deployment_cooled_down_total", { model: "headroom-slow-body-target" }),
-    }).toEqual({ status: 502, upstreamModels: [SLOW_PROVIDER_BODY], cooldowns: 0 });
-    expect((await response.json()).error.type).toBe("upstream_decode_error");
-    expect(headroom.calls.map((call) => call.path)).toEqual(["/v1/compress"]);
-    const [row] = await billedRows(response.headers.get("x-aisix-request-id"));
-    expect(row.get("error_class")).toBe("upstream_decode");
-    expect(row.get("provider_request_id")).toBe(SLOW_PROVIDER_BODY);
-    expect(row.get("response")).toContain(TRUNCATED_TEXT);
+    }).toEqual({ status: 200, upstreamModels: [SLOW_PROVIDER_BODY, CHAT.model, CHAT.model], cooldowns: 1 });
+    const failed = (await billedRows(response.headers.get("x-aisix-request-id"))).find((row) => row.get("status_code") === "504");
+    expect(failed?.get("error_class")).toBe("timeout");
   });
 
   test.for([LIMITED_MEMBER, LIMITED_PROVIDER_KEY])("$s rejects redrive at the actual target quota", async (entry, ctx) => {
