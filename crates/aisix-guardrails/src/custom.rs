@@ -257,8 +257,8 @@ impl CustomGuardrail {
         embedder: crate::GuardrailEmbedderSlot,
     ) -> Result<Self, crate::build::BuildError> {
         let row_name = row_name.into();
-        let hooked = validate(&cfg.script).map_err(crate::build::BuildError::ScriptCompile)?;
-        if !hooked {
+        let hooks = validate(&cfg.script).map_err(crate::build::BuildError::ScriptCompile)?;
+        if !hooks.input && !hooks.output {
             tracing::warn!(
                 guardrail_name = %row_name,
                 "custom guardrail script exports neither checkInput nor checkOutput; it \
@@ -874,14 +874,21 @@ impl Guardrail for CustomGuardrail {
 // Compilation
 // ---------------------------------------------------------------------------
 
-/// Parse a script, a well-formed ES module or an error, and report whether it
-/// exports a hook.
+/// Which hooks a script exports. It checks nothing in the other direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hooks {
+    pub input: bool,
+    pub output: bool,
+}
+
+/// Parse a script, a well-formed ES module or an error, and report the hooks
+/// it exports.
 ///
 /// Declaring a module parses it without evaluating it, so validation never
 /// runs a line the operator wrote. Used by the chain builder to refuse a
 /// script that does not compile; see the module docs for where that refusal
 /// is reported.
-pub fn validate(script: &str) -> Result<bool, CompileError> {
+pub fn validate(script: &str) -> Result<Hooks, CompileError> {
     let runtime = rquickjs::Runtime::new().map_err(|e| CompileError::Engine(e.to_string()))?;
     let context =
         rquickjs::Context::full(&runtime).map_err(|e| CompileError::Engine(e.to_string()))?;
@@ -889,9 +896,10 @@ pub fn validate(script: &str) -> Result<bool, CompileError> {
         Module::declare(ctx.clone(), MODULE_NAME, script)
             .catch(&ctx)
             .map_err(|e| CompileError::Syntax(e.to_string()))?;
-        Ok(["checkInput", "checkOutput"]
-            .iter()
-            .any(|hook| exports(&ctx, hook)))
+        Ok(Hooks {
+            input: exports(&ctx, "checkInput"),
+            output: exports(&ctx, "checkOutput"),
+        })
     })
 }
 
@@ -1561,20 +1569,28 @@ mod tests {
     #[tokio::test]
     async fn a_script_without_a_hook_is_warned_about() {
         use crate::call_error::testing::*;
-        for (script, hooked) in [
-            ("export function checkInput() {}", true),
-            ("export const checkOutput = async () => {};", true),
-            ("const f = () => {}; export { f as checkInput };", true),
-            ("function checkInput() {} export const helper = 1;", false),
-            ("throw new Error('boom');", false),
+        for (script, input, output) in [
+            ("export function checkInput() {}", true, false),
+            ("export const checkOutput = async () => {};", false, true),
+            (
+                "const f = () => {}; export { f as checkInput };",
+                true,
+                false,
+            ),
+            (
+                "function checkInput() {} export const helper = 1;",
+                false,
+                false,
+            ),
+            ("throw new Error('boom');", false, false),
         ] {
-            assert_eq!(validate(script), Ok(hooked), "{script}");
+            assert_eq!(validate(script), Ok(Hooks { input, output }), "{script}");
             let logged = capture_logs(|| async {
                 guardrail(&config(script), false);
             })
             .await;
             let warned = logged.contains("exports neither checkInput nor checkOutput");
-            assert_eq!(warned, !hooked, "{script}");
+            assert_eq!(warned, !input && !output, "{script}");
         }
     }
 

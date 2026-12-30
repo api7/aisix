@@ -382,6 +382,29 @@ describe("credentials read from Vault", () => {
     expect(sumMetric(samples, "aisix_secret_references_failing", { store: "unknown" })).toBe(1);
   });
 
+  test("a guardrail that does not build once its credential is there is reported, not refused for it", async (ctx) => {
+    if (!reachable) return ctx.skip();
+    const id = randomUUID();
+    // Only an attached guardrail is built.
+    const attachment = await seed.attachGuardrailToModel(id, randomUUID());
+    await seed.update("guardrails", id, {
+      name: "misbuilt",
+      enabled: true,
+      hook_point: "input",
+      kind: "openai_moderation",
+      endpoint: moderation.baseUrl,
+      api_key: ref("moderation"),
+      category_thresholds: { hate: 2 },
+    });
+    // Nothing is written after it: the read alone must bring the report.
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app.metricsUrl}/status/config`);
+      return (await res.text()).includes(id);
+    });
+    await seed.delete("guardrails", id);
+    await seed.delete("guardrail_attachments", attachment.id);
+  });
+
   test("a new version reaches requests and guardrail clients with no configuration change, and never half of it", async (ctx) => {
     if (!reachable) return ctx.skip();
     await vault.write(`${base}/main`, v2);

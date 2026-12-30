@@ -303,7 +303,12 @@ impl GuardrailInstances {
             embedder,
             salt.as_deref(),
         );
-        let (serving, stale_since) = match (&built, self.by_id.get(&entry.id)) {
+        // What stood in for a missing credential is not a version to go back to.
+        let earlier = (self.by_id.get(&entry.id)).filter(|slot| {
+            (slot.outcome.serving.as_ref())
+                .is_none_or(|(row, _)| row.value.unresolved_secret.is_none())
+        });
+        let (serving, stale_since) = match (&built, earlier) {
             (Err(_), Some(slot)) => (
                 slot.outcome.serving.clone(),
                 (slot.outcome.rejection.as_ref())
@@ -559,7 +564,7 @@ fn build_one_inner(
     if row.unresolved_secret.is_some() {
         return Ok(Some(Arc::new(crate::unresolved::UnresolvedGuardrail::new(
             row,
-        ))));
+        )?)));
     }
     match &row.config {
         GuardrailKind::Headroom(_) => Ok(None),
@@ -4764,6 +4769,39 @@ mod tests {
         let repaired = status.view();
         assert_eq!(repaired.state, aisix_core::ConfigState::Synced);
         assert_eq!(repaired.applied.unwrap().resource_counts["guardrails"], 1);
+    }
+
+    /// What stood in while a credential was unread is no version of the row.
+    #[test]
+    fn a_failed_build_does_not_go_back_to_the_stand_in() {
+        let snapshot = |unresolved| {
+            let snap = AisixSnapshot::new();
+            let mut row = parse(
+                r#"{"name": "g", "kind": "openai_moderation", "api_key": "", "category_thresholds": {"hate": 2.0}}"#,
+            );
+            row.unresolved_secret = unresolved;
+            snap.guardrails.insert(entry("g", "g-1", row));
+            snap
+        };
+        let mut instances = GuardrailInstances::default();
+        let mut build = |snap: &AisixSnapshot| {
+            let row = snap.guardrails.get_by_id("g-1").unwrap();
+            instances.instance(
+                &row,
+                None,
+                &GuardrailEmbedderSlot::default(),
+                &mut BuildReuse::default(),
+            )
+        };
+        let unread = build(&snapshot(Some(aisix_core::models::UnresolvedSecret {
+            store: "vault".into(),
+            field: "api_key".into(),
+            class: None,
+        })));
+        assert!(unread.serving.is_some() && unread.rejection.is_none());
+        let read = build(&snapshot(None));
+        assert!(read.serving.is_none());
+        assert!(read.rejection.unwrap().serving_stale_since.is_none());
     }
 
     /// The `hash` operator is salted from the environment's signing key, so a

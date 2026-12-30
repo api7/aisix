@@ -22,6 +22,13 @@ const RENEWAL_TICK: Duration = Duration::from_secs(5);
 /// Bound on a login or its renewal.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How old a login must be for a plain refusal to be answered with another
+/// one. Policies are bound to a token when it is issued, so a new token may
+/// be allowed more; but every login of a role costs a lease and perhaps a use
+/// of its SecretID, and a secret that stays forbidden is asked for again
+/// every minute.
+const STALE_LOGIN: Duration = Duration::from_secs(600);
+
 pub(super) struct VaultFetcher {
     http: reqwest::Client,
     config: VaultStoreConfig,
@@ -41,6 +48,7 @@ struct Login {
 
 struct Token {
     value: String,
+    issued_at: Instant,
     /// `None` when it does not expire, or nothing says when.
     expires_at: Option<Instant>,
     renew_at: Option<Instant>,
@@ -72,6 +80,7 @@ impl Token {
         let now = Instant::now();
         Self {
             value,
+            issued_at: now,
             expires_at: lease.map(|lease| now + lease),
             renew_at: lease.filter(|_| renewable).map(|lease| now + lease * 2 / 3),
         }
@@ -201,11 +210,16 @@ impl VaultFetcher {
         own.as_deref().or(self.config.namespace.as_deref())
     }
 
-    /// A login token, signing in when there is none or it is `refused`.
-    async fn token(&self, refused: Option<&str>) -> Result<String, SecretError> {
+    /// A login token, signing in when there is none or the one `refused` a
+    /// read is no longer any good.
+    async fn token(&self, refused: Option<(&str, &Answer)>) -> Result<String, SecretError> {
         let mut login = self.login.lock().await;
         if let Some(token) = &login.token {
-            if token.is_live() && refused != Some(token.value.as_str()) {
+            let replace = refused.is_some_and(|(value, answer)| {
+                value == token.value
+                    && (is_invalid_token(answer) || token.issued_at.elapsed() >= STALE_LOGIN)
+            });
+            if token.is_live() && !replace {
                 return Ok(token.value.clone());
             }
         }
@@ -341,7 +355,10 @@ impl VaultFetcher {
                     auth: Some(auth), ..
                 },
             ))) if status.is_success() => {
-                *token = Token::new(auth.client_token, auth.lease_duration, auth.renewable);
+                *token = Token {
+                    issued_at: token.issued_at,
+                    ..Token::new(auth.client_token, auth.lease_duration, auth.renewable)
+                };
             }
             _ => {
                 tracing::debug!(
@@ -408,8 +425,11 @@ impl SecretFetcher for VaultFetcher {
         let refused = |status| matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
         // The token may have been revoked, or lack a policy added since.
         if refused(status) && !matches!(self.config.auth, VaultAuth::Token { .. }) {
-            token = self.token(Some(&token)).await?;
-            (status, answer) = self.read(name, &token).await?;
+            let current = self.token(Some((&token, &answer))).await?;
+            if current != token {
+                token = current;
+                (status, answer) = self.read(name, &token).await?;
+            }
         }
         if refused(status) {
             return Err(if is_invalid_token(&answer) {
@@ -487,6 +507,12 @@ mod tests {
         received.iter().filter(|r| r.url.path() == at).count()
     }
 
+    async fn elapse(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
     const LOGIN: &str = "/v1/auth/approle/login";
     const RENEW: &str = "/v1/auth/token/renew-self";
     const SECRET: &str = "/v1/secret/data/openai";
@@ -561,11 +587,44 @@ mod tests {
         assert_eq!(read(&fetcher).await.unwrap(), "a");
         assert_eq!(requests(&server, LOGIN).await, 1);
         drop(t1);
+        elapse(601).await;
         assert_eq!(read(&fetcher).await.unwrap(), "b");
         assert_eq!(requests(&server, LOGIN).await, 2);
-        // Refused with a fresh login too: it is the policy.
+        // Refused with a fresh login: it is the policy, however often it is
+        // asked again.
+        for _ in 0..5 {
+            assert_eq!(read(&fetcher).await, Err("permission_denied"));
+        }
+        assert_eq!(requests(&server, LOGIN).await, 2);
+        elapse(601).await;
         assert_eq!(read(&fetcher).await, Err("permission_denied"));
         assert_eq!(requests(&server, LOGIN).await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_token_the_server_no_longer_knows_is_replaced_whatever_its_age() {
+        let server = MockServer::builder().start().await;
+        for token in ["t1", "t2"] {
+            Mock::given(path(LOGIN))
+                .respond_with(login(token, 3600))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path(SECRET))
+            .and(header("X-Vault-Token", "t1"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({"errors": ["permission denied", "invalid token"]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path(SECRET))
+            .respond_with(secret("b"))
+            .mount(&server)
+            .await;
+        let fetcher = fetcher(&config(&server, approle()));
+        assert_eq!(read(&fetcher).await.unwrap(), "b");
     }
 
     #[tokio::test]
@@ -614,11 +673,6 @@ mod tests {
             .mount(&server)
             .await;
         let fetcher = fetcher(&config(&server, approle()));
-        let elapse = |seconds| async move {
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(seconds)).await;
-            tokio::time::resume();
-        };
         read(&fetcher).await.unwrap();
         fetcher.renew_if_due().await;
         assert_eq!(requests(&server, RENEW).await, 0);

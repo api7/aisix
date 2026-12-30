@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use aisix_core::models::{
-    CredentialFields, SecretErrorClass, SecretRef, UnresolvedSecret, FILE_STORE,
+    is_header_field, CredentialFields, SecretErrorClass, SecretRef, UnresolvedSecret, FILE_STORE,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::snapshot::ResourceTable;
@@ -51,10 +51,40 @@ struct Reference {
     parsed: Result<SecretRef, &'static str>,
 }
 
+impl Reference {
+    fn part(&self, parsed: &SecretRef) -> Part {
+        Part {
+            key: parsed.key.clone(),
+            header: is_header_field(&self.field),
+        }
+    }
+}
+
+/// What one field takes from a secret.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Part {
+    key: Option<String>,
+    /// Whether it becomes the value of an HTTP header.
+    header: bool,
+}
+
+impl Part {
+    fn of(&self, value: &SecretValue) -> Result<String, SecretError> {
+        let text = value.select(self.key.as_deref())?;
+        if self.header && reqwest::header::HeaderValue::from_str(&text).is_err() {
+            return Err(SecretError::new(
+                SecretErrorClass::InvalidValue,
+                "the value cannot be sent as an HTTP header",
+            ));
+        }
+        Ok(text)
+    }
+}
+
 /// All that a row takes from one secret.
 struct Group {
     secret: SecretKey,
-    keys: BTreeSet<Option<String>>,
+    parts: BTreeSet<Part>,
     /// Only a read that started after this has a value for the group: the
     /// reference may have been written because the secret just changed.
     after: u64,
@@ -131,9 +161,9 @@ impl Group {
         let changed = self.held.as_ref().is_none_or(|held| {
             !Arc::ptr_eq(&held.value, value)
                 && self
-                    .keys
+                    .parts
                     .iter()
-                    .any(|key| held.value.select(key.as_deref()) != value.select(key.as_deref()))
+                    .any(|part| part.of(&held.value) != part.of(value))
         });
         self.held = Some(Held {
             read,
@@ -144,9 +174,7 @@ impl Group {
     }
 
     fn missing(&self, value: &SecretValue) -> Option<SecretError> {
-        self.keys
-            .iter()
-            .find_map(|key| value.select(key.as_deref()).err())
+        self.parts.iter().find_map(|part| part.of(value).err())
     }
 }
 
@@ -160,15 +188,19 @@ impl<T: CredentialFields> Version<T> {
         now: u64,
     ) -> Self {
         let mut groups: Vec<Group> = Vec::new();
-        for reference in references.iter().filter_map(|r| r.parsed.as_ref().ok()) {
+        for field in &references {
+            let Ok(reference) = &field.parsed else {
+                continue;
+            };
+            let part = field.part(reference);
             let secret = (reference.store.clone(), reference.name.clone());
             match groups.iter_mut().find(|group| group.secret == secret) {
                 Some(group) => {
-                    group.keys.insert(reference.key.clone());
+                    group.parts.insert(part);
                 }
                 None => groups.push(Group {
                     secret,
-                    keys: [reference.key.clone()].into(),
+                    parts: [part].into(),
                     after: now,
                     held: None,
                 }),
@@ -178,7 +210,7 @@ impl<T: CredentialFields> Version<T> {
             let inherited = older
                 .iter()
                 .flat_map(|version| &version.groups)
-                .filter(|old| old.secret == group.secret && group.keys.is_subset(&old.keys))
+                .filter(|old| old.secret == group.secret && group.parts.is_subset(&old.parts))
                 .max_by_key(|old| (old.held.as_ref().map(|held| held.read), old.after));
             if let Some(old) = inherited {
                 group.after = old.after;
@@ -243,7 +275,7 @@ impl<T: CredentialFields> Version<T> {
                 .outcome(&group.secret)
                 .filter(|outcome| group.held.is_some() || outcome.read > group.after)
                 .and_then(|outcome| match &outcome.result {
-                    Ok(value) => value.select(parsed.key.as_deref()).err(),
+                    Ok(value) => reference.part(parsed).of(value).err(),
                     Err(error) => Some(error.clone()),
                 });
             if error.is_none() && group.held.is_some() {

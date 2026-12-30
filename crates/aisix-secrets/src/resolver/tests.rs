@@ -49,6 +49,9 @@ impl SecretObserver for Counted {
             .unwrap()
             .insert(format!("{store} failing"), count);
     }
+    fn applied(&self) {
+        *self.0.lock().unwrap().entry("applied".into()).or_default() += 1;
+    }
 }
 
 struct Bench {
@@ -575,6 +578,76 @@ async fn a_store_logs_in_with_a_credential_from_a_file() {
         .api_key("k2")
         .unwrap_err()
         .contains("(invalid_reference)"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_whose_own_reference_is_refused_says_so_and_holds_nothing_up() {
+    let mut bench = Bench::new(None);
+    bench.put(STORE, "s", vault("$secret://file/../x"));
+    bench.put(KEY, "k", key("$secret://vault/a#k"));
+    soon().await;
+    assert!(bench
+        .api_key("k")
+        .unwrap_err()
+        .contains("(invalid_reference)"));
+    assert!(bench.resolver.has_started());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reference_the_store_is_not_asked_for_does_not_hold_start_up() {
+    let bench = Bench::new(None);
+    let mut snapshot = AisixSnapshot::default();
+    let stores = ResourceTable::new();
+    let row = serde_json::from_value(vault("t")).unwrap();
+    stores.insert(ResourceEntry::new("s", row, 1));
+    snapshot.secret_stores = Arc::new(stores);
+    let keys = ResourceTable::new();
+    let row = serde_json::from_value(key("$secret://vault/a/../b#k")).unwrap();
+    keys.insert(ResourceEntry::new("k", row, 1));
+    snapshot.provider_keys = Arc::new(keys);
+    bench.source.store(snapshot);
+    bench.resolver.source_changed();
+    assert!(bench.resolver.has_started());
+    assert_eq!(bench.reads(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_header_value_is_literal_and_fit_for_a_header() {
+    let mut bench = Bench::with_store();
+    bench.hold("a", json!({"k": "p${request.id}"}));
+    bench.put(
+        KEY,
+        "k",
+        json!({"display_name": "k", "api_key": "x", "request": {
+            "default_headers": {"x-auth": "$secret://vault/a#k", "x-id": "${request.id}"}}}),
+    );
+    soon().await;
+    let request = |bench: &Bench| {
+        let snapshot = bench.resolver.handle().load();
+        let row = snapshot.provider_keys.get_by_id("k").unwrap();
+        row.value.request.clone().unwrap()
+    };
+    let resolved = request(&bench);
+    assert_eq!(resolved.default_headers["x-auth"], "p${request.id}");
+    assert_eq!(resolved.literal_headers, ["x-auth".to_owned()].into());
+    assert_eq!(bench.count("applied"), 1);
+
+    bench.hold("a", json!({"k": "two\nlines"}));
+    refresh().await;
+    assert_eq!(
+        request(&bench).default_headers["x-auth"],
+        "p${request.id}",
+        "the last value stays"
+    );
+    assert_eq!(
+        bench.failing(),
+        [(
+            "request.default_headers.x-auth".to_owned(),
+            "invalid_value",
+            true
+        )]
+    );
+    assert_eq!(bench.count("applied"), 1);
 }
 
 #[tokio::test(start_paused = true)]

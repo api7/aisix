@@ -81,10 +81,8 @@ pub(crate) fn sign_in_server(snapshot: &AisixSnapshot, name: &str) -> Option<Use
     let server = &entry.value;
     (server.enabled
         && server.server_type == McpServerType::Mcp
-        && server.auth_type == McpAuthType::OAuth2AuthorizationCode
-        // Without its secret it would sign in as another kind of client.
-        && server.unresolved_secret.is_none())
-    .then(|| UserOAuthServer::new(&entry.id, server))
+        && server.auth_type == McpAuthType::OAuth2AuthorizationCode)
+        .then(|| UserOAuthServer::new(&entry.id, server))
 }
 
 /// How the environment's `oauth2_authorization_code` servers sign users in.

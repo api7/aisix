@@ -102,6 +102,13 @@ impl BackgroundChecks {
                 continue;
             };
             checked.insert(entry.id.as_str());
+            // Without the credential there is nothing to check yet, and the
+            // check is due as soon as it is there.
+            let provider_key = (model.provider_key_id.as_deref())
+                .and_then(|id| snapshot.provider_keys.get_by_id(id));
+            if provider_key.is_some_and(|key| key.value.unresolved_secret.is_some()) {
+                continue;
+            }
             let interval = Duration::from_secs(cfg.interval_seconds);
             if self
                 .latest
@@ -371,6 +378,48 @@ mod tests {
         let status = tracker.status("m-1");
         assert_eq!(status.status, crate::RuntimeStatus::Unhealthy);
         assert_eq!(status.last_check_status, Some(503));
+    }
+
+    #[tokio::test]
+    async fn a_model_without_its_credential_is_checked_once_it_is_there() {
+        let upstream = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("down"))
+            .expect(1)
+            .mount(&upstream)
+            .await;
+        let hub = Arc::new(Hub::new());
+        hub.register_specialized("openai", Arc::new(openai_test_bridge()));
+        let tracker = Arc::new(ModelRuntimeStatusTracker::new());
+        let mut checks = BackgroundChecks::new(hub, tracker.clone());
+
+        let snapshot = Arc::new(AisixSnapshot::new());
+        let resolved = provider_key_entry("pk-1", &upstream.uri());
+        let mut unread = resolved.value.clone();
+        unread.unresolved_secret = Some(aisix_core::models::UnresolvedSecret {
+            store: "vault".into(),
+            field: "api_key".into(),
+            class: None,
+        });
+        snapshot
+            .provider_keys
+            .insert(ResourceEntry::new("pk-1", unread, 1));
+        snapshot
+            .models
+            .insert(direct_model_entry("m-1", "bg-model", "pk-1", true, &[]));
+        checks.start_due(&snapshot);
+        checks.finish().await;
+        assert_ne!(
+            tracker.status("m-1").status,
+            crate::RuntimeStatus::Unhealthy
+        );
+
+        // Well within the interval.
+        snapshot.provider_keys.insert(resolved);
+        checks.start_due(&snapshot);
+        checks.finish().await;
+        assert_eq!(tracker.status("m-1").last_check_status, Some(503));
     }
 
     #[tokio::test]

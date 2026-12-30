@@ -8,13 +8,16 @@ use aisix_core::models::{Guardrail as DomainGuardrail, GuardrailHookPoint, Guard
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 
+use crate::build::BuildError;
+use crate::custom::Hooks;
 use crate::{Guardrail, GuardrailVerdict, StreamOutputPolicy, DEFAULT_STREAM_OUTPUT_BUFFER_BYTES};
 
 const TAG: &str = "secret_unresolved";
 
 pub(crate) struct UnresolvedGuardrail {
     kind: &'static str,
-    hook_point: GuardrailHookPoint,
+    on_input: bool,
+    on_output: bool,
     fail_open: bool,
     output_fail_open: bool,
     /// A script's verdict can be about something other than text.
@@ -22,10 +25,22 @@ pub(crate) struct UnresolvedGuardrail {
 }
 
 impl UnresolvedGuardrail {
-    pub(crate) fn new(row: &DomainGuardrail) -> Self {
-        Self {
+    pub(crate) fn new(row: &DomainGuardrail) -> Result<Self, BuildError> {
+        // A script checks only what it exports, and one that does not compile
+        // is that problem whatever its secrets are.
+        let hooks = match &row.config {
+            GuardrailKind::Custom(cfg) => {
+                crate::custom::validate(&cfg.script).map_err(BuildError::ScriptCompile)?
+            }
+            _ => Hooks {
+                input: true,
+                output: true,
+            },
+        };
+        Ok(Self {
             kind: row.config.kind_str(),
-            hook_point: row.hook_point,
+            on_input: hooks.input && row.hook_point != GuardrailHookPoint::Output,
+            on_output: hooks.output && row.hook_point != GuardrailHookPoint::Input,
             fail_open: row.fail_open,
             output_fail_open: match &row.config {
                 GuardrailKind::Bedrock(cfg) => cfg.output_fail_open,
@@ -44,7 +59,7 @@ impl UnresolvedGuardrail {
                 | GuardrailKind::Headroom(_) => row.fail_open,
             },
             judges_without_text: matches!(row.config, GuardrailKind::Custom(_)),
-        }
+        })
     }
 
     fn verdict(&self, runs: bool, text: bool, fail_open: bool) -> GuardrailVerdict {
@@ -65,11 +80,11 @@ impl Guardrail for UnresolvedGuardrail {
     }
 
     fn runs_on_input(&self) -> bool {
-        self.hook_point != GuardrailHookPoint::Output
+        self.on_input
     }
 
     fn runs_on_output(&self) -> bool {
-        self.hook_point != GuardrailHookPoint::Input
+        self.on_output
     }
 
     fn fails_closed_on_input(&self) -> bool {
@@ -120,7 +135,7 @@ mod tests {
     use crate::{build::build_one, GuardrailEmbedderSlot};
 
     /// Every kind that holds a credential, as its row looks while the
-    /// credential is missing,.
+    /// credential is missing.
     fn kinds() -> Vec<Value> {
         vec![
             json!({"kind": "bedrock", "guardrail_id": "g", "guardrail_version": "1",
@@ -138,8 +153,8 @@ mod tests {
             json!({"kind": "lakera", "api_key": ""}),
             json!({"kind": "openai_moderation", "api_key": ""}),
             json!({"kind": "custom", "secrets": {"TOKEN": ""}, "script":
-                   "async function checkInput() { return { action: 'allow' }; }\n\
-                    async function checkOutput() { return { action: 'allow' }; }"}),
+                   "export async function checkInput() { return { action: 'allow' }; }\n\
+                    export async function checkOutput() { return { action: 'allow' }; }"}),
         ]
     }
 
@@ -210,6 +225,19 @@ mod tests {
             let open = build(&config, json!({"output_fail_open": true}));
             assert_eq!(open.check_output(&response("hi")).await, bypass, "{config}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_script_is_missed_only_where_it_checks_something() {
+        let config = json!({"kind": "custom", "secrets": {"TOKEN": ""}, "script":
+            "export function checkInput() { return { action: 'allow' }; }"});
+        let input = build(&config, json!({"fail_open": false}));
+        assert!(input.check_input(&request("hi")).await.is_block());
+        assert!(!input.runs_on_output());
+        assert_eq!(
+            input.check_output(&response("hi")).await,
+            GuardrailVerdict::Allow
+        );
     }
 
     #[tokio::test]

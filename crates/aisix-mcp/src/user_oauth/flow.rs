@@ -333,6 +333,7 @@ impl UserOAuthManager {
         code_challenge: &str,
         scope: Option<&str>,
     ) -> Result<(String, UpstreamLeg), UserOAuthFailure> {
+        server.require_client_secret()?;
         let endpoints = self.discovery.endpoints(server).await?;
         let authorization_endpoint = endpoints
             .authorization
@@ -486,6 +487,9 @@ impl UserOAuthManager {
         leg: UpstreamLeg,
         code_verifier: &str,
     ) -> Result<(), RedeemError> {
+        server
+            .require_client_secret()
+            .map_err(|_| RedeemError::Unavailable)?;
         let token_endpoint = self
             .discovery
             .token_endpoint(server, leg.issuer.as_deref())

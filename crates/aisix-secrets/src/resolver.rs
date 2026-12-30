@@ -26,6 +26,9 @@ const FETCHES_PER_STORE: usize = 8;
 /// How often a file is read again. Local, so far more often than a store.
 const FILE_REFRESH: Duration = Duration::from_secs(10);
 
+/// The read of an [`Outcome`] the store was not asked for.
+const REFUSED: u64 = u64::MAX;
+
 /// The store label of a reference too malformed to name one.
 const NO_STORE: &str = "unknown";
 
@@ -35,6 +38,8 @@ pub trait SecretObserver: Send + Sync {
     fn fetched(&self, store: &str, result: &'static str);
     /// `count` references to `store` have a failing last read.
     fn failing(&self, store: &str, count: usize);
+    /// Values that were read are in effect, without the source publishing.
+    fn applied(&self) {}
 }
 
 /// The state of every store and reference of the live configuration.
@@ -340,6 +345,11 @@ impl SecretResolver {
         state.tables.secret_stores.render(&state.secrets);
         state.update_stores();
         state.update_secrets();
+        // A store's own reference can turn out to be refused only now.
+        if state.tables.secret_stores.render(&state.secrets) {
+            state.update_stores();
+            state.update_secrets();
+        }
         let mut changed = false;
         for_each_table!(state.tables, table => {
             changed |= table.render(&state.secrets);
@@ -515,6 +525,7 @@ impl SecretResolver {
         }
         if self.settle(&mut state) {
             self.publish(&state);
+            self.observer.applied();
         }
     }
 }
@@ -593,7 +604,7 @@ impl State {
                 *secret = Secret {
                     // Holds whenever the reference was written.
                     outcome: Some(Outcome {
-                        read: u64::MAX,
+                        read: REFUSED,
                         result: Err(error),
                     }),
                     ..Secret::default()
@@ -616,7 +627,9 @@ impl State {
 
     fn every_store_answered(&self) -> bool {
         self.secrets.0.iter().all(|((store, _), secret)| {
-            secret.outcome.is_some() && self.stores.get(store).is_none_or(|store| store.answered)
+            secret.outcome.as_ref().is_some_and(|outcome| {
+                outcome.read == REFUSED || self.stores.get(store).is_none_or(|store| store.answered)
+            })
         })
     }
 

@@ -232,6 +232,12 @@ pub trait CredentialFields: Resource + Clone {
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret>;
 }
 
+/// Whether the credential field at `path` is sent as the value of an HTTP
+/// header it names itself.
+pub fn is_header_field(path: &str) -> bool {
+    path.starts_with("request.default_headers.") || path.starts_with("headers.")
+}
+
 /// Every string below `value`, at any depth.
 fn visit_strings(path: &str, value: &mut Value, visit: &mut VisitCredential<'_>) {
     match value {
@@ -268,7 +274,11 @@ impl CredentialFields for ProviderKey {
             return;
         };
         for (name, value) in &mut request.default_headers {
+            let written = value.clone();
             visit(&format!("request.default_headers.{name}"), value);
+            if SecretRef::is_mentioned(&written) && *value != written {
+                request.literal_headers.insert(name.clone());
+            }
         }
         for (name, value) in &mut request.default_body_fields {
             visit_strings(&format!("request.default_body_fields.{name}"), value, visit);

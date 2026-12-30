@@ -126,7 +126,9 @@ pub use schema::{
     validate_usage_accounting, validate_usage_accounting_lenient, validate_user,
     validate_user_lenient, SchemaError,
 };
-pub use secret_ref::{CredentialFields, SecretErrorClass, SecretRef, UnresolvedSecret, FILE_STORE};
+pub use secret_ref::{
+    is_header_field, CredentialFields, SecretErrorClass, SecretRef, UnresolvedSecret, FILE_STORE,
+};
 pub use secret_store::{
     AwsStoreAuth, AwsStoreConfig, AzureStoreAuth, AzureStoreConfig, GcpStoreAuth, GcpStoreConfig,
     SecretStore, SecretStoreType, VaultAuth, VaultStoreConfig,

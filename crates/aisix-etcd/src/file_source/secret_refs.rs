@@ -53,7 +53,15 @@ pub(super) fn check(entries: &[RawEntry]) -> Vec<ChannelError> {
             "provider_keys" => credentials::<ProviderKey>(document),
             "mcp_servers" => credentials::<McpServer>(document),
             "a2a_agents" => credentials::<A2aAgent>(document),
-            "guardrails" => credentials::<Guardrail>(document),
+            "guardrails" => credentials::<Guardrail>(document).map(|mut fields| {
+                // The loader makes a Headroom guardrail of a row that carries
+                // one's settings beside another kind.
+                let key = document.pointer("/headroom/api_key");
+                if let Some(key) = key.and_then(Value::as_str) {
+                    fields.push(("headroom.api_key".to_owned(), key.to_owned()));
+                }
+                fields
+            }),
             "observability_exporters" => credentials::<ObservabilityExporter>(document),
             "oidc_providers" => credentials::<OidcProvider>(document),
             "secret_stores" => credentials::<SecretStore>(document),
@@ -193,6 +201,21 @@ secret_stores:
                 "{api_key}"
             );
         }
+    }
+
+    #[test]
+    fn a_headroom_row_written_beside_another_kind_loads() {
+        let errors = errors(
+            r#"
+guardrails:
+  - id: 0b6f3c1e-2f0a-4c5e-9d55-7d1a8b0c2e13
+    name: h
+    kind: pii
+    hook_point: input
+    headroom: {api_base: "http://headroom.test", api_key: "$secret://vault/h#k"}
+"#,
+        );
+        assert_eq!(errors, [""; 0]);
     }
 
     #[test]

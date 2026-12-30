@@ -2003,6 +2003,23 @@ describe("a login client secret read from a secret store", () => {
       provider.claims = claimsOf("alice");
       await signInByHand(main);
       expect(provider.tokenRequests.map((r) => r.client_secret)).toEqual(["login-secret"]);
+
+      // An MCP server missing its own secret still says how to sign in, so
+      // that clients keep what they have.
+      await seed.update("mcp_servers", randomUUID(), {
+        name: "unread",
+        type: "mcp",
+        url: upstream.mcpUrl,
+        auth_type: "oauth2_authorization_code",
+        client_id: "c",
+        secret: "$secret://file/absent",
+        authorization_url: `${upstream.url}/authorize`,
+        token_url: `${upstream.url}/token`,
+      });
+      const base = app.proxyUrl;
+      await waitConfigPropagation(
+        async () => (await fetch(`${base}/.well-known/oauth-protected-resource/mcp/unread`)).status === 200,
+      );
     } finally {
       await app?.exit();
       await upstream.close();

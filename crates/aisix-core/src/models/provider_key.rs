@@ -13,7 +13,7 @@
 //! etcd path: `{prefix}/provider_keys/{uuid}`. Secondary index on
 //! `display_name`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -637,6 +637,11 @@ pub struct RequestOverrides {
     /// (`content-type`, `content-encoding`, `content-length`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub default_headers: HashMap<String, String>,
+
+    /// The names in `default_headers` whose value was read from a secret
+    /// store. Such a value is never a template. Never part of the document.
+    #[serde(skip)]
+    pub literal_headers: HashSet<String>,
 
     /// Inbound client headers forwarded to the upstream, as single-`*`
     /// glob patterns matched case-insensitively against the header name

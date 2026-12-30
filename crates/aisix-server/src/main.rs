@@ -816,11 +816,15 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // Consumers read the resolver's snapshot, which has the values of
     // secrets in place of the references. The source's own is kept for the
     // resource reads, which show references.
-    let resolve_secrets = |source: &aisix_core::SnapshotHandle<aisix_core::AisixSnapshot>| {
+    let resolve_secrets = |source: &aisix_core::SnapshotHandle<aisix_core::AisixSnapshot>,
+                           config_status: ConfigStatus| {
         Arc::new(aisix_secrets::SecretResolver::new(
             source.clone(),
             cfg.secrets.file_dir().map(Path::new),
-            Box::new(SecretMetrics(Arc::clone(&metrics_slot))),
+            Box::new(SecretEvents {
+                metrics: Arc::clone(&metrics_slot),
+                config_status,
+            }),
         ))
     };
     let (source_handle, secrets, supervisor, watch_task, admin_client, config_status) =
@@ -859,7 +863,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 })),
             );
             let handle = supervisor.handle();
-            let secrets = resolve_secrets(&handle);
+            let secrets = resolve_secrets(&handle, supervisor.config_status());
             let resolver = Arc::clone(&secrets);
             supervisor.on_publish(move || resolver.source_changed());
             let stats = supervisor
@@ -976,7 +980,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                 })),
             );
             let handle = supervisor.handle();
-            let secrets = resolve_secrets(&handle);
+            let secrets = resolve_secrets(&handle, supervisor.config_status());
             let resolver = Arc::clone(&secrets);
             supervisor.on_publish(move || resolver.source_changed());
             // Seed the snapshot from disk before the etcd cycle starts so the
@@ -2769,20 +2773,27 @@ async fn read_proxy_header(
 /// line while the proxy listener is held closed.
 const FIRST_CONFIG_WAIT_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Reports reads of secrets once the registry exists.
-struct SecretMetrics(Arc<std::sync::OnceLock<Arc<Metrics>>>);
+/// Reports reads of secrets, to the metrics once the registry exists.
+struct SecretEvents {
+    metrics: Arc<std::sync::OnceLock<Arc<Metrics>>>,
+    config_status: ConfigStatus,
+}
 
-impl aisix_secrets::SecretObserver for SecretMetrics {
+impl aisix_secrets::SecretObserver for SecretEvents {
     fn fetched(&self, store: &str, result: &'static str) {
-        if let Some(metrics) = self.0.get() {
+        if let Some(metrics) = self.metrics.get() {
             metrics.record_secret_fetch(store, result);
         }
     }
 
     fn failing(&self, store: &str, count: usize) {
-        if let Some(metrics) = self.0.get() {
+        if let Some(metrics) = self.metrics.get() {
             metrics.set_secret_references_failing(store, count);
         }
+    }
+
+    fn applied(&self) {
+        self.config_status.commit_build_rejections();
     }
 }
 
