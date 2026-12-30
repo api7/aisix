@@ -2,9 +2,10 @@
 //!
 //! A row is served as one consistent whole. A new version of it takes over
 //! once every reference in it has a value, and until then the version before
-//! it keeps serving, as it does for a document that was rejected. Within a
-//! version, all the keys taken from one secret come from the same read of
-//! it, so a pair of credentials never mixes two versions of the secret.
+//! it keeps serving, as it does for a document that was rejected; a version
+//! that switches the row off takes over at once. Within a version, all the
+//! keys taken from one secret come from the same read of it, so a pair of
+//! credentials never mixes two versions of the secret.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -364,7 +365,11 @@ impl<T: CredentialFields> Table<T> {
                 None => before.map(|before| Version::new(before, Vec::new(), &[], now)),
             };
             let (serving, next) = match serving {
-                Some(serving) if serving.is_resolved() && !version.is_resolved() => {
+                Some(serving)
+                    if entry.value.is_enabled()
+                        && serving.is_resolved()
+                        && !version.is_resolved() =>
+                {
                     (serving, Some(version))
                 }
                 _ => (version, None),

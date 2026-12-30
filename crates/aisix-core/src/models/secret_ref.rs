@@ -230,6 +230,10 @@ pub trait CredentialFields: Resource + Clone {
     fn visit_credentials(&mut self, visit: &mut VisitCredential<'_>);
 
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret>;
+
+    /// Whether the row is in use. Switching one off takes effect at once,
+    /// whatever its references; `true` for a kind that has no switch.
+    fn is_enabled(&self) -> bool;
 }
 
 /// Whether the credential field at `path` is sent as the value of an HTTP
@@ -288,6 +292,10 @@ impl CredentialFields for ProviderKey {
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret> {
         &mut self.unresolved_secret
     }
+
+    fn is_enabled(&self) -> bool {
+        true
+    }
 }
 
 impl CredentialFields for McpServer {
@@ -300,6 +308,10 @@ impl CredentialFields for McpServer {
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret> {
         &mut self.unresolved_secret
     }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 impl CredentialFields for A2aAgent {
@@ -311,6 +323,10 @@ impl CredentialFields for A2aAgent {
 
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret> {
         &mut self.unresolved_secret
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
     }
 }
 
@@ -370,6 +386,10 @@ impl CredentialFields for Guardrail {
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret> {
         &mut self.unresolved_secret
     }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 impl CredentialFields for ObservabilityExporter {
@@ -390,6 +410,10 @@ impl CredentialFields for ObservabilityExporter {
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret> {
         &mut self.unresolved_secret
     }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 impl CredentialFields for OidcProvider {
@@ -408,6 +432,10 @@ impl CredentialFields for OidcProvider {
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret> {
         &mut self.unresolved_secret
     }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 /// Its own credentials, which accept a reference to [`FILE_STORE`] alone.
@@ -418,6 +446,10 @@ impl CredentialFields for SecretStore {
 
     fn unresolved_secret_mut(&mut self) -> &mut Option<UnresolvedSecret> {
         &mut self.unresolved_secret
+    }
+
+    fn is_enabled(&self) -> bool {
+        true
     }
 }
 

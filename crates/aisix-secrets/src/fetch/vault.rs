@@ -1,8 +1,7 @@
 //! HashiCorp Vault: the KV secrets engine, versions 1 and 2.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use aisix_core::models::{SecretErrorClass, VaultAuth, VaultStoreConfig};
@@ -13,48 +12,27 @@ use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 use url::Url;
 
-use super::{backoff, read_body, SecretError, SecretFetcher, SecretValue};
+use super::login::{Login, Service, SignedIn, LOGIN_TIMEOUT};
+use super::{denied, read_body, unexpected, SecretError, SecretFetcher, SecretValue};
 
 const SERVICE_ACCOUNT_TOKEN: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 
 /// How often the renewal task looks at the login token.
 const RENEWAL_TICK: Duration = Duration::from_secs(5);
 
-/// Bound on a login or its renewal.
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// A plain refusal is answered with a new login, since policies are bound to
-/// a token when it is issued. One that changes nothing is not repeated for
-/// this long, doubling up to [`MAX_RELOGIN_DELAY`]: each costs a lease and
-/// perhaps a use of the SecretID, and a secret that stays forbidden is asked
-/// for again every minute.
-const RELOGIN_DELAY: Duration = Duration::from_secs(60);
-const MAX_RELOGIN_DELAY: Duration = Duration::from_secs(3600);
-
-pub(super) struct VaultFetcher {
+pub(super) struct Vault {
     http: reqwest::Client,
     config: VaultStoreConfig,
     address: Url,
     service_account_token: PathBuf,
-    login: tokio::sync::Mutex<Login>,
-    /// By secret: the logins its refusals have cost since it could last be
-    /// read, and when the next one may be.
-    relogins: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
-/// The gateway's own login, one at a time per store.
-#[derive(Default)]
-struct Login {
-    token: Option<Token>,
-    failures: u32,
-    /// Why the last login failed, until it may be tried again.
-    failed: Option<SecretError>,
-}
+pub(super) type VaultFetcher = SignedIn<Vault>;
 
-struct Token {
+/// A login token.
+#[derive(Clone, PartialEq)]
+pub(super) struct Token {
     value: String,
-    /// `None` when it does not expire, or nothing says when.
-    expires_at: Option<Instant>,
     renew_at: Option<Instant>,
 }
 
@@ -78,19 +56,18 @@ struct AuthAnswer {
     renewable: bool,
 }
 
-impl Token {
-    fn new(value: String, lease_seconds: u64, renewable: bool) -> Self {
-        let lease = (lease_seconds > 0).then(|| Duration::from_secs(lease_seconds));
-        let now = Instant::now();
-        Self {
+/// The login a lease of `lease_seconds` gives. [`keep_renewed`] renews it, so
+/// it is not replaced before it expires.
+fn leased(value: String, lease_seconds: u64, renewable: bool) -> Login<Token> {
+    let lease = (lease_seconds > 0).then(|| Duration::from_secs(lease_seconds));
+    let now = Instant::now();
+    Login {
+        session: Token {
             value,
-            expires_at: lease.map(|lease| now + lease),
             renew_at: lease.filter(|_| renewable).map(|lease| now + lease * 2 / 3),
-        }
-    }
-
-    fn is_live(&self) -> bool {
-        self.expires_at.is_none_or(|at| Instant::now() < at)
+        },
+        expires_at: lease.map(|lease| now + lease),
+        replace_at: None,
     }
 }
 
@@ -98,29 +75,19 @@ fn error(class: SecretErrorClass, message: impl Into<String>) -> SecretError {
     SecretError::new(class, message)
 }
 
-/// An answer that is neither the secret nor about the caller's rights.
-fn unexpected(status: StatusCode) -> SecretError {
-    let class = match status {
-        StatusCode::TOO_MANY_REQUESTS => SecretErrorClass::Throttled,
-        // Sealed, standby, or a proxy in front with nothing behind it.
-        _ if status.is_server_error() => SecretErrorClass::Unreachable,
-        _ => SecretErrorClass::NotConfigured,
-    };
-    error(class, format!("Vault answered HTTP {}", status.as_u16()))
+pub(super) fn connect(config: &VaultStoreConfig) -> Result<Arc<dyn SecretFetcher>, SecretError> {
+    let vault = Vault::new(config, SERVICE_ACCOUNT_TOKEN.into())?;
+    Ok(fetcher(vault))
 }
 
-impl VaultFetcher {
-    pub(super) fn connect(
-        config: &VaultStoreConfig,
-    ) -> Result<Arc<dyn SecretFetcher>, SecretError> {
-        Self::with_service_account_token(config, SERVICE_ACCOUNT_TOKEN.into())
-            .map(|fetcher| fetcher as Arc<dyn SecretFetcher>)
-    }
+fn fetcher(vault: Vault) -> Arc<VaultFetcher> {
+    let fetcher = Arc::new(SignedIn::new(vault));
+    tokio::spawn(keep_renewed(Arc::downgrade(&fetcher)));
+    fetcher
+}
 
-    fn with_service_account_token(
-        config: &VaultStoreConfig,
-        service_account_token: PathBuf,
-    ) -> Result<Arc<Self>, SecretError> {
+impl Vault {
+    fn new(config: &VaultStoreConfig, service_account_token: PathBuf) -> Result<Self, SecretError> {
         let address = Url::parse(config.address.trim())
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -145,16 +112,12 @@ impl VaultFetcher {
                     "`vault.ca_cert` holds no usable certificate",
                 )
             })?;
-        let fetcher = Arc::new(Self {
+        Ok(Self {
             http,
             config: config.clone(),
             address,
             service_account_token,
-            login: Default::default(),
-            relogins: Default::default(),
-        });
-        tokio::spawn(keep_renewed(Arc::downgrade(&fetcher)));
-        Ok(fetcher)
+        })
     }
 
     /// `path` segments below the server's `/v1/`, each percent-encoded.
@@ -214,110 +177,9 @@ impl VaultFetcher {
         own.as_deref().or(self.config.namespace.as_deref())
     }
 
-    /// Whether the refusal to read `name` is worth another login by now.
-    fn may_log_in_again(&self, name: &str) -> bool {
-        let mut relogins = self.relogins.lock().expect("Vault relogins");
-        let now = Instant::now();
-        let (made, next) = relogins.entry(name.to_owned()).or_insert((0, now));
-        if now < *next {
-            return false;
-        }
-        let delay = RELOGIN_DELAY * 2u32.pow((*made).min(6));
-        (*made, *next) = (*made + 1, now + delay.min(MAX_RELOGIN_DELAY));
-        true
-    }
-
-    /// A login token, signing in when there is none or it is `refused`.
-    async fn token(&self, refused: Option<&str>) -> Result<String, SecretError> {
-        let mut login = self.login.lock().await;
-        if let Some(token) = &login.token {
-            if token.is_live() && refused != Some(token.value.as_str()) {
-                return Ok(token.value.clone());
-            }
-        }
-        if let Some(failed) = &login.failed {
-            if failed.retry_at.is_some_and(|at| Instant::now() < at) {
-                return Err(failed.clone());
-            }
-        }
-        // Bounded below the read's own limit, so that a server that hangs is
-        // remembered as failing here and not asked by every secret in turn.
-        let signed_in = tokio::time::timeout(LOGIN_TIMEOUT, self.sign_in())
-            .await
-            .unwrap_or_else(|_| {
-                Err(error(
-                    SecretErrorClass::Timeout,
-                    "Vault did not answer the login in time",
-                ))
-            });
-        match signed_in {
-            Ok(token) => {
-                let value = token.value.clone();
-                *login = Login {
-                    token: Some(token),
-                    ..Login::default()
-                };
-                Ok(value)
-            }
-            Err(mut failed) => {
-                login.failures += 1;
-                failed.retry_at = Some(Instant::now() + backoff(login.failures));
-                login.failed = Some(failed.clone());
-                Err(failed)
-            }
-        }
-    }
-
-    async fn sign_in(&self) -> Result<Token, SecretError> {
-        let (mount, body) = match &self.config.auth {
-            VaultAuth::Token { token, .. } => return self.look_up(token).await,
-            VaultAuth::Approle {
-                role_id,
-                secret_id,
-                mount,
-                ..
-            } => (mount, json!({ "role_id": role_id, "secret_id": secret_id })),
-            VaultAuth::Kubernetes { role, mount, .. } => {
-                // Read at every login: the kubelet replaces it before it
-                // expires.
-                let jwt = tokio::fs::read_to_string(&self.service_account_token)
-                    .await
-                    .map_err(|_| {
-                        error(
-                            SecretErrorClass::NotConfigured,
-                            "the pod's service account token cannot be read",
-                        )
-                    })?;
-                (mount, json!({ "role": role, "jwt": jwt.trim() }))
-            }
-        };
-        let url = self.url(["auth"].into_iter().chain(segments(mount)).chain(["login"]));
-        let (status, answer) = self
-            .call(Method::POST, url, self.login_namespace(), None, Some(body))
-            .await?;
-        match (status, answer.auth) {
-            (status, Some(auth)) if status.is_success() => Ok(Token::new(
-                auth.client_token,
-                auth.lease_duration,
-                auth.renewable,
-            )),
-            (
-                StatusCode::BAD_REQUEST
-                | StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND,
-                _,
-            ) => Err(error(
-                SecretErrorClass::AuthFailed,
-                format!("Vault refused the login with HTTP {}", status.as_u16()),
-            )),
-            _ => Err(unexpected(status)),
-        }
-    }
-
     /// The lease of a configured token, which nothing else tells. A token
     /// that may not look itself up is used as it is.
-    async fn look_up(&self, token: &str) -> Result<Token, SecretError> {
+    async fn look_up(&self, token: &str) -> Result<Login<Token>, SecretError> {
         let url = self.url(["auth", "token", "lookup-self"]);
         let (status, answer) = self
             .call(Method::GET, url, self.login_namespace(), Some(token), None)
@@ -326,10 +188,10 @@ impl VaultFetcher {
             return Err(invalid_token());
         }
         if !status.is_success() && status != StatusCode::FORBIDDEN {
-            return Err(unexpected(status));
+            return Err(unexpected("Vault", status));
         }
         let data = answer.data.unwrap_or_default();
-        Ok(Token::new(
+        Ok(leased(
             token.to_owned(),
             data.get("ttl").and_then(Value::as_u64).unwrap_or(0),
             data.get("renewable")
@@ -338,47 +200,7 @@ impl VaultFetcher {
         ))
     }
 
-    /// Renew the login token once two thirds of its lease have passed. One
-    /// that cannot be renewed is used until it expires.
-    async fn renew_if_due(&self) {
-        let mut login = self.login.lock().await;
-        let Some(token) = login.token.as_mut() else {
-            return;
-        };
-        if !token.is_live() || token.renew_at.is_none_or(|at| Instant::now() < at) {
-            return;
-        }
-        let url = self.url(["auth", "token", "renew-self"]);
-        let renewed = tokio::time::timeout(
-            LOGIN_TIMEOUT,
-            self.call(
-                Method::POST,
-                url,
-                self.login_namespace(),
-                Some(&token.value),
-                Some(json!({})),
-            ),
-        )
-        .await;
-        match renewed {
-            Ok(Ok((
-                status,
-                Answer {
-                    auth: Some(auth), ..
-                },
-            ))) if status.is_success() => {
-                *token = Token::new(auth.client_token, auth.lease_duration, auth.renewable);
-            }
-            _ => {
-                tracing::debug!(
-                    address = %self.address,
-                    "the Vault login token could not be renewed; using it until it expires"
-                );
-            }
-        }
-    }
-
-    async fn read(&self, name: &str, token: &str) -> Result<(StatusCode, Answer), SecretError> {
+    async fn get(&self, name: &str, token: &str) -> Result<(StatusCode, Answer), SecretError> {
         let engine = (self.config.kv_version == 2).then_some("data");
         let prefix = self.config.path_prefix.as_deref().unwrap_or_default();
         let url = self.url(
@@ -416,6 +238,50 @@ fn invalid_token() -> SecretError {
     )
 }
 
+impl VaultFetcher {
+    /// Renew the login token once two thirds of its lease have passed. One
+    /// that cannot be renewed is used until it expires.
+    async fn renew_if_due(&self) {
+        let vault = &self.service;
+        let mut state = self.state.lock().await;
+        let Some(login) = state.login.as_mut() else {
+            return;
+        };
+        let token = &login.session;
+        if !login.is_live() || token.renew_at.is_none_or(|at| Instant::now() < at) {
+            return;
+        }
+        let url = vault.url(["auth", "token", "renew-self"]);
+        let renewed = tokio::time::timeout(
+            LOGIN_TIMEOUT,
+            vault.call(
+                Method::POST,
+                url,
+                vault.login_namespace(),
+                Some(&token.value),
+                Some(json!({})),
+            ),
+        )
+        .await;
+        match renewed {
+            Ok(Ok((
+                status,
+                Answer {
+                    auth: Some(auth), ..
+                },
+            ))) if status.is_success() => {
+                *login = leased(auth.client_token, auth.lease_duration, auth.renewable);
+            }
+            _ => {
+                tracing::debug!(
+                    address = %vault.address,
+                    "the Vault login token could not be renewed; using it until it expires"
+                );
+            }
+        }
+    }
+}
+
 async fn keep_renewed(fetcher: Weak<VaultFetcher>) {
     loop {
         tokio::time::sleep(RENEWAL_TICK).await;
@@ -427,30 +293,67 @@ async fn keep_renewed(fetcher: Weak<VaultFetcher>) {
 }
 
 #[async_trait]
-impl SecretFetcher for VaultFetcher {
-    async fn fetch(&self, name: &str) -> Result<SecretValue, SecretError> {
-        let mut token = self.token(None).await?;
-        let (mut status, mut answer) = self.read(name, &token).await?;
-        let refused = |status| matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
-        // The token may have been revoked, or lack a policy added since.
-        if refused(status)
-            && !matches!(self.config.auth, VaultAuth::Token { .. })
-            && (is_invalid_token(&answer) || self.may_log_in_again(name))
-        {
-            token = self.token(Some(&token)).await?;
-            (status, answer) = self.read(name, &token).await?;
+impl Service for Vault {
+    type Session = Token;
+
+    fn can_log_in_again(&self) -> bool {
+        !matches!(self.config.auth, VaultAuth::Token { .. })
+    }
+
+    async fn sign_in(&self) -> Result<Login<Token>, SecretError> {
+        let (mount, body) = match &self.config.auth {
+            VaultAuth::Token { token, .. } => return self.look_up(token).await,
+            VaultAuth::Approle {
+                role_id,
+                secret_id,
+                mount,
+                ..
+            } => (mount, json!({ "role_id": role_id, "secret_id": secret_id })),
+            VaultAuth::Kubernetes { role, mount, .. } => {
+                // Read at every login: the kubelet replaces it before it
+                // expires.
+                let jwt = tokio::fs::read_to_string(&self.service_account_token)
+                    .await
+                    .map_err(|_| {
+                        error(
+                            SecretErrorClass::NotConfigured,
+                            "the pod's service account token cannot be read",
+                        )
+                    })?;
+                (mount, json!({ "role": role, "jwt": jwt.trim() }))
+            }
+        };
+        let url = self.url(["auth"].into_iter().chain(segments(mount)).chain(["login"]));
+        let (status, answer) = self
+            .call(Method::POST, url, self.login_namespace(), None, Some(body))
+            .await?;
+        match (status, answer.auth) {
+            (status, Some(auth)) if status.is_success() => Ok(leased(
+                auth.client_token,
+                auth.lease_duration,
+                auth.renewable,
+            )),
+            (
+                StatusCode::BAD_REQUEST
+                | StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND,
+                _,
+            ) => Err(error(
+                SecretErrorClass::AuthFailed,
+                format!("Vault refused the login with HTTP {}", status.as_u16()),
+            )),
+            _ => Err(unexpected("Vault", status)),
         }
-        if !refused(status) {
-            self.relogins.lock().expect("Vault relogins").remove(name);
-        }
-        if refused(status) {
+    }
+
+    async fn read(&self, name: &str, token: &Token) -> Result<SecretValue, SecretError> {
+        let (status, answer) = self.get(name, &token.value).await?;
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(if is_invalid_token(&answer) {
                 invalid_token()
             } else {
-                error(
-                    SecretErrorClass::PermissionDenied,
-                    format!("Vault refused the read with HTTP {}", status.as_u16()),
-                )
+                denied("Vault", status)
             });
         }
         let not_found = || error(SecretErrorClass::NotFound, "Vault has no such secret");
@@ -458,7 +361,7 @@ impl SecretFetcher for VaultFetcher {
             return Err(not_found());
         }
         if !status.is_success() {
-            return Err(unexpected(status));
+            return Err(unexpected("Vault", status));
         }
         let data = answer.data.ok_or_else(not_found)?;
         if self.config.kv_version != 2 {
@@ -487,7 +390,7 @@ mod tests {
     }
 
     fn fetcher(config: &VaultStoreConfig) -> Arc<VaultFetcher> {
-        VaultFetcher::with_service_account_token(config, "/nonexistent".into()).unwrap()
+        super::fetcher(Vault::new(config, "/nonexistent".into()).unwrap())
     }
 
     fn approle() -> Value {
@@ -560,7 +463,7 @@ mod tests {
                      "namespace": "admin"},
         }))
         .unwrap();
-        let fetcher = VaultFetcher::with_service_account_token(&config, jwt.path().into()).unwrap();
+        let fetcher = super::fetcher(Vault::new(&config, jwt.path().into()).unwrap());
         let value = fetcher.fetch("prod/a b").await.unwrap();
         assert_eq!(value.select(Some("key")).unwrap(), "v1");
     }
@@ -644,7 +547,6 @@ mod tests {
         assert_eq!(requests(&server, LOGIN).await, 3);
         assert_eq!(read(&fetcher).await, Err("permission_denied"));
         assert_eq!(requests(&server, LOGIN).await, 3);
-        assert!(!fetcher.relogins.lock().unwrap().contains_key("other"));
     }
 
     #[tokio::test]
@@ -756,8 +658,8 @@ mod tests {
         let fetcher = fetcher(&config(&server, json!({"type": "token", "token": "t"})));
         read(&fetcher).await.unwrap();
         read(&fetcher).await.unwrap();
-        let login = fetcher.login.lock().await;
-        assert!(login.token.as_ref().unwrap().renew_at.is_some());
+        let state = fetcher.state.lock().await;
+        assert!(state.login.as_ref().unwrap().session.renew_at.is_some());
     }
 
     #[tokio::test]
@@ -806,9 +708,61 @@ mod tests {
         .unwrap();
         assert_eq!(read(&fetcher(&config)).await, Err("unreachable"));
         config.ca_cert = Some("not a certificate".into());
-        let Err(refused) = VaultFetcher::connect(&config) else {
+        let Err(refused) = connect(&config) else {
             panic!("a CA that is no certificate was accepted")
         };
         assert_eq!(refused.class, SecretErrorClass::NotConfigured);
+    }
+    /// A Vault with a certificate of its own authority, whose secret is `v`.
+    async fn tls_server() -> (String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(
+            aisix_gateway::upstream_tls::default_crypto_provider(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let Ok(mut stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let body = json!({"data": {"data": {"key": "v"}}}).to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                stream.shutdown().await.ok();
+            }
+        });
+        (format!("https://localhost:{port}"), cert.pem())
+    }
+
+    #[tokio::test]
+    async fn a_private_ca_is_trusted_for_its_store() {
+        let (address, ca) = tls_server().await;
+        let mut config: VaultStoreConfig = serde_json::from_value(json!({
+            "address": address, "auth": {"type": "token", "token": "t"}
+        }))
+        .unwrap();
+        assert_eq!(read(&fetcher(&config)).await, Err("unreachable"));
+        config.ca_cert = Some(ca);
+        assert_eq!(read(&fetcher(&config)).await.unwrap(), "v");
     }
 }

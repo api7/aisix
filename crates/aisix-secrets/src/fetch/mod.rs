@@ -3,9 +3,14 @@
 //! A store is a [`SecretFetcher`]. Adding a type is a module here and its
 //! arm in [`connect`]: the caller bounds each read in time, limits how many
 //! run at once per store, joins reads of one secret and schedules retries,
-//! and a fetcher only keeps the store's own login alive.
+//! and a fetcher only reads the store as the gateway's login there, which
+//! [`login`] keeps alive.
 
+mod aws;
+mod azure;
 mod file;
+mod gcp;
+mod login;
 mod vault;
 
 use std::path::Path;
@@ -14,6 +19,7 @@ use std::time::Duration;
 
 use aisix_core::models::{SecretErrorClass, SecretStore, SecretStoreType};
 use async_trait::async_trait;
+use reqwest::StatusCode;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
@@ -33,11 +39,30 @@ pub trait SecretFetcher: Send + Sync {
 
 /// The fetcher for a `secret_stores` row whose own credentials are resolved.
 pub(crate) fn connect(store: &SecretStore) -> Arc<dyn SecretFetcher> {
-    let fetcher = match (store.store_type, &store.vault) {
-        (SecretStoreType::Vault, Some(config)) => vault::VaultFetcher::connect(config),
+    let fetcher = match store {
+        SecretStore {
+            store_type: SecretStoreType::Vault,
+            vault: Some(config),
+            ..
+        } => vault::connect(config),
+        SecretStore {
+            store_type: SecretStoreType::Aws,
+            aws: Some(config),
+            ..
+        } => aws::connect(config),
+        SecretStore {
+            store_type: SecretStoreType::Azure,
+            azure: Some(config),
+            ..
+        } => azure::connect(config),
+        SecretStore {
+            store_type: SecretStoreType::Gcp,
+            gcp: Some(config),
+            ..
+        } => gcp::connect(config),
         _ => Err(SecretError::new(
             SecretErrorClass::NotConfigured,
-            "this gateway version cannot read this type of store",
+            "the store has no configuration for its type",
         )),
     };
     match fetcher {
@@ -189,6 +214,44 @@ pub(crate) async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+/// The store refuses to give the secret to the gateway's login. Without the
+/// right to list secrets, that is also what most stores answer when there is
+/// no such secret.
+pub(crate) fn denied(store: &str, status: StatusCode) -> SecretError {
+    SecretError::new(
+        SecretErrorClass::PermissionDenied,
+        format!(
+            "{store} refused the read with HTTP {}: no permission, or the secret does not exist",
+            status.as_u16()
+        ),
+    )
+}
+
+/// An answer that is neither the secret nor a refusal the store explains.
+pub(crate) fn unexpected(store: &str, status: StatusCode) -> SecretError {
+    let class = match status {
+        StatusCode::TOO_MANY_REQUESTS => SecretErrorClass::Throttled,
+        // Sealed, overloaded, or a proxy in front with nothing behind it.
+        _ if status.is_server_error() => SecretErrorClass::Unreachable,
+        _ => SecretErrorClass::NotConfigured,
+    };
+    SecretError::new(class, format!("{store} answered HTTP {}", status.as_u16()))
+}
+
+/// The client a cloud's API and login are called with. Neither redirects,
+/// and a credential must not follow one.
+pub(crate) fn http_client() -> Result<reqwest::Client, SecretError> {
+    aisix_gateway::client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            SecretError::new(
+                SecretErrorClass::NotConfigured,
+                "the gateway's outbound TLS settings are not usable",
+            )
+        })
 }
 
 /// The [`FileFetcher`] of a gateway with `secrets.file_dir` unset or set.

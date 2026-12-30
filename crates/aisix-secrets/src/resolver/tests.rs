@@ -122,6 +122,11 @@ impl Bench {
                 KEY => insert(&mut next.provider_keys, id, row, revision),
                 "guardrails" => insert(&mut next.guardrails, id, row, revision),
                 "mcp_servers" => insert(&mut next.mcp_servers, id, row, revision),
+                "a2a_agents" => insert(&mut next.a2a_agents, id, row, revision),
+                "observability_exporters" => {
+                    insert(&mut next.observability_exporters, id, row, revision)
+                }
+                "oidc_providers" => insert(&mut next.oidc_providers, id, row, revision),
                 _ => unreachable!(),
             }
             next
@@ -442,6 +447,86 @@ async fn a_new_version_of_a_row_waits_for_all_its_values() {
     let snapshot = bench.resolver.handle().load();
     let row = snapshot.provider_keys.get_by_name("renamed").unwrap();
     assert_eq!(row.value.api_key, "v1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edited_row_waits_with_every_field_it_had() {
+    let mut bench = Bench::with_store();
+    let row = |base: &str, reference: &str| {
+        let mut row = key(reference);
+        row["api_base"] = json!(base);
+        row
+    };
+    let served = |bench: &Bench| {
+        let snapshot = bench.resolver.handle().load();
+        let row = snapshot.provider_keys.get_by_id("k").unwrap();
+        (row.value.api_base.clone().unwrap(), bench.api_key("k"))
+    };
+    bench.hold("a", json!({"k": "v1"}));
+    bench.put(KEY, "k", row("http://one", "$secret://vault/a#k"));
+    soon().await;
+    bench.put(KEY, "k", row("http://two", "$secret://vault/b#k"));
+    soon().await;
+    assert_eq!(served(&bench), ("http://one".into(), Ok("v1".into())));
+    // It is still kept up to date.
+    bench.hold("a", json!({"k": "v2"}));
+    refresh().await;
+    assert_eq!(served(&bench), ("http://one".into(), Ok("v2".into())));
+    bench.hold("b", json!({"k": "w"}));
+    refresh().await;
+    assert_eq!(served(&bench), ("http://two".into(), Ok("w".into())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn switching_a_row_off_waits_for_nothing() {
+    let mut bench = Bench::with_store();
+    bench.hold("a", json!({"k": "v"}));
+    let mcp = json!({"name": "n", "url": "http://m", "auth_type": "bearer"});
+    let exporter = json!({"name": "n", "kind": "otlp_http", "endpoint": "http://o"});
+    let moderation = json!({"name": "n", "kind": "openai_moderation"});
+    let oidc = json!({"name": "n", "issuer": "https://i", "login": {"client_id": "c"}});
+    for (kind, row, field) in [
+        ("mcp_servers", &mcp, "/secret"),
+        ("a2a_agents", &mcp, "/secret"),
+        ("guardrails", &moderation, "/api_key"),
+        ("observability_exporters", &exporter, "/headers/x-key"),
+        ("oidc_providers", &oidc, "/login/client_secret"),
+    ] {
+        let version = |enabled: bool, reference: &str| {
+            let mut row = row.clone();
+            row["enabled"] = json!(enabled);
+            let (parent, name) = field.rsplit_once('/').unwrap();
+            if parent == "/headers" {
+                row["headers"] = json!({});
+            }
+            row.pointer_mut(parent).unwrap()[name] = json!(reference);
+            row
+        };
+        let served = |bench: &Bench| {
+            let snapshot = bench.resolver.handle().load();
+            macro_rules! state {
+                ($table:ident) => {{
+                    let row = &snapshot.$table.get_by_id("r").unwrap().value;
+                    (row.enabled, row.unresolved_secret.is_none())
+                }};
+            }
+            match kind {
+                "mcp_servers" => state!(mcp_servers),
+                "a2a_agents" => state!(a2a_agents),
+                "guardrails" => state!(guardrails),
+                "observability_exporters" => state!(observability_exporters),
+                _ => state!(oidc_providers),
+            }
+        };
+        bench.put(kind, "r", version(true, "$secret://vault/a#k"));
+        soon().await;
+        assert_eq!(served(&bench), (true, true), "{kind}");
+        bench.put(kind, "r", version(true, "$secret://vault/absent#k"));
+        soon().await;
+        assert_eq!(served(&bench), (true, true), "{kind}");
+        bench.put(kind, "r", version(false, "$secret://vault/absent#k"));
+        assert_eq!(served(&bench), (false, false), "{kind}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

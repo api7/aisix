@@ -163,6 +163,43 @@ pub fn credentials_refused(err: &CredentialsError) -> bool {
     )
 }
 
+/// Whether a credential service answered and refused, for errors that
+/// [`credentials_refused`] counts as the service failing: the default chain
+/// reports a role it may not assume like any other failure.
+pub fn sts_refused(err: &CredentialsError) -> bool {
+    use aws_sdk_sts::error::ProvideErrorMetadata;
+    use aws_sdk_sts::operation::{
+        assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError,
+    };
+    let mut cause = std::error::Error::source(err);
+    while let Some(e) = cause {
+        let code = e
+            .downcast_ref::<AssumeRoleWithWebIdentityError>()
+            .map(ProvideErrorMetadata::code)
+            .or_else(|| {
+                e.downcast_ref::<AssumeRoleError>()
+                    .map(ProvideErrorMetadata::code)
+            });
+        if let Some(code) = code {
+            return code.is_some_and(|code| {
+                !code.contains("Throttl")
+                    && !matches!(
+                        code,
+                        "IDPCommunicationError" | "InternalFailure" | "ServiceUnavailable"
+                    )
+            });
+        }
+        cause = e.source();
+    }
+    false
+}
+
+/// Credentials for `spec` fetched now, for a caller that keeps them itself
+/// and bounds the call in time. Every other caller wants [`resolve`].
+pub async fn sign_in(spec: &AwsAuthSpec) -> Result<Credentials, CredentialsError> {
+    CredentialSource::new(spec).fetch().await
+}
+
 /// The authentication for `spec`. Credentials that are fetched rather than
 /// configured come from one provider per distinct `spec`, shared by every
 /// caller, so a refresh is paid once per configuration rather than once per
@@ -198,11 +235,7 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
                 providers.clear();
             }
             let provider = SharedCredentialsProvider::new(RefreshingCredentials {
-                source: Arc::new(CredentialSource {
-                    spec: spec.clone(),
-                    cached: Mutex::new(None),
-                    sdk_config: Mutex::new(None),
-                }),
+                source: Arc::new(CredentialSource::new(spec)),
                 fetching: SharedFetch::default(),
             });
             providers.insert(spec.clone(), provider.clone());
@@ -283,6 +316,14 @@ fn same_failure(err: &CredentialsError) -> CredentialsError {
 }
 
 impl CredentialSource {
+    fn new(spec: &AwsAuthSpec) -> Self {
+        Self {
+            spec: spec.clone(),
+            cached: Mutex::new(None),
+            sdk_config: Mutex::new(None),
+        }
+    }
+
     fn last(&self) -> Option<(Credentials, SystemTime)> {
         self.cached
             .lock()

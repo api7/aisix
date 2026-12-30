@@ -191,7 +191,7 @@ impl AadCredentials {
     /// rotation that only touches the new field will serve the stale
     /// token for its full TTL. `authority_host` is in scope because it
     /// selects which AAD cloud minted the token.
-    fn cache_key(&self) -> String {
+    pub(crate) fn cache_key(&self) -> String {
         credential_fingerprint(&[
             &self.tenant_id,
             &self.client_id,
@@ -228,6 +228,9 @@ pub(crate) struct TokenMinter {
     /// replaced in tests, which cannot write to the real directory.
     pub(crate) arc_key_dir: std::path::PathBuf,
     pub(crate) cache: TokenCache,
+    /// The scope tokens are requested with, for a service other than Azure
+    /// OpenAI.
+    pub(crate) scope: Option<&'static str>,
     /// Test-only override for the AAD token endpoint. In production
     /// the URL is derived from the tenant id; tests substitute a
     /// wiremock URI here.
@@ -251,9 +254,15 @@ impl TokenMinter {
             env: crate::entra_default_chain::process_env(),
             arc_key_dir: crate::entra_default_chain::ARC_KEY_DIR.into(),
             cache: TokenCache::default(),
+            scope: None,
             #[cfg(test)]
             token_endpoint_override: None,
         }
+    }
+
+    /// The scope a token is requested with from `authority`.
+    pub(crate) fn scope(&self, authority: Option<&str>) -> &'static str {
+        self.scope.unwrap_or_else(|| azure_openai_scope(authority))
     }
 
     /// Test-only seam: replace the `login.microsoftonline.com` host
@@ -280,7 +289,7 @@ impl TokenMinter {
 
     /// Mint a fresh token by POSTing the client_credentials grant
     /// to the AAD token endpoint. Returns `(access_token, expires_in)`.
-    async fn mint(&self, creds: &AadCredentials) -> Result<(String, u64), BridgeError> {
+    pub(crate) async fn mint(&self, creds: &AadCredentials) -> Result<(String, u64), BridgeError> {
         const ISSUER: TokenIssuer = TokenIssuer::AzureAad;
         const PHASE: &str = ISSUER.mint_phase();
         creds.validate()?;
@@ -291,7 +300,7 @@ impl TokenMinter {
                 ("grant_type", "client_credentials"),
                 ("client_id", &creds.client_id),
                 ("client_secret", &creds.client_secret),
-                ("scope", azure_openai_scope(creds.authority_host.as_deref())),
+                ("scope", self.scope(creds.authority_host.as_deref())),
             ]),
         )
         .await?;

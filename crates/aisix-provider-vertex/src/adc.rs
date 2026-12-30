@@ -50,9 +50,10 @@ use serde::Deserialize;
 use crate::token_mint::{ServiceAccountKey, TokenMinter, TokenResponse, VERTEX_SCOPE};
 
 /// Reads one environment variable; empty values read as unset.
-pub(crate) type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+pub type EnvReader = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-pub(crate) fn process_env() -> EnvReader {
+/// The gateway's own environment.
+pub fn process_env() -> EnvReader {
     Arc::new(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
 }
 
@@ -121,35 +122,53 @@ struct ImpersonatedToken {
     expire_time: String,
 }
 
+/// Where the chain found a credential.
+#[derive(Clone)]
+enum Source {
+    File(String),
+    MetadataServer(String),
+}
+
 impl TokenMinter {
-    /// A Google access token for Vertex AI from the gateway's environment.
+    /// A Google access token from the gateway's environment.
     pub(crate) async fn get_default_chain_token(&self) -> Result<String, BridgeError> {
+        let source = self.source().await;
+        let (key, budget) = match &source {
+            Source::File(path) => (["adc_file", path], FILE_MINT_TIMEOUT),
+            Source::MetadataServer(host) => (["metadata_server", host], MINT_TIMEOUT),
+        };
+        self.cache
+            .get(credential_fingerprint(&key), budget, || {
+                let (minter, source) = (self.clone(), source.clone());
+                async move { minter.mint_from(&source).await }
+            })
+            .await
+    }
+
+    /// [`Self::get_default_chain_token`] past the cache.
+    pub(crate) async fn mint_default_chain(&self) -> Minted {
+        self.mint_from(&self.source().await).await
+    }
+
+    async fn source(&self) -> Source {
         let file = match (self.env)("GOOGLE_APPLICATION_CREDENTIALS") {
             Some(path) => Some(path),
             None => self.well_known_file().await,
         };
         match file {
-            Some(path) => {
-                let key = credential_fingerprint(&["adc_file", &path]);
-                self.cache
-                    .get(key, FILE_MINT_TIMEOUT, || {
-                        let (minter, path) = (self.clone(), path.clone());
-                        async move { minter.mint_from_file(&path).await }
-                    })
-                    .await
-            }
-            None => {
-                let host = (self.env)("GCE_METADATA_HOST")
+            Some(path) => Source::File(path),
+            None => Source::MetadataServer(
+                (self.env)("GCE_METADATA_HOST")
                     .or_else(|| (self.env)("GCE_METADATA_ROOT"))
-                    .unwrap_or_else(|| DEFAULT_METADATA_HOST.to_string());
-                let key = credential_fingerprint(&["metadata_server", &host]);
-                self.cache
-                    .get(key, MINT_TIMEOUT, || {
-                        let (minter, host) = (self.clone(), host.clone());
-                        async move { minter.mint_from_metadata_server(&host).await }
-                    })
-                    .await
-            }
+                    .unwrap_or_else(|| DEFAULT_METADATA_HOST.to_string()),
+            ),
+        }
+    }
+
+    async fn mint_from(&self, source: &Source) -> Minted {
+        match source {
+            Source::File(path) => self.mint_from_file(path).await,
+            Source::MetadataServer(host) => self.mint_from_metadata_server(host).await,
         }
     }
 
