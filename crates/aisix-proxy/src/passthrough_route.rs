@@ -11181,6 +11181,19 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         }
     }
 
+    /// So does a repeated `text`, in a content part or in a record.
+    #[test]
+    fn every_repeated_text_of_a_tool_result_is_request_scan_text() {
+        for member in [r#""type":"input_text""#, r#""source":"kb""#] {
+            let body = format!(
+                r#"{{"input":[{{"type":"function_call_output","call_id":"c","output":[{{"text":"FIRST","text":"LAST",{member}}}]}}]}}"#
+            );
+            let scan =
+                request_guardrail_text(PassthroughProtocol::OpenaiResponses, body.as_bytes());
+            assert!(scan.contains("FIRST") && scan.contains("LAST"), "{body}");
+        }
+    }
+
     /// Tool-call ids are opaque handles and never scan text, on either
     /// envelope; the call's name and arguments, and a result's output, are.
     #[test]
