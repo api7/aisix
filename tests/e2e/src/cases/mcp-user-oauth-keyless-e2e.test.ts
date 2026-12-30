@@ -1996,7 +1996,10 @@ describe("a login client secret read from a secret store", () => {
         const res = await fetch(authorizeUrl(main), { redirect: "manual" });
         return { status: res.status, text: await res.text(), location: res.headers.get("location") ?? "" };
       };
-      await waitConfigPropagation(async () => (await authorize()).text.includes("mcp_oauth_misconfigured"));
+      // The server's row follows the login provider's.
+      const metadata = `${app.proxyUrl}/.well-known/oauth-protected-resource/mcp/main`;
+      await waitConfigPropagation(async () => (await fetch(metadata)).status === 200);
+      expect((await authorize()).text).toContain("mcp_oauth_misconfigured");
 
       await writeFile(join(secrets, "login"), "login-secret\n");
       await waitConfigPropagation(async () => (await authorize()).location.startsWith(provider.url));

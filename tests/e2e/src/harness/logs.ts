@@ -86,6 +86,6 @@ export async function waitForLogLines(
 export async function outputUpTo(app: SpawnedApp, barrier: Response): Promise<string> {
   const id = barrier.headers.get("x-aisix-request-id");
   if (!id) throw new Error("the barrier's response has no request id");
-  await waitForLogLine(app, (line) => line.includes(id), "the barrier's access-log line");
+  await waitForLogLine(app, (line) => line.includes(id) && line.includes("proxy request completed"), "the barrier's access-log line");
   return app.output();
 }

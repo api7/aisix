@@ -940,11 +940,12 @@ describe("failure rows carry request and response bodies", () => {
 
   test("a passthrough request whose credential could not be read carries its body", async () => {
     if (!etcdReachable) return;
-    const res = await post("/row-passthrough-unread/anything", { note: "unread-credential-prompt" });
+    const res = await post("/row-passthrough-unread/anything", { model: "unread-credential-model", messages: [{ role: "user", content: "unread-credential-prompt" }] });
     expect(res.status).toBe(401);
     expect(await res.text()).toContain("secret store");
     const row = await rowOf(res.headers.get("x-aisix-request-id")!, "the unread credential's row");
-    expect(row.get("prompt")).toContain("unread-credential-prompt");
+    expect(requestText(row)).toContain("unread-credential-prompt");
+    expect(row.get("requested_model")).toBe("unread-credential-model");
   });
 
   test("a passthrough JSONL failure records the upstream lines verbatim", async () => {

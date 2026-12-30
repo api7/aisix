@@ -969,16 +969,16 @@ async fn dispatch(
         Some(decoded) => decoded.unwrap_or_default(),
     };
     crate::usage_attr::note_failure_request(snapshot, || capture(&readable_body));
-    if let Some(pk) = &pk_entry {
-        crate::dispatch::require_resolved(&pk.value)
-            .map_err(|e| RouteError::of(ProxyError::Bridge(e), &auth))?;
-    }
     let raw_shape = detect_raw_usage_shape(protocol, &readable_body);
     let metering = metering_protocol(protocol, raw_shape, &path);
     // The alias the caller addressed, for the usage event's attribution.
     let requested_model = body_model_name(&readable_body);
     facts.metering = metering;
     facts.requested_model.clone_from(&requested_model);
+    if let Some(pk) = &pk_entry {
+        crate::dispatch::require_resolved(&pk.value)
+            .map_err(|e| RouteError::of(ProxyError::Bridge(e), &auth))?;
+    }
 
     // INPUT guardrails on the (envelope-extracted) request text.
     if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
