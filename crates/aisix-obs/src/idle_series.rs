@@ -305,7 +305,7 @@ mod tests {
     /// The workers keep the handles of the series they write. Both the one
     /// that goes on serving and the one without a request have to let go.
     #[test]
-    fn workers_let_go_of_removed_series_with_and_without_a_request() {
+    fn workers_let_go_of_removed_series_without_a_request() {
         let metrics = metrics(Some(IDLE));
         let start = Instant::now();
         let (stop, stopped) = tokio::sync::watch::channel(false);

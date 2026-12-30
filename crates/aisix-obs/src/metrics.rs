@@ -814,11 +814,6 @@ struct IdleRemoval {
     next_pass: Mutex<std::time::Instant>,
 }
 
-/// Counts the passes of [`Metrics::remove_idle_series`] that removed
-/// something. A worker cache from an earlier count can have handles of series
-/// that are gone. Process-wide, as the caches are.
-static REMOVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 impl IdleRemoval {
     /// The longest time between two passes. A pass costs CPU for every
     /// series there is, and one that removes something makes every worker
@@ -1028,11 +1023,6 @@ type HandleMap<T> = HashMap<Box<[u8]>, T, foldhash::fast::RandomState>;
 /// without a runtime discriminant.
 #[derive(Default)]
 struct WorkerCache {
-    /// Whether [`Metrics::let_go_of_removed`] reaches this thread, see
-    /// [`mark_worker_thread`].
-    on_worker: bool,
-    /// The [`REMOVALS`] the handles below are from.
-    removals: u64,
     counters: HandleMap<metrics::Counter>,
     gauges: HandleMap<metrics::Gauge>,
     histograms: HandleMap<metrics::Histogram>,
@@ -1047,28 +1037,19 @@ struct WorkerCache {
 thread_local! {
     static WORKER_CACHE: std::cell::RefCell<WorkerCache> =
         std::cell::RefCell::new(WorkerCache::default());
-}
 
-impl WorkerCache {
-    /// Let go of the handles from before the removal counted as `removals`.
-    fn follow(&mut self, removals: u64) {
-        if self.removals < removals {
-            *self = Self {
-                on_worker: self.on_worker,
-                removals,
-                ..Self::default()
-            };
-        }
-    }
+    /// See [`mark_worker_thread`].
+    static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Mark the calling thread as one that runs a proxy worker's own runtime,
 /// registered with [`crate::memory::register_runtime`].
 ///
-/// While idle series are removed, only such a thread caches handles: it can
-/// be told to let go of them when it has no request that would.
+/// While idle series are removed, only such a thread caches handles. A
+/// handle keeps its series in memory, and no other thread can be told to let
+/// go of it.
 pub fn mark_worker_thread() {
-    WORKER_CACHE.with(|cache| cache.borrow_mut().on_worker = true);
+    ON_WORKER.set(true);
 }
 
 /// Selects which [`WorkerCache`] map a handle shape lives in.
@@ -1611,17 +1592,14 @@ impl Metrics {
         gone.len()
     }
 
-    /// Have every worker drop its cached handles: the busy ones at their
-    /// next emit, all of them by a task on their runtime.
+    /// Have every worker drop its cached handles, by a task on its runtime.
     ///
     /// After the removal, never before: a cache filled from here on has no
-    /// handle of a removed series.
+    /// handle of a removed series. What a worker records until its task has
+    /// run is not lost, see [`crate::idle_series`].
     fn let_go_of_removed() {
-        let removals = REMOVALS.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
         crate::memory::for_each_runtime(|_, runtime| {
-            runtime.spawn(async move {
-                WORKER_CACHE.with(|cache| cache.borrow_mut().follow(removals));
-            });
+            runtime.spawn(async { drop(WORKER_CACHE.take()) });
         });
     }
 
@@ -2294,13 +2272,6 @@ impl Metrics {
     ) {
         WORKER_CACHE.with(|cell| {
             let cache = &mut *cell.borrow_mut();
-            if self.inner.idle_removal.is_some() {
-                if !cache.on_worker {
-                    use_handle(&register());
-                    return;
-                }
-                cache.follow(REMOVALS.load(std::sync::atomic::Ordering::Acquire));
-            }
             cache.key_buf.clear();
             cache
                 .key_buf
@@ -2317,6 +2288,9 @@ impl Metrics {
             }
             let handle = register();
             use_handle(&handle);
+            if self.inner.idle_removal.is_some() && !ON_WORKER.get() {
+                return;
+            }
             if map.len() >= WORKER_CACHE_CAPACITY {
                 if let Some(evicted) = map.keys().next().cloned() {
                     map.remove(&evicted);
