@@ -11070,6 +11070,37 @@ data: [DONE]\n\n",
         );
     }
 
+    /// The same through the layers themselves: the panic reaches the server,
+    /// and the request is neither left in flight nor counted as a cancel.
+    #[tokio::test]
+    async fn a_panicking_handler_unwinds_through_the_layers() {
+        async fn blow_up() -> &'static str {
+            panic!("handler blew up")
+        }
+        let state = build_state(AisixSnapshot::new(), Arc::new(Hub::new()));
+        let routes = Router::new().route("/v1/chat/completions", post(blow_up));
+        let router = apply_shared_proxy_layers(routes, &state, 1024).with_state(state.clone());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .body(Body::empty())
+            .unwrap();
+
+        let result = tokio::spawn(run(router, request)).await;
+
+        assert!(result.is_err_and(|error| error.is_panic()));
+        let rendered = state.metrics.render();
+        let in_flight: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("aisix_proxy_in_flight_requests{"))
+            .collect();
+        assert!(
+            matches!(in_flight[..], [line] if line.ends_with(" 0")),
+            "{in_flight:?}"
+        );
+        assert!(!rendered.contains(CANCEL_METRIC), "{rendered}");
+    }
+
     /// A mid-stream hang-up is NOT a head-phase cancel. By the time SSE
     /// bytes flow the response head is committed, the handler has already
     /// written its access log, and the per-stream Drop guard emits the
