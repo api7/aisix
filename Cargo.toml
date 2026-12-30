@@ -151,6 +151,8 @@ yaml-rust2 = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 uuid = { version = "1.11", features = ["v4", "v5", "serde"] }
+# The source of random bytes that `uuid` uses, for `aisix_obs::random_uuid`.
+getrandom = "0.4"
 hostname = "0.4"
 # `setpriority`/`gettid` for the background-priority threads in
 # `aisix_core::sched`, and the page size, clock tick rate and fd limit behind

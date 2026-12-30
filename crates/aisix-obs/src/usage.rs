@@ -57,7 +57,7 @@ pub struct UsageRequest {
 impl Default for UsageRequest {
     fn default() -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id: crate::random_uuid(),
             occurred_at: OnceLock::new(),
             admission: OnceLock::new(),
         }

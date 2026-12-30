@@ -3,7 +3,6 @@ use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use tracing::Instrument as _;
-use uuid::Uuid;
 
 use crate::state::ProxyState;
 
@@ -15,7 +14,7 @@ pub(crate) const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-aisi
 /// something shorter so an id the gateway generated is recognisable as
 /// such next to one a caller chose.
 pub(crate) fn new_request_id() -> String {
-    Uuid::new_v4().to_string()
+    aisix_obs::random_uuid().to_string()
 }
 
 /// The correlation id a fronting proxy stamps on the requests it
