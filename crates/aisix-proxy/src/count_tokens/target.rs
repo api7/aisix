@@ -419,13 +419,13 @@ impl Attempt<'_> {
                     self.model_id,
                     Some(pk_id),
                 );
-                Ok(crate::responses::inbound_chat(
+                crate::responses::inbound_chat(
                     self.model_name,
                     readable.as_ref().unwrap_or(&self.request.body),
                     self.model,
                     pk_id,
                     envelope_key.as_ref(),
-                ))
+                )
             }
             Payload::Gemini(chat) if chat.messages.is_empty() => {
                 Err(ProxyError::Bridge(BridgeError::InvalidRequest(
@@ -735,9 +735,9 @@ impl Attempt<'_> {
             .get(axum::http::header::CONTENT_TYPE)
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-        let bytes = aisix_gateway::upstream_body(resp)
-            .await
-            .map_err(|e| ProxyError::Bridge(aisix_gateway::upstream_body_read_error(&e)))?;
+        let bytes = aisix_gateway::upstream_body(resp).await.map_err(|e| {
+            ProxyError::Bridge(aisix_gateway::upstream_body_read_error(&e, send_started))
+        })?;
         if let Some(err) = aisix_gateway::in_band_error_body(&bytes)
             .as_ref()
             .and_then(aisix_provider_anthropic::wire::body_in_band_error)

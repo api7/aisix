@@ -2555,7 +2555,28 @@ pub(crate) fn inbound_chat(
     model: &aisix_core::Model,
     provider_key_id: &str,
     envelope_key: Option<&aisix_gateway::reasoning_envelope::EnvelopeKey>,
-) -> ChatFormat {
+) -> Result<ChatFormat, ProxyError> {
+    // Translated, the body can no longer reach a Responses upstream to be
+    // judged there.
+    let refuse_unless = |field: &str, expected: &str, valid: fn(&Value) -> bool| match body
+        .get(field)
+        .filter(|v| !v.is_null())
+    {
+        Some(v) if !valid(v) => Err(ProxyError::InvalidRequest(format!(
+            "invalid {field}: must be {expected}"
+        ))),
+        _ => Ok(()),
+    };
+    for field in ["temperature", "top_p"] {
+        refuse_unless(field, "a number", Value::is_number)?;
+    }
+    for field in ["max_output_tokens", "max_tokens"] {
+        refuse_unless(
+            field,
+            "a non-negative integer no larger than 4294967295",
+            |v| v.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+        )?;
+    }
     // A rewritten body is a whole-request copy, dropped with this frame.
     let outbound_body = crate::effort_mapping::responses_request(body, model);
     let mut chat = crate::responses_bridge::responses_request_to_chat(
@@ -2566,7 +2587,7 @@ pub(crate) fn inbound_chat(
     );
     chat.thoughts_requested =
         aisix_gateway::chat::effort_asks_for_thoughts(body.pointer("/reasoning/effort"));
-    chat
+    Ok(chat)
 }
 
 /// Dispatch one non-OpenAI target by bridging the Responses-API request
@@ -2648,7 +2669,7 @@ async fn responses_cross_provider_to_target(
         model,
         &provider_key_id,
         envelope_key.as_ref(),
-    );
+    )?;
     aisix_gateway::headroom::note_question(&chat);
     // `custom` tools and namespace sub-tools travel upstream as plain
     // function tools, so only the request's own tool list can tell the
