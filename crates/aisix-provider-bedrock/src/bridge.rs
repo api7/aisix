@@ -67,10 +67,10 @@ use crate::json_tool::{
 use crate::response_fields::ResponseFields;
 use aisix_provider_anthropic::wire::{
     anthropic_needs_fetch, apply_auto_prompt_caching, auto_prompt_caching_ttl, build_request,
-    claude_media_kind, keeps_mid_system, message_cache_control, response_into_chat_response_from,
-    retain_cache_control_fields, split_system_with, structured_output_schema,
-    tool_message_cache_control, translate_reasoning_effort_to_anthropic, write_thinking_budget,
-    AnthropicResponse, MediaUrls,
+    claude_media_kind, claude_strict_schema, keeps_mid_system, message_cache_control,
+    response_into_chat_response_from, retain_cache_control_fields, split_system_with,
+    structured_output_schema, tool_message_cache_control, translate_reasoning_effort_to_anthropic,
+    write_thinking_budget, AnthropicResponse, MediaUrls,
 };
 
 // Per-`ProviderKey` request override pipeline (#302 §5 / #340). The JSON-body
@@ -1314,10 +1314,12 @@ impl Bridge for BedrockBridge {
         crate::profile::resolve(&self.http, &ctx.provider_key, upstream_id).await;
         let publisher = resolve_publisher(upstream_id)?;
         let (req, _) = aisix_gateway::tool_calls::legacy_functions_as_tools(req)?;
+        let (req, _) = crate::tool_names::shorten(req);
         let fetched =
             fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        aisix_gateway::structured_output::response_format(&req)?;
         let structured = bedrock_structured_output(&req, upstream_id);
         let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let guarded = crate::converse_req::NativeBlocks::from_request(&req)?
@@ -2041,6 +2043,7 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
+        let (req, short_names) = crate::tool_names::shorten(req);
         let fetched =
             fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
         let charged = fetched.charge(ctx);
@@ -2048,6 +2051,7 @@ impl BedrockBridge {
         let (client, auth_wait) = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
+        aisix_gateway::structured_output::response_format(&req)?;
         let structured = bedrock_structured_output(&req, upstream_id);
         let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let mut parts = ConverseParts::build(
@@ -2129,7 +2133,7 @@ impl BedrockBridge {
         if answers_through_tool {
             unwrap_json_tool_call(&mut chat);
         }
-        Ok(chat)
+        Ok(short_names.reply(chat))
     }
 
     /// Dispatch Bedrock chat via the unified Converse stream API.
@@ -2147,6 +2151,7 @@ impl BedrockBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatChunkStream, BridgeError> {
+        let (req, short_names) = crate::tool_names::shorten(req);
         let fetched =
             fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
         let charged = fetched.charge(ctx);
@@ -2155,6 +2160,7 @@ impl BedrockBridge {
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
         // `chat_stream_cow` serves the synthetic-tool shape before this.
+        aisix_gateway::structured_output::response_format(&req)?;
         let structured = bedrock_structured_output(&req, upstream_id);
         let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let mut parts = ConverseParts::build(
@@ -2252,6 +2258,7 @@ impl BedrockBridge {
                 }
                 match event {
                     Ok(Some(event)) => {
+                        aisix_gateway::response_tap::note_upstream_read();
                         for mut chunk in emit_converse_chunk(event, &upstream_id_owned, &mut state) {
                             chunk.id = request_id.clone();
                             if fields.is_some() && chunk.finish_reason.is_some() {
@@ -2273,7 +2280,7 @@ impl BedrockBridge {
                 }
             }
         };
-        Ok(Box::pin(stream))
+        Ok(short_names.reply_stream(Box::pin(stream)))
     }
 }
 
@@ -2323,7 +2330,13 @@ impl ConverseParts {
                 json!({"role": row.role().as_str(), "content": content})
             })
             .collect::<Vec<_>>();
-        let projected = json!({"messages": messages});
+        let mut projected = json!({"messages": messages});
+        // Claude places this checkpoint itself, after the final message.
+        if let Some(fields) = self.additional.as_ref().and_then(|d| d.as_object()) {
+            if fields.contains_key("cache_control") {
+                projected["cache_control"] = json!({});
+            }
+        }
         let body = aisix_gateway::json_body(&projected)
             .map_err(|_| BridgeError::Config("could not encode Converse context".into()))?;
         let body = headroom::marker_free_body(headroom::Wire::Converse, model, body).await?;
@@ -2682,8 +2695,8 @@ fn part_text(part: &serde_json::Value) -> Option<&str> {
         .filter(|t| !t.trim().is_empty())
 }
 
-/// Whether the caller's own markers put a checkpoint in the request — in
-/// the system prompt, a message, or (marked tool definitions always become
+/// Whether the caller's own markers put a checkpoint in the request — at
+/// the top level, in the system prompt, a message, or (marked tool definitions always become
 /// one for Claude) the tools. The gateway's `auto_prompt_caching` stands down
 /// for such a request, as it does on every Claude rail; a marker that placed
 /// no checkpoint does not count, matching the rails that look at the body
@@ -2697,9 +2710,12 @@ fn carries_cache_points(
         v.get("cache_control")
             .is_some_and(|marker| !marker.is_null())
     };
-    systems
-        .iter()
-        .any(|b| matches!(b, SystemContentBlock::CachePoint(_)))
+    req.extra
+        .get("cache_control")
+        .is_some_and(|marker| !marker.is_null())
+        || systems
+            .iter()
+            .any(|b| matches!(b, SystemContentBlock::CachePoint(_)))
         || messages.iter().any(|m| {
             m.content()
                 .iter()
@@ -2730,6 +2746,7 @@ fn inject_cache_points(
     let Some(point) = cache.point_at((ttl == "1h").then_some(ttl)) else {
         return Ok(());
     };
+    aisix_gateway::headroom::note_auto_cache_markers();
     if matches!(systems.last(), Some(SystemContentBlock::Text(t)) if !t.trim().is_empty()) {
         systems.push(SystemContentBlock::CachePoint(point.clone()));
     }
@@ -3911,6 +3928,20 @@ fn build_converse_additional_model_request_fields(
                 }
             }
         }
+        // The request-level marker, which Claude honours here as it does at
+        // the top level of its own body. Bedrock takes `type` and `ttl`.
+        if let Some(marker) = req
+            .extra
+            .get("cache_control")
+            .and_then(serde_json::Value::as_object)
+        {
+            fields.entry("cache_control").or_insert_with(|| {
+                let kept = marker
+                    .iter()
+                    .filter(|(k, _)| matches!(k.as_str(), "type" | "ttl"));
+                serde_json::Value::Object(kept.map(|(k, v)| (k.clone(), v.clone())).collect())
+            });
+        }
         aisix_provider_anthropic::platform::retain_bedrock_thinking_display(&mut fields);
         fold_betas(&mut fields, header_betas(ctx));
         aisix_provider_anthropic::platform::retain_bedrock_betas(&mut fields);
@@ -4018,8 +4049,9 @@ enum StructuredOutput {
 /// only offered to Meta's, which take none. Every other publisher gets
 /// `outputConfig.textFormat`. Claude, and an ARN naming no publisher, get
 /// the Anthropic crate's schema — sealed and within Claude's subset; a
-/// model of another publisher gets the caller's schema as sent, since
-/// Claude's subset is not its contract.
+/// model of another publisher gets the caller's schema with only the
+/// `additionalProperties: false` Bedrock requires on every object added
+/// where the caller left it out, since Claude's subset is not its contract.
 fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> Option<StructuredOutput> {
     if matches!(
         BedrockPublisher::from_model_id(upstream_id),
@@ -4047,7 +4079,10 @@ fn bedrock_structured_output(req: &ChatFormat, upstream_id: &str) -> Option<Stru
             schema,
             forced: false,
         },
-        _ => StructuredOutput::Native(schema),
+        _ => {
+            aisix_gateway::structured_output::close_unstated_object_schemas(&mut schema);
+            StructuredOutput::Native(schema)
+        }
     })
 }
 
@@ -4127,7 +4162,7 @@ fn build_tool_config(
     //
     // Beside a `response_format` that rides the synthetic tool, the schema
     // wins: only that tool is sent, and it is not forced.
-    let allowed = aisix_gateway::tool_calls::allowed_tools_only(&req.extra);
+    let allowed = aisix_gateway::tool_calls::allowed_tools_only(&req.extra)?;
     let (declared_tools, tool_choice) = match &allowed {
         Some((tools, choice)) => (Some(tools), Some(choice)),
         None => (req.extra.get("tools"), req.extra.get("tool_choice")),
@@ -4173,7 +4208,7 @@ fn build_tool_config(
         }
         // OpenAI `parameters` is a JSON Schema object, an empty object
         // schema when omitted.
-        let parameters = match function.get("parameters") {
+        let mut parameters = match function.get("parameters") {
             Some(serde_json::Value::Object(p)) if !p.is_empty() => {
                 let mut p = p.clone();
                 if p.contains_key("properties") {
@@ -4186,6 +4221,13 @@ fn build_tool_config(
             }
             Some(_) => return Err(invalid("function.parameters must be an object")),
         };
+        // Claude refuses in a strict tool what it refuses in a structured
+        // output's schema; as there, an ARN naming no publisher counts.
+        if matches!(publisher, None | Some(BedrockPublisher::Anthropic))
+            && function.get("strict").and_then(serde_json::Value::as_bool) == Some(true)
+        {
+            claude_strict_schema(&mut parameters);
+        }
         spec = spec.input_schema(ToolInputSchema::Json(json_to_document(&parameters)));
         if let Ok(spec) = spec.build() {
             tools.push(Tool::ToolSpec(spec));
@@ -6460,8 +6502,10 @@ mod tests {
     #[test]
     fn every_model_gets_a_structured_output_schema() {
         // Claude, and an ARN naming no publisher, get the Claude-safe
-        // sealed schema; every other publisher the caller's schema as sent.
+        // sealed schema; every other publisher the caller's schema, closed.
         let req = structured_request(person_schema());
+        let mut closed = person_schema();
+        closed["additionalProperties"] = false.into();
         for id in [
             "anthropic.claude-sonnet-4-5-20250929-v1:0",
             "us.anthropic.claude-3-5-sonnet-20240620-v1:0",
@@ -6480,7 +6524,7 @@ mod tests {
         ] {
             assert_eq!(
                 bedrock_structured_output(&req, id),
-                Some(StructuredOutput::Native(person_schema())),
+                Some(StructuredOutput::Native(closed.clone())),
                 "{id}"
             );
         }
@@ -6641,11 +6685,13 @@ mod tests {
             )
             .await;
             let definition = &body["outputConfig"]["textFormat"]["structure"]["jsonSchema"];
-            // Another publisher gets the caller's schema as sent, not
-            // Claude's sealed subset.
+            // Another publisher gets the caller's schema closed, not
+            // Claude's subset.
             let schema: serde_json::Value =
                 serde_json::from_str(definition["schema"].as_str().unwrap()).unwrap();
-            assert_eq!(schema, person_schema(), "{model}");
+            let mut closed = person_schema();
+            closed["additionalProperties"] = false.into();
+            assert_eq!(schema, closed, "{model}");
             assert!(body.get("toolConfig").is_none(), "{model}: {body}");
         }
     }

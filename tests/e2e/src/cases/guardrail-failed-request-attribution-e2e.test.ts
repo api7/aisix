@@ -231,7 +231,8 @@ describe("guardrail attribution on failed requests", () => {
         guardrail_id: guardrail.id,
         scope_type: "model",
         scope_id: held.id,
-        priority: row.name === "fa-monitor-out" ? 100 : 200,
+        // The higher number runs first.
+        priority: row.name === "fa-monitor-out" ? 200 : 100,
       });
     }
     await seed.createGuardrail({

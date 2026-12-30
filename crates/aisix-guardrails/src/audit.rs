@@ -82,9 +82,10 @@ pub struct GuardrailAuditLog {
     /// array would silently widen a field whose whole meaning is "a policy
     /// acted here".
     scores: Mutex<BTreeMap<ScoreKey, GuardrailScore>>,
-    /// The monitor-mode hits, one per finding and in the order the folds
-    /// return them, so an event built from here equals one built from the
-    /// returned vectors.
+    /// The monitor-mode hits, merged like `hits` and in the order each was
+    /// first found. A realtime session or an agent stream is judged piece by
+    /// piece for as long as it lasts, so one entry per finding would grow with
+    /// its length.
     monitor_hits: Mutex<Vec<GuardrailMonitorHit>>,
     /// The request's first fail-open bypass tag, for
     /// `usage_events.guardrail_bypassed_reason`. Not a map: a bypass is
@@ -157,15 +158,33 @@ impl GuardrailAuditLog {
             .saturating_add(elapsed.as_micros().min(u32::MAX as u128) as u32);
     }
 
-    /// Record what a monitor-mode member would have done.
+    /// Record what a monitor-mode member would have done, summing the counts of
+    /// a finding already on record.
     ///
     /// A poisoned lock is swallowed for the same reason as [`Self::record`].
     pub fn record_monitor_hits(&self, hits: &[GuardrailMonitorHit]) {
         if hits.is_empty() {
             return;
         }
-        if let Ok(mut recorded) = self.monitor_hits.lock() {
-            recorded.extend_from_slice(hits);
+        let Ok(mut recorded) = self.monitor_hits.lock() else {
+            return;
+        };
+        for hit in hits {
+            let same = recorded.iter_mut().find(|r| {
+                r.guardrail_name == hit.guardrail_name
+                    && r.hook == hit.hook
+                    && r.action == hit.action
+                    && r.reason == hit.reason
+                    && r.error_type == hit.error_type
+            });
+            let Some(entry) = same else {
+                recorded.push(hit.clone());
+                continue;
+            };
+            for (detector, n) in &hit.counts {
+                let slot = entry.counts.entry(detector.clone()).or_insert(0);
+                *slot = slot.saturating_add(*n);
+            }
         }
     }
 
@@ -376,6 +395,35 @@ mod tests {
                 ("g", "output", "blocked"),
                 ("g", "output", "masked"),
                 ("other", "input", "masked"),
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_monitor_hits_coalesce_in_the_order_they_were_found() {
+        let hit = |action: &str, reason: &str, n: &[(&str, u32)]| GuardrailMonitorHit {
+            guardrail_name: "watch".into(),
+            hook: "output".into(),
+            action: action.into(),
+            reason: reason.into(),
+            counts: counts(n),
+            ..Default::default()
+        };
+        let log = GuardrailAuditLog::new();
+        for _ in 0..3 {
+            log.record_monitor_hits(&[
+                hit("would_mask", "", &[("email", 2)]),
+                hit("would_block", "keyword matched", &[]),
+            ]);
+        }
+        log.record_monitor_hits(&[hit("would_block", "timed out", &[])]);
+
+        assert_eq!(
+            log.monitor_hit_snapshot(),
+            [
+                hit("would_mask", "", &[("email", 6)]),
+                hit("would_block", "keyword matched", &[]),
+                hit("would_block", "timed out", &[]),
             ]
         );
     }

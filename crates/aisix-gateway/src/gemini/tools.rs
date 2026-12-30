@@ -198,10 +198,8 @@ pub(super) fn restrict_allowed_function_calls(
     if choice["type"] != "allowed_tools" {
         return Ok(());
     }
+    crate::tool_calls::check_allowed_tools(choice)?;
     let mode = &choice["allowed_tools"]["mode"];
-    if mode != "auto" && mode != "required" {
-        return Ok(());
-    }
     let names = allowed_function_names(&choice["allowed_tools"])?;
     if names.is_empty() {
         *tools = None;

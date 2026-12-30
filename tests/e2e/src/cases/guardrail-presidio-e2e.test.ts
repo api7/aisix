@@ -38,6 +38,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const EMAIL = "alice@example.com";
 const SSN = "123-45-6789";
 const ERROR_MARKER = "presidiofivehundredmarker";
+const EMPTIED_MARKER = "presidioemptiedmarker";
 const LOGSTORE = "presidio-e2e";
 
 interface PresidioMock {
@@ -144,6 +145,7 @@ async function startPresidioMock(): Promise<PresidioMock> {
         }
         res.statusCode = 200;
         res.setHeader("content-type", "application/json");
+        if (text.includes(EMPTIED_MARKER)) out = "";
         res.end(JSON.stringify({ text: out, items }));
         return;
       }
@@ -363,6 +365,17 @@ describe("presidio guardrail e2e: block, input/output redaction, operators", () 
       "US_SSN",
     ]);
     expect(analyzed?.scoreThreshold).toBe(0.5);
+  });
+
+  test("redact: a text the anonymizer empties reaches the upstream as [REDACTED]", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !presidio) return ctx.skip();
+    await ensureGuardrailLive();
+    await client().chat.completions.create({
+      model: "presidio-e2e",
+      messages: [{ role: "user", content: `${EMPTIED_MARKER} ${EMAIL}` }],
+    });
+    const { messages } = JSON.parse(upstream.receivedRequests.at(-1)!.body) as { messages: unknown };
+    expect(messages).toEqual([{ role: "user", content: "[REDACTED]" }]);
   });
 
   test("block: a block-action entity rejects with 422 content_filter, value not echoed", async (ctx) => {

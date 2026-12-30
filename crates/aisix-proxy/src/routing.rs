@@ -1299,20 +1299,24 @@ fn cost_key(pricing: &PricingIndex, model: &Model) -> f64 {
 }
 
 /// Observed-latency key used to rank `least_latency` targets. A target with
-/// no latency samples yet sorts first (treated as −∞) so it gets probed;
-/// once it has an EWMA it ranks by that. Targets waiting out a failure sort
-/// after every other one, the next due for a retry first, so a group whose
-/// targets have all failed takes turns.
+/// no current latency sample sorts first so it gets probed, by one request at
+/// a time: to the others it ranks behind every sampled target. Once it has an
+/// EWMA it ranks by that. Targets waiting out a failure sort after every
+/// other one, the next due for a retry first, so a group whose targets have
+/// all failed takes turns.
 fn latency_key(
     runtime_status: &crate::ModelRuntimeStatusTracker,
+    now: std::time::Instant,
     id: &str,
-) -> (Option<std::time::Instant>, f64) {
-    (
-        runtime_status.ranks_last_until(id),
-        runtime_status
-            .latency_ewma_ms(id)
-            .unwrap_or(f64::NEG_INFINITY),
-    )
+) -> (Option<std::time::Instant>, Option<u64>) {
+    // Whole microseconds, so the key is totally ordered.
+    let average = runtime_status
+        .latency_ewma_ms(id)
+        .map(|ms| (ms * 1000.0) as u64);
+    let waits = runtime_status
+        .ranks_last_until(id)
+        .or_else(|| (average.is_none() && runtime_status.is_being_sampled(id)).then_some(now));
+    (waits, average)
 }
 
 /// Rank the resolved attempt list by the strategy's runtime metric,
@@ -1337,11 +1341,8 @@ fn order_attempts_by_metric(
             });
         }
         RoutingStrategy::LeastLatency => {
-            attempts.sort_by(|a, b| {
-                let (a_waits, a_latency) = latency_key(runtime_status, &a.id);
-                let (b_waits, b_latency) = latency_key(runtime_status, &b.id);
-                a_waits.cmp(&b_waits).then(a_latency.total_cmp(&b_latency))
-            });
+            let now = std::time::Instant::now();
+            attempts.sort_by_cached_key(|a| latency_key(runtime_status, now, &a.id));
         }
         RoutingStrategy::LeastBusy => {
             // The APISIX least_conn score: in-flight scaled by 1/weight, so a
@@ -1915,6 +1916,28 @@ pub(crate) fn resolve_attempt_models(
             mut attempts,
             excluded,
         } => {
+            if routing.strategy == RoutingStrategy::LeastLatency
+                && !req.counting
+                && req.context_origin.is_none()
+            {
+                let request = std::sync::Arc::new(());
+                // Another request may have taken the probe this one was
+                // ordered for.
+                for _ in 0..attempts.len() {
+                    if runtime_status.claim_latency_probe(&attempts[0].id, &request) {
+                        break;
+                    }
+                    order_attempts_by_metric(
+                        routing.strategy,
+                        &mut attempts,
+                        runtime_status,
+                        snapshot,
+                        pricing,
+                    );
+                    attempts.sort_by_key(|a| std::cmp::Reverse(a.priority));
+                }
+                crate::attribution::hold_latency_probe(request);
+            }
             // Last, so an unavailable target takes no slot from one that can
             // serve.
             attempts.truncate(routing.max_fallbacks_or_default() + 1);
@@ -3901,6 +3924,47 @@ mod tests {
         );
         let ids: Vec<&str> = attempts.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, vec!["unseen-a", "unseen-b", "measured"]);
+    }
+
+    fn latency_order(t: &crate::ModelRuntimeStatusTracker, ids: &[&str]) -> Vec<String> {
+        let mut attempts: Vec<_> = ids.iter().map(|id| am(id)).collect();
+        order_attempts_by_metric(
+            RoutingStrategy::LeastLatency,
+            &mut attempts,
+            t,
+            &unpriced(),
+            &LivePricingIndex::new(),
+        );
+        attempts.into_iter().map(|a| a.id).collect()
+    }
+
+    #[test]
+    fn a_latency_sample_an_hour_old_is_taken_again_by_one_request() {
+        let t = crate::ModelRuntimeStatusTracker::new();
+        t.record_latency("fast", 50);
+        t.record_latency("slow", 900);
+        assert_eq!(latency_order(&t, &["fast", "slow"]), ["fast", "slow"]);
+
+        t.expire_latency_sample("slow");
+        assert_eq!(latency_order(&t, &["fast", "slow"]), ["slow", "fast"]);
+        let (one, other) = (Default::default(), Default::default());
+        assert!(t.claim_latency_probe("slow", &one));
+        assert!(!t.claim_latency_probe("slow", &other));
+        assert_eq!(latency_order(&t, &["slow", "fast"]), ["fast", "slow"]);
+
+        // What it measured an hour ago does not weigh on the new sample.
+        t.record_latency("slow", 20);
+        assert_eq!(t.latency_ewma_ms("slow"), Some(20.0));
+        assert_eq!(latency_order(&t, &["fast", "slow"]), ["slow", "fast"]);
+    }
+
+    #[test]
+    fn a_target_a_request_is_already_measuring_is_not_probed_by_another() {
+        let t = crate::ModelRuntimeStatusTracker::new();
+        t.record_latency("known", 100);
+        let _probe = t.begin_in_flight("new");
+        assert!(!t.claim_latency_probe("new", &Default::default()));
+        assert_eq!(latency_order(&t, &["new", "known"]), ["known", "new"]);
     }
 
     #[test]

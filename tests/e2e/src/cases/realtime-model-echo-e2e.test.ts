@@ -47,6 +47,8 @@ interface RealtimeUpstream {
   port: number;
   /** Every text frame the gateway relayed upstream. */
   frames: string[];
+  /** The path and query of every handshake. */
+  urls: string[];
   close(): Promise<void>;
 }
 
@@ -58,6 +60,7 @@ interface RealtimeUpstream {
  */
 async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
   const frames: string[] = [];
+  const urls: string[] = [];
   const sessionObject = {
     id: "sess_echo_01",
     object: "realtime.session",
@@ -68,7 +71,8 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
     },
   };
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
-  wss.on("connection", (socket: WsSocket) => {
+  wss.on("connection", (socket: WsSocket, req) => {
+    urls.push(req.url ?? "");
     socket.send(
       JSON.stringify({
         type: "session.created",
@@ -79,13 +83,13 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
     socket.on("message", (data) => {
       const text = data.toString();
       frames.push(text);
-      const type = (JSON.parse(text) as { type?: string }).type;
+      const { type, session: sent } = JSON.parse(text) as { type?: string; session?: { type?: string } };
       if (type === "session.update") {
         socket.send(
           JSON.stringify({
             type: "session.updated",
             event_id: "ev_updated",
-            session: sessionObject,
+            session: { ...sessionObject, type: sent?.type },
           }),
         );
         return;
@@ -107,19 +111,20 @@ async function startRealtimeUpstream(): Promise<RealtimeUpstream> {
   return {
     port: addr.port,
     frames,
+    urls,
     close: () =>
       new Promise<void>((resolve, reject) => wss.close((e) => (e ? reject(e) : resolve()))),
   };
 }
 
 /** Open a relay session: send frames, and await the next one the gateway delivers. */
-function session(app: SpawnedApp): {
+function session(app: SpawnedApp, query = ""): {
   send(frame: unknown): void;
   next(): Promise<string>;
   close(): void;
   opened: Promise<void>;
 } {
-  const url = `${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=${ALIAS}`;
+  const url = `${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=${ALIAS}${query}`;
   const ws = new WsClient(url, {
     headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
   });
@@ -287,6 +292,58 @@ describe("realtime model echo e2e: session frames name what the caller asked for
       expect(other.session?.model).toBe("some-other-model");
 
       s.close();
+    },
+    60_000,
+  );
+
+  test(
+    "a transcription session runs on the model it was opened with",
+    async (ctx) => {
+      if (!etcdReachable || !app || !upstream) return void ctx.skip();
+
+      const s = session(app, "&intent=transcription");
+      await s.opened;
+      // The session's one model is the transcription model.
+      const created = JSON.parse(await s.next());
+      // An OpenAI-compatible server may route on `model`, so it keeps it.
+      expect(upstream.urls.at(-1)).toBe(
+        `/v1/realtime?model=${CONFIGURED_MODEL_NAME}&intent=transcription`,
+      );
+      expect(created.session.audio.input.transcription.model).toBe(ALIAS);
+
+      const relayed = async (sent: object) => {
+        const baseline = upstream!.frames.length;
+        s.send(sent);
+        await s.next();
+        return JSON.parse(upstream!.frames[baseline]!);
+      };
+      const update = (transcription: object | null) => ({
+        type: "session.update",
+        session: { type: "transcription", audio: { input: { transcription } } },
+      });
+      for (const named of [{ model: ALIAS }, { model: CLIENT_TRANSCRIPTION_MODEL }, {}]) {
+        expect(await relayed(update({ ...named, language: "en" }))).toEqual(
+          update({ model: CONFIGURED_MODEL_NAME, language: "en" }),
+        );
+      }
+      expect(await relayed(update(null))).toEqual(update(null));
+      const beta = (model: string) => ({
+        type: "transcription_session.update",
+        session: { input_audio_transcription: { model } },
+      });
+      expect(await relayed(beta(ALIAS))).toEqual(beta(CONFIGURED_MODEL_NAME));
+      s.close();
+
+      // The client's own event can make a session one, without the intent.
+      const plain = session(app);
+      await plain.opened;
+      await plain.next(); // session.created
+      const baseline = upstream.frames.length;
+      plain.send(update({ model: CLIENT_TRANSCRIPTION_MODEL }));
+      const updated = JSON.parse(await plain.next());
+      expect(updated.session.audio.input.transcription.model).toBe(ALIAS);
+      expect(JSON.parse(upstream.frames[baseline]!)).toEqual(update({ model: CONFIGURED_MODEL_NAME }));
+      plain.close();
     },
     60_000,
   );

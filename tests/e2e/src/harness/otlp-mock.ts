@@ -43,8 +43,10 @@ export interface MockOtlpOptions {
    * the sink's delivery retry re-sends byte-identical spans.
    */
   failFirst?: number;
+  /** Refuse, the same way, every POST that arrives while this returns true. */
+  failWhile?: () => boolean;
   /**
-   * Status to answer those first N POSTs with. 503 (the default) is a
+   * Status to answer refused POSTs with. 503 (the default) is a
    * transient refusal the sink retries; a 4xx such as 400 is permanent, so
    * the batch is dropped on its first attempt rather than after the
    * pipeline's retry budget — which is minutes, and not something a test
@@ -163,8 +165,8 @@ export async function startMockOtlp(
         // test as an indistinguishable "no span arrived".
         parseFailures.push(String(err));
       }
-      if (state.failuresLeft > 0) {
-        state.failuresLeft -= 1;
+      if (state.failuresLeft > 0 || options.failWhile?.()) {
+        state.failuresLeft = Math.max(0, state.failuresLeft - 1);
         res.writeHead(state.failStatus, { "content-type": "application/json" });
         res.end("{}");
         return;

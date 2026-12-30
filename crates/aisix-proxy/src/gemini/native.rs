@@ -15,8 +15,8 @@ use aisix_gateway::{
     media_fetch::{fetch_media_urls, user_and_tool_turns, Encoding},
     tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling},
     url_cache::EndpointUrl,
-    Bridge, BridgeCapability, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta,
-    ChatFormat, ChatMessage, ChatResponse, FinishReason, GeminiAction, ServiceTier, SseEvent,
+    Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
+    ChatMessage, ChatResponse, FinishReason, GeminiAction, ServiceTier, SseEvent,
     UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
@@ -137,7 +137,7 @@ pub(crate) fn request_headers(
         HeaderValue::from_str(request_id)
             .map_err(|e| BridgeError::Config(format!("invalid request id: {e}")))?,
     );
-    aisix_gateway::apply_request_headers(&mut headers, ctx).note_auth_source("x-goog-api-key");
+    aisix_gateway::apply_request_headers(&mut headers, ctx, "x-goog-api-key");
     forward_client_headers(&mut headers, ctx);
     Ok(headers)
 }
@@ -318,6 +318,7 @@ impl Bridge for ChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
+        let started = Instant::now();
         let model = upstream_model(ctx)?;
         let (response, legacy) = send_chat(req, ctx, GeminiAction::Generate, None).await?;
         let response = gemini_chat::read_response(
@@ -325,6 +326,7 @@ impl Bridge for ChatBridge {
             model,
             gemini_chat::ResponseSource::GeminiApi,
             &ctx.provider_key_id,
+            started,
         )
         .await?;
         Ok(legacy.reply(response))
@@ -371,22 +373,7 @@ async fn send_chat(
     action: GeminiAction,
     platform: Option<&dyn Bridge>,
 ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
-    if req
-        .extra
-        .get("modalities")
-        .and_then(Value::as_array)
-        .is_some_and(|modalities| {
-            modalities.iter().any(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("audio"))
-            })
-        })
-    {
-        return Err(BridgeError::UnsupportedCapability(
-            BridgeCapability::ChatAudioOutput,
-        ));
-    }
+    gemini_chat::refuse_audio_output(&req)?;
     let (req, legacy) = legacy_functions_as_tools(req)?;
     let fetched = fetch_media_urls(
         &req,
@@ -463,10 +450,10 @@ pub(crate) async fn count(
     request: &Value,
     platform: Option<&dyn Bridge>,
 ) -> Result<Value, BridgeError> {
+    let started = Instant::now();
     let request = with_signatures_for(request, &ctx.provider_key_id);
-    counted(send(ctx, request, GeminiAction::CountTokens, platform).await?)
-        .await
-        .map(|(_, answer)| answer)
+    let response = send(ctx, request, GeminiAction::CountTokens, platform).await?;
+    counted(response, started).await.map(|(_, answer)| answer)
 }
 
 /// [`count`] for a chat request, through the conversion [`send_chat`] takes.
@@ -475,16 +462,20 @@ pub(crate) async fn count_chat(
     ctx: &BridgeContext,
     platform: Option<&dyn Bridge>,
 ) -> Result<u64, BridgeError> {
+    let started = Instant::now();
     let (response, _) = send_chat(req, ctx, GeminiAction::CountTokens, platform).await?;
-    counted(response)
+    counted(response, started)
         .await
         .map(|(tokens, _)| tokens)
         .map_err(without_native_body)
 }
 
-async fn counted(response: reqwest::Response) -> Result<(u64, Value), BridgeError> {
+async fn counted(
+    response: reqwest::Response,
+    started: Instant,
+) -> Result<(u64, Value), BridgeError> {
     let response = aisix_gateway::tap_upstream_response(response);
-    let mut answer: Value = aisix_gateway::upstream_json(response).await?;
+    let mut answer: Value = aisix_gateway::upstream_json(response, started).await?;
     if let Some(err) = in_band_error(&mut answer) {
         return Err(err);
     }
@@ -744,6 +735,7 @@ pub(crate) async fn chat(
     body: &Value,
     platform: Option<&dyn Bridge>,
 ) -> Result<(ChatResponse, Vec<u8>), BridgeError> {
+    let started = Instant::now();
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
@@ -754,7 +746,7 @@ pub(crate) async fn chat(
     let header_tier = gemini_header_service_tier(resp.headers());
     let raw = aisix_gateway::upstream_body(resp)
         .await
-        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))?;
+        .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))?;
     let value: Value = serde_json::from_slice(&raw)
         .map_err(|_| BridgeError::UpstreamDecode("error decoding response body".to_string()))?;
     let response = response(value)?.with_fallback_service_tier(header_tier);
@@ -1478,6 +1470,28 @@ pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut PartialArgsText) {
             }
         }
     }
+}
+
+/// What a scan of the whole response reads of the native frames in `raw`: the
+/// answer text, the tool calls, and the arguments streamed as `partialArgs`.
+pub(crate) fn held_texts(
+    raw: &[u8],
+) -> (
+    crate::chunk_window::ChoiceTexts,
+    crate::chunk_window::ChoiceTexts,
+    PartialArgsText,
+) {
+    let mut next_tool = HashMap::new();
+    let mut held = Vec::new();
+    for payload in crate::redact::sse_frame_payloads(raw) {
+        if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
+            held.extend(chunks(&v, &mut next_tool).unwrap_or_default());
+        }
+    }
+    let (content, calls) = crate::chunk_window::held_texts(&held);
+    let mut partial = PartialArgsText::default();
+    push_partial_args_text(raw, &mut partial);
+    (content, calls, partial)
 }
 
 /// The answer text the frames of `raw` carry, in order.

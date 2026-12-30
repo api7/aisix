@@ -11,7 +11,9 @@ pub fn bundle_exists(mtls_dir: impl AsRef<Path>) -> bool {
         .all(|name| dir.join(name).is_file())
 }
 
-/// Read a PEM-encoded CA bundle from disk if `path` is `Some`.
+/// Read a PEM-encoded CA bundle from disk if `path` is `Some`. The etcd
+/// connection needs it for a public CA too, as it does not read the system
+/// trust store.
 pub fn read_optional_ca_pem(path: Option<&str>) -> anyhow::Result<Option<Vec<u8>>> {
     let Some(p) = path.filter(|s| !s.is_empty()) else {
         return Ok(None);

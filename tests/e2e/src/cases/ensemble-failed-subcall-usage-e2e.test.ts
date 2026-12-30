@@ -16,7 +16,8 @@ import {
 // Every ensemble sub-call is a usage row of its own, including the ones that
 // fail: a panel member or a judge whose upstream answers 500 leaves a
 // zero-token row naming that model and its error, at its own attempt index
-// (a member's panel slot; the panel size for the judge). A request that
+// (a member's panel slot; the panel size for the judge). One whose upstream
+// breaks off mid-answer keeps the usage it billed. A request that
 // fails then ends with one terminal row at the next index. Observed through
 // the SLS exporter, which receives the rows as the control plane does.
 
@@ -35,6 +36,17 @@ const PANEL_BODY = {
   choices: [{ index: 0, message: { role: "assistant", content: "a candidate" }, finish_reason: "stop" }],
   usage: PANEL_USAGE,
 };
+const BROKEN_OFF_ERROR = "the provider went away";
+const brokenOff = (id: string) => ({
+  ...PANEL_BODY,
+  id,
+  choices: [{
+    index: 0,
+    message: { role: "assistant", content: "half a cand" },
+    finish_reason: "error",
+    error: { code: 502, message: BROKEN_OFF_ERROR },
+  }],
+});
 const JUDGE_BODY = {
   ...PANEL_BODY,
   id: "chatcmpl-efs-judge",
@@ -72,6 +84,8 @@ interface Scenario {
   panel: string[];
   judge: string;
   status: number;
+  /** The answer's own `usage.total_tokens`, where the case checks it. */
+  total?: number;
   rows: Row[];
 }
 
@@ -109,6 +123,30 @@ const SCENARIOS: Scenario[] = [
       ["1", "panel", "200", "efs-ok-b"],
       ["2", "judge", "502", "efs-judge-fail"],
       ["3", "", "502", ""],
+    ],
+  },
+  {
+    name: "one of three members breaks off, the other two are enough",
+    panel: ["efs-ok-a", "efs-broken-a", "efs-ok-b"],
+    judge: JUDGE_OK,
+    status: 200,
+    total: 3 * 16 + 46,
+    rows: [
+      ["0", "panel", "200", "efs-ok-a"],
+      ["1", "panel", "502", "efs-broken-a"],
+      ["2", "panel", "200", "efs-ok-b"],
+      ["3", "judge", "200", JUDGE_OK],
+    ],
+  },
+  {
+    name: "a member breaks off, so the panel falls short",
+    panel: ["efs-ok-a", "efs-broken-a"],
+    judge: JUDGE_OK,
+    status: 502,
+    rows: [
+      ["0", "panel", "200", "efs-ok-a"],
+      ["1", "panel", "502", "efs-broken-a"],
+      ["2", "", "502", ""],
     ],
   },
 ];
@@ -167,6 +205,7 @@ describe("an ensemble's failed sub-calls each leave a usage row", () => {
       ["efs-ok-b", { nonStreamBody: PANEL_BODY }],
       ["efs-fail-a", failing(PANEL_ERROR)],
       ["efs-fail-b", failing(PANEL_ERROR)],
+      ["efs-broken-a", { nonStreamBody: brokenOff("chatcmpl-efs-broken") }],
       ["efs-judge-ok", { nonStreamBody: JUDGE_BODY }],
       ["efs-judge-ok-stream", { streamEvents: JUDGE_STREAM }],
       ["efs-judge-fail", failing(JUDGE_ERROR)],
@@ -247,6 +286,7 @@ describe("an ensemble's failed sub-calls each leave a usage row", () => {
     });
     const text = await res.text();
     expect(res.status, text).toBe(c.status);
+    if (c.total && !c.stream) expect(JSON.parse(text).usage.total_tokens).toBe(c.total);
     const requestId = res.headers.get("x-aisix-request-id") ?? "";
     expect(requestId).not.toBe("");
 
@@ -271,6 +311,12 @@ describe("an ensemble's failed sub-calls each leave a usage row", () => {
       expect(row.get("model_id"), `${kind} ${model}`).toBe(modelIds.get(model));
       if (status === "200") {
         expect(row.get("error_class") ?? "", `${kind} ${model}`).toBe("");
+        continue;
+      }
+      if (model === "efs-broken-a") {
+        expect(row.get("error_message") ?? "").toContain(BROKEN_OFF_ERROR);
+        expect(row.get("prompt_tokens")).toBe("5");
+        expect(row.get("completion_tokens")).toBe("11");
         continue;
       }
       expect(row.get("error_class"), `${kind} ${model}`).toBe("upstream_status");

@@ -270,11 +270,65 @@ describe("Claude bridges handle each field by the target's contract", () => {
     expect(body.tools[0]).toMatchObject({ name: "f", strict: true });
   });
 
+  test("chat → Claude moves the constraints Claude refuses in a strict tool into its descriptions", async (ctx) => {
+    if (!ready(ctx)) return;
+    const parameters = {
+      type: "object",
+      properties: {
+        seats: { type: "integer", description: "how many", minimum: 1, maximum: 9 },
+        code: { type: "string", maxLength: 6 },
+        extra: { type: "object", properties: { note: { type: "string" } } },
+      },
+      required: ["seats"],
+    };
+    const res = await post("/v1/chat/completions", {
+      model: "pcb-claude",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [
+        { type: "function", function: { name: "book", strict: true, parameters } },
+        { type: "function", function: { name: "loose", parameters } },
+      ],
+    });
+    expect(res.status, res.text).toBe(200);
+    const [strict, loose] = res.sent.at(-1)!.body.tools;
+    expect(strict).toEqual({
+      name: "book",
+      strict: true,
+      input_schema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          seats: { type: "integer", description: "how many (minimum: 1, maximum: 9)" },
+          code: { type: "string", description: "maxLength: 6" },
+          extra: { type: "object", additionalProperties: false, properties: { note: { type: "string" } } },
+        },
+        required: ["seats"],
+      },
+    });
+    expect(loose).toEqual({ name: "loose", input_schema: parameters });
+  });
+
   test.for<[string, Record<string, unknown>, string]>([
     ["stop", { stop: 5 }, "stop"],
     ["max_completion_tokens", { max_completion_tokens: "many" }, "max_completion_tokens"],
     ["tool_choice", { tools: [{ type: "function", function: { name: "f" } }], tool_choice: "bogus" }, "tool_choice"],
     ["reasoning_effort", { reasoning_effort: 3 }, "reasoning_effort"],
+    ["tools value", { tools: { type: "function" } }, "tools must be an array"],
+    ["tool without a function", { tools: [{ type: "function" }] }, "tools[0].function"],
+    [
+      "tool without a name",
+      { tools: [{ type: "function", function: { name: "f" } }, { type: "function", function: { parameters: {} } }] },
+      "tools[1].function.name",
+    ],
+    ["tool schema", { tools: [{ type: "function", function: { name: "f", parameters: "x" } }] }, "tools[0].function.parameters"],
+    [
+      "allowed_tools mode",
+      {
+        tools: [{ type: "function", function: { name: "f" } }],
+        tool_choice: { type: "allowed_tools", allowed_tools: { tools: [{ type: "function", function: { name: "f" } }] } },
+      },
+      "tool_choice.allowed_tools.mode",
+    ],
     [
       "a history tool call without an id",
       {

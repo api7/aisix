@@ -7,8 +7,10 @@ import {
   ProxyClient,
   SeedClient,
   spawnApp,
+  scrapeMetrics,
   startMockSls,
   slsLogsFor,
+  sumMetric,
   waitConfigPropagation,
   type MockSls,
   type SpawnedApp,
@@ -18,11 +20,15 @@ import {
 // still run. Whether it abandoned the request depends on what it had by then:
 // an answer the checks were holding back never reached it, so the request is
 // a 499 with what the checks had found; an answer relayed live was already
-// delivered whole, so the request stays a 200.
+// delivered whole, so the request stays a 200. On the chat, messages and
+// responses APIs the checks of a live answer outlive the response: it ends
+// without them, and the usage event has what they found.
 
 // One key a case: its guardrails and its usage event are found by the key.
 const keyOf = (name: string) => `sk-${name}`;
 const LOGSTORE = "end-check-disconnect";
+/** How long a check goes on after a caller that read its answer out. */
+const CHECK_MS = 3_000;
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 const textOf = (name: string) => `write to ${name}@example.com`;
 
@@ -85,6 +91,15 @@ const STREAMS: Record<string, (text: string) => string> = {
       candidates: [{ index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
       usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 },
     }),
+  // All of the first candidate, and nothing of the second yet.
+  geminiTwo: (text) =>
+    frame({
+      responseId: "gem_ec",
+      modelVersion: "m",
+      candidates: [
+        { index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" },
+      ],
+    }),
   // A lone message ends no task, so only the connection closing ends it.
   a2a: (text) =>
     frame({
@@ -132,6 +147,16 @@ const ROUTES: Record<string, Route> = {
       return form;
     },
   },
+  // Its upstream never finishes: see [HALF].
+  "gemini-two-candidates": {
+    stream: "geminiTwo",
+    provider: "gemini",
+    path: (name) => `/v1beta/models/${name}:streamGenerateContent?alt=sse`,
+    body: () => ({
+      contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      generationConfig: { candidateCount: 2 },
+    }),
+  },
   passthrough: {
     stream: "chat",
     provider: "openai",
@@ -163,13 +188,19 @@ const MODES = {
   window: { status: "499", row: { stream_processing_mode: "window", window_size: 1000 } },
   buffer_full: { status: "499", row: { stream_processing_mode: "buffer_full" } },
   monitor: { status: "200", row: { enforcement_mode: "monitor" } },
+  monitor_read_out: { status: "200", row: { enforcement_mode: "monitor" } },
 };
-const CASES = Object.keys(ROUTES).flatMap((route) =>
-  (Object.keys(MODES) as (keyof typeof MODES)[]).map((mode) => ({
-    name: `ec-${route}-${mode.replace("_", "-")}`,
-    route,
-    mode,
-  })),
+/** The routes whose checks go on once the response is over. */
+const OUTLIVING = [
+  "chat", "messages-native", "messages-converted", "responses-native", "responses-converted", "gemini-native",
+  "transcription",
+];
+/** One candidate is finished, the other still being written. */
+const HALF = { name: "ec-gemini-half", route: "gemini-two-candidates", mode: "monitor" as const };
+const CASES = Object.keys(ROUTES).filter((route) => route !== HALF.route).flatMap((route) =>
+  (Object.keys(MODES) as (keyof typeof MODES)[])
+    .filter((mode) => mode !== "monitor_read_out" || OUTLIVING.includes(route))
+    .map((mode) => ({ name: `ec-${route}-${mode.replaceAll("_", "-")}`, route, mode })),
 );
 
 describe("a caller that leaves during the checks at the end of a stream", () => {
@@ -178,8 +209,8 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
   let sls: MockSls | undefined;
   let upstream: Server | undefined;
   let service: Server | undefined;
-  /** What the screening service was asked; it never answers. */
-  const asked: string[] = [];
+  /** What the screening service was asked, and the answers it still owes. */
+  const asked: { text: string; answer: () => void }[] = [];
   const keyIds: Record<string, string> = {};
 
   const listen = async (reply: (path: string, res: ServerResponse, body: string) => void) => {
@@ -200,13 +231,14 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
     sls = await startMockSls();
     // Keyed on the case, which the provider key's base path names.
     const up = await listen((path, res) => {
-      const found = CASES.find(({ name }) => path.startsWith(`/${name}/`));
+      const found = [...CASES, HALF].find(({ name }) => path.startsWith(`/${name}/`));
       if (!found) return void res.writeHead(404).end();
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(STREAMS[ROUTES[found.route].stream](textOf(found.name)));
+      res.write(STREAMS[ROUTES[found.route].stream](textOf(found.name)));
+      if (found !== HALF) res.end();
     });
     upstream = up.server;
-    const silent = await listen((_path, _res, body) => void asked.push(body));
+    const silent = await listen((_path, res, text) => void asked.push({ text, answer: () => res.end() }));
     service = silent.server;
 
     app = await spawnApp({
@@ -224,7 +256,8 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
       content_mode: "metadata_only",
     });
 
-    // A local check that finds the address, then the service that never answers.
+    // A local check that finds the address, then the service that answers
+    // only when the case says so.
     const found = await seed.createGuardrail(
       {
         name: "ec-found",
@@ -247,7 +280,7 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
           script: `
 export async function checkOutput(ctx) {
   await fetch(${JSON.stringify(silent.url)}, { method: "POST", body: ctx.text });
-  return { action: "none" };
+  return { action: "block" };
 }
 `,
           timeout_ms: 60_000,
@@ -258,7 +291,7 @@ export async function checkOutput(ctx) {
       screens[mode] = screen.id;
     }
 
-    for (const { name, route, mode } of CASES) {
+    for (const { name, route, mode } of [...CASES, HALF]) {
       const { provider } = ROUTES[route];
       const base = `${up.url}/${name}`;
       const pk = await seed.createProviderKey({
@@ -361,12 +394,20 @@ export async function checkOutput(ctx) {
           return condition();
         });
       try {
-        await until(() => asked.some((text) => text.includes(textOf(name))));
+        await until(() => asked.some(({ text }) => text.includes(textOf(name))));
         if (status === "200") await until(() => received.includes(textOf(name)));
         expect(received.includes(textOf(name))).toBe(status === "200");
+        if (mode === "monitor_read_out") {
+          await reading;
+          expect(failure).toBeUndefined();
+          await new Promise((resolve) => setTimeout(resolve, CHECK_MS));
+        }
       } finally {
         controller.abort();
         await reading;
+      }
+      if (status === "200") {
+        for (const { text, answer } of asked) if (text.includes(textOf(name))) answer();
       }
 
       const rows = () =>
@@ -378,7 +419,48 @@ export async function checkOutput(ctx) {
       expect(row.get("error_class") || "").toBe(status === "499" ? "client_disconnected" : "");
       expect(JSON.parse(row.get("guardrail_monitor_hits") || "null")).toMatchObject([
         { guardrail_name: "ec-found", hook: "output", counts: { email: 1 } },
+        ...(status === "200" && OUTLIVING.includes(route)
+          ? [{ guardrail_name: `ec-screen-${mode}`, hook: "output", action: "would_block" }]
+          : []),
       ]);
+      if (mode === "monitor_read_out") {
+        // What the caller waited for, which the check is no part of.
+        const labels = { side: "downstream", model: name };
+        const latency = async (suffix: string) =>
+          sumMetric(await scrapeMetrics(app!.metricsUrl), `aisix_request_e2e_latency_seconds_${suffix}`, labels);
+        await waitConfigPropagation(async () => (await latency("count")) > 0);
+        expect(await latency("count")).toBe(1);
+        expect(await latency("sum")).toBeLessThan(CHECK_MS / 1000);
+      }
     });
   }
+
+  test.concurrent("gemini, one candidate of two finished: 499", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { path, body } = ROUTES[HALF.route];
+    const controller = new AbortController();
+    const res = await fetch(`${app!.proxyUrl}${path(HALF.name)}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${keyOf(HALF.name)}`, "content-type": "application/json" },
+      body: JSON.stringify(body(HALF.name)),
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+    });
+    try {
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let received = "";
+      while (!received.includes(textOf(HALF.name))) {
+        const { done, value } = await reader.read();
+        expect(done, received).toBe(false);
+        received += decoder.decode(value, { stream: true });
+      }
+    } finally {
+      controller.abort();
+    }
+
+    const rows = () =>
+      slsLogsFor(sls!, LOGSTORE).filter((row) => row.get("api_key_id") === keyIds[HALF.name]);
+    await waitConfigPropagation(async () => rows().length > 0);
+    expect(rows().map((row) => row.get("status_code"))).toEqual(["499"]);
+  });
 });
