@@ -49,6 +49,12 @@ pub(crate) struct CallFailure<F> {
 }
 
 impl<F> CallFailure<F> {
+    /// Whether the service refused the caller or the address rather than what
+    /// was sent, so another text would be refused too.
+    pub(crate) fn refuses_caller(&self) -> bool {
+        matches!(self.http_status, Some(401 | 403 | 404))
+    }
+
     /// A failure with no cause attached, for tests that drive a kind's
     /// failure handling directly.
     #[cfg(test)]

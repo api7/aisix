@@ -21,7 +21,7 @@ import {
 interface StatusConfig {
   state: string;
   applied?: { resource_counts: Record<string, number> } | null;
-  rejected: Array<{ resource_kind: string; resource_id: string }>;
+  rejected: Array<{ resource_kind: string; resource_id: string; serving_stale_since?: string }>;
 }
 
 async function statusConfig(app: SpawnedApp): Promise<StatusConfig> {
@@ -41,12 +41,15 @@ const guardrail = (name: string, pattern: string) => ({
 const VALID = "forbidden-[0-9]+";
 const UNCOMPILABLE = "forbidden-[(";
 
-function expectReported(status: StatusConfig, id: string) {
+// `inForce` is how many of the two rules serve: a rule broken by a later
+// change stays in force as it was before it.
+function expectReported(status: StatusConfig, id: string, inForce: number) {
   expect(status.state, JSON.stringify(status)).toBe("degraded");
   expect(status.rejected.map((r) => [r.resource_kind, r.resource_id])).toEqual([
     ["guardrails", id],
   ]);
-  expect(status.applied?.resource_counts.guardrails).toBe(1);
+  expect(status.rejected[0].serving_stale_since !== undefined).toBe(inForce === 2);
+  expect(status.applied?.resource_counts.guardrails).toBe(inForce);
 }
 
 describe("config status: a guardrail that cannot be built, on an idle gateway", () => {
@@ -93,7 +96,7 @@ describe("config status: a guardrail that cannot be built, on an idle gateway", 
       first = await statusConfig(app!);
       return (first.applied ?? null) !== null;
     });
-    expectReported(first!, broken.id);
+    expectReported(first!, broken.id, 1);
   });
 
   test("is reported when a later change breaks it, and cleared by the repair", async (ctx) => {
@@ -133,7 +136,7 @@ describe("config status: a guardrail that cannot be built, on an idle gateway", 
     expect(healthy.applied?.resource_counts.guardrails).toBe(2);
 
     await seed.update("guardrails", edited.id, guardrail("idle-edited", UNCOMPILABLE));
-    expectReported(await statusAfterChange(), edited.id);
+    expectReported(await statusAfterChange(), edited.id, 2);
 
     await seed.update("guardrails", edited.id, guardrail("idle-edited", VALID));
     const repaired = await statusAfterChange();

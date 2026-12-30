@@ -7599,6 +7599,12 @@ fn stream_response(
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
+                            w.end(|key| {
+                                key.starts_with(WINDOW_SUPPLEMENTAL)
+                                    || closed_continuation_prefixes
+                                        .iter()
+                                        .any(|prefix| key.starts_with(prefix))
+                            });
                             let (args_text, args_covered) = window_args.window_scan();
                             let scanned = w
                                 .scan_due(&args_text, args_covered, route_synth(&route_name))

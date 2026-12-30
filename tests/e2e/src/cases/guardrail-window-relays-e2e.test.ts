@@ -126,6 +126,40 @@ const responsesFrames = (parts: string[], reasoning: string[] = []) => {
   ];
 };
 
+/** Two message items: the second one's text begins with a word the first
+ * one's finished events carry as their status. */
+const twoItemFrames = (first: string, second: string[]): string[] => {
+  let seq = 0;
+  const ev = (type: string, body: Record<string, unknown>) =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
+  const message = (id: string, status: string, text?: string) => ({
+    id,
+    type: "message",
+    role: "assistant",
+    status,
+    content: text === undefined ? [] : [{ type: "output_text", text, annotations: [] }],
+  });
+  const response = (status: string, output: unknown[]) => ({ id: "resp_two", object: "response", created_at: 1, status, model: "gpt-4o-mini", output });
+  const item = (index: number, deltas: string[]) => {
+    const id = `msg_${index}`;
+    const at = { item_id: id, output_index: index, content_index: 0 };
+    return [
+      ev("response.output_item.added", { output_index: index, item: message(id, "in_progress") }),
+      ...deltas.map((delta) => ev("response.output_text.delta", { ...at, delta })),
+      ev("response.output_text.done", { ...at, text: deltas.join("") }),
+      ev("response.output_item.done", { output_index: index, item: message(id, "completed", deltas.join("")) }),
+    ];
+  };
+  return [
+    ev("response.created", { response: response("in_progress", []) }),
+    ...item(0, [first]),
+    ...item(1, second),
+    ev("response.completed", {
+      response: response("completed", [message("msg_0", "completed", first), message("msg_1", "completed", second.join(""))]),
+    }),
+  ];
+};
+
 const geminiFrames = (parts: string[]) =>
   parts.map(
     (text, i) =>
@@ -549,6 +583,27 @@ describe("window mode on every streaming relay", () => {
     const firstText = all.findIndex((f) => f.includes("text_delta") || f.includes("output_text.delta"));
     cases[`${r}-e`] = { relay: r, frames: [all.slice(0, firstText + 3).join(""), ...all.slice(firstText + 3)], rows: [pii], gated: true };
   }
+  // (f) generated audio and an image, neither of which a guardrail reads,
+  // then a sentence.
+  const media = [
+    chatEvent({ role: "assistant", content: null, audio: { id: "audio_1", transcript: "Hel" } }),
+    ...["AAAA", "BBBB", "CCCC"].map((data) => chatEvent({ audio: { data } })),
+    chatEvent({ images: [{ type: "image_url", image_url: { url: "data:image/png;base64,DDDD" } }] }),
+  ];
+  cases["chat-f"] = {
+    relay: "chat",
+    frames: [media.join(""), ...RELAYS.chat!.frames(pieces(CLEAN_TEXT, 30)).slice(1)],
+    rows: [pii],
+    gated: true,
+  };
+  // The same before a script, which may refuse a response for anything.
+  cases["chat-f-script"] = {
+    relay: "chat",
+    frames: [...media, chatEvent({}, "stop"), "data: [DONE]\n\n"],
+    rows: [() => ({ kind: "custom", script: `export function checkOutput() { return { action: "block", reason_code: "R" }; }` })],
+  };
+  const TWO_ITEMS = twoItemFrames("The report is ready. ", ["completed", " by the finance team. ", FILLER]);
+  cases["resp-nat-two"] = { relay: "resp-nat", frames: TWO_ITEMS, rows: [(u) => azure(u, 24)] };
   // (g) a passthrough route: an Azure row on its own 1,000-char window and a
   // monitor-mode Azure row on a 10,000-char one.
   const LONG = FILLER.repeat(40).slice(0, 3_000);
@@ -710,6 +765,43 @@ describe("window mode on every streaming relay", () => {
     env.gates[`${r}-e`]!.open();
     await sse.rest();
     expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+  });
+
+  test("(f) chat: generated audio and images reach the caller as they arrive", async (ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS.chat!;
+    const res = await send(env.app, "chat-f", relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const audio = (s: Reader) => s.events().map((e) => at(e, "choices", "0", "delta", "audio", "data") ?? "").join("");
+    const early = await sse.until((s) => audio(s) === "AAAABBBBCCCC" && s.raw.includes("DDDD"), 5_000);
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    env.gates["chat-f"]!.open();
+    await sse.rest();
+    expect(audio(sse)).toBe("AAAABBBBCCCC");
+    expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+    expect(relay.done(sse.events())).toBe(true);
+  });
+
+  test("(f) chat: generated audio and images wait for a script's verdict", async (ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, "chat-f-script", RELAYS.chat!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("blocked by content policy");
+    expect(sse.raw).not.toMatch(/AAAA|DDDD/);
+  });
+
+  test("resp-nat: text not yet sent changes nothing in an earlier item's finished events", async (ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, "resp-nat-two", RELAYS["resp-nat"]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    const finished = (all: Ev[]) => all.filter((e) => (e.type as string).endsWith(".done"));
+    const sent = parse(TWO_ITEMS.map((f) => f.split("data: ")[1]!.trim()));
+    expect(finished(sent)).toHaveLength(4);
+    expect(finished(sse.events())).toEqual(finished(sent));
   });
 
   test("(g) a passthrough route calls each row at its own window cadence", async (ctx) => {

@@ -66,6 +66,23 @@ impl ScanText {
         self.text.push_str(piece);
     }
 
+    /// [`Self::push`] the name of the call `key`; one that repeats what it was
+    /// named is no more of the name: some upstreams name the call in every
+    /// delta.
+    pub(crate) fn push_call_name(&mut self, key: &str, name: &str) {
+        let run = self
+            .runs
+            .iter()
+            .rposition(|(k, _)| k.as_deref() == Some(key));
+        let named = run.map(|at| {
+            let end = self.runs.get(at + 1).map_or(self.text.len(), |r| r.1 - 1);
+            &self.text[self.runs[at].1..end]
+        });
+        if named != Some(name) {
+            self.push(Some(key), name);
+        }
+    }
+
     /// A tool call's name, whole.
     pub(crate) fn push_name(&mut self, name: &str) {
         if !name.is_empty() {
@@ -501,6 +518,19 @@ pub(crate) enum FrameClass {
     Other,
 }
 
+/// The text channel that frame `v` ends, as the protocol's [`Classify`] keys
+/// it: an Anthropic content block, or a part of a Responses message.
+fn ended_channel(v: &serde_json::Value) -> Option<String> {
+    let ty = v.get("type")?.as_str()?;
+    if ty == "content_block_stop" {
+        return Some(crate::messages::block_channel(v));
+    }
+    let part = ty
+        .strip_suffix(".done")
+        .filter(|t| matches!(*t, "response.output_text" | "response.refusal"))?;
+    Some(crate::responses::text_channel(&format!("{part}.delta"), v))
+}
+
 impl FrameClass {
     /// A frame carrying one text, on channel `key` at `path`, with its
     /// `logprobs` beside it.
@@ -706,6 +736,8 @@ fn place(frames: &mut [Held], key: &str, masked: &str) {
 struct Sent {
     upstream: String,
     client: String,
+    /// How much of `upstream` has gone out, as `client`: the rest is held.
+    released: usize,
 }
 
 /// The text of a stream's channels and their parts, as the upstream sent
@@ -842,39 +874,54 @@ impl Seen {
         }
     }
 
-    /// Record `slot`'s text as the client received it.
-    fn note_client(&mut self, slot: &TextSlot) {
-        self.sent
-            .entry(slot.key.clone())
-            .or_default()
-            .client
-            .push_str(&slot.text);
+    /// Record `slot`'s text as the client received it, in place of
+    /// `upstream_len` bytes of the upstream's.
+    fn note_client(&mut self, slot: &TextSlot, upstream_len: usize) {
+        let note = |sent: &mut Sent| {
+            sent.client.push_str(&slot.text);
+            sent.released += upstream_len;
+        };
+        note(self.sent.entry(slot.key.clone()).or_default());
         if let Some(part) = &slot.part {
-            self.parts
-                .entry((slot.key.clone(), part.clone()))
-                .or_default()
-                .client
-                .push_str(&slot.text);
+            note(
+                self.parts
+                    .entry((slot.key.clone(), part.clone()))
+                    .or_default(),
+            );
         }
     }
 
-    /// Each channel and part a mask changed: its upstream text (and that
-    /// text as `mask` rewrites it, when given) → the text the client
-    /// received.
+    /// The stream is over and everything held went out.
+    fn note_all_released(&mut self) {
+        for s in self.sent.values_mut().chain(self.parts.values_mut()) {
+            s.released = s.upstream.len();
+        }
+    }
+
+    /// Each channel and part a mask changed in what went out: its upstream
+    /// text (and that text as `mask` rewrites it, when given) → the text the
+    /// client received. Text still held is not a change.
     fn changed(&self, mask: Option<Mask<'_>>) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        let all = self.sent.values().chain(self.parts.values());
-        for s in all.filter(|s| !s.upstream.is_empty() && s.upstream != s.client) {
-            if let Some(m) = mask.and_then(|mask| mask(&s.upstream)) {
-                out.insert(m, s.client.clone());
+        let changed: Vec<(&str, &str)> = self
+            .sent
+            .values()
+            .chain(self.parts.values())
+            .filter_map(|s| Some((s.upstream.get(..s.released)?, s.client.as_str())))
+            .filter(|(upstream, client)| !upstream.is_empty() && upstream != client)
+            .collect();
+        for (upstream, client) in &changed {
+            if let Some(m) = mask.and_then(|mask| mask(upstream)) {
+                out.insert(m, (*client).to_owned());
             }
-            out.insert(s.upstream.clone(), s.client.clone());
+            out.insert((*upstream).to_owned(), (*client).to_owned());
         }
         // A repeat may trim its surrounding whitespace.
-        let all = self.sent.values().chain(self.parts.values());
-        for s in all.filter(|s| !s.upstream.trim().is_empty() && s.upstream != s.client) {
-            out.entry(s.upstream.trim().to_owned())
-                .or_insert_with(|| s.client.trim().to_owned());
+        for (upstream, client) in changed {
+            if !upstream.trim().is_empty() {
+                out.entry(upstream.trim().to_owned())
+                    .or_insert_with(|| client.trim().to_owned());
+            }
         }
         out
     }
@@ -994,10 +1041,6 @@ impl FrameWindow {
         self.seen.note_upstream(slot);
     }
 
-    fn note_client(&mut self, slot: &TextSlot) {
-        self.seen.note_client(slot);
-    }
-
     /// Collect tool-call text for the window and end-of-stream scans, within
     /// the cap. Past a fail-closed cap the stream is refused; past a fail-open
     /// one collecting stops, the text already collected is still scanned,
@@ -1066,6 +1109,7 @@ impl FrameWindow {
             self.hold.note_upstream_id(id);
         }
         let class = self.classify_new(&raw, parsed.as_ref());
+        let ended = parsed.as_ref().and_then(ended_channel);
         let passes = self.pending.is_empty()
             && match &class {
                 FrameClass::Reasoning(_) | FrameClass::Other => true,
@@ -1078,6 +1122,9 @@ impl FrameWindow {
             self.hold.push(slot.key.clone(), &slot.text);
             self.note_upstream(slot);
         }
+        if let Some(ended) = ended {
+            self.hold.end(|key| *key == ended);
+        }
         for piece in class.tool() {
             if let Some(over) = self.push_tool_text(piece, bypass) {
                 return over;
@@ -1089,7 +1136,7 @@ impl FrameWindow {
                 self.fix_aggregate(&mut out);
             }
             for slot in class.slots() {
-                self.note_client(slot);
+                self.seen.note_client(slot, slot.text.len());
             }
             return FrameStep::Send(out);
         }
@@ -1293,15 +1340,19 @@ impl FrameWindow {
     /// The released `frames` as the client receives them: each channel's
     /// masked text spliced into the frames that carried it.
     fn emit(&mut self, mut frames: Vec<Held>, released: &BTreeMap<String, Released>) -> Vec<u8> {
+        let upstream_lens: Vec<Vec<usize>> = frames
+            .iter()
+            .map(|h| h.slots().iter().map(|s| s.text.len()).collect())
+            .collect();
         for (key, r) in released {
             if let Some(masked) = r.masked.as_deref() {
                 place(&mut frames, key, masked);
             }
         }
         let mut out = Vec::new();
-        for mut h in frames {
-            for slot in h.slots() {
-                self.note_client(slot);
+        for (mut h, lens) in frames.into_iter().zip(upstream_lens) {
+            for (slot, len) in h.slots().iter().zip(lens) {
+                self.seen.note_client(slot, len);
                 self.wire_text.push_str(&slot.text);
             }
             if h.class.echoes() {
@@ -1544,9 +1595,10 @@ impl FrameWindow {
             .collect();
         let mut text = String::new();
         for slot in held.iter().flat_map(Held::slots) {
-            self.note_client(slot);
+            self.seen.note_client(slot, 0);
             text.push_str(&slot.text);
         }
+        self.seen.note_all_released();
         let changed = if held.iter().any(|h| h.class.echoes()) {
             self.changed(Some(mask))
         } else {
@@ -1845,9 +1897,10 @@ impl HeldFrames {
         } = self;
         let mut text = String::new();
         for slot in frames.iter().flat_map(Held::slots) {
-            seen.note_client(slot);
+            seen.note_client(slot, 0);
             text.push_str(&slot.text);
         }
+        seen.note_all_released();
         let changed = seen.changed(None);
         let mut bytes = Vec::new();
         for mut h in frames {
