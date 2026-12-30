@@ -283,7 +283,10 @@ describe("lakera guardrail e2e: injection blocks, PII-only masks, 5xx fail-open"
         systemInstruction: { parts: [{ text: "be kind" }] },
         contents: [
           { role: "user", parts: [{ text: "hi" }] },
-          { role: "model", parts: [{ functionCall: { name: "look", args: { q: "rome" } } }] },
+          { role: "model", parts: [
+            { functionCall: { name: "look", args: { q: "rome" } } },
+            { executableCode: { language: "PYTHON", code: "print(1)" } },
+          ] },
           { role: "user", parts: [{ functionResponse: { name: "look", response: { r: "found" } } }] },
           { role: "user", parts: [{ text: "and now?" }] },
         ],
@@ -304,6 +307,7 @@ describe("lakera guardrail e2e: injection blocks, PII-only masks, 5xx fail-open"
       expect(order, `${path}: ${said.join(" | ")}`).not.toContain(-1);
       expect(order, path).toEqual([...order].sort((a, b) => a - b));
       expect(said.at(-1), path).toBe("user: and now?");
+      if (path.startsWith("/v1beta/")) expect(said).toContain("assistant: print(1)");
     }
   });
 

@@ -744,6 +744,7 @@ pub(crate) fn redact(
             }
         }
         for part in parts {
+            chain.enter_message(MessageRef { role, at });
             for (key, child) in execution_slots(part).collect::<Vec<_>>() {
                 redact_value_strings(chain, dir, &mut part[key][child], &mut counts);
             }

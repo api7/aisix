@@ -7830,6 +7830,8 @@ where
         let mut first_chunk_seen = false;
         let mut errored = false;
         let mut held_captured = false;
+        // Each candidate seen, and whether it has finished.
+        let mut candidates: std::collections::HashMap<u32, bool> = Default::default();
         macro_rules! emit {
             ($bytes:expr) => {{
                 let bytes: Vec<u8> = $bytes;
@@ -7856,6 +7858,9 @@ where
                 ) {
                     let mut text = match window.as_mut() {
                         Some(w) => w.held_text(),
+                        // Held whole, the text has not been to a member
+                        // outside the gateway that masks it.
+                        None if chain.masks_output_remotely() => String::new(),
                         None => gemini::native::frames_text(&held),
                     };
                     crate::redact::redact_captured_output(chain.as_ref(), &mut text);
@@ -7911,8 +7916,10 @@ where
                 }
                 comp.answered |= carries_answer(chunk);
                 // The output message describes candidate zero, including its finish reason.
+                let ended = candidates.entry(chunk.choice_index).or_insert(false);
                 if let Some(fr) = chunk.finish_reason.as_ref() {
                     finished = true;
+                    *ended = true;
                     if chunk.choice_index == 0 {
                         comp.finish_reason = finish_reason_label(fr);
                     }
@@ -7994,7 +8001,7 @@ where
                 }
                 if finished {
                     guard.count_ahead(true).await;
-                    if output_guardrail.is_some() && !released {
+                    if output_guardrail.is_some() && !released && candidates.values().all(|ended| *ended) {
                         tail.terminal();
                     }
                 }

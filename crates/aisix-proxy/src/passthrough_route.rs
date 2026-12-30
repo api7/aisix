@@ -6263,6 +6263,18 @@ fn chat_choice_source_continuations(payload: &[u8]) -> SourceContinuations {
     }
 }
 
+/// A field that says nothing, however the upstream spells it.
+fn is_blank(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 fn completions_source_continuations(payload: &[u8]) -> SourceContinuations {
     let choices = match raw_top_level_unique_array(payload, "choices") {
         Ok(Some(choices)) => match raw_array_items(&choices) {
@@ -6290,12 +6302,15 @@ fn completions_source_continuations(payload: &[u8]) -> SourceContinuations {
         };
         // A chat-shaped answer: what it says is not where this envelope has it.
         for carrier in ["delta", "message"] {
-            let filled = raw_top_level_values(choice_body, carrier).is_none_or(|values| {
-                values
-                    .iter()
-                    .any(|value| !matches!(value.get(), "null" | "{}"))
-            });
-            if filled {
+            let filled =
+                |raw: &RawJson<'_>| match serde_json::from_str::<serde_json::Value>(raw.get()) {
+                    Ok(serde_json::Value::Object(fields)) => fields
+                        .iter()
+                        .any(|(name, value)| name != "role" && !is_blank(value)),
+                    Ok(value) => !value.is_null(),
+                    Err(_) => true,
+                };
+            if raw_top_level_values(choice_body, carrier).is_none_or(|v| v.iter().any(filled)) {
                 return SourceContinuations::Unevaluable;
             }
         }

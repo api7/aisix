@@ -920,6 +920,19 @@ export async function checkOutput(ctx) {
     };
   }
 
+  // Held whole, the text has not been to the script that masks it when the
+  // upstream fails.
+  const UNMASKED = ["chat", "gemini"];
+  for (const r of UNMASKED) {
+    const all = RELAYS[r]!.frames(pieces(`The account is ${CAP_MARKER} as on file. ${FILLER.repeat(2)}`, 7));
+    cases[`${r}-unmasked-error`] = {
+      relay: r,
+      frames: all,
+      disconnect: all.length - 3,
+      rows: [() => ({ kind: "custom", script: CAP_SCRIPT, timeout_ms: 5_000, stream_processing_mode: "buffer_full" })],
+    };
+  }
+
   // The relays that hold normalised chat chunks: the cap is crossed by the
   // token, and the capture follows the chunks as they go out.
   const CHUNK_CAPOPEN = ["chat", "msg-tr", "resp-br"];
@@ -1099,7 +1112,18 @@ export async function checkOutput(ctx) {
     expect(captured).not.toContain(EMAIL);
   });
 
-  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen") && !c.endsWith("-capopen") && !c.endsWith("-status") && !c.includes("-full-") && !c.startsWith("route-")))("(f) %s", async (alias, ctx) => {
+  test.for(UNMASKED.map((r) => `${r}-unmasked-error`))("%s: text the script that masks it never read is not captured", async (alias, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const prompt = `capture-${alias}-prompt-tok`;
+    const from = sls.requests.length;
+    const res = await send(env.app, alias, relay, prompt);
+    expect(await res.text()).not.toContain(CAP_MARKER);
+    await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
+    expect(decodedTextFor(sls, LOGSTORE, from)).not.toContain(CAP_MARKER);
+  });
+
+  test.for(Object.keys(cases).filter((c) => !c.endsWith("-unmasked-error") && !c.endsWith("-toolopen") && !c.endsWith("-capopen") && !c.endsWith("-status") && !c.includes("-full-") && !c.startsWith("route-")))("(f) %s", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;

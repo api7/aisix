@@ -176,6 +176,11 @@ const STREAMS: Record<string, string[]> = {
     chatChunk({ tool_calls: [{ index: 0, function: { arguments: `{"q":"${OUT_LIT}"}` } }] }),
     "[DONE]",
   ],
+  "completions-empty-delta": [
+    JSON.stringify({ choices: [{ index: 0, text: "clean ", delta: { role: "assistant", content: "" }, finish_reason: null }] }),
+    JSON.stringify({ choices: [{ index: 0, text: "answer", delta: { content: null, tool_calls: [] }, finish_reason: "stop" }] }),
+    "[DONE]",
+  ],
   "responses-tool": [
     JSON.stringify({ type: "response.created", response: { id: "r", status: "in_progress", output: [] } }),
     JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc", output_index: 0, delta: `{"q":"${OUT_LIT}"}` }),
@@ -519,6 +524,15 @@ describe("passthrough guardrail scan coverage", () => {
     expect(body).toContain("event: error");
     expect(body).toContain("guardrail_unavailable");
     expect(body).not.toContain(OUT_LIT);
+  });
+
+  test("output: a completions answer whose chat fields are empty is read and delivered", async (ctx) => {
+    if (!ready(ctx)) return;
+    const res = await call("completions-empty-delta", "/v1/completions", { model: "m", stream: true, prompt: "go" });
+    const body = await res.text();
+    expect(body).not.toContain("event: error");
+    expect(body).toContain("answer");
+    expect(body).toContain("[DONE]");
   });
 
   test("output: a buffered Responses refusal is source-scanned", async (ctx) => {

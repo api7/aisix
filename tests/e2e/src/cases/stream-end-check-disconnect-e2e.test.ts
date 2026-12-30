@@ -91,6 +91,16 @@ const STREAMS: Record<string, (text: string) => string> = {
       candidates: [{ index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }],
       usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4, totalTokenCount: 7 },
     }),
+  // The second candidate is still being written: [text] is all of the first.
+  geminiTwo: (text) =>
+    frame({
+      responseId: "gem_ec",
+      modelVersion: "m",
+      candidates: [
+        { index: 0, content: { role: "model", parts: [{ text }] }, finishReason: "STOP" },
+        { index: 1, content: { role: "model", parts: [{ text: "still" }] } },
+      ],
+    }),
   // A lone message ends no task, so only the connection closing ends it.
   a2a: (text) =>
     frame({
@@ -138,6 +148,16 @@ const ROUTES: Record<string, Route> = {
       return form;
     },
   },
+  // Its upstream never finishes: see [HALF].
+  "gemini-two-candidates": {
+    stream: "geminiTwo",
+    provider: "gemini",
+    path: (name) => `/v1beta/models/${name}:streamGenerateContent?alt=sse`,
+    body: () => ({
+      contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      generationConfig: { candidateCount: 2 },
+    }),
+  },
   passthrough: {
     stream: "chat",
     provider: "openai",
@@ -176,7 +196,9 @@ const OUTLIVING = [
   "chat", "messages-native", "messages-converted", "responses-native", "responses-converted", "gemini-native",
   "transcription",
 ];
-const CASES = Object.keys(ROUTES).flatMap((route) =>
+/** One candidate is finished, the other still being written. */
+const HALF = { name: "ec-gemini-half", route: "gemini-two-candidates", mode: "monitor" as const };
+const CASES = Object.keys(ROUTES).filter((route) => route !== HALF.route).flatMap((route) =>
   (Object.keys(MODES) as (keyof typeof MODES)[])
     .filter((mode) => mode !== "monitor_read_out" || OUTLIVING.includes(route))
     .map((mode) => ({ name: `ec-${route}-${mode.replaceAll("_", "-")}`, route, mode })),
@@ -210,10 +232,11 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
     sls = await startMockSls();
     // Keyed on the case, which the provider key's base path names.
     const up = await listen((path, res) => {
-      const found = CASES.find(({ name }) => path.startsWith(`/${name}/`));
+      const found = [...CASES, HALF].find(({ name }) => path.startsWith(`/${name}/`));
       if (!found) return void res.writeHead(404).end();
       res.writeHead(200, { "content-type": "text/event-stream" });
-      res.end(STREAMS[ROUTES[found.route].stream](textOf(found.name)));
+      res.write(STREAMS[ROUTES[found.route].stream](textOf(found.name)));
+      if (found !== HALF) res.end();
     });
     upstream = up.server;
     const silent = await listen((_path, res, text) => void asked.push({ text, answer: () => res.end() }));
@@ -269,7 +292,7 @@ export async function checkOutput(ctx) {
       screens[mode] = screen.id;
     }
 
-    for (const { name, route, mode } of CASES) {
+    for (const { name, route, mode } of [...CASES, HALF]) {
       const { provider } = ROUTES[route];
       const base = `${up.url}/${name}`;
       const pk = await seed.createProviderKey({
@@ -412,4 +435,24 @@ export async function checkOutput(ctx) {
       }
     });
   }
+
+  test("gemini, one candidate of two finished: 499", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { path, body } = ROUTES[HALF.route];
+    const controller = new AbortController();
+    const res = await fetch(`${app!.proxyUrl}${path(HALF.name)}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${keyOf(HALF.name)}`, "content-type": "application/json" },
+      body: JSON.stringify(body(HALF.name)),
+      signal: controller.signal,
+    });
+    const first = await res.body!.getReader().read();
+    expect(new TextDecoder().decode(first.value)).toContain(textOf(HALF.name));
+    controller.abort();
+
+    const rows = () =>
+      slsLogsFor(sls!, LOGSTORE).filter((row) => row.get("api_key_id") === keyIds[HALF.name]);
+    await waitConfigPropagation(async () => rows().length > 0);
+    expect(rows().map((row) => row.get("status_code"))).toEqual(["499"]);
+  });
 });
