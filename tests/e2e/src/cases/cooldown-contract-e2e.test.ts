@@ -9,6 +9,7 @@ import {
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitStatusConfigSynced,
   waitForSlsLog,
   type MockSls,
   type OpenAiUpstream,
@@ -289,6 +290,48 @@ describe("cooldown contract (M1) — 429 cools down even when retry_on_429=false
     await app?.exit();
     await rateLimitedUpstream?.close();
     await stableUpstream?.close();
+  });
+
+  test("an upstream that answers 529 cools down by default", async (ctx) => {
+    if (!etcdReachable || !app || !admin || !seed) return ctx.skip();
+    const overloaded = await startOpenAiUpstream({
+      status: 529,
+      errorBody: { type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+    });
+    try {
+      const pk = await seed.createProviderKey({
+        display_name: "overloaded-pk",
+        provider: "anthropic",
+        adapter: "anthropic",
+        api_key: "sk-mock",
+        api_base: overloaded.baseUrl,
+      });
+      const model = { provider: "anthropic", model_name: "claude", provider_key_id: pk.id };
+      const byDefault = await seed.createModel({
+        ...model, display_name: "overloaded-default", cooldown: { enabled: true },
+      });
+      const listed = await seed.createModel({
+        ...model, display_name: "overloaded-listed", cooldown: { enabled: true, trigger_statuses: [429, 503] },
+      });
+      const caller = "sk-overloaded-caller";
+      await seed.createApiKey({ key_hash: createHash("sha256").update(caller).digest("hex"), allowed_models: ["*"] });
+      await waitStatusConfigSynced(app.metricsUrl, seed);
+      for (const name of ["overloaded-default", "overloaded-listed"]) {
+        const res = await fetch(`${app.proxyUrl}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": caller, "content-type": "application/json" },
+          body: JSON.stringify({ model: name, max_tokens: 5, messages: [{ role: "user", content: "hi" }] }),
+        });
+        await res.text();
+        expect(res.status).toBeGreaterThanOrEqual(500);
+      }
+      const statuses = await admin.listModelStatuses();
+      const of = (id: string) => statuses.find((row) => row.id === id)?.status;
+      expect(of(byDefault.id)).toBe("cooldown");
+      expect(of(listed.id)).toBe("healthy");
+    } finally {
+      await overloaded.close();
+    }
   });
 
   test("429 surfaces to caller (retry_on_429=false → non-retryable) AND cools down; next request skips the cooled target", async (ctx) => {

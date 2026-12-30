@@ -8530,7 +8530,7 @@ mod cooldown_tests {
         // cooldown stays in rotation, whatever the upstream returns.
         // Every status in the old built-in trigger list, plus the
         // transport categories that used to fire on the same default.
-        for status in [401, 408, 429, 500, 502, 503, 504] {
+        for status in [401, 408, 429, 500, 502, 503, 504, 529] {
             assert!(
                 decide_cooldown(&upstream(status), None).is_none(),
                 "status={status} cooled down a model with no cooldown config"
@@ -8582,7 +8582,7 @@ mod cooldown_tests {
 
     #[test]
     fn default_config_cooldowns_5xx() {
-        for status in [500, 502, 503, 504] {
+        for status in [500, 502, 503, 504, 529] {
             let (_, reason) = decide_cooldown(&upstream(status), Some(&enabled())).unwrap();
             assert_eq!(reason, "upstream_server_error", "status={status}");
         }
