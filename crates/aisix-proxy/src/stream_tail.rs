@@ -113,8 +113,8 @@ impl StreamTail {
                 tracing::warn!(
                     guardrail_hook = "output",
                     bound_secs = TAIL_BOUND.as_secs(),
-                    "the output check of a finished stream took too long; \
-                     its observations are incomplete",
+                    "cut off what a finished stream had left to do; its output \
+                     check may be incomplete",
                 );
             }
             // The generator's completion, when the bound cut it, runs here.
