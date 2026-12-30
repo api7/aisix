@@ -3522,6 +3522,40 @@ fn decoded_chat_request_scan(
     Some(scan)
 }
 
+/// A function or custom tool's result, read from source as
+/// `/v1/responses` reads it (`responses::tool_output_scan_text`).
+fn append_tool_output(
+    out: &mut String,
+    raw: &RawJson<'_>,
+    scan_error: &mut Option<crate::json_splice::SpliceError>,
+) -> Option<()> {
+    if !raw.get().starts_with('[') {
+        return append_tool_output_element(out, raw, scan_error);
+    }
+    for element in &raw_array_items(raw)? {
+        append_tool_output_element(out, element, scan_error)?;
+    }
+    Some(())
+}
+
+fn append_tool_output_element(
+    out: &mut String,
+    raw: &RawJson<'_>,
+    scan_error: &mut Option<crate::json_splice::SpliceError>,
+) -> Option<()> {
+    if raw.get().starts_with('"') {
+        return append_raw_string_value(out, raw);
+    }
+    if raw_is_object(raw) {
+        append_raw_top_level_strings(out, raw.get().as_bytes(), "text")?;
+        let is_part = |value| crate::responses::is_tool_output_part(&value);
+        if serde_json::from_str(raw.get()).is_ok_and(is_part) {
+            return Some(());
+        }
+    }
+    append_scan_text(out, &arguments_source_text(raw, scan_error)?)
+}
+
 fn append_responses_item_strings(
     out: &mut String,
     item: &RawJson<'_>,
@@ -3588,6 +3622,10 @@ fn append_responses_item_strings(
         for value in raw_top_level_values(item_body, key)? {
             if key == "arguments" {
                 append_scan_text(out, &arguments_source_text(&value, scan_error)?)?;
+            } else if key == "output"
+                && matches!(kind, "function_call_output" | "custom_tool_call_output")
+            {
+                append_tool_output(out, &value, scan_error)?;
             } else {
                 append_raw_text_value(out, &value, key == "content", scan_error)?;
             }
@@ -7099,6 +7137,11 @@ impl StreamReading {
         let Some(event) = event.filter(|_| !self.own) else {
             return;
         };
+        // Any protocol can end on an error, which tells nothing about what
+        // came before it.
+        if frame_in_band_error(protocol, event).is_some() || !event["error"].is_null() {
+            return;
+        }
         // Where a choice has its answer tells a chat chunk from a completion
         // one and from a whole answer sent as an event. A frame whose choices
         // have none, such as one that only reports usage, tells nothing.
@@ -7110,19 +7153,17 @@ impl StreamReading {
         {
             return;
         }
-        let own = frame_in_band_error(protocol, event).is_some()
-            || match protocol {
-                PassthroughProtocol::Raw => true,
-                PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
-                    carries("delta") || anthropic_stream_frame(event) == Some(true)
-                }
-                PassthroughProtocol::OpenaiCompletions => carries("text"),
-                PassthroughProtocol::OpenaiResponses => event["type"]
-                    .as_str()
-                    .is_some_and(|kind| kind.starts_with("response.")),
+        let own = match protocol {
+            PassthroughProtocol::Raw => true,
+            PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
+                carries("delta") || anthropic_stream_frame(event) == Some(true)
             }
-            || crate::redact::frame_payload(frame)
-                .is_some_and(|payload| image_event_has_no_text(payload.trim().as_bytes()));
+            PassthroughProtocol::OpenaiCompletions => carries("text"),
+            PassthroughProtocol::OpenaiResponses => event["type"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("response.")),
+        } || crate::redact::frame_payload(frame)
+            .is_some_and(|payload| image_event_has_no_text(payload.trim().as_bytes()));
         self.own = own;
         self.foreign |= !own;
     }

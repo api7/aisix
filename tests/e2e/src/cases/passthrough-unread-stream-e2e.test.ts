@@ -83,6 +83,14 @@ const STREAMS: Record<string, (text: string) => string> = {
     ]) + "data: [DONE]\n\n",
   wholeMessage: (text) =>
     sse([{ id: "c", object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: text } }] }]),
+  completionsFailed: (text) =>
+    sse([{ id: "c", choices: [{ index: 0, text }] }, { error: { message: "busy" } }]),
+  cohereFailed: (text) =>
+    sse([
+      { type: "content-delta", index: 0, delta: { message: { content: { text } } } },
+      { type: "error", error: { type: "server_error", message: "busy" } },
+    ]),
+  bareError: () => sse([{ error: { message: "busy" } }]),
   failed: () => sse([{ type: "error", error: { type: "overloaded_error", message: "busy" } }]),
 };
 
@@ -100,6 +108,8 @@ const UNREAD = [
   ["chat", "completions"],
   ["chat", "azureCompletions"],
   ["chat", "wholeMessage"],
+  ["chat", "completionsFailed"],
+  ["chat", "cohereFailed"],
   ["messages", "cohere"],
   ["messages", "responses"],
   ["messages", "completions"],
@@ -110,6 +120,7 @@ const UNREAD = [
   ["responses", "messages"],
   ["responses", "completions"],
   ["responses", "wholeMessage"],
+  ["responses", "cohereFailed"],
 ] as const;
 // A completions request refuses one unless its guardrails only observe.
 const UNREAD_COMPLETIONS = [
@@ -132,6 +143,7 @@ const READ = [
   ["completions", "azureCompletions"],
   ["chat", "failed"],
   ["responses", "failed"],
+  ["responses", "bareError"],
 ] as const;
 
 describe("a passthrough stream in another protocol than the request", () => {
