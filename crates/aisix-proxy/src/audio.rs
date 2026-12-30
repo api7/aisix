@@ -3231,7 +3231,7 @@ async fn speech_dispatch(
             &mut redactions,
             &mut monitor_hits,
             |body| speech_input_to_chat(&model_name, body),
-            |g, body| crate::redact::redact_speech_request(g, body),
+            crate::redact::redact_speech_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {

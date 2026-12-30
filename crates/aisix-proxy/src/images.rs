@@ -382,7 +382,7 @@ async fn dispatch(
             &mut redactions,
             &mut monitor_hits,
             |body| images_input_to_chat(model_name, body),
-            |g, body| crate::redact::redact_images_request(g, body),
+            crate::redact::redact_images_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {

@@ -674,7 +674,7 @@ async fn dispatch(
                     body,
                 )))
             },
-            |g, body| crate::redact::redact_responses_request(g, body),
+            crate::redact::redact_responses_request,
         )
         .await
         .verdict;

@@ -457,7 +457,7 @@ async fn dispatch(
                     completions_input_to_chat(model_name, body),
                 ))
             },
-            |g, body| crate::redact::redact_completions_request(g, body),
+            crate::redact::redact_completions_request,
         )
         .await
         .verdict;

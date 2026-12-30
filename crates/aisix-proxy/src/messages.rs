@@ -1890,65 +1890,63 @@ async fn anthropic_passthrough_dispatch(
         // for inspection before returning it.
         let mut output_redactions = crate::redact::RedactionCounts::new();
         let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
-        if !resolved_chain.is_empty() {
-            if json_body.get("content").is_some_and(Value::is_array) {
-                let verdict = crate::redact::screen_response(
-                    resolved_chain.as_ref(),
-                    &mut json_body,
-                    &mut output_redactions,
-                    &mut output_monitor_hits,
-                    |body, _| {
-                        crate::redact::WholeText::Response(std::borrow::Cow::Owned(
-                            crate::guardrail_stream::synth_chat_response(
-                                model_name,
-                                anthropic_response_scan_text(body),
-                            ),
-                        ))
-                    },
-                    crate::redact::redact_anthropic_response,
-                )
-                .await
-                .verdict;
-                if let aisix_guardrails::GuardrailVerdict::Block {
-                    reason,
-                    guardrail_name,
-                    unavailable,
-                } = verdict
-                {
-                    tracing::warn!(
-                        guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
-                        guardrail_hook = "output",
-                        model = %model_name,
-                        reason = %reason,
-                        "guardrail blocked /v1/messages passthrough response",
-                    );
-                    let block = crate::error::guardrail_block_error(
-                        "response",
-                        guardrail_name.as_deref(),
-                        unavailable.as_deref(),
-                    );
-                    return Ok(DispatchOutcome {
-                        response: Err(block),
-                        provider_label,
-                        upstream_protocol: wire_protocol,
-                        provider_key_id: pk_id.to_string(),
-                        upstream_model,
-                        metrics,
-                        usage_handled_by_stream: false,
-                        routing: RoutingTelemetry::default(),
-                        // The prompt alone: the refused answer stays out of
-                        // the exported record.
-                        captured_content: crate::usage_attr::content_cap(snapshot).map(|cap| {
-                            CapturedContent::new(
-                                &crate::util::outbound_text(&body_bytes),
-                                "",
-                                cap as usize,
-                            )
-                        }),
-                        output_redactions,
-                        output_monitor_hits,
-                    });
-                }
+        if !resolved_chain.is_empty() && json_body.get("content").is_some_and(Value::is_array) {
+            let verdict = crate::redact::screen_response(
+                resolved_chain.as_ref(),
+                &mut json_body,
+                &mut output_redactions,
+                &mut output_monitor_hits,
+                |body, _| {
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        crate::guardrail_stream::synth_chat_response(
+                            model_name,
+                            anthropic_response_scan_text(body),
+                        ),
+                    ))
+                },
+                crate::redact::redact_anthropic_response,
+            )
+            .await
+            .verdict;
+            if let aisix_guardrails::GuardrailVerdict::Block {
+                reason,
+                guardrail_name,
+                unavailable,
+            } = verdict
+            {
+                tracing::warn!(
+                    guardrail_name = crate::guardrail_stream::guardrail_name_field(guardrail_name.as_deref()),
+                    guardrail_hook = "output",
+                    model = %model_name,
+                    reason = %reason,
+                    "guardrail blocked /v1/messages passthrough response",
+                );
+                let block = crate::error::guardrail_block_error(
+                    "response",
+                    guardrail_name.as_deref(),
+                    unavailable.as_deref(),
+                );
+                return Ok(DispatchOutcome {
+                    response: Err(block),
+                    provider_label,
+                    upstream_protocol: wire_protocol,
+                    provider_key_id: pk_id.to_string(),
+                    upstream_model,
+                    metrics,
+                    usage_handled_by_stream: false,
+                    routing: RoutingTelemetry::default(),
+                    // The prompt alone: the refused answer stays out of
+                    // the exported record.
+                    captured_content: crate::usage_attr::content_cap(snapshot).map(|cap| {
+                        CapturedContent::new(
+                            &crate::util::outbound_text(&body_bytes),
+                            "",
+                            cap as usize,
+                        )
+                    }),
+                    output_redactions,
+                    output_monitor_hits,
+                });
             }
         }
 
@@ -3486,7 +3484,7 @@ fn build_anthropic_sse_stream(
                     }
                 }
                 None => {
-                    let whole = std::mem::take(&mut answer).into_response(&synth);
+                    let whole = std::mem::take(&mut answer).into_response(synth);
                     let screened = crate::redact::screen_response(
                         chain.as_ref(),
                         &mut (&mut held_chunks, whole),
@@ -3499,7 +3497,7 @@ fn build_anthropic_sse_stream(
                             let mut answer = StreamedAnswer::default();
                             held.iter().for_each(|chunk| answer.push(chunk));
                             crate::redact::WholeText::Response(std::borrow::Cow::Owned(
-                                answer.into_response(&synth),
+                                answer.into_response(synth),
                             ))
                         },
                         |g, (held, _)| crate::redact::redact_chat_chunks(g, held),
@@ -3622,7 +3620,7 @@ fn build_anthropic_sse_stream(
         if let (Some(chain), true) = (output_guardrail.as_ref(), observes) {
             tail.over();
             // The live relay already sent it: read-only.
-            let mut whole = std::mem::take(&mut answer).into_response(&synth);
+            let mut whole = std::mem::take(&mut answer).into_response(synth);
             let screened = crate::redact::screen_response(
                 chain.as_ref(),
                 &mut whole,

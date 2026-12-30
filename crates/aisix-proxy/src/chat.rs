@@ -7487,8 +7487,8 @@ where
         // signaled the failure via SSE error event. Running the
         // guardrail on the partial would only add a second error
         // frame, not retroactively redact the leak.
-        if !errored && !cap_released {
-            if hold_back {
+        if !errored && !cap_released
+            && hold_back {
                 // Final scan of the held content (the last partial window,
                 // or — for BufferFull — the whole response), then release
                 // the held events if it scans clean.
@@ -7642,7 +7642,6 @@ where
                     }
                 }
             }
-        }
         // Stream completed normally. Yield [DONE] BEFORE the guard
         // drops at end-of-scope so the SSE sentinel reaches the
         // client before the on_complete telemetry fan-out. (Any

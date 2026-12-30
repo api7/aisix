@@ -407,6 +407,8 @@ enum LocalSegments {
 }
 
 /// A body as the members that read it as one text are given it.
+// Lives for one check, and is borrowed in the usual case.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum WholeText<'a> {
     Request(Cow<'a, ChatFormat>),
     Response(Cow<'a, ChatResponse>),

@@ -393,7 +393,7 @@ async fn dispatch(
             &mut redactions,
             &mut monitor_hits,
             |body| rerank_input_to_chat(&model_name, body),
-            |g, body| crate::redact::redact_rerank_request(g, body),
+            crate::redact::redact_rerank_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
