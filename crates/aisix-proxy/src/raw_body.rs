@@ -13,6 +13,8 @@ use axum::body::Bytes;
 use memchr::memmem::Finder;
 use serde_json::Value;
 
+use crate::dispatch::{chat_upstream, ChatUpstream};
+
 /// What has none of these has nothing that the gateway takes out or replaces.
 struct Marks(Vec<Finder<'static>>);
 
@@ -110,6 +112,11 @@ pub(crate) fn chat(snapshot: &AisixSnapshot, body: &Bytes) -> Option<ChatFormat>
     let (model, key) = target(snapshot, &raw)?;
     let is_openai = key.provider.trim().eq_ignore_ascii_case("openai");
     if !is_openai || !matches!(key.adapter, None | Some(Adapter::Openai)) || CHAT.are_in(body) {
+        return None;
+    }
+    // A key can have Chat Completions off and be served through Gemini or
+    // the Responses API, which need the messages.
+    if chat_upstream(&key) != ChatUpstream::DefaultBridge {
         return None;
     }
     let messages = raw.get("messages")?.strip_prefix('[')?.trim_start();
