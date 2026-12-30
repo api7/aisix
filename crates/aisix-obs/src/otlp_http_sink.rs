@@ -2878,7 +2878,19 @@ mod tests {
         let spans = build_otlp_spans(&record, "exp-1");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0]["kind"], 3);
-        assert!(spans[0].get("parentSpanId").is_none());
+        let keys: Vec<_> = spans[0].as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            [
+                "traceId",
+                "spanId",
+                "name",
+                "kind",
+                "startTimeUnixNano",
+                "endTimeUnixNano",
+                "attributes",
+            ]
+        );
     }
 
     fn otlp_kind(content_mode: SlsContentMode, max_bytes: u32) -> ExporterKind {
