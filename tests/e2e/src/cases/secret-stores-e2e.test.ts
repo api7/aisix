@@ -45,8 +45,21 @@ const json = (body: unknown, headers: Record<string, string> = {}): RequestInit 
   body: JSON.stringify(body),
 });
 
-const chat = (app: SpawnedApp, model: string) =>
-  fetch(`${app.proxyUrl}/v1/chat/completions`, json({ model, messages: [{ role: "user", content: "hello" }] }));
+const chat = (app: SpawnedApp, model: string, messages: unknown[] = [{ role: "user", content: "hello" }]) =>
+  fetch(`${app.proxyUrl}/v1/chat/completions`, json({ model, messages }));
+
+/** A conversation with something in it to compress. */
+const TOOL_TURN = [
+  { role: "user", content: "check the log" },
+  {
+    role: "assistant",
+    content: null,
+    tool_calls: [{ id: "c1", type: "function", function: { name: "read_log", arguments: "{}" } }],
+  },
+  { role: "tool", tool_call_id: "c1", content: "an unusual record\n".repeat(200) },
+  { role: "assistant", content: "it has one" },
+  { role: "user", content: "which one?" },
+];
 
 async function errorText(res: Response): Promise<string> {
   const text = await res.text();
@@ -194,6 +207,15 @@ describe("credentials read from Vault", () => {
       await seed.attachGuardrailToModel(guardrail.id, id);
     }
 
+    for (const [name, fail_open] of [["uncompressed", false], ["compression-optional", true]] as const) {
+      const { id } = await model(name, { api_key: "sk-spare" });
+      const guardrail = await seed.createGuardrail(
+        { name, enabled: true, hook_point: "input", kind: "headroom", api_base: moderation.baseUrl, api_key: ref("k", "absent"), fail_open },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(guardrail.id, id);
+    }
+
     for (const [name, secret] of [["good", ref("agent")], ["bad", ref("k", "absent")]]) {
       await seed.update("mcp_servers", randomUUID(), {
         name,
@@ -222,7 +244,7 @@ describe("credentials read from Vault", () => {
       key_hash: keyHash(CALLER),
       allowed_models: [
         "main", "kv1", "absent", "wrong-key", "embedded", "spare", "falls-back",
-        "moderated", "unmoderated", "bypassed", "monitored",
+        "moderated", "unmoderated", "bypassed", "monitored", "uncompressed", "compression-optional",
       ],
       mcp_access: { allow: ["*"] },
       allowed_agents: ["*"],
@@ -339,10 +361,13 @@ describe("credentials read from Vault", () => {
     if (!reachable) return ctx.skip();
     const refused = await chat(app, "unmoderated");
     expect(await errorText(refused)).toContain("guardrail_unavailable");
-    for (const model of ["bypassed", "monitored"]) {
-      const res = await chat(app, model);
+    const before = moderation.receivedRequests.length;
+    await errorText(await chat(app, "uncompressed", TOOL_TURN));
+    for (const model of ["bypassed", "monitored", "compression-optional"]) {
+      const res = await chat(app, model, TOOL_TURN);
       expect(res.status, await res.text()).toBe(200);
     }
+    expect(moderation.receivedRequests.length).toBe(before);
     const samples = await scrapeMetrics(app.metricsUrl);
     expect(sumMetric(samples, "aisix_guardrail_bypasses_total", { reason: "secret_unresolved" })).toBeGreaterThan(0);
   });
@@ -351,8 +376,8 @@ describe("credentials read from Vault", () => {
     if (!reachable) return ctx.skip();
     const samples = await scrapeMetrics(app.metricsUrl);
     expect(sumMetric(samples, "aisix_secret_fetches_total", { store: "main", result: "ok" })).toBeGreaterThan(0);
-    // absent, wrong-key, three guardrails, one MCP server, one agent, one exporter.
-    expect(sumMetric(samples, "aisix_secret_references_failing", { store: "main" })).toBe(8);
+    // absent, wrong-key, five guardrails, one MCP server, one agent, one exporter.
+    expect(sumMetric(samples, "aisix_secret_references_failing", { store: "main" })).toBe(10);
     expect(sumMetric(samples, "aisix_secret_references_failing", { store: "legacy" })).toBe(0);
     expect(sumMetric(samples, "aisix_secret_references_failing", { store: "unknown" })).toBe(1);
   });

@@ -208,6 +208,14 @@ An organization is priced in its own currency (USD or CNY), so no name for an am
 
 A document references another resource by id and never carries a copy of another resource's mutable data. The gateway resolves the reference on the read path, through an index keyed on the referenced table's `generation` — never on the snapshot version. Data with its own lifecycle is its own resource kind, under the environment prefix or the global one, never a field inlined into its consumers, even while it has a single reader.
 
+## A Credential Field Takes a Secret Reference
+
+A credential field of a resource may hold `$secret://<store>/<name>`. `aisix-secrets` puts the value in its place between the configuration source and the snapshot every consumer reads, so:
+
+- A new credential field, or a new kind with one, is added to its type's `CredentialFields` (`models/secret_ref.rs`), or a reference there is sent upstream as text. A verification key (`hmac_secret`, `id_signing_key`) is never one of them.
+- A row whose reference has no value yet is in the snapshot with that field empty and `unresolved_secret` set. Whoever uses the credential checks it and fails: a provider key through `dispatch::resolve_provider_key`, or `dispatch::require_resolved` where the row is read directly.
+- Whatever shows a document (export, Admin API, the on-disk snapshot) reads the source's snapshot, never the resolved one.
+
 ## Model Kinds Stay in Lockstep — Two Identities, and the Sub-Dispatch Bypasses
 
 A Model is one table but five kinds (`direct` / `routing` / `ensemble` / `semantic` / `embedding`, plus wildcard display-name aliases), and every request carries two model identities: the caller-addressed entry (may be a virtual parent) and the dispatched target. For direct models they coincide, so a mechanism built and tested against direct models silently never decides the composite case — the most-repeated silent-bug class here.
