@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import OpenAI, { APIError } from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -32,6 +32,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const RISKY_MARKER = "moderationriskymarker";
 const MILD_MARKER = "moderationmildmarker";
 const ERROR_MARKER = "moderationfivehundredmarker";
+const UNDECIDED_MARKER = "moderationundecidedmarker";
 
 interface ModerationMock {
   baseUrl: string;
@@ -72,7 +73,7 @@ async function startModerationMock(): Promise<ModerationMock> {
           model: "omni-moderation-latest",
           results: [
             {
-              flagged: risky,
+              flagged: input.includes(UNDECIDED_MARKER) ? undefined : risky,
               categories: { violence: risky, harassment: false },
               category_scores: {
                 violence: risky ? 0.97 : mild ? 0.4 : 0.01,
@@ -232,6 +233,42 @@ describe("openai moderation guardrail e2e: flagged blocks, monitor allows, thres
     const guardReq = moderation.requests.at(-1);
     expect(guardReq?.auth).toBe("Bearer sk-moderation-key");
     expect(guardReq?.model).toBe("omni-moderation-latest");
+  });
+
+  test("a result that does not say whether it is flagged follows fail_open", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !moderation || !seed) return ctx.skip();
+    const strict = await seed.createGuardrail(
+      {
+        name: "moderation-e2e-strict",
+        enabled: true,
+        hook_point: "input",
+        fail_open: false,
+        kind: "openai_moderation",
+        api_key: "sk-moderation-key",
+        endpoint: moderation.baseUrl,
+      },
+      { attach: false },
+    );
+    const caller = "sk-moderation-strict";
+    const id = randomUUID();
+    await seed.update("guardrail_attachments", randomUUID(), {
+      guardrail_id: strict.id, scope_type: "api_key", scope_id: id, priority: 50,
+    });
+    await seed.update("api_keys", id, { key_hash: hash(caller), allowed_models: ["*"] });
+    const ask = (key: string) =>
+      new OpenAI({ apiKey: key, baseURL: `${app!.proxyUrl}/v1`, maxRetries: 0 }).chat.completions.create({
+        model: "moderation-e2e",
+        messages: [{ role: "user", content: UNDECIDED_MARKER }],
+      });
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${caller}` } });
+      await res.text();
+      return res.status === 200;
+    });
+    const before = upstream.receivedRequests.length;
+    await expect(ask(caller)).rejects.toMatchObject({ status: 422 });
+    expect(upstream.receivedRequests.length).toBe(before);
+    expect((await ask(CALLER)).choices[0].message.content).toBe("a safe and clean reply");
   });
 
   test("clean prompt → 200 via upstream", async (ctx) => {

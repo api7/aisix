@@ -742,7 +742,7 @@ impl PendingRequestMetrics {
             upstream,
             status,
             error_source,
-            self.started.elapsed(),
+            crate::attribution::response_elapsed(self.started),
             self.e2e,
         );
     }

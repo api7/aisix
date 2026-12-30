@@ -1164,6 +1164,7 @@ fn check_local_texts(
                 text,
                 role: SegmentRole::Rewritable,
                 in_latest_turn: true,
+                message: aisix_guardrails::MessageRef::default(),
             })
             .collect()
     };

@@ -179,7 +179,19 @@ describe("a usage event for every request", () => {
 
   const post = async (path: string, body: Record<string, unknown>) => {
     const res = await fetch(`${app!.proxyUrl}${path}`, { method: "POST", headers: auth, body: JSON.stringify(body) });
-    return { status: res.status, body: await res.text() };
+    return { status: res.status, body: await res.text(), requestId: res.headers.get("x-aisix-request-id") };
+  };
+
+  // The request's SERVER span arrives; no upstream CLIENT span beside it,
+  // since nothing was dispatched.
+  const expectOnlyServerSpan = async (requestId: string | null) => {
+    expect(requestId).toBeTruthy();
+    const deadline = Date.now() + 10_000;
+    const spans = () => otlp!.spans.filter((s) => s.attributes["aisix.request_id"] === requestId);
+    while (Date.now() < deadline && !spans().some((s) => s.kind === 2)) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(spans().map((s) => s.kind)).toEqual([2]);
   };
 
   const eventFor = (model: string, operation: string) =>
@@ -216,6 +228,7 @@ describe("a usage event for every request", () => {
       expect(event.get("status_code")).toBe("501");
       expect(event.get("client_type")).toBe("every-request-client");
       expect(event.get("prompt_tokens") ?? "0").toBe("0");
+      await expectOnlyServerSpan(res.requestId);
     });
   }
 
@@ -280,21 +293,11 @@ describe("a usage event for every request", () => {
       body: JSON.stringify({ model: "every-request-video", prompt: "a cat" }),
     });
     expect(res.status, await res.text()).toBe(501);
-    const requestId = res.headers.get("x-aisix-request-id");
-    expect(requestId).toBeTruthy();
 
     const event = await eventFor("every-request-video", "video_generation");
     expect(event.get("status_code")).toBe("501");
     expect(event.get("client_type")).toBe("every-request-client");
 
-    // The request's SERVER span arrives; no upstream CLIENT span beside it,
-    // since nothing was dispatched.
-    const deadline = Date.now() + 10_000;
-    const spans = () => otlp!.spans.filter((s) => s.attributes["aisix.request_id"] === requestId);
-    while (Date.now() < deadline && !spans().some((s) => s.kind === 2)) {
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    expect(spans().some((s) => s.kind === 2), "the SERVER span was exported").toBe(true);
-    expect(spans().filter((s) => s.kind === 3)).toEqual([]);
+    await expectOnlyServerSpan(res.headers.get("x-aisix-request-id"));
   });
 });

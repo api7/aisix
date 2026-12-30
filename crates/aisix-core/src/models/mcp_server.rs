@@ -199,7 +199,9 @@ pub struct McpServer {
     /// otherwise do with it. Naming the credential slot `auth_type` would
     /// fill — `authorization` for `bearer` and `oauth2`, `api_key_header`
     /// for `api_key` — hands the server the caller's own credential in
-    /// place of the gateway's, never both. `oauth_delegate`,
+    /// place of the gateway's, never both; so does a caller's
+    /// `authorization`, `x-api-key`, `api-key` or `x-goog-api-key` in
+    /// another slot than the gateway's. `oauth_delegate`,
     /// `oauth2_token_exchange` and `oauth2_authorization_code` own
     /// `authorization` themselves, so naming it on such a server has no
     /// effect. That is what lets an internal

@@ -154,14 +154,7 @@ impl JobTarget {
     }
 
     fn configured_credential(&self) -> Option<&ResourceEntry<ProviderKey>> {
-        let slot = if self.adapter == Adapter::AzureOpenai
-            && !aisix_provider_azure_openai::uses_entra_credentials(&self.secret)
-        {
-            "api-key"
-        } else {
-            "authorization"
-        };
-        (!self.forwarded_client.claims(slot)).then_some(self.pk_entry.as_ref())
+        (!self.forwarded_client.brings_credential()).then_some(self.pk_entry.as_ref())
     }
 }
 
@@ -467,6 +460,7 @@ async fn send_upstream(
     body: UpstreamBody,
     request_id: &str,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
+    let started = Instant::now();
     let resp = open_upstream(
         state,
         target,
@@ -477,7 +471,7 @@ async fn send_upstream(
         ReadBudget::Whole,
     )
     .await?;
-    read_upstream(state, target, resp, None).await
+    read_upstream(state, target, resp, None, started).await
 }
 
 /// Send one upstream request with per-adapter auth and cooldown accounting
@@ -543,7 +537,7 @@ async fn open_upstream(
     if let Ok(v) = axum::http::HeaderValue::from_str(request_id) {
         headers.insert(axum::http::HeaderName::from_static("x-aisix-request-id"), v);
     }
-    let auth_header = insert_account_headers(
+    insert_account_headers(
         &mut headers,
         target.adapter,
         &target.secret,
@@ -571,7 +565,7 @@ async fn open_upstream(
     };
 
     crate::attribution::note_upstream_wait_begin();
-    let caller_credential = target.forwarded_client.claims(auth_header.as_str());
+    let caller_credential = target.forwarded_client.brings_credential();
     aisix_gateway::response_tap::note_upstream_credential(caller_credential);
     let send_started = Instant::now();
     let sent = async {
@@ -607,7 +601,7 @@ async fn open_upstream(
 
 /// Add what identifies the upstream account to `headers`, which already hold
 /// the gateway's own: the credential, then the ProviderKey's configured
-/// headers. Returns the credential's slot.
+/// headers.
 async fn insert_account_headers(
     headers: &mut HeaderMap,
     adapter: Adapter,
@@ -615,7 +609,7 @@ async fn insert_account_headers(
     extra: &[(header::HeaderName, HeaderValue)],
     forwarded: &aisix_gateway::ForwardedClientHeaders,
     deadline: Option<Duration>,
-) -> Result<header::HeaderName, aisix_gateway::BridgeError> {
+) -> Result<(), aisix_gateway::BridgeError> {
     let slot = match adapter {
         // An Entra ID client-credentials secret is exchanged for a bearer
         // token, as on every other Azure route; a resource key goes out as
@@ -642,8 +636,8 @@ async fn insert_account_headers(
     // Last, and overwriting: an operator who forwards the caller's own
     // credential into the slot the gateway just filled is choosing it over
     // the gateway's, and the upstream must receive exactly one.
-    forwarded.apply(headers);
-    Ok(slot)
+    forwarded.apply(headers, slot.as_str());
+    Ok(())
 }
 
 fn timed_out(after: Duration) -> aisix_gateway::BridgeError {
@@ -660,13 +654,14 @@ async fn read_upstream(
     target: &JobTarget,
     resp: reqwest::Response,
     deadline: Option<Duration>,
+    started: Instant,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
     let status = resp.status();
     let headers = resp.headers().clone();
     let read = async {
         aisix_gateway::upstream_body(resp).await.map_err(|e| {
             if status.is_success() {
-                aisix_gateway::upstream_body_read_error(&e)
+                aisix_gateway::upstream_body_read_error(&e, started)
             } else {
                 aisix_gateway::BridgeError::upstream_body_unread(status.as_u16(), &e)
             }
@@ -1016,6 +1011,8 @@ fn emit_job_usage_event(
     status_code: u16,
     // What cut a relayed body short after its head went out.
     relay_failure: Option<crate::attempt::StreamFailure>,
+    // Since the handler had the request's body, and since the request arrived.
+    upstream_elapsed: Duration,
     elapsed: Duration,
     client: &ClientContext,
     guardrail_monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -1049,9 +1046,8 @@ fn emit_job_usage_event(
         // `requested_model` names here, including the auto-selected one.
         requested_model_id: target.model_entry.id.clone(),
         status_code,
-        // Single-attempt endpoint: the attempt spans the whole request, so
-        // the upstream figure and what the caller waited for coincide.
-        upstream_latency_ms: crate::attempt::measured_ms(elapsed),
+        // Single-attempt endpoint: the attempt spans the handler's whole run.
+        upstream_latency_ms: crate::attempt::measured_ms(upstream_elapsed),
         downstream_latency_ms: crate::attempt::measured_ms(elapsed),
         inbound_protocol: "openai".to_string(),
         client_source_ip: client.source_ip.clone(),
@@ -1145,7 +1141,8 @@ fn finish(
     path: String,
     auth: &AuthenticatedKey,
     client: &ClientContext,
-    started: Instant,
+    // When the handler had the request's body.
+    dispatch_started: Instant,
     request_id: String,
     result: Result<(Response, JobTarget), ProxyError>,
     monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
@@ -1154,6 +1151,7 @@ fn finish(
     bypass: String,
     applied: Vec<aisix_core::AppliedGuardrail>,
 ) -> Response {
+    let started = crate::attribution::request_started();
     let elapsed = started.elapsed();
     // `path` carries the real job/file id — bounded route template only.
     let endpoint = crate::normalize_endpoint_label(&path);
@@ -1214,6 +1212,7 @@ fn finish(
                         &target,
                         if ended == 200 { status } else { ended },
                         failure,
+                        dispatch_started.elapsed(),
                         started.elapsed(),
                         &client,
                         monitor_hits,
@@ -1256,6 +1255,7 @@ fn finish(
                 &target,
                 status,
                 None,
+                dispatch_started.elapsed(),
                 elapsed,
                 client,
                 monitor_hits,
@@ -1721,6 +1721,7 @@ async fn check_input_models(
         &format!("/files/{raw_file_id}/content"),
         api_version_query(target.adapter, query),
     )?;
+    let started = Instant::now();
     let resp = open_upstream(
         state,
         target,
@@ -1733,7 +1734,9 @@ async fn check_input_models(
     .await?;
     let budget = stream_budget(state, target);
     if !resp.status().is_success() {
-        return read_upstream(state, target, resp, budget).await.map(Some);
+        return read_upstream(state, target, resp, budget, started)
+            .await
+            .map(Some);
     }
     // The file is not the answer to this request, so no failure row may
     // report it as one.
@@ -1783,7 +1786,7 @@ async fn check_input_models(
         ControlFlow::Continue(())
     })
     .await
-    .map_err(|e| aisix_gateway::upstream_body_read_error(&e));
+    .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started));
     let refused = match stalled.fired() {
         Some(timeout) => Err(timeout),
         None => refused,
@@ -2740,6 +2743,7 @@ async fn relay_file(
     request_id: &str,
     reservation: aisix_ratelimit::MultiReservation,
 ) -> Result<Response, ProxyError> {
+    let started = Instant::now();
     let upstream = open_upstream(
         state,
         target,
@@ -2804,7 +2808,8 @@ async fn relay_file(
         }
         resp
     } else {
-        let (status, headers, bytes) = read_upstream(state, target, upstream, budget).await?;
+        let (status, headers, bytes) =
+            read_upstream(state, target, upstream, budget, started).await?;
         let mut resp = Response::new(Body::from(bytes));
         *resp.status_mut() = status;
         if let Some(ct) = headers.get(header::CONTENT_TYPE) {

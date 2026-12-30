@@ -992,7 +992,7 @@ impl Bridge for VertexBridge {
                 return Err(map_http_error(status, resp).await);
             }
             let parsed: VertexPredictEmbeddingsResponse =
-                aisix_gateway::upstream_json(resp).await?;
+                aisix_gateway::upstream_json(resp, started).await?;
 
             let mut data = Vec::with_capacity(parsed.predictions.len());
             let mut prompt_tokens: u64 = 0;
@@ -1075,6 +1075,7 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatResponse, BridgeError> {
+        gemini_chat::refuse_audio_output(&req)?;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         // Validate all URL-path tokens to keep operator-supplied
         // strings from injecting path segments / query params.
@@ -1151,6 +1152,7 @@ impl VertexBridge {
                 upstream_id,
                 gemini_chat::ResponseSource::Vertex,
                 &ctx.provider_key_id,
+                started,
             )
             .await
         })
@@ -1260,6 +1262,10 @@ impl VertexBridge {
             if let Some(obj) = body_value.as_object_mut() {
                 obj.shift_remove("model");
                 body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
+                body_betas.extend(
+                    aisix_provider_anthropic::platform::thinking_binding_beta(obj)
+                        .map(str::to_string),
+                );
                 obj.shift_remove("stream");
                 obj.insert(
                     "anthropic_version".to_string(),
@@ -1297,7 +1303,7 @@ impl VertexBridge {
                 ));
             }
             let parsed: AnthropicResponse =
-                aisix_provider_anthropic::wire::decode_success_body(resp).await?;
+                aisix_provider_anthropic::wire::decode_success_body(resp, started).await?;
             Ok(response_into_chat_response_from(
                 parsed,
                 &claude_origin(ctx),
@@ -1400,6 +1406,10 @@ impl VertexBridge {
             if let Some(obj) = body_value.as_object_mut() {
                 obj.shift_remove("model");
                 body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
+                body_betas.extend(
+                    aisix_provider_anthropic::platform::thinking_binding_beta(obj)
+                        .map(str::to_string),
+                );
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(VERTEX_ANTHROPIC_VERSION.to_string()),
@@ -1576,9 +1586,12 @@ impl VertexBridge {
                 ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::Vertex)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::Vertex,
+                started,
+            )
+            .await?;
             Ok(
                 openai_response_into_chat_response_from(parsed, &ctx.provider_key_id)
                     .with_fallback_service_tier(header_tier),
@@ -1808,9 +1821,12 @@ impl VertexBridge {
                 ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::Vertex)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::Vertex,
+                started,
+            )
+            .await?;
             Ok(
                 openai_response_into_chat_response_from(parsed, &ctx.provider_key_id)
                     .with_fallback_service_tier(header_tier),
@@ -1970,6 +1986,7 @@ impl VertexBridge {
         ctx: &BridgeContext,
         upstream_id: &str,
     ) -> Result<ChatChunkStream, BridgeError> {
+        gemini_chat::refuse_audio_output(&req)?;
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
@@ -2068,7 +2085,7 @@ impl VertexBridge {
 /// request's headers — the provider key's `default_headers` or a forwarded
 /// client header — under Vertex AI's names; an unknown one is a 400 there.
 /// `body_betas` are the ones the caller wrote in the body, which Vertex AI
-/// does not read there.
+/// does not read there, and the one a field of the body needs.
 fn retain_vertex_betas(
     headers: &mut http::HeaderMap,
     body_betas: Vec<String>,
@@ -2135,7 +2152,7 @@ fn build_request_headers(
     let rid = HeaderValue::from_str(request_id)
         .map_err(|_| BridgeError::Config("request_id contains invalid header characters".into()))?;
     headers.insert(HeaderName::from_static("x-aisix-request-id"), rid);
-    apply_request_headers(&mut headers, hdr).note_auth_source("authorization");
+    apply_request_headers(&mut headers, hdr, "authorization");
     Ok(headers)
 }
 

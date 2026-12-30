@@ -252,7 +252,7 @@ describe("Cohere retrieval through provider keys", () => {
         model_name: "production-retrieval",
         provider_key_id: pk.id,
         timeout: slowBody || unavailable ? 1000 : 350,
-        retries: unavailable || (route === "rerank" && slowBody) ? 1 : 0,
+        retries: unavailable ? 1 : 0,
         ...(unavailable ? { cooldown: { enabled: true, trigger_statuses: [503] } } : {}),
       });
       if (unavailable) unavailableModelId = model.id;
@@ -396,8 +396,7 @@ describe("Cohere retrieval through provider keys", () => {
     if (!app || !entra) return ctx.skip();
     const { name, route, slowBody } = testCase;
     const request = route === "rerank" ? rerankRequest : { input: query };
-    const status = slowBody && route === "rerank" ? 502 : 504;
-    const { sent } = await send(route, name, request, status);
+    const { sent } = await send(route, name, request, 504);
     expect(entra.receivedRequests.filter((req) => req.path === `/${name}/oauth2/v2.0/token`)).toHaveLength(1);
     expect(sent).toHaveLength(slowBody ? 1 : 0);
     if (slowBody) expect(sent[0].headers.authorization).toBe("Bearer entra-token");

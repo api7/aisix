@@ -41,6 +41,7 @@
 //! | timeout                         | true        | Bypass { "openai_moderation_timeout" }      |
 //! | 429 Throttling                  | true        | Bypass { "openai_moderation_throttled" }    |
 //! | 5xx / IO error                  | true        | Bypass { "openai_moderation_5xx" }          |
+//! | no `flagged` and no thresholds  | true        | Bypass { "openai_moderation_5xx" }          |
 //! | 413, or size wording in the body | true       | Bypass { "openai_moderation_too_large" }    |
 //! | 4xx (non-429), 429 out of quota | true        | Bypass { "openai_moderation_config_error" } |
 //! | any failure                     | false       | Block { "openai moderation unavailable …" } |
@@ -232,10 +233,17 @@ impl OpenaiModerationGuardrail {
             return Err(clock.fail(ModerationFailure::ConfigError));
         }
 
-        match clock.within(resp.json()).await {
-            Ok(r) => r.map_err(|e| clock.fail_with(ModerationFailure::ServerError, &e)),
-            Err(_) => Err(clock.fail(ModerationFailure::Timeout)),
+        let resp: ModerationResponse = match clock.within(resp.json()).await {
+            Ok(r) => r.map_err(|e| clock.fail_with(ModerationFailure::ServerError, &e))?,
+            Err(_) => return Err(clock.fail(ModerationFailure::Timeout)),
+        };
+        // A result that says neither yes nor no is no result, unless the
+        // rule reads the scores instead.
+        let undecided = resp.results.first().is_some_and(|r| r.flagged.is_none());
+        if undecided && self.category_thresholds.is_empty() {
+            return Err(clock.fail(ModerationFailure::ServerError));
         }
+        Ok(resp)
     }
 
     fn evaluate(&self, resp: &ModerationResponse) -> GuardrailVerdict {
@@ -245,7 +253,7 @@ impl OpenaiModerationGuardrail {
 
         if self.category_thresholds.is_empty() {
             // LiteLLM-baseline behavior: the API's own flagged boolean.
-            if !result.flagged {
+            if result.flagged != Some(true) {
                 return GuardrailVerdict::Allow;
             }
             let violated: Vec<&str> = result
@@ -356,8 +364,7 @@ struct ModerationResponse {
 
 #[derive(Deserialize)]
 struct ModerationResult {
-    #[serde(default)]
-    flagged: bool,
+    flagged: Option<bool>,
     #[serde(default)]
     categories: BTreeMap<String, bool>,
     #[serde(default)]
@@ -600,6 +607,32 @@ mod tests {
         );
         let closed = build(&server.uri(), false);
         assert!(closed.check_input(&req("x")).await.is_block());
+    }
+
+    /// A result without `flagged` decides nothing: it is a failed check,
+    /// unless thresholds read the scores. No result at all stays clean.
+    #[tokio::test]
+    async fn a_result_without_flagged_is_a_failed_check() {
+        let server = MockServer::builder().start().await;
+        let answers = |body: serde_json::Value| {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .up_to_n_times(3)
+        };
+        answers(json!({ "results": [{ "category_scores": { "violence": 0.4 } }] }))
+            .mount(&server)
+            .await;
+        answers(json!({ "results": [] })).mount(&server).await;
+        let closed = build(&server.uri(), false);
+        assert!(closed.check_input(&req("x")).await.is_block());
+        let open = build(&server.uri(), true);
+        assert!(open.check_input(&req("x")).await.is_bypass());
+        let mut c = cfg(&server.uri());
+        c.category_thresholds.insert("violence".into(), 0.8);
+        let scored =
+            OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false).unwrap();
+        assert_eq!(scored.check_input(&req("x")).await, GuardrailVerdict::Allow);
+        assert_eq!(closed.check_input(&req("x")).await, GuardrailVerdict::Allow);
     }
 
     #[tokio::test]

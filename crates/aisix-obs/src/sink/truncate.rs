@@ -7,7 +7,8 @@
 //! (AISIX-Cloud#1014). When oversized content parses as JSON it is instead
 //! reduced *structurally*, so the logged field stays valid JSON:
 //!
-//! - long string values keep a prefix plus an inline
+//! - the longest string values are cut to one common length, no shorter than
+//!   the excess requires, and keep that prefix plus an inline
 //!   `...[aisix: truncated, N bytes total]` marker inside the string;
 //! - base64 data URIs collapse to a compact placeholder (base64 media in a
 //!   captured prompt already did, whatever its size: [`omit_base64_media`]);
@@ -27,10 +28,12 @@ use std::collections::VecDeque;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-/// Reduction rungs, tried in order: (per-string byte cap, array head keep,
-/// array tail keep). Ends tight enough that anything structurally
-/// reducible fits well below the smallest real-world cap.
+/// Reduction rungs, tried in order: (the shortest prefix a cut string may be
+/// left with, array head keep, array tail keep). Arrays stay whole on the
+/// first. Ends tight enough that anything structurally reducible fits well
+/// below the smallest real-world cap.
 const LADDER: &[(usize, usize, usize)] = &[
+    (512, usize::MAX, 0),
     (8192, 64, 16),
     (2048, 24, 8),
     (512, 10, 4),
@@ -85,10 +88,7 @@ fn reduce(
     max_bytes: usize,
     omit_media: bool,
 ) -> serde_json::Result<Option<(String, bool)>> {
-    // First with nothing dropped: whitespace-heavy (pretty-printed) input may
-    // already fit once compacted.
-    let whole = (usize::MAX, usize::MAX, 0);
-    for (string_cap, head, tail) in std::iter::once(whole).chain(LADDER.iter().copied()) {
+    for &(shortest, head, tail) in LADDER {
         let outgrown = Cell::new(false);
         let mut de = serde_json::Deserializer::from_str(s);
         let sampled = Sampled {
@@ -107,20 +107,60 @@ fn reduce(
             Err(err) => return Err(err),
         };
         let omitted = omit_media && omit_base64_media(&mut root);
-        if string_cap != usize::MAX {
-            root = shrink(&root, string_cap, head, tail);
-        }
+        // Nothing dropped yet: whitespace-heavy (pretty-printed) input may
+        // already fit once compacted.
         if json_len(&root) <= max_bytes {
-            return Ok(Some((
-                root.to_string(),
-                string_cap != usize::MAX || !omitted,
-            )));
+            return Ok(Some((root.to_string(), head != usize::MAX || !omitted)));
+        }
+        if cut_longest_strings(&mut root, shortest, max_bytes) {
+            return Ok(Some((root.to_string(), true)));
         }
     }
     Ok(None)
 }
 
-fn json_len(v: &Value) -> usize {
+/// Cut the longest strings under `root`, which is over `max_bytes`, to the
+/// greatest common length that brings it within. `false`, with `root`
+/// untouched, when that takes cutting them below `shortest`.
+fn cut_longest_strings(root: &mut Value, shortest: usize, max_bytes: usize) -> bool {
+    let mut long = Vec::new();
+    strings_over(root, shortest, &mut long);
+    let rest = json_len(root) - long.iter().map(|s| json_len(*s)).sum::<usize>();
+    let fits = |cap: usize| {
+        long.iter()
+            .try_fold(max_bytes.checked_sub(rest)?, |left, s| {
+                left.checked_sub(json_len(&shrink_string(s, cap)))
+            })
+    };
+    if fits(shortest).is_none() {
+        return false;
+    }
+    let (mut cap, mut too_long) = (shortest, max_bytes);
+    // Close enough: each step serializes up to `max_bytes`.
+    while too_long.saturating_sub(cap) > cap / 128 {
+        let middle = cap + (too_long - cap) / 2;
+        if middle == cap {
+            break;
+        }
+        match fits(middle) {
+            Some(_) => cap = middle,
+            None => too_long = middle,
+        }
+    }
+    shrink_strings(root, cap);
+    true
+}
+
+fn strings_over<'v>(v: &'v Value, len: usize, out: &mut Vec<&'v str>) {
+    match v {
+        Value::String(s) if s.len() > len => out.push(s),
+        Value::Array(items) => items.iter().for_each(|item| strings_over(item, len, out)),
+        Value::Object(map) => map.values().for_each(|item| strings_over(item, len, out)),
+        _ => {}
+    }
+}
+
+fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -136,8 +176,7 @@ fn json_len(v: &Value) -> usize {
 }
 
 /// Reads one JSON value with every array already sampled to `head` + `tail`
-/// items around the placeholder, as [`shrink`] samples them, and gives up once
-/// what it holds cannot come out within `left` bytes. Strings are kept whole:
+/// items around the placeholder, and gives up once what it holds cannot come out within `left` bytes. Strings are kept whole:
 /// whether one is media depends on fields that may follow it.
 ///
 /// Yields the value beside the fewest bytes it can serialize to. An array's
@@ -350,51 +389,13 @@ pub(crate) fn truncate_on_char_boundary(s: &str, max_bytes: usize) -> (&str, boo
     (&s[..end], true)
 }
 
-/// Build a reduced copy of `v`: strings capped at `string_cap` bytes,
-/// arrays sampled to `head`+`tail` items around a placeholder element,
-/// object keys and scalar values kept as-is.
-fn shrink(v: &Value, string_cap: usize, head: usize, tail: usize) -> Value {
+/// Cap every string under `v` at `cap` bytes.
+fn shrink_strings(v: &mut Value, cap: usize) {
     match v {
-        Value::String(s) => Value::String(shrink_string(s, string_cap)),
-        Value::Array(items) => {
-            if items.len() > head + tail + 1 {
-                let mut out = Vec::with_capacity(head + tail + 1);
-                out.extend(
-                    items[..head]
-                        .iter()
-                        .map(|i| shrink(i, string_cap, head, tail)),
-                );
-                // A dropped element that is itself a placeholder from an
-                // earlier (larger-cap) truncation pass stands for
-                // `omitted_items` originals, not 1 — fold its count in so
-                // the accounting survives two-stage capture→exporter
-                // truncation.
-                let omitted: u64 = items[head..items.len() - tail]
-                    .iter()
-                    .map(|i| placeholder_omitted(i).unwrap_or(1))
-                    .sum();
-                out.push(placeholder(omitted));
-                out.extend(
-                    items[items.len() - tail..]
-                        .iter()
-                        .map(|i| shrink(i, string_cap, head, tail)),
-                );
-                Value::Array(out)
-            } else {
-                Value::Array(
-                    items
-                        .iter()
-                        .map(|i| shrink(i, string_cap, head, tail))
-                        .collect(),
-                )
-            }
-        }
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .map(|(k, val)| (k.clone(), shrink(val, string_cap, head, tail)))
-                .collect(),
-        ),
-        other => other.clone(),
+        Value::String(s) if s.len() > cap => *s = shrink_string(s, cap),
+        Value::Array(items) => items.iter_mut().for_each(|item| shrink_strings(item, cap)),
+        Value::Object(map) => map.values_mut().for_each(|item| shrink_strings(item, cap)),
+        _ => {}
     }
 }
 
@@ -407,7 +408,7 @@ fn placeholder(omitted: u64) -> Value {
 }
 
 /// `Some(count)` when `v` is an array-sampling placeholder produced by
-/// [`shrink`]; the count it stands for (1 if the field is malformed).
+/// [`Sampled`]; the count it stands for (1 if the field is malformed).
 fn placeholder_omitted(v: &Value) -> Option<u64> {
     (v.get("_aisix_truncated") == Some(&Value::Bool(true)))
         .then(|| v.get("omitted_items").and_then(|n| n.as_u64()).unwrap_or(1))
@@ -1234,6 +1235,26 @@ mod tests {
     }
 
     #[test]
+    fn only_the_longest_strings_lose_what_is_over_the_cap() {
+        let turn = |c: &str, n: usize| json!({"role": "user", "content": c.repeat(n)});
+        let mut messages: Vec<Value> = (0..200).map(|_| turn("s", 1_000)).collect();
+        messages.push(turn("a", 60_000));
+        messages.push(turn("\"", 40_000));
+        messages.push(turn("m", 20_000));
+        let s = json!({ "messages": messages }).to_string();
+        for over in [100, 10_000, 100_000] {
+            let cap = s.len() - over;
+            let (out, cut) = truncate_content(&s, cap);
+            assert!(cut);
+            let v = assert_valid_json_within(&out, cap);
+            assert!(out.len() > cap - cap / 50, "{} of {cap} used", out.len());
+            assert_eq!(v["messages"].as_array().unwrap().len(), 203);
+            assert_eq!(v["messages"][7], messages[7]);
+            assert_eq!(v["messages"][202] == messages[202], over < 100_000);
+        }
+    }
+
+    #[test]
     fn impossible_cap_falls_back_to_byte_cut() {
         // Even the tightest rung can't fit a JSON document into 8 bytes;
         // the byte cap still wins via the fallback cut.
@@ -1312,20 +1333,40 @@ mod tests {
     /// parsed document gives.
     #[test]
     fn content_comes_out_as_if_the_whole_document_had_been_parsed_first() {
+        fn sample(v: &Value, head: usize, tail: usize) -> Value {
+            match v {
+                Value::Array(items) => {
+                    let mut out: Vec<Value> = items.iter().map(|i| sample(i, head, tail)).collect();
+                    if out.len() > head.saturating_add(tail + 1) {
+                        // A dropped placeholder from an earlier pass stands
+                        // for the items it replaced.
+                        let dropped = head..out.len() - tail;
+                        let omitted = out[dropped.clone()]
+                            .iter()
+                            .map(|i| placeholder_omitted(i).unwrap_or(1))
+                            .sum();
+                        out.splice(dropped, [placeholder(omitted)]);
+                    }
+                    Value::Array(out)
+                }
+                Value::Object(map) => map
+                    .iter()
+                    .map(|(k, val)| (k.clone(), sample(val, head, tail)))
+                    .collect(),
+                other => other.clone(),
+            }
+        }
+
         fn from_whole_tree(s: &str, cap: usize) -> (String, bool) {
             if s.len() <= cap {
                 return (s.to_owned(), false);
             }
             if let Ok(root) = serde_json::from_str::<Value>(s) {
-                let rungs = LADDER
-                    .iter()
-                    .map(|&(string_cap, head, tail)| shrink(&root, string_cap, head, tail));
-                if let Some(fits) = std::iter::once(root.clone())
-                    .chain(rungs)
-                    .map(|v| v.to_string())
-                    .find(|out| out.len() <= cap)
-                {
-                    return (fits, true);
+                for &(shortest, head, tail) in LADDER {
+                    let mut v = sample(&root, head, tail);
+                    if json_len(&v) <= cap || cut_longest_strings(&mut v, shortest, cap) {
+                        return (v.to_string(), true);
+                    }
                 }
             }
             (truncate_on_char_boundary(s, cap).0.to_owned(), true)

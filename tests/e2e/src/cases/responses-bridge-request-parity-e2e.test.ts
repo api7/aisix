@@ -237,6 +237,29 @@ describe("bridged request direction: multimodal input, text.format, /v1/messages
     });
   }
 
+  test("a sampling or length parameter of the wrong type is refused naming it, and null is not", async (ctx) => {
+    if (!etcdReachable || !app || !chatUpstream) return ctx.skip();
+    await waitReady();
+    const baseline = chatUpstream.receivedRequests.length;
+    for (const [field, value] of [
+      ["temperature", "0.5"],
+      ["top_p", [1]],
+      ["max_output_tokens", "100"],
+      ["max_output_tokens", 1.5],
+      ["max_output_tokens", -1],
+    ] as const) {
+      const res = await postResponses({ model: "bridge-request-parity", input: "hi", [field]: value });
+      const text = await res.text();
+      expect(res.status, text).toBe(400);
+      expect(text).toContain(field);
+    }
+    expect(chatUpstream.receivedRequests.length).toBe(baseline);
+    const res = await postResponses({
+      model: "bridge-request-parity", input: "hi", temperature: null, top_p: null, max_output_tokens: null,
+    });
+    expect(res.status, await res.text()).toBe(200);
+  });
+
   test("an input_image part and text.format reach the chat upstream", async (ctx) => {
     if (!etcdReachable || !app || !chatUpstream) {
       ctx.skip();

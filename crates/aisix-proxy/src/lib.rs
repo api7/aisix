@@ -113,6 +113,7 @@ mod sse_diagnostics;
 pub mod sse_keepalive;
 mod sse_window;
 mod state;
+mod stream_tail;
 mod stream_timeout;
 mod stream_window;
 #[cfg(test)]
@@ -572,6 +573,8 @@ fn inbound_protocol_for_endpoint(endpoint: &str) -> &'static str {
     }
 }
 
+/// Counts one request in `aisix_proxy_in_flight_requests`, until its response
+/// body is done with (a stream is still in flight after its handler returned).
 struct InFlightGuard {
     metrics: std::sync::Arc<aisix_obs::Metrics>,
     /// Bounded route template + protocol family — both `'static` by
@@ -599,14 +602,11 @@ impl InFlightGuard {
 
 /// Holds the process-wide drain count up for one request.
 ///
-/// Deliberately separate from [`InFlightGuard`]: that one feeds
-/// `aisix_proxy_in_flight_requests` and keeps its established semantics of
-/// ending when the handler returns, so the published gauge does not shift
-/// meaning. The drain gate has to span the **response body** instead — a
-/// streaming body is polled after the middleware returns, so a guard
-/// released there would read zero while SSE bytes are still flowing and
-/// let the shutdown coordinator close the listener under exactly the
-/// traffic the drain window exists to protect.
+/// It spans the response body: a streaming body is polled after the
+/// middleware returns, so a guard released there would read zero while SSE
+/// bytes are still flowing and let the shutdown coordinator close the
+/// listener under exactly the traffic the drain window exists to protect.
+/// Unlike [`InFlightGuard`] a WebSocket session holds one too.
 pub(crate) struct DrainGuard {
     livez: std::sync::Arc<health::LivezState>,
 }
@@ -648,7 +648,8 @@ const CLIENT_DISCONNECTED_KIND: &str = "client_disconnected";
 /// service hop (and one of two route-normalize calls) disappears.
 ///
 /// In-flight gauge: incremented before the inner service runs,
-/// decremented on guard drop — including cancellation.
+/// decremented on guard drop — once the response body is done with, or on
+/// cancellation.
 ///
 /// Client-cancel: records a request whose caller hung up before the
 /// response head was written. Every endpoint logs, meters and emits its
@@ -673,8 +674,7 @@ const CLIENT_DISCONNECTED_KIND: &str = "client_disconnected";
 /// each handler also keeps the endpoint family from drifting the way the
 /// request-id header did before `ensure_request_id` (see request_id.rs).
 /// On cancellation the in-flight guard (declared later) drops first,
-/// then the cancel guard emits — the same order the nested layers
-/// produced.
+/// then the cancel guard emits.
 ///
 /// This is NOT the streaming-disconnect path: once SSE bytes flow the
 /// response head is already committed, so the handler has logged and the
@@ -798,7 +798,7 @@ async fn record_request_telemetry(
             .cloned(),
         started,
     };
-    let _in_flight = InFlightGuard::new(
+    let in_flight = InFlightGuard::new(
         state.metrics.clone(),
         endpoint,
         inbound_protocol_for_endpoint(endpoint),
@@ -852,6 +852,10 @@ async fn record_request_telemetry(
             &mut response,
         );
     }
+    guard.attribution.release_latency_probe();
+    if response.status() == axum::http::StatusCode::TOO_MANY_REQUESTS {
+        guard.attribution.count_target_refusal(&state.metrics);
+    }
     guard.attribution.note_head_written();
     capture_streamed_output(&state, output_endpoint, &response, &guard.attribution);
     guard.attribution.sse_response_head(&response);
@@ -868,7 +872,7 @@ async fn record_request_telemetry(
     if state.livez.is_shutting_down() {
         retire_connection(&version, &mut response);
     }
-    hold_until_body_done(response, drain, guard)
+    hold_until_body_done(response, in_flight, drain, guard)
 }
 
 /// Arm the structured output capture of a streamed model response (see
@@ -908,26 +912,28 @@ fn capture_streamed_output(
     }
 }
 
-/// Move `drain` and the cancel guard into the response body, so the drain
-/// count stays raised until the body is fully written — or dropped, when
+/// Move the two counts and the cancel guard into the response body, so the
+/// counts stay raised until the body is fully written — or dropped, when
 /// the client hangs up — and so the guard can see whether the body was ever
 /// read (see `GuardPhase::Body`).
 fn hold_until_body_done(
     response: Response,
+    in_flight: InFlightGuard,
     drain: DrainGuard,
     guard: ClientCancelGuard,
 ) -> Response {
     let (parts, body) = response.into_parts();
     let body = axum::body::Body::new(TelemetryBody {
         inner: Some(body),
+        _in_flight: in_flight,
         _drain: drain,
         guard,
     });
     Response::from_parts(parts, body)
 }
 
-/// The response body with the request's two lifetime-scoped telemetry
-/// guards attached.
+/// The response body with the request's lifetime-scoped telemetry guards
+/// attached.
 ///
 /// It exists for the one thing a mapped body cannot observe: whether the
 /// body was ever POLLED. A streaming family emits its usage event from a
@@ -942,6 +948,7 @@ struct TelemetryBody {
     /// `None` only inside [`Drop`], which takes the body out to drop it
     /// inside the request's attribution scope.
     inner: Option<axum::body::Body>,
+    _in_flight: InFlightGuard,
     _drain: DrainGuard,
     guard: ClientCancelGuard,
 }

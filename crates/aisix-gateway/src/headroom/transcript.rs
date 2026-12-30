@@ -47,12 +47,20 @@ pub(super) struct Transcript {
     key: &'static str,
     slots: Vec<Slot>,
     frozen: usize,
+    auto_cache_markers: bool,
 }
 
 impl Transcript {
     /// `question`: the text of the user's latest turn, when the last user
     /// row of the body is not it ([`super::note_question`]).
-    pub(super) fn new(wire: Wire, original: Value, question: Option<&str>) -> Option<Self> {
+    /// `auto_cache_markers`: the breakpoints are the gateway's own
+    /// ([`super::note_auto_cache_markers`]) and freeze nothing.
+    pub(super) fn new(
+        wire: Wire,
+        original: Value,
+        question: Option<&str>,
+        auto_cache_markers: bool,
+    ) -> Option<Self> {
         if original.get("background").and_then(Value::as_bool) == Some(true) {
             return None;
         }
@@ -65,7 +73,12 @@ impl Transcript {
         {
             rows.len()
         } else {
-            rows.iter().rposition(has_breakpoint).map_or(0, |i| i + 1)
+            // The provider verifies a signed thinking block against everything
+            // before it, so nothing there may change once it is signed.
+            let signed = rows.iter().rposition(holds_signed_thinking).unwrap_or(0);
+            rows.iter()
+                .rposition(|row| !auto_cache_markers && has_breakpoint(row))
+                .map_or(signed, |i| signed.max(i + 1))
         };
         let latest_user = question
             .and_then(|text| {
@@ -73,6 +86,13 @@ impl Transcript {
                     .rposition(|row| is_user(row) && holds_text(row, text))
             })
             .or_else(|| rows.iter().rposition(is_user));
+        // A client may add a reminder after a tool result, which then is the
+        // last user row; the question it works on is further up.
+        let question = latest_user.and_then(|latest| {
+            (0..=latest)
+                .rev()
+                .find(|&i| is_user(&rows[i]) && !follows_tool_result(rows, i))
+        });
         let latest_assistant = rows.iter().rposition(is_assistant);
         // A tool exchange is protected as a whole: the results of a call made
         // in the cached prefix, by the latest assistant turn, or alongside a
@@ -99,6 +119,7 @@ impl Transcript {
         let mut slots = Vec::new();
         for (i, row) in rows.iter().enumerate().skip(frozen) {
             if Some(i) == latest_user
+                || Some(i) == question
                 || is_tool_media(row)
                 || is_assistant(row)
                 || matches!(row["role"].as_str(), Some("system" | "developer"))
@@ -149,6 +170,7 @@ impl Transcript {
             key,
             slots,
             frozen,
+            auto_cache_markers,
         })
     }
 
@@ -201,6 +223,9 @@ impl Transcript {
     /// the text that can reach the provider compressed.
     fn headroom_view(&self, i: usize, row: &Value) -> Value {
         let mut view = stubbed(row, true);
+        if self.auto_cache_markers {
+            remove_breakpoints(&mut view);
+        }
         let first = self.slots.partition_point(|slot| slot.row < i);
         for slot in self.slots[first..].iter().take_while(|slot| slot.row == i) {
             if let Some(text) = slot.text(row) {
@@ -530,6 +555,21 @@ fn has_breakpoint(value: &Value) -> bool {
     }
 }
 
+/// Take the breakpoints off, keeping every content item in its place.
+fn remove_breakpoints(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.shift_remove("cache_control");
+            object.shift_remove("cachePoint");
+            if let Some(content) = object.get_mut("content") {
+                remove_breakpoints(content);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_breakpoints),
+        _ => {}
+    }
+}
+
 /// The user message a Chat Completions conversion inserts to carry a run
 /// of tool results' media: part of that tool exchange, not a user turn.
 fn is_tool_media(row: &Value) -> bool {
@@ -560,6 +600,48 @@ fn is_user(row: &Value) -> bool {
     }
     own("content").any(|part| part["type"] != "tool_result")
         || own("parts").any(|part| part.get("functionResponse").is_none())
+}
+
+/// Whether the user row `rows[i]` comes with or after the results of the
+/// calls the assistant is waiting for, instead of opening a turn.
+fn follows_tool_result(rows: &[Value], i: usize) -> bool {
+    rows[..=i]
+        .iter()
+        .rev()
+        .take_while(|row| !is_assistant(row))
+        .any(is_tool_result)
+}
+
+fn is_tool_result(row: &Value) -> bool {
+    matches!(row["role"].as_str(), Some("tool" | "function"))
+        || row["type"].as_str().is_some_and(is_responses_tool_result)
+        || [&row["content"], &row["parts"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|part| {
+                part["type"] == "tool_result"
+                    || part.get("toolResult").is_some()
+                    || part.get("functionResponse").is_some()
+            })
+}
+
+/// Whether a row replays thinking its provider signed: a Messages or
+/// Converse block, or a Chat reasoning part.
+fn holds_signed_thinking(row: &Value) -> bool {
+    row["content"].as_array().into_iter().flatten().any(|part| {
+        part["type"] == "redacted_thinking"
+            || crate::chat::reasoning_part_slots(part)
+                .iter()
+                .any(|slot| slot.signed)
+            || part.get("reasoningContent").is_some_and(|reasoning| {
+                reasoning.get("redactedContent").is_some()
+                    || reasoning
+                        .pointer("/reasoningText/signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|signature| !signature.is_empty())
+            })
+    })
 }
 
 fn part_text(part: &Value) -> Option<&str> {
@@ -824,7 +906,7 @@ mod tests {
     use super::*;
 
     fn payload_of(wire: Wire, body: Value, question: Option<&str>) -> Value {
-        let transcript = Transcript::new(wire, body, question).unwrap();
+        let transcript = Transcript::new(wire, body, question, false).unwrap();
         serde_json::to_value(transcript.payload("model", wire, false)).unwrap()
     }
 
@@ -864,9 +946,7 @@ mod tests {
             (Wire::Responses, responses),
         ] {
             let sent = payload_of(wire, body, None).to_string();
-            for kept in ["older question", "older result"] {
-                assert!(sent.contains(kept), "{sent}");
-            }
+            assert!(sent.contains("older result"), "{sent}");
             for stubbed in [
                 "assistant text",
                 "latest call",
@@ -1042,8 +1122,110 @@ mod tests {
         let sent = payload_of(Wire::Converse, body(image), None).to_string();
         assert!(!sent.contains("first prompt"), "{sent}");
         assert!(sent.contains("screenshot"), "{sent}");
-        let sent = payload_of(Wire::Converse, body(json!({"text": "next"})), None).to_string();
-        assert!(sent.contains("first prompt"), "{sent}");
+        // Said beside a result, the text is protected with its row, and the
+        // question ahead of the call is too: nothing is left to offer.
+        assert!(
+            Transcript::new(Wire::Converse, body(json!({"text": "next"})), None, false).is_none()
+        );
+    }
+
+    /// A reminder after a tool result is protected, and so is the question
+    /// the tool loop is about.
+    #[test]
+    fn a_reminder_after_a_tool_result_leaves_the_question_protected() {
+        let (q, note) = ("current question", "remember the plan");
+        let chat = json!({"messages": [
+            {"role": "user", "content": "older question"}, {"role": "assistant", "content": "a"},
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "older result"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "b", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "result"},
+            {"role": "user", "content": note}]});
+        let messages = json!({"messages": [
+            {"role": "user", "content": "older question"}, {"role": "assistant", "content": "a"},
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "older result"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "b", "name": "read", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": "result"},
+                {"type": "text", "text": note}]}]});
+        let responses = json!({"input": [
+            {"role": "user", "content": "older question"}, {"role": "assistant", "content": "a"},
+            {"role": "user", "content": q},
+            {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": "older result"},
+            {"type": "reasoning", "summary": []},
+            {"type": "function_call", "call_id": "b", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "b", "output": "result"},
+            {"role": "user", "content": note}]});
+        for (wire, body) in [
+            (Wire::Chat, chat),
+            (Wire::Messages, messages),
+            (Wire::Responses, responses),
+        ] {
+            let sent = payload_of(wire, body, None).to_string();
+            for stubbed in [q, note] {
+                assert!(!sent.contains(stubbed), "{sent}");
+            }
+            for offered in ["older question", "older result"] {
+                assert!(sent.contains(offered), "{sent}");
+            }
+        }
+    }
+
+    /// Nothing before the last signed thinking is offered; an unsigned block
+    /// protects nothing.
+    #[test]
+    fn the_history_a_signed_thinking_block_covers_is_not_offered() {
+        let messages = |thinking: Value| {
+            json!({"messages": [
+                {"role": "user", "content": "older question"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "older result"}]},
+                {"role": "assistant", "content": [thinking, {"type": "text", "text": "a"}]},
+                {"role": "user", "content": [{"type": "text", "text": "later question"}]},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "current prompt"}]})
+        };
+        for (wire, signed) in [
+            (
+                Wire::Messages,
+                json!({"type": "thinking", "thinking": "t", "signature": "s"}),
+            ),
+            (
+                Wire::Messages,
+                json!({"type": "redacted_thinking", "data": "d"}),
+            ),
+            (
+                Wire::Converse,
+                json!({"reasoningContent": {"reasoningText": {"text": "t", "signature": "s"}}}),
+            ),
+            (
+                Wire::Converse,
+                json!({"reasoningContent": {"redactedContent": "d"}}),
+            ),
+        ] {
+            let sent = payload_of(wire, messages(signed), None);
+            assert_eq!(sent["config"]["frozen_message_count"], 3);
+            let sent = sent.to_string();
+            for covered in ["older question", "older result"] {
+                assert!(!sent.contains(covered), "{sent}");
+            }
+            assert!(sent.contains("later question"), "{sent}");
+        }
+        // The gateway's own breakpoint, at the end, freezes nothing further.
+        let mut marked = messages(json!({"type": "thinking", "thinking": "t", "signature": "s"}));
+        marked["messages"][6]["content"] = json!([{"type": "text", "text": "current prompt",
+            "cache_control": {"type": "ephemeral"}}]);
+        let transcript = Transcript::new(Wire::Messages, marked, None, true).unwrap();
+        assert_eq!(transcript.frozen, 3);
+        let unsigned = json!({"type": "thinking", "thinking": "t"});
+        let sent = payload_of(Wire::Messages, messages(unsigned), None).to_string();
+        assert!(sent.contains("older result"), "{sent}");
     }
 
     #[test]

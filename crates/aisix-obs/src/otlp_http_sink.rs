@@ -916,9 +916,14 @@ impl ObservabilitySink for OtlpSink {
                     status,
                     text.chars().take(200).collect::<String>()
                 );
-                // 5xx / 408 / 429 are worth retrying; other 4xx are
-                // config/auth/payload errors that will fail identically.
-                Err(crate::sink::http_status_error(status, retry_after, detail))
+                // The statuses OTLP/HTTP lets a client retry; it must drop
+                // the data on any other.
+                match status.as_u16() {
+                    429 | 502 | 503 | 504 => {
+                        Err(crate::sink::http_status_error(status, retry_after, detail))
+                    }
+                    _ => Err(SinkError::Permanent(detail)),
+                }
             }
             // Connect / DNS / timeout — transient by nature. reqwest's
             // Display hides the cause in `source()` — chain it.
@@ -1031,8 +1036,8 @@ fn push_error_type<'a>(
 ///
 /// Which span says what:
 ///
-/// - The **carrier** (the attempt span when present, else the logical span,
-///   else SERVER) is the GenAI operation span: it alone carries the
+/// - The **carrier** (the attempt span when present, INTERNAL when the
+///   gateway ended the attempt itself, else the logical span, else SERVER) is the GenAI operation span: it alone carries the
 ///   `gen_ai.*` attributes, the usage and the captured content, so a backend
 ///   that turns GenAI spans into model calls counts each attempt once.
 /// - The **SERVER** span follows the HTTP server conventions: its name is
@@ -1073,15 +1078,22 @@ fn build_otlp_spans<'a>(record: &'a SinkRecord, exporter_name: &'a str) -> Vec<S
                         server_error_type(event),
                     )
                 }
-                SpanRole::Logical | SpanRole::Attempt => {
-                    let attributes = if is_carrier {
+                SpanRole::Logical | SpanRole::Attempt | SpanRole::Unsent => {
+                    let mut attributes = if is_carrier {
                         event_attributes(record, exporter_name)
                     } else {
                         joining_attributes(event, exporter_name)
                     };
+                    let kind = if span.role == SpanRole::Unsent {
+                        // The provider got no call to be counted against.
+                        attributes.retain(|a| a.key != "gen_ai.provider.name");
+                        1
+                    } else {
+                        3
+                    };
                     (
                         operation_name.clone(),
-                        3,
+                        kind,
                         attributes,
                         client_error_type(event),
                     )
@@ -2242,9 +2254,9 @@ mod tests {
                 tracestate: Some("vendor=x".into()),
             }));
         bundle.start_attempt(0);
-        bundle.end_attempt(0);
+        bundle.end_attempt(0, true);
         bundle.start_attempt(1);
-        bundle.end_attempt(1);
+        bundle.end_attempt(1, true);
         let mut event = sample_event();
         event.attempt_index = 1;
         SinkRecord::metadata_only(event).with_trace(Some(bundle.emission(true, 1, 250, true)))
@@ -2406,7 +2418,7 @@ mod tests {
     fn hierarchy_with(event: UsageEvent, facts: crate::genai::SpanFacts) -> Vec<Value> {
         let bundle = crate::trace::RequestTraceBundle::new(None);
         bundle.start_attempt(0);
-        bundle.end_attempt(0);
+        bundle.end_attempt(0, true);
         let record = SinkRecord::metadata_only(event)
             .with_trace(Some(bundle.emission(true, 0, 10, true)))
             .with_facts(Some(Arc::new(facts)));
@@ -4028,33 +4040,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn otlp_sink_classifies_5xx_as_transient() {
-        let server = wiremock::MockServer::builder().start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(wiremock::ResponseTemplate::new(503))
-            .mount(&server)
-            .await;
-        let sink = OtlpSink::new("e", server.uri(), BTreeMap::new(), otlp_test_client());
-        let err = sink
-            .append_batch(&batch_of(1), &IdempotencyMarker::None)
-            .await
-            .unwrap_err();
-        assert!(err.is_transient(), "5xx must be retryable: {err}");
-    }
-
-    #[tokio::test]
-    async fn otlp_sink_classifies_4xx_as_permanent() {
-        let server = wiremock::MockServer::builder().start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(wiremock::ResponseTemplate::new(400))
-            .mount(&server)
-            .await;
-        let sink = OtlpSink::new("e", server.uri(), BTreeMap::new(), otlp_test_client());
-        let err = sink
-            .append_batch(&batch_of(1), &IdempotencyMarker::None)
-            .await
-            .unwrap_err();
-        assert!(!err.is_transient(), "4xx must be permanent: {err}");
+    async fn only_the_statuses_otlp_names_are_retried() {
+        for (status, retried) in [
+            (400, false),
+            (408, false),
+            (429, true),
+            (500, false),
+            (501, false),
+            (502, true),
+            (503, true),
+            (504, true),
+        ] {
+            let server = wiremock::MockServer::builder().start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let sink = OtlpSink::new("e", server.uri(), BTreeMap::new(), otlp_test_client());
+            let err = sink
+                .append_batch(&batch_of(1), &IdempotencyMarker::None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.is_transient(), retried, "{status}: {err}");
+        }
     }
 
     /// The `last_error` a pipeline records for `sink`'s first failed
@@ -4067,7 +4075,7 @@ mod tests {
                 ..PipelineConfig::default()
             },
         );
-        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
         let run = tokio::spawn(worker.run(cancel));
         assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(sample_event()))));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -4081,7 +4089,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
-        cancel_tx.send(true).unwrap();
+        cancel_tx.send(Some(tokio::time::Instant::now())).unwrap();
         run.abort();
         last
     }

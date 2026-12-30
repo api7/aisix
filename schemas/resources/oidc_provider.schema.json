@@ -109,7 +109,7 @@
       "type": "string"
     },
     "required_scopes": {
-      "description": "Scopes that must all be present in the token's `scope` claim (a space-delimited string or an array of strings). An empty list requires nothing.",
+      "description": "Scopes that must all be present in the token's `scope` claim (a space-delimited string or an array of strings). A token without a `scope` claim is checked by its `scp` claim, in either form. An empty list requires nothing.",
       "items": {
         "type": "string"
       },

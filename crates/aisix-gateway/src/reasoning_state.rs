@@ -144,6 +144,13 @@ impl ReasoningItem {
             if crate::gemini::response::answer_signature(block).is_some())
     }
 
+    /// The `phase` of a Responses message, carried beside the turn's
+    /// reasoning state.
+    pub fn is_message_phase(&self) -> bool {
+        matches!(&self.block, ReasoningBlock::Raw { wire: RawWire::Responses, block }
+            if block["type"] == "message")
+    }
+
     /// A `thinking` with a non-empty signature or a `redacted_thinking` with
     /// data, whoever produced it. Unsigned thinking is readable text, not
     /// state: it travels as the turn's reasoning text instead.

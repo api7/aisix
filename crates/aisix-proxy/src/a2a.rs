@@ -217,7 +217,7 @@ pub async fn a2a_endpoint(
     State(state): State<ProxyState>,
     request: Request,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = request
         .extensions()
         .get::<crate::request_id::RequestId>()
@@ -694,9 +694,7 @@ struct StreamUsageOnDrop {
     /// the request's terminal emission, so it carries the terminal spans.
     trace: Option<std::sync::Arc<aisix_obs::RequestTraceBundle>>,
     _concurrency: aisix_ratelimit::StreamConcurrencyGuard,
-    /// The words counted ahead, keyed by the request length and response
-    /// revision they were counted at.
-    counted: crate::token_estimate::CountedAhead<(usize, u32), A2aCounted>,
+    counted: crate::token_estimate::CountedAhead<WordsKey, A2aCounted>,
     /// Set once the call's usage is emitted, by the stream's normal end or
     /// by Drop.
     emitted: bool,
@@ -711,9 +709,11 @@ impl StreamUsageOnDrop {
     /// with every update to it.
     async fn count_ahead(&mut self) {
         let text = &self.call.text;
+        let withheld = self.arrived.as_ref().filter(|_| self.refusal.is_some());
+        let said = withheld.unwrap_or(&text.response);
         self.counted
-            .count(words_key(text), || {
-                count_a2a_text(text.request.clone(), text.response.joined())
+            .count(words_key(text, withheld), || {
+                count_a2a_text(text.request.clone(), said.joined())
             })
             .await;
     }
@@ -733,17 +733,21 @@ impl StreamUsageOnDrop {
         } else {
             crate::CLIENT_CLOSED_REQUEST
         };
+        // What a refusal or a caller that hung up kept from going out, the
+        // agent still said.
         let text = &self.call.text;
-        let counted = match &self.arrived {
-            // What a caller that hung up never got, the agent still said. It
-            // is counted, and not captured: no guardrail has passed it.
-            Some(arrived) if !self.call.stream.reached_end => A2aCounted {
-                response_text: text.response.joined(),
-                ..count_a2a_words(&text.request, arrived.joined())
-            },
-            _ => self.counted.take_or(&words_key(text), || {
-                count_a2a_words(&text.request, text.response.joined())
-            }),
+        let withheld = self
+            .arrived
+            .as_ref()
+            .filter(|_| self.refusal.is_some() || !self.call.stream.reached_end);
+        let said = withheld.unwrap_or(&text.response);
+        let counted = self.counted.take_or(&words_key(text, withheld), || {
+            count_a2a_words(&text.request, said.joined())
+        });
+        // It is counted, and not captured: no guardrail has passed it.
+        let counted = A2aCounted {
+            response_text: text.response.joined(),
+            ..counted
         };
         // A stream can outlive several config generations, so the
         // end-of-stream emit reads a FRESH snapshot rather than the one the
@@ -766,9 +770,16 @@ impl StreamUsageOnDrop {
     }
 }
 
-/// What identifies the words a count was taken from.
-fn words_key(text: &A2aCallText) -> (usize, u32) {
-    (text.request.len(), text.response.revision())
+/// What identifies the words a count was taken from: the request's length,
+/// the response's revision, and whether that is the answer as it arrived.
+type WordsKey = (usize, u32, bool);
+
+fn words_key(text: &A2aCallText, withheld: Option<&ResultText>) -> WordsKey {
+    (
+        text.request.len(),
+        withheld.unwrap_or(&text.response).revision(),
+        withheld.is_some(),
+    )
 }
 
 impl Drop for StreamUsageOnDrop {
@@ -961,19 +972,17 @@ async fn dispatch_stream(
                 );
             }
             let mut last = broken;
-            let mut withheld = Vec::new();
             if let Some(refused) = step.refusal.take() {
                 // The status line is out, so the event stands in for the
                 // unary 422.
-                withheld = refused.withheld;
-                let envelope = a2a_error_envelope(rpc_id.clone(), &refused.error.to_string());
+                let envelope = a2a_error_envelope(rpc_id.clone(), &refused.to_string());
                 crate::usage_attr::note_client_error_body(
                     &guard.state.snapshot.load(),
                     || envelope.to_string(),
                 );
                 guard.status = StatusCode::UNPROCESSABLE_ENTITY.as_u16();
                 guard.failure = None;
-                guard.refusal = Some(refused.error);
+                guard.refusal = Some(refused);
                 last = Some(envelope);
             }
             let refused = guard.refusal.is_some();
@@ -1007,10 +1016,6 @@ async fn dispatch_stream(
                 let event = axum::response::sse::Event::default().data(value.to_string());
                 drop(value);
                 yield Ok::<_, std::convert::Infallible>(event);
-            }
-            // The agent said it, so it is counted; the capture reads it masked.
-            for event in &withheld {
-                guard.call.observe_words(event);
             }
             if let Some(envelope) = last {
                 guard.count_ahead().await;
@@ -1053,7 +1058,7 @@ pub async fn a2a_agent_card(
     method: axum::http::Method,
     request_id: Option<axum::Extension<crate::request_id::RequestId>>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let response = agent_card(&auth, &agent, &state, &uri, &headers).await;
     crate::reject::emit_unrouted_access_log(
         method.as_str(),

@@ -639,6 +639,19 @@ describe("mcp openapi e2e: requests follow the document", () => {
         get: get("listNotes", [{ $ref: "#/paths/~1items~1%7Bid%7D/get/parameters/0" }]),
         delete: get("undescribed", [{ $ref: "#/components/parameters/Missing" }]),
       },
+      "/odata/{item-id/x}": {
+        get: get("odata", [
+          { ...id, name: "item-id/x" },
+          query("$filter", { type: "string" }, { description: "Which items" }),
+          query("$top", { type: "integer" }),
+          // Legal already, and what the two replacements above would be.
+          query("_top", { type: "integer" }),
+          query("page[size].max-1", { type: "integer" }, { required: true }),
+          query("n".repeat(70), { type: "string" }),
+          query("n".repeat(71), { type: "string" }),
+          query("odata.count", { type: "string" }),
+        ]),
+      },
       "/shared/{id}": { $ref: "#/components/pathItems/Shared" },
       "/body": {
         post: {
@@ -733,6 +746,30 @@ describe("mcp openapi e2e: requests follow the document", () => {
 
     const { request } = await call("postbody", { query_body: "q", body: { title: "t" } });
     expect(request).toEqual({ url: "/body?body=q", type: "application/json", body: '{"title":"t"}' });
+  });
+
+  test("a parameter name models refuse is listed under a legal one and sent as its own", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const { tools } = await rpc("tools/list", {});
+    const { properties, required } = tools.find((tool: ToolDef) => tool.name === "odata").inputSchema;
+    const long = "n".repeat(64);
+    const suffixed = `${"n".repeat(62)}_2`;
+    expect(Object.keys(properties).sort()).toEqual(
+      ["item-id_x", "_filter", "_top", "_top_2", "page_size_.max-1", long, suffixed, "odata.count"].sort(),
+    );
+    expect(required.sort()).toEqual(["item-id_x", "page_size_.max-1"]);
+    expect(properties._filter.description).toBe("Which items (API parameter `$filter`)");
+    expect(properties._top).toEqual({ type: "integer" });
+
+    const sent = `/odata/7?$filter=a&$top=1&_top=2&page[size].max-1=3&${"n".repeat(70)}=x&${"n".repeat(71)}=y`;
+    const listed = { "item-id_x": "7", _filter: "a", _top_2: 1, _top: 2, "page_size_.max-1": 3, [long]: "x", [suffixed]: "y" };
+    const original = {
+      "item-id/x": "7", $filter: "a", $top: 1, _top: 2, "page[size].max-1": 3,
+      ["n".repeat(70)]: "x", ["n".repeat(71)]: "y",
+    };
+    for (const args of [listed, original]) {
+      expect((await call("odata", args)).request?.url).toBe(sent);
+    }
   });
 
   test("a body goes out as the type the operation declares", async (ctx) => {

@@ -99,7 +99,7 @@ use aisix_provider_azure_openai::AzureOpenAiBridge;
 use aisix_provider_bedrock::BedrockBridge;
 use aisix_provider_openai::OpenAiBridge;
 use aisix_provider_vertex::VertexBridge;
-use aisix_proxy::background::run_background_model_check_once;
+use aisix_proxy::background::run_background_model_checks;
 use aisix_proxy::{CacheBackends, ProxyState};
 use aisix_ratelimit::{Limiter, RedisStore};
 use clap::Parser;
@@ -632,9 +632,9 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     // Operator-supplied extra trust root, threaded into every
     // outbound mTLS client (etcd, heartbeat, telemetry).
-    // Needed for e2e / on-prem deployments where the
-    // CP serves a cert distinct from the cert-manager-issued client-
-    // cert CA. Production with public-CA certs leaves this `None`.
+    // Needed wherever the CP serves a cert another CA than the
+    // client-cert one signed, a public CA included: the etcd dial does not
+    // read the system trust store.
     let extra_ca_pem =
         managed_bundle::read_optional_ca_pem(cfg.managed.cp_ca_cert_file.as_deref())?;
 
@@ -1475,31 +1475,14 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
 
     let background_check_task = tokio::spawn(async move {
         let mut cancel = background_cancel_rx;
-        loop {
-            if *cancel.borrow() {
-                break;
-            }
-            let snapshot = background_snapshot.load();
-            let round = run_background_model_check_once(
-                snapshot.clone(),
-                background_hub.clone(),
-                background_runtime_status_tracker.clone(),
-                "background-model-check",
-            );
-            // Shutdown does not wait for an upstream that is not answering.
-            tokio::select! {
-                () = round => {}
-                _ = cancel.wait_for(|cancelled| *cancelled) => break,
-            }
-            let sleep_for = background_check_interval(snapshot.as_ref());
-            tokio::select! {
-                changed = cancel.changed() => {
-                    if changed.is_err() || *cancel.borrow() {
-                        break;
-                    }
-                }
-                _ = tokio::time::sleep(sleep_for) => {}
-            }
+        // Shutdown does not wait for an upstream that is not answering.
+        tokio::select! {
+            () = run_background_model_checks(
+                background_snapshot,
+                background_hub,
+                background_runtime_status_tracker,
+            ) => {}
+            _ = cancel.wait_for(|cancelled| *cancelled) => {}
         }
     });
 
@@ -1919,6 +1902,8 @@ impl EtcdTlsPem {
 ///   every dial: a certificate manager renews them in place, and etcd
 ///   refuses a reconnect that presents the expired one. A read that fails
 ///   after boot leaves that dial on the last files read.
+/// - The only trust roots are `tls.ca_cert_file` and `extra_ca_pem`, not the
+///   system trust store, so a public CA has to be named there too.
 /// - Without `domain_name`, each endpoint's certificate is verified
 ///   against that endpoint's own host name.
 fn etcd_dial_options(
@@ -2452,19 +2437,6 @@ fn build_hub() -> Hub {
     hub.register_specialized("anthropic", Arc::new(AnthropicBridge::new()));
 
     hub
-}
-
-fn background_check_interval(snapshot: &aisix_core::AisixSnapshot) -> std::time::Duration {
-    let min_interval = snapshot
-        .models
-        .entries()
-        .into_iter()
-        .filter_map(|entry| entry.value.background_model_check.clone())
-        .filter(|cfg| cfg.enabled)
-        .map(|cfg| cfg.interval_seconds)
-        .min()
-        .unwrap_or(1);
-    std::time::Duration::from_secs(min_interval.max(1))
 }
 
 /// The two moments a listener has to tell apart during a shutdown.
