@@ -56,6 +56,14 @@ const LINES_WRITES = [
   `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"notify","args":{\n`
     + `data: "to":"${EMAIL}"}}}]},"finishReason":"STOP","index":0}],"modelVersion":"gemini-x"}\n\n`,
 ];
+// Search grounding quotes the answer, usually on the last frame.
+const SOURCE = '{"retrievedContext":{"text":"a source"}}';
+const grounding = (quote: string) =>
+  `,"groundingMetadata":{"groundingChunks":[${SOURCE}],"groundingSupports":[{"segment":{"startIndex":1,"endIndex":9${quote}},"groundingChunkIndices":[0]}]}`;
+const groundedFrame = (quote: string) =>
+  `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Done."}]},"finishReason":"STOP","index":0${grounding(quote)}}],"modelVersion":"gemini-x"}\n\n`;
+const QUOTE = `,"text":"Contact ${EMAIL} for access."`;
+const GROUNDED_WRITES = [...SPLIT, ...CLEAN, groundedFrame(QUOTE)];
 const GOOGLE_503 = { error: { code: 503, status: "UNAVAILABLE", message: "Overloaded.", details: [] } };
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -140,11 +148,22 @@ describe("native Gemini responses are relayed byte for byte", () => {
     upstreams.piiunary = await startOpenAiUpstream({
       rawBody: UNARY.replace('"Hi"', JSON.stringify(`Write to ${EMAIL}.`)), rawContentType: "application/json",
     });
+    upstreams.grounded = await startOpenAiUpstream({ rawStreamFrames: GROUNDED_WRITES });
+    upstreams.groundedfull = await startOpenAiUpstream({ rawStreamFrames: GROUNDED_WRITES });
+    upstreams.groundedclean = await startOpenAiUpstream({ rawStreamFrames: [...CLEAN, groundedFrame(',"text":"The quarterly report"')] });
+    upstreams.groundedunary = await startOpenAiUpstream({
+      rawBody: UNARY.replace('"Hi"', JSON.stringify(`Write to ${EMAIL}.`)).replace(', "avgLogprobs": -1.0e-1', grounding(QUOTE)),
+      rawContentType: "application/json",
+    });
     upstreams.down = await startOpenAiUpstream({ status: 503, errorBody: GOOGLE_503 });
     upstreams.inband = await startOpenAiUpstream({ rawStreamFrames: [`data: ${JSON.stringify(GOOGLE_503)}\n\n`] });
     upstreams.backup = await startOpenAiUpstream({ rawStreamFrames: STREAM_FRAMES });
     const masker = await seed.createGuardrail(
       { name: "gbr-mask", kind: "pii", enabled: true, hook_point: "output", detectors: [{ type: "email", action: "mask" }] },
+      { attach: false },
+    );
+    const fullMasker = await seed.createGuardrail(
+      { name: "gbr-mask-full", kind: "pii", enabled: true, hook_point: "output", detectors: [{ type: "email", action: "mask" }], stream_processing_mode: "buffer_full" },
       { attach: false },
     );
     const blocker = await seed.createGuardrail(
@@ -163,7 +182,8 @@ describe("native Gemini responses are relayed byte for byte", () => {
       const model = await seed.createModel({
         display_name: alias, provider: "openai", provider_key_id: pk.id, model_name: "gemini-upstream",
       });
-      if (["pii", "thought", "piiunary", "lines"].includes(alias)) await seed.attachGuardrailToModel(masker.id, model.id);
+      if (alias === "groundedfull") await seed.attachGuardrailToModel(fullMasker.id, model.id);
+      if (["pii", "thought", "piiunary", "lines", "grounded", "groundedclean", "groundedunary"].includes(alias)) await seed.attachGuardrailToModel(masker.id, model.id);
       if (alias === "block") await seed.attachGuardrailToModel(blocker.id, model.id);
       if (alias === "monitor") await seed.attachGuardrailToModel(monitor.id, model.id);
     }
@@ -275,6 +295,23 @@ describe("native Gemini responses are relayed byte for byte", () => {
     const captured = await capture("capture-pii-prompt", from);
     expect(captured).toContain(JSON.stringify(answerText(out.join(""))).slice(1, -1));
     expect(captured).not.toContain(EMAIL);
+  });
+
+  test("a masked answer is not repeated by its grounding, whose sources and offsets stay", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const alias of ["grounded", "groundedfull"]) {
+      const out = frames(await (await stream(alias)).text());
+      expect(answerText(out.join("")), alias).toContain("[EMAIL_REDACTED]");
+      expect(out.join(""), alias).not.toContain("jane.doe");
+      expect(out.at(-1), alias).toBe(groundedFrame(""));
+    }
+    const body = await (await call("groundedunary", "generateContent")).text();
+    expect(body).toContain("[EMAIL_REDACTED]");
+    expect(body).not.toContain("jane.doe");
+    expect(body).toContain(grounding(""));
+    // Nothing masked: the quote stays.
+    const clean = await (await stream("groundedclean")).text();
+    expect(clean).toBe([...CLEAN, groundedFrame(',"text":"The quarterly report"')].join(""));
   });
 
   test("a mask over payloads spread across data lines leaves nothing of the value behind", async (ctx) => {

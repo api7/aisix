@@ -154,7 +154,7 @@
       "type": "array"
     },
     "timeout_ms": {
-      "description": "Per-call upstream deadline applied to each panel member and the judge. Set `0` or omit it to disable the ensemble-level deadline.",
+      "description": "Per-call upstream deadline applied to each panel member and the judge. When the judge's answer is streamed, it bounds connecting and the wait for each chunk instead of the whole answer. Set `0` or omit it to disable the ensemble-level deadline.",
       "format": "uint64",
       "minimum": 0.0,
       "type": [

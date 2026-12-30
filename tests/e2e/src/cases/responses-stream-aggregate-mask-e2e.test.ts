@@ -19,7 +19,8 @@ import {
 // `response.completed`) carry text the deltas did not: an upstream that
 // streams no deltas at all, and one whose aggregates add to what the deltas
 // said. That text is scanned as its own before it goes out: masked in every
-// aggregate and counted once, or refused by a blocking row.
+// aggregate and counted once, or refused by a blocking row. The same holds
+// for a tool call whose arguments no delta streamed.
 
 const KEY = "sk-responses-aggregate-mask-e2e";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -82,17 +83,61 @@ const responseFrames = (deltas: string[], full: string, toolArgs?: string): stri
   ];
 };
 
+/** A call the upstream streams no argument deltas for, in the events that
+ * carry it whole. */
+const wholeCallFrames = (item: Record<string, unknown>, doneEvent?: Record<string, unknown>): string[] => {
+  const ev = (type: string, body: Record<string, unknown>) =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const call = { id: "call_item", call_id: "call_1", status: "completed", ...item };
+  const response = { id: "resp_call", object: "response", created_at: 1, model: "gpt-4o-mini" };
+  return [
+    ev("response.created", { response: { ...response, status: "in_progress", output: [] } }),
+    ...(doneEvent ? [ev(doneEvent.type as string, { item_id: "call_item", output_index: 0, ...doneEvent })] : []),
+    ev("response.output_item.done", { output_index: 0, item: call }),
+    ev("response.completed", {
+      response: { ...response, status: "completed", output: [call], usage: { input_tokens: 5, output_tokens: 20, total_tokens: 25 } },
+    }),
+  ];
+};
+const MAIL_ARGS = JSON.stringify({ to: EMAIL });
+const WHOLE_CALLS: Record<string, string[]> = {
+  function_call: wholeCallFrames(
+    { type: "function_call", name: "send_mail", arguments: MAIL_ARGS },
+    { type: "response.function_call_arguments.done", arguments: MAIL_ARGS },
+  ),
+  "function_call-item-only": wholeCallFrames({ type: "function_call", name: "send_mail", arguments: MAIL_ARGS }),
+  custom_tool_call: wholeCallFrames(
+    { type: "custom_tool_call", name: "mail", input: `to ${EMAIL}` },
+    { type: "response.custom_tool_call_input.done", input: `to ${EMAIL}` },
+  ),
+  mcp_call: wholeCallFrames(
+    { type: "mcp_call", server_label: "mail", name: "send_mail", arguments: MAIL_ARGS },
+    { type: "response.mcp_call_arguments.done", arguments: MAIL_ARGS },
+  ),
+  "mcp_call-item-only": wholeCallFrames({ type: "mcp_call", server_label: "mail", name: "send_mail", arguments: MAIL_ARGS }),
+  mcp_approval_request: wholeCallFrames({ type: "mcp_approval_request", server_label: "mail", name: "send_mail", arguments: MAIL_ARGS }),
+  tool_search_call: wholeCallFrames({ type: "tool_search_call", execution: "client", arguments: { query: EMAIL } }),
+};
+
 const STREAMS: Record<string, string[]> = {
+  ...WHOLE_CALLS,
   "aggregates-only": responseFrames([], `Contact ${EMAIL} for access.`),
   "aggregates-differ": responseFrames([FILL, FILL], `${FILL}${FILL}Contact ${EMAIL} for access.`),
   "aggregates-with-tool": responseFrames([], `Contact ${EMAIL} for access.`, JSON.stringify({ to: EMAIL })),
 };
 
-const MODELS: Record<string, [string, "mask" | "block"]> = {
+const MODELS: Record<string, [string, "mask" | "block" | "held"]> = {
   "resp-agg-only-mask": ["aggregates-only", "mask"],
   "resp-agg-differ-mask": ["aggregates-differ", "mask"],
   "resp-agg-only-block": ["aggregates-only", "block"],
   "resp-agg-tool-mask": ["aggregates-with-tool", "mask"],
+  ...Object.fromEntries(
+    Object.keys(WHOLE_CALLS).flatMap((call) => [
+      [`resp-${call}-mask`, [call, "mask"]],
+      [`resp-${call}-block`, [call, "block"]],
+      [`resp-${call}-held`, [call, "held"]],
+    ]),
+  ),
 };
 
 type Ev = Record<string, unknown>;
@@ -163,20 +208,23 @@ describe("aggregate events of a windowed /v1/responses stream", () => {
       api_base: `http://127.0.0.1:${port}/v1`,
     });
     const guards: Record<string, string> = {};
-    for (const action of ["mask", "block"] as const) {
+    for (const [guardName, action, mode] of [
+      ["mask", "mask", { window_size: 24, window_overlap_size: 4 }],
+      ["block", "block", { window_size: 24, window_overlap_size: 4 }],
+      ["held", "mask", { stream_processing_mode: "buffer_full" }],
+    ] as const) {
       const guard = await seed.createGuardrail(
         {
-          name: `responses-aggregate-pii-${action}`,
+          name: `responses-aggregate-pii-${guardName}`,
           enabled: true,
           hook_point: "output",
           kind: "pii",
           detectors: [{ type: "email", action }],
-          window_size: 24,
-          window_overlap_size: 4,
+          ...mode,
         },
         { attach: false },
       );
-      guards[action] = guard.id;
+      guards[guardName] = guard.id;
     }
     for (const [name, [upstreamModel, action]] of Object.entries(MODELS)) {
       const model = await seed.createModel({
@@ -243,6 +291,20 @@ describe("aggregate events of a windowed /v1/responses stream", () => {
       | undefined;
     expect(completed?.output[0]?.content?.[0]?.text).toBe(`Contact ${MASKED} for access.`);
     expect(completed?.output[1]?.arguments).toContain(MASKED);
+  });
+
+  test.for(Object.keys(WHOLE_CALLS))("%s: arguments no delta streamed are checked", async (call, ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+
+    for (const mode of ["mask", "held"]) {
+      const masked = await (await respond(`resp-${call}-${mode}`)).text();
+      expect(masked, mode).not.toContain(EMAIL);
+      expect(masked, mode).toContain(MASKED);
+      expect(events(masked).at(-1)?.type, mode).toBe("response.completed");
+    }
+    const refused = await (await respond(`resp-${call}-block`)).text();
+    expect(refused).not.toContain(EMAIL);
+    expect(events(refused).some((e) => e.type === "error" && e.code === "content_filter")).toBe(true);
   });
 
   test("an aggregate's own text is refused by a blocking row", async (ctx) => {

@@ -134,10 +134,12 @@ pub(crate) async fn read_body_capped(
 /// Scans every text surface the provider bridges can forward upstream, so
 /// a caller can't hide a payload in one field while a benign value sits in
 /// another:
-///   * the message text, a string `content` or the `text`-type entries of an
-///     array one (#465), joined as `ChatMessage::content_str` joins them; a
-///     `content` that says something else than the blocks beside it is read
-///     as well as each block, so neither hides the other;
+///   * the message text, a string `content` or the entries of an array one
+///     that hold a `text`, whatever their type
+///     (`aisix_gateway::chat::text_part_slot`; #465), joined as
+///     `ChatMessage::content_str` joins them; a `content` that says something
+///     else than the blocks beside it is read as well as each block, so
+///     neither hides the other;
 ///   * `extra["tool_calls"]` — history-replay tool calls travel upstream
 ///     verbatim through `extra` (the OpenAI bridge flattens them, the
 ///     Anthropic bridge translates them into `tool_use` blocks). The whole
@@ -183,8 +185,7 @@ fn scan_text(m: &ChatMessage, each_block: bool) -> String {
         .content_blocks
         .iter()
         .flatten()
-        .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
-        .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+        .filter_map(aisix_gateway::chat::text_part_slot)
         .filter(|text| !text.is_empty())
         .collect();
     let mut joined = String::new();

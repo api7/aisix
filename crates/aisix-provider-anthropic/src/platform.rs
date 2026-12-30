@@ -255,7 +255,7 @@ pub fn header_betas(headers: Option<&http::HeaderMap>) -> Vec<String> {
 /// Take the betas a body carries in `anthropic_beta`: a list, or one string
 /// of comma-separated values.
 pub fn take_body_betas(body: &mut Map<String, Value>) -> Vec<String> {
-    let written = match body.remove("anthropic_beta") {
+    let written = match body.shift_remove("anthropic_beta") {
         Some(Value::String(betas)) => vec![betas],
         Some(Value::Array(betas)) => betas
             .into_iter()
@@ -302,15 +302,15 @@ pub fn shape_request(
     let Some(obj) = body.as_object_mut() else {
         return Vec::new();
     };
-    obj.remove("model");
+    obj.shift_remove("model");
     if platform == Platform::Bedrock {
-        obj.remove("stream");
+        obj.shift_remove("stream");
     }
     obj.insert(
         "anthropic_version".to_string(),
         Value::String(platform.anthropic_version().to_string()),
     );
-    if let Some(metadata) = obj.remove("metadata") {
+    if let Some(metadata) = obj.shift_remove("metadata") {
         let mut kept = Map::new();
         if let Some(user_id) = metadata.get("user_id").filter(|v| v.is_string()) {
             kept.insert("user_id".to_string(), user_id.clone());
@@ -494,8 +494,8 @@ pub fn vertex_count_tokens_body(
     let mut out = body.clone();
     shape_request(&mut out, Platform::Vertex, Vec::new(), overrides);
     if let Some(obj) = out.as_object_mut() {
-        obj.remove("anthropic_version");
-        obj.remove("stream");
+        obj.shift_remove("anthropic_version");
+        obj.shift_remove("stream");
         obj.insert("model".to_string(), Value::String(model.to_string()));
     }
     out
@@ -665,7 +665,7 @@ fn uses_tool_search(obj: &Map<String, Value>) -> bool {
 /// The legacy top-level `output_format` moves into `output_config.format`,
 /// winning over one already there.
 pub fn fold_output_format(obj: &mut Map<String, Value>) {
-    let Some(format) = obj.remove("output_format") else {
+    let Some(format) = obj.shift_remove("output_format") else {
         return;
     };
     if !format.is_object() {
@@ -703,7 +703,7 @@ pub fn retain_bedrock_betas(obj: &mut Map<String, Value>) {
         );
     }
     if kept.is_empty() {
-        obj.remove("anthropic_beta");
+        obj.shift_remove("anthropic_beta");
     } else {
         let kept = kept
             .into_iter()
@@ -725,7 +725,7 @@ pub fn retain_bedrock_thinking_display(obj: &mut Map<String, Value>) {
     };
     if !matches!(value.as_str(), Some("summarized" | "omitted")) {
         tracing::debug!(display = %value, "thinking.display Bedrock refuses was not sent");
-        thinking.remove("display");
+        thinking.shift_remove("display");
     }
 }
 
@@ -736,7 +736,7 @@ fn filter_bedrock_context_management(obj: &mut Map<String, Value>, betas: &mut B
         return;
     };
     let Some(edits) = cm.get_mut("edits").and_then(Value::as_array_mut) else {
-        obj.remove("context_management");
+        obj.shift_remove("context_management");
         return;
     };
     edits.retain(|e| {
@@ -752,7 +752,7 @@ fn filter_bedrock_context_management(obj: &mut Map<String, Value>, betas: &mut B
         beta.is_some()
     });
     if edits.is_empty() {
-        obj.remove("context_management");
+        obj.shift_remove("context_management");
     }
 }
 

@@ -162,6 +162,28 @@ export interface ReceivedRequest {
  * canned response, so a single mock can serve any endpoint the test cares
  * about.
  */
+/** What a mock given no answer of its own streams: the default JSON answer. */
+const DEFAULT_STREAM = [
+  JSON.stringify({
+    id: "mock-1",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "mock-model",
+    choices: [{ index: 0, delta: { role: "assistant", content: "mock reply" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+  }),
+  "[DONE]",
+];
+
+function asksForChatStream(url: string | undefined, body: string): boolean {
+  if (!url?.split("?")[0]?.endsWith("/chat/completions")) return false;
+  try {
+    return (JSON.parse(body) as { stream?: unknown }).stream === true;
+  } catch {
+    return false;
+  }
+}
+
 export async function startOpenAiUpstream(
   opts: OpenAiUpstreamOptions = {},
 ): Promise<OpenAiUpstream> {
@@ -191,7 +213,7 @@ export async function startOpenAiUpstream(
     let raw = "";
     req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
     req.on("end", async () => {
-      const step = opts.scriptedResponses?.[requestIndex++] ?? opts;
+      let step: OpenAiUpstreamStep = opts.scriptedResponses?.[requestIndex++] ?? opts;
       received.push({
         method: req.method ?? "GET",
         path: req.url ?? "/",
@@ -284,6 +306,9 @@ export async function startOpenAiUpstream(
         return;
       }
 
+      if (!step.streamEvents && !step.rawStreamFrames && step.nonStreamBody === undefined && asksForChatStream(req.url, raw)) {
+        step = { ...step, streamEvents: DEFAULT_STREAM };
+      }
       const isStream = !!step.streamEvents || !!step.rawStreamFrames;
       if (isStream) {
         res.statusCode = 200;

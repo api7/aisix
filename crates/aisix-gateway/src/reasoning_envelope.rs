@@ -124,14 +124,14 @@ const MODELLED_FIELDS: &[&str] = &[
 
 /// `null` or an empty string, array or object: what an upstream writes on
 /// every message (`refusal: null`, `annotations: []`) whatever it returned,
-/// so it is not state.
+/// so it is not state. Nor is a flag or a number (`prefix: false`): reasoning
+/// state is text or structure.
 pub fn holds_nothing(value: &Value) -> bool {
     match value {
-        Value::Null => true,
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
-        _ => false,
     }
 }
 

@@ -696,8 +696,9 @@ downstream:
   # connection whose client stops answering PINGs.
   idle_timeout_secs: 0
 
-  # Interval between SSE heartbeat comments (":\n\n") sent while a
-  # streaming response has produced nothing. Keeps a proxy in front from
+  # Interval between SSE heartbeats sent while a streaming response has
+  # produced nothing: a comment (":\n\n"), or on a Gemini
+  # streamGenerateContent response `data: {"candidates":[]}`. Keeps a proxy in front from
   # treating a model that is slow to its first token as an abandoned
   # connection. 0 disables the heartbeat.
   # sse_keepalive_interval_secs: 15

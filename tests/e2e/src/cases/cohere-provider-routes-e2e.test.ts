@@ -274,6 +274,23 @@ describe("Cohere retrieval through provider keys", () => {
       provider_key_id: openRouterKey.id,
     });
 
+    const nvidiaEmbed = await startOpenAiUpstream({ nonStreamBody: openAiEmbedResponse });
+    upstreams.set("nvidia-embed", nvidiaEmbed);
+    const nvidiaKey = await seed.createProviderKey({
+      display_name: "nvidia-embed-key",
+      provider: "nvidia",
+      adapter: "openai",
+      api_base: `${nvidiaEmbed.baseUrl}/v1`,
+      api_key: "nvidia-embed-test-key",
+      request: { default_body_fields: { input_type: "passage" } },
+    });
+    await seed.createModel({
+      display_name: "nvidia-embed",
+      provider: "nvidia",
+      model_name: "nvidia/nv-embedqa-e5-v5",
+      provider_key_id: nvidiaKey.id,
+    });
+
     const bedrockEmbeddings = [
       ["bedrock-embed", { embeddings: [VECTOR], response_type: "embeddings_floats" }],
       ["bedrock-embed-int8", { embeddings: { int8: [[7, -3]] }, response_type: "embeddings_by_type" }],
@@ -509,6 +526,15 @@ describe("Cohere retrieval through provider keys", () => {
       input_type: "search_query",
     });
     expect(JSON.parse(text)).toEqual({ ...openAiEmbedResponse, model: "openrouter-embed" });
+  });
+
+  test("any other OpenAI-compatible upstream takes input_type and embedding_types from the caller, then from its key", async (ctx) => {
+    if (!app) return ctx.skip();
+    const own = { input_type: "query", embedding_types: ["float"] };
+    const fromCaller = await send("embeddings", "nvidia-embed", { input: query, ...own });
+    expect(JSON.parse(fromCaller.sent[0].body)).toEqual({ model: "nvidia/nv-embedqa-e5-v5", input: query, ...own });
+    const fromKey = await send("embeddings", "nvidia-embed", { input: query });
+    expect(JSON.parse(fromKey.sent[0].body).input_type).toBe("passage");
   });
 
   test.for(["float", "base64"])("Bedrock Cohere Embed v4 returns %s and forwards text parameters", async (encoding, ctx) => {

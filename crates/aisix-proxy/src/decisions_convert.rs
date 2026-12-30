@@ -40,7 +40,7 @@
 //! and `serde_json::Map` sorts its keys, so the request side reads into
 //! [`Json`], which keeps document order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 
@@ -226,6 +226,20 @@ pub(crate) struct Request {
     videos: Option<Json>,
 }
 
+impl Request {
+    /// The request without its input and media: what reading and writing the
+    /// answers needs.
+    pub(crate) fn questions_only(self) -> Self {
+        Self {
+            input: Input::State(Json::Null),
+            assets: Vec::new(),
+            audio: None,
+            videos: None,
+            ..self
+        }
+    }
+}
+
 enum Input {
     State(Json),
     Messages(Vec<Vec<Part>>),
@@ -352,14 +366,15 @@ pub(crate) fn parse_systemone_request(doc: &Json) -> Result<Request, String> {
     }
     // A repeated name is one question, the last spelling winning, as it is
     // for every other JSON reader of the same body.
-    let entries: Vec<&(String, Json)> = entries
+    let mut names = HashSet::with_capacity(entries.len());
+    let mut last: Vec<&(String, Json)> = entries
         .iter()
-        .enumerate()
-        .filter(|(i, (name, _))| !entries[i + 1..].iter().any(|(k, _)| k == name))
-        .map(|(_, e)| e)
+        .rev()
+        .filter(|(name, _)| names.insert(name.as_str()))
         .collect();
-    let questions = entries
-        .iter()
+    last.reverse();
+    let questions = last
+        .into_iter()
         .map(|(name, q)| systemone_question(name, q))
         .collect::<Result<_, _>>()?;
     Ok(Request {
@@ -773,7 +788,7 @@ fn decisions_question(i: usize, q: &Json) -> Result<Question, String> {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            let mut keys = std::collections::HashSet::new();
+            let mut keys = HashSet::new();
             if !options.iter().all(|o| keys.insert(o.value.key())) {
                 return Err(format!(
                     "`questions[{i}]`: choice values must be unique, and a boolean cannot share \
@@ -827,7 +842,7 @@ fn optional_string(obj: &Json, key: &str, i: usize) -> Result<Option<String>, St
 /// a distinct one, else positions for all of them.
 fn systemone_keys(questions: &[Question]) -> Vec<String> {
     let names: Vec<&str> = questions.iter().filter_map(|q| q.name.as_deref()).collect();
-    let distinct: std::collections::HashSet<&str> = names.iter().copied().collect();
+    let distinct: HashSet<&str> = names.iter().copied().collect();
     if names.len() == questions.len() && distinct.len() == names.len() {
         names.into_iter().map(str::to_owned).collect()
     } else {
@@ -888,7 +903,7 @@ pub(crate) fn to_systemone_request(
                 .into(),
         );
     }
-    let mut assets: Vec<(String, Asset)> = Vec::new();
+    let mut assets: HashMap<Asset, String> = HashMap::new();
     let state = match &req.input {
         Input::State(state) => state.clone(),
         Input::Messages(messages) => {
@@ -905,15 +920,10 @@ pub(crate) fn to_systemone_request(
                         let asset = image_asset(image.as_ref().map_err(Clone::clone)?, images)?;
                         // An image the request repeats is one asset, under
                         // the name of its first position.
-                        let name = match assets.iter().find(|(_, a)| *a == asset) {
-                            Some((name, _)) => name.clone(),
-                            None => {
-                                let name = format!("aisix_image_{position:0width$}");
-                                assets.push((name.clone(), asset));
-                                name
-                            }
-                        };
-                        texts.push(name);
+                        let name = assets
+                            .entry(asset)
+                            .or_insert_with(|| format!("aisix_image_{position:0width$}"));
+                        texts.push(name.clone());
                     }
                 }
             }
@@ -925,12 +935,15 @@ pub(crate) fn to_systemone_request(
         ("state".to_owned(), state),
     ];
     if !assets.is_empty() {
+        let mut assets: Vec<(Asset, String)> = assets.into_iter().collect();
+        // Names are numbered to one width, so this is the request's order.
+        assets.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
         out.push((
             "assets".to_owned(),
             Json::Object(
                 assets
                     .into_iter()
-                    .map(|(name, a)| {
+                    .map(|(a, name)| {
                         (
                             name,
                             Json::Object(vec![
@@ -1349,12 +1362,13 @@ pub(crate) enum Answer {
     Predicate(f64),
     Choice {
         choice: ChoiceValue,
-        confidence: f64,
+        /// `None`, like empty `probabilities`, when the upstream gave none.
+        confidence: Option<f64>,
         probabilities: Vec<(ChoiceValue, f64)>,
     },
     Score {
         score: f64,
-        confidence: f64,
+        confidence: Option<f64>,
         /// `(level index, label, probability)`.
         probabilities: Vec<(i64, Json, f64)>,
     },
@@ -1373,7 +1387,7 @@ pub(crate) enum Answer {
 pub(crate) struct DecisionUsage {
     pub input: u32,
     pub output: u32,
-    /// Prompt-cache hits, a subset of `input` (Decisions format only).
+    /// Prompt-cache hits, a subset of `input`.
     pub cached: u32,
     /// Raw cache-write count, when the upstream reported one.
     pub cache_write: Option<u32>,
@@ -1394,12 +1408,13 @@ fn count(v: &Value, pointer: &str) -> Option<u32> {
 }
 
 /// Usage from a System One response (`usage.input_tokens` /
-/// `usage.output_tokens`; OpenRouter adds a `cost` beside them).
+/// `usage.output_tokens`; OpenRouter adds its cache hits and a `cost`).
 pub(crate) fn systemone_usage(body: &Value) -> Option<DecisionUsage> {
     body.get("usage")?;
     Some(DecisionUsage {
         input: count(body, "/usage/input_tokens").unwrap_or(0),
         output: count(body, "/usage/output_tokens").unwrap_or(0),
+        cached: count(body, "/usage/input_tokens_details/cached_tokens").unwrap_or(0),
         ..Default::default()
     })
 }
@@ -1503,8 +1518,8 @@ fn number_or_null(v: &Value) -> bool {
     v.is_number() || v.is_null()
 }
 
-/// A box answer's `box` is an object of its four edges, or `null`; a box
-/// comes with its `confidence`.
+/// A box answer's `box` is an object of its four edges, or `null`; its
+/// `confidence` may be null or absent beside either.
 fn check_box_answer(a: &Value, path: &str) -> Result<(), String> {
     require(a, path, "box", "an object or null", |v| {
         v.is_null() || v.is_object()
@@ -1519,7 +1534,6 @@ fn check_box_answer(a: &Value, path: &str) -> Result<(), String> {
                 Value::is_number,
             )?;
         }
-        require(a, path, "confidence", "a number", Value::is_number)?;
     }
     for field in ["confidence", "found"] {
         if a.get(field).is_some() {
@@ -1549,23 +1563,34 @@ fn require_list(
         .try_for_each(|(i, p)| item(p, &format!("{path}.{field}[{i}]")))
 }
 
-/// A System One answer holds every field its `type` requires.
-fn check_systemone_answer(a: &Value, path: &str) -> Result<(), String> {
+/// A System One answer holds every field its `type` requires. OpenRouter
+/// requires only the verdict (`verdict_only`), sending the rest when the
+/// provider behind it does, and may refuse a single question.
+/// <https://openrouter.ai/docs/guides/features/decisions-schema>
+fn check_systemone_answer(a: &Value, path: &str, verdict_only: bool) -> Result<(), String> {
     let need = |field, want, ok| require(a, path, field, want, ok);
+    let detail = |field, want, ok| {
+        if verdict_only && a.get(field).is_none_or(Value::is_null) {
+            Ok(())
+        } else {
+            need(field, want, ok)
+        }
+    };
     match a.get("type").and_then(Value::as_str) {
         Some("noul") => need("noul", "a number", Value::is_number),
         Some("choice") => {
             need("choice", "a string", Value::is_string)?;
-            need("confidence", "a number", Value::is_number)?;
-            need("probabilities", "an object of numbers", number_map)
+            detail("confidence", "a number", Value::is_number)?;
+            detail("probabilities", "an object of numbers", number_map)
         }
         Some("score") => {
             need("score", "a number", Value::is_number)?;
-            need("confidence", "a number", Value::is_number)?;
-            need("legend", "an object", Value::is_object)?;
-            need("probabilities", "an object of numbers", number_map)
+            detail("confidence", "a number", Value::is_number)?;
+            detail("legend", "an object", Value::is_object)?;
+            detail("probabilities", "an object of numbers", number_map)
         }
         Some("box") => check_box_answer(a, path),
+        Some("refusal") if verdict_only => Ok(()),
         _ => Err(format!(
             "{UNEXPECTED}: `{path}.type` is missing or not one of noul, choice, score, box"
         )),
@@ -1614,21 +1639,25 @@ fn check_decisions_answer(a: &Value, path: &str) -> Result<(), String> {
 ///
 /// Every answer the upstream returned must hold the fields its own type
 /// requires, or the whole response is an `Err` naming the first one that
-/// does not.
-pub(crate) fn answers_from_systemone(body: &Value, req: &Request) -> Result<Vec<Answer>, String> {
+/// does not. `verdict_only` is [`check_systemone_answer`]'s.
+pub(crate) fn answers_from_systemone(
+    body: &Value,
+    req: &Request,
+    verdict_only: bool,
+) -> Result<Vec<Answer>, String> {
     let answers = body
         .get("answers")
         .and_then(Value::as_object)
         .ok_or_else(|| format!("{UNEXPECTED}: `answers` is missing or not an object"))?;
     let keys = systemone_keys(&req.questions);
-    let expected_keys: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+    let expected_keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
     for (index, (key, answer)) in answers.iter().enumerate() {
         let path = if expected_keys.contains(key.as_str()) {
             format!("answers.{key}")
         } else {
             format!("answers[{index}]")
         };
-        check_systemone_answer(answer, &path)?;
+        check_systemone_answer(answer, &path, verdict_only)?;
     }
     Ok(keys
         .iter()
@@ -1659,39 +1688,45 @@ fn systemone_answer(q: &Question, a: &Value) -> Option<Answer> {
             };
             Some(Answer::Choice {
                 choice: restore(a.get("choice")?.as_str()?),
-                confidence: f("confidence")?,
+                confidence: f("confidence"),
                 probabilities: a
-                    .get("probabilities")?
-                    .as_object()?
-                    .iter()
+                    .get("probabilities")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
                     .filter_map(|(k, p)| Some((restore(k), p.as_f64()?)))
                     .collect(),
             })
         }
         (Kind::Score(levels), "score") => {
             let legend = a.get("legend").and_then(Value::as_object);
-            let probabilities = a.get("probabilities").and_then(Value::as_object);
+            let probabilities = a
+                .get("probabilities")
+                .and_then(Value::as_object)
+                .filter(|p| !p.is_empty());
             Some(Answer::Score {
                 score: f("score")?,
-                confidence: f("confidence")?,
-                probabilities: levels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, level)| {
-                        let key = i.to_string();
-                        (
-                            i as i64,
-                            legend
-                                .and_then(|l| l.get(&key))
-                                .map(Json::from)
-                                .unwrap_or_else(|| level.label.clone()),
-                            probabilities
-                                .and_then(|p| p.get(&key))
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0),
-                        )
-                    })
-                    .collect(),
+                confidence: f("confidence"),
+                probabilities: probabilities.map_or_else(Vec::new, |probabilities| {
+                    levels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, level)| {
+                            let key = i.to_string();
+                            (
+                                i as i64,
+                                legend
+                                    .and_then(|l| l.get(&key))
+                                    .map(Json::from)
+                                    .unwrap_or_else(|| level.label.clone()),
+                                probabilities
+                                    .get(&key)
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0),
+                            )
+                        })
+                        .collect()
+                }),
             })
         }
         (Kind::Box, "box") => Some(box_answer(a)),
@@ -1738,7 +1773,7 @@ fn decisions_answer(q: &Question, a: &Value) -> Option<Answer> {
         (Kind::Predicate { .. }, "predicate") => Some(Answer::Predicate(f(a, "probability")?)),
         (Kind::Choice(_), "choice") => Some(Answer::Choice {
             choice: ChoiceValue::from_value(a.get("choice")?)?,
-            confidence: f(a, "confidence")?,
+            confidence: Some(f(a, "confidence")?),
             probabilities: a
                 .get("probabilities")?
                 .as_array()?
@@ -1753,7 +1788,7 @@ fn decisions_answer(q: &Question, a: &Value) -> Option<Answer> {
         }),
         (Kind::Score(levels), "score") => Some(Answer::Score {
             score: f(a, "score")?,
-            confidence: f(a, "confidence")?,
+            confidence: Some(f(a, "confidence")?),
             probabilities: a
                 .get("probabilities")?
                 .as_array()?
@@ -1820,6 +1855,8 @@ pub(crate) fn to_decisions_response(
                                 Json::Array(
                                     options
                                         .iter()
+                                        // Zeros would read as reported.
+                                        .filter(|_| !probabilities.is_empty())
                                         .map(|o| {
                                             Json::Object(vec![
                                                 ("value".to_owned(), o.value.to_json()),
@@ -1837,7 +1874,7 @@ pub(crate) fn to_decisions_response(
                                         .collect(),
                                 ),
                             ),
-                            ("confidence", Json::number(*confidence)),
+                            ("confidence", confidence.map_or(Json::Null, Json::number)),
                         ],
                     )
                 }
@@ -1861,6 +1898,7 @@ pub(crate) fn to_decisions_response(
                                     levels
                                         .iter()
                                         .enumerate()
+                                        .filter(|_| !probabilities.is_empty())
                                         .map(|(i, l)| {
                                             Json::Object(vec![
                                                 (
@@ -1882,7 +1920,7 @@ pub(crate) fn to_decisions_response(
                                         .collect(),
                                 ),
                             ),
-                            ("confidence", Json::number(*confidence)),
+                            ("confidence", confidence.map_or(Json::Null, Json::number)),
                         ],
                     )
                 }
@@ -1962,7 +2000,10 @@ pub(crate) fn to_systemone_response(
                 } => vec![
                     ("type".to_owned(), Json::str("choice")),
                     ("choice".to_owned(), Json::str(choice.key())),
-                    ("confidence".to_owned(), Json::number(*confidence)),
+                    (
+                        "confidence".to_owned(),
+                        confidence.map_or(Json::Null, Json::number),
+                    ),
                     (
                         "probabilities".to_owned(),
                         Json::Object(
@@ -1980,7 +2021,10 @@ pub(crate) fn to_systemone_response(
                 } => vec![
                     ("type".to_owned(), Json::str("score")),
                     ("score".to_owned(), Json::number(*score)),
-                    ("confidence".to_owned(), Json::number(*confidence)),
+                    (
+                        "confidence".to_owned(),
+                        confidence.map_or(Json::Null, Json::number),
+                    ),
                     (
                         "legend".to_owned(),
                         Json::Object(
@@ -2110,9 +2154,12 @@ mod tests {
             out["questions"],
             json!({"0":{"type":"noul","instructions":"P?"},"1":{"type":"noul","instructions":"Q?"}})
         );
-        let answers =
-            answers_from_systemone(&json!({"answers":{"1":{"type":"noul","noul":0.25}}}), &req)
-                .unwrap();
+        let answers = answers_from_systemone(
+            &json!({"answers":{"1":{"type":"noul","noul":0.25}}}),
+            &req,
+            false,
+        )
+        .unwrap();
         let resp = to_value(&to_decisions_response(
             "alias",
             &req,
@@ -2142,6 +2189,7 @@ mod tests {
             &json!({"answers":{"ok":{"type":"choice","choice":"false","confidence":0.9,
                     "probabilities":{"true":0.1,"false":0.9}}}}),
             &req,
+            false,
         )
         .unwrap();
         let resp = to_value(&to_decisions_response(
@@ -2185,6 +2233,7 @@ mod tests {
                     "legend":{"0":"low: cosmetic","1":"mid","2":"high"},
                     "probabilities":{"1":0.1,"2":0.9}}}}),
             &req,
+            false,
         )
         .unwrap();
         let resp = to_value(&to_decisions_response(
@@ -2198,6 +2247,11 @@ mod tests {
             json!([{"value":0,"label":"low","probability":0.0},
                    {"value":1,"label":"mid","probability":0.1},
                    {"value":2,"label":"high","probability":0.9}])
+        );
+        let sparse = json!({"answers":{"sev":{"type":"score","score":1,"probabilities":{}}}});
+        let answers = answers_from_systemone(&sparse, &req, true).unwrap();
+        assert!(
+            matches!(&answers[0], Answer::Score { probabilities, .. } if probabilities.is_empty())
         );
     }
 
@@ -2254,6 +2308,7 @@ mod tests {
             answers_from_systemone(
                 &json!({"answers":{"bug":{"type":"noul","noul":0.5},"team":team,"sev":sev}}),
                 &req,
+                false,
             )
         };
         assert!(with(&choice, &score).is_ok());
@@ -2266,8 +2321,8 @@ mod tests {
             ("answers.sev.score", "", "score"),
         ] {
             let (mut c, mut sc) = (choice.clone(), score.clone());
-            c.as_object_mut().unwrap().remove(team);
-            sc.as_object_mut().unwrap().remove(sev);
+            c.as_object_mut().unwrap().shift_remove(team);
+            sc.as_object_mut().unwrap().shift_remove(sev);
             let err = with(&c, &sc)
                 .err()
                 .unwrap_or_else(|| panic!("{field} accepted"));
@@ -2278,6 +2333,7 @@ mod tests {
         let unknown_key = answers_from_systemone(
             &json!({"answers": {"diagnostic marker": {"type":"choice"}}}),
             &req,
+            false,
         )
         .err()
         .unwrap();
@@ -2288,6 +2344,7 @@ mod tests {
         let answers = answers_from_systemone(
             &json!({"answers":{"team":{"type":"noul","noul":0.5},"sev":score}}),
             &req,
+            false,
         )
         .unwrap();
         assert!(matches!(answers[0], Answer::Refusal));
@@ -2324,8 +2381,8 @@ mod tests {
             ("answers[2].score", "", "score"),
         ] {
             let (mut c, mut sc) = (dchoice.clone(), dscore.clone());
-            c.as_object_mut().unwrap().remove(team);
-            sc.as_object_mut().unwrap().remove(sev);
+            c.as_object_mut().unwrap().shift_remove(team);
+            sc.as_object_mut().unwrap().shift_remove(sev);
             let err = dwith(&c, &sc)
                 .err()
                 .unwrap_or_else(|| panic!("{field} accepted"));
@@ -2335,7 +2392,7 @@ mod tests {
         no_label["probabilities"][1]
             .as_object_mut()
             .unwrap()
-            .remove("label");
+            .shift_remove("label");
         let err = dwith(&dchoice, &no_label).err().unwrap();
         assert!(err.contains("answers[2].probabilities[1].label"), "{err}");
 
@@ -2357,7 +2414,7 @@ mod tests {
 
         // No answers at all is not N refusals.
         for body in [json!({}), json!({"answers": []})] {
-            let err = answers_from_systemone(&body, &req).err().unwrap();
+            let err = answers_from_systemone(&body, &req, false).err().unwrap();
             assert!(err.contains("`answers`"), "{err}");
         }
         for body in [
@@ -2385,7 +2442,7 @@ mod tests {
             } else {
                 &mut body[path]
             };
-            target.as_object_mut().unwrap().remove(field);
+            target.as_object_mut().unwrap().shift_remove(field);
             let err = answers_from_decisions(&body, &dreq).err().unwrap();
             assert!(
                 err.contains(&format!("`{field}`")) || err.contains(&format!(".{field}`")),
@@ -2460,6 +2517,32 @@ mod tests {
     const PREDICATE: &str = r#"[{"type":"predicate","instructions":"Cat?"}]"#;
 
     #[test]
+    fn a_repeated_question_name_is_one_question_the_last_spelling_winning() {
+        let req = parse_systemone_request(&parse(
+            r#"{"state":"s","questions":{
+                "a":{"type":"noul","instructions":"first"},
+                "b":{"type":"noul","instructions":"b"},
+                "a":{"type":"noul","instructions":"last"},
+                "c":{"type":"noul","instructions":"c"}}}"#,
+        ))
+        .unwrap();
+        let asked: Vec<_> = req
+            .questions
+            .iter()
+            .map(|q| {
+                (
+                    q.name.as_deref().unwrap(),
+                    q.instructions.as_ref().unwrap().text(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            [("b", "b".into()), ("a", "last".into()), ("c", "c".into())]
+        );
+    }
+
+    #[test]
     fn images_become_named_assets_in_their_place() {
         let req = image_request(
             r#"[{"type":"input_text","text":"first"},
@@ -2495,8 +2578,11 @@ mod tests {
         let req = image_request(&format!("[{}]", parts.join(",")), PREDICATE);
         let out = to_value(&to_systemone_request("jev", &req, &OPTED_IN).unwrap());
         let assets = out["assets"].as_object().unwrap();
-        assert_eq!(assets.len(), 10);
-        assert!(assets.contains_key("aisix_image_01") && assets.contains_key("aisix_image_10"));
+        let names: Vec<_> = (1..=10).map(|i| format!("aisix_image_{i:02}")).collect();
+        assert_eq!(
+            assets.keys().collect::<Vec<_>>(),
+            names.iter().collect::<Vec<_>>()
+        );
         // No gateway format check: the upstream decides about a GIF.
         assert_eq!(assets["aisix_image_01"]["format"], "gif");
     }
@@ -2720,6 +2806,7 @@ mod tests {
             &json!({"answers":{"mug":{"type":"box","confidence":0.8,"found":0.9,
                 "box":{"top":0.1,"bottom":0.5,"left":0.2,"right":0.6,"unit":"ratio"}}}}),
             &dreq,
+            false,
         )
         .unwrap();
         let resp = to_value(&to_decisions_response(
@@ -2733,17 +2820,31 @@ mod tests {
             json!({"type":"box","name":"mug","confidence":0.8,"found":0.9,
                    "box":{"top":0.1,"bottom":0.5,"left":0.2,"right":0.6,"unit":"ratio"}})
         );
-        // A box needs its confidence; no box needs none.
-        let err = answers_from_systemone(
-            &json!({"answers":{"mug":{"type":"box","box":{"top":0,"bottom":1,"left":0,"right":1}}}}),
+        // TypeSafe sends `confidence: null` beside a box it found.
+        let unsure = answers_from_systemone(
+            &json!({"answers":{"mug":{"type":"box","confidence":null,
+                "box":{"top":0,"bottom":1,"left":0,"right":1}}}}),
             &dreq,
+            false,
         )
-        .err()
         .unwrap();
-        assert!(err.contains("answers.mug.confidence"), "{err}");
-        let none =
-            answers_from_systemone(&json!({"answers":{"mug":{"type":"box","box":null}}}), &dreq)
-                .unwrap();
+        let resp = to_value(&to_decisions_response(
+            "a",
+            &dreq,
+            &unsure,
+            &DecisionUsage::default(),
+        ));
+        assert_eq!(
+            resp["answers"][0],
+            json!({"type":"box","name":"mug","confidence":null,
+                   "box":{"top":0,"bottom":1,"left":0,"right":1}})
+        );
+        let none = answers_from_systemone(
+            &json!({"answers":{"mug":{"type":"box","box":null}}}),
+            &dreq,
+            false,
+        )
+        .unwrap();
         let resp = to_value(&to_decisions_response(
             "a",
             &dreq,

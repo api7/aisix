@@ -247,7 +247,7 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
     // declared on the limits, so the note reads the same every time.
     let mut notes: Vec<String> = Vec::new();
     for key in limits.noted_constraints {
-        if let Some(value) = obj.remove(*key) {
+        if let Some(value) = obj.shift_remove(*key) {
             notes.push(format!("{key}: {}", render_constraint(&value)));
         }
     }
@@ -257,7 +257,7 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
             .and_then(serde_json::Value::as_u64)
             .is_some_and(|v| !allowed.contains(&v));
         if out_of_range {
-            if let Some(value) = obj.remove("minItems") {
+            if let Some(value) = obj.shift_remove("minItems") {
                 notes.push(format!("minItems: {}", render_constraint(&value)));
             }
         }
@@ -267,10 +267,10 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
     }
 
     for key in limits.dropped_keywords {
-        obj.remove(*key);
+        obj.shift_remove(*key);
     }
     if limits.relax_one_of {
-        if let Some(branches) = obj.remove("oneOf") {
+        if let Some(branches) = obj.shift_remove("oneOf") {
             obj.entry("anyOf").or_insert(branches);
         }
     }
