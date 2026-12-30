@@ -1,7 +1,9 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aisix_core::models::BackgroundModelCheck;
+use aisix_core::snapshot::SnapshotHandle;
 use aisix_core::{AisixSnapshot, Model};
 use aisix_gateway::{BridgeError, ChatFormat, ChatMessage, Hub};
 use tokio::sync::Semaphore;
@@ -9,21 +11,18 @@ use tokio::sync::Semaphore;
 use crate::dispatch;
 use crate::health::ModelRuntimeStatusTracker;
 
-/// Cap on the number of background model checks that may run
-/// concurrently across all configured direct models. Each check
-/// issues a real chat completion against the upstream provider —
-/// burning the operator's quota and dollars — so we serialize them
-/// to keep the cost bounded regardless of how many direct models
-/// the operator has registered.
-///
-/// Rationale: a deployment with 100 direct models all configured
-/// with the same `interval_seconds` would otherwise fan out 100
-/// concurrent requests to upstream providers every interval. The
-/// semaphore turns that into a slow trickle of ≤4 in-flight checks
-/// at any time. The total cost-per-interval is unchanged; the
-/// burstiness (and the chance of self-induced 429 on small
-/// accounts) is dampened.
-const MAX_CONCURRENT_BACKGROUND_CHECKS: usize = 4;
+/// How many background model checks may start at once. A deployment with 100
+/// models would otherwise send 100 requests to its providers in the same
+/// instant, enough to draw a 429 from a small account.
+const MAX_CHECKS_STARTING: usize = 4;
+
+/// How long a check counts as starting. It then makes room for the next one
+/// whether or not it was answered, so upstreams that do not answer never hold
+/// up the checks of the models that do.
+const CHECK_START_WINDOW: Duration = Duration::from_secs(1);
+
+/// How often the schedule looks for models due a check.
+const SCHEDULE_TICK: Duration = Duration::from_secs(1);
 
 /// Whether the chat probe can say anything about this model.
 fn is_probeable(model: &Model) -> bool {
@@ -43,48 +42,121 @@ fn upstream_template_is_probeable(model: &aisix_core::Model) -> bool {
         .is_some_and(|m| !m.contains('*'))
 }
 
-pub async fn run_background_model_check_once(
-    snapshot: Arc<AisixSnapshot>,
+/// Run the background check of every model that has one, each at its own
+/// `interval_seconds`, until the future is dropped, which stops the checks
+/// still running.
+pub async fn run_background_model_checks(
+    snapshot: SnapshotHandle<AisixSnapshot>,
     hub: Arc<Hub>,
     tracker: Arc<ModelRuntimeStatusTracker>,
-    request_id: &str,
 ) {
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BACKGROUND_CHECKS));
-    // Dropping the set aborts what is still running, so a caller that stops
-    // waiting for the round stops its probes too.
-    let mut tasks = tokio::task::JoinSet::new();
-    for entry in snapshot.models.entries() {
-        let model = &entry.value;
-        let Some(cfg) = model
-            .background_model_check
-            .as_ref()
-            .filter(|cfg| cfg.enabled && is_probeable(model))
-        else {
-            // Nothing checks this model any more, so what an earlier check
-            // found no longer applies.
-            tracker.forget_failed_check(&entry.id);
-            continue;
-        };
-        let id = entry.id.clone();
-        let model = model.clone();
-        let cfg = cfg.clone();
-        let snapshot = Arc::clone(&snapshot);
-        let hub = Arc::clone(&hub);
-        let tracker = Arc::clone(&tracker);
-        let request_id = request_id.to_string();
-        let permits = Arc::clone(&semaphore);
-        tasks.spawn(async move {
-            // Acquire concurrency permit. If the semaphore is closed
-            // (only happens during shutdown), the check is skipped
-            // and the tracker stays at last-known state — fine.
-            let _permit = match permits.acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return,
+    let mut checks = BackgroundChecks::new(hub, tracker);
+    loop {
+        checks.start_due(&snapshot.load());
+        tokio::time::sleep(SCHEDULE_TICK).await;
+    }
+}
+
+struct BackgroundChecks {
+    hub: Arc<Hub>,
+    tracker: Arc<ModelRuntimeStatusTracker>,
+    starting: Arc<Semaphore>,
+    /// Aborts what is still running when dropped.
+    tasks: tokio::task::JoinSet<()>,
+    /// Each checked model's latest check, by model id.
+    latest: HashMap<String, Check>,
+}
+
+struct Check {
+    started: Instant,
+    task: tokio::task::AbortHandle,
+}
+
+impl BackgroundChecks {
+    fn new(hub: Arc<Hub>, tracker: Arc<ModelRuntimeStatusTracker>) -> Self {
+        Self {
+            hub,
+            tracker,
+            starting: Arc::new(Semaphore::new(MAX_CHECKS_STARTING)),
+            tasks: tokio::task::JoinSet::new(),
+            latest: HashMap::new(),
+        }
+    }
+
+    /// Start the check of every model whose interval has passed since its last
+    /// one started. A model's checks never overlap.
+    fn start_due(&mut self, snapshot: &Arc<AisixSnapshot>) {
+        while self.tasks.try_join_next().is_some() {}
+        let entries = snapshot.models.entries();
+        let mut checked = HashSet::new();
+        for entry in &entries {
+            let model = &entry.value;
+            let Some(cfg) = model
+                .background_model_check
+                .as_ref()
+                .filter(|cfg| cfg.enabled && is_probeable(model))
+            else {
+                // Nothing checks this model any more, so what an earlier check
+                // found no longer applies.
+                self.tracker.forget_failed_check(&entry.id);
+                continue;
             };
-            run_one(snapshot, hub, tracker, &id, &model, &cfg, &request_id).await;
+            checked.insert(entry.id.as_str());
+            let interval = Duration::from_secs(cfg.interval_seconds);
+            if self
+                .latest
+                .get(&entry.id)
+                .is_some_and(|last| !last.task.is_finished() || last.started.elapsed() < interval)
+            {
+                continue;
+            }
+            let id = entry.id.clone();
+            let model = model.clone();
+            let cfg = cfg.clone();
+            let snapshot = Arc::clone(snapshot);
+            let hub = Arc::clone(&self.hub);
+            let tracker = Arc::clone(&self.tracker);
+            let starting = Arc::clone(&self.starting);
+            let task = self.tasks.spawn(async move {
+                let permit = starting.acquire_owned().await;
+                let mut check = std::pin::pin!(run_one(
+                    snapshot,
+                    hub,
+                    tracker,
+                    &id,
+                    &model,
+                    &cfg,
+                    "background-model-check",
+                ));
+                if tokio::time::timeout(CHECK_START_WINDOW, &mut check)
+                    .await
+                    .is_err()
+                {
+                    drop(permit);
+                    check.await;
+                }
+            });
+            self.latest.insert(
+                entry.id.clone(),
+                Check {
+                    started: Instant::now(),
+                    task,
+                },
+            );
+        }
+        self.latest.retain(|id, last| {
+            let keep = checked.contains(id.as_str());
+            if !keep {
+                last.task.abort();
+            }
+            keep
         });
     }
-    while tasks.join_next().await.is_some() {}
+
+    #[cfg(test)]
+    async fn finish(&mut self) {
+        while self.tasks.join_next().await.is_some() {}
+    }
 }
 
 async fn run_one(
@@ -192,6 +264,16 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    async fn check_once(
+        snapshot: Arc<AisixSnapshot>,
+        hub: Arc<Hub>,
+        tracker: Arc<ModelRuntimeStatusTracker>,
+    ) {
+        let mut checks = BackgroundChecks::new(hub, tracker);
+        checks.start_due(&snapshot);
+        checks.finish().await;
+    }
+
     #[test]
     fn upstream_template_probeability() {
         let model = |model_name: Option<&str>| -> aisix_core::Model {
@@ -282,7 +364,7 @@ mod tests {
         ));
         let tracker = Arc::new(ModelRuntimeStatusTracker::new());
 
-        run_background_model_check_once(snapshot, hub, tracker.clone(), "bg-check-1").await;
+        check_once(snapshot, hub, tracker.clone()).await;
 
         let status = tracker.status("m-1");
         assert_eq!(status.status, crate::RuntimeStatus::Unhealthy);
@@ -308,13 +390,7 @@ mod tests {
             .models
             .insert(direct_model_entry("m-1", "bg-model", "pk-1", true, &[]));
         let tracker = Arc::new(ModelRuntimeStatusTracker::new());
-        run_background_model_check_once(
-            snapshot.clone(),
-            hub.clone(),
-            tracker.clone(),
-            "bg-check-1",
-        )
-        .await;
+        check_once(snapshot.clone(), hub.clone(), tracker.clone()).await;
         assert_eq!(
             tracker.status("m-1").status,
             crate::RuntimeStatus::Unhealthy
@@ -331,7 +407,7 @@ mod tests {
         snapshot
             .provider_keys
             .insert(ResourceEntry::new("pk-1", value, 2));
-        run_background_model_check_once(snapshot, hub, tracker.clone(), "bg-check-2").await;
+        check_once(snapshot, hub, tracker.clone()).await;
 
         let status = tracker.status("m-1");
         assert_eq!(status.status, crate::RuntimeStatus::Healthy);
@@ -373,7 +449,7 @@ mod tests {
             .insert(direct_model_entry("m-1", "bg-model", "pk-1", true, &[]));
         let tracker = Arc::new(ModelRuntimeStatusTracker::new());
 
-        run_background_model_check_once(snapshot, hub, tracker.clone(), "bg-check-1").await;
+        check_once(snapshot, hub, tracker.clone()).await;
 
         let status = tracker.status("m-1");
         assert_eq!(status.status, crate::RuntimeStatus::Healthy, "{status:?}");
@@ -403,7 +479,7 @@ mod tests {
         ));
         let tracker = Arc::new(ModelRuntimeStatusTracker::new());
 
-        run_background_model_check_once(snapshot, hub, tracker.clone(), "bg-check-1").await;
+        check_once(snapshot, hub, tracker.clone()).await;
 
         let status = tracker.status("m-1");
         assert_eq!(status.status, crate::RuntimeStatus::Healthy);
