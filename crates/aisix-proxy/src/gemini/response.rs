@@ -316,7 +316,11 @@ mod tests {
              "function": {"name": "f", "arguments": "{}"}},
             {"id": "call_b__thought__x", "type": "function",
              "function": {"name": "f", "arguments": "{}"},
-             "extra_content": {"google": {"thought_signature": "kept"}}}
+             "extra_content": {"google": {"thought_signature": "kept"}}},
+            {"id": "call_c", "type": "function",
+             "function": {"name": "f", "arguments": "{}"},
+             "extra_content": {"google": {}},
+             "provider_specific_fields": {"thought_signature": "from_the_provider"}}
         ]}}]});
         let out = unary(chat, None, None);
         let parts = &out["candidates"][0]["content"]["parts"];
@@ -324,5 +328,7 @@ mod tests {
         assert_eq!(parts[0]["thoughtSignature"], "ab+c/d==");
         assert_eq!(parts[1]["functionCall"]["id"], "call_b");
         assert_eq!(parts[1]["thoughtSignature"], "kept");
+        assert_eq!(parts[2]["functionCall"]["id"], "call_c");
+        assert_eq!(parts[2]["thoughtSignature"], "from_the_provider");
     }
 }
