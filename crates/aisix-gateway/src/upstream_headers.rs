@@ -224,7 +224,11 @@ pub fn resolve_default_headers(ctx: &UpstreamHeaderContext<'_>) -> Vec<(HeaderNa
         let Ok(parsed_name) = name.parse::<HeaderName>() else {
             continue;
         };
-        if aisix_core::header_forward_blocked(parsed_name.as_str())
+        // The body decides these two; one set here would go out beside its own.
+        let of_the_body = parsed_name == http::header::CONTENT_TYPE
+            || parsed_name == http::header::CONTENT_LENGTH;
+        if of_the_body
+            || aisix_core::header_forward_blocked(parsed_name.as_str())
             || !seen.insert(parsed_name.as_str().to_string())
         {
             continue;
@@ -657,6 +661,25 @@ mod tests {
         apply_request_headers(&mut headers, &ctx);
         assert_eq!(headers["x-corp-trace"], "static");
         assert_eq!(headers["x-tenant-id"], "team-7");
+    }
+
+    /// The gateway writes the body, so a static value would name a type or a
+    /// length the body does not have: a multipart upload without its boundary.
+    #[test]
+    fn default_headers_cannot_describe_the_body() {
+        let r = overrides(
+            &[
+                ("Content-Type", "application/json"),
+                ("content-length", "3"),
+                ("x-corp-trace", "static"),
+            ],
+            &[],
+        );
+        let mut headers = HeaderMap::new();
+        let ctx = UpstreamHeaderContext::from_overrides(Some(&r));
+        apply_request_headers(&mut headers, &ctx);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers["x-corp-trace"], "static");
     }
 
     #[test]

@@ -51,10 +51,9 @@ struct CompletionDispatchSuccess {
     /// The guardrails attached to this request, including a request that
     /// ends on the provider-unsupported branch after screening ran.
     applied_guardrails: Vec<AppliedGuardrail>,
-    /// Legacy-completions response object `id` (`cmpl-…`). Empty on the 501
-    /// NotImplemented path (no upstream call) and when the upstream omitted
-    /// it (AISIX-Cloud#1289).
-    provider_request_id: String,
+    /// What the answer says of itself. Empty on the 501 NotImplemented path
+    /// (no upstream call).
+    answer: AnswerIdentity,
     /// Upstream-reported token counts. `None` on the 501
     /// NotImplemented path (provider doesn't support completions)
     /// or on a 200 with no `usage` block (rare edge). Those paths emit a
@@ -198,7 +197,7 @@ pub async fn completions(
                 status,
                 elapsed,
                 &request_id,
-                Some(success.provider_request_id.as_str()),
+                Some(success.answer.provider_request_id.as_str()),
                 &routing,
                 None,
             );
@@ -258,7 +257,7 @@ pub async fn completions(
                     status,
                     elapsed,
                     usage,
-                    &success.provider_request_id,
+                    &success.answer,
                     &client,
                     success.guardrail_blocked,
                     &success.guardrail_block_message,
@@ -615,7 +614,7 @@ async fn dispatch(
             // the same counts as the record.
             // AISIX-Cloud#1289: read the response object id BEFORE the
             // redaction pass below rewrites the body.
-            let provider_request_id = crate::usage_attr::provider_response_id(&resp_json);
+            let answer = AnswerIdentity::of(&resp_json);
             let usage = {
                 let mut u = extract_completion_usage(&resp_json).unwrap_or_default();
                 fill_missing_completion_usage(
@@ -731,7 +730,11 @@ async fn dispatch(
                         applied_guardrails: applied_guardrails.clone(),
                         usage,
                         upstream_called: true,
-                        provider_request_id,
+                        // The caller never got the answer that finished.
+                        answer: AnswerIdentity {
+                            finish_reason: String::new(),
+                            ..answer
+                        },
                         redactions,
                         monitor_hits,
                         guardrail_blocked: true,
@@ -777,7 +780,7 @@ async fn dispatch(
                 applied_guardrails: applied_guardrails.clone(),
                 usage,
                 upstream_called: true,
-                provider_request_id,
+                answer,
                 redactions,
                 monitor_hits,
                 guardrail_blocked: false,
@@ -802,13 +805,60 @@ async fn dispatch(
                 // No upstream call → no token usage; the event records zero.
                 usage: None,
                 upstream_called: false,
-                provider_request_id: String::new(),
+                answer: AnswerIdentity::default(),
                 redactions,
                 monitor_hits,
                 guardrail_blocked: false,
                 guardrail_block_message: String::new(),
                 captured_content: None,
             })
+        }
+    }
+}
+
+/// What a completion says of itself, read before the gateway rewrites it.
+#[derive(Default)]
+struct AnswerIdentity {
+    /// The response object `id` (`cmpl-…`), empty when the upstream omitted
+    /// it (AISIX-Cloud#1289).
+    provider_request_id: String,
+    /// The model the upstream says answered.
+    provider_model_version: String,
+    /// The first choice's, as `/v1/chat/completions` records.
+    finish_reason: String,
+}
+
+impl AnswerIdentity {
+    fn of(answer: &Value) -> Self {
+        let text = |v: Option<&Value>| {
+            crate::chat::sanitize_tag(v.and_then(Value::as_str).unwrap_or_default().to_owned())
+        };
+        let choices = answer.get("choices").and_then(Value::as_array);
+        let first = choices
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .find(|(i, c)| c.get("index").and_then(Value::as_u64).unwrap_or(*i as u64) == 0);
+        Self {
+            provider_request_id: crate::usage_attr::provider_response_id(answer),
+            provider_model_version: text(answer.get("model")),
+            finish_reason: text(first.and_then(|(_, c)| c.get("finish_reason"))),
+        }
+    }
+
+    /// Take what a later chunk of the same answer names.
+    fn update(&mut self, next: Self) {
+        for (seen, next) in [
+            (&mut self.provider_request_id, next.provider_request_id),
+            (
+                &mut self.provider_model_version,
+                next.provider_model_version,
+            ),
+            (&mut self.finish_reason, next.finish_reason),
+        ] {
+            if !next.is_empty() {
+                *seen = next;
+            }
         }
     }
 }
@@ -956,12 +1006,15 @@ pub(crate) async fn read_relayed_answer(
         .await;
     }
     let usage = u.usage_stats();
+    let identity = AnswerIdentity::of(answer);
     crate::token_estimate::AnswerRecord {
         charged_tokens: completion_committed_tokens(&usage),
         usage,
         usage_estimated: u.usage_estimated,
         estimated_counts: u.estimated_counts,
-        provider_request_id: crate::usage_attr::provider_response_id(answer),
+        provider_request_id: identity.provider_request_id,
+        provider_model_version: identity.provider_model_version,
+        finish_reason: identity.finish_reason,
         ..Default::default()
     }
 }
@@ -972,7 +1025,7 @@ pub(crate) async fn read_relayed_answer(
 pub(crate) struct CompletionStreamReader {
     usage: Option<UsageStats>,
     output: String,
-    provider_request_id: String,
+    identity: AnswerIdentity,
     estimate: crate::token_estimate::StreamEstimate,
 }
 
@@ -982,7 +1035,7 @@ impl CompletionStreamReader {
         Self {
             usage: None,
             output: String::new(),
-            provider_request_id: String::new(),
+            identity: AnswerIdentity::default(),
             estimate: crate::token_estimate::StreamEstimate::new(Some(
                 crate::token_estimate::Estimator::new(model, prompt),
             )),
@@ -1016,10 +1069,7 @@ impl crate::token_estimate::StreamReader for CompletionStreamReader {
         if event.get("choices").and_then(Value::as_array).is_none() {
             return false;
         }
-        let id = crate::usage_attr::provider_response_id(event);
-        if !id.is_empty() {
-            self.provider_request_id = id;
-        }
+        self.identity.update(AnswerIdentity::of(event));
         crate::token_estimate::push_capped(&mut self.output, &completion_output_text(event));
         true
     }
@@ -1061,7 +1111,9 @@ impl crate::token_estimate::StreamReader for CompletionStreamReader {
             )
         });
         crate::token_estimate::AnswerRecord {
-            provider_request_id: self.provider_request_id,
+            provider_request_id: self.identity.provider_request_id,
+            provider_model_version: self.identity.provider_model_version,
+            finish_reason: self.identity.finish_reason,
             ..crate::token_estimate::AnswerRecord::filled(
                 usage,
                 &filled,
@@ -1137,7 +1189,7 @@ fn emit_usage_event(
     status_code: u16,
     elapsed: Duration,
     usage: &CompletionUsage,
-    provider_request_id: &str,
+    answer: &AnswerIdentity,
     client: &ClientContext,
     guardrail_blocked: bool,
     // The output refusal's text; see `CompletionDispatchSuccess`.
@@ -1177,7 +1229,9 @@ fn emit_usage_event(
         upstream_latency_ms: crate::attempt::measured_ms(elapsed),
         downstream_latency_ms: crate::attempt::measured_ms(elapsed),
         status_code,
-        provider_request_id: provider_request_id.to_string(),
+        provider_request_id: answer.provider_request_id.clone(),
+        provider_model_version: answer.provider_model_version.clone(),
+        finish_reason: answer.finish_reason.clone(),
         inbound_protocol: "openai".to_string(),
         applied_guardrails: applied_guardrails.to_vec(),
         client_source_ip: client.source_ip.clone(),
@@ -1628,6 +1682,9 @@ mod tests {
 
         assert_eq!(event.prompt_tokens, 11);
         assert_eq!(event.completion_tokens, 7);
+        assert_eq!(event.finish_reason, "stop");
+        assert_eq!(event.provider_request_id, "cmpl-up-1");
+        assert_eq!(event.provider_model_version, "gpt-3.5-turbo-instruct");
         assert_eq!(event.status_code, 200);
         assert_eq!(event.api_key_id, "k-1");
         assert_eq!(event.model_id, "m-1");

@@ -142,10 +142,13 @@ impl ChoiceTexts {
                     covered -= args.raw().len();
                     continue;
                 }
+                let cut = aisix_gateway::tool_calls::cut_arguments_scan_text(args.raw());
                 let args = aisix_gateway::tool_calls::arguments_scan_text(args.raw());
-                if !args.is_empty() {
-                    lines.push(args);
-                }
+                lines.extend(
+                    [args, cut.into()]
+                        .into_iter()
+                        .filter(|text| !text.is_empty()),
+                );
             }
         }
         (lines.join("\n"), covered)
@@ -869,7 +872,7 @@ fn call_segments(chunks: &[ChatChunk]) -> Vec<aisix_guardrails::ScanSegment> {
         .collect();
     for c in &mut calls {
         c.delta.content = None;
-        c.delta.extra.remove("refusal");
+        c.delta.extra.shift_remove("refusal");
     }
     crate::redact::collect_segments(|g| {
         crate::redact::redact_chat_chunks(g, &mut calls);

@@ -2100,7 +2100,7 @@ pub(crate) fn merged_openapi() -> &'static str {
             // `Routing` is the one `Model` carries: it refuses the `null`
             // a stored model with such a value is refused for.
             if let Some(obj) = schema.as_object_mut() {
-                if let Some(Value::Object(defs)) = obj.remove("definitions") {
+                if let Some(Value::Object(defs)) = obj.shift_remove("definitions") {
                     for (def_name, def_value) in defs {
                         let target = &mut doc["components"]["schemas"][&def_name];
                         if target.is_null() {
@@ -2113,8 +2113,8 @@ pub(crate) fn merged_openapi() -> &'static str {
             // Strip JSON Schema meta-fields that do not belong on an
             // inline OpenAPI 3.1 component schema.
             if let Some(obj) = schema.as_object_mut() {
-                obj.remove("$schema");
-                obj.remove("title");
+                obj.shift_remove("$schema");
+                obj.shift_remove("title");
             }
 
             doc["components"]["schemas"][*name] = schema;
@@ -2141,6 +2141,8 @@ pub(crate) fn merged_openapi() -> &'static str {
         document_former_apikeys_paths(&mut doc);
         wrap_ref_siblings_for_redoc(&mut doc);
 
+        // Keep the published document comparable across releases.
+        doc.sort_all_objects();
         serde_json::to_string(&doc).expect("merged OpenAPI must serialise")
     })
 }
@@ -2210,7 +2212,7 @@ fn add_schema_examples(doc: &mut Value) {
         "revision": 1
     });
     if let Some(obj) = doc["components"]["schemas"]["McpServerEntry"].as_object_mut() {
-        obj.remove("example");
+        obj.shift_remove("example");
     }
 }
 
@@ -2501,7 +2503,7 @@ fn wrap_ref_siblings_for_redoc(v: &mut Value) {
                 wrap_ref_siblings_for_redoc(child);
             }
 
-            if let Some(ref_value) = map.remove("$ref") {
+            if let Some(ref_value) = map.shift_remove("$ref") {
                 if map.is_empty() {
                     map.insert("$ref".to_string(), ref_value);
                 } else {
@@ -2556,7 +2558,7 @@ fn collapse_nullable_any_of(v: &mut Value) {
             };
 
             if let Some(Value::Object(non_null)) = replacement {
-                map.remove("anyOf");
+                map.shift_remove("anyOf");
                 for (key, value) in non_null {
                     map.entry(key).or_insert(value);
                 }
@@ -2591,7 +2593,7 @@ fn collapse_single_ref_all_of(v: &mut Value) {
             };
 
             if let Some(ref_value) = ref_value.filter(|_| map.len() == 1) {
-                map.remove("allOf");
+                map.shift_remove("allOf");
                 map.entry("$ref".to_string()).or_insert(ref_value);
             }
         }

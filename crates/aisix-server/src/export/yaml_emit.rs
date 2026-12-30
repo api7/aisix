@@ -50,9 +50,10 @@ fn insert_collections(into: &mut Hash, collections: &[(&'static str, Vec<Value>)
     }
 }
 
-/// Convert a JSON value to the `yaml-rust2` tree, preserving object key
-/// order. Numbers that exceed `i64` fall back to their textual form as a
-/// YAML real, which re-parses to the same number.
+/// Convert a JSON value to the `yaml-rust2` tree, object keys in
+/// alphabetical order so two exports compare line by line. Numbers that
+/// exceed `i64` fall back to their textual form as a YAML real, which
+/// re-parses to the same number.
 fn json_to_yaml(value: &Value) -> Yaml {
     match value {
         Value::Null => Yaml::Null,
@@ -68,7 +69,9 @@ fn json_to_yaml(value: &Value) -> Yaml {
         Value::Array(items) => Yaml::Array(items.iter().map(json_to_yaml).collect()),
         Value::Object(map) => {
             let mut hash = Hash::new();
-            for (key, child) in map {
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(key, _)| *key);
+            for (key, child) in entries {
                 hash.insert(Yaml::String(key.clone()), json_to_yaml(child));
             }
             Yaml::Hash(hash)
@@ -102,6 +105,23 @@ mod tests {
             docs[0]["_format_version"],
             Yaml::String("2".into()),
             "emitted:\n{yaml}"
+        );
+    }
+
+    #[test]
+    fn fields_are_written_in_alphabetical_order_at_every_level() {
+        let row = json!({"zeta": {"b": 1, "a": 2}, "alpha": [{"d": 1, "c": 2}]});
+        let yaml = emit_yaml(&doc_with(vec![("models", vec![row])])).unwrap();
+        let keys: Vec<&str> = yaml
+            .lines()
+            .filter_map(|line| line.trim_start_matches([' ', '-']).split_once(':'))
+            .map(|(key, _)| key)
+            .skip_while(|key| *key != "models")
+            .collect();
+        assert_eq!(
+            keys,
+            ["models", "alpha", "c", "d", "zeta", "a", "b"],
+            "{yaml}"
         );
     }
 

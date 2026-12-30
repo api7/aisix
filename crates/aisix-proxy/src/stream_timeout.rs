@@ -64,6 +64,32 @@ pub(crate) fn with_read_timeout<T: Send + 'static>(
     })
 }
 
+/// Sample `least_latency` with the time to the stream's first chunk, for a
+/// stream committed to the caller before that chunk was awaited. `is_first`
+/// tells the first chunk from a frame that precedes the answer. A stream that
+/// fails earlier is counted by the failure it reports.
+pub(crate) fn feed_first_chunk_latency<T: Send + 'static, E: Send + 'static>(
+    upstream: std::pin::Pin<Box<dyn Stream<Item = Result<T, E>> + Send>>,
+    runtime_status: &Arc<crate::health::ModelRuntimeStatusTracker>,
+    model_id: &str,
+    attempt_started: Instant,
+    is_first: fn(&T) -> bool,
+) -> std::pin::Pin<Box<dyn Stream<Item = Result<T, E>> + Send>> {
+    if !runtime_status.bookkeeping_active() {
+        return upstream;
+    }
+    let runtime_status = Arc::clone(runtime_status);
+    let model_id = model_id.to_string();
+    let mut waiting = true;
+    Box::pin(upstream.inspect(move |item| {
+        if waiting && item.as_ref().is_ok_and(is_first) {
+            waiting = false;
+            let latency_ms = crate::attempt::measured_ms(attempt_started.elapsed());
+            runtime_status.record_latency(&model_id, latency_ms);
+        }
+    }))
+}
+
 /// Whether [`with_read_timeout_bytes`] ended its stream on a read
 /// timeout. The truncated byte stream looks like a clean end to whoever
 /// relays it, so this is how the relay's usage record learns the upstream

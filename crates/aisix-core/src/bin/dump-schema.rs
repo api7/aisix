@@ -155,7 +155,8 @@ fn close_object_schema(schema: &mut schemars::schema::SchemaObject) {
 /// Write a pre-assembled schema `Value`. Used for resources whose canonical
 /// schema is built by a dedicated producer rather than a bare `schema_for!`
 /// (e.g. `model`, which injects the cross-field `oneOf`).
-fn dump_value(out_dir: &Path, name: &str, schema: serde_json::Value) {
+fn dump_value(out_dir: &Path, name: &str, mut schema: serde_json::Value) {
+    schema.sort_all_objects();
     let mut json = serde_json::to_string_pretty(&schema).expect("serialize schema");
     json.push('\n');
     let path = out_dir.join(format!("{name}.schema.json"));

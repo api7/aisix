@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
-  EtcdClient, ProxyClient, SeedClient, slsLogsFor, spawnApp, startMockSls, startOpenAiUpstream,
+  EtcdClient, ProxyClient, SeedClient, metricDelta, scrapeMetrics, slsLogsFor, spawnApp, startMockSls, startOpenAiUpstream,
   taggedThoughtSignature, waitConfigPropagation, waitForSlsLog, type MockSls, type OpenAiUpstream, type SpawnedApp,
 } from "../harness/index.js";
 
@@ -115,7 +115,7 @@ describe("native Gemini generation", () => {
       content_mode: "full",
     });
     upstreams.tools = await startOpenAiUpstream({
-      scriptedResponses: [{ nonStreamBody: ANSWER }, { nonStreamBody: FINAL }],
+      scriptedResponses: [ANSWER, FINAL, ANSWER, FINAL].map((nonStreamBody) => ({ nonStreamBody })),
     });
     upstreams.stream = await startOpenAiUpstream({
       streamEvents: STREAM.map((frame) => JSON.stringify(frame)),
@@ -143,6 +143,11 @@ describe("native Gemini generation", () => {
     upstreams.legacy = await startOpenAiUpstream({});
     upstreams.undeclared = await startOpenAiUpstream({});
     upstreams.nativeonly = await startOpenAiUpstream({ nonStreamBody: ANSWER });
+    upstreams.overrides = await startOpenAiUpstream({ nonStreamBody: ANSWER });
+    // Google's OpenAI-compatible API wraps an error in an array of one.
+    upstreams.compaterror = await startOpenAiUpstream({ status: 404, errorBody: [
+      { error: { code: 404, status: "NOT_FOUND", message: "models/x is not found." } },
+    ] });
     upstreams.anthropic = await startOpenAiUpstream({});
     upstreams.azure = await startOpenAiUpstream({});
     const guard = await seed.createGuardrail({
@@ -152,7 +157,7 @@ describe("native Gemini generation", () => {
     for (const [alias, up] of Object.entries(upstreams)) {
       const root = up.baseUrl + "/v1beta";
       const override = alias === "tools";
-      const chat = ["legacy", "undeclared", "anthropic", "azure"].includes(alias);
+      const chat = ["legacy", "undeclared", "anthropic", "azure", "compaterror"].includes(alias);
       const surfaces = alias === "legacy" ? {} : {
         apis: chat ? {} : { gemini: override ? { base: root } : {} },
       };
@@ -166,6 +171,11 @@ describe("native Gemini generation", () => {
           forward_client_headers: alias === "tools" || alias === "legacy"
             ? ["authorization", "x-goog-api-key", "x-client-tag"]
             : alias === "stream" ? ["*"] : [],
+          ...(alias === "overrides" ? {
+            param_renames: { cachedContent: "cached_content" },
+            default_body_fields: { systemInstruction: { parts: [{ text: "Default." }] }, labels: { team: "a" } },
+            drop_params: ["generationConfig.topK", "safetySettings"],
+          } : {}),
           ...(alias === "mask" ? { param_constraints: { temperature_max: 0.5 } } : {}),
         },
       });
@@ -211,8 +221,8 @@ describe("native Gemini generation", () => {
     await sls?.close();
   });
 
-  function call(alias: string, method: string, body: unknown, signal?: AbortSignal) {
-    return fetch(app!.proxyUrl + "/v1beta/models/" + alias + ":" + method, {
+  function call(alias: string, method: string, body: unknown, signal?: AbortSignal, version = "v1beta") {
+    return fetch(app!.proxyUrl + `/${version}/models/` + alias + ":" + method, {
       method: "POST", signal, headers: {
         "content-type": "application/json", ...CLIENT_CREDENTIALS,
         "x-client-tag": "antigravity",
@@ -221,10 +231,12 @@ describe("native Gemini generation", () => {
     });
   }
 
-  test("preserves native parts, unknown fields and an unsigned client tool result", async (ctx) => {
+  // Google's SDKs default to /v1. The upstream address is the provider key's
+  // either way.
+  test.for(["v1beta", "v1"])("preserves native parts, unknown fields and an unsigned client tool result on /%s", async (version, ctx) => {
     if (!app) return ctx.skip();
     for (const [request, expected] of [[ASK, ANSWER], [TOOL_RESULT, FINAL]] as const) {
-      const res = await call("tools", "generateContent", request);
+      const res = await call("tools", "generateContent", request, undefined, version);
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual(tagged(expected, "tools"));
       const sent = upstreams.tools.receivedRequests.at(-1)!;
@@ -474,6 +486,87 @@ describe("native Gemini generation", () => {
     const frames = (await res.text()).split(/\r?\n/).filter((line) => line.startsWith("data:"))
       .map((line) => JSON.parse(line.slice(5)));
     expect(frames).toEqual([tagged(UNFINISHED, "streamerror"), GOOGLE_ERROR]);
+  });
+
+  test("applies request overrides to a field under either of its names", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await call("overrides", "generateContent", {
+      contents: ASK.contents, system_instruction: { parts: [{ text: "Mine." }] },
+      generation_config: { top_k: 3, topP: 0.5 }, safety_settings: [], cachedContent: "cachedContents/a",
+    });
+    expect(res.status).toBe(200);
+    expect(JSON.parse(upstreams.overrides.receivedRequests.at(-1)!.body)).toEqual({
+      contents: ASK.contents, system_instruction: { parts: [{ text: "Mine." }] },
+      generation_config: { topP: 0.5 }, cached_content: "cachedContents/a", labels: { team: "a" },
+    });
+  });
+
+  test("records gemini as the upstream protocol of a native request", async (ctx) => {
+    if (!app) return ctx.skip();
+    const before = await scrapeMetrics(app.metricsUrl);
+    await (await call("nativeonly", "generateContent", ASK)).json();
+    await expect.poll(async () => metricDelta(before, await scrapeMetrics(app!.metricsUrl), "aisix_llm_requests_total", {
+      model: "nativeonly", inbound_protocol: "gemini", upstream_protocol: "gemini",
+    }), { timeout: 5_000 }).toBe(1);
+  });
+
+  test("reads the error Google's OpenAI-compatible API wraps in an array", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await fetch(app.proxyUrl + "/v1/chat/completions", {
+      method: "POST", headers: { "content-type": "application/json", authorization: "Bearer " + CALLER },
+      body: JSON.stringify({ model: "compaterror", messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(res.status).toBe(404);
+    expect((await res.json()).error.message).toBe("models/x is not found.");
+  });
+
+  test("reads the request shapes Google also accepts for a Chat upstream", async (ctx) => {
+    if (!app) return ctx.skip();
+    const sentFor = async (body: object) => {
+      const res = await call("undeclared", "generateContent", body);
+      expect(res.status, await res.text()).toBe(200);
+      return JSON.parse(upstreams.undeclared.receivedRequests.at(-1)!.body);
+    };
+    const lone = await sentFor({
+      systemInstruction: { parts: { text: "Be brief." } }, contents: { role: "user", parts: { text: "Hi" } },
+      tools: [{ functionDeclarations: [{ name: "f" }] }], toolConfig: { functionCallingConfig: { mode: "any" } },
+      generationConfig: { maxOutputTokens: 256.0 }, serviceTier: "FLEX",
+    });
+    expect(lone.messages).toEqual([{ role: "system", content: "Be brief." }, { role: "user", content: "Hi" }]);
+    expect(lone).toMatchObject({ tool_choice: "required", service_tier: "flex" });
+
+    // Google's own tools have no Chat counterpart, and a choice needs a tool.
+    const search = await sentFor({
+      contents: ASK.contents, tools: [{ googleSearch: {} }], toolConfig: { functionCallingConfig: { mode: "AUTO" } },
+      serviceTier: "standard",
+    });
+    expect(search).not.toHaveProperty("tools");
+    expect(search).not.toHaveProperty("tool_choice");
+    expect(search.service_tier).toBe("default");
+    expect(await sentFor({ contents: ASK.contents, serviceTier: "unspecified" })).not.toHaveProperty("service_tier");
+
+    const thought = await sentFor({ contents: [
+      ...ASK.contents, { role: "model", parts: [{ text: "Considering.", thought: true }] }, ...ASK.contents,
+    ] });
+    expect(thought.messages[1]).toMatchObject({ role: "assistant", content: "" });
+  });
+
+  test("converts a response schema's nested parts for a Chat upstream", async (ctx) => {
+    if (!app) return ctx.skip();
+    const res = await call("undeclared", "generateContent", { contents: ASK.contents, generationConfig: {
+      responseMimeType: "application/json", responseSchema: {
+        type: "OBJECT", propertyOrdering: ["reason", "score"],
+        properties: { score: { ref: "#/defs/Score" }, reason: { type: "STRING" } },
+        additionalProperties: { type: "INTEGER" }, defs: { Score: { type: "NUMBER" } },
+      },
+    } });
+    expect(res.status).toBe(200);
+    const { schema } = JSON.parse(upstreams.undeclared.receivedRequests.at(-1)!.body).response_format.json_schema;
+    expect(schema).toEqual({
+      type: "object", properties: { reason: { type: "string" }, score: { $ref: "#/$defs/Score" } },
+      additionalProperties: { type: "integer" }, $defs: { Score: { type: "number" } },
+    });
+    expect(Object.keys(schema.properties)).toEqual(["reason", "score"]);
   });
 
   test("keeps the Google service error's HTTP status consistent with its JSON body", async (ctx) => {

@@ -730,7 +730,7 @@ where
             }
             let (index, kind) = telemetry.begin_attempt(&state.runtime_status, attempt_target);
             let mut member_reservation = match target_gate
-                .reserve_attempt(
+                .reserve(
                     state,
                     snapshot,
                     auth,
@@ -764,9 +764,10 @@ where
                     // provider, so it is no evidence of upstream health.
                     let dispatched = refusal.is_none();
                     if !dispatched {
-                        if let Some(member) = &mut member_reservation {
-                            member.refund_resource().await;
-                        }
+                        target_gate
+                            .settle_failed(member_reservation.take(), false)
+                            .await;
+                        target_gate.refund_unserved(request_reservation).await;
                     }
                     let latency_ms = crate::attempt::ms_since(attempt_started);
                     // Feed the least_latency EWMA, as chat does: the round
@@ -802,20 +803,11 @@ where
                         value,
                         target,
                         attempt_started,
-                        member_reservation: member_reservation
-                            .map(crate::quota::QuotaReservations::into_combined),
+                        member_reservation,
                         in_flight,
                     });
                 }
                 Err(e) => {
-                    if matches!(
-                        &e,
-                        ProxyError::Bridge(BridgeError::UnsupportedCapability(_))
-                    ) {
-                        if let Some(member) = &mut member_reservation {
-                            member.refund_resource().await;
-                        }
-                    }
                     // Several upstream calls can make one attempt; what the
                     // ones before the failure cost counts as any usage does.
                     let billed = aisix_gateway::response_tap::billed_prompt_tokens();
@@ -823,9 +815,15 @@ where
                         let charge = aisix_ratelimit::TokenCharge::reported(u64::from(billed));
                         request_reservation.add_tokens(charge);
                         if let Some(member) = member_reservation.take() {
-                            member.into_combined().commit_tokens(charge).await;
+                            member.commit_tokens(charge).await;
                         }
                     }
+                    target_gate
+                        .settle_failed(
+                            member_reservation.take(),
+                            billed > 0 || crate::attempt::spent_a_request_from_proxy(&e),
+                        )
+                        .await;
                     let (retryable, budget_covers) = match &e {
                         ProxyError::Bridge(be) => {
                             let retryable = is_retryable(be, retry_on_429, fallback_statuses);
@@ -866,6 +864,7 @@ where
                         },
                     );
                     if !moves_on {
+                        target_gate.refund_unserved(request_reservation).await;
                         return Err(e);
                     }
                     last_err = Some(e);

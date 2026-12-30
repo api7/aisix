@@ -112,6 +112,21 @@ const OPENROUTER_ANSWER = {
   provider: "TypeSafe",
 };
 
+/**
+ * OpenRouter answering with only the fields its schema requires, one question
+ * refused by the provider behind it, and part of the prompt served from cache.
+ * https://openrouter.ai/docs/guides/features/decisions-schema
+ */
+const OPENROUTER_SPARSE_ANSWER = {
+  model: "typesafe/jev-1.13-20260917",
+  answers: {
+    is_bug: { type: "refusal" },
+    team: { type: "choice", choice: "engineering" },
+    severity: { type: "score", score: 2 },
+  },
+  usage: { input_tokens: 381, output_tokens: 62, input_tokens_details: { cached_tokens: 300 } },
+};
+
 /** {@link SYSTEMONE_ANSWER} with one answer replaced or removed. */
 function systemOneAnswerWith(answers: Record<string, unknown>) {
   return { ...SYSTEMONE_ANSWER, answers: { ...SYSTEMONE_ANSWER.answers, ...answers } };
@@ -261,6 +276,7 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
   let openai: OpenAiUpstream | undefined;
   let foundry: OpenAiUpstream | undefined;
   let openrouter: OpenAiUpstream | undefined;
+  let openrouterSparse: OpenAiUpstream | undefined;
   let failing: OpenAiUpstream | undefined;
   let rejecting: OpenAiUpstream | undefined;
   let anthropic: OpenAiUpstream | undefined;
@@ -328,6 +344,7 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     openai = await startOpenAiUpstream({ nonStreamBody: DECISIONS_ANSWER });
     foundry = await startOpenAiUpstream({ nonStreamBody: SYSTEMONE_ANSWER });
     openrouter = await startOpenAiUpstream({ nonStreamBody: OPENROUTER_ANSWER });
+    openrouterSparse = await startOpenAiUpstream({ nonStreamBody: OPENROUTER_SPARSE_ANSWER });
     failing = await startOpenAiUpstream({
       status: 503,
       errorBody: { detail: "overloaded" },
@@ -432,6 +449,11 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
       provider: "openrouter",
       api_key: "sk-or",
       api_base: `${openrouter.baseUrl}/api/v1`,
+    });
+    await direct("dec-openrouter-sparse", "typesafe/jev-1.13", {
+      provider: "openrouter",
+      api_key: "sk-or",
+      api_base: `${openrouterSparse.baseUrl}/api/v1`,
     });
     await direct("dec-typesafe-opted-in", "jev-latest", {
       provider: "typesafe",
@@ -556,6 +578,7 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
       openai,
       foundry,
       openrouter,
+      openrouterSparse,
       failing,
       rejecting,
       anthropic,
@@ -706,6 +729,21 @@ describe("decision endpoints e2e: /v1/systemone + /v1/decisions", () => {
     expect(row.get("operation")).toBe("decisions");
     expect(row.get("prompt_tokens")).toBe("381");
     expect(row.get("completion_tokens")).toBe("62");
+  });
+
+  test.concurrent("Decisions to OpenRouter: optional fields left out, one refusal, cache hits counted", async (ctx) => {
+    if (!ready(ctx)) return;
+    const res = await post("/v1/decisions", decisionsBody("dec-openrouter-sparse"));
+
+    expect(res.status).toBe(200);
+    expect(res.body.answers).toEqual([
+      { type: "refusal", name: "is_bug" },
+      { type: "choice", name: "team", choice: "engineering", probabilities: [], confidence: null },
+      { type: "score", name: "severity", score: 2, probabilities: [], confidence: null },
+    ]);
+    expect(res.body.usage.input_tokens_details.cached_tokens).toBe(300);
+    const row = await rowFor(res.requestId);
+    expect(row.get("cached_prompt_tokens")).toBe("300");
   });
 
   test("Decisions without distinct names: positional keys, typed booleans, missing answer refused", async (ctx) => {
