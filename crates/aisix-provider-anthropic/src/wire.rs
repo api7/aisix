@@ -4786,12 +4786,16 @@ impl StateCarrier {
     /// Gemini answer signature or an annotation arriving after that is
     /// dropped: it could only be sealed after the answer, and a client reads
     /// the turn's last block as its answer. Gemini accepts the answer
-    /// replayed without its signature.
-    fn fold(&mut self, delta: &ChatDelta, content_started: bool) {
+    /// replayed without its signature. `tool_open`: a tool_use block is open,
+    /// so text is held until the turn's end and a message's phase would
+    /// follow it; it is dropped too.
+    fn fold(&mut self, delta: &ChatDelta, content_started: bool, tool_open: bool) {
         for item in &delta.reasoning_blocks {
             let position = (item.index as usize).min(self.items.len());
             aisix_gateway::reasoning_state::fold_delta(&mut self.items, item);
-            if content_started && item.item.is_gemini_answer_signature() {
+            if (content_started && item.item.is_gemini_answer_signature())
+                || (tool_open && item.item.is_message_phase())
+            {
                 self.dropped.push(position);
             }
         }
@@ -4966,7 +4970,7 @@ impl AnthropicSseEncoder {
 
         let mut events = Vec::new();
         if let Some(carrier) = self.carrier.as_mut() {
-            carrier.fold(&chunk.delta, self.content_started);
+            carrier.fold(&chunk.delta, self.content_started, self.open_tool.is_some());
         }
 
         // Claude's own thinking streams from its reasoning state, whose
@@ -5106,13 +5110,18 @@ impl AnthropicSseEncoder {
             // State that came without readable reasoning goes ahead of the
             // content block it preceded, where Claude puts thinking: a
             // client reads the turn's last block as its answer.
-            if self.text_block_index.is_none()
-                && !tool_block_open
-                && self
-                    .carrier
-                    .as_ref()
-                    .is_some_and(StateCarrier::has_unsent_state)
+            // The phase of the turn's next message splits the text there.
+            let text_open = self.text_block_index.is_some();
+            if !tool_block_open
+                && self.carrier.as_ref().is_some_and(|carrier| {
+                    if text_open {
+                        carrier.unsent_items().any(ReasoningItem::is_message_phase)
+                    } else {
+                        carrier.has_unsent_state()
+                    }
+                })
             {
+                self.close_open_blocks(&mut events);
                 self.flush_carrier(&mut events);
             }
         }

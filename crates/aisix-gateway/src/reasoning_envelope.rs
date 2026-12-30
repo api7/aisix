@@ -219,10 +219,8 @@ impl TurnState {
             #[serde(skip_serializing_if = "Option::is_none")]
             fields: &'a Option<CarriedFields>,
         }
-        let (phases, items): (Vec<_>, Vec<_>) = self.items.iter().partition(|item| {
-            matches!(&item.block, ReasoningBlock::Raw { wire: RawWire::Responses, block }
-                if block["type"] == "message")
-        });
+        let (phases, items): (Vec<_>, Vec<_>) =
+            self.items.iter().partition(|item| item.is_message_phase());
         let items = items
             .into_iter()
             .map(|item| match &item.block {

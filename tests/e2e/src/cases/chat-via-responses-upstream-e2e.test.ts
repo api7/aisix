@@ -592,7 +592,7 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       test(`${path} with stream=${stream} hands an answer's phase back with its reasoning`, async (ctx) => {
         if (!app) return ctx.skip();
         const chat = path === "/v1/chat/completions";
-        const turn = async (content: string) => {
+        const turn = async (content: string, rewrite?: (text: string) => string) => {
           const ask = { role: "user", content };
           const first = await sent(() => post(path, {
             model: "oa-responses", messages: [ask], tools: [chat ? WEATHER_TOOL : ANTHROPIC_TOOL], stream, max_tokens: 64,
@@ -613,6 +613,11 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
             state = blocks.filter((b: any) => ["thinking", "redacted_thinking"].includes(b.type));
             assistant = { role: "assistant", content: blocks };
           }
+          const blocks = chat ? [] : [...assistant.content];
+          if (rewrite && chat) assistant.content = rewrite(assistant.content);
+          if (rewrite && !chat) {
+            assistant.content = blocks.map((b: any) => (b.type === "text" ? { ...b, text: rewrite(b.text) } : b));
+          }
           const call = chat ? assistant.tool_calls?.[0] : assistant.content.find((b: any) => b.type === "tool_use");
           const answer = !call ? { role: "user", content: "Go on." }
             : chat ? { role: "tool", tool_call_id: call.id, content: "a.txt" }
@@ -622,7 +627,7 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
             max_tokens: 64,
           }));
           expect(second.response.status, second.text).toBe(200);
-          return { state, input: second.sent[0].body.input };
+          return { state, blocks, input: second.sent[0].body.input };
         };
 
         const kept = await turn("think aloud");
@@ -635,6 +640,15 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
         expect(both.input.slice(2, 4)).toEqual([
           { type: "message", role: "assistant", content: "Hello there.", phase: "commentary" },
           { type: "message", role: "assistant", content: "All done.", phase: "final_answer" },
+        ]);
+
+        // The answer stays the last block a Messages client reads.
+        if (!chat) expect(both.blocks.at(-1).type).toBe("text");
+
+        // Text rewritten since no longer divides where the messages did.
+        const rewritten = await turn("think aloud and answer", (text) => text.replace("Hello there.", "Hi."));
+        expect(rewritten.input.slice(2, -1)).toEqual([
+          { type: "message", role: "assistant", content: "Hi.All done.", phase: "final_answer" },
         ]);
 
         // With no reasoning to carry, the phase alone adds no block.
