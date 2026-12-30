@@ -51,6 +51,8 @@ async function startModerationSink(): Promise<ModerationSink> {
       res.end(JSON.stringify({ results: [{ flagged: false }] }));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

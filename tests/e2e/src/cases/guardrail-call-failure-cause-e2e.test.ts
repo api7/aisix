@@ -76,9 +76,13 @@ describe("guardrail call failure logs its underlying cause", () => {
 
     // A port picked free and left unbound: connecting to it is refused.
     const refusedPort = await pickFreePort();
+    // A label over DNS's 63 bytes cannot be put in a query, so the lookup fails
+    // in the resolver library. A `.invalid` name can still be sent to the
+    // machine's DNS server, whose silence reads as a connect timeout.
+    const unresolvableHost = `${"x".repeat(64)}.invalid`;
     const rows = [
       { model: "cause-refused", endpoint: `http://127.0.0.1:${refusedPort}` },
-      { model: "cause-dns", endpoint: "http://aisix-guardrail-e2e.invalid" },
+      { model: "cause-dns", endpoint: `http://${unresolvableHost}` },
     ];
     for (const row of rows) {
       const model = await seed.createModel({
@@ -151,6 +155,8 @@ describe("guardrail call failure logs its underlying cause", () => {
         res.end(JSON.stringify({ error: { message: `invalid input: ${raw}` } }));
       });
     });
+    echoServer.keepAliveTimeout = 120_000;
+    echoServer.headersTimeout = 125_000;
     const echoPort = await pickFreePort();
     await new Promise<void>((resolve) =>
       echoServer!.listen(echoPort, "127.0.0.1", resolve),
@@ -229,6 +235,8 @@ describe("guardrail call failure logs its underlying cause", () => {
         res.end(JSON.stringify({ embedding: raw, inputTextTokenCount: 1 }));
       });
     });
+    decodeServer.keepAliveTimeout = 120_000;
+    decodeServer.headersTimeout = 125_000;
     const decodePort = await pickFreePort();
     await new Promise<void>((resolve) =>
       decodeServer!.listen(decodePort, "127.0.0.1", resolve),
@@ -322,6 +330,8 @@ describe("guardrail call failure logs its underlying cause", () => {
         );
       });
     });
+    dimsServer.keepAliveTimeout = 120_000;
+    dimsServer.headersTimeout = 125_000;
     const dimsPort = await pickFreePort();
     await new Promise<void>((resolve) =>
       dimsServer!.listen(dimsPort, "127.0.0.1", resolve),

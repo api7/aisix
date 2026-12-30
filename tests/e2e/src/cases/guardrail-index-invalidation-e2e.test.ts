@@ -12,18 +12,17 @@ import {
   waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
+  waitStatusConfigSynced,
 } from "../harness/index.js";
 
 // E2E for what invalidates the runtime guardrail index (AISIX-Cloud#1542).
 //
-// The index is rebuilt lazily, on the first request that resolves a
-// guardrail after the configuration changed, on the worker thread serving
-// that request — and building it constructs one runtime instance per
-// enabled attachment, each with its own HTTP client. So "what counts as a
-// change" is a latency question, not a bookkeeping one: while the index
-// keyed on the single global snapshot version, one API-key edit made every
-// worker reconstruct every attachment before it could answer anything,
-// liveness probes included.
+// Building the index constructs runtime instances, some with their own HTTP
+// client, as part of applying the configuration that changed. So "what
+// counts as a change" is a question of how long a configuration takes to
+// apply, not a bookkeeping one: while the index keyed on the single global
+// snapshot version, one API-key edit made the gateway reconstruct every
+// attachment.
 //
 // The three things a spec has to hold apart here:
 //   - a write to a resource the index does not read must not rebuild it;
@@ -87,6 +86,8 @@ async function startGuardMock(): Promise<GuardMock> {
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -110,6 +111,7 @@ describe("guardrail index invalidation", () => {
   let etcdReachable = false;
   let guardrailID = "";
   let lateModelID = "";
+  let pkID = "";
 
   function rebuilds(): number {
     return app!
@@ -121,10 +123,10 @@ describe("guardrail index invalidation", () => {
   /**
    * A chat, and the barrier that makes `rebuilds()` exact right after it.
    *
-   * The rebuild line is written while the request resolves its
-   * guardrails, so it is queued before that request's own access-log
-   * line; the log queue and its writer thread are both FIFO, so once the
-   * access line is visible every rebuild the request caused is too. That
+   * The rebuild line is written before the configuration it belongs to is
+   * published, so it is queued before the access-log line of any request
+   * that configuration serves; the log queue and its writer thread are both FIFO, so once the
+   * access line is visible every rebuild up to that point is too. That
    * is what lets the counts below assert "exactly N" rather than "at
    * least N" — including the ones whose point is that NOTHING rebuilt.
    */
@@ -144,9 +146,7 @@ describe("guardrail index invalidation", () => {
   // Gate on a caller key seeded AFTER the write under test: etcd delivers
   // in revision order, so that key authenticating implies the write ahead
   // of it is in the snapshot. Gating on the enforcement itself would turn
-  // a broken invalidation into a 30s timeout instead of an assertion, and
-  // `listModels` resolves no guardrail, so the gate cannot consume the
-  // rebuild the next assertion counts.
+  // a broken invalidation into a 30s timeout instead of an assertion.
   async function propagated(tag: string): Promise<void> {
     const plaintext = `sk-guardrail-index-gate-${tag}`;
     await seed!.createApiKey({
@@ -175,6 +175,7 @@ describe("guardrail index invalidation", () => {
       api_key: "sk-mock",
       api_base: `${upstream.baseUrl}/v1`,
     });
+    pkID = pk.id;
     const model = (display_name: string) => ({
       display_name,
       provider: "openai",
@@ -229,9 +230,8 @@ describe("guardrail index invalidation", () => {
   test("an unrelated write does not rebuild the index; an attachment write does, once", async (ctx) => {
     if (!etcdReachable) ctx.skip();
 
-    // Warm: the first request that resolves a guardrail builds the index,
-    // and the guardrail must actually be in force before anything below
-    // means anything.
+    // The guardrail must actually be in force before anything below means
+    // anything.
     expect(await chat(SCREENED_MODEL, BLOCK_MARKER)).toBe(422);
     const callsAfterWarm = guard!.calls;
     expect(callsAfterWarm).toBeGreaterThan(0);
@@ -288,5 +288,72 @@ describe("guardrail index invalidation", () => {
     expect(rebuilds()).toBe(afterWarm + 2);
     // The scope that was configured all along is untouched by either.
     expect(await chat(SCREENED_MODEL, BLOCK_MARKER)).toBe(422);
+  });
+
+  test("a rule whose new version cannot be built stays in force as it was", async (ctx) => {
+    if (!etcdReachable) ctx.skip();
+
+    const rule = (value: string, extra = {}) => ({
+      name: "gi-regex",
+      kind: "keyword",
+      hook_point: "input",
+      patterns: [{ kind: "regex", value }],
+      ...extra,
+    });
+    const rejected = async () => {
+      await waitStatusConfigSynced(app!.metricsUrl, seed!);
+      const res = await fetch(`${app!.metricsUrl}/status/config`);
+      return ((await res.json()) as {
+        rejected: Array<{ resource_id: string; last_error: string; serving_stale_since?: string }>;
+      }).rejected;
+    };
+    const { id } = await seed!.createGuardrail(rule("^first-[0-9]+$"), { attach: false });
+    const target = await seed!.createModel({
+      display_name: "gi-regex-model",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pkID,
+    });
+    await seed!.attachGuardrailToModel(id, target.id);
+    await seed!.createApiKey({ key_hash: hash("sk-gi-regex"), allowed_models: ["gi-regex-model"] });
+    const caller = new ProxyClient(app!.proxyUrl, "sk-gi-regex");
+    const send = async (content: string) =>
+      (await caller.chat({ model: "gi-regex-model", messages: [{ role: "user", content }] })).status;
+    await waitConfigPropagation(async () => (await caller.listModels()).status === 200);
+    expect(await send("first-1")).toBe(422);
+    expect(await rejected()).toEqual([]);
+
+    await seed!.update("guardrails", id, rule("first-[("));
+    await propagated("broken-once");
+    expect(await send("first-1")).toBe(422);
+    expect(await send("hello")).toBe(200);
+    const [once] = await rejected();
+    expect(once).toMatchObject({
+      resource_id: id,
+      last_error: expect.stringContaining("invalid_regex"),
+      serving_stale_since: expect.any(String),
+    });
+
+    // A second broken version is no newer good one.
+    await seed!.update("guardrails", id, rule("second-[("));
+    await propagated("broken-twice");
+    expect(await send("first-1")).toBe(422);
+    expect((await rejected())[0].serving_stale_since).toBe(once.serving_stale_since);
+    const metrics = await (await fetch(`${app!.metricsUrl}/metrics`)).text();
+    expect(metrics).toMatch(/aisix_config_stale_served_resources\{kind="guardrails"\} 1\b/);
+
+    await seed!.update("guardrails", id, rule("^second-[0-9]+$"));
+    await propagated("repaired");
+    expect(await send("first-1")).toBe(200);
+    expect(await send("second-1")).toBe(422);
+    expect(await rejected()).toEqual([]);
+
+    // Switched off, then broken: the version before the switch is not back.
+    await seed!.update("guardrails", id, rule("^second-[0-9]+$", { enabled: false }));
+    await propagated("disabled");
+    await seed!.update("guardrails", id, rule("second-[("));
+    await propagated("broken-from-disabled");
+    expect(await send("second-1")).toBe(200);
+    expect((await rejected())[0].serving_stale_since).toBeUndefined();
   });
 });

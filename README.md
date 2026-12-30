@@ -6,7 +6,7 @@
 
 **One OpenAI-compatible API in front of every model.** Route, govern, secure, cache, and
 observe all your LLM and AI-agent traffic from a single control point — shipped as one
-static binary with low per-request overhead. Run it in your infrastructure for free,
+binary with low per-request overhead. Run it in your infrastructure for free,
 forever.
 
 *Built by the original creators of [Apache APISIX](https://apisix.apache.org/).*
@@ -36,7 +36,7 @@ Anthropic, Google Gemini, AWS Bedrock, Azure OpenAI, DeepSeek, and any OpenAI-co
 endpoint. It gives platform teams one place to route, govern, secure, and observe LLM
 traffic, with first-class SSE streaming and low gateway overhead.
 
-It runs as a **single static binary** — low cold-start, lock-free config reads, and hot
+It runs as a **single binary** — low cold-start, lock-free config reads, and hot
 configuration reloads with no restarts: declare resources in one `resources.yaml` and
 reload on `SIGHUP`, or point the gateway at etcd for a multi-replica cluster. Run the
 gateway in your infrastructure, or connect it to **AISIX Enterprise** or
@@ -55,6 +55,9 @@ for centralized management with team governance, budgets, audit, and a dashboard
 
 One container. No control plane, no database, no configuration store — the gateway reads
 every dynamic resource from one declarative `resources.yaml`.
+
+Put both files in a directory of their own, readable by other users (the container runs
+as uid 10001):
 
 ```yaml
 # config.yaml
@@ -99,9 +102,8 @@ export OPENAI_API_KEY="YOUR_PROVIDER_KEY"
 export CALLER_API_KEY="YOUR_CALLER_KEY"
 export CALLER_API_KEY_SHA256="$(printf %s "$CALLER_API_KEY" | sha256sum | cut -d' ' -f1)"
 
-docker run -d --name aisix \
-  -v "$(pwd)/config.yaml:/etc/aisix/config.yaml:ro" \
-  -v "$(pwd)/resources.yaml:/etc/aisix/resources.yaml:ro" \
+docker run -d --name aisix --stop-timeout 45 \
+  -v "$(pwd):/etc/aisix:ro" \
   -e OPENAI_API_KEY -e CALLER_API_KEY_SHA256 \
   -p 3000:3000 -p 127.0.0.1:9090:9090 \
   ghcr.io/api7/aisix:latest        # proxy → :3000, metrics + status → :9090
@@ -119,7 +121,8 @@ curl http://localhost:3000/v1/chat/completions \
 ```
 
 Edit `resources.yaml` and send `SIGHUP` (`docker kill -s HUP aisix`) to apply changes with
-no restart. The file is loaded exactly as etcd is: a resource that does not load is dropped
+no restart. Mount the directory rather than the single file: most editors save by replacing
+the file, which a single-file mount does not follow. The file is loaded exactly as etcd is: a resource that does not load is dropped
 and reported on `/status/config` while the rest serve, and a file that cannot be read at all
 keeps the last configuration serving. Check a file before booting with
 `aisix validate --resources resources.yaml`.
@@ -137,7 +140,7 @@ For a multi-replica cluster, point the gateway at etcd instead — `resources_fi
 - **One API, every model.** Speak the OpenAI *or* Anthropic wire format in; the gateway
   translates to whichever provider each model points at. Point an OpenAI or Claude SDK at
   one `base_url` and switch models without changing code.
-- **A real gateway, in Rust.** Single static binary, low cold-start, lock-free config reads
+- **A real gateway, in Rust.** Single binary, low cold-start, lock-free config reads
   on the hot path, native streaming.
 - **Open source, free forever.** Apache-2.0 licensed and built to run in your
   infrastructure. Choose AISIX Enterprise or AISIX Cloud when you want centralized
@@ -224,7 +227,7 @@ OpenAI-shaped.
 | `azure-openai` | Azure OpenAI | Azure deployments · api-key / Entra ID |
 
 Plus specialized handling for vendor quirks (e.g. DeepSeek reasoning content) and dedicated
-**rerank / embeddings** vendors (Cohere, Jina). Details in
+**rerank / embeddings** vendors (Cohere, Jina, NVIDIA). Details in
 [adapter protocol families](https://docs.api7.ai/ai-gateway/providers/adapters).
 
 ## ☁️ Choose an AISIX Product
@@ -298,8 +301,9 @@ crates/
 ├── aisix-cache          memory + redis backends
 ├── aisix-redis          shared Redis connection for cache + rate limits
 ├── aisix-guardrails     pre/post content-policy hooks
+├── aisix-hooks          macros a program that embeds the gateway can replace
 ├── aisix-obs            tracing, metrics, access log, exporters
-└── aisix-server         the `aisix` binary — bootstrap + CLI
+└── aisix-server         the `aisix` library and binary — bootstrap + CLI
 ```
 
 ## 🛠️ Development

@@ -24,6 +24,7 @@ tracing.workspace = true
 # Upstream OAuth 2.0 client-credentials token minting (`crate::oauth`) plus
 # header types for the `api_key` transport headers.
 http.workspace = true
+bytes.workspace = true
 reqwest.workspace = true
 url.workspace = true
 # rmcp 1.8.0 builds its transport on the reqwest 0.13 line (the workspace is
@@ -37,6 +38,10 @@ url.workspace = true
 # 401-invalidation integration test fails loudly if the versions ever stop
 # unifying.
 rmcp-reqwest = { package = "reqwest", version = "0.13", default-features = false, features = ["http2"] }
+webpki-root-certs.workspace = true
+# Named by rmcp's HTTP client trait (`crate::upstream_client`), which does not
+# re-export it.
+sse-stream = "0.2.4"
 aws-lc-rs.workspace = true
 hex.workspace = true
 # Path-parameter encoding for OpenAPI-backed tool calls (`crate::openapi`).

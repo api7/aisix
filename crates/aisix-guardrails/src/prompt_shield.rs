@@ -99,14 +99,12 @@ impl PromptShieldGuardrail {
         cfg: &AzureContentSafetyConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Per-call timeout is enforced via tokio::time::timeout in
         // call_api(); the connection layer is the shared one, so a pooled
         // connection expires before a hop in front of the service reaps it.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             // Strip trailing slash so we can always append SHIELD_PATH with
             // a leading slash without getting a double slash.
@@ -117,18 +115,21 @@ impl PromptShieldGuardrail {
             output_fail_open: cfg.output_fail_open,
             timeout: Duration::from_millis(cfg.timeout_ms as u64),
             client: Arc::new(client),
-        }
+        })
     }
 
     /// Check `text` against Prompt Shield, splitting it into ≤10 000-char
     /// chunks. Returns `Block` on the first chunk where
-    /// `attackDetected=true`; returns `Allow` when all chunks pass.
+    /// `attackDetected=true`; returns `Allow` when all chunks pass. Failing
+    /// open, the chunks after a failed one are still checked, unless they would
+    /// fail the same way.
     async fn shield(&self, text: &str, fail_open: bool) -> GuardrailVerdict {
+        let mut verdict = GuardrailVerdict::Allow;
         for chunk in chunk_text(text, MAX_PROMPT_CHARS) {
-            if crate::chunk::is_blank(&chunk) {
+            if crate::chunk::is_blank(chunk) {
                 continue;
             }
-            match self.call_api(&chunk).await {
+            match self.call_api(chunk).await {
                 Ok(true) => {
                     return GuardrailVerdict::block(format!(
                         "azure content safety prompt shield detected attack (row: {})",
@@ -136,10 +137,20 @@ impl PromptShieldGuardrail {
                     ));
                 }
                 Ok(false) => {} // clean — continue to next chunk
-                Err(failure) => return self.handle_failure(failure, fail_open),
+                Err(failure) => {
+                    let repeats = failure.failure.repeats() || failure.refuses_caller();
+                    let failed = self.handle_failure(failure, fail_open);
+                    if failed.is_block() {
+                        return failed;
+                    }
+                    verdict = verdict.merged_with(failed);
+                    if repeats {
+                        break;
+                    }
+                }
             }
         }
-        GuardrailVerdict::Allow
+        verdict
     }
 
     /// POST to the Prompt Shield endpoint. Returns `Ok(true)` if any
@@ -153,8 +164,7 @@ impl PromptShieldGuardrail {
         };
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(&url)
             // Auth header: <https://learn.microsoft.com/en-us/azure/ai-services/content-safety/reference>
             .header("Ocp-Apim-Subscription-Key", &self.api_key)
@@ -255,6 +265,13 @@ enum AcsFailure {
 }
 
 impl AcsFailure {
+    /// Whether a call with another text would fail the same way: the service
+    /// does not answer or takes no more calls. See also
+    /// [`CallFailure::refuses_caller`].
+    fn repeats(&self) -> bool {
+        matches!(self, Self::Timeout | Self::Throttled | Self::IoError)
+    }
+
     fn bypass_tag(&self) -> &'static str {
         match self {
             Self::Timeout => "azure_cs_timeout",
@@ -405,6 +422,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -413,6 +431,7 @@ mod tests {
 
     fn resp(content: &str) -> ChatResponse {
         ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),
@@ -445,6 +464,10 @@ mod tests {
     // -----------------------------------------------------------------------
     // chunk_text
     // -----------------------------------------------------------------------
+
+    fn chunk_text(text: &str, max_chars: usize) -> Vec<&str> {
+        crate::chunk::chunk_text(text, max_chars).collect()
+    }
 
     #[test]
     fn chunk_text_short_input_returns_one_chunk() {
@@ -595,7 +618,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.output_fail_open = true;
-        let g = PromptShieldGuardrail::new("row", &c, GuardrailHookPoint::Both, false);
+        let g = PromptShieldGuardrail::new("row", &c, GuardrailHookPoint::Both, false).unwrap();
         match g.check_output(&resp("model output")).await {
             GuardrailVerdict::Bypass { reason } => assert_eq!(reason, "azure_cs_5xx"),
             other => panic!("expected Bypass(azure_cs_5xx), got {other:?}"),
@@ -940,5 +963,40 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "azure content safety call failed", 200);
+    }
+
+    /// Failing open, one chunk the service could not judge does not let the
+    /// rest of the text through unread; one that every other chunk would get
+    /// too does.
+    #[tokio::test]
+    async fn a_chunk_after_a_failed_one_is_still_checked() {
+        for (failed, want_block) in [
+            (ResponseTemplate::new(503), true),
+            (
+                ResponseTemplate::new(200).set_delay(Duration::from_secs(5)),
+                false,
+            ),
+            (ResponseTemplate::new(400), true),
+            (ResponseTemplate::new(401), false),
+            (ResponseTemplate::new(429), false),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_string_contains("LATER"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "userPromptAnalysis": { "attackDetected": true } })),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(failed)
+                .mount(&server)
+                .await;
+            let mut g = build(&server.uri(), true);
+            g.timeout = Duration::from_millis(300);
+            let text = format!("{}LATER", "a".repeat(MAX_PROMPT_CHARS));
+            assert_eq!(g.check_input(&req(&text)).await.is_block(), want_block);
+        }
     }
 }

@@ -24,7 +24,8 @@ import {
 // - `role_arn` exchanges the base credentials through sts:AssumeRole (a mock
 //   STS reached through AWS_ENDPOINT_URL_STS), skips the exchange when the
 //   base credentials already are that role, and fetches new credentials
-//   before the old ones expire.
+//   before the old ones expire. Requests waiting for one fetch share its
+//   outcome. A shared credentials file is read again for every fetch.
 // - A secret whose fields do not match its auth_type is refused before any
 //   upstream is called, without echoing the secret.
 // - The Bedrock guardrail's `aws_credentials` offers the same modes.
@@ -49,7 +50,7 @@ function signer(r: { headers: Record<string, string> }): string | undefined {
 }
 
 async function listen(
-  handler: (r: Received) => { status?: number; headers?: Record<string, string>; body: unknown },
+  handler: (r: Received) => { status?: number; headers?: Record<string, string>; body: unknown } | undefined,
 ): Promise<{ server: Server; url: string; received: Received[] }> {
   const received: Received[] = [];
   const server = createServer((req: IncomingMessage, res) => {
@@ -72,12 +73,15 @@ async function listen(
       };
       received.push(r);
       const reply = handler(r);
+      if (!reply) return; // never answered
       res.writeHead(reply.status ?? 200, { "content-type": "application/json", ...(reply.headers ?? {}) });
       res.end(
         typeof reply.body === "string" || Buffer.isBuffer(reply.body) ? reply.body : JSON.stringify(reply.body),
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -86,6 +90,7 @@ async function listen(
 
 async function close(server: Server | undefined) {
   if (!server) return;
+  server.closeAllConnections();
   await new Promise<void>((resolve) => server.close(() => resolve()));
 }
 
@@ -140,6 +145,7 @@ async function startSts() {
     }
     if (call.action === "AssumeRole") {
       const role = (call.roleArn ?? "").split("/").pop() ?? "";
+      if (role === "Silent") return undefined;
       // `Flaky` issues one set inside the refresh margin, then fails.
       const failing = role === "Flaky" && (issued.get(role) ?? 0) >= 1;
       if (role === "Denied" || role === "Broken" || failing) {
@@ -272,6 +278,7 @@ const PROVIDER_KEYS: Record<string, Record<string, unknown>> = {
   },
   denied: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Denied`, region: "us-east-1" },
   flaky: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Flaky`, region: "us-east-1" },
+  silent: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Silent`, region: "us-east-1" },
   broken: { auth_type: "default_chain", role_arn: `arn:aws:iam::${ACCOUNT}:role/Broken`, region: "us-east-1" },
   plain: { access_key_id: PLAIN_STATIC_KEY, secret_access_key: "plain-secret", region: "us-east-1" },
   badapikey: { auth_type: "api_key", region: "us-east-1" },
@@ -470,6 +477,16 @@ describe("Bedrock provider key authentication modes", () => {
     expect(assumes.length).toBeGreaterThanOrEqual(2);
   });
 
+  test("requests waiting on an STS that never answers fail together", async (ctx) => {
+    if (skip(ctx)) return;
+    const started = Date.now();
+    const answers = await Promise.all([0, 1, 2].map(() => chat("silent-llama")));
+    for (const r of answers) expect(r.status, r.text).toBe(504);
+    // One fetch gives up after 10 s; one each, in turn, would take 30 s.
+    expect(Date.now() - started).toBeLessThan(19_000);
+    expect(sts!.calls.filter((c) => c.roleArn?.endsWith("/Silent"))).toHaveLength(1);
+  }, 60_000);
+
   test("assumed credentials close to expiry are refreshed before the next request signs", async (ctx) => {
     if (skip(ctx)) return;
     const signers: string[] = [];
@@ -662,12 +679,13 @@ describe("Bedrock default chain on web identity (IRSA)", () => {
     writeFileSync(tokenFile, "header.payload.signature");
     bedrock = await listen(bedrockReply);
     sts = await startSts();
-    const env = awsEnv(sts.url);
-    delete env.AWS_ACCESS_KEY_ID;
-    delete env.AWS_SECRET_ACCESS_KEY;
     app = await spawnApp({
       extraEnv: {
-        ...env,
+        ...awsEnv(sts.url),
+        // Not even the ones this process has: they win over web identity.
+        AWS_ACCESS_KEY_ID: undefined,
+        AWS_SECRET_ACCESS_KEY: undefined,
+        AWS_SESSION_TOKEN: undefined,
         AWS_ROLE_ARN: `arn:aws:iam::${ACCOUNT}:role/WebRole`,
         AWS_WEB_IDENTITY_TOKEN_FILE: tokenFile,
       },
@@ -719,5 +737,87 @@ describe("Bedrock default chain on web identity (IRSA)", () => {
     expect(res.status, text).toBe(200);
     expect(signer(bedrock!.received[bedrock!.received.length - 1])).toBe("ASIA-web-1");
     expect(sts!.calls.map((c) => c.action)).toEqual(["AssumeRoleWithWebIdentity"]);
+  });
+});
+
+describe("Bedrock default chain on a shared credentials file", () => {
+  let app: SpawnedApp | undefined;
+  let bedrock: Awaited<ReturnType<typeof listen>> | undefined;
+  let sts: Awaited<ReturnType<typeof startSts>> | undefined;
+  let etcdReachable = false;
+  const credentialsFile = join(tmpdir(), `aisix-e2e-aws-credentials-${randomUUID()}`);
+  const writeKey = (id: string) =>
+    writeFileSync(credentialsFile, `[default]\naws_access_key_id = ${id}\naws_secret_access_key = secret-${id}\n`);
+
+  beforeAll(async () => {
+    const etcd = new EtcdClient();
+    etcdReachable = await etcd.ping();
+    if (!etcdReachable) return;
+    bedrock = await listen(bedrockReply);
+    sts = await startSts();
+    app = await spawnApp({
+      extraEnv: {
+        ...awsEnv(sts.url),
+        AWS_ACCESS_KEY_ID: "",
+        AWS_SECRET_ACCESS_KEY: "",
+        AWS_SESSION_TOKEN: "",
+        AWS_SHARED_CREDENTIALS_FILE: credentialsFile,
+      },
+    });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "auth-file-pk",
+      provider: "bedrock",
+      adapter: "bedrock",
+      // The role's credentials are always close to expiry, so every request
+      // fetches again, starting from the file's keys.
+      api_key: JSON.stringify({
+        auth_type: "default_chain",
+        role_arn: `arn:aws:iam::${ACCOUNT}:role/ShortLived`,
+        region: "us-east-1",
+      }),
+      api_base: bedrock.url,
+    });
+    await seed.createModel({
+      display_name: "file-llama",
+      provider: "bedrock",
+      model_name: MODELS.llama,
+      provider_key_id: pk.id,
+    });
+    await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: ["file-llama"] });
+    await waitConfigPropagation(async () => {
+      const r = await fetch(`${app!.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
+      await r.text();
+      return r.status === 200;
+    });
+  });
+
+  afterAll(async () => {
+    await app?.exit();
+    await close(bedrock?.server);
+    await close(sts?.server);
+    rmSync(credentialsFile, { force: true });
+  });
+
+  test("a file added after startup, and one rotated later, take effect without a restart", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+    const chat = async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "file-llama", messages: [{ role: "user", content: "hello" }] }),
+      });
+      return { status: res.status, text: await res.text() };
+    };
+    expect((await chat()).status).not.toBe(200);
+    for (const key of ["AKIDFROMFILE00000001", "AKIDFROMFILE00000002"]) {
+      writeKey(key);
+      const { status, text } = await chat();
+      expect(status, text).toBe(200);
+      expect(sts!.calls.filter((c) => c.action === "AssumeRole").pop()?.signer).toBe(key);
+    }
   });
 });

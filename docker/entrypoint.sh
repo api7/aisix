@@ -5,10 +5,10 @@
 # /etc/aisix/config.yaml). Two intended modes:
 #
 #   Standalone — operator mounts their own config:
-#       docker run -v ./config.yaml:/etc/aisix/config.yaml ghcr.io/api7/aisix:dev
+#       docker run --stop-timeout 45 -v ./config.yaml:/etc/aisix/config.yaml ghcr.io/api7/aisix:dev
 #
 #   Managed (connected to AISIX Enterprise or AISIX Cloud) — use the baked-in template + env vars:
-#       docker run \
+#       docker run --stop-timeout 45 \
 #         -e AISIX_CONFIG_PATH=/etc/aisix/config.managed.yaml \
 #         -e AISIX_MANAGED__CP_BASE_URL \
 #         -e AISIX_MANAGED__CP_ETCD_ENDPOINT \

@@ -149,6 +149,24 @@ pub const CREDENTIAL_SLOT_HEADERS: &[&str] = &[
     "x-goog-api-key",       // Gemini API key
 ];
 
+/// The [`CREDENTIAL_SLOT_HEADERS`] an API reads its caller's key or token
+/// from.
+const API_CREDENTIAL_HEADERS: &[&str] =
+    &["api-key", "authorization", "x-api-key", "x-goog-api-key"];
+
+/// Whether the caller headers forwarded to an upstream include an API
+/// credential.
+///
+/// A surface that rebuilds the outbound message then sends that one alone and
+/// leaves out the credential the gateway holds, whichever slot either is in:
+/// an upstream that got both would pick between two identities. A
+/// `passthrough_route` may send both.
+pub fn brings_api_credential(forwarded: &[(HeaderName, HeaderValue)]) -> bool {
+    forwarded
+        .iter()
+        .any(|(name, _)| API_CREDENTIAL_HEADERS.contains(&name.as_str()))
+}
+
 /// Trace-context headers, which a glob never sweeps in.
 ///
 /// The caller's `traceparent` names a span in the CALLER's trace. Relayed

@@ -156,12 +156,13 @@ impl StreamEnd {
                 .entry(candidate.index.unwrap_or(fallback))
                 .or_default() |= finished;
         }
-        self.complete = reports_full_usage
-            && if self.saw_prompt_block {
-                !self.saw_candidate
-            } else {
-                self.finished_candidates(expected)
-            };
+        // A blocked prompt is answered in full by its feedback, with no
+        // candidate count to report.
+        self.complete = if self.saw_prompt_block {
+            !self.saw_candidate
+        } else {
+            reports_full_usage && self.finished_candidates(expected)
+        };
     }
 
     fn finished_candidates(&self, expected: NonZeroU32) -> bool {

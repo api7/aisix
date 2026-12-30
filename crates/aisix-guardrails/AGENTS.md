@@ -43,6 +43,21 @@ halve the slots → halve the text), so keep that property if you touch
 it. A batch budget is not a limit — it is what to try after a refusal,
 and it may be larger than the account's real ceiling.
 
+## Where nothing says what to do, let the request through and say so
+
+Where no standard says what a guardrail must do in a case (no provider
+contract, no released and documented behaviour), choose the lenient outcome
+that keeps the request succeeding, and make what was not enforced visible in
+the log and the usage event. Do not add a refusal for such a case: a stricter
+behaviour is added later as a setting, when there is an actual need.
+
+A `block` verdict still blocks, `fail_open: false` still holds when a check
+could not be made, and a documented refusal stays as it is.
+
+Example: a mask that cannot be placed (on an object key or a number, or one
+the provider does not attribute to a text) is applied where it can be, and the
+rest is released (`SegmentsOutcome::unplaced`, reported as `mask_unsupported`).
+
 ## Fail policies default closed
 
 `fail_open`, `output_fail_open` and `on_buffer_exceeded` all default to

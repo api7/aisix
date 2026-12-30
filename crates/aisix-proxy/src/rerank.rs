@@ -5,7 +5,8 @@
 //! chat completions. The body is forwarded verbatim after rewriting the
 //! `model` field to the upstream model name, and the response is relayed
 //! verbatim except for that same field, restamped back to the name the
-//! caller addressed (`model_echo`).
+//! caller addressed (`model_echo`). NVIDIA's ranking API takes and answers
+//! another shape, converted both ways in [`crate::nvidia_rerank`].
 //!
 //! The upstream path and credential depend on the target provider.
 
@@ -84,7 +85,7 @@ pub async fn rerank(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(mut body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -178,8 +179,6 @@ pub async fn rerank(
                 &routing.attempts,
                 /* terminal_last */ false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // Issue #405: emit UsageEvent so cp-api's budget ledger
@@ -264,8 +263,6 @@ pub async fn rerank(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -285,6 +282,7 @@ pub async fn rerank(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -295,28 +293,45 @@ pub async fn rerank(
 }
 
 /// Build a [`ChatFormat`](aisix_gateway::ChatFormat) of user messages from
-/// the rerank `query` + `documents` so the input guardrail chain can scan
-/// them (#545). Documents may be plain strings or `{ "text": ... }`
-/// objects; both are collected. Never sent upstream.
+/// what the caller asks and the text it ranks, so the input guardrail chain
+/// can scan them (#545): `query`, `instruction` and `documents`, an object by
+/// its string `text`. Its other fields are the caller's data and are not
+/// read. Never sent upstream.
 fn rerank_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat {
-    let mut messages = Vec::new();
-    if let Some(q) = body.get("query").and_then(|v| v.as_str()) {
-        if !q.is_empty() {
-            messages.push(aisix_gateway::ChatMessage::user(q.to_string()));
-        }
-    }
-    if let Some(docs) = body.get("documents").and_then(|v| v.as_array()) {
-        for d in docs {
-            let text = d
-                .as_str()
-                .or_else(|| d.get("text").and_then(|t| t.as_str()))
-                .unwrap_or("");
-            if !text.is_empty() {
-                messages.push(aisix_gateway::ChatMessage::user(text.to_string()));
-            }
-        }
-    }
+    let query = body.get("query").and_then(content_string);
+    let instruction = body.get("instruction").and_then(Value::as_str);
+    let documents = body.get("documents").and_then(Value::as_array);
+    let messages = query
+        .into_iter()
+        .chain(instruction)
+        .chain(documents.into_iter().flatten().filter_map(content_string))
+        .filter(|text| !text.is_empty())
+        .map(aisix_gateway::ChatMessage::user)
+        .collect();
     aisix_gateway::ChatFormat::new(model, messages)
+}
+
+/// The text a model reads from one `documents` entry: a string itself, an
+/// object's `text`, and the JSON text of an entry with neither a `text` nor
+/// an `image` field. `None` for an entry whose content is not text.
+pub(crate) fn document_text(document: &Value) -> Option<std::borrow::Cow<'_, str>> {
+    if let Some(text) = document.as_str() {
+        return Some(text.into());
+    }
+    if has_document_fields(document) {
+        return Some(document.get("text")?.as_str()?.into());
+    }
+    Some(document.to_string().into())
+}
+
+/// The one string an entry's content is, when it is one.
+fn content_string(entry: &Value) -> Option<&str> {
+    entry.as_str().or_else(|| entry.get("text")?.as_str())
+}
+
+/// Whether a `documents` entry is an object naming its own content.
+pub(crate) fn has_document_fields(document: &Value) -> bool {
+    document.get("text").is_some() || document.get("image").is_some()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -361,18 +376,26 @@ async fn dispatch(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let resolved_chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let resolved_chain = state.resolve_guardrails(&guardrail_ctx);
     // Record which guardrails govern this request (#379 parity) so the emitted
     // UsageEvent surfaces them in Logs, like chat / messages. Empty when no
     // guardrail is attached.
     let applied_guardrails = resolved_chain.applied().to_vec();
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
-    if !resolved_chain.is_empty() {
-        let chat = rerank_input_to_chat(&model_name, &*body);
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-        monitor_hits.extend(hits);
+    let mut redactions = crate::redact::RedactionCounts::new();
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
+        // A mask rewrites the body in place, before it is forwarded (#932).
+        let verdict = crate::redact::screen_request_body(
+            &resolved_chain,
+            &model_name,
+            body,
+            &mut redactions,
+            &mut monitor_hits,
+            |body| rerank_input_to_chat(&model_name, body),
+            crate::redact::redact_rerank_request,
+        )
+        .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -400,10 +423,6 @@ async fn dispatch(
         }
     }
 
-    // #932/#696: mask-action PII rules rewrite `query` + `documents[]` in
-    // place AFTER the block check passes, BEFORE the body is forwarded
-    // upstream. Pre-#696 a mask-action detector was a silent no-op here.
-    let redactions = crate::redact::redact_rerank_request(&resolved_chain, body);
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
     // Content capture (#700): the client-facing request body
@@ -488,6 +507,7 @@ async fn dispatch(
                 }
 
                 let azure_cohere = pk_entry.value.uses_azure_cohere();
+                let nvidia = !azure_cohere && provider_label == "nvidia";
                 let api_base = pk_entry.value.api_base.as_deref().unwrap_or_default();
                 let attempt_started = Instant::now();
                 let tracker = &state.runtime_status;
@@ -503,37 +523,48 @@ async fn dispatch(
                         &pk_entry.value,
                         CohereOperation::Rerank,
                     )?;
-                    let credential = aisix_gateway::upstream_http::with_deadline(
-                        timeouts.request,
-                        attempt_started,
-                        resolve_credential(&pk_entry.value.api_key),
-                    )
-                    .await
-                    .map_err(|err| {
-                        ProxyError::Bridge(crate::cooldown::note_failure(
-                            tracker,
-                            model_id,
-                            cooldown_cfg,
-                            err,
-                        ))
-                    })?;
+                    let credential = resolve_credential(&pk_entry.value.api_key, timeouts.request)
+                        .await
+                        .map_err(|err| {
+                            ProxyError::Bridge(crate::cooldown::note_failure(
+                                tracker,
+                                model_id,
+                                cooldown_cfg,
+                                err,
+                            ))
+                        })?;
                     (url, cohere_auth_header(&credential)?)
                 } else {
-                    let url = aisix_gateway::url_cache::cached_endpoint_url(
-                        &pk_entry.id,
-                        "proxy/rerank",
-                        &[api_base, &provider_label],
-                        || {
-                            rerank_url(&provider_label, api_base).ok_or_else(|| {
-                                ProxyError::InvalidRequest(format!(
-                                    "/v1/rerank does not support {}. Supported upstreams are \
-                                     OpenAI, Cohere, Jina, OpenRouter, Vercel, Azure with Cohere \
-                                     enabled, and Cohere Rerank on Amazon Bedrock",
-                                    crate::routing::refused_model_label(model_name, model),
+                    let url = if nvidia {
+                        aisix_gateway::url_cache::cached_model_endpoint_url(
+                            &pk_entry.id,
+                            "proxy/rerank/nvidia",
+                            &upstream_model,
+                            &[api_base],
+                            || {
+                                Ok::<_, ProxyError>(crate::nvidia_rerank::endpoint_url(
+                                    api_base,
+                                    &upstream_model,
                                 ))
-                            })
-                        },
-                    )?;
+                            },
+                        )?
+                    } else {
+                        aisix_gateway::url_cache::cached_endpoint_url(
+                            &pk_entry.id,
+                            "proxy/rerank",
+                            &[api_base, &provider_label],
+                            || {
+                                rerank_url(&provider_label, api_base).ok_or_else(|| {
+                                    ProxyError::InvalidRequest(format!(
+                                        "/v1/rerank does not support {}. Supported upstreams are \
+                                         OpenAI, Cohere, Jina, NVIDIA, OpenRouter, Vercel, Azure \
+                                         with Cohere enabled, and Cohere Rerank on Amazon Bedrock",
+                                        crate::routing::refused_model_label(model_name, model),
+                                    ))
+                                })
+                            },
+                        )?
+                    };
                     let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
                     let auth =
                         HeaderValue::from_str(&format!("Bearer {api_key}")).map_err(|e| {
@@ -543,9 +574,23 @@ async fn dispatch(
                         })?;
                     (url, auth)
                 };
+                let nvidia_options = nvidia
+                    .then(|| {
+                        crate::nvidia_rerank::Options::new(
+                            base_body,
+                            pk_entry.value.request.as_ref(),
+                        )
+                    })
+                    .transpose()?;
                 // This attempt's body exists only as its wire bytes past this
                 // block (see `crate::util::outbound_json`).
-                let body = if azure_cohere {
+                let body = if let Some(options) = &nvidia_options {
+                    crate::util::outbound_json(&crate::nvidia_rerank::request(
+                        base_body,
+                        &upstream_model,
+                        options,
+                    )?)?
+                } else if azure_cohere {
                     let mut body = aisix_provider_openai::cohere::native_rerank_body(
                         base_body,
                         pk_entry.value.request.as_ref(),
@@ -604,8 +649,8 @@ async fn dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source("authorization");
+                    "authorization",
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -661,7 +706,7 @@ async fn dispatch(
                                     tracker,
                                     model_id,
                                     cooldown_cfg,
-                                    aisix_gateway::upstream_body_read_error(&e),
+                                    aisix_gateway::upstream_body_read_error(&e, send_started),
                                 )
                             })?;
                         Ok((upstream_headers, body_bytes))
@@ -671,6 +716,23 @@ async fn dispatch(
                 {
                     Ok(v) => v,
                     Err(err) => return Err(ProxyError::Bridge(err)),
+                };
+                // Converted inside the attempt, so a 2xx that answers no
+                // rankings fails this target instead of marking it healthy.
+                let body_bytes = match &nvidia_options {
+                    Some(options) => {
+                        crate::nvidia_rerank::response(&body_bytes, base_body, options).map_err(
+                            |err| {
+                                ProxyError::Bridge(crate::cooldown::note_failure(
+                                    tracker,
+                                    model_id,
+                                    cooldown_cfg,
+                                    err,
+                                ))
+                            },
+                        )?
+                    }
+                    None => body_bytes,
                 };
                 Ok((
                     upstream_headers,
@@ -685,7 +747,9 @@ async fn dispatch(
     .await;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(&*body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(&*body).unwrap_or_default()
+    });
     let crate::routing::Dispatched {
         value: (upstream_headers, body_bytes, provider_label, pk_id, upstream_model),
         target,
@@ -753,14 +817,8 @@ async fn dispatch(
 
     // Content capture (#700): the relayed response bytes are the JSON the
     // caller sees; non-UTF-8 (unexpected) degrades to lossy text.
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &String::from_utf8_lossy(&body_bytes),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content =
+        captured_prompt.map(|request| request.answered(&String::from_utf8_lossy(&body_bytes)));
 
     let mut resp = axum::response::Response::new(axum::body::Body::from(body_bytes));
 
@@ -920,6 +978,7 @@ fn emit_usage_event(
     crate::usage_attr::apply_pk_telemetry(&mut event, pk);
     crate::usage_attr::apply_winning_attempt(&mut event, winner);
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, true, audit);
     let usage_model =
         crate::usage_attr::usage_event_model_label(snap, &event.requested_model).into_owned();
     crate::usage_attr::emit_usage(
@@ -958,6 +1017,7 @@ fn emit_usage_event(
     );
 }
 /// Only vendors with a compatible HTTP rerank route have a built-in base.
+/// NVIDIA's is [`crate::nvidia_rerank::endpoint_url`].
 fn rerank_url(provider: &str, api_base: &str) -> Option<String> {
     let default_base = match provider {
         "openai" => "https://api.openai.com",
@@ -1059,6 +1119,36 @@ mod tests {
         assert_eq!(super::rerank_url("custom", "https://example.com/v1"), None);
     }
 
+    #[test]
+    fn guardrails_read_the_query_the_instruction_and_the_text_of_documents() {
+        let texts = |body: serde_json::Value| -> Vec<String> {
+            let chat = super::rerank_input_to_chat("m", &body);
+            chat.messages
+                .iter()
+                .map(|m| m.content_str().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            texts(serde_json::json!({
+                "query": {"text": "Q", "note": "unread"},
+                "instruction": "I",
+                "documents": [
+                    "A",
+                    {"text": "B", "id": 1, "title": "unread"},
+                    {"title": "unread"},
+                    {"image": "data:x"},
+                    {"text": ["unread"]},
+                    42,
+                ]
+            })),
+            ["Q", "I", "A", "B"]
+        );
+        assert_eq!(
+            texts(serde_json::json!({"query": "Q", "instruction": {"text": "unread"}})),
+            ["Q"]
+        );
+    }
+
     fn cfg() -> ProxyConfig {
         ProxyConfig {
             addr: "127.0.0.1:0".into(),
@@ -1069,7 +1159,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }
@@ -1396,6 +1485,7 @@ mod tests {
         assert!(message.contains("OpenAI"), "got {message:?}");
         assert!(message.contains("Cohere"), "got {message:?}");
         assert!(message.contains("Jina"), "got {message:?}");
+        assert!(message.contains("NVIDIA"), "got {message:?}");
     }
 
     /// Issue #213 Phase 2: a Model with `provider: "jina"` MUST

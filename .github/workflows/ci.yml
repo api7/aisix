@@ -33,6 +33,8 @@ jobs:
       # a release tag, which no PR run can reach.
       - name: Test the release-tag :latest comparison
         run: scripts/is-latest-release-test.sh
+      - name: Test license compliance checker
+        run: python3 -B -m unittest discover -s scripts -p 'test_check_licenses.py'
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -50,12 +52,12 @@ jobs:
         working-directory: tests/e2e
         run: pnpm exec tsc --noEmit
       - uses: ./.github/actions/setup-rust
-        with:
-          components: rustfmt clippy
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check runtime dependency licenses
+        run: python3 scripts/check-licenses.py
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -78,7 +80,27 @@ jobs:
         with:
           tool: cargo-deny
       - name: cargo deny check advisories
-        run: cargo deny --locked check -W unmaintained -W unsound -W notice advisories
+        run: cargo deny --locked --all-features check -W unmaintained -W unsound -W notice advisories
+
+  license-check-arm64:
+    # Cargo resolves [build-dependencies] for the host architecture, and
+    # docker-image.yml builds natively on both ubuntu-24.04 (amd64) and
+    # ubuntu-24.04-arm (arm64). Running the license gate natively on arm64
+    # ensures arm64-specific build-helper dependencies are verified in CI
+    # alongside the amd64 lint job.
+    name: license check (arm64)
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: Test license compliance checker
+        run: python3 -B -m unittest discover -s scripts -p 'test_check_licenses.py'
+      - name: Check runtime dependency licenses (native arm64 host)
+        run: python3 scripts/check-licenses.py
 
   schema-drift:
     name: schema drift (resources)
@@ -265,8 +287,6 @@ jobs:
           nohup bash -c 'scripts/rust-unit-services.sh > /tmp/rust-unit-services.log 2>&1; echo $? > /tmp/rust-unit-services.rc' \
             > /dev/null 2>&1 &
       - uses: ./.github/actions/setup-rust
-        with:
-          components: llvm-tools-preview
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -277,7 +297,8 @@ jobs:
           tool: cargo-llvm-cov
       - name: Wait for the test servers
         run: |
-          for _ in $(seq 180); do
+          # Longer than registry-retry.sh can take over the Redis image.
+          for _ in $(seq 900); do
             [ -s /tmp/rust-unit-services.rc ] && break
             sleep 1
           done
@@ -318,21 +339,27 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       # The e2e shards split the suite by the durations the latest main run
-      # recorded (e2e-gate saves them). Looked up once, here, so every shard
-      # of this run reads the same entry even if main saves a newer one
-      # meanwhile: shards planning from different timings would run some
-      # files twice and others never.
-      - name: find the e2e shard timings
+      # recorded (e2e-gate saves them). Restored once, here, and handed to
+      # the shards as an artifact: shards planning from different timings
+      # would run some files twice and others never, and the cache entry can
+      # be evicted before the shards start.
+      - name: restore the e2e shard timings
         id: e2e-timings
         uses: actions/cache/restore@v6
         with:
           path: tests/e2e/.shard-timings
-          key: e2e-shard-timings-${{ github.run_id }}
-          restore-keys: e2e-shard-timings-
-          lookup-only: true
-      - uses: ./.github/actions/setup-rust
+          key: e2e-file-timings-${{ github.run_id }}
+          restore-keys: e2e-file-timings-
+      - uses: actions/upload-artifact@v7
+        if: steps.e2e-timings.outputs.cache-matched-key != ''
         with:
-          components: llvm-tools-preview
+          name: e2e-shard-timings
+          path: tests/e2e/.shard-timings
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2.9.3
         with:
@@ -402,7 +429,7 @@ jobs:
         run: pnpm exec vitest run src/cases/tls-fips-e2e.test.ts
 
   e2e:
-    name: e2e (vitest, ${{ matrix.serving }}, ${{ matrix.shard }}) + coverage
+    name: e2e (vitest, ${{ matrix.shard }}) + coverage
     needs: [build-bin]
     runs-on: ubuntu-latest
     # Explicit, so the job's token stays read-only regardless of the
@@ -411,28 +438,14 @@ jobs:
     permissions:
       contents: read
     strategy:
-      # The two serving modes are separate products of the same binary:
-      # thread-per-core answers a request on the thread that accepted it
-      # and dispatches on that thread's own upstream pool, work-stealing
-      # shares one runtime and one pool. A failure in one says nothing
-      # about the other, so neither leg cancels the other.
       fail-fast: false
       matrix:
-        serving: [thread-per-core, work-stealing]
-        # Each serving mode's suite is split across four jobs with
-        # `vitest --shard`; every shard keeps the full per-job setup below
-        # (four etcds, four forks). "run e2e" derives the shard count from
-        # the matrix size, and e2e-gate fails the run unless every case
-        # file ran in exactly one shard of each mode.
+        # The suite is split across four jobs with `vitest --shard`; every
+        # shard keeps the full per-job setup below (four etcds, four forks).
+        # "run e2e" derives the shard count from the matrix size, and
+        # e2e-gate fails the run unless every case file ran in exactly one
+        # shard.
         shard: [1, 2, 3, 4]
-        include:
-          # The Linux default, and so the one production runs.
-          - serving: thread-per-core
-            thread_per_core: "true"
-          # The documented fallback. Kept green so it stays a real
-          # option when a deployment needs it.
-          - serving: work-stealing
-            thread_per_core: "false"
     services:
       # One etcd per vitest fork. The suite ran at two forks because
       # 20+ files' gateways watching a SINGLE cluster pushed watch
@@ -512,23 +525,19 @@ jobs:
         working-directory: tests/e2e
         run: pnpm install --frozen-lockfile
       # The type check runs once, in the lint job.
-      - name: restore the e2e shard timings
+      - name: download the e2e shard timings
         if: needs.build-bin.outputs.e2e-timings != ''
-        uses: actions/cache/restore@v6
+        uses: actions/download-artifact@v8
         with:
+          name: e2e-shard-timings
           path: tests/e2e/.shard-timings
-          key: ${{ needs.build-bin.outputs.e2e-timings }}
-          fail-on-cache-miss: true
       - name: run e2e
         working-directory: tests/e2e
-        # Read by the harness, which writes it into every spawned
-        # gateway's `proxy.thread_per_core`. The binary's own default is
-        # platform-derived, so without this both legs would run the same
-        # mode and the second would prove nothing.
         env:
-          E2E_THREAD_PER_CORE: ${{ matrix.thread_per_core }}
           # Vector-less redis for the semantic-cache degradation suite;
-          # the main 6379 service is redis:8 (vector-capable).
+          # the main 6379 service is redis:8 (vector-capable). Naming a
+          # Redis makes the run fail when it does not answer.
+          AISIX_E2E_REDIS: redis://127.0.0.1:6379
           AISIX_E2E_REDIS_PLAIN: redis://127.0.0.1:6377
           # One entry per etcd service above. vitest derives maxWorkers
           # from this list (see tests/e2e/vitest.config.ts), and
@@ -536,41 +545,32 @@ jobs:
           AISIX_E2E_ETCD_ENDPOINTS: http://127.0.0.1:2379,http://127.0.0.1:2380,http://127.0.0.1:2381,http://127.0.0.1:2382
           # Read by the shard sequencer (src/harness/shard-plan.ts). Without
           # timings it falls back to vitest's own split.
-          E2E_SHARD_TIMINGS: ${{ needs.build-bin.outputs.e2e-timings != '' && format('.shard-timings/{0}.json', matrix.serving) || '' }}
-          E2E_SHARD_REPORT: shard-report/${{ matrix.serving }}/${{ matrix.shard }}.json
-        run: |
-          # The matrix is serving-major, so each mode's shards are a run of
-          # consecutive job indexes; there are two modes.
-          total=$(( ${{ strategy.job-total }} / 2 ))
-          index=$(( ${{ strategy.job-index }} % total + 1 ))
-          if [ "$index" != "${{ matrix.shard }}" ]; then
-            echo "::error::job ${{ strategy.job-index }} of ${{ strategy.job-total }} computed shard $index/$total, but is matrix shard ${{ matrix.shard }}"
-            exit 1
-          fi
-          pnpm test --shard="$index/$total"
-      - name: tag coverage by leg
-        # The gate downloads every leg with `merge-multiple: true`, which
-        # flattens same-named files to one — the legs must upload distinct
-        # filenames or only one leg's coverage survives the merge.
+          E2E_SHARD_TIMINGS: ${{ needs.build-bin.outputs.e2e-timings != '' && '.shard-timings/timings.json' || '' }}
+          E2E_SHARD_REPORT: shard-report/${{ matrix.shard }}.json
+        run: pnpm test --shard="${{ matrix.shard }}/${{ strategy.job-total }}"
+      - name: tag coverage by shard
+        # The gate downloads every shard with `merge-multiple: true`, which
+        # flattens same-named files to one — the shards must upload distinct
+        # filenames or only one shard's coverage survives the merge.
         if: always()
         run: |
           if [ -f tests/e2e/coverage/lcov.info ]; then
-            mv tests/e2e/coverage/lcov.info "tests/e2e/coverage/lcov-${{ matrix.serving }}-${{ matrix.shard }}.info"
+            mv tests/e2e/coverage/lcov.info "tests/e2e/coverage/lcov-${{ matrix.shard }}.info"
           fi
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          # Per leg: two uploads under one name is a hard conflict the
+          # Per shard: two uploads under one name is a hard conflict the
           # moment the suite starts emitting coverage.
-          name: coverage-e2e-${{ matrix.serving }}-${{ matrix.shard }}
-          path: tests/e2e/coverage/lcov-${{ matrix.serving }}-${{ matrix.shard }}.info
+          name: coverage-e2e-${{ matrix.shard }}
+          path: tests/e2e/coverage/lcov-${{ matrix.shard }}.info
           if-no-files-found: ignore
           retention-days: 7
       # What this shard was given and ran, for e2e-gate's coverage check. A
       # shard that wrote none fails here rather than shrink the check.
       - uses: actions/upload-artifact@v7
         with:
-          name: e2e-shard-report-${{ matrix.serving }}-${{ matrix.shard }}
+          name: e2e-shard-report-${{ matrix.shard }}
           path: tests/e2e/shard-report/
           if-no-files-found: error
           retention-days: 1
@@ -578,22 +578,22 @@ jobs:
 
   e2e-gate:
     # `main` requires the status check named literally `e2e (vitest) +
-    # coverage`. The matrix above publishes one check per leg instead, so
+    # coverage`. The matrix above publishes one check per shard instead, so
     # that exact context never arrives and the PR sits forever at
-    # "Expected — Waiting for status to be reported" with every leg green.
+    # "Expected — Waiting for status to be reported" with every shard green.
     # This job republishes the required name over the matrix's aggregate
     # result, which keeps the branch-protection setting untouched — the
     # other open PRs still report the old name and would all break the
-    # moment the required contexts were renamed to the two leg names.
+    # moment the required contexts were renamed to the shard names.
     name: e2e (vitest) + coverage
-    needs: [e2e, mcp-conformance]
+    needs: [e2e, mcp-conformance, pii-wasm]
     # A skipped required check counts as satisfied, so this must still run
     # when the matrix fails — otherwise the gate would vanish exactly when
     # it matters.
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: assert every serving mode passed
+      - name: assert every e2e shard passed
         run: |
           if [ "${{ needs.e2e.result }}" != "success" ]; then
             echo "::error::e2e matrix result: ${{ needs.e2e.result }}"
@@ -605,6 +605,13 @@ jobs:
         run: |
           if [ "${{ needs.mcp-conformance.result }}" != "success" ]; then
             echo "::error::mcp conformance result: ${{ needs.mcp-conformance.result }}"
+            exit 1
+          fi
+      - name: assert the PII WebAssembly module passed
+        # Folded in for the same reason as MCP conformance above.
+        run: |
+          if [ "${{ needs.pii-wasm.result }}" != "success" ]; then
+            echo "::error::pii wasm result: ${{ needs.pii-wasm.result }}"
             exit 1
           fi
       - uses: actions/checkout@v6
@@ -626,7 +633,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: tests/e2e/.shard-timings
-          key: e2e-shard-timings-${{ github.run_id }}-${{ github.run_attempt }}
+          key: e2e-file-timings-${{ github.run_id }}-${{ github.run_attempt }}
 
   mcp-conformance:
     # The OFFICIAL MCP conformance suite against the shipped /mcp chain
@@ -661,6 +668,43 @@ jobs:
       - name: run the applicable server scenarios
         run: bash scripts/mcp-conformance.sh
 
+  pii-wasm:
+    # The kind=pii detection engine built as the WebAssembly module the
+    # console's guardrail test runs (scripts/build-pii-wasm.sh): its gzipped
+    # size against the budget there, and every fixture the native engine
+    # writes answered identically by the module under node. Merge-blocking
+    # through the e2e-gate aggregate.
+    name: pii wasm (size + parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-protoc
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@v2.90.19
+        with:
+          # Must equal the wasm-bindgen version in Cargo.lock; the build
+          # script installs that version itself when it does not.
+          tool: wasm-bindgen@0.2.118
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: build the module and check its size
+        run: scripts/build-pii-wasm.sh --check-size
+      - name: native answers for the parity fixtures
+        run: |
+          AISIX_PII_PARITY_OUT="$PWD/target/pii-wasm-parity.jsonl" \
+            cargo test --locked -p aisix-guardrails --no-default-features --lib pii::tests::wasm_parity_fixtures
+      - name: the module answers the same
+        run: node crates/aisix-pii-wasm/tests/parity.mjs target/pii-wasm target/pii-wasm-parity.jsonl --bench
+
   coverage-gate:
     name: coverage >= 90%
     needs: [rust-unit, e2e]
@@ -681,7 +725,7 @@ jobs:
         with: { pattern: coverage-e2e-*, path: cov/e2e, merge-multiple: true }
       - name: merge + threshold
         run: |
-          npm i -g lcov-result-merger @lcov-viewer/cli
+          npm i -g --ignore-scripts lcov-result-merger@6.0.0
           merged=cov/combined.info
           files=(cov/unit/*.info)
           [ -d cov/e2e ] && files+=(cov/e2e/*.info)
@@ -698,3 +742,48 @@ jobs:
           name: coverage-combined
           path: cov/combined.info
           retention-days: 7
+
+  rust-cache-prune:
+    # A commit that changes a Cargo.toml or the lockfile saves a full new set
+    # of rust caches. Two sets do not fit in the repository's 10 GB, and
+    # GitHub then evicts by last use, whatever is still needed. The set this
+    # run restored or saved is the live one; older ones have no reader left.
+    name: prune superseded rust caches
+    needs: [lint, openapi-generate, rust-unit, build-bin, fips, pii-wasm]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: delete the caches this run did not use
+        shell: bash # with pipefail, so a failed listing fails the step
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # An older commit's run, or a re-run of one, does not know the live set.
+          tip="$(gh api "repos/$REPO/commits/main" --jq .sha)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "main has moved on; its own run prunes"
+            exit 0
+          fi
+          export SINCE
+          SINCE="$(gh api "repos/$REPO/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+          # Keys end in -<environment hash>-<lockfile hash>. A job that saved a
+          # new cache may have started from the old one, so there only the new
+          # one counts as used. The newest of each job always stays: the image
+          # workflow may not have restored it yet.
+          gh api "repos/$REPO/actions/caches?ref=refs/heads/main&key=v0-rust-&per_page=100" --jq '
+              .actions_caches
+              | group_by(.key | split("-")[:-2])[]
+              | sort_by(.created_at)
+              | any(.[]; .created_at >= env.SINCE) as $saved
+              | .[:-1][]
+              | select((if $saved then .created_at else .last_accessed_at end) < env.SINCE)
+              | "\(.id) \(.key)"' |
+            while read -r id key; do
+              echo "deleting $key"
+              # GitHub may have evicted it meanwhile.
+              gh api -X DELETE "repos/$REPO/actions/caches/$id" || echo "::warning::could not delete $key"
+            done

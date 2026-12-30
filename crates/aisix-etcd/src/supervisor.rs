@@ -19,8 +19,8 @@ use aisix_core::config_status::{
     hash_record, hash_records, AppliedSnapshot, ConfigStatus, IncomingRejection, LazyHash,
     LoadObservation, PartialCompatResource, SourceKind,
 };
-use aisix_core::snapshot::SnapshotHandle;
-use aisix_core::AisixSnapshot;
+use aisix_core::snapshot::{ResourceTable, SnapshotHandle};
+use aisix_core::{AisixSnapshot, Resource};
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -192,6 +192,10 @@ const MAX_RETAINED_UNKNOWN_KINDS: usize = 256;
 /// buffer above (#871). Bounded by the number of config rows in practice;
 /// past the cap new rows are still logged by the loader but drop out of
 /// the aggregated report, with a WARN so the truncation is never silent.
+/// Which rows are retained past the cap depends on arrival order, so from
+/// there on a reported `count` is a lower bound and two gateways holding the
+/// same configuration may list different `resource_ids` (each still names a
+/// row that carries the field).
 const MAX_RETAINED_PARTIAL_ROWS: usize = 1024;
 
 /// How long shutdown waits for an in-flight snapshot-cache write to
@@ -202,10 +206,6 @@ const MAX_RETAINED_PARTIAL_ROWS: usize = 1024;
 /// Deliberately not configurable — an operator has nothing to trade off
 /// here, and a knob would only offer a way to make shutdown hang longer.
 const CACHE_WRITE_DRAIN: Duration = Duration::from_secs(5);
-
-/// The pause before re-entering the cycle after a graceful stream end
-/// (compaction, a server-initiated close), so reconnecting never spins.
-const GRACEFUL_RECONNECT_DELAY: Duration = Duration::from_millis(100);
 
 /// One key whose latest etcd bytes are rejected while its last
 /// successfully loaded value keeps serving (#871, xDS-NACK style).
@@ -872,7 +872,7 @@ impl<P: ConfigProvider> Supervisor<P> {
 
     /// Aggregated partially-compatible observations for the currently
     /// served snapshot: one entry per (kind, field) with the number of
-    /// rows carrying it, sorted. Read by the heartbeat path (cloned, no
+    /// rows carrying it and their ids, sorted. Read by the heartbeat path (cloned, no
     /// lock held across the HTTP call).
     pub fn recent_partial_compat(&self) -> Vec<PartialCompatEntry> {
         let guard = self.partial_compat.lock().unwrap();
@@ -936,6 +936,7 @@ impl<P: ConfigProvider> Supervisor<P> {
                 resource_kind: e.kind,
                 field: e.field,
                 count: e.count,
+                resource_ids: e.resource_ids,
             })
             .collect();
         let mut rows_by_kind: BTreeMap<String, usize> = BTreeMap::new();
@@ -1022,16 +1023,8 @@ impl<P: ConfigProvider> Supervisor<P> {
                 stale.insert(s.entry.key.clone(), s);
             }
         }
-        let stats = self.apply_resync(&cached.entries);
-        // Track the last cached revision so the first live cycle's
-        // resync reflects the right "from where" in logs. We don't
-        // try to use it as the watch start revision — the etcd server
-        // may have compacted past it; load_all + watch from latest is
-        // always safer.
-        *self.revision.lock().unwrap() = cached.revision;
-        // Reflect the cached revision on the status view (apply_resync above
-        // synced with the entry-max revision).
-        self.sync_config_status(false);
+        let stats = self.apply_resync_at(&cached.entries, Some(cached.revision));
+        self.config_status.forget_source_contact();
         tracing::info!(
             accepted = stats.accepted,
             revision = cached.revision,
@@ -1235,7 +1228,10 @@ impl<P: ConfigProvider> Supervisor<P> {
         // mutations: within one coalesced apply a row put earlier in the
         // batch is serving as far as this decision is concerned, even
         // though the snapshot carrying it has not been published yet.
-        if !view.present(base, parsed.table_kind(), parsed.id) {
+        if !parsed
+            .table_kind()
+            .is_some_and(|kind| view.present(base, kind, parsed.id))
+        {
             return;
         }
         let Some(good) = self
@@ -1332,9 +1328,9 @@ impl<P: ConfigProvider> Supervisor<P> {
             // staged mutations are a fixed ordered list replayed onto a
             // fresh clone each attempt.
             self.handle.rcu(|current| {
-                let new = clone_snapshot(current);
+                let mut new = clone_snapshot(current);
                 for mutation in &mutations {
-                    mutation.apply_to(&new);
+                    mutation.apply_to(&mut new);
                 }
                 new
             });
@@ -1454,6 +1450,13 @@ impl<P: ConfigProvider> Supervisor<P> {
             Ok(k) => k,
             Err(err) => {
                 tracing::warn!(key = %key_str, error = %err, "ignoring delete with bad key");
+                let removed_rejection = self.remove_rejection_for_key(key_str);
+                let removed_state = self.state.lock().unwrap().remove(key_str).is_some();
+                if removed_rejection || removed_state {
+                    stamp_max(apply_stamp, *self.revision.lock().unwrap());
+                    dirty.status = true;
+                    dirty.cache = true;
+                }
                 self.raise_revision_floor(revision, apply_stamp, dirty);
                 return false;
             }
@@ -1464,7 +1467,9 @@ impl<P: ConfigProvider> Supervisor<P> {
         // reads through the batch's staged mutations as well as the
         // published snapshot, so a delete that follows a put of the same
         // key inside one batch sees the row the put staged.
-        let present = view.present(base, parsed.table_kind(), parsed.id);
+        let serving_from = parsed
+            .table_kind()
+            .filter(|kind| view.present(base, kind, parsed.id));
         let removed_rejection = self.remove_rejection_for_key(key_str);
         // A deleted key no longer serves, so its partially-compatible
         // signal (if any) goes with it — and so does its last-known-good
@@ -1478,7 +1483,7 @@ impl<P: ConfigProvider> Supervisor<P> {
         // in source_hash until the next resync and persist the deleted
         // document in the cache file.
         let removed_state = self.state.lock().unwrap().remove(key_str).is_some();
-        if !present {
+        let Some(table_kind) = serving_from else {
             if removed_rejection || removed_state {
                 // Clearing a rejected key changes the reported state.
                 // No per-event revision rides a wire delete, so stamp
@@ -1489,11 +1494,11 @@ impl<P: ConfigProvider> Supervisor<P> {
             }
             self.raise_revision_floor(revision, apply_stamp, dirty);
             return removed_rejection;
-        }
+        };
 
-        view.record_delete(parsed.table_kind(), parsed.id);
+        view.record_delete(table_kind, parsed.id);
         mutations.push(SnapshotMutation::Remove {
-            kind: parsed.table_kind().to_string(),
+            kind: table_kind.to_string(),
             id: parsed.id.to_string(),
         });
         stamp_max(apply_stamp, *self.revision.lock().unwrap());
@@ -1572,7 +1577,7 @@ impl<P: ConfigProvider> Supervisor<P> {
     /// outage would then serve a cache claiming a revision whose changes it
     /// does not contain.
     pub fn apply_resync_at(&self, entries: &[RawEntry], read_revision: Option<i64>) -> BuildStats {
-        let (snap, mut stats) = loader::build_snapshot(&self.prefixes, entries);
+        let (mut snap, mut stats) = loader::build_snapshot(&self.prefixes, entries);
 
         // Reconcile the last-known-good state against this build, then
         // inject the retained values into the fresh snapshot.
@@ -1613,7 +1618,10 @@ impl<P: ConfigProvider> Supervisor<P> {
                 let Ok(parsed) = self.prefixes.resolve(&r.key) else {
                     continue;
                 };
-                if !snapshot_has(&prev_snap, parsed.table_kind(), parsed.id) {
+                if !parsed
+                    .table_kind()
+                    .is_some_and(|kind| snapshot_has(&prev_snap, kind, parsed.id))
+                {
                     continue;
                 }
                 if let Some(good) = prev_state.get(&r.key) {
@@ -1645,7 +1653,7 @@ impl<P: ConfigProvider> Supervisor<P> {
                     stale.remove(&r.key);
                 }
             }
-            merge_snapshot(&snap, &lkg_snap);
+            merge_snapshot(&mut snap, &lkg_snap);
             stats.partial_rows.extend(lkg_stats.partial_rows);
             stats.partially_compatible = loader::aggregate_partial_compat(&stats.partial_rows);
             if lkg_stats.accepted > 0 {
@@ -1787,7 +1795,16 @@ impl<P: ConfigProvider> Supervisor<P> {
         self.drain_pending_cache_writes().await;
     }
 
-    async fn watch_loop(&self, mut cancel: tokio::sync::watch::Receiver<bool>) {
+    async fn watch_loop(&self, cancel: tokio::sync::watch::Receiver<bool>) {
+        self.watch_loop_with(cancel, crate::backoff::sample_inclusive)
+            .await;
+    }
+
+    async fn watch_loop_with(
+        &self,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+        pick_ms: fn(u64, u64) -> u64,
+    ) {
         let mut backoff = ExpBackoff::default();
         // The wait that preceded the current cycle, and when that cycle
         // reached steady state (applied its read and opened its watches).
@@ -1804,12 +1821,13 @@ impl<P: ConfigProvider> Supervisor<P> {
             match outcome {
                 Ok(()) => {
                     // Graceful stream end (compaction or server-initiated
-                    // close). Reset backoff, but still yield a short
-                    // interval before reconnecting so we never spin.
+                    // close). Reset backoff, and wait a jittered interval
+                    // ([100ms, 1500ms]) so gateways do not reconnect in lockstep.
                     backoff.reset();
-                    preceding_delay = GRACEFUL_RECONNECT_DELAY;
+                    let delay = crate::backoff::graceful_delay_with(pick_ms);
+                    preceding_delay = Duration::from_millis(crate::backoff::GRACEFUL_MIN_MS);
                     tokio::select! {
-                        _ = tokio::time::sleep(GRACEFUL_RECONNECT_DELAY) => {}
+                        _ = tokio::time::sleep(delay) => {}
                         _ = cancel.changed() => {
                             if *cancel.borrow() { return; }
                         }
@@ -1820,7 +1838,15 @@ impl<P: ConfigProvider> Supervisor<P> {
                     // Surface the source outage on /status/config: connected
                     // flips false and a fetch-reason reload failure is counted.
                     // The last-good applied snapshot keeps serving.
-                    self.config_status.record_fetch_failure();
+                    self.config_status.record_fetch_failure(match err {
+                        ProviderError::Rejected(_) => {
+                            "configuration source refused the credentials or their permissions"
+                        }
+                        ProviderError::Unauthenticated(_) => {
+                            "configuration source refused the gateway as unauthenticated"
+                        }
+                        _ => "configuration source unreachable",
+                    });
                     // A cycle that stayed healthy for at least as long as
                     // the wait before it earned a fresh start: an
                     // occasional failure after a long healthy run (kine
@@ -1834,8 +1860,9 @@ impl<P: ConfigProvider> Supervisor<P> {
                     }) {
                         backoff.reset();
                     }
-                    let delay = backoff.next_delay();
-                    preceding_delay = delay;
+                    let step_ceiling = backoff.current_ceiling();
+                    let delay = backoff.next_delay_with(pick_ms);
+                    preceding_delay = step_ceiling;
                     // A refusal is not a transport hiccup: etcd answered
                     // and said no, and no amount of backing off changes
                     // that. The boot path exits on one, but by here the
@@ -1909,32 +1936,43 @@ impl<P: ConfigProvider> Supervisor<P> {
         after_failure: bool,
     ) -> Result<(), SupervisorError> {
         *steady_since = None;
-        let load = tokio::select! {
-            biased;
-            _ = wait_for_cancel(cancel.clone()) => return Err(SupervisorError::Cancelled),
-            load = self.load_all_prefixes() => load.map_err(SupervisorError::Provider)?,
-        };
-        let revision = load.applied_revision();
+        let applied = *self.revision.lock().unwrap();
+        let revisions = if self
+            .sources
+            .iter()
+            .all(|source| source.provider.unchanged_since(applied))
+        {
+            vec![Some(applied); self.sources.len()]
+        } else {
+            let load = tokio::select! {
+                biased;
+                _ = wait_for_cancel(cancel.clone()) => return Err(SupervisorError::Cancelled),
+                load = self.load_all_prefixes() => load.map_err(SupervisorError::Provider)?,
+            };
+            let revision = load.applied_revision();
+            let PrefixLoad { entries, revisions } = load;
 
-        // ONE resync over the union: the snapshot is published only after
-        // every prefix has been read, so readiness means every prefix's
-        // initial load completed and no request can observe the
-        // environment loaded and the catalog not.
-        config_work(self.apply_observer(), "full", load.entries.len(), || {
-            self.apply_resync_at(&load.entries, Some(revision));
-            self.record_read_revision(revision);
-        });
+            // ONE resync over the union: the snapshot is published only after
+            // every prefix has been read, so readiness means every prefix's
+            // initial load completed and no request can observe the
+            // environment loaded and the catalog not.
+            config_work(self.apply_observer(), "full", entries.len(), || {
+                self.apply_resync_at(&entries, Some(revision));
+                self.record_read_revision(revision);
+            });
+            revisions
+        };
         self.status.record_prefix_reads(
             self.sources
                 .iter()
-                .zip(&load.revisions)
+                .zip(&revisions)
                 .filter_map(|(source, rev)| rev.map(|rev| (source.prefix.prefix.clone(), rev))),
         );
 
         let mut streams = Vec::with_capacity(self.sources.len());
         let mut opened = Vec::with_capacity(self.sources.len());
         let mut watching = Vec::with_capacity(self.sources.len());
-        for (source, from) in self.sources.iter().zip(&load.revisions) {
+        for (source, from) in self.sources.iter().zip(&revisions) {
             // Each prefix resumes from its own read, never from the
             // maximum across prefixes. A prefix whose read was refused
             // has no revision to resume from and no stream this cycle.
@@ -1987,7 +2025,7 @@ impl<P: ConfigProvider> Supervisor<P> {
         let read_owners = PrefixSet::new(
             self.sources
                 .iter()
-                .zip(&load.revisions)
+                .zip(&revisions)
                 .filter(|(_, rev)| rev.is_some())
                 .map(|(source, _)| source.prefix.clone())
                 .collect(),
@@ -1995,7 +2033,7 @@ impl<P: ConfigProvider> Supervisor<P> {
         let read_revision = |prefix: &str| {
             self.sources
                 .iter()
-                .zip(&load.revisions)
+                .zip(&revisions)
                 .find(|(source, _)| source.prefix.prefix == prefix)
                 .and_then(|(_, rev)| *rev)
         };
@@ -2391,7 +2429,7 @@ enum SnapshotMutation {
 }
 
 impl SnapshotMutation {
-    fn apply_to(&self, dst: &AisixSnapshot) {
+    fn apply_to(&self, dst: &mut AisixSnapshot) {
         match self {
             // `merge_snapshot` must cover every ResourceTable on
             // AisixSnapshot — a missing kind there means a watch event
@@ -2419,7 +2457,10 @@ impl BatchView {
         let Ok(parsed) = prefixes.resolve(key_str) else {
             return;
         };
-        let id = (parsed.table_kind().to_string(), parsed.id.to_string());
+        let Some(table_kind) = parsed.table_kind() else {
+            return;
+        };
+        let id = (table_kind.to_string(), parsed.id.to_string());
         self.removed.remove(&id);
         self.added.insert(id);
     }
@@ -2505,11 +2546,11 @@ fn served_records(
     out
 }
 
-/// Structural clone: the new snapshot shares every
-/// [`Arc<ResourceEntry>`][aisix_core::ResourceEntry] with `src` and copies
-/// each table's generation, so the copy-on-write cycle behind one watch
-/// event costs a per-row `Arc` bump rather than a deep copy of every
-/// payload in the configuration, and leaves every derived cache valid.
+/// Structural clone: the new snapshot shares every table with `src`, and a
+/// table that is then changed shares its rows. A watch event so costs the
+/// index of the one kind it touches, an older snapshot a request still holds
+/// keeps nothing else alive, and the tables' generations carry over, which
+/// leaves every other derived cache valid.
 fn clone_snapshot(src: &AisixSnapshot) -> AisixSnapshot {
     src.clone()
 }
@@ -2520,7 +2561,7 @@ fn clone_snapshot(src: &AisixSnapshot) -> AisixSnapshot {
 /// [`AisixSnapshot`] a compile error here — a missing kind would mean
 /// entries silently drop on the floor when a watch put merges or a
 /// last-known-good row is re-injected on resync.
-fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
+fn merge_snapshot(dst: &mut AisixSnapshot, src: &AisixSnapshot) {
     let AisixSnapshot {
         models,
         apikeys,
@@ -2546,74 +2587,38 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
         usage_accounting,
         id_signing_key,
     } = src;
-    for e in models.entries() {
-        dst.models.insert_arc(e);
+    merge_table(&mut dst.models, models);
+    merge_table(&mut dst.apikeys, apikeys);
+    merge_table(&mut dst.provider_keys, provider_keys);
+    merge_table(&mut dst.guardrails, guardrails);
+    merge_table(&mut dst.guardrail_attachments, guardrail_attachments);
+    merge_table(&mut dst.cache_policies, cache_policies);
+    merge_table(&mut dst.observability_exporters, observability_exporters);
+    merge_table(&mut dst.rate_limit_policies, rate_limit_policies);
+    merge_table(&mut dst.mcp_servers, mcp_servers);
+    merge_table(&mut dst.mcp_policies, mcp_policies);
+    merge_table(&mut dst.a2a_agents, a2a_agents);
+    merge_table(&mut dst.oidc_providers, oidc_providers);
+    merge_table(&mut dst.claim_mappings, claim_mappings);
+    merge_table(&mut dst.passthrough_routes, passthrough_routes);
+    merge_table(&mut dst.mcp_auth_settings, mcp_auth_settings);
+    merge_table(&mut dst.pricing, pricing);
+    merge_table(&mut dst.global_pricing, global_pricing);
+    merge_table(&mut dst.teams, teams);
+    merge_table(&mut dst.users, users);
+    merge_table(&mut dst.budgets, budgets);
+    merge_table(&mut dst.budget_policy, budget_policy);
+    merge_table(&mut dst.usage_accounting, usage_accounting);
+    merge_table(&mut dst.id_signing_key, id_signing_key);
+}
+
+fn merge_table<T: Resource>(dst: &mut Arc<ResourceTable<T>>, src: &ResourceTable<T>) {
+    if src.is_empty() {
+        return;
     }
-    for e in apikeys.entries() {
-        dst.apikeys.insert_arc(e);
-    }
-    for e in provider_keys.entries() {
-        dst.provider_keys.insert_arc(e);
-    }
-    for e in guardrails.entries() {
-        dst.guardrails.insert_arc(e);
-    }
-    for e in guardrail_attachments.entries() {
-        dst.guardrail_attachments.insert_arc(e);
-    }
-    for e in cache_policies.entries() {
-        dst.cache_policies.insert_arc(e);
-    }
-    for e in observability_exporters.entries() {
-        dst.observability_exporters.insert_arc(e);
-    }
-    for e in rate_limit_policies.entries() {
-        dst.rate_limit_policies.insert_arc(e);
-    }
-    for e in mcp_servers.entries() {
-        dst.mcp_servers.insert_arc(e);
-    }
-    for e in mcp_policies.entries() {
-        dst.mcp_policies.insert_arc(e);
-    }
-    for e in a2a_agents.entries() {
-        dst.a2a_agents.insert_arc(e);
-    }
-    for e in oidc_providers.entries() {
-        dst.oidc_providers.insert_arc(e);
-    }
-    for e in claim_mappings.entries() {
-        dst.claim_mappings.insert_arc(e);
-    }
-    for e in passthrough_routes.entries() {
-        dst.passthrough_routes.insert_arc(e);
-    }
-    for e in mcp_auth_settings.entries() {
-        dst.mcp_auth_settings.insert_arc(e);
-    }
-    for e in pricing.entries() {
-        dst.pricing.insert_arc(e);
-    }
-    for e in global_pricing.entries() {
-        dst.global_pricing.insert_arc(e);
-    }
-    for e in teams.entries() {
-        dst.teams.insert_arc(e);
-    }
-    for e in users.entries() {
-        dst.users.insert_arc(e);
-    }
-    for e in budgets.entries() {
-        dst.budgets.insert_arc(e);
-    }
-    for e in budget_policy.entries() {
-        dst.budget_policy.insert_arc(e);
-    }
-    for e in usage_accounting.entries() {
-        dst.usage_accounting.insert_arc(e);
-    }
-    for e in id_signing_key.entries() {
-        dst.id_signing_key.insert_arc(e);
+    let dst = Arc::make_mut(dst);
+    for entry in src.entries() {
+        dst.insert_arc(entry);
     }
 }
 
@@ -2623,7 +2628,7 @@ fn merge_snapshot(dst: &AisixSnapshot, src: &AisixSnapshot) {
 /// [`merge_snapshot`] and [`snapshot_has`]: a kind added to the snapshot
 /// but missed here would be found present by `snapshot_has`, stage a
 /// removal, and then silently no-op — the row would never be deletable.
-fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
+fn remove_from_snapshot(snap: &mut AisixSnapshot, kind: &str, id: &str) {
     let AisixSnapshot {
         models,
         apikeys,
@@ -2651,76 +2656,76 @@ fn remove_from_snapshot(snap: &AisixSnapshot, kind: &str, id: &str) {
     } = snap;
     match kind {
         "models" => {
-            models.remove(id);
+            Arc::make_mut(models).remove(id);
         }
         "api_keys" => {
-            apikeys.remove(id);
+            Arc::make_mut(apikeys).remove(id);
         }
         "provider_keys" => {
-            provider_keys.remove(id);
+            Arc::make_mut(provider_keys).remove(id);
         }
         "guardrails" => {
-            guardrails.remove(id);
+            Arc::make_mut(guardrails).remove(id);
         }
         "guardrail_attachments" => {
-            guardrail_attachments.remove(id);
+            Arc::make_mut(guardrail_attachments).remove(id);
         }
         "cache_policies" => {
-            cache_policies.remove(id);
+            Arc::make_mut(cache_policies).remove(id);
         }
         "observability_exporters" => {
-            observability_exporters.remove(id);
+            Arc::make_mut(observability_exporters).remove(id);
         }
         "rate_limit_policies" => {
-            rate_limit_policies.remove(id);
+            Arc::make_mut(rate_limit_policies).remove(id);
         }
         "mcp_servers" => {
-            mcp_servers.remove(id);
+            Arc::make_mut(mcp_servers).remove(id);
         }
         "mcp_policies" => {
-            mcp_policies.remove(id);
+            Arc::make_mut(mcp_policies).remove(id);
         }
         "a2a_agents" => {
-            a2a_agents.remove(id);
+            Arc::make_mut(a2a_agents).remove(id);
         }
         "oidc_providers" => {
-            oidc_providers.remove(id);
+            Arc::make_mut(oidc_providers).remove(id);
         }
         "claim_mappings" => {
-            claim_mappings.remove(id);
+            Arc::make_mut(claim_mappings).remove(id);
         }
         "passthrough_routes" => {
-            passthrough_routes.remove(id);
+            Arc::make_mut(passthrough_routes).remove(id);
         }
         "mcp_auth_settings" => {
-            mcp_auth_settings.remove(id);
+            Arc::make_mut(mcp_auth_settings).remove(id);
         }
         // Not the `pricing` kind but the table selector — a global-prefix
         // pricing row arrives here as `global_pricing`. See
         // [`crate::key::ScopedKey::table_kind`].
         "pricing" => {
-            pricing.remove(id);
+            Arc::make_mut(pricing).remove(id);
         }
         "global_pricing" => {
-            global_pricing.remove(id);
+            Arc::make_mut(global_pricing).remove(id);
         }
         "teams" => {
-            teams.remove(id);
+            Arc::make_mut(teams).remove(id);
         }
         "users" => {
-            users.remove(id);
+            Arc::make_mut(users).remove(id);
         }
         "budgets" => {
-            budgets.remove(id);
+            Arc::make_mut(budgets).remove(id);
         }
         "budget_policy" => {
-            budget_policy.remove(id);
+            Arc::make_mut(budget_policy).remove(id);
         }
         "usage_accounting" => {
-            usage_accounting.remove(id);
+            Arc::make_mut(usage_accounting).remove(id);
         }
         "id_signing_key" => {
-            id_signing_key.remove(id);
+            Arc::make_mut(id_signing_key).remove(id);
         }
         _ => {}
     }
@@ -3896,6 +3901,10 @@ mod tests {
             &guardrail_before,
             &after.guardrails.get_by_id("g-1").unwrap()
         ));
+        // A table the write did not touch is shared whole, index included.
+        assert!(Arc::ptr_eq(&before.models, &after.models));
+        assert!(!Arc::ptr_eq(&before.apikeys, &after.apikeys));
+        assert!(before.apikeys.is_empty());
     }
 
     /// A write bumps the generation of the table it touched and of no
@@ -4002,6 +4011,35 @@ mod tests {
         assert_eq!(snap.models.len(), 1, "the put after the delete survived");
         assert_eq!(snap.apikeys.len(), 1);
         assert_eq!(snap.guardrails.len(), 1);
+    }
+
+    /// A credential replaced by a narrower row while the old row's latest
+    /// bytes are rejected: the retained old value must not take the hash
+    /// back, however often the set is re-read, and repairing or deleting
+    /// the old row must not leave the hash without an owner.
+    #[test]
+    fn a_retained_row_does_not_take_its_name_back_on_resync() {
+        let sup = Supervisor::new(Arc::new(FakeProvider::new(vec![], 0)), "/aisix");
+        let owner = || {
+            let hash = "0".repeat(64);
+            let snap = sup.handle().load();
+            snap.apikeys.get_by_name(&hash).map(|e| e.id.clone())
+        };
+        let narrower = String::from_utf8_lossy(VALID_APIKEY).replace("my-gpt4", "small");
+        let old = "/aisix/api_keys/k-old";
+        let new = entry("/aisix/api_keys/k-new", narrower.as_bytes(), 3);
+        sup.apply_put(&entry(old, VALID_APIKEY, 1));
+        assert!(!sup.apply_put(&entry(old, b"{}", 2)));
+        sup.apply_put(&new);
+        assert_eq!(owner().as_deref(), Some("k-new"));
+
+        let stats = sup.apply_resync(&[entry(old, b"{}", 2), new.clone()]);
+        assert_eq!(stats.rejections.len(), 1);
+        assert!(sup.handle().load().apikeys.get_by_id("k-old").is_some());
+        assert_eq!(owner().as_deref(), Some("k-new"));
+
+        sup.apply_delete(old);
+        assert_eq!(owner().as_deref(), Some("k-new"));
     }
 
     #[tokio::test]
@@ -5895,6 +5933,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_compat_ids_follow_incremental_puts_and_deletes() {
+        let provider = Arc::new(FakeProvider::new(vec![], 0));
+        let sup = Supervisor::new(provider, "/aisix");
+        sup.load_once().await.unwrap();
+        // The heartbeat and `/status/config` must agree at every step.
+        let ids = || {
+            let heartbeat = sup.recent_partial_compat().remove(0).resource_ids;
+            let status = sup.config_status().view().partially_compatible.remove(0);
+            assert_eq!(status.resource_ids, heartbeat);
+            heartbeat
+        };
+
+        assert!(sup.apply_put(&entry("/aisix/models/m-2", YELLOW_MODEL, 1)));
+        assert_eq!(ids(), ["m-2"]);
+        assert!(sup.apply_put(&entry("/aisix/models/m-1", YELLOW_MODEL, 2)));
+        assert_eq!(ids(), ["m-1", "m-2"]);
+        assert!(sup.apply_delete("/aisix/models/m-2"));
+        assert_eq!(ids(), ["m-1"]);
+    }
+
+    #[tokio::test]
     async fn partial_compat_replaced_wholesale_on_resync() {
         let provider = Arc::new(FakeProvider::new(vec![], 0));
         let sup = Supervisor::new(provider, "/aisix");
@@ -6106,6 +6165,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_is_not_reported_as_an_unreachable_source() {
+        let sup = scoped_supervisor(ScopedProvider::refusing(), ScopedProvider::refusing());
+        let status = sup.config_status();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let running = tokio::spawn(sup.run(stopped));
+        while status.metrics().reload_failures.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let view = serde_json::to_value(status.view()).unwrap();
+        assert_eq!(view["last_failure"]["last_error_kind"], "fetch", "{view}");
+        assert_eq!(
+            view["last_failure"]["last_error"],
+            "configuration source refused the credentials or their permissions",
+        );
+        stop.send(true).unwrap();
+        running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleting_a_key_that_names_no_resource_clears_its_rejection() {
+        let sup = Supervisor::new(Arc::new(FakeProvider::new(vec![], 0)), "/aisix");
+        sup.load_once().await.unwrap();
+        let clean_hash = sup.config_status().view().source.source_hash;
+        sup.apply_put(&entry("/aisix/hello", b"{}", 1));
+        assert_eq!(sup.recent_rejections().len(), 1);
+
+        sup.apply_delete("/aisix/hello");
+        assert!(sup.recent_rejections().is_empty());
+        let view = sup.config_status().view();
+        assert_eq!(view.rejected.len(), 0);
+        assert_eq!(view.source.source_hash, clean_hash);
+    }
+
+    #[tokio::test]
+    async fn a_restored_cache_does_not_claim_the_source_was_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snap.json");
+        // Read at a revision above every row's own.
+        SnapshotCache::new(&path)
+            .store(&[entry("/aisix/models/m-1", VALID_MODEL, 7)], 42, &[])
+            .await;
+
+        let provider = Arc::new(FakeProvider::new(
+            vec![entry("/aisix/models/m-1", VALID_MODEL, 7)],
+            43,
+        ));
+        let sup = Supervisor::with_cache(provider, "/aisix", SnapshotCache::new(&path));
+        sup.restore_from_cache();
+        sup.await_pending_cache_writes().await;
+        assert!(sup.config_status().is_ready());
+        let view = serde_json::to_value(sup.config_status().view()).unwrap();
+        assert_eq!(view["source"]["connected"], false, "{view}");
+        assert_eq!(view["applied"]["applied_revision"], 42, "{view}");
+        assert_eq!(sup.config_status().metrics().reloads_total, 0);
+        assert_eq!(
+            SnapshotCache::new(&path).load().unwrap().revision,
+            42,
+            "restoring must not lower the revision the next restart reports",
+        );
+
+        sup.load_once().await.unwrap();
+        let view = serde_json::to_value(sup.config_status().view()).unwrap();
+        assert_eq!(view["source"]["connected"], true, "{view}");
+        assert_eq!(sup.config_status().metrics().reloads_total, 1);
+    }
+
+    #[tokio::test]
     async fn rejected_put_persists_pin_for_immediate_restart() {
         // A restart INSIDE the rejected-put window (before any resync
         // fixed the state to disk) must behave like a post-resync
@@ -6256,13 +6382,18 @@ mod tests {
         /// The read succeeds and the watch opens, then the server cancels
         /// it after this long.
         Cancelled(Duration),
+        /// The read succeeds and the watch stream closes cleanly after this
+        /// long (`Ok` EOF, e.g. graceful close).
+        GracefulEnd(Duration),
+        /// The read succeeds and the watch stream reports revision compaction.
+        Compacted(Duration),
         /// The read succeeds and the watch create fails after this long:
         /// the cycle never reaches steady state.
         WatchFails(Duration),
     }
 
     /// Fails every cycle the way its script says, and records when each
-    /// failure landed and when the next read began.
+    /// failure or graceful stream close landed and when the next read began.
     struct FlakyProvider {
         script: Mutex<std::collections::VecDeque<Flake>>,
         reads: Mutex<Vec<tokio::time::Instant>>,
@@ -6305,6 +6436,25 @@ mod tests {
             let step = self.script.lock().unwrap().pop_front();
             let after = match step {
                 Some(Flake::Cancelled(after)) => after,
+                Some(Flake::GracefulEnd(after)) => {
+                    let failures = self.failures.clone();
+                    return Ok(Box::new(
+                        stream::once(Box::pin(async move {
+                            tokio::time::sleep(after).await;
+                            failures.lock().unwrap().push(tokio::time::Instant::now());
+                            None::<Result<WatchEvent, ProviderError>>
+                        }))
+                        .filter_map(futures::future::ready),
+                    ));
+                }
+                Some(Flake::Compacted(after)) => {
+                    let failures = self.failures.clone();
+                    return Ok(Box::new(stream::once(Box::pin(async move {
+                        tokio::time::sleep(after).await;
+                        failures.lock().unwrap().push(tokio::time::Instant::now());
+                        Err(ProviderError::Compacted)
+                    }))));
+                }
                 Some(Flake::WatchFails(after)) => {
                     tokio::time::sleep(after).await;
                     self.failures
@@ -6326,8 +6476,9 @@ mod tests {
         }
     }
 
-    /// Runs the supervisor over `script` on virtual time and returns the
-    /// wait between each failure and the read that followed it.
+    /// Runs the supervisor over `script` on virtual time with ceiling delays
+    /// (`|_lo, hi| hi`) to pin exact steady-state threshold boundaries, and
+    /// returns the wait between each failure and the read that followed it.
     async fn retry_delays(script: Vec<Flake>) -> Vec<Duration> {
         let cycles = script.len();
         let provider = Arc::new(FlakyProvider {
@@ -6337,10 +6488,18 @@ mod tests {
         });
         let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let run = tokio::spawn(sup.run(cancel_rx));
-        while provider.reads.lock().unwrap().len() <= cycles {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let sup_task = Arc::clone(&sup);
+        let run = tokio::spawn(async move {
+            sup_task.watch_loop_with(cancel_rx, |_lo, hi| hi).await;
+            sup_task.drain_pending_cache_writes().await;
+        });
+        tokio::time::timeout(S(600), async {
+            while provider.reads.lock().unwrap().len() <= cycles {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("retry_delays scripted cycles did not finish");
         cancel_tx.send(true).unwrap();
         run.await.unwrap();
         let reads = provider.reads.lock().unwrap();
@@ -6409,5 +6568,143 @@ mod tests {
         ])
         .await;
         assert_eq!(delays, vec![S(1), S(2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn production_run_jitters_graceful_and_failure_reconnects_and_cancels_promptly() {
+        const PAIRS: usize = 12;
+        let mut steps = Vec::with_capacity(PAIRS * 2 + 3);
+        for _ in 0..PAIRS {
+            steps.push(Flake::GracefulEnd(Duration::ZERO));
+            steps.push(Flake::ReadFails(Duration::ZERO));
+        }
+        steps.push(Flake::ReadFails(Duration::ZERO));
+        steps.push(Flake::Cancelled(S(10)));
+        steps.push(Flake::ReadFails(Duration::ZERO));
+        let total_events = steps.len();
+
+        let provider = Arc::new(FlakyProvider {
+            script: Mutex::new(steps.into()),
+            reads: Mutex::new(Vec::new()),
+            failures: Arc::new(Mutex::new(Vec::new())),
+        });
+        let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let run = tokio::spawn(sup.run(cancel_rx));
+        tokio::time::timeout(S(600), async {
+            while provider.failures.lock().unwrap().len() < total_events {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("scripted cycles did not all record a failure");
+        let cancel_at = tokio::time::Instant::now();
+        cancel_tx.send(true).unwrap();
+        run.await.unwrap();
+        assert_eq!(tokio::time::Instant::now(), cancel_at);
+
+        let reads = provider.reads.lock().unwrap().clone();
+        let events = provider.failures.lock().unwrap().clone();
+        let mut graceful_delays = Vec::with_capacity(PAIRS);
+        let mut step1_delays = Vec::with_capacity(PAIRS);
+        for i in 0..PAIRS {
+            let g_ms = (reads[2 * i + 1] - events[2 * i]).as_millis() as u64;
+            let f1_ms = (reads[2 * i + 2] - events[2 * i + 1]).as_millis() as u64;
+            assert!(
+                (crate::backoff::GRACEFUL_MIN_MS..=crate::backoff::GRACEFUL_MAX_MS).contains(&g_ms),
+                "graceful delay {g_ms}ms outside [100, 1500]"
+            );
+            assert!(
+                (500..=1_000).contains(&f1_ms),
+                "step 1 {f1_ms}ms outside [500, 1000]"
+            );
+            graceful_delays.push(g_ms);
+            step1_delays.push(f1_ms);
+        }
+        assert!(
+            graceful_delays
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 3,
+            "Supervisor::run graceful delays did not jitter: {graceful_delays:?}"
+        );
+        assert!(
+            step1_delays.iter().any(|&d| d < 1_000)
+                && step1_delays
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    >= 3,
+            "Supervisor::run failure delays did not jitter: {step1_delays:?}"
+        );
+
+        let fail2_idx = 2 * PAIRS;
+        let reset_idx = 2 * PAIRS + 1;
+        let fail2_ms = (reads[fail2_idx + 1] - events[fail2_idx]).as_millis() as u64;
+        let reset_ms = (reads[reset_idx + 1] - events[reset_idx]).as_millis() as u64;
+        assert!(
+            (1_000..=2_000).contains(&fail2_ms),
+            "step 2 {fail2_ms}ms outside [1000, 2000]"
+        );
+        assert!(
+            (500..=1_000).contains(&reset_ms),
+            "post-healthy delay {reset_ms}ms did not reset to [500, 1000]"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_loop_honors_interior_jitter_samples_and_tracks_preceding_delay() {
+        let provider = Arc::new(FlakyProvider {
+            script: Mutex::new(
+                vec![
+                    // Midpoint of [100ms, 1500ms] = 800ms.
+                    Flake::GracefulEnd(Duration::ZERO),
+                    // Midpoint of [500ms, 1000ms] = 750ms (ceiling = 1000ms).
+                    Flake::ReadFails(Duration::ZERO),
+                    // Midpoint of [1000ms, 2000ms] = 1500ms (ceiling = 2000ms).
+                    Flake::ReadFails(Duration::ZERO),
+                    // Healthy for 1800ms (>= 1500ms sampled wait, < 2000ms step ceiling)
+                    // -> must NOT reset backoff; escalates to [2000ms, 4000ms] midpoint = 3000ms (ceiling = 4000ms).
+                    Flake::Cancelled(Duration::from_millis(1_800)),
+                    // Healthy for 4000ms (>= 4000ms step ceiling) -> resets to [500ms, 1000ms] midpoint = 750ms.
+                    Flake::Cancelled(Duration::from_millis(4_000)),
+                    // Compaction triggers Ok(()) -> resets backoff and pauses 800ms.
+                    Flake::Compacted(Duration::ZERO),
+                ]
+                .into(),
+            ),
+            reads: Mutex::new(Vec::new()),
+            failures: Arc::new(Mutex::new(Vec::new())),
+        });
+        let sup = Arc::new(Supervisor::new(provider.clone(), "/aisix"));
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let sup_task = Arc::clone(&sup);
+        let run = tokio::spawn(async move {
+            sup_task
+                .watch_loop_with(cancel_rx, |lo, hi| (lo + hi) / 2)
+                .await;
+            sup_task.drain_pending_cache_writes().await;
+        });
+        tokio::time::timeout(S(600), async {
+            while provider.reads.lock().unwrap().len() <= 6 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scripted watch_loop_with cycles did not complete");
+        cancel_tx.send(true).unwrap();
+        run.await.unwrap();
+
+        let reads = provider.reads.lock().unwrap().clone();
+        let events = provider.failures.lock().unwrap().clone();
+        let delays_ms: Vec<u64> = events
+            .iter()
+            .zip(reads.iter().skip(1))
+            .map(|(ev, next)| (*next - *ev).as_millis() as u64)
+            .collect();
+        assert_eq!(delays_ms, vec![800, 750, 1_500, 3_000, 750, 800]);
     }
 }

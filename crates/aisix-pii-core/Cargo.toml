@@ -1,0 +1,21 @@
+[package]
+name = "aisix-pii-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "aisix: the PII detection engine of kind=pii guardrails, shared with the console's in-browser test"
+
+# Builds to wasm32-unknown-unknown through aisix-pii-wasm: keep it
+# synchronous, with no runtime, I/O or aisix-core dependency.
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars = { workspace = true, optional = true }
+
+[features]
+# The config types' JSON Schema, which aisix-core's resource schemas embed.
+schema = ["dep:schemars"]

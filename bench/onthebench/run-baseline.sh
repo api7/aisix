@@ -84,9 +84,8 @@ start_gateway() {
     RSS_IDLE=$(rss_kb "$GW_PID")
     TPC_WORKERS=$(ps -T -p "$GW_PID" | grep -c 'tpc-' || true)
     echo "  pid=$GW_PID idle_rss=${RSS_IDLE}kB tpc_workers=$TPC_WORKERS" >&2
-    # Serving-mode self-check, asserted rather than merely recorded: measuring
-    # the shared-runtime fallback (or a wrong worker count) while calling it
-    # the default would be a silently wrong baseline. The expected count is
+    # Worker-count self-check, asserted rather than merely recorded: measuring
+    # a wrong worker count while calling it the default would be a silently wrong baseline. The expected count is
     # derived from the gateway's own affinity mask, not hardcoded.
     local gw_nproc
     gw_nproc=$(taskset -c "$GW_CORES" nproc)

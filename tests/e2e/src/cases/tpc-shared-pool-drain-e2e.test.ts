@@ -148,9 +148,8 @@ async function runOnce(iteration: number, cleanup: Array<() => Promise<void>>): 
   const app: SpawnedApp = await spawnApp({
     // "drain complete" is reported at INFO; the suite default is WARN.
     logLevel: "info",
-    threadPerCore: true,
     resourcesFile: resources(mock.port),
-    extraEnv: { AISIX_PROXY__WORKERS: String(WORKERS) },
+    workers: WORKERS,
     extra: { shutdown: { min_drain_secs: 1 } },
   });
   cleanup.push(() => app.exit());
@@ -204,9 +203,7 @@ describe("thread-per-core drain: shared Provider Key pool", () => {
     cleanup.length = 0;
   });
 
-  // The spec pins thread-per-core itself, so the work-stealing leg would
-  // only run the same scenario a second time.
-  test.skipIf(process.env.E2E_THREAD_PER_CORE === "false")(
+  test(
     "a request served after the drain ends is answered once and sent upstream once",
     async () => {
       const all: LateOutcome[] = [];

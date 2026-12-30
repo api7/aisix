@@ -222,6 +222,8 @@ describe("base64 media under content_mode full", () => {
         res.end(JSON.stringify(body));
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const addr = upstream.address();
     if (addr === null || typeof addr === "string") throw new Error("no port");

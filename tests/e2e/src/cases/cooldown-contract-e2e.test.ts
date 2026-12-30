@@ -9,6 +9,7 @@ import {
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitStatusConfigSynced,
   waitForSlsLog,
   type MockSls,
   type OpenAiUpstream,
@@ -289,6 +290,48 @@ describe("cooldown contract (M1) — 429 cools down even when retry_on_429=false
     await app?.exit();
     await rateLimitedUpstream?.close();
     await stableUpstream?.close();
+  });
+
+  test("an upstream that answers 529 cools down by default", async (ctx) => {
+    if (!etcdReachable || !app || !admin || !seed) return ctx.skip();
+    const overloaded = await startOpenAiUpstream({
+      status: 529,
+      errorBody: { type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+    });
+    try {
+      const pk = await seed.createProviderKey({
+        display_name: "overloaded-pk",
+        provider: "anthropic",
+        adapter: "anthropic",
+        api_key: "sk-mock",
+        api_base: overloaded.baseUrl,
+      });
+      const model = { provider: "anthropic", model_name: "claude", provider_key_id: pk.id };
+      const byDefault = await seed.createModel({
+        ...model, display_name: "overloaded-default", cooldown: { enabled: true },
+      });
+      const listed = await seed.createModel({
+        ...model, display_name: "overloaded-listed", cooldown: { enabled: true, trigger_statuses: [429, 503] },
+      });
+      const caller = "sk-overloaded-caller";
+      await seed.createApiKey({ key_hash: createHash("sha256").update(caller).digest("hex"), allowed_models: ["*"] });
+      await waitStatusConfigSynced(app.metricsUrl, seed);
+      for (const name of ["overloaded-default", "overloaded-listed"]) {
+        const res = await fetch(`${app.proxyUrl}/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": caller, "content-type": "application/json" },
+          body: JSON.stringify({ model: name, max_tokens: 5, messages: [{ role: "user", content: "hi" }] }),
+        });
+        await res.text();
+        expect(res.status).toBeGreaterThanOrEqual(500);
+      }
+      const statuses = await admin.listModelStatuses();
+      const of = (id: string) => statuses.find((row) => row.id === id)?.status;
+      expect(of(byDefault.id)).toBe("cooldown");
+      expect(of(listed.id)).toBe("healthy");
+    } finally {
+      await overloaded.close();
+    }
   });
 
   test("429 surfaces to caller (retry_on_429=false → non-retryable) AND cools down; next request skips the cooled target", async (ctx) => {
@@ -1146,6 +1189,14 @@ describe("cooldown observability — the state gauge follows a target back into 
       )
       .toBe("healthy");
 
+    // The gauge follows on its own, with no request to the target.
+    await expect
+      .poll(() => scrapeDeploymentState(app!.metricsUrl, "cd-recover-flaky-model"), {
+        timeout: 15_000,
+        interval: 500,
+      })
+      .toBe(0);
+
     // The target is back in rotation and serving. The gauge must agree.
     const recovered = await client.chat.completions.create({
       model: "cd-recover-router",
@@ -1157,5 +1208,87 @@ describe("cooldown observability — the state gauge follows a target back into 
       await scrapeDeploymentState(app.metricsUrl, "cd-recover-flaky-model"),
       "the recovered target must not stay pinned at Down(2)",
     ).toBe(0);
+  });
+});
+
+describe("cooldown contract — a request sent before the failure does not end the cooldown", () => {
+  let app: SpawnedApp | undefined;
+  let upstream: OpenAiUpstream | undefined;
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+  });
+
+  test("the target keeps cooling down after an older request succeeds", async (ctx) => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) {
+      ctx.skip();
+      return;
+    }
+    const ok = {
+      id: "cmpl-older",
+      object: "chat.completion",
+      created: Math.floor(Date.now() / 1000),
+      model: "gpt-4o-mini",
+      choices: [
+        { index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" },
+      ],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    };
+    let release!: () => void;
+    const respondAfter = new Promise<void>((resolve) => (release = resolve));
+    upstream = await startOpenAiUpstream({
+      nonStreamBody: ok,
+      scriptedResponses: [
+        { nonStreamBody: ok, respondAfter },
+        { status: 503, errorBody: { error: { message: "busy", type: "server_error" } } },
+      ],
+    });
+    app = await spawnApp({ admin: false });
+    const admin = new AdminClient(app.adminUrl, app.adminKey, app.metricsUrl);
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "older-pk",
+      api_key: "sk-mock",
+      api_base: `${upstream.baseUrl}/v1`,
+    });
+    const model = await seed.createModel({
+      display_name: "older-model",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+      cooldown: { enabled: true },
+      retries: 0,
+    });
+    await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["older-model"] });
+
+    const headers = {
+      authorization: `Bearer ${CALLER_PLAINTEXT}`,
+      "content-type": "application/json",
+    };
+    const url = app.proxyUrl;
+    await waitConfigPropagation(
+      async () => (await fetch(`${url}/v1/models`, { headers })).status === 200,
+    );
+    const send = () =>
+      fetch(`${url}/v1/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: "older-model",
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      });
+
+    const older = send();
+    while (upstream.receivedRequests.length === 0) await new Promise((r) => setTimeout(r, 10));
+    expect((await send()).status).toBe(502);
+    release();
+    expect((await older).status).toBe(200);
+
+    const row = (await admin.listModelStatuses()).find((r) => r.id === model.id)!;
+    expect(row.status).toBe("cooldown");
+    expect(row.status_reason).toBe("upstream_server_error");
   });
 });

@@ -359,15 +359,9 @@ mod tests {
         );
     }
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     #[tokio::test]
     async fn a_failed_request_logs_its_cause_without_the_url() {
-        let store = DpManagerStore::with_client(&refused_url(""), Some(reqwest::Client::new()));
+        let store = DpManagerStore::with_client("http://127.0.0.1:1", Some(reqwest::Client::new()));
         let (result, logged) = capture_logs(store.get("mcp_oauth_token", "abc")).await;
         assert!(matches!(result, Err(StoreError::Unavailable)));
         assert!(logged.to_lowercase().contains("refused"), "{logged}");

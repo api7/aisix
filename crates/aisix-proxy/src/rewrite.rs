@@ -112,11 +112,14 @@ pub async fn rewrite_request_uri(
     next.run(request).await
 }
 
-/// `uri` with its path replaced by `new_path`, query preserved.
+/// `uri` with its path replaced by `new_path`, query preserved. A rule that
+/// strips a prefix up to its slash (`^/gw/` to nothing) leaves a path without
+/// the leading one, which no route would match.
 fn with_path(uri: &http::Uri, new_path: &str) -> Result<http::Uri, http::Error> {
+    let slash = if new_path.starts_with('/') { "" } else { "/" };
     let path_and_query = match uri.query() {
-        Some(query) => format!("{new_path}?{query}"),
-        None => new_path.to_owned(),
+        Some(query) => format!("{slash}{new_path}?{query}"),
+        None => format!("{slash}{new_path}"),
     };
     let mut parts = uri.clone().into_parts();
     parts.path_and_query = Some(path_and_query.parse()?);
@@ -181,6 +184,12 @@ mod tests {
         assert_eq!(rewritten.host(), Some("gw.example"));
     }
 
+    #[tokio::test]
+    async fn a_rule_that_strips_a_prefix_with_its_slash_still_routes() {
+        let router = router_with_rules(vec![rule("^/gw/", "")]);
+        assert_eq!(get(router, "/gw/livez").await, 200);
+    }
+
     #[test]
     fn with_path_rejects_an_invalid_path() {
         let uri: http::Uri = "/x".parse().unwrap();
@@ -198,7 +207,6 @@ mod tests {
             listeners: Vec::new(),
             real_ip: Default::default(),
             request_id: Default::default(),
-            thread_per_core: None,
             workers: None,
             url_rewrites: rules,
             expose_debug_headers: false,

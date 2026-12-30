@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
@@ -71,7 +71,7 @@ pub async fn image_generations(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -170,8 +170,6 @@ pub async fn image_generations(
                 superseded,
                 false,
                 false,
-                success.monitor_hits.clone(),
-                success.redactions.clone(),
                 &audit,
             );
             // Issue #407: emit UsageEvent so cp-api's budget ledger +
@@ -259,8 +257,6 @@ pub async fn image_generations(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -280,6 +276,7 @@ pub async fn image_generations(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -368,18 +365,26 @@ async fn dispatch(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let resolved_chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let resolved_chain = state.resolve_guardrails(&guardrail_ctx);
     *audit_out = resolved_chain.audit_log();
     // Record which guardrails govern this request (#379 parity) so the emitted
     // UsageEvent surfaces them in Logs, like chat / messages. Empty when no
     // guardrail is attached.
     let applied_guardrails = resolved_chain.applied().to_vec();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
+    let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
-        let chat = images_input_to_chat(model_name, &body);
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-        monitor_hits.extend(hits);
+        // A mask rewrites the body in place, before it is forwarded (#932).
+        let verdict = crate::redact::screen_request_body(
+            &resolved_chain,
+            model_name,
+            &mut body,
+            &mut redactions,
+            &mut monitor_hits,
+            |body| images_input_to_chat(model_name, body),
+            crate::redact::redact_images_request,
+        )
+        .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -407,10 +412,6 @@ async fn dispatch(
         }
     }
 
-    // #932/#696: mask-action PII rules rewrite the `prompt` in place AFTER
-    // the block check passes, BEFORE the body is forwarded upstream.
-    // Pre-#696 a mask-action detector was a silent no-op here.
-    let redactions = crate::redact::redact_images_request(&resolved_chain, &mut body);
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
     // Content capture (#700): the client-facing request body
@@ -449,19 +450,13 @@ async fn dispatch(
         |target, timeouts| {
             let body = &body;
             async move {
-                // Per #168: only OpenAI's API and Azure OpenAI serve the
-                // documented `/v1/images/generations` route + body shape.
-                // Anthropic has no image-generation API at all; Gemini's image
-                // generation lives at a different URL with a different body
-                // shape; DeepSeek doesn't expose image generation. Routing any
-                // other Model here would dispatch to an upstream that 404s, so
-                // reject explicitly with 400 at the gateway boundary.
-                if target.model.provider.as_deref() != Some("openai")
-                    && !crate::dispatch::references_azure_key(snapshot, &target.model)
-                {
+                // Per #168: a target whose key does not speak OpenAI's
+                // protocol has no `/v1/images/generations` to send this to,
+                // so it is refused here rather than by an upstream 404.
+                if !crate::dispatch::speaks_openai_images(snapshot, &target.model) {
                     return Err(ProxyError::InvalidRequest(format!(
                         "{} is not an OpenAI provider; \
-                         /v1/images/generations requires OpenAI or Azure OpenAI",
+                         /v1/images/generations requires OpenAI, Azure OpenAI or a provider key with the OpenAI adapter",
                         crate::routing::refused_model_label(model_name, &target.model)
                     )));
                 }
@@ -504,7 +499,9 @@ async fn dispatch(
     .await;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(&body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(&body).unwrap_or_default()
+    });
     let crate::routing::Dispatched {
         value: (answered, provider_label, pk_id),
         target,
@@ -547,14 +544,8 @@ async fn dispatch(
                 .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
                 .await;
             // Content capture (#700): CapturedContent::new truncates to the cap.
-            let captured_content = match (&captured_prompt, content_cap) {
-                (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                    prompt,
-                    &captured_image_response(&resp_json),
-                    cap as usize,
-                )),
-                _ => None,
-            };
+            let captured_content = captured_prompt
+                .map(|request| request.answered(&captured_image_response(&resp_json)));
             Ok(ImageDispatchSuccess {
                 response: Json(resp_json).into_response(),
                 provider: provider_label,
@@ -704,6 +695,7 @@ pub(crate) fn emit_usage_event(
     crate::usage_attr::apply_pk_telemetry(&mut event, pk);
     crate::usage_attr::apply_winning_attempt(&mut event, winner);
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, true, audit);
     let usage_model =
         crate::usage_attr::usage_event_model_label(snap, &event.requested_model).into_owned();
     crate::usage_attr::emit_usage(
@@ -827,7 +819,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }
@@ -1251,6 +1242,7 @@ mod tests {
                 _ctx: &BridgeContext,
             ) -> Result<ChatResponse, BridgeError> {
                 Ok(ChatResponse {
+                    provider_fields: Default::default(),
                     logprobs: None,
                     more_choices: Vec::new(),
                     id: "stub".into(),

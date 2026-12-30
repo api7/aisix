@@ -10,6 +10,7 @@ import {
   startMockIdp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   type MockIdp,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -316,6 +317,18 @@ describe("jwt auth e2e: OIDC trust providers + jwt_subject key binding", () => {
     expect(await errorCode(res)).toBe("jwt_claims_rejected");
   });
 
+  test.each([
+    ["a string", "openid ai.access", 200],
+    ["an array", ["ai.access"], 200],
+    ["one that lacks the required scope", "openid", 403],
+  ])("a token without scope is judged by scp: %s", async (_form, scp, status) => {
+    if (!etcdReachable || !app || !idp) return;
+    const claims = validClaims({ scp });
+    delete claims.scope;
+    const res = await chat(app, idp.sign(claims));
+    expect(res.status, await res.text()).toBe(status);
+  });
+
   test("bound claim mismatch or absence → 403 jwt_claims_rejected", async (ctx) => {
     if (skipUnlessUp(ctx)) return;
 
@@ -344,6 +357,12 @@ describe("jwt auth e2e: OIDC trust providers + jwt_subject key binding", () => {
     const res = await chat(app!, idp!.sign(validClaims({ sub: "agent-disabled" })));
     expect(res.status).toBe(401);
     expect(await errorCode(res)).toBe("api_key_disabled");
+    const line = await waitForLogLine(
+      app!,
+      (l) => l.includes("rejected inbound JWT") && l.includes("key_disabled"),
+      "the denial's log line",
+    );
+    expect(line).toContain("agent-disabled");
   });
 
   test("discovery-resolved provider authenticates (no jwks_uri configured)", async (ctx) => {

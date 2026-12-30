@@ -84,12 +84,14 @@ pub struct ProviderKey {
     /// they always use the v1 API, `/openai/v1/responses`, with no
     /// `api-version` query, whatever this value.
     ///
-    /// When omitted, each operation uses its own default dated version:
+    /// When omitted, realtime sessions use the v1 API, except that a client
+    /// asking for the preview event format (`OpenAI-Beta: realtime=v1`) is
+    /// connected with `2024-10-01-preview` unless it opens a transcription
+    /// session. Every other operation uses its own default dated version:
     /// `2024-10-21` for chat completions (and the Messages requests
     /// translated to it), embeddings, audio transcriptions, audio
     /// translations, files, batches and fine-tuning; `2025-04-01-preview` for
-    /// audio speech, image generations and image edits; `2024-10-01-preview`
-    /// for realtime sessions.
+    /// audio speech, image generations and image edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(regex(pattern = r"^(\d{4}-\d{2}-\d{2}(-preview)?|v1|preview|latest)$"))]
     pub api_version: Option<String>,
@@ -486,6 +488,13 @@ impl ProviderKey {
     /// exactly as it was.
     fn base_hostname(&self) -> Option<String> {
         let base = self.api_base.as_deref()?.trim();
+        // An Azure key may name its resource alone, for the public endpoint.
+        if self.adapter == Some(Adapter::AzureOpenai)
+            && !base.is_empty()
+            && !base.contains(['.', ':', '/'])
+        {
+            return Some(format!("{base}.openai.azure.com"));
+        }
         match url::Url::parse(base).ok()?.host()? {
             url::Host::Domain(domain) => Some(domain.to_string()),
             url::Host::Ipv4(_) | url::Host::Ipv6(_) => None,
@@ -605,16 +614,21 @@ pub struct RequestOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param_constraints: Option<ParamConstraints>,
 
-    /// Top-level headers added to the outbound request when the caller did
-    /// not set them. Values may reference the request context with `${...}`
+    /// Top-level headers added to the outbound request, in place of any the
+    /// caller sent under the same names. Values may reference the request context with `${...}`
     /// variables, such as `"${request.api_key.team_id}"`; a header whose
     /// variables do not all resolve is dropped rather than sent blank. See
     /// [`crate::header_template`] for the closed variable vocabulary.
     ///
-    /// "When the caller did not set them" includes the gateway itself:
-    /// an entry naming the slot this ProviderKey's credential occupies
-    /// is not applied. Use `forward_client_headers` to put the caller's
-    /// own credential there instead.
+    /// They do not replace a header the gateway itself sets: an entry naming
+    /// the slot this ProviderKey's credential occupies is not applied. Use
+    /// `forward_client_headers` to put the caller's own credential there
+    /// instead. `content-type` and `content-length` are not applied: the
+    /// gateway sets them from the body it sends.
+    ///
+    /// A passthrough route applies them when its `credential_mode` is
+    /// `inject`, except to the headers describing the body it relays
+    /// (`content-type`, `content-encoding`, `content-length`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub default_headers: HashMap<String, String>,
 
@@ -635,8 +649,10 @@ pub struct RequestOverrides {
     /// `proxy-authorization`, `x-api-key`, `api-key`, `x-goog-api-key`,
     /// `cookie`, and the AWS SigV4 trio `x-amz-security-token` /
     /// `x-amz-date` / `x-amz-content-sha256` — hands the upstream the
-    /// caller's own credential in place of the
-    /// one this ProviderKey would inject there, never both. That is what lets an
+    /// caller's own credential in that slot. When the caller sent one in
+    /// `authorization`, `x-api-key`, `api-key` or `x-goog-api-key`, this
+    /// ProviderKey's own credential is not sent, whichever slot it would have
+    /// occupied, so the upstream never receives both. That is what lets an
     /// internal service that already authorizes on the end user's
     /// `Authorization` keep doing so unchanged. Any OTHER header the
     /// gateway had already set is left alone: it selects how the exchange
@@ -1357,5 +1373,20 @@ mod tests {
             conn.tls.as_ref().and_then(|t| t.post_quantum_key_exchange),
             Some(true)
         );
+    }
+
+    #[test]
+    fn a_bare_azure_resource_name_resolves_to_its_host() {
+        let doc = |adapter: &str| {
+            pk(serde_json::json!({
+                "display_name": "az", "api_key": "k", "adapter": adapter,
+                "api_base": "acme-east", "resolve_addresses": ["10.1.2.3"],
+            }))
+        };
+        assert_eq!(
+            doc("azure-openai").upstream_connection().unwrap().resolve[0].0,
+            "acme-east.openai.azure.com"
+        );
+        assert_eq!(doc("openai").upstream_connection(), None);
     }
 }

@@ -30,8 +30,9 @@ const CREDENTIAL_REF = "mock";
 const LOGSTORE = "retried-attempt-store";
 
 // Long enough past the model's timeout that the gateway gives up first.
-const TIMEOUT_MS = 400;
-const SLOW_MS = 2_500;
+// Also bounds the retry that must succeed, while other cases run beside it.
+const TIMEOUT_MS = 2_000;
+const SLOW_MS = 6_000;
 
 const CHAT_BODY = {
   id: "chatcmpl-1136",
@@ -308,7 +309,7 @@ describe("a retried 504 attempt stays in the usage export (AISIX-Cloud#1136)", (
     return matching();
   }
 
-  test.for(cases)("$label, first attempt $failure: both attempts are exported", { timeout: 60_000 }, async (c, ctx) => {
+  test.concurrent.for(cases)("$label, first attempt $failure: both attempts are exported", { timeout: 60_000 }, async (c, ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const res = await c.call(c.model);
     const text = await res.text();

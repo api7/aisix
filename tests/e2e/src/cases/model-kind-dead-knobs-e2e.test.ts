@@ -44,6 +44,7 @@ describe("model kind dead knobs e2e", () => {
   let app: SpawnedApp | undefined;
   let seed: SeedClient | undefined;
   let etcdReachable = false;
+  let groupId = "";
   const upstreams: OpenAiUpstream[] = [];
 
   beforeAll(async () => {
@@ -70,12 +71,13 @@ describe("model kind dead knobs e2e", () => {
     });
     // A STORED group row carrying dead knobs — written by an older
     // build / directly to etcd. It must keep serving, minus the knobs.
-    await seed.createModel({
+    const group = await seed.createModel({
       display_name: "dk-group",
       routing: { strategy: "failover", targets: [{ model: "dk-member" }] },
       retries: 3,
       cost: { input_per_1k: 0.5, output_per_1k: 1.5 },
     });
+    groupId = group.id;
 
     await waitConfigPropagation(async () => {
       try {
@@ -110,20 +112,28 @@ describe("model kind dead knobs e2e", () => {
     }
     // The row served during readiness — the group did NOT get dropped
     // on load. The dead knobs surface on the status report instead.
-    const res = await fetch(`${app.metricsUrl}/status/config`);
-    expect(res.status).toBe(200);
-    const cfg = (await res.json()) as {
-      partially_compatible: Array<{ resource_kind: string; field: string; count: number }>;
+    // The request path sees a snapshot before /status/config records the
+    // batch that produced it: poll the report rather than read it once.
+    let cfg: { partially_compatible: Array<{ resource_kind: string; field: string; count: number; resource_ids?: string[] }> } = {
+      partially_compatible: [],
     };
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app!.metricsUrl}/status/config`);
+      expect(res.status).toBe(200);
+      cfg = (await res.json()) as typeof cfg;
+      return cfg.partially_compatible.some((p) => p.resource_kind === "models");
+    });
     expect(cfg.partially_compatible).toContainEqual({
       resource_kind: "models",
       field: "inapplicable:cost",
       count: 1,
+      resource_ids: [groupId],
     });
     expect(cfg.partially_compatible).toContainEqual({
       resource_kind: "models",
       field: "inapplicable:retries",
       count: 1,
+      resource_ids: [groupId],
     });
   });
 

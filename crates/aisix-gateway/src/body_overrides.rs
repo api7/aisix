@@ -29,29 +29,34 @@ pub fn apply_param_renames(body: &mut Value, renames: &HashMap<String, String>) 
 }
 
 /// Track the original value of a field through renames and collisions.
+///
+/// Every rename reads the body as the caller sent it, so one's target is not
+/// renamed again by another. When two share a target, the source that sorts
+/// first wins.
 pub fn apply_param_renames_tracking<'a>(
     body: &mut Value,
     renames: &'a HashMap<String, String>,
     field: Option<&'a str>,
 ) -> Option<&'a str> {
     let obj = body.as_object_mut()?;
-    let mut field = field.filter(|key| obj.contains_key(*key));
-    for (from, to) in renames {
-        if from == to {
-            continue;
-        }
-        let Some(value) = obj.remove(from) else {
-            continue;
-        };
+    let field = field.filter(|key| obj.contains_key(*key));
+    let mut moves: Vec<_> = renames
+        .iter()
+        .filter(|(from, to)| from != to)
+        .filter_map(|(from, to)| Some((from, to, obj.shift_remove(from)?)))
+        .collect();
+    moves.sort_unstable_by(|a, b| b.0.cmp(a.0));
+    let mut now_at = field.filter(|key| obj.contains_key(*key));
+    for (from, to, value) in moves {
         if field == Some(from.as_str()) {
-            field = Some(to);
-        } else if field == Some(to.as_str()) {
-            field = None;
+            now_at = Some(to);
+        } else if now_at == Some(to.as_str()) {
+            now_at = None;
         }
         // Source wins: overwrite any pre-existing target value.
         obj.insert(to.clone(), value);
     }
-    field
+    now_at
 }
 
 /// Apply `request.param_constraints` to a JSON request body.
@@ -71,6 +76,26 @@ pub fn apply_param_constraints(body: &mut Value, constraints: &ParamConstraints)
         return;
     };
     apply_temperature_constraint(temp, current, constraints);
+}
+
+/// [`apply_param_constraints`] for a Gemini `generateContent` body, which
+/// carries the temperature in its generation config, under either spelling and
+/// as a number or a numeric string.
+pub fn apply_gemini_param_constraints(body: &mut Value, constraints: &ParamConstraints) {
+    for name in ["generationConfig", "generation_config"] {
+        let Some(temp) = body
+            .get_mut(name)
+            .and_then(|config| config.get_mut("temperature"))
+        else {
+            continue;
+        };
+        let current = temp
+            .as_f64()
+            .or_else(|| temp.as_str().and_then(|text| text.parse().ok()));
+        if let Some(current) = current {
+            apply_temperature_constraint(temp, current, constraints);
+        }
+    }
 }
 
 /// Clamp a temperature already decoded from the incoming wire. Leave its
@@ -132,7 +157,7 @@ pub fn apply_drop_params(body: &mut Value, paths: &[String]) {
             last = key;
         }
         if let Some(obj) = node.and_then(Value::as_object_mut) {
-            obj.remove(last);
+            obj.shift_remove(last);
         }
     }
 }
@@ -149,4 +174,37 @@ pub fn apply_request_body_overrides(body: &mut Value, request: &RequestOverrides
     }
     apply_default_body_fields(body, &request.default_body_fields);
     apply_drop_params(body, &request.drop_params);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn renames(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(from, to)| (from.to_string(), to.to_string()))
+            .collect()
+    }
+
+    /// Repeated because a fresh map iterates in a fresh order.
+    #[test]
+    fn renames_that_touch_each_other_do_not_depend_on_map_order() {
+        for _ in 0..32 {
+            let mut body = json!({"a": 1, "b": 2});
+            let chain = renames(&[("a", "b"), ("b", "c")]);
+            let at = apply_param_renames_tracking(&mut body, &chain, Some("a"));
+            assert_eq!(body, json!({"b": 1, "c": 2}));
+            assert_eq!(at, Some("b"));
+
+            let mut body = json!({"x": 1, "y": 2, "to": 3});
+            let shared = renames(&[("x", "to"), ("y", "to")]);
+            assert_eq!(
+                apply_param_renames_tracking(&mut body, &shared, Some("y")),
+                None
+            );
+            assert_eq!(body, json!({"to": 1}));
+        }
+    }
 }

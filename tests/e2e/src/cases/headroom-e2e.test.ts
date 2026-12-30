@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import {
-  ASSISTANT_HISTORY, DEFERRED_APPLICATION_CALL, DIAGNOSTIC, DUPLICATE_CALL, DUPLICATE_RESULT,
-  EMAIL, FAILED_RELAY, FINAL, FINAL_APPLICATION_CALL, FINAL_MISSING_USAGE, HASH, HEADROOM_TOKEN, INVALID, LARGE_BODY,
+  ASSISTANT_HISTORY, CLAUDE_ON_CHAT, CLIENT_MARKER, DEFERRED_APPLICATION_CALL, DIAGNOSTIC, DUPLICATE_CALL, DUPLICATE_RESULT,
+  EMAIL, EXPIRED_TURN, FAILED_RELAY, FINAL, FINAL_APPLICATION_CALL, FINAL_MISSING_USAGE, HASH, HEADROOM_TOKEN, INVALID, LARGE_BODY,
   LOGS, MASKED_PROMPT, MISSING_USAGE, MIXED_TOOLS, MODEL_TOKEN, NO_MARKERS, PARTIAL_USAGE, PREFIX,
   RATE_LIMITED, REASONING, RESPONSES_BRIDGED_MODEL, RESPONSES_REASONING, RETRIEVE, RETRIEVED_EXCERPT,
   SLOW_PROVIDER, SLOW_PROVIDER_BODY, SLOW_RELAY, STREAM_FIRST, STREAM_LAST, STREAM_USAGE, SUMMARY, SURFACES, SYSTEM,
@@ -28,6 +30,8 @@ const CACHED_CHAT = "headroom-cached-chat";
 const WILDCARD = "headroom-wildcard/*";
 const BRIDGED_RESPONSES = "headroom-responses-via-chat";
 const BRIDGED_MESSAGES = "headroom-responses-via-messages";
+const AUTO_CACHED_CLAUDE = "headroom-auto-cached-claude";
+const AUTO_CACHED_CONVERSE = "headroom-auto-cached-converse";
 const PROTECTED_TRUNCATION = "headroom-protected-truncation";
 const LIMITED_MEMBER = "headroom-limited-member";
 const LIMITED_PROVIDER_KEY = "headroom-limited-provider-key";
@@ -57,6 +61,9 @@ describe("Headroom compression and remote CCR", () => {
   let headroom: Awaited<ReturnType<typeof startHeadroomFixture>>;
   let upstream: Awaited<ReturnType<typeof startHeadroomModelFixture>>;
   let sls: MockSls | undefined;
+  // Records what Bedrock Converse receives; the reply is of no interest.
+  let converse: Server;
+  const converseBodies: any[] = [];
   let finishStream: () => void;
 
   beforeAll(async () => {
@@ -85,6 +92,21 @@ describe("Headroom compression and remote CCR", () => {
     const anthropic = await seed.createProviderKey({
       display_name: "headroom-fixture-anthropic", api_key: MODEL_TOKEN, api_base: upstream.baseUrl,
       provider: "anthropic", adapter: "anthropic",
+    });
+    converse = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        converseBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "recorded" }));
+      });
+    });
+    await new Promise<void>((resolve) => converse.listen(0, "127.0.0.1", resolve));
+    const bedrock = await seed.createProviderKey({
+      display_name: "headroom-fixture-bedrock", provider: "bedrock", adapter: "bedrock",
+      api_key: JSON.stringify({ access_key_id: "AKIA-headroom", secret_access_key: "sk-headroom", region: "us-west-2" }),
+      api_base: `http://127.0.0.1:${(converse.address() as AddressInfo).port}`,
     });
     const chatOnly = await seed.createProviderKey({
       display_name: "headroom-fixture-chat-only", api_key: MODEL_TOKEN, api_base: `${upstream.baseUrl}/v1`,
@@ -121,6 +143,14 @@ describe("Headroom compression and remote CCR", () => {
     await seed.attachGuardrailToModel(active.id, cached.id);
     await seed.attachGuardrailToModel(active.id, bridged.id);
     await seed.attachGuardrailToModel(active.id, bridgedMessages.id);
+    const autoCached = await direct(AUTO_CACHED_CLAUDE, SURFACES[1].model, "anthropic", {
+      auto_prompt_caching: { enabled: true },
+    });
+    const autoCachedConverse = await direct(AUTO_CACHED_CONVERSE, "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock", {
+      provider_key_id: bedrock.id, auto_prompt_caching: { enabled: true },
+    });
+    await seed.attachGuardrailToModel(active.id, autoCached.id);
+    await seed.attachGuardrailToModel(active.id, autoCachedConverse.id);
     for (const surface of SURFACES.slice(0, 2)) {
       const model = await direct(mixedEntry(surface), MIXED_TOOLS, surface.wire === "messages" ? "anthropic" : "openai");
       await seed.attachGuardrailToModel(active.id, model.id);
@@ -128,7 +158,7 @@ describe("Headroom compression and remote CCR", () => {
     const wildcard = await direct(WILDCARD, "*");
     await seed.attachGuardrailToModel(active.id, wildcard.id);
     for (const name of [
-      NO_MARKERS, PARTIAL_USAGE, MISSING_USAGE, FAILED_RELAY, DUPLICATE_CALL, DUPLICATE_RESULT,
+      NO_MARKERS, PARTIAL_USAGE, MISSING_USAGE, FAILED_RELAY, EXPIRED_TURN, CLAUDE_ON_CHAT, DUPLICATE_CALL, DUPLICATE_RESULT,
       RATE_LIMITED, TRUNCATED_BODY, TRUNCATED_TOOL, LARGE_BODY,
     ]) {
       const model = await direct(name, name);
@@ -243,6 +273,7 @@ describe("Headroom compression and remote CCR", () => {
     if (app) {
       headroom.calls.length = 0;
       upstream.calls.length = 0;
+      converseBodies.length = 0;
     }
   });
 
@@ -250,18 +281,20 @@ describe("Headroom compression and remote CCR", () => {
     finishStream?.();
     await app?.exit();
     await Promise.all([headroom?.close(), upstream?.close(), sls?.close()]);
+    converse?.close();
   });
 
   function generate(surface: Surface, entry: string = surface.entry, options: {
     key?: string; bypass?: boolean; stream?: boolean; blocked?: boolean; signal?: AbortSignal;
     parallelTools?: boolean | null; noHistory?: boolean; history?: (rows: unknown[]) => unknown[];
+    extra?: Record<string, unknown>;
   } = {}) {
     const key = options.key ?? CALLER_KEY;
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (surface.wire === "messages") headers["x-api-key"] = key;
     else headers.authorization = `Bearer ${key}`;
     if (options.bypass) headers["x-headroom-bypass"] = "true";
-    const body = generationRequest(surface, entry, options.stream ?? false);
+    const body = { ...generationRequest(surface, entry, options.stream ?? false), ...options.extra };
     if (options.parallelTools === null) delete body.parallel_tool_calls;
     else if (options.parallelTools !== undefined) body.parallel_tool_calls = options.parallelTools;
     if (options.noHistory) body.messages = [{ role: "user", content: "Check the latest log." }];
@@ -579,7 +612,7 @@ describe("Headroom compression and remote CCR", () => {
     expect(metricDelta(before, after, "aisix_deployment_cooled_down_total", { model: SLOW_PROVIDER })).toBe(1);
   });
 
-  test("a CCR provider body deadline after success headers does not retry or cool the target", async (ctx) => {
+  test("a CCR provider body deadline after success headers fails over and cools the target", async (ctx) => {
     if (!app) return ctx.skip();
     const before = await scrapeMetrics(app.metricsUrl);
     const response = await generate(CHAT, SLOW_PROVIDER_BODY, { signal: AbortSignal.timeout(5_000) });
@@ -588,13 +621,9 @@ describe("Headroom compression and remote CCR", () => {
       status: response.status,
       upstreamModels: upstream.calls.map((call) => call.body.model),
       cooldowns: metricDelta(before, after, "aisix_deployment_cooled_down_total", { model: "headroom-slow-body-target" }),
-    }).toEqual({ status: 502, upstreamModels: [SLOW_PROVIDER_BODY], cooldowns: 0 });
-    expect((await response.json()).error.type).toBe("upstream_decode_error");
-    expect(headroom.calls.map((call) => call.path)).toEqual(["/v1/compress"]);
-    const [row] = await billedRows(response.headers.get("x-aisix-request-id"));
-    expect(row.get("error_class")).toBe("upstream_decode");
-    expect(row.get("provider_request_id")).toBe(SLOW_PROVIDER_BODY);
-    expect(row.get("response")).toContain(TRUNCATED_TEXT);
+    }).toEqual({ status: 200, upstreamModels: [SLOW_PROVIDER_BODY, CHAT.model, CHAT.model], cooldowns: 1 });
+    const failed = (await billedRows(response.headers.get("x-aisix-request-id"))).find((row) => row.get("status_code") === "504");
+    expect(failed?.get("error_class")).toBe("timeout");
   });
 
   test.for([LIMITED_MEMBER, LIMITED_PROVIDER_KEY])("$s rejects redrive at the actual target quota", async (entry, ctx) => {
@@ -762,6 +791,90 @@ describe("Headroom compression and remote CCR", () => {
     expect(terminal?.get("response") ?? "").not.toContain(HASH);
   });
 
+  test("a finished answer survives a relay Headroom refuses", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, EXPIRED_TURN);
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    expect(headroom.calls.map((c) => c.path)).toEqual(["/v1/compress", "/v1/compress/response"]);
+    expect(upstream.calls).toHaveLength(1);
+    const rows = await billedRows(response.headers.get("x-aisix-request-id"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].get("status_code")).toBe("200");
+  });
+
+  test("a Messages tool result of several text blocks is compressed as one", async (ctx) => {
+    if (!app) return ctx.skip();
+    const lines = LOGS.split("\n");
+    const blocks = [lines.slice(0, 90), lines.slice(90)].map((part) => ({ type: "text", text: part.join("\n") }));
+    const response = await generate(SURFACES[1], SURFACES[1].entry, {
+      history: (rows) => JSON.parse(JSON.stringify(rows).replace(JSON.stringify(LOGS), JSON.stringify(blocks))),
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    expect(toolResult("messages", upstream.calls[0].body, "read_logs"))
+      .toEqual([{ type: "text", text: expect.stringContaining(SUMMARY) }]);
+  });
+
+  // Claude checks a signed thinking block against everything before it.
+  test("nothing a signed thinking block covers is compressed", async (ctx) => {
+    if (!app) return ctx.skip();
+    const block = { type: "thinking", thinking: "The record is unusual.", signature: "c2lnbmVk" };
+    const response = await generate(SURFACES[1], SURFACES[1].entry, {
+      history: (rows) => (rows as Array<{ content: unknown }>).map((row) =>
+        row.content === ASSISTANT_HISTORY ? { ...row, content: [block, { type: "text", text: ASSISTANT_HISTORY }] } : row),
+    });
+    expect(response.status, await response.text()).toBe(200);
+    expect(headroom.calls).toHaveLength(0);
+    expect(upstream.calls[0].body.messages).toContainEqual(expect.objectContaining({ content: expect.arrayContaining([block]) }));
+    expect(toolResult("messages", upstream.calls[0].body, "read_logs")).toBe(LOGS);
+  });
+
+  test("a mid-conversation instruction sent as a user message leaves the user turn protected", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, SURFACES[1].entry, {
+      history: (rows) => [
+        ...rows, { role: "assistant", content: "Looking." }, { role: "system", content: "Answer in one sentence." },
+      ],
+    });
+    expect(response.status, await response.text()).toBe(200);
+    expectPromptWithheld(headroom.calls[0].body);
+    expect(JSON.stringify(headroom.calls[0].body)).not.toContain("Answer in one sentence.");
+    expectMasked(upstream.calls[0].body);
+    expect(JSON.stringify(upstream.calls[0].body)).toContain("Answer in one sentence.");
+  });
+
+  test.for([true, false])("a history that already holds a Headroom marker is accepted (stream: %s)", async (stream, ctx) => {
+    if (!app) return ctx.skip();
+    finishStream();
+    const response = await generate(CHAT, NO_MARKERS, {
+      stream, history: (rows) => [{ role: "user", content: CLIENT_MARKER }, ...rows],
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    const sent = JSON.stringify(upstream.calls[0].body);
+    expect(sent).toContain(CLIENT_MARKER);
+    expect(sent).toContain(SUMMARY);
+  });
+
+  test("a Claude model on Chat Completions retrieves from a plain-text history", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, CLAUDE_ON_CHAT, {
+      history: () => [
+        { role: "user", content: LOGS }, { role: "assistant", content: "Noted." },
+        { role: "user", content: "Check the unusual record." },
+      ],
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    expect(upstream.calls).toHaveLength(2);
+    const names = (upstream.calls[1].body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+    expect(names).toEqual(["read_logs", RETRIEVE]);
+  });
+
   test.for([
     { label: "caller bypass", surface: CHAT, entry: CHAT.entry, bypass: true },
     { label: "unattached definition", surface: CHAT, entry: UNATTACHED },
@@ -869,6 +982,43 @@ describe("Headroom compression and remote CCR", () => {
     return (body.messages as Row[]).find((row) => row.tool_call_id === `call_${name}`)?.content;
   }
 
+  test("automatic prompt caching marks the compressed history instead of keeping it from compression", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, AUTO_CACHED_CLAUDE);
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    const [compress] = headroom.calls;
+    expect(compress.body.config).toMatchObject({ frozen_message_count: 0 });
+    expect(JSON.stringify(compress.body)).toContain(DIAGNOSTIC);
+    expect(JSON.stringify(compress.body)).not.toContain("cache_control");
+    const sent = upstream.calls[0].body as any;
+    expect(JSON.stringify(sent)).toContain(SUMMARY);
+    expect(JSON.stringify(sent)).not.toContain(DIAGNOSTIC);
+    expect(sent.system.at(-1).cache_control).toEqual({ type: "ephemeral" });
+    expect(sent.messages.at(-1).content.at(-1).cache_control).toEqual({ type: "ephemeral" });
+  });
+
+  test("on Converse, automatic caching leaves the history to compression and a request-level cache_control does not", async (ctx) => {
+    if (!app) return ctx.skip();
+    await (await generate(CHAT, AUTO_CACHED_CONVERSE, { stream: true })).text();
+    expect(headroom.calls).toHaveLength(1);
+    expect(headroom.calls[0].body.config).toMatchObject({ frozen_message_count: 0 });
+    expect(JSON.stringify(headroom.calls[0].body)).not.toContain("cachePoint");
+    const compressed = converseBodies.at(-1);
+    expect(JSON.stringify(compressed)).toContain(SUMMARY);
+    expect(JSON.stringify(compressed)).not.toContain(DIAGNOSTIC);
+    expect(compressed.messages.at(-1).content.at(-1)).toEqual({ cachePoint: { type: "default" } });
+
+    headroom.calls.length = 0;
+    await (await generate(CHAT, AUTO_CACHED_CONVERSE, { stream: true, extra: { cache_control: { type: "ephemeral" } } })).text();
+    expect(headroom.calls).toHaveLength(0);
+    const kept = converseBodies.at(-1);
+    expect(kept.additionalModelRequestFields).toEqual({ cache_control: { type: "ephemeral" } });
+    expect(JSON.stringify(kept)).toContain(DIAGNOSTIC);
+    expect(JSON.stringify(kept)).not.toContain("cachePoint");
+  });
+
   test.for(SURFACES)("$wire keeps the latest tool result out of compression, retrieval and savings", async (surface, ctx) => {
     if (!app) return ctx.skip();
     const metricsBefore = await scrapeMetrics(app.metricsUrl);
@@ -913,6 +1063,24 @@ describe("Headroom compression and remote CCR", () => {
     expect(metricDelta(metricsBefore, metricsAfter, "aisix_headroom_tokens_saved_total")).toBe(0);
   });
 
+  test("a tool output that answers no call does not take the user turn's protection on a bridged request", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(SURFACES[2], BRIDGED_RESPONSES, {
+      history: (rows) => [
+        ...rows,
+        { role: "assistant", content: "Looking." },
+        { type: "function_call_output", name: "agent_log", namespace: "agent", output: LOGS },
+      ],
+    });
+    expect(response.status, await response.text()).toBe(200);
+    const [compress] = headroom.calls;
+    expect(JSON.stringify(compress.body)).not.toContain(MASKED_PROMPT);
+    const sent = (upstream.calls[0].body.messages as Array<{ role: string; content: string }>)
+      .filter((row) => row.role === "user");
+    expect(sent.at(-2)?.content).toBe(MASKED_PROMPT);
+    expect(sent.at(-1)?.content).toContain(SUMMARY);
+  });
+
   test.for(SURFACES)("$wire still compresses an earlier tool result next to a protected latest one", async (surface, ctx) => {
     if (!app) return ctx.skip();
     const metricsBefore = await scrapeMetrics(app.metricsUrl);
@@ -931,9 +1099,12 @@ describe("Headroom compression and remote CCR", () => {
     const [compress] = headroom.calls;
     expect(compress.path).toBe("/v1/compress");
     expect(occurrences(compress.body, DIAGNOSTIC)).toBe(1);
-    expect(JSON.stringify(compress.body)).toContain("Read the latest logs and copy [EMAIL_REDACTED].");
-    expect(JSON.stringify(compress.body)).not.toContain(EMAIL);
+    // The message after the latest result and the question the call answers
+    // are both protected.
+    expect(JSON.stringify(compress.body)).not.toContain("Read the latest logs");
+    expectPromptWithheld(compress.body);
     const [compressed] = upstream.calls;
+    expect(JSON.stringify(compressed.body)).toContain("Read the latest logs and copy [EMAIL_REDACTED].");
     expect(toolResult(surface.wire, compressed.body, "read_logs")).toContain(SUMMARY);
     expect(toolResult(surface.wire, compressed.body, "read_latest_logs")).toBe(LOGS);
     expect(JSON.stringify(compressed.body.tools)).toContain(RETRIEVE);

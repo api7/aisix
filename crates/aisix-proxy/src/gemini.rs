@@ -5,7 +5,7 @@ mod response;
 
 use aisix_gateway::{BridgeError, ChatChunk, ChatFormat, ChatResponse, GeminiAction};
 use aisix_obs::{CapturedContent, OutputCollector, OutputWire};
-use axum::response::sse::Event;
+use axum::response::sse::{Event, KeepAlive};
 use axum::{
     extract::{FromRequestParts, State},
     http::Method,
@@ -16,6 +16,8 @@ use serde_json::{json, Value};
 
 use crate::{auth::AuthenticatedKey, client_ip::ClientContext, ProxyError, ProxyState};
 
+/// Labels name the method, not the API version the caller's path spells:
+/// `/v1/models/{model}:{method}` is the same endpoint as `/v1beta/models/…`.
 pub(crate) const ENDPOINT: &str = "/v1beta/models/:model:generateContent";
 pub(crate) const STREAM_ENDPOINT: &str = "/v1beta/models/:model:streamGenerateContent";
 pub(crate) const COUNT_ENDPOINT: &str = "/v1beta/models/:model:countTokens";
@@ -37,7 +39,10 @@ pub(crate) fn unsupported_target() -> ProxyError {
 /// gateway serves. Every reader of such a path goes through here, so a
 /// method served by one is reserved, authenticated and labelled by all.
 pub(crate) fn path(path: &str) -> Option<(&str, GeminiAction)> {
-    let model_action = if let Some(short) = path.strip_prefix("/v1beta/models/") {
+    let model_action = if let Some(short) = path
+        .strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))
+    {
         short
     } else {
         let mut segments = path.strip_prefix("/v1beta1/projects/")?.splitn(7, '/');
@@ -72,7 +77,7 @@ pub(crate) async fn entry(
 ) -> Response {
     use axum::extract::FromRequest;
     let (mut parts, raw_body) = req.into_parts();
-    let started = std::time::Instant::now();
+    let started = crate::attribution::request_started();
     let route = path(parts.uri.path()).map(|(m, s)| (m.to_owned(), s));
     let Some((model, action)) = route.filter(|_| parts.method == Method::POST) else {
         let client = ClientContext::from_request_parts(&mut parts, &state)
@@ -137,6 +142,7 @@ pub(crate) async fn entry(
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                Vec::new(),
                 String::new(),
             );
             response
@@ -183,10 +189,11 @@ pub(crate) async fn entry(
             );
         }
     };
-    let body = match action {
+    let mut body = match action {
         GeminiAction::CountTokens => request::counted_request(body),
         GeminiAction::Generate | GeminiAction::Stream => body,
     };
+    request::list_parts(&mut body);
     let chat = match request::translate(model, stream, &body) {
         Ok(r) => r,
         Err(e) => return reject_with_usage(&state.snapshot.load(), e, Some(&body)),
@@ -252,6 +259,17 @@ impl Wire {
         }
     }
 
+    /// The heartbeat of a stream on this wire.
+    pub(crate) fn keep_alive(self, interval: std::time::Duration) -> KeepAlive {
+        let keep_alive = KeepAlive::new().interval(interval);
+        match self {
+            Self::OpenAi => keep_alive,
+            Self::Converted { .. } | Self::Native => {
+                keep_alive.event(Event::default().data(crate::sse_keepalive::GEMINI_HEARTBEAT_DATA))
+            }
+        }
+    }
+
     pub(crate) fn for_attempt(self, ctx: &aisix_gateway::BridgeContext) -> Self {
         match self {
             Self::Converted { .. } => Self::Converted {
@@ -273,7 +291,7 @@ impl Wire {
         let capture = content_cap.map(|cap| {
             let content = CapturedContent::new(
                 &crate::chat::captured_request_json(req),
-                &resp.message.content_str(),
+                &crate::chat::answer_with_refusal(&resp.message),
                 cap as usize,
             );
             (content, cap)
@@ -441,4 +459,6 @@ pub(crate) fn stream_error_body(code: u16, payload: String, native: Option<&Valu
     body
 }
 
-pub(crate) use request::{has_execution, policy_input, redact, translate, with_model_effort};
+pub(crate) use request::{
+    has_execution, needs_policy_input, policy_input, redact, translate, with_model_effort,
+};

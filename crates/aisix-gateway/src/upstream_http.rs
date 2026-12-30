@@ -41,13 +41,16 @@ pub struct UpstreamHttpConfig {
     /// The Realtime dial — the one outbound stack with no deadline of its
     /// own — spends it on the WebSocket handshake exchange too.
     pub connect_timeout: Option<Duration>,
-    /// Idle time before the kernel sends the first TCP keepalive probe.
+    /// Idle time before the kernel sends the first TCP keepalive probe;
+    /// `None` turns keepalive off, whatever the two fields below say.
     /// Keeps a long wait for a slow first token from being reaped by a NAT
     /// or LB idle timer.
     pub tcp_keepalive: Option<Duration>,
-    /// Interval between subsequent keepalive probes.
+    /// Interval between subsequent keepalive probes; `None` is the
+    /// kernel's own.
     pub tcp_keepalive_interval: Option<Duration>,
-    /// Unacknowledged probes before the kernel drops the connection.
+    /// Unacknowledged probes before the kernel drops the connection; `None`
+    /// is the kernel's own.
     pub tcp_keepalive_retries: Option<u32>,
     /// How long an idle connection may sit in the pool before it is
     /// discarded. Must stay below the shortest idle timeout on the path to
@@ -171,7 +174,7 @@ pub fn caller_chosen_peer_client_builder_for(
 
 pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
     let cfg = config();
-    let mut b = reqwest::Client::builder()
+    let b = reqwest::Client::builder()
         .user_agent(format!("aisix/{}", &*aisix_core::BUILD_VERSION))
         // Every client in the process resolves through the one cache, so
         // a burst of new connections to a host costs one lookup however
@@ -179,17 +182,24 @@ pub(crate) fn base_client_builder() -> reqwest::ClientBuilder {
         // and per-guardrail ones rebuilt on each configuration snapshot.
         // Per-name overrides (`resolve_to_addrs`, the private-link
         // address pin) still apply on top and never reach it.
-        .dns_resolver(crate::dns_cache::shared())
+        .dns_resolver(crate::dns_cache::shared());
+    connection_settings(b, cfg)
+}
+
+fn connection_settings(
+    b: reqwest::ClientBuilder,
+    cfg: &UpstreamHttpConfig,
+) -> reqwest::ClientBuilder {
+    // reqwest fills in 15 seconds and 3 probes for whatever is not passed,
+    // and any one of the three turns keepalive on.
+    let keepalive = cfg.tcp_keepalive.is_some();
+    let mut b = b
         .pool_idle_timeout(cfg.pool_idle_timeout)
-        .tcp_keepalive(cfg.tcp_keepalive);
+        .tcp_keepalive(cfg.tcp_keepalive)
+        .tcp_keepalive_interval(cfg.tcp_keepalive_interval.filter(|_| keepalive))
+        .tcp_keepalive_retries(cfg.tcp_keepalive_retries.filter(|_| keepalive));
     if let Some(d) = cfg.connect_timeout {
         b = b.connect_timeout(d);
-    }
-    if let Some(d) = cfg.tcp_keepalive_interval {
-        b = b.tcp_keepalive_interval(d);
-    }
-    if let Some(n) = cfg.tcp_keepalive_retries {
-        b = b.tcp_keepalive_retries(n);
     }
     if let Some(n) = cfg.pool_max_idle_per_host {
         b = b.pool_max_idle_per_host(n);
@@ -379,8 +389,24 @@ fn transport_causes<'a>(
     })
 }
 
-/// Classify a response read failure and carry its safe transport cause.
-pub fn upstream_body_read_error(err: &reqwest::Error) -> BridgeError {
+/// Classify a response read failure. The request's own deadline running out
+/// is a [`BridgeError::Timeout`] counted from `started`, as it is before the
+/// head arrives. Every other failure is [`upstream_body_lost`].
+pub fn upstream_body_read_error(err: &reqwest::Error, started: Instant) -> BridgeError {
+    // The kernel giving up on the connection reads as a timeout too.
+    if err.is_timeout() && !transport_has_io_kind(err, std::io::ErrorKind::TimedOut) {
+        log_body_read_causes(err);
+        return BridgeError::Timeout {
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cause: String::new(),
+        };
+    }
+    upstream_body_lost(err)
+}
+
+/// The failure of an answer that began and could not be read to its end,
+/// which no other target is asked for. Carries the safe transport cause.
+pub fn upstream_body_lost(err: &reqwest::Error) -> BridgeError {
     log_body_read_causes(err);
     let decode_error = "error decoding response body".to_string();
     let reason = if err.is_timeout() {
@@ -433,13 +459,29 @@ pub fn log_body_read_causes(err: &reqwest::Error) {
 /// [`BridgeError::reached_upstream`]) count it against the target's
 /// `aisix_deployment_*` health even though no provider was contacted.
 ///
+/// A timeout (the connect timeout, or the request's own) is
+/// [`BridgeError::Timeout`], `started` being when the request went out: the
+/// default retries do not repeat a wait the caller already sat through.
+///
 /// Use at `send()` sites only. A failure reading an already-open response
 /// body or stream is never a builder error and stays [`BridgeError::Transport`].
-pub fn send_error(err: reqwest::Error) -> BridgeError {
+pub fn send_error(started: Instant) -> impl Fn(reqwest::Error) -> BridgeError {
+    move |err| classify_send_error(&err, started)
+}
+
+/// [`send_error`] over a borrowed error.
+pub fn classify_send_error(err: &reqwest::Error, started: Instant) -> BridgeError {
     if !err.is_builder() {
-        return BridgeError::http_transport(&err);
+        return if err.is_timeout() {
+            BridgeError::Timeout {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cause: transport_error_message(err),
+            }
+        } else {
+            BridgeError::http_transport(err)
+        };
     }
-    let diagnostic = transport_error_message(&err);
+    let diagnostic = transport_error_message(err);
     if err.url().is_some() {
         BridgeError::InvalidUpstreamEndpoint {
             message: "could not build the upstream request".into(),
@@ -557,6 +599,50 @@ mod tests {
         // reqwest's own default is 90s; anything at or above that reopens
         // the stale-pooled-connection window this config exists to close.
         assert!(cfg.pool_idle_timeout.unwrap() < Duration::from_secs(90));
+    }
+
+    /// The keepalive timer of a pooled connection, as the kernel shows it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn keepalive_is_on_by_default_and_a_zero_idle_time_turns_it_off() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn keepalive_armed(cfg: &UpstreamHttpConfig) -> bool {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut sock, peer) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut [0; 1024]).await.unwrap();
+                sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                (sock, peer)
+            });
+            let client = connection_settings(reqwest::Client::builder().no_proxy(), cfg)
+                .build()
+                .unwrap();
+            client.get(format!("http://{addr}/")).send().await.unwrap();
+            let (_sock, peer) = server.await.unwrap();
+            // The client end's line: its own port, the server's, and the
+            // active timer (02 is keepalive).
+            let local = format!("0100007F:{:04X}", peer.port());
+            let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+            let line = table
+                .lines()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>())
+                .find(|f| f.get(1) == Some(&local.as_str()))
+                .expect("the pooled connection is open");
+            line[5].starts_with("02:")
+        }
+
+        assert!(keepalive_armed(&UpstreamHttpConfig::default()).await);
+        assert!(
+            !keepalive_armed(&UpstreamHttpConfig {
+                tcp_keepalive: None,
+                ..UpstreamHttpConfig::default()
+            })
+            .await
+        );
     }
 
     #[test]
@@ -799,7 +885,8 @@ mod tests {
         let crates_dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/.."));
         let mut offenders = Vec::new();
         for file in rust_sources(crates_dir) {
-            let in_scope = file.components().any(|c| {
+            let relative = file.strip_prefix(crates_dir).expect("under crates");
+            let in_scope = relative.components().any(|c| {
                 let c = c.as_os_str().to_string_lossy();
                 c == "aisix-proxy" || c.starts_with("aisix-provider-")
             });
@@ -980,11 +1067,11 @@ mod tests {
     /// top of a file, and cutting there silently excused everything
     /// below from every scan in this module.
     fn production_half(src: &str) -> &str {
-        const MARKER: &str = "\n#[cfg(test)]\nmod ";
-        match src.find(MARKER) {
-            Some(i) => &src[..i],
-            None => src,
-        }
+        ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+            .iter()
+            .filter_map(|marker| src.find(marker))
+            .min()
+            .map_or(src, |i| &src[..i])
     }
 
     /// The scans above are only worth their runtime if they actually see
@@ -997,6 +1084,8 @@ mod tests {
         let production = production_half(src);
         assert!(production.contains("fn f()"), "{production}");
         assert!(!production.contains("fn t()"), "{production}");
+        let shared = "fn f() {}\n#[cfg(test)]\npub(crate) mod tests {\n    fn t() {}\n}\n";
+        assert!(!production_half(shared).contains("fn t()"));
     }
 
     /// On a thread-per-core worker every dispatch runs on that worker's
@@ -1005,8 +1094,8 @@ mod tests {
     ///
     /// That substitution is only invisible while the clients it replaces
     /// agree on the user agent. Give one bridge its own and the header
-    /// it sends changes depending on which serving mode the deployment
-    /// runs, which is not something an upstream-facing identity is
+    /// it sends changes depending on which thread dispatched the
+    /// request, which is not something an upstream-facing identity is
     /// allowed to do. Whoever wants a distinct user agent has to give
     /// that client a distinct pool as well.
     #[test]
@@ -1018,6 +1107,7 @@ mod tests {
             // existing control-plane/exporter identities are separate.
             if [
                 "aisix-gateway/src/upstream_http.rs",
+                "aisix-mcp/src/bridge.rs",
                 "aisix-server/src/telemetry.rs",
                 "aisix-server/src/heartbeat.rs",
                 "aisix-obs/src/otlp_http_sink.rs",
@@ -1187,19 +1277,12 @@ mod tests {
     /// made AISIX-Cloud#1122 undiagnosable from the logs.
     #[tokio::test]
     async fn real_transport_error_names_the_root_cause() {
-        // Bind an ephemeral loopback port and immediately release it, so the
-        // connect is refused straight away without assuming any fixed port
-        // is free (no timeout, no external network needed).
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-        drop(listener);
-
         let client = client_builder().build().expect("client builds");
         let err = client
-            .get(format!("http://{addr}/v1/chat/completions"))
+            .get("http://127.0.0.1:1/v1/chat/completions")
             .send()
             .await
-            .expect_err("connect to a closed port must fail");
+            .expect_err("nothing listens on port 1");
 
         let top_level = err.to_string();
         let with_causes = transport_error_message(&err);
@@ -1215,6 +1298,28 @@ mod tests {
         assert!(
             with_causes.len() > top_level.len(),
             "causes must add information"
+        );
+    }
+
+    /// The client's own timeout running out is the upstream not answering in
+    /// time, not a broken connection.
+    #[tokio::test]
+    async fn a_send_that_times_out_is_a_timeout() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", silent.local_addr().unwrap());
+        let started = Instant::now();
+        let err = client_builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .map_err(send_error(started))
+            .expect_err("nothing answers");
+        assert!(
+            matches!(err, BridgeError::Timeout { elapsed_ms, .. } if elapsed_ms >= 50),
+            "{err:?}"
         );
     }
 
@@ -1234,7 +1339,7 @@ mod tests {
             .expect_err("a malformed api_base cannot produce a response");
         assert!(builder_err.is_builder());
         assert!(matches!(
-            send_error(builder_err),
+            send_error(Instant::now())(builder_err),
             BridgeError::InvalidUpstreamConfig(_)
         ));
 
@@ -1246,7 +1351,7 @@ mod tests {
             .await
             .expect_err("nothing listens on port 1");
         assert!(!io_err.is_builder());
-        let error = send_error(io_err);
+        let error = send_error(Instant::now())(io_err);
         assert_eq!(error.http_status(), 502);
         assert_eq!(error.error_type(), "transport_error");
         assert!(error.reached_upstream());
@@ -1260,7 +1365,7 @@ mod tests {
             .unwrap_err();
         assert!(err.is_builder());
         assert!(err.url().is_some());
-        let err = send_error(err);
+        let err = send_error(Instant::now())(err);
         assert_eq!(err.http_status(), 400);
         assert_eq!(err.error_type(), "invalid_request_error");
         assert!(!err.reached_upstream());
@@ -1376,7 +1481,8 @@ mod tests {
             .to_string();
         assert!(!top_level.contains(&cause), "{top_level}");
 
-        let (err, logged) = capture_logs(async { upstream_body_read_error(&read_err) }).await;
+        let (err, logged) =
+            capture_logs(async { upstream_body_read_error(&read_err, Instant::now()) }).await;
         assert!(
             matches!(
                 &err,

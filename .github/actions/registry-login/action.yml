@@ -1,0 +1,26 @@
+name: Log in to a container registry
+description: >-
+  `docker login`, retried through scripts/registry-retry.sh so that a short
+  failure at the registry does not fail the job. It does not log out: runners
+  are discarded after one job.
+inputs:
+  registry:
+    description: Registry host.
+    required: true
+  username:
+    description: Registry user name.
+    required: true
+  password:
+    description: Password or access token.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        REGISTRY: ${{ inputs.registry }}
+        REGISTRY_USERNAME: ${{ inputs.username }}
+        REGISTRY_PASSWORD: ${{ inputs.password }}
+      run: |
+        scripts="$GITHUB_ACTION_PATH/../../../scripts"
+        "$scripts/registry-retry.sh" "$scripts/registry-login.sh" "$REGISTRY"

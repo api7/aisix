@@ -57,6 +57,8 @@ async function startS3Receiver(): Promise<S3Receiver> {
       res.end();
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, HOST, resolve));
   const address = server.address();
   if (address === null || typeof address === "string") throw new Error("s3 receiver: no listen address");

@@ -12,7 +12,7 @@ use crate::{instructions, BridgeError, ChatFormat, ChatMessage, Role};
 
 use super::tools::{
     function_call_parts, function_response_part, gemini_tool_config, gemini_tools,
-    restrict_allowed_function_calls,
+    restrict_allowed_function_calls, CalledFunctions,
 };
 
 /// Translate into a Gemini request body before applying transport-specific overrides.
@@ -49,6 +49,10 @@ struct GeminiGenerateContentRequest {
     tool_config: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "generationConfig")]
     generation_config: Option<GeminiGenerationConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "safetySettings")]
+    safety_settings: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "cachedContent")]
+    cached_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -138,19 +142,34 @@ enum GeminiJsonOutput {
     JsonSchema(serde_json::Value),
 }
 
+/// Refuse a chat request for audio output: a Chat answer has no place for the
+/// audio Gemini returns, so it would be generated, billed and lost.
+pub fn refuse_audio_output(req: &ChatFormat) -> Result<(), BridgeError> {
+    let asks_for_audio = req
+        .extra
+        .get("modalities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|modalities| {
+            modalities
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|name| name.eq_ignore_ascii_case("audio"))
+        });
+    if asks_for_audio {
+        return Err(BridgeError::UnsupportedCapability(
+            crate::bridge::BridgeCapability::ChatAudioOutput,
+        ));
+    }
+    Ok(())
+}
+
 /// Decide what `response_format` becomes.
 ///
 /// A `response_format` that is not an OpenAI one — not an object, or a
 /// `type` other than `text` / `json_object` / `json_schema` — is refused.
 fn gemini_json_output(req: &ChatFormat) -> Result<GeminiJsonOutput, BridgeError> {
-    let response_format = match req.extra.get("response_format") {
-        None | Some(serde_json::Value::Null) => return Ok(GeminiJsonOutput::None),
-        Some(rf @ serde_json::Value::Object(_)) => rf,
-        Some(_) => {
-            return Err(BridgeError::InvalidRequest(
-                "response_format must be an object".into(),
-            ))
-        }
+    let Some(response_format) = crate::structured_output::response_format(req)? else {
+        return Ok(GeminiJsonOutput::None);
     };
     match response_format.get("type").and_then(|t| t.as_str()) {
         Some("text") => return Ok(GeminiJsonOutput::None),
@@ -295,14 +314,12 @@ fn gemini_replayed_image_parts(
 }
 
 /// The turn's answer text as one part, signed with `signature` when one
-/// covers it; none for an empty text, unless only a signature remains.
+/// covers it; none for a blank text, unless only a signature remains.
 fn answer_text_part(m: &ChatMessage, signature: Option<&str>) -> Vec<GeminiPart> {
-    let text = m.text().filter(|text| !text.is_empty());
-    match (text, signature) {
-        (None, None) => Vec::new(),
-        (text, None) => vec![GeminiPart::text(text.unwrap_or_default())],
-        (text, Some(signature)) => vec![GeminiPart::Raw(serde_json::json!({
-            "text": text.unwrap_or_default(),
+    match signature {
+        None => m.answer_text().map(GeminiPart::text).into_iter().collect(),
+        Some(signature) => vec![GeminiPart::Raw(serde_json::json!({
+            "text": m.content_str(),
             "thoughtSignature": signature,
         }))],
     }
@@ -338,15 +355,40 @@ fn replayed_state_parts(m: &ChatMessage) -> Option<Vec<GeminiPart>> {
     })
 }
 
+/// An `https://` URL Google resolves itself without being told the media
+/// type: a YouTube video, or a file uploaded to the Gemini Files API.
+/// Downloading the first yields a web page, the second needs Google's
+/// credentials.
+enum GoogleUrl {
+    YouTube,
+    File,
+}
+
+fn google_url(uri: &str) -> Option<GoogleUrl> {
+    let url = reqwest::Url::parse(uri).ok()?;
+    match url.host_str()? {
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be" => {
+            Some(GoogleUrl::YouTube)
+        }
+        "generativelanguage.googleapis.com" => {
+            let mut segments = url.path_segments()?;
+            segments.next()?;
+            (segments.next() == Some("files")).then_some(GoogleUrl::File)
+        }
+        _ => None,
+    }
+}
+
 /// Gemini reads `gs://` and `https://` URLs itself, but only with a media
 /// type; an `http://` URL, or an `https://` one whose type neither the
-/// caller nor the extension gives, is downloaded by the gateway.
+/// caller nor the extension gives, is downloaded by the gateway, unless it
+/// is one of Google's own ([`google_url`]).
 pub fn needs_media_fetch(media: &Media<'_>) -> bool {
     match &media.source {
         MediaSource::Inline { .. } => false,
-        MediaSource::Uri { mime_type, .. } => match media.source.scheme().as_deref() {
+        MediaSource::Uri { uri, mime_type, .. } => match media.source.scheme().as_deref() {
             Some("http") => true,
-            Some("https") => mime_type.is_none(),
+            Some("https") => mime_type.is_none() && google_url(uri).is_none(),
             _ => false,
         },
     }
@@ -385,7 +427,14 @@ fn gemini_media_part(
                     ));
                 }
             }
-            let mime_type = mime_type.as_deref().ok_or_else(|| {
+            let mime_type = match (mime_type.as_deref(), google_url(uri)) {
+                (None, Some(GoogleUrl::File)) => {
+                    return Ok(serde_json::json!({"fileData": {"fileUri": uri}}));
+                }
+                (None, Some(GoogleUrl::YouTube)) => Some("video/mp4"),
+                (given, _) => given,
+            };
+            let mime_type = mime_type.ok_or_else(|| {
                 format!(
                     "the media type of {} cannot be told from its extension; \
                      set it in image_url.format (or file.format), for example \"image/png\"",
@@ -402,6 +451,18 @@ fn gemini_media_part(
 #[cfg(test)]
 fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest, BridgeError> {
     build_gemini_request_with(req, &FetchedMedia::default(), "pk")
+}
+
+/// Take Vertex AI's `streamFunctionCallArguments` back out of a translated
+/// request, where the provider key's body fields may have put it: a Chat
+/// tool call goes to the client whole.
+pub fn without_partial_arguments(body: &mut serde_json::Value) {
+    if let Some(config) = body
+        .pointer_mut("/toolConfig/functionCallingConfig")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        config.shift_remove("streamFunctionCallArguments");
+    }
 }
 
 /// Translate the gateway's [`ChatFormat`] into Gemini's
@@ -429,8 +490,11 @@ fn build_gemini_request(req: &ChatFormat) -> Result<GeminiGenerateContentRequest
 ///   `generationConfig` slots (see [`GeminiGenerationConfig`], [`gemini_thinking_config`])
 /// - `response_format` → `generationConfig.responseMimeType` plus
 ///   `responseJsonSchema` — see
-///   [`gemini_json_output`]. Every other `extra` field has no slot in this
-///   body and is dropped.
+///   [`gemini_json_output`]
+/// - Gemini's own `safetySettings` and `cachedContent`, under either
+///   spelling → the same field, as sent. `labels`, which only Vertex AI
+///   takes, is [`add_vertex_labels`]'s. Every other `extra` field has no
+///   slot in this body and is dropped.
 ///
 /// Fails (400) on a value OpenAI's own contract forbids, naming the field,
 /// and on what this translation cannot express: a hosted tool, a tool
@@ -448,10 +512,10 @@ fn build_gemini_request_with(
     let mut contents: Vec<GeminiContent> = Vec::new();
     let mut tool_responses: Vec<GeminiPart> = Vec::new();
     let mut previous_role: Option<Role> = None;
-    let mut prior_tool_calls: Vec<&serde_json::Value> = Vec::new();
+    let mut called = CalledFunctions::default();
     let conversation = conversation.iter().enumerate().filter(|(_, m)| {
-        // Replayed reasoning alone has no wire slot, but generated images do.
-        !m.is_reasoning_only()
+        // Generated images have a wire slot of their own.
+        !m.is_silent_turn()
             || m.extra.get("images").is_some_and(|images| {
                 !images.is_null() && !images.as_array().is_some_and(Vec::is_empty)
             })
@@ -468,6 +532,14 @@ fn build_gemini_request_with(
         match m.role {
             Role::User | Role::System | Role::Developer => {
                 let is_instruction = m.role.is_instruction();
+                // A tool result's turn needs no blank text after it, and
+                // Gemini takes none.
+                if m.content_blocks.is_none()
+                    && m.content_str().trim().is_empty()
+                    && matches!(previous_role, Some(Role::Tool | Role::Function))
+                {
+                    continue;
+                }
                 let parts = if is_instruction {
                     let mut parts: Vec<_> = instructions::text_parts(m)
                         .map(|(text, _)| GeminiPart::text(text))
@@ -495,7 +567,8 @@ fn build_gemini_request_with(
             Role::Tool | Role::Function => {
                 tool_responses.push(GeminiPart::Raw(function_response_part(
                     m,
-                    &prior_tool_calls,
+                    req.failed_tool_results.binary_search(&index).is_ok(),
+                    &called,
                     gemini_tool_result_media(m, index, fetched)?,
                 )?))
             }
@@ -519,16 +592,13 @@ fn build_gemini_request_with(
                     .filter(|part| image_data(part).is_none_or(|data| !restored.contains(&data)))
                     .collect();
                 let parts = match tool_calls {
-                    None if replayed_images.is_empty() && state.is_none() => {
-                        vec![GeminiPart::text(m.content_str())]
-                    }
                     None => state
                         .unwrap_or_else(|| answer_text_part(m, None))
                         .into_iter()
                         .chain(replayed_images)
                         .collect(),
                     Some(calls) => {
-                        prior_tool_calls.extend(calls);
+                        called.record(calls);
                         // A pure tool-call turn has `content: null` and
                         // no text part.
                         state
@@ -543,10 +613,16 @@ fn build_gemini_request_with(
                             .collect()
                     }
                 };
-                contents.push(GeminiContent {
-                    role: "model",
-                    parts,
-                });
+                // Gemini takes a function call only right after a user turn
+                // or a function response, so consecutive assistant messages
+                // are one turn.
+                match contents.last_mut().filter(|turn| turn.role == "model") {
+                    Some(turn) => turn.parts.extend(parts),
+                    None => contents.push(GeminiContent {
+                        role: "model",
+                        parts,
+                    }),
+                }
             }
         }
         previous_role = Some(m.role);
@@ -631,7 +707,17 @@ fn build_gemini_request_with(
         tools,
         tool_config,
         generation_config,
+        safety_settings: extra("safetySettings").or_else(|| extra("safety_settings")),
+        cached_content: extra("cachedContent").or_else(|| extra("cached_content")),
     })
+}
+
+/// Add the caller's `labels`, a field of Vertex AI's body that the Gemini
+/// API does not take.
+pub fn add_vertex_labels(body: &mut serde_json::Value, req: &ChatFormat) {
+    if let Some(labels) = req.extra.get("labels").filter(|v| !v.is_null()) {
+        body["labels"] = labels.clone();
+    }
 }
 
 fn gemini_response_modalities(modalities: serde_json::Value) -> serde_json::Value {
@@ -661,6 +747,56 @@ mod tests {
     }
 
     // ─── Gemini request body translation ───────────────────────────────
+
+    #[test]
+    fn consecutive_assistant_messages_are_one_model_turn() {
+        let req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": "let me look"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "w", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "a", "content": "sunny"},
+            ]
+        }))
+        .unwrap();
+        let body = serde_json::to_value(build_gemini_request(&req).unwrap()).unwrap();
+        let contents = body["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3, "{body}");
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "let me look");
+        assert_eq!(contents[1]["parts"][1]["functionCall"]["name"], "w");
+    }
+
+    /// Google reads these itself; downloading one gives a web page or a 403.
+    #[test]
+    fn googles_own_urls_are_never_downloaded() {
+        let file = "https://generativelanguage.googleapis.com/v1beta/files/abc";
+        for (url, want) in [
+            (
+                "https://www.youtube.com/watch?v=x",
+                Some(
+                    serde_json::json!({"mimeType": "video/mp4", "fileUri": "https://www.youtube.com/watch?v=x"}),
+                ),
+            ),
+            (file, Some(serde_json::json!({"fileUri": file}))),
+            ("https://example.com/watch?v=x", None),
+        ] {
+            let part = serde_json::json!({"type": "file", "file": {"file_id": url}});
+            let crate::content_part::ContentPart::Media(media) =
+                crate::content_part::parse_part(&part).unwrap()
+            else {
+                panic!("not media: {url}");
+            };
+            assert_eq!(needs_media_fetch(&media), want.is_none(), "{url}");
+            if let Some(want) = want {
+                let sent = gemini_media_part(&media, &FetchedMedia::default()).unwrap();
+                assert_eq!(sent["fileData"], want);
+            }
+        }
+    }
 
     #[test]
     fn tool_result_media_rides_function_response_parts() {
@@ -1155,5 +1291,16 @@ mod tests {
             .insert("tool_choice".into(), serde_json::json!("required"));
         let body = build_gemini_request(&req).unwrap();
         assert!(body.tool_config.is_none() && body.tools.is_none());
+    }
+
+    #[test]
+    fn partial_arguments_are_taken_out_of_a_translated_body() {
+        let mut body = serde_json::json!({"toolConfig": {"functionCallingConfig": {
+            "mode": "AUTO", "streamFunctionCallArguments": true}}});
+        without_partial_arguments(&mut body);
+        assert_eq!(
+            body,
+            serde_json::json!({"toolConfig": {"functionCallingConfig": {"mode": "AUTO"}}})
+        );
     }
 }

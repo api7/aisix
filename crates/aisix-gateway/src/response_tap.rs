@@ -104,6 +104,8 @@ pub struct UpstreamResponseCapture {
     pub headers: BTreeMap<String, String>,
     /// See [`provider_request_id`].
     pub request_id: String,
+    /// See [`note_billed_prompt_tokens`].
+    pub billed_prompt_tokens: u32,
     body: Option<Arc<UpstreamBodyTap>>,
     pub sse: Option<Arc<SseHttpTap>>,
 }
@@ -114,6 +116,7 @@ impl UpstreamResponseCapture {
             && !self.caller_credential
             && self.headers.is_empty()
             && self.request_id.is_empty()
+            && self.billed_prompt_tokens == 0
             && self.body.is_none()
             && self.sse.is_none()
     }
@@ -292,9 +295,13 @@ pub struct ResponseHeaderTap {
     protects_output: AtomicBool,
     request_id: String,
     latest: Mutex<UpstreamResponseCapture>,
+    /// The `request-id` header of the latest attempt's response.
+    request_id_header: Mutex<Option<http::HeaderValue>>,
     sse: Option<SseObserver>,
     sse_credential: Option<SseCredentialObserver>,
     sse_model: Mutex<SseModelScope>,
+    /// See [`note_started_usage`].
+    started_usage: Mutex<Option<crate::UsageStats>>,
 }
 
 impl ResponseHeaderTap {
@@ -367,13 +374,22 @@ impl ResponseHeaderTap {
         }))
     }
 
+    fn started_usage(&self) -> std::sync::MutexGuard<'_, Option<crate::UsageStats>> {
+        self.started_usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn record(&self, headers: &http::HeaderMap, body: Option<Arc<UpstreamBodyTap>>) {
+        *self.started_usage() = None;
+        *self.request_id_header() = headers.get("request-id").cloned();
         let mut current = self.lock();
         *current = UpstreamResponseCapture {
             received: true,
             caller_credential: current.caller_credential,
             headers: capture_header_values(headers, &self.names),
             request_id: provider_request_id(headers),
+            billed_prompt_tokens: current.billed_prompt_tokens,
             body,
             sse: None,
         };
@@ -387,6 +403,20 @@ impl ResponseHeaderTap {
 
     pub fn has_caller_credential(&self) -> bool {
         self.lock().caller_credential
+    }
+
+    /// Forget the previous attempt's response.
+    pub fn begin_attempt(&self) {
+        self.take();
+        *self.request_id_header() = None;
+    }
+
+    /// The `request-id` header, Anthropic's own name for it, that the latest
+    /// attempt's response carried.
+    pub fn request_id_header(&self) -> std::sync::MutexGuard<'_, Option<http::HeaderValue>> {
+        self.request_id_header
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Move the latest capture out, leaving nothing behind.
@@ -425,6 +455,33 @@ pub fn note_upstream_response(headers: &http::HeaderMap) {
     let _ = TAP.try_with(|tap| tap.record(headers, None));
 }
 
+/// Record the prompt tokens the upstream charged in an attempt that made
+/// several calls and then failed: it has no answer to read them from, and is
+/// still accounted for them.
+pub fn note_billed_prompt_tokens(tokens: u32) {
+    let _ = TAP.try_with(|tap| tap.lock().billed_prompt_tokens = tokens);
+}
+
+pub fn billed_prompt_tokens() -> u32 {
+    TAP.try_with(|tap| tap.lock().billed_prompt_tokens)
+        .unwrap_or(0)
+}
+
+/// Record the usage a streaming upstream reported before anything a chunk
+/// could carry (Claude's `message_start`, ahead of thinking it streams none
+/// of), and `None` once a chunk carries it. A caller that leaves in between
+/// is accounted from here.
+pub fn note_started_usage(usage: Option<crate::UsageStats>) {
+    let _ = TAP.try_with(|tap| *tap.started_usage() = usage);
+}
+
+/// Take what [`note_started_usage`] last recorded.
+pub fn take_started_usage() -> Option<crate::UsageStats> {
+    TAP.try_with(|tap| tap.started_usage().take())
+        .ok()
+        .flatten()
+}
+
 /// Record the source of the credential in the upstream's own auth slot.
 pub fn note_upstream_credential(caller_credential: bool) {
     if caller_credential {
@@ -455,6 +512,12 @@ pub fn clear_upstream_body() {
         capture.received = false;
         capture.caller_credential = false;
     });
+}
+
+/// Keep the body of the current response out of the telemetry, what is still
+/// to be read included: one the gateway reads for itself is no answer.
+pub fn discard_upstream_body() {
+    let _ = TAP.try_with(|tap| tap.lock().body = None);
 }
 
 /// Move the current response evidence out, leaving none, so a fallback
@@ -605,6 +668,7 @@ pub type SseObserver =
 pub enum SseCredential<'a> {
     Header(&'a str),
     Secret(&'a str),
+    Cookie(&'a str),
     Url(&'a str),
 }
 
@@ -633,7 +697,7 @@ pub fn note_sse_credential_headers<'a>(
                     observe(SseCredential::Header(value));
                     if name == header::COOKIE {
                         for (_, token) in value.split(';').filter_map(|pair| pair.split_once('=')) {
-                            observe(SseCredential::Secret(token.trim()));
+                            observe(SseCredential::Cookie(token.trim()));
                         }
                     }
                 }
@@ -868,7 +932,7 @@ impl SseRead {
 
 impl Drop for SseRead {
     fn drop(&mut self) {
-        self.observe(|recorder| recorder.finish(SseEnd::Dropped));
+        self.observe(SseRecorder::stop_reading);
     }
 }
 
@@ -892,6 +956,37 @@ pub fn upstream_sse_stream(
     upstream_body_stream(tap_sse(response, inferred))
 }
 
+/// Longest [`read_out`] waits for a body's end.
+const READ_OUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Read what is left of a stream whose terminal event has arrived, without
+/// making the caller wait for it. An HTTP/1.1 connection goes back to the
+/// pool only once the body has been read to its end, and the last chunk of a
+/// chunked body often arrives a moment after the event that ends the stream.
+pub fn read_out(mut stream: impl Stream + Unpin + Send + 'static) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(READ_OUT_TIMEOUT, async {
+            while stream.next().await.is_some() {}
+        })
+        .await;
+    });
+}
+
+tokio::task_local! {
+    static READS: Arc<AtomicBool>;
+}
+
+/// Poll a stream built on an upstream response and set `read` if that took in
+/// anything from the upstream, whether or not the stream had an item to give.
+pub fn noting_reads<T>(read: &Arc<AtomicBool>, poll: impl FnOnce() -> T) -> T {
+    READS.sync_scope(Arc::clone(read), poll)
+}
+
+/// Something of the upstream's answer arrived; see [`noting_reads`].
+pub fn note_upstream_read() {
+    let _ = READS.try_with(|read| read.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// Read the response stream and keep the prefix actually consumed by this
 /// attempt, or the latest complete SSE frames. Responses that were never
 /// registered have no capture to update.
@@ -906,6 +1001,7 @@ pub fn upstream_body_stream(
         let polled = stream.poll_next_unpin(cx);
         match &polled {
             Poll::Ready(Some(Ok(bytes))) => {
+                note_upstream_read();
                 if let Some(capture) = &capture {
                     capture.push(bytes);
                 }
@@ -951,10 +1047,11 @@ pub async fn upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes
 /// causes of real read errors.
 pub async fn upstream_json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
+    started: std::time::Instant,
 ) -> Result<T, crate::BridgeError> {
     let body = upstream_body(response)
         .await
-        .map_err(|e| crate::upstream_body_read_error(&e))?;
+        .map_err(|e| crate::upstream_body_read_error(&e, started))?;
     serde_json::from_slice(&body)
         .map_err(|_| crate::BridgeError::UpstreamDecode("error decoding response body".to_string()))
 }
@@ -1244,5 +1341,49 @@ mod tests {
                 assert_eq!(take_tapped(body).bytes.len(), long.len());
             }
         }
+    }
+
+    /// How many connections four streamed responses take when the last chunk
+    /// of each body arrives after its terminal event.
+    async fn connections_for_four_streams(read_the_rest: bool) -> usize {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\ne\r\ndata: [DONE]\n\n\r\n";
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        let _ = socket.write_all(b"0\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for _ in 0..4 {
+            let response = client.get(&url).send().await.unwrap();
+            let mut stream = Box::pin(upstream_sse_stream(response));
+            stream.next().await.unwrap().unwrap();
+            if read_the_rest {
+                read_out(stream);
+            } else {
+                drop(stream);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_stream_read_out_gives_its_connection_back() {
+        assert_eq!(connections_for_four_streams(false).await, 4);
+        assert_eq!(connections_for_four_streams(true).await, 1);
     }
 }

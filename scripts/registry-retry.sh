@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run a registry command against an image or tag this workflow pushed moments
-# ago. A registry can accept a push before the reference resolves ("manifest
-# unknown"), so retry with backoff (~75s of sleep across 6 attempts). Each
+# Run a registry command, retrying when it fails: a registry can answer 5xx for
+# a moment, and can accept a push before the reference resolves ("manifest
+# unknown"). Retries back off (~75s of sleep across 6 attempts). Each
 # attempt is capped so a stalled one is retried rather than hanging the job.
 # Only the successful attempt's stdout is printed, so callers can pipe it;
 # progress and errors go to stderr.

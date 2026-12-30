@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  openResponseId,
   metricDelta,
   ProxyClient,
   scrapeMetrics,
@@ -27,6 +28,13 @@ import type { OpenAiUpstreamOptions } from "../harness/upstream-openai.js";
 // `error`. Both are upstream failures: the caller is told so with the status
 // the embedded code maps to, and the usage row names the failure as the
 // upstream's in-band error, with the provider's own message.
+//
+// When that provider breaks off mid-answer, the non-stream body is a normal
+// completion holding the partial text, whose choice carries the `error` and
+// `finish_reason: "error"`. The caller gets the error on every surface
+// translated through chat, the tokens the upstream billed are recorded, and no
+// other target runs the request again. A stream says it with a top-level
+// `error` beside a choice finished with "error", after the partial text.
 //
 // An `error` that reports nothing (`{}`) beside a normal answer is not a
 // failure; some OpenAI-compatible servers send one on every success.
@@ -73,6 +81,18 @@ const FAILED_RESPONSE = {
   error: { code: "server_error", message: PROVIDER_MESSAGE },
   usage: { input_tokens: 7, output_tokens: 2, total_tokens: 9 },
 };
+
+const PARTIAL = "half of an ans";
+const brokenOff = (choice: Record<string, unknown>) => ({
+  id: "gen-broken-off",
+  object: "chat.completion",
+  created: 1_700_000_000,
+  model: "qwen/qwen-2.5-7b-instruct",
+  choices: [{ index: 0, message: { role: "assistant", content: PARTIAL }, finish_reason: "error", ...choice }],
+  usage: { prompt_tokens: 11, completion_tokens: 4, total_tokens: 15 },
+});
+const BROKEN_OFF_GROUP = "ib-broken-off-group";
+const BROKEN_OFF_STREAM_GROUP = "ib-broken-off-stream-group";
 
 const BLOCKED_PHRASE = "a phrase the upstream never says";
 const AUDIO_ERROR_MESSAGE = "Audio transcription upstream is overloaded";
@@ -185,6 +205,17 @@ const MODELS: Record<string, Seeded> = {
     },
     kind: "chat",
   },
+  "ib-broken-off": { upstream: { nonStreamBody: brokenOff({ error: PROVIDER_ERROR }) }, kind: "responses-bridge" },
+  "ib-broken-off-stream": {
+    upstream: {
+      streamEvents: [
+        okChunk({ role: "assistant", content: PARTIAL }),
+        JSON.stringify({ ...JSON.parse(okChunk({ content: "" }, "error")), error: PROVIDER_ERROR }),
+      ],
+    },
+    kind: "responses-bridge",
+  },
+  "ib-broken-off-bare": { upstream: { nonStreamBody: brokenOff({}) }, kind: "responses-bridge" },
   "ib-chat-empty-error-stream": { upstream: EMPTY_ERROR_STREAM, kind: "chat" },
   "ib-audio-live": { upstream: AUDIO_FAILURE, kind: "audio" },
   "ib-audio-held": { upstream: AUDIO_FAILURE, kind: "audio" },
@@ -197,6 +228,8 @@ const ROUTE_GUARDED = "ib-route-guarded";
 const ROUTE_GUARDED_PREFIX = "/passthrough/ib-guarded";
 const ROUTE_GUARDED_MIXED = "ib-route-guarded-mixed";
 const ROUTE_GUARDED_MIXED_PREFIX = "/passthrough/ib-guarded-mixed";
+const ROUTE_GUARDED_BESIDE = "ib-route-guarded-beside";
+const ROUTE_GUARDED_BESIDE_PREFIX = "/passthrough/ib-guarded-beside";
 const GUARDED_ERROR_MESSAGE = `${PROVIDER_MESSAGE}: ${BLOCKED_PHRASE}`;
 const ROUTE_EMPTY = "ib-route-empty";
 const ROUTE_EMPTY_PREFIX = "/passthrough/ib-empty";
@@ -288,7 +321,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
       [
         ROUTE_GUARDED,
         ROUTE_GUARDED_PREFIX,
-        { nonStreamBody: { error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } } },
+        { nonStreamBody: { message: BLOCKED_PHRASE, error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } } },
       ],
       [
         ROUTE_GUARDED_MIXED,
@@ -305,6 +338,11 @@ describe("an upstream 200 that reports a failure in its body", () => {
             error: PROVIDER_ERROR,
           },
         },
+      ],
+      [
+        ROUTE_GUARDED_BESIDE,
+        ROUTE_GUARDED_BESIDE_PREFIX,
+        { nonStreamBody: { response: BLOCKED_PHRASE, error: PROVIDER_ERROR } },
       ],
       [ROUTE_EMPTY, ROUTE_EMPTY_PREFIX, EMPTY_ERROR_STREAM],
       ["ib-route-responses-failed", ROUTE_RESPONSES_FAILED_PREFIX, MODELS["ib-responses-native-failed-ns"].upstream],
@@ -323,7 +361,7 @@ describe("an upstream 200 that reports a failure in its body", () => {
         target_url: upstream.baseUrl,
         provider_key_id: pk.id,
       });
-      if (name === ROUTE_GUARDED || name === ROUTE_GUARDED_MIXED) {
+      if ([ROUTE_GUARDED, ROUTE_GUARDED_MIXED, ROUTE_GUARDED_BESIDE].includes(name)) {
         await seed.update("guardrail_attachments", randomUUID(), {
           guardrail_id: outputGuard.id,
           scope_type: "passthrough_route",
@@ -343,11 +381,20 @@ describe("an upstream 200 that reports a failure in its body", () => {
         max_fallbacks: 1,
       },
     });
+    for (const [group, first, second] of [
+      [BROKEN_OFF_GROUP, "ib-broken-off", "ib-chat-empty-error-ns"],
+      [BROKEN_OFF_STREAM_GROUP, "ib-broken-off-stream", "ib-chat-empty-error-stream"],
+    ]) {
+      await seed.createModel({
+        display_name: group,
+        routing: { strategy: "failover", targets: [{ model: first }, { model: second }], max_fallbacks: 1 },
+      });
+    }
     // Seeded last: the key authenticating implies the whole seed set is in
     // the snapshot.
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: [...Object.keys(MODELS), RESPONSES_GROUP],
+      allowed_models: [...Object.keys(MODELS), RESPONSES_GROUP, BROKEN_OFF_GROUP, BROKEN_OFF_STREAM_GROUP],
       allowed_routes: ["*"],
     });
     const probe = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
@@ -458,6 +505,44 @@ describe("an upstream 200 that reports a failure in its body", () => {
     expectInBandFailure(await usageRow(res.requestId), "502", PROVIDER_MESSAGE);
   });
 
+  for (const [path, request] of [
+    ["/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] }],
+    ["/v1/messages", { max_tokens: 64, messages: [{ role: "user", content: "hi" }] }],
+    ["/v1/responses", { input: "hi" }],
+    ["/v1/completions", { prompt: "hi" }],
+  ] as const) {
+    test(`${path}: an answer the provider broke off is a failure that keeps its usage`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      for (const [model, message] of [
+        [BROKEN_OFF_GROUP, PROVIDER_MESSAGE],
+        ["ib-broken-off", PROVIDER_MESSAGE],
+        ["ib-broken-off-bare", "failed during generation"],
+      ]) {
+        const res = await post(path, { model, ...request });
+        expect(res.status, `${model}: ${res.text}`).toBe(502);
+        expect(JSON.parse(res.text).error.message, model).toContain(message);
+        expect(res.text, model).not.toContain(PARTIAL);
+        const row = await usageRow(res.requestId);
+        expectInBandFailure(row, "502", message);
+        expect(row.get("prompt_tokens"), model).toBe("11");
+        expect(row.get("completion_tokens"), model).toBe("4");
+      }
+    });
+
+    if (path === "/v1/completions") continue; // answers whole only
+    test(`${path}: a stream the provider broke off ends in its error, and no other target answers`, async (ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const res = await post(path, { model: BROKEN_OFF_STREAM_GROUP, stream: true, ...request });
+      expect(res.status, res.text).toBe(200);
+      expect(res.text).toContain(PARTIAL);
+      expect(res.text).toContain(PROVIDER_MESSAGE);
+      expect(res.text).not.toContain(ANSWER);
+      const row = await usageRow(res.requestId);
+      expectInBandFailure(row, "502", PROVIDER_MESSAGE);
+      expect(Number(row.get("completion_tokens"))).toBeGreaterThan(0);
+    });
+  }
+
   for (const model of ["ib-chat-stream-id", "ib-chat-stream-no-id"]) {
     test(`chat/completions stream (${model}): an error chunk with empty choices is a failure`, async (ctx) => {
       if (!etcdReachable || !app || !sls) return ctx.skip();
@@ -532,7 +617,9 @@ describe("an upstream 200 that reports a failure in its body", () => {
       const before = await scrapeMetrics(app.metricsUrl);
       const res = await post(path, { model, input: "hi" });
       expect(res.status).toBe(200);
-      expect(JSON.parse(res.text)).toEqual({
+      const relayed = JSON.parse(res.text);
+      if (route === "native") relayed.id = openResponseId(relayed.id)?.id;
+      expect(relayed).toEqual({
         ...FAILED_RESPONSE,
         model: route === "native" ? model : FAILED_RESPONSE.model,
       });
@@ -640,7 +727,10 @@ describe("an upstream 200 that reports a failure in its body", () => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
     const res = await post(`${ROUTE_GUARDED_PREFIX}/v1/chat/completions`, chat("qwen/qwen-2.5-7b-instruct", false));
     expect(res.status).toBe(200);
-    expect(JSON.parse(res.text)).toEqual({ error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE } });
+    expect(JSON.parse(res.text)).toEqual({
+      message: BLOCKED_PHRASE,
+      error: { ...PROVIDER_ERROR, message: GUARDED_ERROR_MESSAGE },
+    });
     const row = await usageRow(res.requestId);
     expectInBandFailure(row, "502", PROVIDER_MESSAGE);
     expect(row.get("guardrail_blocked") ?? "false").toBe("false");
@@ -648,12 +738,11 @@ describe("an upstream 200 that reports a failure in its body", () => {
 
   test("passthrough route behind an output guardrail: answer text beside an error is still scanned", async (ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await post(
-      `${ROUTE_GUARDED_MIXED_PREFIX}/v1/chat/completions`,
-      chat("qwen/qwen-2.5-7b-instruct", false),
-    );
-    expect(res.status).toBe(422);
-    expect(res.text).not.toContain(BLOCKED_PHRASE);
+    for (const prefix of [ROUTE_GUARDED_MIXED_PREFIX, ROUTE_GUARDED_BESIDE_PREFIX]) {
+      const res = await post(`${prefix}/v1/chat/completions`, chat("qwen/qwen-2.5-7b-instruct", false));
+      expect(res.status).toBe(422);
+      expect(res.text).not.toContain(BLOCKED_PHRASE);
+    }
   });
 
   // ── An `error` that reports nothing ────────────────────────────────

@@ -6,6 +6,7 @@ import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import { WebSocket } from "undici";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  awaitWindowHeadroom,
   EtcdClient,
   ProxyClient,
   SeedClient,
@@ -297,6 +298,8 @@ async function startUpstream(): Promise<{ baseUrl: string; close(): Promise<void
       return json(404, { error: { message: `no mock for ${method} ${path}` } });
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -418,6 +421,7 @@ describe("every proxy route emits every per-request metric family", () => {
 
   const geminiCalls = [
     { route: "/v1beta/models/*model_action", modelPath: "/v1beta/models/par-chat" },
+    { route: "/v1/models/*model_action", modelPath: "/v1/models/par-chat" },
     {
       route: "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action",
       modelPath: "/v1beta1/projects/local/locations/us-central1/publishers/google/models/par-chat",
@@ -1066,6 +1070,9 @@ describe("every proxy route emits every per-request metric family", () => {
 
   test("each route moves each family it must emit", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
+    // A minute that rolls over between two rows sharing a model resets the
+    // remaining count to the value the first row left, as if nothing moved.
+    await awaitWindowHeadroom(15);
     const failures: string[] = [];
     for (const row of ROWS) {
       const before = await scrape();

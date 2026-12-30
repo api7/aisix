@@ -30,12 +30,13 @@
 use std::borrow::Cow;
 
 use aisix_core::models::{MidConversationSystem, Model};
+use aisix_gateway::chat::{ChatChoice, ProviderFields};
 use aisix_gateway::instructions;
 use aisix_gateway::tool_calls::{TOOL_RESULT_MEDIA_BOUNDARY, TOOL_RESULT_MEDIA_PLACEHOLDER};
 use aisix_gateway::{
     ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest,
     EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Role,
-    UsageStats,
+    TokenInput, UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +51,10 @@ pub struct OpenAiRequest<'a> {
     pub top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// `max_tokens` under the name OpenAI's own endpoint takes, set by
+    /// [`OpenAiRequest::rename_token_cap`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     pub stream: bool,
     /// On a streaming request, the caller's `stream_options` with
     /// `include_usage` forced to `true` — OpenAI-protocol upstreams omit
@@ -65,6 +70,19 @@ pub struct OpenAiRequest<'a> {
     pub extra: RequestExtra<'a>,
 }
 
+impl OpenAiRequest<'_> {
+    /// [`crate::reasoning::apply_max_completion_tokens`] on the typed
+    /// request.
+    pub(crate) fn rename_token_cap(&mut self) {
+        let cap = self.max_tokens.take();
+        let named = self.extra.fields.get("max_completion_tokens");
+        if cap.is_some() && named.is_none_or(serde_json::Value::is_null) {
+            self.max_completion_tokens = cap;
+            self.extra.skip_max_completion_tokens = true;
+        }
+    }
+}
+
 /// The caller's unmodelled request fields, minus `stream_options` when
 /// [`OpenAiRequest::stream_options`] carries the gateway's merged copy, so
 /// the key reaches the wire exactly once.
@@ -72,6 +90,7 @@ pub struct OpenAiRequest<'a> {
 pub struct RequestExtra<'a> {
     pub fields: &'a serde_json::Map<String, serde_json::Value>,
     skip_stream_options: bool,
+    skip_max_completion_tokens: bool,
 }
 
 impl Serialize for RequestExtra<'_> {
@@ -80,6 +99,7 @@ impl Serialize for RequestExtra<'_> {
         let mut map = serializer.serialize_map(None)?;
         for (k, v) in self.fields {
             if (self.skip_stream_options && k == "stream_options")
+                || (self.skip_max_completion_tokens && k == "max_completion_tokens")
                 || aisix_gateway::conversation_fields::is_conversation_field(
                     aisix_gateway::conversation_fields::Wire::OpenAiChat,
                     k,
@@ -118,14 +138,14 @@ pub struct OpenAiMessage<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<&'a str>,
+    pub tool_call_id: Option<Cow<'a, str>>,
     /// Pass-through for OpenAI message-level fields the gateway
     /// doesn't model (`tool_calls`, `refusal`, `audio`, …). Mirrors
     /// `OpenAiRequest::extra` at the message level so conversation
     /// history with tool_call rounds round-trips to the upstream
     /// without the gateway having to model every OpenAI field.
-    #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
-    pub extra: &'a serde_json::Map<String, serde_json::Value>,
+    #[serde(flatten)]
+    pub extra: Cow<'a, serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Wire-shape of an OpenAI message's `content` field. OpenAI accepts
@@ -168,11 +188,13 @@ pub fn build_request<'a>(
         temperature: req.temperature,
         top_p: req.top_p,
         max_tokens: req.max_tokens,
+        max_completion_tokens: None,
         stream,
         stream_options: stream.then(|| stream_options_with_usage(req.extra.get("stream_options"))),
         extra: RequestExtra {
             fields: &req.extra,
             skip_stream_options: stream,
+            skip_max_completion_tokens: false,
         },
     }
 }
@@ -294,11 +316,7 @@ fn hoist_tool_media(message: &ChatMessage, media: &mut Vec<serde_json::Value>) -
         return None;
     }
     media.extend(blocks.iter().filter(|part| is_media(part)).cloned());
-    let text: String = blocks
-        .iter()
-        .filter(|part| part["type"] == "text")
-        .filter_map(|part| part["text"].as_str())
-        .collect();
+    let text = message.content_str().into_owned();
     Some(if text.is_empty() {
         TOOL_RESULT_MEDIA_PLACEHOLDER.to_string()
     } else {
@@ -320,14 +338,66 @@ fn push_tool_media<'a>(messages: &mut Vec<OpenAiMessage<'a>>, media: &mut Vec<se
         content: Some(OpenAiContent::OwnedBlocks(content)),
         name: None,
         tool_call_id: None,
-        extra: empty_extra(),
+        extra: Cow::Owned(serde_json::Map::new()),
     });
 }
 
-fn empty_extra() -> &'static serde_json::Map<String, serde_json::Value> {
-    static EMPTY: std::sync::LazyLock<serde_json::Map<String, serde_json::Value>> =
-        std::sync::LazyLock::new(serde_json::Map::new);
-    &EMPTY
+/// Whether `provider` names Mistral, whose assistant message is a closed
+/// schema without `reasoning_content`
+/// (<https://docs.mistral.ai/api/endpoint/chat>): a replayed one is refused.
+pub fn is_mistral(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("mistral")
+}
+
+/// Drop the `reasoning_content` replayed on assistant turns, for an
+/// upstream whose message schema has no such field, and with it a turn that
+/// held nothing else.
+pub fn drop_replayed_reasoning(messages: &mut Vec<OpenAiMessage<'_>>) {
+    messages.retain_mut(|message| {
+        if message.role != "assistant" || !message.extra.contains_key("reasoning_content") {
+            return true;
+        }
+        message.extra.to_mut().shift_remove("reasoning_content");
+        let has_content = match &message.content {
+            None => false,
+            Some(OpenAiContent::Text(text)) => !text.is_empty(),
+            Some(OpenAiContent::Blocks(parts) | OpenAiContent::AnnotatedBlocks(parts)) => {
+                !parts.is_empty()
+            }
+            Some(OpenAiContent::OwnedBlocks(parts)) => !parts.is_empty(),
+        };
+        has_content
+            || message
+                .extra
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    });
+}
+
+/// Give the tool calls of a history and their results ids in the form
+/// Mistral takes.
+pub fn mistral_tool_call_ids(messages: &mut [OpenAiMessage<'_>]) {
+    use aisix_gateway::tool_calls::mistral_tool_call_id;
+    for message in messages {
+        if let Some(Cow::Owned(id)) = message.tool_call_id.as_deref().map(mistral_tool_call_id) {
+            message.tool_call_id = Some(Cow::Owned(id));
+        }
+        let foreign = |call: &Value| {
+            let id = call.get("id").and_then(Value::as_str);
+            id.is_some_and(|id| matches!(mistral_tool_call_id(id), Cow::Owned(_)))
+        };
+        let calls = message.extra.get("tool_calls").and_then(Value::as_array);
+        if !calls.is_some_and(|calls| calls.iter().any(foreign)) {
+            continue;
+        }
+        let calls = message.extra.to_mut().get_mut("tool_calls");
+        for call in calls.and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                call["id"] = mistral_tool_call_id(id).into_owned().into();
+            }
+        }
+    }
 }
 
 /// Inspect the body after request overrides. Chat compression preserves roles
@@ -337,18 +407,18 @@ pub fn translated_chat_has_mid_instruction(
     body: &Value,
     messages_field: Option<&str>,
 ) -> bool {
-    let is_instruction =
-        |message: &Value| matches!(message["role"].as_str(), Some("system" | "developer"));
     req.translated_from_other_api
         && messages_field
             .and_then(|key| body.get(key))
             .and_then(Value::as_array)
             .is_some_and(|messages| {
-                messages
-                    .iter()
-                    .skip_while(|message| is_instruction(message))
-                    .any(is_instruction)
+                has_mid_instruction(messages.iter().map(|m| m["role"].as_str().unwrap_or("")))
             })
+}
+
+pub(crate) fn has_mid_instruction<'a>(roles: impl Iterator<Item = &'a str>) -> bool {
+    let is_instruction = |role: &&str| matches!(*role, "system" | "developer");
+    roles.skip_while(is_instruction).any(|r| is_instruction(&r))
 }
 
 pub use aisix_gateway::instructions::with_system_placement_hint;
@@ -400,8 +470,8 @@ fn message_from(
             role: role_str(message.role, developer_role_mode),
             content: Some(content),
             name: message.name.as_deref(),
-            tool_call_id: message.tool_call_id.as_deref(),
-            extra: &message.extra,
+            tool_call_id: message.tool_call_id.as_deref().map(Cow::Borrowed),
+            extra: Cow::Borrowed(&message.extra),
         };
     }
     OpenAiMessage {
@@ -416,8 +486,8 @@ fn message_from(
             (None, None) => Some(OpenAiContent::Text(Cow::Borrowed(""))),
         },
         name: message.name.as_deref(),
-        tool_call_id: message.tool_call_id.as_deref(),
-        extra: &message.extra,
+        tool_call_id: message.tool_call_id.as_deref().map(Cow::Borrowed),
+        extra: Cow::Borrowed(&message.extra),
     }
 }
 
@@ -447,6 +517,9 @@ fn role_from_str(s: &str) -> Role {
 /// addressed, so the upstream's echo is never needed to answer.
 #[derive(Debug, Deserialize)]
 pub struct OpenAiResponse {
+    /// Empty when missing or `null`, as Databricks and iFlytek Spark
+    /// answer; the renderer then writes an id of its own.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub id: String,
     #[serde(default)]
     pub model: String,
@@ -458,11 +531,39 @@ pub struct OpenAiResponse {
     /// cannot fail the whole response decode.
     #[serde(default)]
     pub service_tier: Option<serde_json::Value>,
+    /// Every other top-level field, relayed to the caller as sent.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// An answer's other top-level fields as the caller gets them: the renderer
+/// writes `object` and `created` of its own.
+fn relayed_fields(
+    mut extra: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    extra.retain(|key, _| !matches!(key.as_str(), "object" | "created"));
+    extra
+}
+
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// The tier a top-level OpenAI-shape `service_tier` names, verbatim.
 pub fn service_tier_of(raw: Option<&serde_json::Value>) -> Option<aisix_gateway::ServiceTier> {
     aisix_gateway::ServiceTier::openai(raw.and_then(|v| v.as_str()).map(str::to_owned))
+}
+
+fn served_tier(
+    top_level: Option<&serde_json::Value>,
+    usage: Option<&OpenAiUsage>,
+) -> Option<aisix_gateway::ServiceTier> {
+    service_tier_of(top_level)
+        .or_else(|| service_tier_of(usage.and_then(|u| u.service_tier.as_ref())))
 }
 
 #[derive(Debug, Deserialize)]
@@ -473,7 +574,12 @@ pub struct OpenAiChoice {
     #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
+    /// Every other choice field, relayed to the caller as sent. `error` among
+    /// them is the failure an aggregator (OpenRouter) reports when the
+    /// provider behind it broke off, beside `finish_reason: "error"`.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A message `content`: OpenAI's string, or the array of content parts
@@ -562,6 +668,10 @@ pub struct OpenAiUsage {
     /// DeepSeek-native context-cache MISS count (#542).
     #[serde(default)]
     pub prompt_cache_miss_tokens: Option<u32>,
+    /// Where Mistral names the tier it served, which OpenAI puts beside
+    /// `usage`.
+    #[serde(default)]
+    pub service_tier: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -571,6 +681,10 @@ pub struct OpenAiPromptDetails {
     pub cached_tokens: Option<u32>,
     #[serde(default)]
     pub cache_write_tokens: Option<u32>,
+    /// Qwen's name for `cache_write_tokens`. Its newer models send both,
+    /// for the same tokens.
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u32>,
     /// `cache_write_tokens` by cache retention (`ttl_30m_tokens` /
     /// `ttl_12h_tokens`). Kept as raw JSON so an unexpected shape costs only
     /// the split, never the usage it rides on.
@@ -620,7 +734,8 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
         provider_key,
     );
     let mut choices = raw.choices.into_iter().enumerate().map(|(position, c)| {
-        let (index, mut message, finish, logprobs) = choice_into_parts(position, c, provider_key);
+        let mut choice = choice_into_chat_choice(position, c, provider_key);
+        let message = &mut choice.message;
         message.reasoning_blocks = message
             .content_blocks
             .iter()
@@ -638,47 +753,44 @@ pub fn response_into_chat_response_from(raw: OpenAiResponse, provider_key: &str)
                 )
             })
             .collect();
-        (index, message, finish, logprobs)
+        choice
     });
-    let (message, finish, logprobs) = match choices.next() {
-        Some((_, message, finish, logprobs)) => (message, finish, logprobs),
-        None => (ChatMessage::assistant(""), FinishReason::Stop, None),
-    };
-    let more_choices = choices
-        .map(
-            |(index, message, finish_reason, logprobs)| aisix_gateway::chat::ChatChoice {
-                index,
-                message,
-                finish_reason,
-                logprobs,
-            },
-        )
-        .collect();
+    let first = choices.next().unwrap_or_else(|| ChatChoice {
+        index: 0,
+        message: ChatMessage::assistant(""),
+        finish_reason: FinishReason::Stop,
+        logprobs: None,
+        provider_fields: Default::default(),
+    });
+    let more_choices = choices.collect();
 
+    let service_tier = served_tier(raw.service_tier.as_ref(), raw.usage.as_ref());
     let usage = raw.usage.map(into_usage).unwrap_or_default();
 
     ChatResponse {
+        provider_fields: ProviderFields {
+            response: relayed_fields(raw.extra),
+            choice: first.provider_fields,
+            no_choice: false,
+        },
         id: raw.id,
         model: raw.model,
-        message,
-        finish_reason: finish,
-        logprobs,
+        message: first.message,
+        finish_reason: first.finish_reason,
+        logprobs: first.logprobs,
         more_choices,
         usage,
-        service_tier: service_tier_of(raw.service_tier.as_ref()),
+        service_tier,
     }
 }
 
-fn choice_into_parts(
-    position: usize,
-    c: OpenAiChoice,
-    provider_key: &str,
-) -> (u32, ChatMessage, FinishReason, Option<serde_json::Value>) {
+fn choice_into_chat_choice(position: usize, c: OpenAiChoice, provider_key: &str) -> ChatChoice {
     let mut extra = c.message.extra;
     let has_tool_calls = c.message.tool_calls.as_ref().is_some_and(|t| !t.is_empty());
     if let Some(mut tool_calls) = c.message.tool_calls {
         if !tool_calls.is_empty() {
             tool_calls.iter_mut().for_each(|call| {
+                arguments_as_text(call);
                 aisix_gateway::tool_calls::embed_google_thought_signature(call, provider_key)
             });
             extra.insert(
@@ -719,12 +831,29 @@ fn choice_into_parts(
         tool_call_id: None,
         extra,
     };
-    (
-        c.index.unwrap_or(position as u32),
+    ChatChoice {
+        index: c.index.unwrap_or(position as u32),
         message,
-        turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
-        c.logprobs.filter(|l| !l.is_null()),
-    )
+        finish_reason: match aisix_gateway::choice_failure(
+            c.finish_reason.as_deref(),
+            c.extra.get("error"),
+        ) {
+            Some(error) => FinishReason::Failed(error),
+            None => turn_finish_reason(c.finish_reason.as_deref(), has_tool_calls),
+        },
+        logprobs: c.logprobs,
+        provider_fields: c.extra,
+    }
+}
+
+/// Write a tool call's `arguments` as the JSON text every reader expects:
+/// Mistral defines them as an object or a string.
+fn arguments_as_text(call: &mut Value) {
+    if let Some(arguments) = call.pointer_mut("/function/arguments") {
+        if arguments.is_object() {
+            *arguments = Value::String(arguments.to_string());
+        }
+    }
 }
 
 fn chat_reasoning_text(
@@ -745,12 +874,47 @@ fn chat_reasoning_text(
         })
 }
 
+/// Reasoning tokens an upstream bills as output but leaves out of
+/// `completion_tokens`, so that its own total exceeds the two counts.
+///
+/// xAI names them in `reasoning_tokens`. Gemini's OpenAI-compatible endpoint
+/// names them nowhere, so the excess itself is the count — unless it is the
+/// audio input, which Mistral also counts apart from `prompt_tokens`. An
+/// upstream that reports a reasoning count of `0` has none.
+fn reasoning_beside_completion(u: &OpenAiUsage) -> u32 {
+    let (Some(prompt), Some(completion)) = (u.prompt_tokens, u.completion_tokens) else {
+        return 0;
+    };
+    let excess = u
+        .total_tokens
+        .saturating_sub(prompt.saturating_add(completion));
+    let audio_input = u
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|d| d.audio_tokens);
+    let reported = u
+        .completion_tokens_details
+        .as_ref()
+        .and_then(|d| d.reasoning_tokens);
+    match reported {
+        Some(reasoning) if reasoning == excess => excess,
+        None if audio_input != Some(excess) => excess,
+        _ => 0,
+    }
+}
+
+/// `usage` in the gateway's OpenAI accounting, where `completion_tokens`
+/// includes the reasoning ([`reasoning_beside_completion`]). The record
+/// takes the folded part back out
+/// ([`UsageStats::reasoning_folded_into_completion`]).
 pub fn into_usage(u: OpenAiUsage) -> UsageStats {
+    let folded = reasoning_beside_completion(&u);
     let prompt = u.prompt_tokens_details.as_ref();
     let completion = u.completion_tokens_details.as_ref();
+    let reasoning = completion.and_then(|d| d.reasoning_tokens);
     UsageStats {
         prompt_tokens: u.prompt_tokens.unwrap_or(0),
-        completion_tokens: u.completion_tokens.unwrap_or(0),
+        completion_tokens: u.completion_tokens.unwrap_or(0).saturating_add(folded),
         reported: aisix_gateway::ReportedCounts {
             prompt: u.prompt_tokens.is_some(),
             completion: u.completion_tokens.is_some(),
@@ -774,8 +938,9 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
             .filter(|&n| n > 0)
             .or(u.prompt_cache_hit_tokens)
             .unwrap_or(0),
-        cache_write_tokens: prompt.and_then(|d| d.cache_write_tokens),
-        reasoning_tokens: completion.and_then(|d| d.reasoning_tokens).unwrap_or(0),
+        cache_write_tokens: prompt
+            .and_then(|d| d.cache_write_tokens.or(d.cache_creation_input_tokens)),
+        reasoning_tokens: reasoning.unwrap_or(folded),
         // OpenAI doesn't currently expose Anthropic-style cache
         // creation/read counters; leave at 0 (cp-api falls back to
         // prompt rate for unset cache counters).
@@ -798,7 +963,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
         },
         openai_details: aisix_gateway::OpenAiUsageDetails {
             cached_tokens_reported: prompt.is_some_and(|d| d.cached_tokens.is_some()),
-            reasoning_tokens_reported: completion.is_some_and(|d| d.reasoning_tokens.is_some()),
+            reasoning_tokens_reported: reasoning.is_some() || folded > 0,
             prompt_text_tokens: prompt.and_then(|d| d.text_tokens),
             completion_text_tokens: completion.and_then(|d| d.text_tokens),
             accepted_prediction_tokens: completion.and_then(|d| d.accepted_prediction_tokens),
@@ -807,7 +972,7 @@ pub fn into_usage(u: OpenAiUsage) -> UsageStats {
         // `total_tokens` decodes to 0 when the upstream omits it, which is
         // exactly "not reported".
         upstream_total_tokens: u.total_tokens,
-        reasoning_folded_into_completion: 0,
+        reasoning_folded_into_completion: folded,
     }
 }
 
@@ -823,8 +988,15 @@ fn turn_finish_reason(raw: Option<&str>, called_tools: bool) -> FinishReason {
     }
 }
 
+/// The finish reason an upstream stated. Some OpenAI-compatible servers send
+/// an empty string (StepFun), or the text `null`, on every chunk before the
+/// last, which states none.
+fn stated_finish_reason(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|r| !matches!(*r, "" | "null"))
+}
+
 fn finish_reason(raw: Option<&str>) -> FinishReason {
-    match raw {
+    match stated_finish_reason(raw) {
         Some("stop") | None => FinishReason::Stop,
         Some("length") => FinishReason::Length,
         Some("content_filter") => FinishReason::ContentFilter,
@@ -849,6 +1021,8 @@ pub struct OpenAiStreamChunk {
     pub usage: Option<OpenAiUsage>,
     /// See [`OpenAiResponse::service_tier`].
     pub service_tier: Option<serde_json::Value>,
+    /// See [`OpenAiResponse::extra`].
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -864,6 +1038,8 @@ struct RawStreamChunk {
     service_tier: Option<serde_json::Value>,
     #[serde(default)]
     error: Option<serde_json::Value>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl TryFrom<RawStreamChunk> for OpenAiStreamChunk {
@@ -887,6 +1063,7 @@ impl TryFrom<RawStreamChunk> for OpenAiStreamChunk {
             choices: raw.choices,
             usage: raw.usage,
             service_tier: raw.service_tier,
+            extra: raw.extra,
         })
     }
 }
@@ -900,7 +1077,10 @@ pub struct OpenAiStreamChoice {
     #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
-    pub logprobs: Option<serde_json::Value>,
+    pub logprobs: Option<aisix_gateway::Logprobs>,
+    /// See [`OpenAiChoice::extra`].
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1080,7 +1260,7 @@ fn signed_reasoning_parts(
 }
 
 /// One gateway chunk per choice the frame carries, each keyed by its
-/// choice index; the frame's usage rides the last of them. A choice whose
+/// choice index; the frame's usage and top-level fields ride the last of them. A choice whose
 /// part-array content interleaves text and reasoning is one chunk per
 /// run, in order (see [`delta_runs`]). A frame with no choice is one chunk
 /// with an empty delta. Empty for a frame with no `choices` key and no
@@ -1092,7 +1272,7 @@ pub fn stream_chunk_into_chat_chunks(
     if raw.choices.is_none() && raw.usage.is_none() {
         return Vec::new();
     }
-    let service_tier = service_tier_of(raw.service_tier.as_ref());
+    let service_tier = served_tier(raw.service_tier.as_ref(), raw.usage.as_ref());
     let mut chunks: Vec<ChatChunk> = raw
         .choices
         .take()
@@ -1125,6 +1305,7 @@ pub fn stream_chunk_into_chat_chunks(
             let mut chunks: Vec<ChatChunk> = delta_runs(reasoning_field, c.delta.content)
                 .into_iter()
                 .map(|(reasoning_content, content)| ChatChunk {
+                    provider_fields: Default::default(),
                     id: raw.id.clone(),
                     model: raw.model.clone(),
                     choice_index,
@@ -1148,6 +1329,7 @@ pub fn stream_chunk_into_chat_chunks(
             last.delta.tool_calls = c.delta.tool_calls.map(|mut calls| {
                 indexer.fill(&mut calls);
                 calls.iter_mut().for_each(|call| {
+                    arguments_as_text(call);
                     aisix_gateway::tool_calls::embed_google_thought_signature(
                         call,
                         origin.provider_key.as_deref().unwrap_or_default(),
@@ -1157,11 +1339,10 @@ pub fn stream_chunk_into_chat_chunks(
             });
             last.delta.audio = c.delta.audio.filter(|a| !a.is_null());
             last.delta.extra = c.delta.extra;
-            last.finish_reason = c
-                .finish_reason
-                .as_deref()
+            last.finish_reason = stated_finish_reason(c.finish_reason.as_deref())
                 .map(|r| turn_finish_reason(Some(r), indexer.saw_tool_call()));
-            last.logprobs = c.logprobs.filter(|l| !l.is_null());
+            last.logprobs = c.logprobs;
+            last.provider_fields.choice = c.extra;
             chunks
         })
         .collect();
@@ -1169,6 +1350,10 @@ pub fn stream_chunk_into_chat_chunks(
     // relayed as one chunk.
     if chunks.is_empty() {
         chunks.push(ChatChunk {
+            provider_fields: ProviderFields {
+                no_choice: true,
+                ..Default::default()
+            },
             id: raw.id,
             model: raw.model,
             choice_index: 0,
@@ -1182,6 +1367,7 @@ pub fn stream_chunk_into_chat_chunks(
     }
     if let Some(last) = chunks.last_mut() {
         last.usage = raw.usage.map(into_usage);
+        last.provider_fields.response = relayed_fields(raw.extra);
     }
     chunks
 }
@@ -1205,7 +1391,7 @@ pub enum OpenAiEmbedInput<'a> {
     /// signal is missing (round-tripped requests).
     Multi(&'a [String]),
     /// Token ids, as the caller sent them.
-    Tokens(&'a serde_json::Value),
+    Tokens(&'a TokenInput),
 }
 
 /// Request body forwarded to OpenAI `/v1/embeddings`.
@@ -1219,6 +1405,8 @@ pub struct OpenAiEmbedRequest<'a> {
     pub dimensions: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_type: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding_types: Option<&'a serde_json::Value>,
     /// The caller's other fields (`user`, …).
     #[serde(flatten)]
     pub extra: &'a serde_json::Map<String, serde_json::Value>,
@@ -1300,6 +1488,7 @@ pub fn embed_request_body<'a>(
         encoding_format: req.encoding_format.as_deref(),
         dimensions: req.dimensions,
         input_type: None,
+        embedding_types: None,
         extra: &req.extra,
     }
 }
@@ -1449,6 +1638,73 @@ mod tests {
         assert_eq!(u.openai_details.prompt_text_tokens, Some(0));
         assert_eq!(u.openai_details.rejected_prediction_tokens, Some(0));
         assert_eq!(u.openai_details.accepted_prediction_tokens, None);
+    }
+
+    /// Reasoning an upstream counts beside its completion joins it once;
+    /// reasoning already inside it, and a difference that is not
+    /// reasoning, leave it alone.
+    #[test]
+    fn reasoning_counted_beside_the_completion_joins_it() {
+        for (usage, completion, reasoning, folded) in [
+            // xAI: 32 + 9 + 94 == 135.
+            (
+                serde_json::json!({"prompt_tokens": 32, "completion_tokens": 9, "total_tokens": 135,
+                    "completion_tokens_details": {"reasoning_tokens": 94}}),
+                103,
+                94,
+                94,
+            ),
+            // Gemini's OpenAI-compatible endpoint names no reasoning count.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 45}),
+                35,
+                30,
+                30,
+            ),
+            // OpenAI: inside the completion.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 50,
+                    "completion_tokens_details": {"reasoning_tokens": 30}}),
+                40,
+                30,
+                0,
+            ),
+            // A difference the reported reasoning does not explain.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 60,
+                    "completion_tokens_details": {"reasoning_tokens": 0}}),
+                40,
+                0,
+                0,
+            ),
+            // Mistral: audio input counted apart from the prompt.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 90,
+                    "prompt_tokens_details": {"audio_tokens": 75}}),
+                5,
+                0,
+                0,
+            ),
+            // No total: nothing says where the reasoning is.
+            (
+                serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5,
+                    "completion_tokens_details": {"reasoning_tokens": 30}}),
+                5,
+                30,
+                0,
+            ),
+        ] {
+            let u = into_usage(serde_json::from_value(usage.clone()).unwrap());
+            assert_eq!(
+                (
+                    u.completion_tokens,
+                    u.reasoning_tokens,
+                    u.reasoning_folded_into_completion
+                ),
+                (completion, reasoning, folded),
+                "{usage}"
+            );
+        }
     }
 
     #[test]
@@ -2355,6 +2611,8 @@ mod tests {
     fn build_request_sets_stream_flag_and_propagates_params() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2391,6 +2649,8 @@ mod tests {
     fn build_request_injects_include_usage_on_streaming() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2437,6 +2697,8 @@ mod tests {
             extra.insert("stream_options".into(), client.clone());
             let req = ChatFormat {
                 translated_from_other_api: false,
+                tool_output_turns: Vec::new(),
+                failed_tool_results: Vec::new(),
                 responses_store: None,
                 responses_reasoning_summary: None,
                 gateway_strict_schema: false,
@@ -2465,6 +2727,8 @@ mod tests {
     fn build_request_omits_stream_options_when_not_streaming() {
         let req = ChatFormat {
             translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2491,6 +2755,8 @@ mod tests {
         extra.insert("presence_penalty".into(), serde_json::json!(0.1));
         let req = ChatFormat {
             translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2543,6 +2809,8 @@ mod tests {
         let messages: Vec<ChatMessage> = serde_json::from_str(history_json).unwrap();
         let req = ChatFormat {
             translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2605,6 +2873,17 @@ mod tests {
             first_chunk(chunk, &mut ToolCallIndexer::default())
                 .unwrap()
                 .service_tier,
+            Some(ServiceTier::OpenAi("flex".into()))
+        );
+        // Mistral names the tier inside `usage`.
+        let raw: OpenAiResponse = serde_json::from_value(serde_json::json!({
+            "id": "x", "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2,
+                "service_tier": "flex"}
+        }))
+        .unwrap();
+        assert_eq!(
+            response_into_chat_response(raw).service_tier,
             Some(ServiceTier::OpenAi("flex".into()))
         );
         let chunk = stream_chunk(serde_json::json!({"id": "x", "choices": []}));
@@ -2864,5 +3143,52 @@ mod tests {
             s.contains(r#""embedding":"ZAAAANSAAAA=""#),
             "base64 must serialize as JSON string; got {s}"
         );
+    }
+
+    #[test]
+    fn qwens_cache_write_count_is_read_once() {
+        let written = |details: serde_json::Value| {
+            let usage: OpenAiUsage = serde_json::from_value(serde_json::json!({
+                "prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10,
+                "prompt_tokens_details": details,
+            }))
+            .unwrap();
+            into_usage(usage).cache_write_tokens
+        };
+        assert_eq!(
+            written(serde_json::json!({"cache_creation_input_tokens": 5})),
+            Some(5)
+        );
+        assert_eq!(
+            written(serde_json::json!({"cache_creation_input_tokens": 5, "cache_write_tokens": 5})),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn mistral_gets_ids_it_takes_and_each_result_still_names_its_call() {
+        let req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "toolu_01ABCdef", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                    {"id": "abcDEF123", "type": "function", "function": {"name": "g", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "toolu_01ABCdef", "content": "a"},
+                {"role": "tool", "tool_call_id": "abcDEF123", "content": "b"},
+            ],
+        }))
+        .unwrap();
+        let mut messages = messages_from(&req, DeveloperRoleMode::Preserve);
+        mistral_tool_call_ids(&mut messages);
+        let sent = serde_json::to_value(&messages).unwrap();
+        let id = sent[0]["tool_calls"][0]["id"].as_str().unwrap();
+        assert!(
+            id.len() == 9 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "{id}"
+        );
+        assert_eq!(sent[1]["tool_call_id"], id);
+        assert_eq!(sent[0]["tool_calls"][1]["id"], "abcDEF123");
+        assert_eq!(sent[2]["tool_call_id"], "abcDEF123");
     }
 }

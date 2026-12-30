@@ -41,6 +41,36 @@ pub fn seal_object_schemas(schema: &mut serde_json::Value) {
     walk_object_schemas(schema, false);
 }
 
+/// Recursively add `additionalProperties: false` to every object schema that
+/// says nothing about `additionalProperties`, changing nothing else: for an
+/// upstream that requires a closed object and whose schema subset is not
+/// known, so what the caller wrote goes out as written.
+pub fn close_unstated_object_schemas(schema: &mut serde_json::Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    let composed =
+        !obj.contains_key("properties") && COMPOSED.iter().any(|key| obj.contains_key(*key));
+    if is_object_schema(obj) && !composed {
+        obj.entry("additionalProperties")
+            .or_insert(serde_json::Value::Bool(false));
+    }
+    for_each_subschema(obj, &mut close_unstated_object_schemas);
+}
+
+/// The request's OpenAI `response_format`, refused unless it is an object.
+pub fn response_format(
+    req: &crate::ChatFormat,
+) -> Result<Option<&serde_json::Value>, crate::BridgeError> {
+    match req.extra.get("response_format") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(format @ serde_json::Value::Object(_)) => Ok(Some(format)),
+        Some(_) => Err(crate::BridgeError::InvalidRequest(
+            "response_format must be an object".into(),
+        )),
+    }
+}
+
 /// Recursively make every object schema satisfy OpenAI **strict** mode:
 /// `additionalProperties: false`, and every declared property listed in
 /// `required`. Strict mode defines optionality through a nullable type
@@ -139,6 +169,19 @@ fn is_object_schema(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     }
 }
 
+/// Keywords that take an object's members from elsewhere: closing the object
+/// beside one of them would forbid those members.
+const COMPOSED: &[&str] = &["$ref", "anyOf", "oneOf", "allOf"];
+
+/// Append `note` to a schema node's `description`.
+fn add_note(obj: &mut serde_json::Map<String, serde_json::Value>, note: &str) {
+    let merged = match obj.get("description").and_then(|d| d.as_str()) {
+        Some(existing) if !existing.is_empty() => format!("{existing} ({note})"),
+        _ => note.to_string(),
+    };
+    obj.insert("description".to_string(), merged.into());
+}
+
 fn walk_object_schemas(schema: &mut serde_json::Value, require_every_property: bool) {
     let Some(obj) = schema.as_object_mut() else {
         return;
@@ -150,6 +193,14 @@ fn walk_object_schemas(schema: &mut serde_json::Value, require_every_property: b
             obj.insert("additionalProperties".to_string(), false.into());
             if require_every_property {
                 obj.insert("required".to_string(), required.into());
+            }
+        } else if !COMPOSED.iter().any(|key| obj.contains_key(*key)) {
+            // An object of free-form members. The providers that require
+            // sealing take only a closed object here too, so what a map's
+            // values looked like is left to its description.
+            let values = obj.insert("additionalProperties".to_string(), false.into());
+            if let Some(values) = values.filter(serde_json::Value::is_object) {
+                add_note(obj, &format!("additionalProperties: {values}"));
             }
         }
     }
@@ -226,7 +277,7 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
     // declared on the limits, so the note reads the same every time.
     let mut notes: Vec<String> = Vec::new();
     for key in limits.noted_constraints {
-        if let Some(value) = obj.remove(*key) {
+        if let Some(value) = obj.shift_remove(*key) {
             notes.push(format!("{key}: {}", render_constraint(&value)));
         }
     }
@@ -236,25 +287,20 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
             .and_then(serde_json::Value::as_u64)
             .is_some_and(|v| !allowed.contains(&v));
         if out_of_range {
-            if let Some(value) = obj.remove("minItems") {
+            if let Some(value) = obj.shift_remove("minItems") {
                 notes.push(format!("minItems: {}", render_constraint(&value)));
             }
         }
     }
     if !notes.is_empty() {
-        let note = notes.join(", ");
-        let merged = match obj.get("description").and_then(|d| d.as_str()) {
-            Some(existing) if !existing.is_empty() => format!("{existing} ({note})"),
-            _ => note,
-        };
-        obj.insert("description".to_string(), merged.into());
+        add_note(obj, &notes.join(", "));
     }
 
     for key in limits.dropped_keywords {
-        obj.remove(*key);
+        obj.shift_remove(*key);
     }
     if limits.relax_one_of {
-        if let Some(branches) = obj.remove("oneOf") {
+        if let Some(branches) = obj.shift_remove("oneOf") {
             obj.entry("anyOf").or_insert(branches);
         }
     }
@@ -330,6 +376,34 @@ mod tests {
         assert_eq!(schema["items"]["additionalProperties"], false);
         assert_eq!(schema["anyOf"][0]["additionalProperties"], false);
         assert_eq!(schema["$defs"]["d"]["additionalProperties"], false);
+    }
+
+    /// A free-form object and a map have no `properties`, and must be closed
+    /// all the same; the map's value type moves to the description. One that
+    /// takes its members from a composition is left to its branches.
+    #[test]
+    fn sealing_closes_an_object_that_declares_no_properties() {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "free": {"type": "object"},
+                "map": {"type": "object", "additionalProperties": {"type": "string"}},
+                "composed": {"type": "object", "allOf": [{"$ref": "#/$defs/d"}]},
+            },
+        });
+        seal_object_schemas(&mut schema);
+        assert_eq!(
+            schema["properties"],
+            serde_json::json!({
+                "free": {"type": "object", "additionalProperties": false},
+                "map": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "additionalProperties: {\"type\":\"string\"}",
+                },
+                "composed": {"type": "object", "allOf": [{"$ref": "#/$defs/d"}]},
+            })
+        );
     }
 
     #[test]

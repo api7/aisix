@@ -14,6 +14,8 @@ mod flow;
 mod http;
 mod login;
 mod session;
+#[cfg(test)]
+mod upstream_move_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -23,6 +25,7 @@ use aisix_core::McpServer;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
 
+use self::discovery::TokenEndpointError;
 use crate::error::{UserOAuthError, UserOAuthFailure};
 use crate::shared_store::{PutCondition, SharedStore, StoreError};
 
@@ -51,6 +54,15 @@ const LEASE_TTL: Duration = Duration::from_secs(60);
 /// to store what it got.
 const LEASE_MARGIN: Duration = Duration::from_secs(5);
 
+/// How long to wait before each further attempt to store a refreshed token.
+/// The upstream may have ended the previous one, so losing this write signs
+/// the user out.
+const STORE_RETRY_DELAYS: &[Duration] = &[
+    Duration::from_millis(200),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+];
+
 /// A token with less than this left is refreshed before it is used.
 const REFRESH_SKEW_SECS: i64 = 60;
 /// How long a stored token is reused here without reading the store, so a
@@ -60,17 +72,55 @@ const LOCAL_CACHE_CAPACITY: usize = 10_000;
 /// How often a gateway waiting on another gateway's refresh re-reads the
 /// record.
 const LEASE_POLL: Duration = Duration::from_millis(200);
+
+/// How long a request that already holds a usable token waits for the store.
+const STORE_CALL_TIMEOUT: Duration = Duration::from_secs(1);
+/// After such a wait ends in nothing, how long the store is not asked again.
+const STORE_BACKOFF: Duration = Duration::from_secs(30);
 /// How long a gateway waits on another gateway's proactive refresh before it
 /// goes back to the token still in the record. The holder's work is one token
 /// request, so this is well past a healthy one, and a holder that is stuck or
 /// gone would otherwise hold everyone else off for up to [`LEASE_TTL`].
 const PROACTIVE_WAIT: Duration = Duration::from_secs(5);
 
-/// Error codes a token endpoint answers a refresh with when the grant itself
-/// is finished, so only a new sign-in can help. Anything else leaves the
-/// stored record alone.
-const DEFINITIVE_REFRESH_ERRORS: &[&str] =
-    &["invalid_grant", "invalid_token", "unauthorized_client"];
+/// RFC 6749 §5.2 and RFC 6750 codes that say the grant is finished, whatever
+/// the status they come with.
+const FINISHED_GRANT_ERRORS: &[&str] = &["invalid_grant", "invalid_token", "unauthorized_client"];
+
+/// Codes that say nothing about the grant: the server is in trouble, or it
+/// refuses the gateway's client or the request as configured, which a new
+/// sign-in would only run into again. The standard ones come first, then those
+/// of GitHub and Slack.
+const UNRELATED_REFRESH_ERRORS: &[&str] = &[
+    "server_error",
+    "temporarily_unavailable",
+    "slow_down",
+    "invalid_request",
+    "invalid_client",
+    "unsupported_grant_type",
+    "invalid_target",
+    "incorrect_client_credentials",
+    "invalid_client_id",
+    "bad_client_secret",
+    "internal_error",
+    "fatal_error",
+    "service_unavailable",
+    "ratelimited",
+    "request_timeout",
+];
+
+/// Whether a refused refresh means that only a new sign-in can help, rather
+/// than leaving the stored record alone. Token endpoints name a dead refresh
+/// token in their own words (GitHub `bad_refresh_token`, Slack
+/// `invalid_refresh_token`), so a code counts unless it is known to mean
+/// something else. It has to come as a token endpoint's own refusal does: an
+/// `error` in, say, a `404` is some other server's page.
+fn ends_sign_in(code: &str, status: ::http::StatusCode) -> bool {
+    FINISHED_GRANT_ERRORS.contains(&code)
+        || (matches!(status.as_u16(), 200 | 400 | 401)
+            && !code.is_empty()
+            && !UNRELATED_REFRESH_ERRORS.contains(&code))
+}
 
 /// Who a stored token belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,6 +274,10 @@ struct TokenRecord {
     /// endpoint ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     redirect_uri: Option<String>,
+    /// The authorization server the tokens came from, when discovery named it.
+    /// They are not sent to another one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issuer: Option<String>,
 }
 
 fn unix_now() -> i64 {
@@ -297,6 +351,24 @@ enum Replacing {
 }
 
 impl Replacing {
+    /// Whether `record` still holds what is to be replaced. Someone else's
+    /// refresh may have landed first. A token that lives inside the skew always
+    /// reads as needing one, so a record that moved past the caller's read says
+    /// it just happened.
+    fn applies_to(&self, record: &TokenRecord, version: i64, now: i64) -> bool {
+        match self {
+            Self::Rejected(rejected) => record.access_token == *rejected,
+            Self::Expiring { version: held } => {
+                record.expired(now) || (version == *held && record.needs_refresh(now))
+            }
+        }
+    }
+
+    /// The token to go on using when there will be no other.
+    fn fallback(&self, record: &TokenRecord, now: i64) -> Option<String> {
+        (self.rejected().is_none() && !record.expired(now)).then(|| record.access_token.clone())
+    }
+
     fn rejected(&self) -> Option<&str> {
         match self {
             Self::Expiring { .. } => None,
@@ -315,6 +387,9 @@ pub struct UserOAuthManager {
     registrations: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     login_discovery: login::LoginDiscoveryCache,
     session_key: session::SessionKeyCache,
+    /// Set after the store failed: until then, a token in hand is used without
+    /// asking it.
+    skip_store_until: Mutex<Option<Instant>>,
 }
 
 impl UserOAuthManager {
@@ -327,6 +402,7 @@ impl UserOAuthManager {
             registrations: Mutex::default(),
             login_discovery: login::LoginDiscoveryCache::default(),
             session_key: session::SessionKeyCache::default(),
+            skip_store_until: Mutex::default(),
         }
     }
 
@@ -349,10 +425,33 @@ impl UserOAuthManager {
     ) -> Result<String, UserOAuthError> {
         let key = token_key(server, subject);
         let cached = self.cached(&key);
-        if let Some((token, true)) = &cached {
-            return Ok(token.clone());
-        }
-        self.token_from_store(server, subject, &key, cached).await
+        let read = self.store.get(NS_TOKEN, &key);
+        let stored = match &cached {
+            Some((token, true)) => return Ok(token.clone()),
+            Some((token, false)) if self.store_skipped() => return Ok(token.clone()),
+            Some(_) => {
+                let stored = tokio::time::timeout(STORE_CALL_TIMEOUT, read)
+                    .await
+                    .unwrap_or(Err(StoreError::Unavailable));
+                if matches!(stored, Err(StoreError::Unavailable)) {
+                    *self
+                        .skip_store_until
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + STORE_BACKOFF);
+                }
+                stored
+            }
+            None => read.await,
+        };
+        self.token_from_read(server, subject, &key, cached, stored)
+            .await
+    }
+
+    fn store_skipped(&self) -> bool {
+        self.skip_store_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// [`Self::access_token`] for a decision about whether `subject` is still
@@ -366,19 +465,21 @@ impl UserOAuthManager {
     ) -> Result<String, UserOAuthFailure> {
         let key = token_key(server, subject);
         let cached = self.cached(&key);
-        self.token_from_store(server, subject, &key, cached)
+        let stored = self.store.get(NS_TOKEN, &key).await;
+        self.token_from_read(server, subject, &key, cached, stored)
             .await
             .map_err(|error| error.failure)
     }
 
-    async fn token_from_store(
+    async fn token_from_read(
         self: &Arc<Self>,
         server: &UserOAuthServer,
         subject: &UserSubject,
         key: &str,
         cached: Option<(String, bool)>,
+        stored: Result<Option<crate::shared_store::StoredValue>, StoreError>,
     ) -> Result<String, UserOAuthError> {
-        let stored = match self.store.get(NS_TOKEN, key).await {
+        let stored = match stored {
             Ok(stored) => stored,
             Err(error) => {
                 // A token already in hand keeps working through a storage
@@ -548,7 +649,9 @@ impl UserOAuthManager {
         // Keyed on the token being replaced too: a caller holding a rejected
         // token cannot share the outcome of a proactive refresh, which may
         // hand that very token back. The lease still lets only one through.
-        let flight_key = digest(&[&key, replacing.rejected().unwrap_or_default()]);
+        let rejected = replacing.rejected().map(str::to_owned);
+        let flight_key = digest(&[&key, rejected.as_deref().unwrap_or_default()]);
+        let refreshed_key = key.clone();
         let flight = self
             .inflight
             .lock()
@@ -578,14 +681,20 @@ impl UserOAuthManager {
             })
             .clone();
         // The caller stops waiting at the server's timeout. The refresh itself
-        // runs on, so that what it obtains is stored for the next request.
+        // runs on, so that what it obtains is stored for the next request. It
+        // may have the new token and only be waiting for the store to take it.
         tokio::time::timeout(server.timeout, flight)
             .await
             .unwrap_or_else(|_| {
-                Err(UserOAuthError::with_diagnostic(
-                    UserOAuthFailure::Unavailable,
-                    "waiting for the upstream OAuth token refresh timed out",
-                ))
+                self.cached(&refreshed_key)
+                    .map(|(token, _)| token)
+                    .filter(|token| Some(token) != rejected.as_ref())
+                    .ok_or_else(|| {
+                        UserOAuthError::with_diagnostic(
+                            UserOAuthFailure::Unavailable,
+                            "waiting for the upstream OAuth token refresh timed out",
+                        )
+                    })
             })
     }
 
@@ -598,6 +707,9 @@ impl UserOAuthManager {
         key: &str,
         replacing: Replacing,
     ) -> Result<String, UserOAuthError> {
+        if let Some(outcome) = self.moved_away(server, key, &replacing).await {
+            return outcome;
+        }
         let labels = BTreeMap::from([("mcp_server_id", server.id.as_str())]);
         let lease = self
             .store
@@ -631,6 +743,39 @@ impl UserOAuthManager {
         outcome
     }
 
+    /// The outcome of a refresh that must not happen because the upstream has
+    /// moved to another authorization server. Settled ahead of the lease: it
+    /// leaves the record as it is, so whoever waited for this refresh to change
+    /// it would wait for nothing. `None` for everything else, which the refresh
+    /// itself reports.
+    async fn moved_away(
+        &self,
+        server: &UserOAuthServer,
+        key: &str,
+        replacing: &Replacing,
+    ) -> Option<Result<String, UserOAuthError>> {
+        if server.token_url.is_some() {
+            return None;
+        }
+        let stored = self.store.get(NS_TOKEN, key).await.ok()??;
+        let (record, version) = decode_versioned(&stored)?;
+        let issuer = record.issuer.as_deref()?;
+        let now = unix_now();
+        if record.refresh_token.is_none() || !replacing.applies_to(&record, version, now) {
+            return None;
+        }
+        match self.discovery.token_endpoint(server, Some(issuer)).await {
+            Err(TokenEndpointError::OtherIssuer) => {
+                // Asked anew: the lookup may have outlasted the token.
+                Some(issued_elsewhere(
+                    server,
+                    replacing.fallback(&record, unix_now()),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     async fn wait_for_refresh(
         &self,
         server: &UserOAuthServer,
@@ -642,13 +787,12 @@ impl UserOAuthManager {
         loop {
             // Read ahead of the record: a holder stores first and lets go of
             // the lease after, so with the lease gone the record is its last word.
-            let holder_gone = matches!(replacing, Replacing::Expiring { .. })
-                && self
-                    .store
-                    .get(NS_LEASE, key)
-                    .await
-                    .map_err(|_| UserOAuthFailure::Unavailable)?
-                    .is_none();
+            let holder_gone = self
+                .store
+                .get(NS_LEASE, key)
+                .await
+                .map_err(|_| UserOAuthFailure::Unavailable)?
+                .is_none();
             let stored = self
                 .store
                 .get(NS_TOKEN, key)
@@ -672,6 +816,12 @@ impl UserOAuthManager {
             if settled {
                 self.remember(key, &record);
                 return Ok(record.access_token);
+            }
+            if holder_gone {
+                return Err(UserOAuthError::with_diagnostic(
+                    UserOAuthFailure::Unavailable,
+                    "another gateway could not refresh the upstream OAuth token",
+                ));
             }
             if Instant::now() + LEASE_POLL >= deadline {
                 return Err(UserOAuthError::with_diagnostic(
@@ -705,23 +855,13 @@ impl UserOAuthManager {
             return Err(UserOAuthFailure::AuthorizationRequired.into());
         };
         let now = unix_now();
-        // Someone else's refresh may have landed before this lease was taken.
-        // A token that lives inside the skew always reads as needing one, so
-        // a record that moved past the caller's read says it just happened.
-        let needed = match replacing {
-            Replacing::Rejected(rejected) => record.access_token == *rejected,
-            Replacing::Expiring { version } => {
-                record.expired(now) || (stored.version == *version && record.needs_refresh(now))
-            }
-        };
-        if !needed {
+        if !replacing.applies_to(&record, stored.version, now) {
             self.remember(key, &record);
             return Ok(record.access_token);
         }
         // Past this point a proactive refresh can fall back on the token it
         // was replacing, for what is left of its life.
-        let fallback = (replacing.rejected().is_none() && !record.expired(now))
-            .then(|| record.access_token.clone());
+        let fallback = replacing.fallback(&record, now);
 
         let Some(refresh_token) = record.refresh_token.clone() else {
             if let Some(token) = fallback {
@@ -734,9 +874,14 @@ impl UserOAuthManager {
                 "the caller's stored upstream OAuth token has no refresh token",
             ));
         };
-        let token_endpoint = match self.discovery.token_endpoint(server).await {
+        let token_endpoint = match self
+            .discovery
+            .token_endpoint(server, record.issuer.as_deref())
+            .await
+        {
             Ok(url) => url,
-            Err(failure) => {
+            Err(TokenEndpointError::OtherIssuer) => return issued_elsewhere(server, fallback),
+            Err(TokenEndpointError::Discovery(failure)) => {
                 return fallback.ok_or_else(|| {
                     UserOAuthError::with_diagnostic(
                         failure,
@@ -757,10 +902,11 @@ impl UserOAuthManager {
         }
         flow::add_client(&mut form, server, record.registered_client.as_ref());
         // A refresh outliving its lease would let another gateway spend the
-        // same rotating token, so the request ends before the lease does.
-        let Some(budget) = (lease_taken + LEASE_TTL - LEASE_MARGIN)
-            .checked_duration_since(Instant::now())
-            .map(|left| left.min(server.timeout))
+        // same rotating token, so the request ends before the lease does. Not
+        // sooner: once it is sent, the upstream may already have ended the old
+        // token, and giving up on the answer loses the new one.
+        let Some(budget) =
+            (lease_taken + LEASE_TTL - LEASE_MARGIN).checked_duration_since(Instant::now())
         else {
             return fallback.ok_or_else(|| {
                 UserOAuthError::with_diagnostic(
@@ -769,11 +915,21 @@ impl UserOAuthManager {
                 )
             });
         };
+        // A registered client the upstream no longer knows is replaced by the
+        // next sign-in; a configured one is the operator's to fix.
+        let registered = server.client_id.is_none() && record.registered_client.is_some();
         let issued = match flow::token_request(server, &token_endpoint, &form, budget).await {
             flow::TokenOutcome::Issued(issued) => issued,
             flow::TokenOutcome::Rejected { code, status }
-                if DEFINITIVE_REFRESH_ERRORS.contains(&code.as_str()) =>
+                if ends_sign_in(&code, status) || (code == "invalid_client" && registered) =>
             {
+                if code == "invalid_client" {
+                    if let (Some(client), Some(redirect_uri)) =
+                        (&record.registered_client, &record.redirect_uri)
+                    {
+                        self.forget_registration(server, client, redirect_uri).await;
+                    }
+                }
                 tracing::info!(target: "aisix::mcp_oauth", server = %server.name, error = %code,
                     "the upstream refused a user's refresh token; the user must sign in again");
                 self.evict(key);
@@ -821,21 +977,36 @@ impl UserOAuthManager {
             resource: record.resource,
             registered_client: record.registered_client,
             redirect_uri: record.redirect_uri,
+            issuer: record.issuer,
         };
         let value = serde_json::to_vec(&refreshed).expect("token record serializes");
         let label_values = TokenLabels::new(server, subject);
-        match self
-            .store
-            .put(
-                NS_TOKEN,
-                key,
-                value,
-                TOKEN_TTL,
-                &label_values.map(),
-                PutCondition::IfVersion(stored.version),
-            )
-            .await
-        {
+        // Nobody has to wait for the store to use the new token.
+        self.remember(key, &refreshed);
+        let mut delays = STORE_RETRY_DELAYS.iter();
+        let written = loop {
+            let written = self
+                .store
+                .put(
+                    NS_TOKEN,
+                    key,
+                    value.clone(),
+                    TOKEN_TTL,
+                    &label_values.map(),
+                    PutCondition::IfVersion(stored.version),
+                )
+                .await;
+            // A write whose answer was lost may have landed, in which case the
+            // next one fails its precondition and reads this very record back.
+            let (Err(StoreError::Unavailable), Some(delay)) = (&written, delays.next()) else {
+                break written;
+            };
+            if lease_taken.elapsed() + *delay >= LEASE_TTL {
+                break written;
+            }
+            tokio::time::sleep(*delay).await;
+        };
+        match written {
             Ok(_) => {
                 self.remember(key, &refreshed);
                 Ok(refreshed.access_token)
@@ -868,6 +1039,23 @@ impl UserOAuthManager {
             }
         }
     }
+}
+
+/// The upstream now names another authorization server than the one the tokens
+/// came from. Nothing of them is sent there, and only a new sign-in gets tokens
+/// from it.
+fn issued_elsewhere(
+    server: &UserOAuthServer,
+    fallback: Option<String>,
+) -> Result<String, UserOAuthError> {
+    tracing::warn!(target: "aisix::mcp_oauth", server = %server.name,
+        "the server moved to another authorization server; its users must sign in again");
+    fallback.ok_or_else(|| {
+        UserOAuthError::with_diagnostic(
+            UserOAuthFailure::AuthorizationRequired,
+            "the upstream moved to another authorization server since the caller signed in",
+        )
+    })
 }
 
 fn decode_token(stored: &crate::shared_store::StoredValue) -> Option<TokenRecord> {
@@ -1048,6 +1236,7 @@ mod tests {
                 resource: None,
                 registered_client: None,
                 redirect_uri: None,
+                issuer: None,
             },
         );
     }
@@ -1101,6 +1290,48 @@ mod tests {
         );
     }
 
+    /// A store that accepts the call and never answers.
+    #[derive(Default)]
+    struct SilentStore(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl SharedStore for SilentStore {
+        async fn get(&self, _: &str, _: &str) -> Result<Option<StoredValue>, StoreError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending().await
+        }
+        async fn put(
+            &self,
+            _: &str,
+            _: &str,
+            _: Vec<u8>,
+            _: Duration,
+            _: &BTreeMap<&str, &str>,
+            _: PutCondition,
+        ) -> Result<i64, StoreError> {
+            std::future::pending().await
+        }
+        async fn delete(&self, _: &str, _: &str, _: Option<i64>) -> Result<(), StoreError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_silent_store_costs_one_short_wait_while_a_copy_is_valid() {
+        let store = Arc::new(SilentStore::default());
+        let manager = Arc::new(UserOAuthManager::new(store.clone()));
+        stale_copy(&manager, Some(unix_now() + 3600));
+        let started = Instant::now();
+        for _ in 0..3 {
+            let token = manager
+                .access_token(&server(), &UserSubject::member("u"))
+                .await;
+            assert_eq!(token.as_deref(), Ok("cached"));
+        }
+        assert!(started.elapsed() < 2 * STORE_CALL_TIMEOUT);
+        assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn past_its_window_a_copy_loses_to_a_store_that_no_longer_has_it() {
         let manager = Arc::new(UserOAuthManager::new(Arc::new(MemoryStore::default())));
@@ -1152,6 +1383,7 @@ mod tests {
             resource: None,
             registered_client: None,
             redirect_uri: None,
+            issuer: None,
         };
         store
             .put(
@@ -1365,6 +1597,7 @@ mod tests {
                 resource: None,
                 registered_client: None,
                 redirect_uri: None,
+                issuer: None,
             };
             store
                 .put(
@@ -1423,6 +1656,36 @@ mod tests {
         assert!(started.elapsed() < PROACTIVE_WAIT);
     }
 
+    /// The same with no old token to go back to: this request fails now, not
+    /// when its own time is up.
+    #[tokio::test]
+    async fn a_holder_that_gave_up_ends_a_wait_without_a_fallback_at_once() {
+        let server = server_at("http://127.0.0.1:9/token", Duration::from_secs(30));
+        let subject = UserSubject::member("u");
+        for (expires_in, rejected) in [(3600, Some("old")), (-1, None)] {
+            let store = Arc::new(MemoryStore::default());
+            store_token(store.as_ref(), &server, "old", expires_in).await;
+            hold_lease(store.as_ref(), &server).await;
+            let manager = Arc::new(UserOAuthManager::new(store.clone()));
+
+            let started = Instant::now();
+            let call = async {
+                match rejected {
+                    Some(token) => manager.refresh_rejected(&server, &subject, token).await,
+                    None => manager.access_token(&server, &subject).await,
+                }
+            };
+            let (token, _) = tokio::join!(call, async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let key = token_key(&server, &subject);
+                store.delete(NS_LEASE, &key, None).await.unwrap();
+            });
+
+            assert_eq!(token, Err(UserOAuthFailure::Unavailable));
+            assert!(started.elapsed() < PROACTIVE_WAIT);
+        }
+    }
+
     /// A caller that read the old record and takes the lease after the refresh
     /// landed must not end the token others just received.
     #[tokio::test]
@@ -1443,6 +1706,102 @@ mod tests {
 
         assert_eq!(token.as_deref(), Ok("landed"));
         assert_eq!(upstream.refreshes(), 0);
+    }
+
+    /// A store that loses the next few writes of a token record.
+    #[derive(Default)]
+    struct FlakyStore {
+        inner: MemoryStore,
+        failures: std::sync::atomic::AtomicUsize,
+        /// Whether a write reported as failed landed all the same.
+        lands: bool,
+    }
+
+    #[async_trait]
+    impl SharedStore for FlakyStore {
+        async fn get(&self, ns: &str, key: &str) -> Result<Option<StoredValue>, StoreError> {
+            self.inner.get(ns, key).await
+        }
+        async fn put(
+            &self,
+            ns: &str,
+            key: &str,
+            value: Vec<u8>,
+            ttl: Duration,
+            labels: &BTreeMap<&str, &str>,
+            condition: PutCondition,
+        ) -> Result<i64, StoreError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let fails = ns == NS_TOKEN
+                && self
+                    .failures
+                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+            if fails && !self.lands {
+                return Err(StoreError::Unavailable);
+            }
+            let written = self.inner.put(ns, key, value, ttl, labels, condition).await;
+            if fails {
+                return Err(StoreError::Unavailable);
+            }
+            written
+        }
+        async fn delete(&self, ns: &str, key: &str, v: Option<i64>) -> Result<(), StoreError> {
+            self.inner.delete(ns, key, v).await
+        }
+    }
+
+    /// The upstream has ended the old tokens by then, so only the stored copy
+    /// keeps the user signed in past this process.
+    #[tokio::test]
+    async fn a_refreshed_token_is_stored_past_a_store_that_failed_the_write() {
+        for (failures, lands) in [(2, false), (1, true)] {
+            let upstream = RotatingUpstream::start("old", Duration::ZERO, 3600).await;
+            let server = server_at(&upstream.token_url, Duration::from_secs(30));
+            let store = Arc::new(FlakyStore {
+                lands,
+                ..Default::default()
+            });
+            store_token(store.as_ref(), &server, "old", 45).await;
+            store
+                .failures
+                .store(failures, std::sync::atomic::Ordering::SeqCst);
+            let subject = UserSubject::member("u");
+
+            let token = Arc::new(UserOAuthManager::new(store.clone()))
+                .access_token(&server, &subject)
+                .await;
+
+            assert_eq!(token.as_deref(), Ok("new-1"), "lands: {lands}");
+            assert_eq!(upstream.refreshes(), 1);
+            let stored = store.get(NS_TOKEN, &token_key(&server, &subject)).await;
+            let record = decode_token(&stored.unwrap().unwrap()).unwrap();
+            assert_eq!(record.access_token, "new-1", "lands: {lands}");
+            assert_eq!(record.refresh_token.as_deref(), Some("r-1"));
+        }
+    }
+
+    /// The caller gives up at the server's timeout; the refresh does not.
+    #[tokio::test]
+    async fn a_refresh_slower_than_the_server_timeout_still_lands() {
+        let upstream = RotatingUpstream::start("old", Duration::from_millis(600), 3600).await;
+        let server = server_at(&upstream.token_url, Duration::from_millis(200));
+        let store = Arc::new(MemoryStore::default());
+        store_token(store.as_ref(), &server, "old", -1).await;
+        let subject = UserSubject::member("u");
+        let manager = Arc::new(UserOAuthManager::new(store));
+
+        assert_eq!(
+            manager.access_token(&server, &subject).await,
+            Err(UserOAuthFailure::Unavailable)
+        );
+        tokio::time::sleep(Duration::from_millis(800)).await;
+
+        assert_eq!(
+            manager.access_token(&server, &subject).await.as_deref(),
+            Ok("new-1")
+        );
+        assert_eq!(upstream.refreshes(), 1);
     }
 
     /// The copy kept for an outage must not stay the token the refresh ended.
@@ -1472,6 +1831,21 @@ mod tests {
                 .as_deref(),
             Ok("new")
         );
+    }
+
+    #[tokio::test]
+    async fn a_store_slower_than_the_caller_does_not_cost_it_the_new_token() {
+        let upstream = RotatingUpstream::start("old", Duration::ZERO, 3600).await;
+        let server = server_at(&upstream.token_url, Duration::from_secs(1));
+        let store = Arc::new(FlakyStore::default());
+        store_token(store.as_ref(), &server, "old", 3600).await;
+        store
+            .failures
+            .store(100, std::sync::atomic::Ordering::SeqCst);
+        let token = Arc::new(UserOAuthManager::new(store))
+            .refresh_rejected(&server, &UserSubject::member("u"), "old")
+            .await;
+        assert_eq!(token.as_deref(), Ok("new-1"));
     }
 
     /// An upstream may hand the same access token back with a later expiry.
@@ -1627,6 +2001,35 @@ mod tests {
             manager.access_token(&original, &subject).await.as_deref(),
             Ok("t")
         );
+    }
+
+    #[test]
+    fn a_refusal_ends_the_sign_in_unless_its_code_is_about_something_else() {
+        use ::http::StatusCode;
+        for (code, status, ends) in [
+            ("invalid_grant", 400, true),
+            ("invalid_grant", 403, true),
+            ("bad_refresh_token", 200, true),
+            ("invalid_refresh_token", 200, true),
+            ("token_revoked", 400, true),
+            ("token_expired", 401, true),
+            ("", 400, false),
+            ("", 401, false),
+            ("Not Found", 404, false),
+            ("server_error", 400, false),
+            ("slow_down", 400, false),
+            ("invalid_request", 400, false),
+            // A refresh names no scope, so this is about the grant: Keycloak
+            // answers it once the user has withdrawn consent.
+            ("invalid_scope", 400, true),
+            ("unsupported_grant_type", 400, false),
+            ("invalid_client", 401, false),
+            ("incorrect_client_credentials", 200, false),
+            ("internal_error", 200, false),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            assert_eq!(ends_sign_in(code, status), ends, "{code:?} with {status}");
+        }
     }
 
     #[test]

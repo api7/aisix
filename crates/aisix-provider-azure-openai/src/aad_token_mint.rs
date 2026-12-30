@@ -39,29 +39,34 @@
 //!   <https://www.rfc-editor.org/rfc/rfc6749#section-4.4>
 
 use aisix_gateway::bridge::TokenIssuer;
+use aisix_gateway::token_cache::{TokenCache, MINT_TIMEOUT};
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
 
 /// Default scope for Azure OpenAI Service. Per Microsoft's docs the
 /// `.default` suffix tells AAD to issue a token covering every
 /// permission the app registration is configured for — the standard
 /// pattern for non-interactive service-to-service auth.
 const AZURE_OPENAI_SCOPE: &str = "https://cognitiveservices.azure.com/.default";
+/// Azure Government's scope for the same service.
+const AZURE_OPENAI_SCOPE_US_GOV: &str = "https://cognitiveservices.azure.us/.default";
 
-/// Refresh cached tokens at least this many seconds before their
-/// reported expiry. Prevents a request from picking up a token that
-/// expires while the request is mid-flight.
-const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
+/// The scope a token for Azure OpenAI is requested with from `authority`.
+pub(crate) fn azure_openai_scope(authority: Option<&str>) -> &'static str {
+    let host = authority
+        .and_then(|a| reqwest::Url::parse(a.trim()).ok())
+        .and_then(|url| url.host_str().map(str::to_owned));
+    match host.as_deref() {
+        Some("login.microsoftonline.us") => AZURE_OPENAI_SCOPE_US_GOV,
+        _ => AZURE_OPENAI_SCOPE,
+    }
+}
 
 /// AAD app-registration credentials for the `client_credentials`
 /// grant. Field names match the JSON shape an operator pastes
 /// directly from the Azure portal's "Certificates & secrets" view.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct AadCredentials {
     /// AAD tenant UUID (or vanity domain). Embedded in the token
     /// endpoint URL path.
@@ -144,7 +149,11 @@ impl AadCredentials {
                     None,
                 ));
             }
-            if !(host.starts_with("https://") || host.starts_with("http://")) {
+            // The scheme is case-insensitive (RFC 3986 §3.1).
+            let scheme = host.split_once("://").map(|(scheme, _)| scheme);
+            if !scheme
+                .is_some_and(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+            {
                 return Err(BridgeError::invalid_upstream_endpoint(
                     "azure aad credentials.authority_host must use http:// or https:// \
                      scheme",
@@ -194,15 +203,9 @@ impl AadCredentials {
 
 /// Token-endpoint response shape per OAuth2 spec.
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    expires_in: u64,
-}
-
-#[derive(Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at: Instant,
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    pub(crate) expires_in: u64,
 }
 
 /// In-process token cache + minter. One instance per
@@ -212,9 +215,19 @@ struct CachedToken {
 /// under one app — get their own. Keying by `(tenant_id, client_id)`
 /// alone would pin the pre-rotation token for its full TTL, since
 /// rotation issues a new secret under the same app registration.
+#[derive(Clone)]
 pub(crate) struct TokenMinter {
-    client: Client,
-    cache: Arc<RwLock<HashMap<String, CachedToken>>>,
+    pub(crate) client: Client,
+    /// Never proxied: the managed-identity endpoint is link-local, so an
+    /// egress proxy can never serve it.
+    pub(crate) direct_client: Client,
+    /// Reads the gateway's environment for `auth_type: default_chain`;
+    /// replaced in tests so they need not mutate the process environment.
+    pub(crate) env: crate::entra_default_chain::EnvReader,
+    /// Where an Azure Arc agent may point at its challenge key file;
+    /// replaced in tests, which cannot write to the real directory.
+    pub(crate) arc_key_dir: std::path::PathBuf,
+    pub(crate) cache: TokenCache,
     /// Test-only override for the AAD token endpoint. In production
     /// the URL is derived from the tenant id; tests substitute a
     /// wiremock URI here.
@@ -226,7 +239,18 @@ impl TokenMinter {
     pub fn new(client: Client) -> Self {
         Self {
             client,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            direct_client: aisix_gateway::client_builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| {
+                    Client::builder()
+                        .no_proxy()
+                        .build()
+                        .expect("a client with default settings builds")
+                }),
+            env: crate::entra_default_chain::process_env(),
+            arc_key_dir: crate::entra_default_chain::ARC_KEY_DIR.into(),
+            cache: TokenCache::default(),
             #[cfg(test)]
             token_endpoint_override: None,
         }
@@ -246,23 +270,12 @@ impl TokenMinter {
     /// when one exists and is unexpired; otherwise mints a fresh one
     /// and caches it.
     pub async fn get_token(&self, creds: &AadCredentials) -> Result<String, BridgeError> {
-        let key = creds.cache_key();
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.get(&key) {
-                if cached.expires_at > Instant::now() {
-                    return Ok(cached.access_token.clone());
-                }
-            }
-        }
-        let (access_token, expires_in_secs) = self.mint(creds).await?;
-        let cached = CachedToken {
-            access_token: access_token.clone(),
-            expires_at: Instant::now()
-                + Duration::from_secs(expires_in_secs).saturating_sub(TOKEN_REFRESH_SAFETY_MARGIN),
-        };
-        self.cache.write().await.insert(key, cached);
-        Ok(access_token)
+        self.cache
+            .get(creds.cache_key(), MINT_TIMEOUT, || {
+                let (minter, creds) = (self.clone(), creds.clone());
+                async move { minter.mint(&creds).await }
+            })
+            .await
     }
 
     /// Mint a fresh token by POSTing the client_credentials grant
@@ -272,18 +285,16 @@ impl TokenMinter {
         const PHASE: &str = ISSUER.mint_phase();
         creds.validate()?;
         let endpoint = self.resolve_token_endpoint(creds);
-        let resp = self
-            .client
-            .post(&endpoint)
-            .form(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.client.post(&endpoint).form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", &creds.client_id),
                 ("client_secret", &creds.client_secret),
-                ("scope", AZURE_OPENAI_SCOPE),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+                ("scope", azure_openai_scope(creds.authority_host.as_deref())),
+            ]),
+        )
+        .await?;
 
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
@@ -325,6 +336,8 @@ impl TokenMinter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -796,6 +809,7 @@ mod tests {
         for host in [
             "https://login.microsoftonline.us:8443",
             "https://login.microsoftonline.us/",
+            "HTTPS://login.microsoftonline.us",
         ] {
             let creds = AadCredentials {
                 tenant_id: "t".into(),
@@ -866,17 +880,11 @@ mod tests {
         (out, logged)
     }
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     /// Usage events and logs retain the cause from the failed mint.
     #[tokio::test]
     async fn a_failed_mint_logs_its_cause_and_keeps_the_error_text() {
-        let minter =
-            TokenMinter::new(Client::new()).with_token_endpoint_override(refused_url("/token"));
+        let minter = TokenMinter::new(Client::new())
+            .with_token_endpoint_override("http://127.0.0.1:1/token".to_string());
         let (result, logged) = capture_logs(minter.get_token(&sample_creds())).await;
         let Err(BridgeError::Transport(text)) = result else {
             panic!("expected a transport failure, got {result:?}");
@@ -885,5 +893,23 @@ mod tests {
         assert!(text.starts_with("azure aad token mint POST"), "{text}");
         assert!(text.to_lowercase().contains("refused"), "{text}");
         assert!(!logged.contains("fake-secret-not-a-real-one"), "{logged}");
+    }
+
+    #[test]
+    fn the_token_scope_follows_the_cloud_that_mints_it() {
+        for (authority, scope) in [
+            (None, AZURE_OPENAI_SCOPE),
+            (
+                Some("https://login.microsoftonline.com"),
+                AZURE_OPENAI_SCOPE,
+            ),
+            (
+                Some(" https://Login.MicrosoftOnline.us:443/ "),
+                AZURE_OPENAI_SCOPE_US_GOV,
+            ),
+            (Some("https://login.chinacloudapi.cn"), AZURE_OPENAI_SCOPE),
+        ] {
+            assert_eq!(azure_openai_scope(authority), scope, "{authority:?}");
+        }
     }
 }

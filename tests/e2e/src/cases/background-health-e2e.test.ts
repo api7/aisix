@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
@@ -8,6 +10,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -187,6 +190,14 @@ describe("background health e2e", () => {
     expect(unhealthy.last_check_status).toBe(503);
     expect(unhealthy.status_reason).toBe("background_check_failed");
 
+    const warned = await waitForLogLine(
+      app,
+      (l) => l.includes("background check failed") && l.includes("bg-unhealthy"),
+      "the unhealthy model named in the log",
+    );
+    expect(warned).toContain("WARN");
+    expect(warned).toContain("503");
+
     expect(ignored.status).toBe("healthy");
     expect(ignored.last_check_status).toBe(429);
     expect(ignored.status_reason).toBe("ignored_transient_error");
@@ -273,4 +284,151 @@ describe("background health e2e", () => {
     const row = rows.find((item) => item.display_name === "bg-stale-short")!;
     expect(row.status).toBe("unhealthy");
   });
+
+  test("each model is checked at its own interval, whatever the others do", async (ctx) => {
+    if (!etcdReachable || !app || !admin || !seed) return ctx.skip();
+    const received = { silent: 0, quick: 0, hourly: 0 };
+    const server = createServer((req, res) => {
+      const which = (req.url ?? "").split("/")[1] as keyof typeof received;
+      received[which] += 1;
+      req.resume();
+      if (which === "silent") return;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "c", object: "chat.completion", created: 0, model: "m",
+        choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }));
+    });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const ids: string[] = [];
+    try {
+      for (const [which, interval_seconds, timeout_seconds] of [
+        ["silent", 5, 60],
+        ["quick", 5, 10],
+        ["hourly", 3600, 10],
+      ] as const) {
+        const pk = await seed.createProviderKey({
+          display_name: `bg-own-${which}-pk`,
+          api_key: "sk-mock",
+          api_base: `http://127.0.0.1:${port}/${which}/v1`,
+        });
+        const { id } = await seed.createModel({
+          display_name: `bg-own-${which}`,
+          provider: "openai",
+          model_name: "m",
+          provider_key_id: pk.id,
+          background_model_check: {
+            enabled: true, interval_seconds, timeout_seconds, prompt: "OK", max_tokens: 8, stale_after_seconds: 90,
+          },
+        });
+        ids.push(id);
+      }
+      await waitConfigPropagation(async () => Object.values(received).every((n) => n > 0));
+      await new Promise((r) => setTimeout(r, 12_000));
+      expect(received.quick).toBeGreaterThanOrEqual(3);
+      expect(received.quick).toBeLessThanOrEqual(4);
+      expect(received).toMatchObject({ silent: 1, hourly: 1 });
+    } finally {
+      for (const id of ids) await seed.delete("models", id);
+      server.closeAllConnections();
+      server.close();
+    }
+  }, 60_000);
+
+  test("a model that is no longer checked, or that a chat probe cannot check, is not unhealthy", async (ctx) => {
+    if (!etcdReachable || !app || !admin || !seed || !unhealthyUpstream) {
+      ctx.skip();
+      return;
+    }
+
+    const pk = await seed.createProviderKey({
+      display_name: "bg-dropped-pk",
+      api_key: "sk-mock",
+      api_base: `${unhealthyUpstream.baseUrl}/v1`,
+    });
+    const base = {
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+    };
+    const background_model_check = {
+      enabled: true,
+      interval_seconds: 5,
+      timeout_seconds: 10,
+      prompt: "Respond with OK",
+      max_tokens: 8,
+      ignore_statuses: [],
+      stale_after_seconds: 90,
+    };
+    const embedding = await seed.createModel({
+      ...base,
+      display_name: "bg-embedding",
+      embedding: { dimensions: 3, normalize: true },
+      background_model_check,
+    });
+    const dropped = await seed.createModel({
+      ...base,
+      display_name: "bg-dropped",
+      background_model_check,
+    });
+    const status = async (id: string) =>
+      (await admin!.listModelStatuses()).find((row) => row.id === id)?.status;
+
+    await waitConfigPropagation(async () => (await status(dropped.id)) === "unhealthy");
+    // Seeded first, so the round that checked `bg-dropped` covered it too.
+    expect(await status(embedding.id)).toBe("healthy");
+
+    await seed.update("models", dropped.id, { ...base, display_name: "bg-dropped" });
+    await waitConfigPropagation(async () => (await status(dropped.id)) === "healthy");
+  });
 });
+
+test("shutdown does not wait for a background check that is not answered", async (ctx) => {
+  const etcd = new EtcdClient();
+  if (!(await etcd.ping())) return ctx.skip();
+  let probed!: () => void;
+  const arrived = new Promise<void>((resolve) => (probed = resolve));
+  const silent = createServer((req) => {
+    req.resume();
+    probed();
+  });
+  await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+  let app: SpawnedApp | undefined;
+  try {
+    app = await spawnApp({ admin: false });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const pk = await seed.createProviderKey({
+      display_name: "bg-silent-pk",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${(silent.address() as AddressInfo).port}/v1`,
+    });
+    await seed.createModel({
+      display_name: "bg-silent",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pk.id,
+      background_model_check: {
+        enabled: true,
+        interval_seconds: 5,
+        timeout_seconds: 60,
+        prompt: "Respond with OK",
+        max_tokens: 8,
+        ignore_statuses: [],
+        stale_after_seconds: 90,
+      },
+    });
+    await arrived;
+    const exited = app.waitForExit(15_000);
+    app.signal("SIGTERM");
+    await exited;
+    expect(app.exitCode()).toBe(0);
+  } finally {
+    silent.closeAllConnections();
+    silent.close();
+    await app?.exit();
+  }
+}, 60_000);

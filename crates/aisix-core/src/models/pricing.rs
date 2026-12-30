@@ -37,11 +37,15 @@ pub struct Pricing {
     #[schemars(length(min = 1, max = 255))]
     pub key: String,
 
-    /// Prompt token price per 1,000 tokens, in the organization's currency.
+    /// Prompt token price per 1,000 tokens, used to rank routing targets by
+    /// cost. All prices that an environment's models refer to are in one
+    /// common currency, which is not necessarily the organization's currency.
     #[schemars(range(min = 0.0))]
     pub input_per_1k: f64,
 
-    /// Completion token price per 1,000 tokens, in the organization's currency.
+    /// Completion token price per 1,000 tokens, used to rank routing targets by
+    /// cost. All prices that an environment's models refer to are in one
+    /// common currency, which is not necessarily the organization's currency.
     #[schemars(range(min = 0.0))]
     pub output_per_1k: f64,
 
@@ -95,11 +99,12 @@ impl PricingIndex {
         self.by_key.get(key)
     }
 
-    /// The price to charge `model` by: the document its `pricing_key`
+    /// The price to rank `model` by: the document its `pricing_key`
     /// names, then the model's own inline `cost`, then nothing.
     ///
-    /// Every reader of a model's price goes through here, so ranking and
-    /// the usage events cannot disagree about what a model costs.
+    /// Every reader of a model's price goes through here, so no two can
+    /// disagree about it. The price never reaches a usage event: the
+    /// control plane prices the tokens the event records.
     pub fn resolve<'a>(&'a self, model: &'a Model) -> Option<&'a ModelCost> {
         model
             .pricing_key
@@ -125,8 +130,8 @@ impl PricingIndex {
 /// revision, then by id, makes the effective price the later write
 /// rather than whichever row the table happened to iterate first: an
 /// order that is not stable across rebuilds would otherwise let the
-/// price flip back and forth while the window is open, changing both
-/// `least_cost` ordering and the cost on emitted usage events.
+/// price flip back and forth while the window is open, changing
+/// `least_cost` ordering.
 fn flatten(table: &ResourceTable<Pricing>) -> HashMap<String, (i64, String, ModelCost)> {
     let mut out: HashMap<String, (i64, String, ModelCost)> = HashMap::new();
     for entry in table.entries() {

@@ -31,8 +31,9 @@ use crate::bridge::{
 
 const CHAT_COMPLETIONS_PATH: &str = "/openai/v1/chat/completions";
 
-/// The `openai.gpt-<major>[.<minor>]` version a model id names, or `None`
-/// for anything else — gpt-oss included, whose name has no version.
+/// The version an `openai.gpt-…` model id names: the first number of its
+/// name, which a family name may precede (`openai.gpt-daybreak-blue-5.6-sol`).
+/// `None` for anything else, gpt-oss included.
 fn gpt_version(model_id: &str) -> Option<(u32, u32)> {
     let bytes = model_id.as_bytes();
     let needle = "openai.gpt-";
@@ -44,6 +45,13 @@ fn gpt_version(model_id: &str) -> Option<(u32, u32)> {
             continue;
         }
         let rest = &model_id[from..];
+        if rest.starts_with("oss") {
+            continue;
+        }
+        let rest = rest
+            .split('-')
+            .find(|part| part.starts_with(|c: char| c.is_ascii_digit()))
+            .unwrap_or_default();
         let major_len = rest.bytes().take_while(u8::is_ascii_digit).count();
         if major_len == 0 || major_len > 3 {
             continue;
@@ -74,6 +82,12 @@ fn is_grok(model_id: &str) -> bool {
 /// A GPT-5.x or GPT-6.x model id, never gpt-oss.
 pub(crate) fn is_openai_gpt(model_id: &str) -> bool {
     gpt_version(model_id).is_some()
+}
+
+/// GPT 5.6 and newer, whose Converse `json_schema` output AWS documents as
+/// strict only with `text.format.strict` beside it.
+pub(crate) fn takes_strict_text_format(model_id: &str) -> bool {
+    gpt_version(model_id).is_some_and(|v| v >= (5, 6))
 }
 
 /// Grok, and GPT 5.6 and newer: the families AWS serves on the Chat
@@ -144,12 +158,7 @@ pub(crate) fn serves(req: &ChatFormat, model_id: &str) -> bool {
 /// `max_completion_tokens`, which every model here accepts and GPT 5.6
 /// requires.
 fn shape_body(body: &mut Value) {
-    let Some(obj) = body.as_object_mut() else {
-        return;
-    };
-    if let Some(max_tokens) = obj.remove("max_tokens") {
-        obj.entry("max_completion_tokens").or_insert(max_tokens);
-    }
+    aisix_provider_openai::reasoning::apply_max_completion_tokens(body);
 }
 
 /// The endpoint URL: the provider key's `api_base` when set, else the
@@ -160,13 +169,17 @@ fn endpoint_url(base: Option<&str>, region: &str) -> String {
         Some(b) => b.trim_end_matches('/').to_string(),
         None => format!("https://bedrock-runtime.{region}.amazonaws.com"),
     };
-    if base.ends_with(CHAT_COMPLETIONS_PATH) {
-        base
-    } else if let Some(root) = base.strip_suffix("/openai/v1") {
-        format!("{root}{CHAT_COMPLETIONS_PATH}")
-    } else {
-        format!("{base}{CHAT_COMPLETIONS_PATH}")
-    }
+    format!("{}{CHAT_COMPLETIONS_PATH}", runtime_root(&base))
+}
+
+/// The Bedrock Runtime root of an `api_base`. AWS's GPT model cards give the
+/// base URL with `/openai/v1`, which only the Chat Completions endpoint has:
+/// every other operation hangs off the root.
+pub(crate) fn runtime_root(base: &str) -> &str {
+    let base = base.trim().trim_end_matches('/');
+    base.strip_suffix(CHAT_COMPLETIONS_PATH)
+        .or_else(|| base.strip_suffix("/openai/v1"))
+        .unwrap_or(base)
 }
 
 /// The request headers plus the ones that authenticate them.
@@ -340,6 +353,10 @@ async fn send(
         ))
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
         shape_body(&mut body);
+        aisix_provider_openai::close_strict_response_format_schema(
+            &mut body,
+            req.gateway_strict_schema,
+        );
         let mut messages_field = Some("messages");
         if let Some(r) = ctx.provider_key.request.as_ref() {
             use aisix_gateway::body_overrides as o;
@@ -406,24 +423,31 @@ async fn send(
             .to_string(),
         ),
     ];
-    headers.extend(endpoint.extra_headers.iter().cloned());
-    let auth = endpoint.creds.request_auth(ctx.deadline).await?;
-    let headers = authenticated_headers(&auth, endpoint.creds.region(), &url_text, headers, &body)?;
+    // A header the gateway already set is not sent twice.
+    let extra = endpoint.extra_headers.iter().filter(|(name, _)| {
+        !["content-type", "accept"]
+            .iter()
+            .any(|own| name.eq_ignore_ascii_case(own))
+    });
+    headers.extend(extra.cloned());
     let started = Instant::now();
+    let auth = endpoint.creds.request_auth(deadline).await?;
+    let headers = authenticated_headers(&auth, endpoint.creds.region(), &url_text, headers, &body)?;
     let client = endpoint.client.clone();
-    let resp = with_deadline(deadline, started, async move {
+    let left = deadline.map(|d| d.saturating_sub(started.elapsed()));
+    let resp = with_deadline(left, started, async move {
         url.post_on(&client)
             .headers(headers)
             .body(body)
             .send()
             .await
-            .map_err(aisix_gateway::send_error)
+            .map_err(aisix_gateway::send_error(started))
     })
     .await?;
     let resp = aisix_gateway::tap_upstream_response(resp);
     if !resp.status().is_success() {
         let error =
-            aisix_gateway::upstream_error_within(deadline, resp, |resp| http_error(resp, started))
+            aisix_gateway::upstream_error_within(left, resp, |resp| http_error(resp, started))
                 .await;
         return Err(with_system_placement_hint(
             error,
@@ -445,7 +469,7 @@ pub(crate) async fn chat(
     // The body read gets what is left of the one budget, not a fresh one.
     let left = deadline.map(|d| d.saturating_sub(started.elapsed()));
     let parsed: OpenAiResponse = with_deadline(left, started, async {
-        aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI).await
+        aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI, started).await
     })
     .await?;
     let mut chat = response_into_chat_response_from(parsed, &ctx.provider_key_id);
@@ -478,7 +502,10 @@ pub(crate) async fn chat_stream(
             let bytes = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(bytes.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => break 'outer,
+                    SseEvent::Done => {
+                        aisix_gateway::read_out(byte_stream);
+                        break 'outer;
+                    }
                     SseEvent::Data(payload) => {
                         for chunk in chunk_from(&payload, &mut indexer, &mut minted, &request_id)? {
                             yield chunk;
@@ -590,5 +617,73 @@ mod tests {
         assert!(is_positional_tool_call_id("call_12"));
         assert!(!is_positional_tool_call_id("call_0a9f"));
         assert!(!is_positional_tool_call_id("chatcmpl-tool-1"));
+    }
+
+    #[test]
+    fn a_family_name_before_the_version_is_still_gpt() {
+        for (id, version) in [
+            ("openai.gpt-daybreak-blue-5.6-sol", Some((5, 6))),
+            ("global.openai.gpt-daybreak-blue-6-luna", Some((6, 0))),
+            ("openai.gpt-6.1-sol", Some((6, 1))),
+            ("us.openai.gpt-oss-120b-1:0", None),
+            ("openai.gpt-oss-safeguard-20b", None),
+        ] {
+            assert_eq!(gpt_version(id), version, "{id}");
+        }
+        assert!(is_default_route("global.openai.gpt-daybreak-blue-6-sol"));
+    }
+
+    #[tokio::test]
+    async fn the_request_carries_one_of_each_header_and_a_closed_strict_schema() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "x", "model": "m",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "{}"}}],
+            })))
+            .mount(&server)
+            .await;
+        let key: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "k",
+            "api_key": r#"{"access_key_id":"AKIA-test","secret_access_key":"sk-test","region":"us-east-1"}"#,
+            "api_base": server.uri(),
+            "request": {"default_headers": {"Content-Type": "application/json", "x-team": "a"}},
+        }))
+        .unwrap();
+        let model: aisix_core::Model = serde_json::from_value(serde_json::json!({
+            "display_name": "m", "provider": "bedrock",
+            "model_name": "global.openai.gpt-6-sol",
+            "provider_key_id": "11111111-1111-1111-1111-111111111111",
+        }))
+        .unwrap();
+        let ctx = BridgeContext::new(
+            "req-1",
+            std::sync::Arc::new(model),
+            std::sync::Arc::new(key),
+        );
+        let mut req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "out", "strict": true,
+                "schema": {"type": "object", "properties": {"x": {"type": "string"}}},
+            }},
+        }))
+        .unwrap();
+        req.gateway_strict_schema = true;
+        use aisix_gateway::Bridge as _;
+        crate::BedrockBridge::new().chat(&req, &ctx).await.unwrap();
+        let sent = &server.received_requests().await.unwrap()[0];
+        assert_eq!(sent.headers.get_all("content-type").iter().count(), 1);
+        assert_eq!(sent.headers["x-team"], "a");
+        let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!(
+            body["response_format"]["json_schema"]["schema"]["required"],
+            serde_json::json!(["x"])
+        );
     }
 }

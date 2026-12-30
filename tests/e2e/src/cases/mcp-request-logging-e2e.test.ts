@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -52,8 +54,12 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
   let etcdReachable = false;
   const keyIds: Record<string, string> = {};
 
-  const post = async (token: string, body: unknown): Promise<RpcReply> => {
-    const res = await fetch(`${app!.proxyUrl}/mcp`, {
+  const post = async (
+    token: string,
+    body: unknown,
+    path = "/mcp",
+  ): Promise<RpcReply> => {
+    const res = await fetch(`${app!.proxyUrl}${path}`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
@@ -167,14 +173,13 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
     expect(listed.json?.result?.tools).toEqual([]);
 
     const line = await accessLine(KEY_NO_GRANT, "tools/list");
-    expect(line).toContain("tools_total=2");
+    expect(line).toContain("tools_total=0");
     expect(line).toContain("tools_returned=0");
 
     const warns = await matchingLines(
       (l) => l.includes(NO_GRANT_WARN) && l.includes(`api_key_id="${keyIds[KEY_NO_GRANT]}"`),
     );
     expect(warns).toHaveLength(1);
-    expect(warns[0]).toContain("upstream_tools=2");
   });
 
   test("a grant that matches nothing is a different warning", async (ctx) => {
@@ -185,7 +190,7 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
     expect(listed.json?.result?.tools).toEqual([]);
 
     const line = await accessLine(KEY_NO_MATCH, "tools/list");
-    expect(line).toContain("tools_total=2");
+    expect(line).toContain("tools_total=0");
     expect(line).toContain("tools_returned=0");
 
     const warns = await matchingLines(
@@ -197,6 +202,29 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
       (l) => l.includes(NO_GRANT_WARN) && l.includes(`api_key_id="${keyIds[KEY_NO_MATCH]}"`),
     );
     expect(wrong).toEqual([]);
+  });
+
+  test("the single-server endpoint does not ask a server the key cannot reach", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+
+    const listed = await post(
+      KEY_NO_MATCH,
+      { jsonrpc: "2.0", id: 4, method: "tools/list", params: {} },
+      "/mcp/alpha",
+    );
+    expect(listed.status).toBe(200);
+    expect(listed.json?.result?.tools).toEqual([]);
+
+    const line = await waitForLogLine(
+      app,
+      (l) =>
+        l.includes("proxy request completed") &&
+        l.includes(`api_key_id="${keyIds[KEY_NO_MATCH]}"`) &&
+        l.includes('path="/mcp/{server}"'),
+      "the access-log line of the single-server endpoint",
+    );
+    expect(line).toContain("tools_total=0");
+    expect(line).toContain("tools_returned=0");
   });
 
   test("a granted key logs both counts and warns not at all", async (ctx) => {
@@ -278,4 +306,50 @@ describe("mcp request logging e2e: JSON-RPC method, tool counts, ACL warning", (
     const handshake = await accessLine(KEY_GRANTED, "initialize");
     expect(handshake).not.toContain("mcp_tool");
   });
+});
+
+test("a credential in an MCP server's URL stays out of the log when its event stream or session cleanup fails", async (ctx) => {
+  const etcd = new EtcdClient();
+  if (!(await etcd.ping())) return ctx.skip();
+  const dropped: string[] = [];
+  const upstream = createServer(async (req, res) => {
+    // The event stream and the session's deletion never get an answer.
+    if (req.method !== "POST") {
+      dropped.push(req.method!);
+      return void req.socket.destroy();
+    }
+    const parts: Buffer[] = [];
+    for await (const part of req) parts.push(part as Buffer);
+    const { id, method } = JSON.parse(Buffer.concat(parts).toString("utf8")) as { id?: number; method: string };
+    if (id === undefined) return void res.writeHead(202).end();
+    const result = method === "initialize"
+      ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "s", version: "1" } }
+      : { tools: [{ name: "echo", inputSchema: { type: "object" } }] };
+    res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "s-1" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  let app: SpawnedApp | undefined;
+  try {
+    app = await spawnApp();
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const { port } = upstream.address() as AddressInfo;
+    await seed.update("mcp_servers", randomUUID(), { name: "hosted", url: `http://127.0.0.1:${port}/mcp?api_key=k-in-url`, enabled: true });
+    await seed.createApiKey({ key_hash: sha256(KEY_GRANTED), allowed_models: [], mcp_access: { allow: ["*"] } });
+    const proxy = new ProxyClient(app.proxyUrl, KEY_GRANTED);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+    const listed = await fetch(`${app.proxyUrl}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${KEY_GRANTED}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }).then((r) => r.text());
+    expect(listed).toContain("hosted__echo");
+    await waitConfigPropagation(async () => dropped.length > 0);
+    await waitForLogLine(app, (l) => l.includes("fail to delete session"), "the failed session cleanup");
+    expect(app.output()).not.toContain("k-in-url");
+  } finally {
+    await app?.exit();
+    upstream.closeAllConnections();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
 });

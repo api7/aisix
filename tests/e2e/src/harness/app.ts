@@ -108,9 +108,10 @@ export interface AppOverrides {
    * `AISIX_*` strip. Use for non-config secrets the DP reads from its own
    * environment rather than from the kine config — e.g.
    * `SLS_CRED_<REF>_AK_ID` / `_AK_SECRET` for an `aliyun_sls` exporter, whose
-   * AccessKey deliberately never travels on the config path.
+   * AccessKey deliberately never travels on the config path. `undefined`
+   * removes a variable the binary would inherit from this process.
    */
-  extraEnv?: Record<string, string>;
+  extraEnv?: Record<string, string | undefined>;
   /**
    * Start the binary with NO `--config` argument, handing it the generated
    * config's path through `AISIX_CONFIG` instead — the clap env fallback a
@@ -119,16 +120,15 @@ export interface AppOverrides {
    */
   configViaEnv?: boolean;
   /**
-   * `proxy.thread_per_core`. Omitted, the binary picks its platform
-   * default, which is what the suite should normally exercise.
+   * `proxy.workers`. Omitted, the binary picks its platform default, which
+   * is what the suite should normally exercise.
    *
-   * Pin it to `false` in a test whose subject is per-connection or
-   * per-pool state: with thread-per-core serving the kernel picks which
-   * worker accepts each connection, and each worker keeps its own
-   * upstream pool, so a count taken across two calls depends on that
-   * choice. Pinning keeps such an assertion measuring its own subject.
+   * Pin it to 1 in a test whose subject is per-connection or per-pool
+   * state: the kernel picks which worker accepts each connection, and each
+   * worker keeps its own upstream pool, so a count taken across two calls
+   * otherwise depends on that choice.
    */
-  threadPerCore?: boolean;
+  workers?: number;
   /**
    * Log level for the spawned binary. Defaults to `warn` — quiet enough
    * that the suite's output stays readable. Tests that assert on a line
@@ -284,6 +284,8 @@ export interface SpawnedApp {
    * shutdown initiated via `signal()` actually terminates the process.
    */
   waitForExit(timeoutMs?: number): Promise<void>;
+  /** Exit code once the process has exited; `null` before, or on a signal. */
+  exitCode(): number | null;
   exit(): Promise<void>;
   /**
    * Terminate the binary WITHOUT cleaning up: the etcd prefix, the tmp
@@ -299,21 +301,6 @@ const BIN_PATH =
 const READY_TIMEOUT_MS = 10_000;
 const SHUTDOWN_GRACE_MS = 3_000;
 const KILL_WAIT_MS = 10_000;
-
-/**
- * Suite-wide `proxy.thread_per_core`, from `E2E_THREAD_PER_CORE`, so CI
- * can run the whole suite in each serving mode. Unset leaves the binary
- * on its platform default; a per-test `threadPerCore` still wins over
- * both.
- *
- * Every site that spawns the binary has to read this — a spawn site that
- * ignores it silently stays on one mode forever, and the leg that was
- * supposed to cover the other one goes green without ever running it.
- */
-export const suiteThreadPerCore: boolean | undefined =
-  process.env.E2E_THREAD_PER_CORE === undefined
-    ? undefined
-    : process.env.E2E_THREAD_PER_CORE !== "false";
 
 /**
  * Per-test handle to a spawned `aisix` binary. Each call writes a fresh
@@ -456,9 +443,7 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
       request_body_limit_bytes: overrides.requestBodyLimitBytes ?? 10485760,
       ...(overrides.realIp ? { real_ip: overrides.realIp } : {}),
       ...(overrides.requestId ? { request_id: overrides.requestId } : {}),
-      ...((overrides.threadPerCore ?? suiteThreadPerCore) !== undefined
-        ? { thread_per_core: overrides.threadPerCore ?? suiteThreadPerCore }
-        : {}),
+      ...(overrides.workers !== undefined ? { workers: overrides.workers } : {}),
       ...(overrides.urlRewrites ? { url_rewrites: overrides.urlRewrites } : {}),
       ...(overrides.exposeDebugHeaders !== undefined
         ? { expose_debug_headers: overrides.exposeDebugHeaders }
@@ -550,7 +535,8 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
   // Non-config secrets the DP reads straight from its environment (e.g.
   // SLS AccessKeys). Applied last so they survive the AISIX_* strip above.
   for (const [k, v] of Object.entries(overrides.extraEnv ?? {})) {
-    childEnv[k] = v;
+    if (v === undefined) delete childEnv[k];
+    else childEnv[k] = v;
   }
   if (overrides.configViaEnv) childEnv.AISIX_CONFIG = cfgPath;
 
@@ -630,7 +616,7 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
                 ),
               ]
             : []),
-          // The debug listener binds in a task of its own, after the others
+          // The debug listener binds after the metrics and admin ones, which
           // may already answer. A TCP connect, not a profile request: a
           // request would take a dump and move the dump counters under test.
           ...(debugEnabled ? [waitForTcp(debugAddr, READY_TIMEOUT_MS)] : []),
@@ -684,6 +670,9 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     },
     signal(signal: NodeJS.Signals) {
       if (!hasExited(child)) child.kill(signal);
+    },
+    exitCode() {
+      return child.exitCode;
     },
     waitForExit(timeoutMs = 10_000) {
       if (hasExited(child)) return Promise.resolve();

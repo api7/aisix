@@ -15,12 +15,16 @@
 //! `"type": "not_implemented"`.
 
 use aisix_core::AppliedGuardrail;
-use aisix_gateway::{BridgeCapability, BridgeError, ChatFormat, ChatMessage, EmbeddingRequest};
+use aisix_gateway::{
+    BridgeCapability, BridgeError, ChatFormat, ChatMessage, EmbeddingObject, EmbeddingRequest,
+    TokenInput,
+};
 use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,7 +64,7 @@ fn captured_embeddings_prompt(req: &EmbeddingRequest) -> String {
     enum Input<'a> {
         Single(&'a str),
         Multi(&'a [String]),
-        Tokens(&'a serde_json::Value),
+        Tokens(&'a TokenInput),
     }
     #[derive(serde::Serialize)]
     struct Body<'a> {
@@ -93,42 +97,91 @@ fn captured_embeddings_prompt(req: &EmbeddingRequest) -> String {
 }
 
 /// The token ids in a token-id `input`, nested arrays included.
-fn token_id_count(tokens: &serde_json::Value) -> u32 {
-    match tokens {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .fold(0u32, |acc, item| acc.saturating_add(token_id_count(item))),
-        _ => 1,
-    }
+fn token_id_count(tokens: &TokenInput) -> u32 {
+    let count = match tokens {
+        TokenInput::One(ids) => ids.len(),
+        TokenInput::Many(inputs) => inputs.iter().map(Vec::len).sum(),
+    };
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// Deserialises every form of the OpenAI embeddings `input` field: a
 /// string, an array of strings, an array of token ids, or an array of
 /// token-id arrays.
-#[derive(Debug, Deserialize, serde::Serialize)]
+///
+/// Read straight into the form its first element says it has: an array can
+/// hold very many short items, which `untagged` would buffer whole first.
+#[derive(Debug, serde::Serialize)]
 #[serde(untagged)]
 pub enum InputField {
     Single(String),
     Multi(Vec<String>),
-    Tokens(Vec<u64>),
-    TokenArrays(Vec<Vec<u64>>),
+    Tokens(TokenInput),
+}
+
+impl<'de> Deserialize<'de> for InputField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(InputVisitor)
+    }
+}
+
+struct InputVisitor;
+
+impl<'de> Visitor<'de> for InputVisitor {
+    type Value = InputField;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a string, an array of strings, or an array of token ids or of arrays of them")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<InputField, E> {
+        Ok(InputField::Single(text.to_owned()))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, text: String) -> Result<InputField, E> {
+        Ok(InputField::Single(text))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<InputField, A::Error> {
+        Ok(match seq.next_element::<FirstItem>()? {
+            None => InputField::Multi(Vec::new()),
+            Some(FirstItem::Text(text)) => InputField::Multi(items_after(text, seq)?),
+            Some(FirstItem::Id(id)) => InputField::Tokens(TokenInput::One(items_after(id, seq)?)),
+            Some(FirstItem::Ids(ids)) => {
+                InputField::Tokens(TokenInput::Many(items_after(ids, seq)?))
+            }
+        })
+    }
+}
+
+/// The first item of an array `input`, which says what the others are.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FirstItem {
+    Text(String),
+    Id(u64),
+    Ids(Vec<u64>),
+}
+
+fn items_after<'de, T: Deserialize<'de>, A: SeqAccess<'de>>(
+    first: T,
+    mut seq: A,
+) -> Result<Vec<T>, A::Error> {
+    let mut items = vec![first];
+    while let Some(item) = seq.next_element()? {
+        items.push(item);
+    }
+    Ok(items)
 }
 
 impl InputField {
-    /// The text inputs; token ids have none.
-    pub fn into_vec(self) -> Vec<String> {
+    /// The text inputs, and the token ids as the caller sent them: one of the
+    /// two is empty.
+    fn into_parts(self) -> (Vec<String>, Option<TokenInput>) {
         match self {
-            InputField::Single(s) => vec![s],
-            InputField::Multi(v) => v,
-            InputField::Tokens(_) | InputField::TokenArrays(_) => Vec::new(),
-        }
-    }
-
-    /// The token ids as the caller sent them, `None` for text input.
-    fn token_input(&self) -> Option<serde_json::Value> {
-        match self {
-            InputField::Tokens(_) | InputField::TokenArrays(_) => serde_json::to_value(self).ok(),
-            InputField::Single(_) | InputField::Multi(_) => None,
+            InputField::Single(s) => (vec![s], None),
+            InputField::Multi(v) => (v, None),
+            InputField::Tokens(tokens) => (Vec::new(), Some(tokens)),
         }
     }
 }
@@ -147,37 +200,32 @@ fn embeddings_input_to_chat(model: &str, input: &InputField) -> ChatFormat {
             .map(|s| ChatMessage::user(s.clone()))
             .collect(),
         // Token ids carry no text to scan.
-        InputField::Tokens(_) | InputField::TokenArrays(_) => Vec::new(),
+        InputField::Tokens(_) => Vec::new(),
     };
     ChatFormat::new(model, messages)
 }
 
-/// Rewrite the input's text through the chain's mask rules (#932).
+/// Rewrite the input's texts through the chain's mask rules (#932).
 fn mask_input(
-    chain: &aisix_guardrails::GuardrailChain,
+    chain: &dyn aisix_guardrails::Guardrail,
     input: &mut InputField,
-    redactions: &mut crate::redact::RedactionCounts,
-) {
-    if !aisix_guardrails::Guardrail::redacts_input(chain) {
-        return;
+) -> crate::redact::RedactionCounts {
+    let mut redactions = crate::redact::RedactionCounts::new();
+    let texts = match input {
+        InputField::Single(s) => std::slice::from_mut(s),
+        InputField::Multi(items) => items.as_mut_slice(),
+        InputField::Tokens(_) => return redactions,
+    };
+    if !chain.redacts_input() {
+        return redactions;
     }
-    match input {
-        InputField::Single(s) => {
-            if let Some(r) = aisix_guardrails::Guardrail::redact_input_text(chain, s) {
-                *s = r.text;
-                crate::redact::merge_counts(redactions, r.counts);
-            }
+    for s in texts.iter_mut().filter(|s| !s.is_empty()) {
+        if let Some(r) = chain.redact_input_text(s) {
+            *s = r.text;
+            crate::redact::merge_counts(&mut redactions, r.counts);
         }
-        InputField::Multi(items) => {
-            for s in items {
-                if let Some(r) = aisix_guardrails::Guardrail::redact_input_text(chain, s) {
-                    *s = r.text;
-                    crate::redact::merge_counts(redactions, r.counts);
-                }
-            }
-        }
-        InputField::Tokens(_) | InputField::TokenArrays(_) => {}
     }
+    redactions
 }
 
 pub async fn embeddings(
@@ -194,7 +242,7 @@ pub async fn embeddings(
     // discriminate-then-map pattern chat.rs uses for #324.
     body: Result<Json<EmbeddingRequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
     let body = match body {
@@ -219,7 +267,7 @@ pub async fn embeddings(
     crate::span_facts::note_request(
         &client,
         Some(aisix_obs::GenAiRequestParams {
-            encoding_formats: body.encoding_format.iter().cloned().collect(),
+            encoding_formats: aisix_obs::genai::span_strings(body.encoding_format.as_deref()),
             embedding_dimensions: body.dimensions.map(i64::from),
             ..Default::default()
         }),
@@ -301,8 +349,6 @@ pub async fn embeddings(
                 superseded,
                 false,
                 false,
-                success.monitor_hits.clone(),
-                success.redactions.clone(),
                 &audit,
             );
             // Issue #226: emit UsageEvent so cp-api's budget ledger
@@ -387,8 +433,6 @@ pub async fn embeddings(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &audit,
             );
             // A failure no attempt answers for — pre-dispatch, or after the
@@ -408,6 +452,7 @@ pub async fn embeddings(
                     &client,
                     crate::usage_attr::applied_guardrails(&audit),
                     crate::usage_attr::enforced_hits(&audit),
+                    crate::usage_attr::monitor_hits(&audit),
                     crate::usage_attr::guardrail_scores(&audit),
                     crate::usage_attr::bypass_reason(&audit),
                 );
@@ -506,7 +551,7 @@ async fn dispatch(
         api_key_id: &auth.entry.id,
         team_id: auth.key().team_id.as_deref(),
     };
-    let resolved_chain = state.guardrail_index.resolve(&guardrail_ctx);
+    let resolved_chain = state.resolve_guardrails(&guardrail_ctx);
     // Record which guardrails govern this request (#379 parity) so the emitted
     // UsageEvent surfaces them in Logs, like chat / messages. Empty when no
     // guardrail is attached.
@@ -515,11 +560,20 @@ async fn dispatch(
     // path — the one a Block takes — can surface the enforced hits too.
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
-    if !resolved_chain.is_empty() {
-        let chat = embeddings_input_to_chat(&body.model, &body.input);
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_input_observed(&resolved_chain, &chat).await;
-        monitor_hits.extend(hits);
+    let mut redactions = crate::redact::RedactionCounts::new();
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
+        // A mask rewrites the input in place, so the masked text is what gets
+        // embedded and the matched values never reach the provider (#932).
+        let verdict = crate::redact::screen_request_body(
+            &resolved_chain,
+            &body.model,
+            &mut body.input,
+            &mut redactions,
+            &mut monitor_hits,
+            |input| embeddings_input_to_chat(&body.model, input),
+            mask_input,
+        )
+        .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -537,11 +591,7 @@ async fn dispatch(
             );
             // A blocked request exports what the success path would have sent.
             if crate::usage_attr::content_cap(snapshot).is_some() {
-                mask_input(
-                    &resolved_chain.without_audit(),
-                    &mut body.input,
-                    &mut crate::redact::RedactionCounts::new(),
-                );
+                mask_input(&resolved_chain.without_audit(), &mut body.input);
                 crate::usage_attr::note_failure_request(snapshot, || {
                     serde_json::to_string(&body).unwrap_or_default()
                 });
@@ -554,16 +604,11 @@ async fn dispatch(
         }
     }
 
-    // #932: mask-action PII rules rewrite the embeddings input in place
-    // AFTER the block check passes — the masked text is what gets embedded,
-    // so the matched values never reach the provider.
-    let mut redactions = crate::redact::RedactionCounts::new();
-    mask_input(&resolved_chain, &mut body.input, &mut redactions);
-    if !redactions.is_empty() {
-        crate::usage_attr::note_failure_request(snapshot, || {
-            serde_json::to_string(&body).unwrap_or_default()
-        });
-    }
+    // Also when nothing was counted: a service may rewrite a text without
+    // naming what it found.
+    crate::usage_attr::note_failure_request(snapshot, || {
+        serde_json::to_string(&body).unwrap_or_default()
+    });
 
     // Content capture (#700): the client-facing request body
     // (post-#932-redaction) is the prompt; the full response JSON — vectors
@@ -596,16 +641,18 @@ async fn dispatch(
     // bulk of a large request, and a copy per attempt is held for the
     // whole upstream wait. Bridges take the upstream id from the target's
     // context, like chat.
+    let (input, token_input) = body.input.into_parts();
     let req = EmbeddingRequest {
         model: client_facing_model.clone(),
-        token_input: body.input.token_input(),
-        input: body.input.into_vec(),
+        token_input,
+        input,
         input_was_single,
         encoding_format: body.encoding_format,
         dimensions: body.dimensions,
         input_type: body.input_type,
         embedding_types: body.embedding_types,
         extra: body.extra,
+        reject_truncation: false,
     };
 
     // A Model Group walks its targets (AISIX-Cloud#1111); every per-target
@@ -696,6 +743,19 @@ async fn dispatch(
             // document (or echoes the upstream id it was sent); the client
             // asked for an alias and gets the alias back.
             embed_resp.model = client_facing_model;
+            // Vertex AI and Titan return floats whatever was asked, and so do
+            // some compatible servers. A client library that asked for base64
+            // decodes the array as if it were, into a wrong vector.
+            if req.wants_base64() {
+                embed_resp.data = embed_resp
+                    .data
+                    .into_iter()
+                    .map(|object| EmbeddingObject {
+                        embedding: object.embedding.into_base64(),
+                        ..object
+                    })
+                    .collect();
+            }
             // #701: clear any cooldown/unhealthy mark now the upstream
             // answered — same recovery signal as rerank/audio/chat.
             state.health.record_success(&model.display_name);
@@ -708,56 +768,26 @@ async fn dispatch(
             // included; only when the upstream reports neither does the
             // local estimator count the request `input`, and the client is
             // told that estimate, as the usage record carries it.
-            let (prompt_tokens, usage_estimated) = if let Some(reported) =
-                reported_prompt_tokens(&embed_resp.usage)
-            {
-                (reported, false)
-            } else {
-                let estimated = match &req.token_input {
-                    Some(tokens) => token_id_count(tokens),
-                    None => {
-                        // Counted off the request worker unless the input is small.
-                        let upstream_model = model.upstream_model().unwrap_or("unknown").to_owned();
-                        let input = req.input.clone();
-                        // The JSON-length rule of the prompt probe: each
-                        // input with its quotes and a separator, so the
-                        // number of inputs is inside the bound too.
-                        let input_bytes = input
-                            .iter()
-                            .fold(0usize, |n, s| n.saturating_add(s.len()).saturating_add(3));
-                        crate::token_estimate::run_recorded_on_cancel(
-                            input_bytes,
-                            move || {
-                                crate::token_estimate::count_texts(
-                                    &upstream_model,
-                                    input.iter().map(String::as_str),
-                                )
-                            },
-                            |prompt_tokens| crate::token_estimate::CancelledUsage {
-                                usage: aisix_gateway::UsageStats::new(prompt_tokens, 0),
-                                usage_estimated: prompt_tokens > 0,
-                                estimated_counts: aisix_obs::EstimatedCounts {
-                                    prompt: prompt_tokens > 0,
-                                    completion: false,
-                                },
-                                answered_after_ms: None,
-                            },
-                            || {
-                                crate::token_estimate::RateCommit::new(
-                                    &state.limiter,
-                                    [Some(&reservation)],
-                                    // The estimate stands in for a usage the
-                                    // upstream reported none of, so the commit
-                                    // below is the prompt alone.
-                                    |usage| u64::from(usage.prompt_tokens),
-                                )
-                            },
-                        )
-                        .await
-                    }
+            let (prompt_tokens, usage_estimated) =
+                if let Some(reported) = reported_prompt_tokens(&embed_resp.usage) {
+                    (reported, false)
+                } else {
+                    let estimated = estimate_prompt_tokens(
+                        req.token_input.as_ref(),
+                        &req.input,
+                        model.upstream_model().unwrap_or("unknown"),
+                        || {
+                            crate::token_estimate::RateCommit::new(
+                                &state.limiter,
+                                [Some(&reservation)],
+                                estimated_committed_tokens,
+                            )
+                        },
+                        None,
+                    )
+                    .await;
+                    (estimated, estimated > 0)
                 };
-                (estimated, estimated > 0)
-            };
             if usage_estimated {
                 embed_resp.usage.prompt_tokens = prompt_tokens;
                 embed_resp.usage.total_tokens = prompt_tokens;
@@ -777,19 +807,16 @@ async fn dispatch(
             let provider_label = provider.clone();
             let upstream_total_tokens = embed_resp.usage.upstream_total_tokens;
             // Content capture (#700): the full response JSON, vectors
-            // included (LiteLLM parity); CapturedContent::new truncates to
-            // the cap.
-            let captured_prompt = content_cap.map(|_| captured_embeddings_prompt(&req));
-            let captured_content = match (&captured_prompt, content_cap) {
-                (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                    prompt,
-                    &serde_json::to_string(&embed_resp).unwrap_or_default(),
-                    cap as usize,
-                )),
-                _ => None,
-            };
+            // included (LiteLLM parity), read off the body the client gets;
+            // CapturedContent::new truncates to the cap.
+            let body = serde_json::to_string(&embed_resp).unwrap_or_default();
+            drop(embed_resp);
+            let captured_content = content_cap.map(|cap| {
+                CapturedContent::new(&captured_embeddings_prompt(&req), &body, cap as usize)
+            });
+            let json = axum::http::HeaderValue::from_static("application/json");
             Ok(EmbedDispatchSuccess {
-                response: Json(embed_resp).into_response(),
+                response: ([(axum::http::header::CONTENT_TYPE, json)], body).into_response(),
                 provider: provider_label,
                 model_id: target.id.clone(),
                 provider_key_id: pk_id.clone(),
@@ -906,18 +933,104 @@ pub(crate) fn reported_prompt_tokens(usage: &aisix_gateway::EmbeddingUsage) -> O
     }
 }
 
-/// This endpoint's reading of an embeddings body's usage, shared with
-/// passthrough routes relaying the same envelope. `None` when the upstream
-/// reported no count (this endpoint estimates one; a relay records none).
-pub(crate) fn embedding_usage_stats(body: &serde_json::Value) -> Option<aisix_gateway::UsageStats> {
+/// What a call whose prompt was estimated commits: the estimate stands in
+/// for a usage the upstream reported none of, so it is the prompt alone.
+fn estimated_committed_tokens(usage: &aisix_gateway::UsageStats) -> u64 {
+    u64::from(usage.prompt_tokens)
+}
+
+/// Token-estimation fallback (AISIX-Cloud#1074): count the request `input`
+/// of a call whose upstream reported neither count.
+async fn estimate_prompt_tokens(
+    token_input: Option<&TokenInput>,
+    input: &[String],
+    upstream_model: &str,
+    rate: impl FnOnce() -> Option<crate::token_estimate::RateCommit>,
+    attempt_started: Option<Instant>,
+) -> u32 {
+    if let Some(tokens) = token_input {
+        return token_id_count(tokens);
+    }
+    // Counted off the request worker unless the input is small.
+    let upstream_model = upstream_model.to_owned();
+    let input = input.to_vec();
+    // The JSON-length rule of the prompt probe: each input with its quotes
+    // and a separator, so the number of inputs is inside the bound too.
+    let input_bytes = input
+        .iter()
+        .fold(0usize, |n, s| n.saturating_add(s.len()).saturating_add(3));
+    let answered_after_ms = attempt_started.map(|t| crate::attempt::measured_ms(t.elapsed()));
+    crate::token_estimate::run_recorded_on_cancel(
+        input_bytes,
+        move || {
+            crate::token_estimate::count_texts(&upstream_model, input.iter().map(String::as_str))
+        },
+        move |prompt_tokens| crate::token_estimate::CancelledUsage {
+            usage: aisix_gateway::UsageStats::new(prompt_tokens, 0),
+            usage_estimated: prompt_tokens > 0,
+            estimated_counts: aisix_obs::EstimatedCounts {
+                prompt: prompt_tokens > 0,
+                completion: false,
+            },
+            answered_after_ms,
+        },
+        rate,
+    )
+    .await
+}
+
+/// This endpoint's record of an answer a passthrough route relays. `call` is
+/// `None` where a missing count must stay missing.
+pub(crate) async fn read_relayed_answer(
+    answer: &serde_json::Value,
+    call: Option<crate::token_estimate::RelayedCall<'_>>,
+) -> crate::token_estimate::AnswerRecord {
     use serde::Deserialize as _;
-    let wire =
-        aisix_provider_openai::wire::OpenAiEmbedUsage::deserialize(body.get("usage")?).ok()?;
-    let usage = aisix_provider_openai::wire::embed_usage_into(Some(wire));
-    reported_prompt_tokens(&usage).map(|prompt| aisix_gateway::UsageStats {
-        upstream_total_tokens: usage.upstream_total_tokens,
-        ..aisix_gateway::UsageStats::new(prompt, 0)
-    })
+    let wire = answer
+        .get("usage")
+        .and_then(|u| aisix_provider_openai::wire::OpenAiEmbedUsage::deserialize(u).ok());
+    let usage = aisix_provider_openai::wire::embed_usage_into(wire);
+    if let Some(prompt) = reported_prompt_tokens(&usage) {
+        return crate::token_estimate::AnswerRecord {
+            charged_tokens: u64::from(usage.total_tokens.max(prompt)),
+            usage: aisix_gateway::UsageStats {
+                upstream_total_tokens: usage.upstream_total_tokens,
+                reported: aisix_gateway::ReportedCounts {
+                    prompt: true,
+                    completion: false,
+                },
+                ..aisix_gateway::UsageStats::new(prompt, 0)
+            },
+            ..Default::default()
+        };
+    }
+    let input = call.and_then(|call| {
+        let body = crate::util::outbound_value(call.request);
+        Some((call, InputField::deserialize(body.get("input")?).ok()?))
+    });
+    let Some((call, input)) = input else {
+        return Default::default();
+    };
+    let (input, token_input) = input.into_parts();
+    let prompt = estimate_prompt_tokens(
+        token_input.as_ref(),
+        &input,
+        call.model,
+        || call.rate(estimated_committed_tokens),
+        Some(call.attempt_started),
+    )
+    .await;
+    let usage = aisix_gateway::UsageStats::new(prompt, 0);
+    crate::token_estimate::AnswerRecord {
+        charged_tokens: estimated_committed_tokens(&usage),
+        usage,
+        usage_estimated: prompt > 0,
+        estimated_counts: aisix_obs::EstimatedCounts {
+            prompt: prompt > 0,
+            completion: false,
+        },
+        ..Default::default()
+    }
 }
 
 /// Push one `UsageEvent` onto cp-api's telemetry sink **and** fan it
@@ -1025,6 +1138,7 @@ fn emit_usage_event(
     crate::usage_attr::apply_winning_attempt(&mut event, winner);
     // Handler label "embeddings" — bucketed prometheus counter (#408).
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, true, audit);
     let usage_model =
         crate::usage_attr::usage_event_model_label(snap, &event.requested_model).into_owned();
     crate::usage_attr::emit_usage(
@@ -1071,21 +1185,61 @@ mod tests {
             r#"{"model":"e","input":"one"}"#,
             r#"{"model":"e","input":["one"]}"#,
             r#"{"model":"e","input":["one","two"],"encoding_format":"base64","dimensions":8}"#,
+            r#"{"model":"e","input":[1,2]}"#,
+            r#"{"model":"e","input":[[1,2],[],[3]]}"#,
         ] {
             let body: super::EmbeddingRequestBody = serde_json::from_str(raw).unwrap();
             let expected = serde_json::to_string(&body).unwrap();
+            let input_was_single = matches!(body.input, super::InputField::Single(_));
+            let (input, token_input) = body.input.into_parts();
             let req = aisix_gateway::EmbeddingRequest {
                 model: body.model.clone(),
-                input_was_single: matches!(body.input, super::InputField::Single(_)),
-                token_input: body.input.token_input(),
-                input: body.input.into_vec(),
+                input_was_single,
+                token_input,
+                input,
                 encoding_format: body.encoding_format,
                 dimensions: body.dimensions,
                 input_type: body.input_type,
                 embedding_types: body.embedding_types,
                 extra: body.extra,
+                reject_truncation: false,
             };
             assert_eq!(super::captured_embeddings_prompt(&req), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn input_is_one_form_throughout() {
+        for (input, count) in [
+            ("\"\"", None),
+            ("[]", None),
+            (r#"["a",""]"#, None),
+            ("[7]", Some(1)),
+            ("[[]]", Some(0)),
+            ("[[1,2],[3]]", Some(3)),
+        ] {
+            let (texts, tokens) = serde_json::from_str::<super::InputField>(input)
+                .unwrap()
+                .into_parts();
+            assert_eq!(tokens.as_ref().map(super::token_id_count), count, "{input}");
+            assert!(tokens.is_none() || texts.is_empty(), "{input}");
+        }
+        for input in [
+            "null",
+            "3",
+            "{}",
+            "[null]",
+            r#"["a",1]"#,
+            r#"[1,"a"]"#,
+            "[1,[2]]",
+            "[[1],2]",
+            r#"[["a"]]"#,
+            "[-1]",
+            "[1.5]",
+            "[1,2.0]",
+            "[[1],[1.5]]",
+        ] {
+            serde_json::from_str::<super::InputField>(input).expect_err(input);
         }
     }
 
@@ -1110,7 +1264,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }

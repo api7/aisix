@@ -742,7 +742,7 @@ impl PendingRequestMetrics {
             upstream,
             status,
             error_source,
-            self.started.elapsed(),
+            crate::attribution::response_elapsed(self.started),
             self.e2e,
         );
     }
@@ -1111,6 +1111,9 @@ mod tests {
         "/v1beta/models/example:generateContent",
         "/v1beta/models/example:streamGenerateContent",
         "/v1beta/models/example:countTokens",
+        "/v1/models/example:generateContent",
+        "/v1/models/example:streamGenerateContent",
+        "/v1/models/example:countTokens",
         "/v1beta1/projects/example/locations/global/publishers/google/models/example:generateContent",
         "/v1beta1/projects/example/locations/global/publishers/google/models/example:streamGenerateContent",
         "/v1beta1/projects/example/locations/global/publishers/google/models/example:countTokens",

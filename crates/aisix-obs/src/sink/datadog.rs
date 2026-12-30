@@ -99,18 +99,9 @@ impl ObservabilitySink for DatadogSink {
             idempotency: IdempotencyScheme::None,
             // Independent posts; Datadog does not require cross-record ordering.
             ordering: OrderingScope::None,
-            // Count-bounded today (parity with the SLS / OTLP sinks). Datadog
-            // caps the intake body (1000 logs and 5 MB uncompressed per
-            // request, 1 MB per log), but byte-aware chunking is only needed
-            // once full prompt/response content rides these records; on the
-            // metadata-only path the pipeline's per-batch record cap keeps
-            // bodies far under the limit. Declaring a byte ceiling the sink
-            // does not yet self-enforce would be a false promise (and a
-            // silent-drop bug under content) — so it stays `None` until the
-            // chunking lands (api7/ai-gateway#556), matching the SLS sink's
-            // resolved shape.
-            batch_unit: BatchUnit::Records,
-            max_batch_bytes: None,
+            // Datadog takes 1000 logs and 5 MB uncompressed per request.
+            batch_unit: BatchUnit::Both,
+            max_batch_bytes: Some(super::HTTP_BATCH_MAX_BYTES),
             // The intake accepts or rejects the whole request.
             supports_partial_batch: false,
             supports_streaming_ingest: false,
@@ -282,9 +273,13 @@ impl DatadogSink {
                     obj.insert(key.into(), json!(value));
                 }
             }
-            if content.truncated {
+            if enc.truncated {
                 obj.insert("content_truncated".into(), json!(true));
             }
+        }
+
+        if let Some(reason) = record.content_omitted {
+            obj.insert("content_omitted".into(), json!(reason));
         }
 
         if let Some(summary) = &record.sse_summary {
@@ -453,7 +448,9 @@ fn resolve_datadog_credential_with(
             }
         })
         .collect();
-    let key = lookup(&format!("DD_CRED_{slug}_API_KEY"))?;
+    let key = lookup(&format!("DD_CRED_{slug}_API_KEY"))?
+        .trim()
+        .to_string();
     if key.is_empty() {
         return None;
     }
@@ -740,7 +737,7 @@ mod tests {
             prompt_truncated: false,
             response_truncated: false,
             max_bytes: None,
-            output: Some(output),
+            output: Some(Arc::new(output)),
         });
         sink.append_batch(&batch_of(vec![record]), &IdempotencyMarker::None)
             .await
@@ -989,6 +986,10 @@ mod tests {
     fn resolve_credential_is_none_when_unset_or_blank() {
         // Key absent → None.
         assert_eq!(resolve_datadog_credential_with("missing", |_| None), None);
+        assert_eq!(
+            resolve_datadog_credential_with("x", |_| Some("key\n".into())).as_deref(),
+            Some("key")
+        );
         // Blank value is treated as unset (never POST with an empty key).
         assert_eq!(
             resolve_datadog_credential_with("x", |_| Some(String::new())),

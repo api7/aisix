@@ -163,4 +163,39 @@ describe("a deleted or disabled exporter's pipeline is stopped (#954)", () => {
     },
     60_000,
   );
+
+  test(
+    "a reconfigured exporter still delivers what was queued under its old configuration",
+    async (ctx) => {
+      if (!etcdReachable || !app) {
+        ctx.skip();
+        return;
+      }
+      let out = true;
+      let acceptedFrom = Infinity;
+      const recv = await startMockOtlp({ failWhile: () => out });
+      const moved = await startMockOtlp();
+      receivers.push(recv, moved);
+      const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+      const exporter = { name: "reap-moved", enabled: true, kind: "otlp_http" };
+      const row = await seed.createObservabilityExporter({ ...exporter, endpoint: recv.url });
+      await waitConfigPropagation(async () => {
+        await chat(app!, "queued");
+        return recv.posts > 0;
+      });
+      await seed.update("observability_exporters", row.id, { ...exporter, endpoint: moved.url });
+      await waitConfigPropagation(async () => {
+        await chat(app!, "after the change");
+        return moved.posts > 0;
+      });
+      // Out for longer than the few seconds a process exit allows a drain.
+      await new Promise((r) => setTimeout(r, 6_000));
+      acceptedFrom = recv.posts;
+      out = false;
+      await expect
+        .poll(() => recv.spans.filter((s) => s.postIndex >= acceptedFrom).length, { timeout: 30_000 })
+        .toBeGreaterThan(0);
+    },
+    60_000,
+  );
 });

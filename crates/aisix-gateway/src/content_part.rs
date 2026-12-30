@@ -14,6 +14,8 @@
 
 use serde_json::Value;
 
+use crate::chat::TextJoin;
+
 /// One content part, as far as a translation needs to know.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ContentPart<'a> {
@@ -254,9 +256,50 @@ pub fn mime_type_from_path(url: &str) -> Option<&'static str> {
     })
 }
 
+/// The `format` of a chat `input_audio` part for audio of this media type:
+/// `wav` or `mp3`, the two the API defines.
+/// <https://platform.openai.com/docs/api-reference/chat/create>
+pub fn input_audio_format(mime_type: &str) -> Option<&'static str> {
+    let essence = mime_type.split(';').next().unwrap_or_default().trim();
+    match essence.to_ascii_lowercase().as_str() {
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        _ => None,
+    }
+}
+
+/// A name for a file of this media type that came with none, whose extension
+/// tells the upstream how to read it; `None` for a type outside
+/// [`mime_type_from_path`]'s.
+pub fn file_name_for(mime_type: &str) -> Option<String> {
+    let essence = mime_type.split(';').next().unwrap_or_default().trim();
+    let ext = match essence.to_ascii_lowercase().as_str() {
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/html" => "html",
+        "text/markdown" => "md",
+        "audio/aac" => "aac",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/m4a" => "m4a",
+        "video/mp4" => "mp4",
+        "video/mov" | "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/mpeg" => "mpeg",
+        "video/avi" => "avi",
+        "video/wmv" => "wmv",
+        "video/x-flv" => "flv",
+        "video/3gpp" => "3gp",
+        _ => return None,
+    };
+    Some(format!("document.{ext}"))
+}
+
 /// A user turn's parts in the caller's order, for a bridge whose wire has
 /// one text item per run of text: adjacent text parts join into one item,
-/// so a text-only message keeps the single text item it has always had.
+/// a line apart ([`TextJoin::Lines`]), so a text-only message keeps the
+/// single text item it has always had.
 /// `media` builds the item for one media part (it gets the part's index)
 /// or returns the reason the upstream cannot take it; `family` names the
 /// models in the error for an unsupported part type. A turn with nothing
@@ -292,7 +335,7 @@ pub fn translate_user_parts_with<T>(
     for (part_index, block) in blocks.iter().enumerate() {
         let invalid = |reason: &str| part_error(message_index, part_index, reason);
         match parse_part(block).map_err(|r| invalid(&r))? {
-            ContentPart::Text(t) => run.push_str(t),
+            ContentPart::Text(t) => TextJoin::Lines.push(&mut run, t),
             ContentPart::Media(m) => {
                 if !run.is_empty() {
                     out.push(text(std::mem::take(&mut run)));

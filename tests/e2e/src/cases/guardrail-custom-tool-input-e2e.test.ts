@@ -37,6 +37,8 @@ class ResponsesUpstream {
   static async start(): Promise<ResponsesUpstream> {
     let self: ResponsesUpstream | undefined;
     const server = createServer((req, res) => void self!.handle(req, res));
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     self = new ResponsesUpstream(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return self;

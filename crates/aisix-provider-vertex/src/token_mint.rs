@@ -22,29 +22,22 @@
 //!   `gcloud iam service-accounts keys create`.
 
 use aisix_gateway::bridge::TokenIssuer;
+use aisix_gateway::token_cache::{TokenCache, MINT_TIMEOUT};
 use aisix_gateway::{credential_fingerprint, BridgeError};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default scope for Vertex AI access — same as gcloud + the official
 /// python-aiplatform SDK default. Narrower scopes (e.g.
 /// `aiplatform.googleapis.com/cloud-platform`) work too but `cloud-
 /// platform` is the SA-key default GCP recommends.
-const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+pub(crate) const VERTEX_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
 /// JWT validity window per Google's docs: 1 hour. The returned token
 /// has its OWN TTL (also typically 1h); cache uses that, not this.
 const JWT_EXPIRY_SECS: u64 = 3600;
-
-/// Refresh cached tokens at least this many seconds before their
-/// reported expiry. Prevents a request from picking up a token that
-/// expires while the request is mid-flight.
-const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 
 /// Standard GCP service-account JSON key shape — minimum fields
 /// needed for minting. Field names match the on-disk JSON
@@ -128,15 +121,9 @@ struct JwtClaims<'a> {
 /// Token-endpoint response shape per OAuth2 spec. `token_type` field
 /// is always `"Bearer"` for SA flows; discarded here.
 #[derive(Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    expires_in: u64,
-}
-
-#[derive(Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at: Instant,
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    pub(crate) expires_in: u64,
 }
 
 /// In-process token cache + minter. One instance per VertexBridge.
@@ -145,9 +132,16 @@ struct CachedToken {
 /// rotated SA key mints fresh. Keying by `client_email` alone would
 /// pin the pre-rotation token for its full TTL — rotation issues a new
 /// `private_key` under the same email.
+#[derive(Clone)]
 pub(crate) struct TokenMinter {
-    client: Client,
-    cache: Arc<RwLock<HashMap<String, CachedToken>>>,
+    pub(crate) client: Client,
+    /// Never proxied: the metadata server is link-local, so an egress
+    /// proxy can never serve it.
+    pub(crate) direct_client: Client,
+    /// Reads the gateway's environment for `auth_type: default_chain`;
+    /// replaced in tests so they need not mutate the process environment.
+    pub(crate) env: crate::adc::EnvReader,
+    pub(crate) cache: TokenCache,
     /// Test-only override for the SA-supplied `token_uri`. In
     /// production we POST directly to the SA's own `token_uri`
     /// (typically `https://oauth2.googleapis.com/token`). Tests
@@ -161,7 +155,17 @@ impl TokenMinter {
     pub fn new(client: Client) -> Self {
         Self {
             client,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            direct_client: aisix_gateway::client_builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| {
+                    Client::builder()
+                        .no_proxy()
+                        .build()
+                        .expect("a client with default settings builds")
+                }),
+            env: crate::adc::process_env(),
+            cache: TokenCache::default(),
             #[cfg(test)]
             token_endpoint_override: None,
         }
@@ -180,30 +184,17 @@ impl TokenMinter {
     /// when one exists and is unexpired; otherwise mints a fresh one
     /// and caches it.
     pub async fn get_token(&self, sa: &ServiceAccountKey) -> Result<String, BridgeError> {
-        let key = sa.cache_key();
-        // Read-lock for the common path.
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.get(&key) {
-                if cached.expires_at > Instant::now() {
-                    return Ok(cached.access_token.clone());
-                }
-            }
-        }
-        // Cache miss or expired — mint fresh under write-lock.
-        let (access_token, expires_in_secs) = self.mint(sa).await?;
-        let cached = CachedToken {
-            access_token: access_token.clone(),
-            expires_at: Instant::now()
-                + Duration::from_secs(expires_in_secs).saturating_sub(TOKEN_REFRESH_SAFETY_MARGIN),
-        };
-        self.cache.write().await.insert(key, cached);
-        Ok(access_token)
+        self.cache
+            .get(sa.cache_key(), MINT_TIMEOUT, || {
+                let (minter, sa) = (self.clone(), sa.clone());
+                async move { minter.mint(&sa).await }
+            })
+            .await
     }
 
     /// Mint a fresh token by signing the JWT and POSTing to the
     /// token endpoint. Returns `(access_token, expires_in_seconds)`.
-    async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
+    pub(crate) async fn mint(&self, sa: &ServiceAccountKey) -> Result<(String, u64), BridgeError> {
         const ISSUER: TokenIssuer = TokenIssuer::Vertex;
         const PHASE: &str = ISSUER.mint_phase();
         sa.validate()?;
@@ -224,7 +215,7 @@ impl TokenMinter {
         };
         let header = Header::new(Algorithm::RS256);
         let key = EncodingKey::from_rsa_pem(sa.private_key.as_bytes()).map_err(|e| {
-            BridgeError::Config(format!(
+            BridgeError::InvalidUpstreamCredentials(format!(
                 "vertex service_account_json.private_key invalid PEM: {e}"
             ))
         })?;
@@ -232,16 +223,14 @@ impl TokenMinter {
             .map_err(|e| BridgeError::Config(format!("vertex JWT sign failed: {e}")))?;
 
         let endpoint = self.resolve_token_endpoint(sa);
-        let resp = self
-            .client
-            .post(&endpoint)
-            .form(&[
+        let resp = BridgeError::send_token_exchange(
+            PHASE,
+            self.client.post(&endpoint).form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", &jwt),
-            ])
-            .send()
-            .await
-            .map_err(|e| BridgeError::token_exchange_transport(PHASE, &e))?;
+            ]),
+        )
+        .await?;
 
         if !resp.status().is_success() {
             return Err(BridgeError::token_exchange_rejected(ISSUER, resp).await);
@@ -263,6 +252,7 @@ impl TokenMinter {
 mod tests {
     use super::*;
     use jsonwebtoken::{decode, DecodingKey, Validation};
+    use std::sync::Arc;
     use wiremock::matchers::{body_string_contains, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
@@ -547,17 +537,11 @@ mod tests {
         (out, logged)
     }
 
-    /// A loopback address nothing listens on, so a connect is refused at once.
-    fn refused_url(path: &str) -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}{path}", listener.local_addr().unwrap())
-    }
-
     /// Usage events and logs retain the cause from the failed mint.
     #[tokio::test]
     async fn a_failed_mint_logs_its_cause_and_keeps_the_error_text() {
         let (private_pem, _) = test_key_pair();
-        let endpoint = refused_url("/token");
+        let endpoint = "http://127.0.0.1:1/token".to_string();
         let minter = TokenMinter::new(Client::new()).with_token_endpoint_override(endpoint.clone());
         let sa = sample_sa(&private_pem, &endpoint);
         let (result, logged) = capture_logs(minter.get_token(&sa)).await;

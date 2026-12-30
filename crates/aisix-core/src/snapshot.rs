@@ -20,8 +20,9 @@ mod reclaim;
 use crate::resource::{Resource, ResourceEntry};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, Weak};
 
 /// Retired configuration snapshots still held by an in-flight reader and
 /// so not yet freed.
@@ -39,15 +40,54 @@ pub fn pending_reclaim() -> usize {
 /// coincide with the value a cache is holding.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// The ids of every row carrying one name. A set rather than a list for the
+/// kinds whose rows all share a name (`budgets`), where adding a row must
+/// not cost the number of rows already there.
+#[derive(Debug, Clone)]
+enum NameOwners {
+    One(Arc<str>),
+    Many(Arc<HashSet<Arc<str>>>),
+}
+
+impl NameOwners {
+    fn add(&mut self, id: Arc<str>) {
+        match self {
+            Self::One(only) if *only == id => {}
+            Self::One(only) => *self = Self::Many(Arc::new(HashSet::from([only.clone(), id]))),
+            Self::Many(ids) => {
+                Arc::make_mut(ids).insert(id);
+            }
+        }
+    }
+
+    /// Returns whether no owner is left.
+    fn remove(&mut self, id: &str) -> bool {
+        match self {
+            Self::One(only) => only.as_ref() == id,
+            Self::Many(ids) => {
+                Arc::make_mut(ids).remove(id);
+                ids.is_empty()
+            }
+        }
+    }
+}
+
 /// Per-kind table with primary id-index and secondary name-index.
 ///
 /// Both indices point at the same `Arc<ResourceEntry<T>>` so there is no
 /// duplicate storage — the name map just holds ids.
+///
+/// Nothing makes a name unique in etcd: replacing a resource by writing the
+/// new one before deleting the old puts two rows under one name. The name
+/// map keeps the id of every row carrying a name, and
+/// [`ResourceTable::get_by_name`] picks the latest write among them, so
+/// removing or renaming one row leaves the name with the others, and the
+/// answer does not depend on the order the rows were inserted in.
 #[derive(Debug)]
 pub struct ResourceTable<T: Resource> {
     // Index strings are immutable and shared across copy-on-write snapshots.
     by_id: DashMap<Arc<str>, Arc<ResourceEntry<T>>>,
-    by_name: DashMap<Arc<str>, Arc<str>>,
+    by_name: DashMap<Arc<str>, NameOwners>,
     /// Cached entry count, maintained by [`ResourceTable::insert`] /
     /// [`ResourceTable::remove`]. DashMap's own `len()` / `is_empty()`
     /// visit every shard (a CAS pair per shard), so per-request
@@ -115,9 +155,9 @@ impl<T: Resource> ResourceTable<T> {
     /// **Key derived caches on this, never on
     /// [`SnapshotHandle::version`].** The snapshot version moves on every
     /// published write of any kind, so keying on it makes an API-key edit
-    /// invalidate (say) the guardrail index, which is rebuilt
-    /// synchronously on the next request that resolves one. That is the
-    /// shape of AISIX-Cloud#1542. The snapshot version remains the right
+    /// invalidate (say) the budget index, which is rebuilt synchronously on
+    /// the next request that reads it. That is the shape of
+    /// AISIX-Cloud#1542. The snapshot version remains the right
     /// tool for "has ANY configuration changed", such as an install guard
     /// that must not publish an older build over a newer one.
     pub fn generation(&self) -> u64 {
@@ -148,15 +188,17 @@ impl<T: Resource> ResourceTable<T> {
         let id: Arc<str> = Arc::from(entry.id.as_str());
         let name: Arc<str> = Arc::from(entry.value.name());
 
-        if let Some(old) = self.by_id.get(id.as_ref()) {
+        if let Some(old) = self.get_by_id(&id) {
             let old_name = old.value.name();
             if old_name != name.as_ref() {
-                // Only clear the old mapping if it still points at us.
-                self.by_name.remove_if(old_name, |_, v| v == &id);
+                self.unindex_name(old_name, &id);
             }
         }
 
-        self.by_name.insert(name, id.clone());
+        self.by_name
+            .entry(name)
+            .and_modify(|owners| owners.add(id.clone()))
+            .or_insert_with(|| NameOwners::One(id.clone()));
         // Provisional increment BEFORE the map insert, corrected after a
         // replace. Orders the count so it can only ever read high during
         // a mutation window, never low: the empty fast paths may take
@@ -169,12 +211,17 @@ impl<T: Resource> ResourceTable<T> {
         self.bump_generation();
     }
 
+    /// Take `id` off `name`, dropping the name once no row carries it.
+    fn unindex_name(&self, name: &str, id: &str) {
+        self.by_name
+            .remove_if_mut(name, |_, owners| owners.remove(id));
+    }
+
     /// Remove by id; also removes the matching name index entry.
     pub fn remove(&self, id: &str) -> Option<Arc<ResourceEntry<T>>> {
         let (_, entry) = self.by_id.remove(id)?;
         self.count.fetch_sub(1, Ordering::Relaxed);
-        let name = entry.value.name();
-        self.by_name.remove_if(name, |_, v| v.as_ref() == id);
+        self.unindex_name(entry.value.name(), id);
         self.bump_generation();
         Some(entry)
     }
@@ -183,24 +230,31 @@ impl<T: Resource> ResourceTable<T> {
         self.by_id.get(id).map(|r| r.clone())
     }
 
+    /// The row carrying `name`; among several, the one with the highest
+    /// revision, then the highest id (rows written by one etcd transaction
+    /// share a revision).
     pub fn get_by_name(&self, name: &str) -> Option<Arc<ResourceEntry<T>>> {
-        // Release the name shard before taking the id shard, since updates
-        // acquire them in the opposite order.
-        let id = self.by_name.get(name)?.clone();
-        self.get_by_id(&id)
+        // The id shard is taken under the name shard here, so no update may
+        // take them in the opposite order.
+        match self.by_name.get(name)?.value() {
+            NameOwners::One(id) => self.get_by_id(id),
+            NameOwners::Many(ids) => ids
+                .iter()
+                .filter_map(|id| self.get_by_id(id))
+                .max_by(|a, b| (a.revision, &a.id).cmp(&(b.revision, &b.id))),
+        }
     }
 
     /// True if a different id already owns `name`. Used for duplicate-name
     /// detection on admin create/update (`self_id` = the id being updated,
     /// None for create).
     pub fn name_conflicts(&self, name: &str, self_id: Option<&str>) -> bool {
-        match self.by_name.get(name) {
-            Some(existing_id) => match self_id {
-                Some(me) => existing_id.as_ref() != me,
-                None => true,
-            },
-            None => false,
-        }
+        self.by_name
+            .get(name)
+            .is_some_and(|owners| match owners.value() {
+                NameOwners::One(id) => Some(id.as_ref()) != self_id,
+                NameOwners::Many(ids) => ids.iter().any(|id| Some(id.as_ref()) != self_id),
+            })
     }
 
     /// Snapshot of all entries. Callers get owned `Arc` clones, so iteration
@@ -277,7 +331,6 @@ impl<T: Resource> ResourceTable<T> {
 ///
 /// The manual `Clone` impl deliberately does *not* require `S: Clone` — the
 /// handle only clones its inner `Arc`, the `S` is never duplicated.
-#[derive(Debug)]
 pub struct SnapshotHandle<S> {
     inner: Arc<ArcSwap<S>>,
     version: Arc<AtomicU64>,
@@ -285,6 +338,28 @@ pub struct SnapshotHandle<S> {
     /// must act when configuration changes rather than when a request
     /// happens to arrive. See [`Self::subscribe`].
     published: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Held for reading across "prepare, then swap" and for writing across a
+    /// registration, which therefore never overlaps a publish.
+    /// See [`Self::prepare_with`].
+    preparers: Arc<RwLock<Vec<Weak<dyn PrepareSnapshot<S>>>>>,
+}
+
+/// Work done on the publishing thread for a snapshot about to be published,
+/// before any reader can load it. Register with [`SnapshotHandle::prepare_with`].
+pub trait PrepareSnapshot<S>: Send + Sync {
+    /// Must not publish through, or register on, the same handle. A
+    /// contended [`SnapshotHandle::rcu`] also calls this for attempts that
+    /// are then discarded.
+    fn prepare(&self, next: &S);
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for SnapshotHandle<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotHandle")
+            .field("inner", &self.inner)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S> Clone for SnapshotHandle<S> {
@@ -293,6 +368,7 @@ impl<S> Clone for SnapshotHandle<S> {
             inner: Arc::clone(&self.inner),
             version: Arc::clone(&self.version),
             published: Arc::clone(&self.published),
+            preparers: Arc::clone(&self.preparers),
         }
     }
 }
@@ -303,6 +379,28 @@ impl<S: Send + Sync + 'static> SnapshotHandle<S> {
             inner: Arc::new(ArcSwap::from_pointee(initial)),
             version: Arc::new(AtomicU64::new(0)),
             published: Arc::new(tokio::sync::watch::channel(0).0),
+            preparers: Arc::default(),
+        }
+    }
+
+    /// Call `preparer` with the current snapshot, and from then on with
+    /// every other one before it is published. For something derived from
+    /// the configuration that has to be ready — or whose failure has to be
+    /// reported — by the time the configuration serves, rather than when the
+    /// first request needs it.
+    ///
+    /// No publish happens meanwhile, so none is missed or seen out of order.
+    /// Only a weak reference is kept: a dropped preparer is unregistered.
+    pub fn prepare_with(&self, preparer: &Arc<dyn PrepareSnapshot<S>>) {
+        let mut preparers = self.preparers.write().expect("snapshot preparers");
+        preparer.prepare(&self.load());
+        preparers.retain(|p| p.strong_count() > 0);
+        preparers.push(Arc::downgrade(preparer));
+    }
+
+    fn prepare(preparers: &[Weak<dyn PrepareSnapshot<S>>], next: &S) {
+        for preparer in preparers.iter().filter_map(Weak::upgrade) {
+            preparer.prepare(next);
         }
     }
 
@@ -344,7 +442,10 @@ impl<S: Send + Sync + 'static> SnapshotHandle<S> {
     /// Atomic store. Called by the etcd watch supervisor after building a
     /// fresh snapshot.
     pub fn store(&self, new: S) {
+        let preparers = self.preparers.read().expect("snapshot preparers");
+        Self::prepare(&preparers, &new);
         let previous = self.inner.swap(Arc::new(new));
+        drop(preparers);
         self.publish();
         reclaim::retire(previous);
     }
@@ -365,7 +466,13 @@ impl<S: Send + Sync + 'static> SnapshotHandle<S> {
     where
         F: FnMut(&S) -> S,
     {
-        let previous = self.inner.rcu(|current| f(current.as_ref()));
+        let preparers = self.preparers.read().expect("snapshot preparers");
+        let previous = self.inner.rcu(|current| {
+            let next = f(current.as_ref());
+            Self::prepare(&preparers, &next);
+            next
+        });
+        drop(preparers);
         self.publish();
         reclaim::retire(previous);
     }
@@ -391,6 +498,48 @@ mod tests {
         fn kind() -> &'static str {
             "items"
         }
+    }
+
+    /// What the snapshot being prepared held, and what readers could still
+    /// load at that moment.
+    struct Watching {
+        handle: SnapshotHandle<u32>,
+        seen: std::sync::Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl PrepareSnapshot<u32> for Watching {
+        fn prepare(&self, next: &u32) {
+            self.seen.lock().unwrap().push((*next, *self.handle.load()));
+        }
+    }
+
+    #[test]
+    fn a_preparer_sees_every_snapshot_before_readers_do() {
+        let handle = SnapshotHandle::new(0_u32);
+        let watching = Arc::new(Watching {
+            handle: handle.clone(),
+            seen: Default::default(),
+        });
+        let preparer: Arc<dyn PrepareSnapshot<u32>> = watching.clone();
+        // Registered through one clone, notified by a publish on another.
+        handle.prepare_with(&preparer);
+        drop(preparer);
+
+        let publisher = handle.clone();
+        publisher.store(1);
+        publisher.rcu(|current| current + 1);
+        assert_eq!(*watching.seen.lock().unwrap(), [(0, 0), (1, 0), (2, 1)]);
+
+        // Dropped, it neither blocks a publish nor stays registered.
+        drop(watching);
+        publisher.store(3);
+        assert_eq!(*handle.load(), 3);
+        let other: Arc<dyn PrepareSnapshot<u32>> = Arc::new(Watching {
+            handle: handle.clone(),
+            seen: Default::default(),
+        });
+        handle.prepare_with(&other);
+        assert_eq!(handle.preparers.read().unwrap().len(), 1);
     }
 
     fn entry(id: &str, name: &str) -> ResourceEntry<Item> {
@@ -436,6 +585,40 @@ mod tests {
         assert!(t.name_conflicts("alpha", None));
         assert!(!t.name_conflicts("alpha", Some("a-1"))); // updating self is fine
         assert!(t.name_conflicts("alpha", Some("other")));
+    }
+
+    /// Every order of arrival ends on the same row, and the name follows
+    /// the rows that still carry it.
+    #[test]
+    fn a_shared_name_resolves_to_the_latest_write() {
+        let row = |id: &str, name: &str, revision| {
+            let mut e = entry(id, name);
+            e.revision = revision;
+            e
+        };
+        let owner = |t: &ResourceTable<Item>| t.get_by_name("n").map(|e| e.id.clone());
+        let rows = [("a", 7), ("c", 5), ("b", 7)];
+        for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+            let t = ResourceTable::<Item>::new();
+            for i in order {
+                t.insert(row(rows[i].0, "n", rows[i].1));
+            }
+            // Revision first, id on a tie.
+            assert_eq!(owner(&t).as_deref(), Some("b"), "{order:?}");
+            t.remove("b");
+            assert_eq!(owner(&t).as_deref(), Some("a"));
+            // A rename away, on a copy: the original keeps its answer.
+            let copy = t.clone();
+            copy.insert(row("a", "m", 8));
+            assert_eq!(owner(&copy).as_deref(), Some("c"));
+            assert_eq!(owner(&t).as_deref(), Some("a"));
+            // A rewrite in place counts as the latest write.
+            t.insert(row("c", "n", 9));
+            assert_eq!(owner(&t).as_deref(), Some("c"));
+            t.remove("c");
+            t.remove("a");
+            assert_eq!(owner(&t), None);
+        }
     }
 
     #[test]

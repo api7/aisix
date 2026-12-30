@@ -74,6 +74,8 @@ const CHAT_COMPLETION = {
 
 /** The application inference profile this account may resolve, and the model it routes to. */
 const CLAUDE_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claudeprofile1";
+/** The same for a Cohere Rerank model. */
+const RERANK_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/rerankprofile1";
 
 /** The default answer for each Bedrock operation the gateway calls. */
 const defaultReply: Responder = (r): Reply => {
@@ -90,6 +92,15 @@ const defaultReply: Responder = (r): Reply => {
         ],
       },
     };
+  }
+  if (r.path === "/inference-profiles/rerankprofile1") {
+    return { body: {
+      inferenceProfileArn: RERANK_PROFILE_ARN,
+      models: [{ modelArn: "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0" }],
+    } };
+  }
+  if (r.path === `/model/${RERANK_PROFILE_ARN}/invoke`) {
+    return { body: { results: [{ index: 1, relevance_score: 0.9 }] } };
   }
   if (r.path.startsWith("/inference-profiles/")) {
     return {
@@ -196,6 +207,8 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
         );
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const addr = upstream.address();
     if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -226,6 +239,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
       ["cc-claude", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"],
       ["cc-arn-app", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123xyz"],
       ["cc-arn-app-claude", CLAUDE_PROFILE_ARN],
+      ["cc-arn-app-rerank", RERANK_PROFILE_ARN],
       [
         "cc-arn-claude",
         "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -239,6 +253,29 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
         model_name: name,
         provider_key_id: pk.id,
       });
+    }
+    for (const [alias, mode] of [
+      ["cc-llama-window", {}],
+      ["cc-llama-buffered", { stream_processing_mode: "buffer_full" }],
+    ] as const) {
+      const model = await seed.createModel({
+        display_name: alias,
+        provider: "bedrock",
+        model_name: "meta.llama3-3-70b-instruct-v1:0",
+        provider_key_id: pk.id,
+      });
+      const mask = await seed.createGuardrail(
+        {
+          name: `${alias}-pii`,
+          enabled: true,
+          kind: "pii",
+          hook_point: "output",
+          detectors: [{ type: "email", action: "mask" }],
+          ...mode,
+        },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(mask.id, model.id);
     }
     const azure = await seed.createProviderKey({
       display_name: "bedrock-cc-e2e-azure",
@@ -432,6 +469,130 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     // With a guardrail, the newest user text is what it evaluates.
     expect(sent[0].body.messages.at(-1).content).toEqual([{ guardContent: { text: { text: "hi" } } }]);
     expect(sent[0].body.additionalModelRequestFields).toBeUndefined();
+  });
+
+  test("a requested guardrail trace and response fields come back at the top level, streamed or not", async (ctx) => {
+    if (skip(ctx)) return;
+    const trace = {
+      guardrail: {
+        modelOutput: ["mail a@x.com"],
+        inputAssessment: { "gr-1": { topicPolicy: { topics: [{ name: "t", type: "DENY", action: "BLOCKED" }] } } },
+        // A member no SDK type knows is still the caller's to read.
+        addedLater: { level: 2 },
+      },
+    };
+    const extra = { stop_sequence: "END" };
+    respond = (r) => {
+      if (r.path.endsWith("/converse-stream")) {
+        return {
+          headers: { "content-type": "application/vnd.amazon.eventstream" },
+          body: eventStream([
+            ["messageStart", { role: "assistant" }],
+            ["contentBlockDelta", { contentBlockIndex: 0, delta: { text: "streamed" } }],
+            ["contentBlockStop", { contentBlockIndex: 0 }],
+            ["messageStop", { stopReason: "end_turn", additionalModelResponseFields: extra }],
+            ["metadata", { usage: { inputTokens: 10, outputTokens: 3, totalTokens: 13 }, metrics: { latencyMs: 5 }, trace }],
+          ]),
+        };
+      }
+      if (r.path.endsWith("/converse")) {
+        return { body: { ...CONVERSE_TEXT("answer"), additionalModelResponseFields: extra, trace } };
+      }
+      const reply = defaultReply(r);
+      return {
+        ...reply,
+        body: { ...(reply.body as object), "amazon-bedrock-guardrailAction": "NONE", "amazon-bedrock-trace": trace },
+      };
+    };
+    const guardrailConfig = { guardrailIdentifier: "gr-1", guardrailVersion: "2", trace: "enabled" };
+    const asked = {
+      model: "cc-llama",
+      guardrailConfig,
+      additionalModelResponseFieldPaths: ["/stop_sequence"],
+    };
+    const ask = { messages: [{ role: "user", content: "hi" }] };
+    const frames = (text: string) =>
+      text
+        .split("\n")
+        .filter((l) => l.startsWith("data: {"))
+        .map((l) => JSON.parse(l.slice(6)));
+
+    const whole = JSON.parse((await chat({ ...asked, ...ask })).text);
+    expect(whole.trace).toEqual(trace);
+    expect(whole.additionalModelResponseFields).toEqual(extra);
+    expect(whole.choices[0].message.content).toBe("answer");
+
+    const streamed = frames((await chat({ ...asked, ...ask, stream: true })).text);
+    const carrying = streamed.filter((f) => "trace" in f || "additionalModelResponseFields" in f);
+    expect(carrying).toHaveLength(1);
+    expect(carrying[0]).toEqual(streamed.at(-1));
+    expect(carrying[0].choices[0].finish_reason).toBe("stop");
+    expect(carrying[0].trace).toEqual(trace);
+    expect(carrying[0].additionalModelResponseFields).toEqual(extra);
+
+    // Claude, not streamed, is answered by InvokeModel, whose body names the
+    // trace differently.
+    const claude = JSON.parse((await chat({ model: "cc-claude", guardrailConfig, ...ask })).text);
+    expect(claude["amazon-bedrock-trace"]).toEqual(trace);
+    expect(claude).not.toHaveProperty("amazon-bedrock-guardrailAction");
+
+    const responses = async (stream: boolean) => {
+      const res = await fetch(`${app!.proxyUrl}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ ...asked, input: "hi", stream }),
+      });
+      return res.text();
+    };
+    expect(JSON.parse(await responses(false)).trace).toEqual(trace);
+    const completed = frames(await responses(true)).at(-1);
+    expect(completed.type).toBe("response.completed");
+    expect(completed.response.trace).toEqual(trace);
+    expect(completed.response.additionalModelResponseFields).toEqual(extra);
+
+    // The trace quotes the model's text, so an output mask covers it too.
+    for (const model of ["cc-llama-window", "cc-llama-buffered"]) {
+      for (const stream of [false, true]) {
+        const { text } = await chat({ ...asked, model, ...ask, stream });
+        expect(text, `${model} stream=${stream}`).toContain('"modelOutput":["mail [EMAIL_REDACTED]"]');
+        expect(text).not.toContain("a@x.com");
+      }
+    }
+
+    // Not asked for: nothing of it is added, whatever the upstream sent.
+    for (const body of [
+      { model: "cc-llama" },
+      { model: "cc-llama", stream: true },
+      { model: "cc-claude" },
+      { model: "cc-llama", guardrailConfig: { ...guardrailConfig, trace: "disabled" } },
+    ]) {
+      const { status, text } = await chat({ ...body, ...ask });
+      expect(status, text).toBe(200);
+      expect(text).not.toMatch(/trace|additionalModelResponseFields/);
+    }
+  });
+
+  test("a guardrail evaluates the user's text, not a tool output beside it that answers no call", async (ctx) => {
+    if (skip(ctx)) return;
+    const { result, sent } = await capture(async () => {
+      const res = await fetch(`${app!.proxyUrl}/v1/responses`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "cc-nova2",
+          input: [
+            { type: "function_call_output", name: "ide_context", namespace: "agent", output: "open tabs" },
+            { role: "user", content: "hi" },
+          ],
+          guardrailConfig: { guardrailIdentifier: "gr-1", guardrailVersion: "2" },
+        }),
+      });
+      return { status: res.status, text: await res.text() };
+    });
+    expect(result.status, result.text).toBe(200);
+    expect(sent[0].body.messages).toEqual([
+      { role: "user", content: [{ text: "open tabs" }, { guardContent: { text: { text: "hi" } } }] },
+    ]);
   });
 
   test("Grok keeps tools on Chat Completions and gets its penalties, stop, n and effort as sent", async (ctx) => {
@@ -729,7 +890,11 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(body.toolConfig).toBeUndefined();
     const definition = body.outputConfig.textFormat.structure.jsonSchema;
     expect(definition.name).toBe("place");
-    expect(JSON.parse(definition.schema)).toEqual({ type: "object", properties: { city: { type: "string" } } });
+    expect(JSON.parse(definition.schema)).toEqual({
+      type: "object",
+      properties: { city: { type: "string" } },
+      additionalProperties: false,
+    });
     const reply = JSON.parse(result.text);
     expect(JSON.parse(reply.choices[0].message.content)).toEqual({ city: "Paris" });
     expect(reply.choices[0].finish_reason).toBe("stop");
@@ -793,6 +958,53 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     }
   });
 
+  test("Nova gets a cache point only after text and plain-text or spreadsheet documents", async (ctx) => {
+    if (skip(ctx)) return;
+    const cache_control = { type: "ephemeral" };
+    const file = (mime: string, name: string) => ({
+      type: "file",
+      file: { filename: name, file_data: `data:${mime};base64,${Buffer.from("a,b").toString("base64")}` },
+      cache_control,
+    });
+    const image = { type: "image_url", image_url: { url: `data:image/png;base64,${PNG_1PX}` }, cache_control };
+    const messages = [
+      { role: "system", content: [{ type: "text", text: "rules", cache_control }] },
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "look", cache_control },
+          image,
+          file("application/pdf", "a.pdf"),
+          file("text/csv", "a.csv"),
+        ],
+      },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "tooluse_a", type: "function", function: { name: "get_weather", arguments: "{}" } }],
+        cache_control,
+      },
+      { role: "tool", tool_call_id: "tooluse_a", content: "sunny", cache_control },
+      { role: "user", content: [{ type: "text", text: "and" }, { ...image, cache_control: undefined }], cache_control },
+      { role: "assistant", content: "ok", cache_control },
+      { role: "user", content: "go on" },
+    ];
+    for (const stream of [false, true]) {
+      const { result, sent } = await capture(() => chat({ model: "cc-nova2", stream, tools: TOOLS, messages }));
+      expect(result.status, result.text).toBe(200);
+      const { system, messages: turns } = sent[0].body;
+      const kinds = (blocks: any[]) => blocks.map((b) => Object.keys(b)[0]);
+      expect(kinds(system)).toEqual(["text", "cachePoint"]);
+      expect(turns.map((t: any) => kinds(t.content))).toEqual([
+        ["text", "cachePoint", "image", "document", "document", "cachePoint"],
+        ["toolUse"],
+        ["toolResult", "text", "image"],
+        ["text", "cachePoint"],
+        ["text"],
+      ]);
+    }
+  });
+
   test("ARN model ids dispatch: an application inference profile it cannot resolve through Converse, a Claude profile through InvokeModel", async (ctx) => {
     if (skip(ctx)) return;
     const app1 = await capture(() => chat({ model: "cc-arn-app", messages: [{ role: "user", content: "hi" }] }));
@@ -804,6 +1016,18 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(claude.result.status, claude.result.text).toBe(200);
     expect(claude.sent[0].path).toMatch(/inference-profile\/us\.anthropic\.claude-sonnet-4-5-20250929-v1:0\/invoke$/);
     expect(claude.result.text).toContain("invoke answer");
+  });
+
+  test("an application inference profile resolved to Cohere Rerank reranks", async (ctx) => {
+    if (skip(ctx)) return;
+    const res = await fetch(`${app!.proxyUrl}/v1/rerank`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "cc-arn-app-rerank", query: "q", documents: ["a", "b"] }),
+    });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(JSON.parse(text).results).toMatchObject([{ index: 1, relevance_score: 0.9 }]);
   });
 
   test("an application inference profile resolved to Claude is served as Claude, looked up once", async (ctx) => {

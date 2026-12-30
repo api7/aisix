@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  openResponseId,
   SeedClient,
   spawnApp,
   startOpenAiUpstream,
@@ -71,7 +72,7 @@ describe("responses endpoint e2e: /v1/responses dispatch + provider mismatch", (
     await Promise.all(upstreams.map((u) => u.close()));
   });
 
-  test("OpenAI provider: caller receives upstream Responses body byte-for-byte", async (ctx) => {
+  test("OpenAI provider: caller receives the upstream's Responses body", async (ctx) => {
     if (!etcdReachable || !app || !seed) {
       ctx.skip();
       return;
@@ -175,10 +176,8 @@ describe("responses endpoint e2e: /v1/responses dispatch + provider mismatch", (
     // would return `object: "chat.completion"` here.
     expect(body.object).toBe("response");
     expect(body.status).toBe("completed");
-    // `id` round-trips byte-for-byte. A regression that re-issued
-    // ids during gateway-side normalization would silently break
-    // SDK paginators and webhook callbacks that key off response id.
-    expect(body.id).toBe("resp_e2e_01");
+    // The id is sealed for the caller around the upstream's own.
+    expect(openResponseId(body.id as string)?.id).toBe("resp_e2e_01");
     expect(body.output).toHaveLength(1);
     expect(body.output?.[0]?.type).toBe("message");
     expect(body.output?.[0]?.role).toBe("assistant");

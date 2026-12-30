@@ -16,6 +16,17 @@
 //! verdict is `{ action: "none" }` (or the synonym `{ action: "allow" }`),
 //! `{ action: "block", reason, reason_code }`, or `{ action: "mask",
 //! segments }` where `segments` is positionally aligned with `ctx.segments`.
+//!
+//! `ctx.segments` holds the texts a mask can rewrite first, then the ones
+//! it cannot: signed thinking text, and a tool call's name and its
+//! arguments' parameter names and numbers, each distinct one once. A script
+//! returns those as they came: a change to one is not applied, and the text
+//! goes out as it was, on the record. On a call site that offers one text,
+//! `ctx.text` is that text and the names and numbers are part of it.
+//! `ctx.messages` leaves the name, the parameter names and the numbers out
+//! and has the signed thinking text first, so its last entry is the latest
+//! message. When it would have no entry, it has `ctx.text` as the only one.
+//!
 //! A hook whose function the module does not export is an Allow, so one
 //! script may cover one direction.
 //!
@@ -40,10 +51,9 @@
 //! a stream a relay releases with write-back
 //! ([`Guardrail::moderate_output_window`]), which holds the window's
 //! trailing `window_overlap_size` chars until the next window has scanned
-//! them. On a call site that cannot substitute text back, a `mask`
-//! decision becomes a Block rather than an Allow — releasing the original
-//! would honor half the policy, which is the bug class #963 names. Same
-//! posture as kind=presidio.
+//! them. On a call site that cannot substitute text back, the text a `mask`
+//! decision changes is released as it was and reported
+//! ([`SegmentsOutcome::unplaced`]).
 //!
 //! Scripts also get the primitives the built-in kinds need in order to
 //! reach their own providers, so the kind can express what they express:
@@ -66,11 +76,9 @@
 //! source. `aisix validate` reports the row through
 //! `unbuildable_guardrail_rows` and exits non-zero. A serving gateway logs
 //! it and publishes a runtime rejection to `/status/config`, metrics, and
-//! managed-mode heartbeats. For an etcd node this may happen on the first
-//! request after the snapshot version moves because `LiveGuardrailIndex`
-//! rebuilds lazily; its constructor also builds once over the snapshot it
-//! already holds. cp-api's own esbuild pass catches the common case at save
-//! time.
+//! managed-mode heartbeats, as part of applying the configuration that
+//! carries the row. cp-api's own esbuild pass catches the common case at
+//! save time.
 //!
 //! Each invocation gets a brand-new runtime and context (~215µs), so no
 //! state survives between requests and the memory ceiling applies per call.
@@ -89,10 +97,13 @@
 //! | hook function not exported             | n/a         | Allow                              |
 //! | returns `{action:"block"}`             | n/a         | Block { reason }                   |
 //! | returns `{action:"mask"}`              | n/a         | Allow with rewritten segments      |
-//! | `mask` where write-back is impossible  | n/a         | Block (never a silent Allow)       |
+//! | `mask` that changes no segment         | n/a         | Allow                              |
+//! | `mask` where write-back is impossible  | n/a         | Allow, reported                    |
+//! | `mask` of a text that cannot change    | n/a         | Allow, with that text as it was    |
 //! | `mask` with a mismatched slot count    | true        | Bypass { "custom_bad_verdict" }    |
 //! | wall-clock budget elapsed              | true        | Bypass { "custom_timeout" }        |
 //! | script threw                           | true        | Bypass { "custom_script_error" }   |
+//! | `max_memory_bytes` was not enough      | true        | Bypass { "custom_out_of_memory" }  |
 //! | returned an action outside the vocabulary | true     | Bypass { "custom_unknown_action" } |
 //! | returned nothing / no `action` field   | true        | Bypass { "custom_no_verdict" }     |
 //! | returned a shape that is not a verdict | true        | Bypass { "custom_bad_verdict" }    |
@@ -108,7 +119,9 @@ use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
 use rquickjs::{CatchResultExt, Module};
 
-use crate::{EmbedError, Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
+use crate::{
+    EmbedError, Guardrail, GuardrailVerdict, SegmentMark, SegmentsOutcome, StreamOutputPolicy,
+};
 
 /// Module name the script is compiled under. Shows up in the JS stack trace
 /// a thrown error carries, so keep it recognisable to the operator.
@@ -242,16 +255,22 @@ impl CustomGuardrail {
         hook_point: GuardrailHookPoint,
         fail_open: bool,
         embedder: crate::GuardrailEmbedderSlot,
-    ) -> Result<Self, CompileError> {
-        validate(&cfg.script)?;
+    ) -> Result<Self, crate::build::BuildError> {
+        let row_name = row_name.into();
+        let hooked = validate(&cfg.script).map_err(crate::build::BuildError::ScriptCompile)?;
+        if !hooked {
+            tracing::warn!(
+                guardrail_name = %row_name,
+                "custom guardrail script exports neither checkInput nor checkOutput; it \
+                 checks nothing",
+            );
+        }
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the script's destination reaps them.
-        let http = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
+        let http = crate::http_client()?;
         Ok(Self {
-            row_name: row_name.into(),
+            row_name,
             script: Arc::new(cfg.script.clone()),
             secrets: Arc::new(cfg.secrets.clone()),
             hook_point,
@@ -283,53 +302,121 @@ impl CustomGuardrail {
         }
     }
 
-    /// Run a hook at a call site that CANNOT write rewritten text back.
-    ///
-    /// A `mask` decision becomes a Block here rather than an Allow: the
-    /// script asked for content to be rewritten and this site cannot do it,
-    /// so releasing the original would honor half the policy — the #963
-    /// class. Mirrors what kind=presidio does on the same path.
-    async fn run_blocking_hook(
+    /// Run a hook over `texts`, the segments of `ctx_json`, and read its
+    /// verdict.
+    async fn screen(
         &self,
         func: &str,
-        ctx_json: String,
+        ctx_json: serde_json::Result<String>,
+        texts: &[String],
         fail_open: bool,
-    ) -> GuardrailVerdict {
-        match self.run_hook(func, ctx_json).await {
-            Err(failure) => self.handle_failure(failure, fail_open),
-            Ok(ScriptOutcome::NotExported | ScriptOutcome::Allow) => GuardrailVerdict::Allow,
-            Ok(ScriptOutcome::Block(verdict)) => verdict,
-            Ok(ScriptOutcome::Mask { .. }) => GuardrailVerdict::block(format!(
-                "custom script asked to rewrite content on a call site that cannot \
-                 apply it (row: {})",
-                self.row_name
-            )),
+    ) -> SegmentsOutcome {
+        let ran = match ctx_json {
+            Ok(json) => {
+                let input_bytes = json.len();
+                let ran = self.run_hook(func, json).await;
+                if matches!(ran, Err(ScriptFailure::OutOfMemory)) {
+                    tracing::warn!(
+                        guardrail_name = %self.row_name,
+                        input_bytes,
+                        max_memory_bytes = self.max_memory_bytes,
+                        "custom guardrail ran out of memory; raise max_memory_bytes for \
+                         content of this size",
+                    );
+                }
+                ran
+            }
+            Err(_) => Err(ScriptFailure::Engine),
+        };
+        let segments = match ran {
+            Ok(ScriptOutcome::NotExported | ScriptOutcome::Allow) => {
+                return SegmentsOutcome::allow()
+            }
+            Ok(ScriptOutcome::Block(verdict)) => return SegmentsOutcome::from_verdict(verdict),
+            Ok(ScriptOutcome::Mask { segments }) => segments,
+            Err(failure) => {
+                return SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open))
+            }
+        };
+        // Positional substitution is the whole contract; a script
+        // that returns a different number of slots would silently
+        // shift content from one message onto another.
+        if segments.len() != texts.len() {
+            tracing::warn!(
+                guardrail_name = %self.row_name,
+                returned = segments.len(),
+                expected = texts.len(),
+                "custom guardrail returned a mismatched number of masked segments",
+            );
+            return SegmentsOutcome::from_verdict(
+                self.handle_failure(ScriptFailure::BadVerdict, fail_open),
+            );
         }
+        // Custom code must not choose persistent telemetry keys or values
+        // from `ctx.text`/`ctx.secrets`, so what a mask reports is the
+        // code-owned kind and the number of slots it changed.
+        let counts = vec![BTreeMap::from([("custom".to_owned(), 1)]); texts.len()];
+        SegmentsOutcome::masked(texts, segments, counts)
     }
 
     /// Run a hook at a call site that CAN write rewritten text back.
-    async fn run_segment_hook(
+    ///
+    /// `marks[i]` says what `texts[i]` is, where the caller knows. The last
+    /// entry of `ctx.messages` has to be the latest message, so a tool call's
+    /// names and numbers, no message of their own, are left out, and signed
+    /// reasoning, whose place in the conversation is not known here, leads.
+    /// Where nothing else is left, the joined text is the one
+    /// message, so a script may count on a last entry.
+    async fn moderate(
         &self,
-        func: &str,
         texts: &[String],
-        hook: &'static str,
+        marks: Option<&[SegmentMark]>,
+        input: bool,
         model: Option<&str>,
-        fail_open: bool,
     ) -> SegmentsOutcome {
+        use crate::SegmentRole::{ScanOnly, Unwritable};
         // The response side is the assistant's, as `check_output` says.
-        let role = if hook == "output" {
-            aisix_gateway::Role::Assistant
+        let (func, hook, want, role, fail_open) = if input {
+            (
+                "checkInput",
+                "input",
+                GuardrailHookPoint::Input,
+                aisix_gateway::Role::User,
+                self.fail_open,
+            )
         } else {
-            aisix_gateway::Role::User
+            (
+                "checkOutput",
+                "output",
+                GuardrailHookPoint::Output,
+                aisix_gateway::Role::Assistant,
+                self.output_fail_open,
+            )
         };
-        let messages: Vec<ScriptMessage> = texts
+        if !self.hook_enabled(want) {
+            return SegmentsOutcome::allow();
+        }
+        let mark = |i: usize| marks.and_then(|marks| marks.get(i));
+        let (signed, rest): (Vec<_>, Vec<_>) = texts
             .iter()
-            .map(|t| ScriptMessage {
+            .enumerate()
+            .filter(|(i, _)| mark(*i).is_none_or(|m| !matches!(m.role, Unwritable | ScanOnly)))
+            .partition(|(i, _)| mark(*i).is_some_and(|m| m.signed));
+        let mut messages: Vec<ScriptMessage> = signed
+            .into_iter()
+            .chain(rest)
+            .map(|(_, t)| ScriptMessage {
                 role,
                 text: t.clone(),
             })
             .collect();
         let joined = texts.join("\n");
+        if messages.is_empty() && !texts.is_empty() {
+            messages.push(ScriptMessage {
+                role,
+                text: joined.clone(),
+            });
+        }
         let ctx = ScriptContext {
             hook,
             text: &joined,
@@ -338,54 +425,10 @@ impl CustomGuardrail {
             model,
             secrets: &self.secrets,
         };
-        let Ok(json) = serde_json::to_string(&ctx) else {
-            return SegmentsOutcome::from_verdict(
-                self.handle_failure(ScriptFailure::Engine, fail_open),
-            );
-        };
-
-        match self.run_hook(func, json).await {
-            Err(failure) => SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open)),
-            Ok(ScriptOutcome::NotExported | ScriptOutcome::Allow) => SegmentsOutcome::allow(),
-            Ok(ScriptOutcome::Block(verdict)) => SegmentsOutcome::from_verdict(verdict),
-            Ok(ScriptOutcome::Mask { segments }) => {
-                // Positional substitution is the whole contract; a script
-                // that returns a different number of slots would silently
-                // shift content from one message onto another.
-                if segments.len() != texts.len() {
-                    tracing::warn!(
-                        guardrail_name = %self.row_name,
-                        returned = segments.len(),
-                        expected = texts.len(),
-                        "custom guardrail returned a mismatched number of masked segments",
-                    );
-                    return SegmentsOutcome::from_verdict(
-                        self.handle_failure(ScriptFailure::BadVerdict, fail_open),
-                    );
-                }
-                // Custom code must not choose persistent telemetry keys or
-                // values from `ctx.text`/`ctx.secrets`. Report only the
-                // code-owned kind and the number of slots actually changed.
-                let changed = segments
-                    .iter()
-                    .zip(texts)
-                    .filter(|(masked, original)| masked != original)
-                    .count();
-                let mut counts = BTreeMap::new();
-                if changed != 0 {
-                    counts.insert(
-                        "custom".to_owned(),
-                        u32::try_from(changed).unwrap_or(u32::MAX),
-                    );
-                }
-                SegmentsOutcome {
-                    verdict: GuardrailVerdict::Allow,
-                    masked: Some(segments),
-                    counts,
-                    monitor_hits: Vec::new(),
-                }
-            }
-        }
+        let json = serde_json::to_string(&ctx);
+        // The script gets the JSON alone, and may wait long on its service.
+        drop((messages, joined));
+        self.screen(func, json, texts, fail_open).await
     }
 
     /// One invocation in a brand-new sandbox. `Ok(None)` means the module
@@ -512,9 +555,9 @@ impl CustomGuardrail {
 
     /// Translate the script's return value into an outcome.
     fn parse_verdict(&self, json: &str) -> Result<ScriptOutcome, ScriptFailure> {
-        let parsed: ScriptVerdict = match serde_json::from_str(json) {
+        let parsed: ScriptVerdict<'_> = match serde_json::from_str(json) {
             Ok(parsed) => parsed,
-            Err(e) => return Err(self.malformed_verdict(json, &e)),
+            Err(_) => return Err(self.malformed_verdict(json)),
         };
         match parsed.action.as_str() {
             // `none` is the original spelling and `allow` the word most
@@ -528,10 +571,11 @@ impl CustomGuardrail {
                 // Both fields are operator-authored and land in ops logs
                 // only — `Block.reason` never reaches the wire envelope
                 // (#153), so neither can leak scanned content to a caller.
-                let detail = match (parsed.reason_code.as_deref(), parsed.reason.as_deref()) {
+                let text = |raw: Option<&_>| raw.map(reason_text);
+                let detail = match (text(parsed.reason_code), text(parsed.reason)) {
                     (Some(code), Some(reason)) => format!("{code}: {reason}"),
-                    (Some(code), None) => code.to_owned(),
-                    (None, Some(reason)) => reason.to_owned(),
+                    (Some(code), None) => code,
+                    (None, Some(reason)) => reason,
                     (None, None) => "no reason given".to_owned(),
                 };
                 Ok(ScriptOutcome::Block(GuardrailVerdict::block(format!(
@@ -548,12 +592,21 @@ impl CustomGuardrail {
                     );
                     return Err(ScriptFailure::BadVerdict);
                 };
+                let Ok(segments) = serde_json::from_str(segments.get()) else {
+                    tracing::warn!(
+                        guardrail_name = %self.row_name,
+                        "custom guardrail returned `segments` that is not an array of \
+                         strings; the request is NOT screened and will be refused unless \
+                         fail_open is set",
+                    );
+                    return Err(ScriptFailure::BadVerdict);
+                };
                 Ok(ScriptOutcome::Mask { segments })
             }
             other => {
                 tracing::warn!(
                     guardrail_name = %self.row_name,
-                    action = %other,
+                    action = %clip(other),
                     expected = ACTION_VOCABULARY,
                     "custom guardrail returned an unknown action; the request is NOT \
                      screened and will be refused unless fail_open is set",
@@ -572,7 +625,7 @@ impl CustomGuardrail {
     /// contract. Both stay failures: a hook that did not state a decision
     /// has not screened the content, and reading silence as consent is
     /// exactly the open door `fail_open: false` exists to close.
-    fn malformed_verdict(&self, json: &str, err: &serde_json::Error) -> ScriptFailure {
+    fn malformed_verdict(&self, json: &str) -> ScriptFailure {
         let value: Option<serde_json::Value> = serde_json::from_str(json).ok();
         let (failure, detail) = match &value {
             None | Some(serde_json::Value::Null) => (ScriptFailure::NoVerdict, "no value"),
@@ -586,7 +639,6 @@ impl CustomGuardrail {
         };
         tracing::warn!(
             guardrail_name = %self.row_name,
-            error = %err,
             detail = detail,
             expected = ACTION_VOCABULARY,
             "custom guardrail returned a value that is not a verdict object; the \
@@ -654,8 +706,16 @@ impl Guardrail for CustomGuardrail {
     }
 
     async fn check_input(&self, req: &ChatFormat) -> GuardrailVerdict {
+        self.check_input_unmaskable(req).await.verdict
+    }
+
+    async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
+        self.check_output_unmaskable(resp).await.verdict
+    }
+
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
         if !self.hook_enabled(GuardrailHookPoint::Input) {
-            return GuardrailVerdict::Allow;
+            return SegmentsOutcome::allow();
         }
         let messages: Vec<ScriptMessage> = req
             .messages
@@ -684,16 +744,16 @@ impl Guardrail for CustomGuardrail {
             model: Some(req.model.as_str()),
             secrets: &self.secrets,
         };
-        let Ok(json) = serde_json::to_string(&ctx) else {
-            return self.handle_failure(ScriptFailure::Engine, self.fail_open);
-        };
-        self.run_blocking_hook("checkInput", json, self.fail_open)
+        let json = serde_json::to_string(&ctx);
+        drop((messages, text));
+        self.screen("checkInput", json, &segments, self.fail_open)
             .await
+            .release_mask()
     }
 
-    async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
         if !self.hook_enabled(GuardrailHookPoint::Output) {
-            return GuardrailVerdict::Allow;
+            return SegmentsOutcome::allow();
         }
         let text = resp.guardrail_output_text();
         // Same rule as `check_input`: an empty response still gets a
@@ -715,11 +775,15 @@ impl Guardrail for CustomGuardrail {
             model: None,
             secrets: &self.secrets,
         };
-        let Ok(json) = serde_json::to_string(&ctx) else {
-            return self.handle_failure(ScriptFailure::Engine, self.output_fail_open);
-        };
-        self.run_blocking_hook("checkOutput", json, self.output_fail_open)
+        let json = serde_json::to_string(&ctx);
+        drop((messages, text));
+        self.screen("checkOutput", json, &segments, self.output_fail_open)
             .await
+            .release_mask()
+    }
+
+    fn refuses_output_without_text(&self) -> bool {
+        self.hook_enabled(GuardrailHookPoint::Output)
     }
 
     /// kind=custom moderates via the segment pass wherever the call site
@@ -738,19 +802,67 @@ impl Guardrail for CustomGuardrail {
         texts: &[String],
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        if !self.hook_enabled(GuardrailHookPoint::Input) {
-            return SegmentsOutcome::allow();
-        }
-        self.run_segment_hook("checkInput", texts, "input", model, self.fail_open)
-            .await
+        self.moderate(texts, None, true, model).await
     }
 
-    async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
+    async fn moderate_marked_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.moderate(texts, Some(marks), input, model)
+            .await
+            .settle_unwritable(texts, marks)
+    }
+
+    /// A response that is no conversation (a transcript) is one message, as in
+    /// [`Self::check_output_unmaskable`], however many fields repeat it.
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        if input {
+            return self
+                .moderate_marked_segments(texts, marks, input, model)
+                .await;
+        }
         if !self.hook_enabled(GuardrailHookPoint::Output) {
             return SegmentsOutcome::allow();
         }
-        self.run_segment_hook("checkOutput", texts, "output", None, self.output_fail_open)
-            .await
+        let empty = [String::new()];
+        let segments = if texts.is_empty() { &empty } else { texts };
+        let text = segments.join("\n");
+        let messages = [ScriptMessage {
+            role: aisix_gateway::Role::Assistant,
+            text: text.clone(),
+        }];
+        let ctx = ScriptContext {
+            hook: "output",
+            text: &text,
+            segments,
+            messages: &messages,
+            model: None,
+            secrets: &self.secrets,
+        };
+        let json = serde_json::to_string(&ctx);
+        drop((messages, text));
+        let outcome = self
+            .screen("checkOutput", json, segments, self.output_fail_open)
+            .await;
+        if texts.is_empty() {
+            // The body has no text to write it to.
+            return outcome.release_mask();
+        }
+        outcome.settle_unwritable(texts, marks)
+    }
+
+    async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
+        self.moderate(texts, None, false, None).await
     }
 
     fn rewrites_stream_window(&self) -> bool {
@@ -762,13 +874,14 @@ impl Guardrail for CustomGuardrail {
 // Compilation
 // ---------------------------------------------------------------------------
 
-/// Parse a script and report whether it is a well-formed ES module.
+/// Parse a script, a well-formed ES module or an error, and report whether it
+/// exports a hook.
 ///
 /// Declaring a module parses it without evaluating it, so validation never
 /// runs a line the operator wrote. Used by the chain builder to refuse a
 /// script that does not compile; see the module docs for where that refusal
 /// is reported.
-pub fn validate(script: &str) -> Result<(), CompileError> {
+pub fn validate(script: &str) -> Result<bool, CompileError> {
     let runtime = rquickjs::Runtime::new().map_err(|e| CompileError::Engine(e.to_string()))?;
     let context =
         rquickjs::Context::full(&runtime).map_err(|e| CompileError::Engine(e.to_string()))?;
@@ -776,8 +889,22 @@ pub fn validate(script: &str) -> Result<(), CompileError> {
         Module::declare(ctx.clone(), MODULE_NAME, script)
             .catch(&ctx)
             .map_err(|e| CompileError::Syntax(e.to_string()))?;
-        Ok(())
+        Ok(["checkInput", "checkOutput"]
+            .iter()
+            .any(|hook| exports(&ctx, hook)))
     })
+}
+
+/// Whether the declared script exports `name`, asked of the linker: a module
+/// that imports it along with a name no script can know fails to link,
+/// and the error names the first import missing. Nothing is evaluated.
+fn exports(ctx: &rquickjs::Ctx<'_>, name: &str) -> bool {
+    let absent = format!("absent_{}", random_uuid().replace('-', "_"));
+    let probe = format!("import {{ {name}, {absent} }} from '{MODULE_NAME}';");
+    match Module::evaluate(ctx.clone(), format!("{name}-probe"), probe).catch(ctx) {
+        Ok(_) => true,
+        Err(e) => !e.to_string().contains(&format!("'{name}'")),
+    }
 }
 
 /// Why a script could not be compiled.
@@ -825,7 +952,7 @@ fn install_host(
     let host_log = rquickjs::Function::new(ctx.clone(), move |level: String, message: String| {
         // Operator-authored text at operator-chosen levels. Bounded so a
         // script cannot write an unbounded line into the gateway's log.
-        let message: String = message.chars().take(2048).collect();
+        let message = clip(&message);
         match level.as_str() {
             "error" => {
                 tracing::error!(guardrail_name = %log_row, "custom guardrail script: {message}")
@@ -1018,13 +1145,18 @@ async fn host_embed(
         Ok(t) => t,
         Err(e) => return embed_error(format!("invalid texts argument: {e}")),
     };
+    drop(texts_json);
     // The script names the model by alias — `aisix.embed(name, texts)` is
     // the whole surface — so there is no id spelling to pass here.
     let started = Instant::now();
-    match embedder.embed(&model, None, &texts, false, budget).await {
-        Ok(embedded) => serde_json::to_string(&EmbedResult {
+    let open = tokio::sync::Semaphore::new(crate::MAX_CONCURRENT_CALLS);
+    let embedded = embedder
+        .embed(&model, None, &texts, false, budget, &open)
+        .await;
+    match embedded.and_then(|e| e.vectors.into_iter().collect::<Result<Vec<_>, _>>()) {
+        Ok(vectors) => serde_json::to_string(&EmbedResult {
             error: None,
-            vectors: embedded.vectors,
+            vectors,
         })
         .unwrap_or_else(|e| embed_error(e.to_string())),
         Err(EmbedError {
@@ -1075,9 +1207,12 @@ async fn host_fetch(
     init: Option<String>,
     body_cap: usize,
 ) -> String {
-    let init: FetchInit = match init.as_deref() {
-        None | Some("null") => FetchInit::default(),
-        Some(raw) => match serde_json::from_str(raw) {
+    // By value: its text, the request body included, is not kept until the
+    // answer.
+    let init: FetchInit = match init {
+        None => FetchInit::default(),
+        Some(raw) if raw == "null" => FetchInit::default(),
+        Some(raw) => match serde_json::from_str(&raw) {
             Ok(parsed) => parsed,
             Err(e) => return fetch_error(format!("invalid fetch options: {e}")),
         },
@@ -1087,7 +1222,7 @@ async fn host_fetch(
         Ok(m) => m,
         Err(_) => return fetch_error(format!("invalid method: {}", init.method)),
     };
-    let mut request = http.request(method, &url);
+    let mut request = crate::request_client(&http).request(method, &url);
     for (name, value) in &init.headers {
         request = request.header(name, value);
     }
@@ -1100,15 +1235,16 @@ async fn host_fetch(
         Err(e) => {
             // Never the full URL: scripts commonly build it from a secret
             // (`${base}/scan?key=${ctx.secrets.SCAN_KEY}`), and this line
-            // goes to the operator's log.
-            let for_script = e.to_string();
+            // goes to the operator's log. So does what the script is told,
+            // when it does not catch it.
+            let (e, target) = (e.without_url(), redact_url(&url));
             tracing::warn!(
                 guardrail_name = %row_name,
-                target = %redact_url(&url),
-                error = %crate::error_chain(&e.without_url()),
+                target = %target,
+                error = %crate::error_chain(&e),
                 "custom guardrail fetch failed",
             );
-            return fetch_error(for_script);
+            return fetch_error(format!("{e} ({target})"));
         }
     };
 
@@ -1122,7 +1258,12 @@ async fn host_fetch(
                 .map(|v| (k.as_str().to_owned(), v.to_owned()))
         })
         .collect();
-    let body = crate::read_body_capped(&mut response, body_cap, &row_name).await;
+    let (body, complete) = crate::read_body_capped(&mut response, body_cap, &row_name).await;
+    if !complete {
+        // As a script's `fetch` anywhere else: half an answer must not read
+        // as one that found nothing.
+        return fetch_error("response body ended early".to_owned());
+    }
     if body.len() >= body_cap {
         // Reported rather than handed over: a truncated body makes
         // `resp.json()` throw a parse error that reads like a bug in the
@@ -1141,6 +1282,13 @@ async fn host_fetch(
         body,
     })
     .unwrap_or_else(|e| fetch_error(e.to_string()))
+}
+
+/// Text a script wrote, bounded for a log line.
+fn clip(text: &str) -> &str {
+    text.char_indices()
+        .nth(2048)
+        .map_or(text, |(at, _)| &text[..at])
 }
 
 /// Scheme, authority and path only — the query string is where a
@@ -1190,7 +1338,14 @@ fn threw(
         tracing::warn!(guardrail_name = %row_name, stage = %stage, "custom guardrail script exceeded its budget");
         return ScriptFailure::Timeout;
     }
-    tracing::warn!(guardrail_name = %row_name, stage = %stage, error = %err, "custom guardrail script threw");
+    let err = err.to_string();
+    tracing::warn!(guardrail_name = %row_name, stage = %stage, error = %clip(&err), "custom guardrail script threw");
+    // The context is JSON the gateway wrote, so only its size can fail it.
+    // Elsewhere the engine says so, or throws `null` when it has no room left
+    // for an error either.
+    if stage == "context" || err.contains("out of memory") || err.contains("Null\"null\"") {
+        return ScriptFailure::OutOfMemory;
+    }
     ScriptFailure::Threw
 }
 
@@ -1220,17 +1375,25 @@ struct ScriptMessage {
 }
 
 #[derive(serde::Deserialize)]
-struct ScriptVerdict {
+struct ScriptVerdict<'a> {
     action: String,
-    #[serde(default)]
-    reason: Option<String>,
-    #[serde(default)]
-    reason_code: Option<String>,
+    /// Unread until the action calls for it, `reason` and `reason_code` for
+    /// the log alone: what is wrong with them does not undo the decision.
+    #[serde(default, borrow)]
+    reason: Option<&'a serde_json::value::RawValue>,
+    #[serde(default, borrow)]
+    reason_code: Option<&'a serde_json::value::RawValue>,
     /// `action: "mask"` only: the rewritten segments, positionally aligned
     /// with `ctx.segments`. The whole point of aligning them is that the
     /// caller can substitute slot for slot.
-    #[serde(default)]
-    segments: Option<Vec<String>>,
+    #[serde(default, borrow)]
+    segments: Option<&'a serde_json::value::RawValue>,
+}
+
+/// A `reason` or `reason_code` as text: a string as it is, anything else, or
+/// a string cut inside a surrogate pair, as the JSON it was written in.
+fn reason_text(raw: &serde_json::value::RawValue) -> String {
+    serde_json::from_str(raw.get()).unwrap_or_else(|_| clip(raw.get()).to_owned())
 }
 
 #[derive(serde::Deserialize)]
@@ -1300,6 +1463,10 @@ enum ScriptFailure {
     Timeout,
     /// The script raised, or the module body did.
     Threw,
+    /// The content handed to the script, with what the script made of it,
+    /// did not fit in `max_memory_bytes`. Distinct from [`Self::Threw`]
+    /// because the script may be fine: a larger limit is the fix.
+    OutOfMemory,
     /// The hook stated a decision, but not one this kind understands —
     /// `{action: "permit"}`. Almost always a vocabulary slip.
     UnknownAction,
@@ -1321,6 +1488,7 @@ impl ScriptFailure {
         match self {
             Self::Timeout => "custom_timeout",
             Self::Threw => "custom_script_error",
+            Self::OutOfMemory => "custom_out_of_memory",
             Self::UnknownAction => "custom_unknown_action",
             Self::NoVerdict => "custom_no_verdict",
             Self::BadVerdict => "custom_bad_verdict",
@@ -1386,6 +1554,67 @@ mod tests {
         // request under the fail-open policy rather than at config-apply.
         validate("throw new Error('boom'); export function checkInput() {}")
             .expect("parses without evaluating");
+    }
+
+    /// A script may cover one direction; one that covers neither checks
+    /// nothing, and loads with a warning.
+    #[tokio::test]
+    async fn a_script_without_a_hook_is_warned_about() {
+        use crate::call_error::testing::*;
+        for (script, hooked) in [
+            ("export function checkInput() {}", true),
+            ("export const checkOutput = async () => {};", true),
+            ("const f = () => {}; export { f as checkInput };", true),
+            ("function checkInput() {} export const helper = 1;", false),
+            ("throw new Error('boom');", false),
+        ] {
+            assert_eq!(validate(script), Ok(hooked), "{script}");
+            let logged = capture_logs(|| async {
+                guardrail(&config(script), false);
+            })
+            .await;
+            let warned = logged.contains("exports neither checkInput nor checkOutput");
+            assert_eq!(warned, !hooked, "{script}");
+        }
+    }
+
+    /// A transcript is one message however many fields repeat it, and one
+    /// empty message when nothing was said.
+    #[tokio::test]
+    async fn a_joined_response_is_one_message() {
+        let cfg = config(
+            "export function checkOutput(ctx) { \
+               return ctx.messages.length === 1 && ctx.messages[0].text.includes('first') \
+                 ? { action: 'block' } : { action: 'none' }; }",
+        );
+        let g = guardrail(&cfg, false);
+        let check = async |texts: &[&str]| {
+            let texts: Vec<String> = texts.iter().map(|t| (*t).to_owned()).collect();
+            let mark = SegmentMark {
+                role: crate::SegmentRole::Rewritable,
+                in_latest_turn: true,
+                signed: false,
+                message: crate::MessageRef::default(),
+            };
+            let marks = vec![mark; texts.len()];
+            g.moderate_joined_segments(&texts, &marks, false, None)
+                .await
+        };
+        assert!(check(&["first last", "first", "last"])
+            .await
+            .verdict
+            .is_block());
+        assert_eq!(check(&["last"]).await, SegmentsOutcome::allow());
+        // Reading the last message of an empty transcript must not throw.
+        let cfg = config(
+            "export function checkOutput(ctx) { \
+               return ctx.messages.at(-1).text + ctx.segments[0] === '' \
+                 ? { action: 'none' } : { action: 'block' }; }",
+        );
+        let out = guardrail(&cfg, false)
+            .moderate_joined_segments(&[], &[], false, None)
+            .await;
+        assert_eq!(out, SegmentsOutcome::allow());
     }
 
     #[tokio::test]
@@ -1501,6 +1730,7 @@ mod tests {
     async fn empty_output_still_reaches_the_script() {
         let cfg = config("export function checkOutput() { return { action: 'block' }; }");
         let resp = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: String::new(),
@@ -1888,6 +2118,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_last_message_is_the_latest_one() {
+        use crate::SegmentRole::{Rewritable, ScanOnly, Unwritable};
+        let cfg = config(
+            "const f = (ctx) => {
+               const want = ['thought,hi,the latest message', 'hi,the latest message,thought,4711,lookup'];
+               const got = [ctx.messages.map(m => m.text).join(), ctx.segments.join()];
+               return got.join('|') === want.join('|') && ctx.text === ctx.segments.join('\\n')
+                 ? { action: 'none' } : { action: 'block' };
+             };
+             export { f as checkInput, f as checkOutput };",
+        );
+        let texts = ["hi", "the latest message", "thought", "4711", "lookup"].map(str::to_owned);
+        let marks = [
+            (Rewritable, false),
+            (Rewritable, false),
+            (Rewritable, true),
+            (Unwritable, false),
+            (ScanOnly, false),
+        ]
+        .map(|(role, signed)| SegmentMark {
+            role,
+            in_latest_turn: true,
+            signed,
+            message: crate::MessageRef::default(),
+        });
+        for input in [true, false] {
+            let outcome = guardrail(&cfg, false)
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            assert_eq!(outcome.verdict, GuardrailVerdict::Allow, "input={input}");
+        }
+    }
+
+    /// A tool call without string arguments is names and numbers only.
+    #[tokio::test]
+    async fn names_and_numbers_alone_are_one_message() {
+        let cfg = config(
+            "const f = (ctx) => ctx.messages.length === 1 && ctx.messages.at(-1).text === 'id\\n4711'
+               ? { action: 'none' } : { action: 'block' };
+             export { f as checkInput, f as checkOutput };",
+        );
+        let texts = ["id", "4711"].map(str::to_owned);
+        let mark = SegmentMark {
+            role: crate::SegmentRole::Unwritable,
+            in_latest_turn: true,
+            signed: false,
+            message: crate::MessageRef::default(),
+        };
+        for input in [true, false] {
+            let outcome = guardrail(&cfg, false)
+                .moderate_marked_segments(&texts, &[mark; 2], input, None)
+                .await;
+            assert_eq!(outcome.verdict, GuardrailVerdict::Allow, "input={input}");
+        }
+    }
+
+    #[tokio::test]
     async fn output_segments_and_windows_read_as_the_assistant_s() {
         let cfg = config(
             "export function checkOutput(ctx) {
@@ -1907,19 +2194,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rewrite_blocks_where_it_cannot_be_written_back() {
-        // Never half-honor a knob (#963): a call site with no write-back
-        // must not release the text the script asked to rewrite.
+    async fn a_rewrite_is_released_and_named_where_it_cannot_be_written_back() {
         let cfg = config(
             "export function checkInput(ctx) {
                return { action: 'mask', segments: ctx.segments.map(() => '<redacted>') };
              }",
         );
-        let verdict = guardrail(&cfg, false).check_input(&request("secret")).await;
-        let GuardrailVerdict::Block { reason, .. } = verdict else {
-            panic!("expected Block, got {verdict:?}");
-        };
-        assert!(reason.contains("cannot"), "{reason}");
+        let out = guardrail(&cfg, false)
+            .check_input_unmaskable(&request("secret"))
+            .await;
+        assert_eq!(
+            out,
+            SegmentsOutcome::released([("custom".to_owned(), 1)].into())
+        );
+    }
+
+    /// `mask` with the segments as they came masks nothing, also with no
+    /// segment at all.
+    #[tokio::test]
+    async fn a_mask_that_changes_nothing_is_none() {
+        let cfg = config(
+            "export function checkInput(ctx) {
+               return { action: 'mask', segments: ctx.segments };
+             }",
+        );
+        let g = guardrail(&cfg, false);
+        for texts in [vec![], vec!["a".to_owned(), "b".to_owned()]] {
+            let out = g.moderate_input_segments(&texts).await;
+            assert_eq!(out, SegmentsOutcome::allow());
+        }
+        let out = g.check_input_unmaskable(&request("a")).await;
+        assert_eq!(out, SegmentsOutcome::allow());
     }
 
     #[tokio::test]
@@ -1990,15 +2295,16 @@ mod tests {
                 texts: &[String],
                 _cacheable: bool,
                 _timeout: Duration,
+                _open: &tokio::sync::Semaphore,
             ) -> Result<crate::Embedded, crate::EmbedError> {
                 // "jailbreak" points one way, everything else the other.
                 let vectors = texts
                     .iter()
                     .map(|t| {
                         if t.contains("jailbreak") {
-                            vec![1.0, 0.0]
+                            Ok(vec![1.0, 0.0])
                         } else {
-                            vec![0.0, 1.0]
+                            Ok(vec![0.0, 1.0])
                         }
                     })
                     .collect();
@@ -2079,6 +2385,32 @@ mod tests {
             panic!("expected Block, got {verdict:?}");
         };
         assert!(reason.contains("too_large"), "{reason}");
+    }
+
+    /// Content that outgrows the sandbox is told apart from a script that
+    /// threw, whether it does so on its way in or in the script's hands, and
+    /// follows the same failure policy.
+    #[tokio::test]
+    async fn content_that_outgrows_the_memory_limit_has_its_own_tag() {
+        let mut cfg = config(
+            "export function checkInput(ctx) {
+               const seen = ctx.text.split('').join('-');
+               return { action: seen.includes('forbidden') ? 'block' : 'none' };
+             }",
+        );
+        cfg.max_memory_bytes = 2 * 1024 * 1024;
+        let small = guardrail(&cfg, false).check_input(&request("hello")).await;
+        assert_eq!(small, GuardrailVerdict::Allow);
+        for kib in [96, 256, 512, 1024, 4096] {
+            let request = request(&"x".repeat(kib * 1024));
+            let open = guardrail(&cfg, true).check_input(&request).await;
+            assert_eq!(open.bypass_reason(), Some("custom_out_of_memory"), "{kib}");
+            let closed = guardrail(&cfg, false).check_input(&request).await;
+            let GuardrailVerdict::Block { unavailable, .. } = closed else {
+                panic!("expected Block, got {closed:?}");
+            };
+            assert_eq!(unavailable.as_deref(), Some("custom_out_of_memory"));
+        }
     }
 
     #[tokio::test]
@@ -2219,5 +2551,90 @@ mod tests {
             .to_owned();
         assert!(error.contains("error sending request"), "{error}");
         assert!(!error.to_lowercase().contains("refused"), "{error}");
+    }
+
+    /// The script is told the target without its query too: what it throws
+    /// is logged.
+    #[tokio::test]
+    async fn an_uncaught_fetch_failure_does_not_log_the_query() {
+        use crate::call_error::testing::*;
+        let cfg = config(&format!(
+            "export async function checkInput() {{ await fetch('{}/scan?key=sk-live-42'); }}",
+            refused_endpoint(),
+        ));
+        let g = guardrail(&cfg, false);
+        let logged = capture_logs(|| async {
+            g.check_input(&request("hello")).await;
+        })
+        .await;
+        assert!(logged.contains("custom guardrail script threw"), "{logged}");
+        assert!(!logged.contains("sk-live-42"), "{logged}");
+    }
+
+    /// A service that hangs up mid-answer is a failed call, not a short answer
+    /// that names no finding.
+    #[tokio::test]
+    async fn an_answer_cut_short_fails_the_fetch() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.read(&mut [0u8; 4096]);
+            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nclean so far")
+                .unwrap();
+        });
+        let cfg = config(&format!(
+            "export async function checkInput() {{
+               const text = await (await fetch('http://{addr}/')).text();
+               return {{ action: text.includes('BAD') ? 'block' : 'none' }};
+             }}"
+        ));
+        let verdict = guardrail(&cfg, false).check_input(&request("hello")).await;
+        server.join().unwrap();
+        let GuardrailVerdict::Block { unavailable, .. } = verdict else {
+            panic!("expected Block, got {verdict:?}");
+        };
+        assert!(unavailable.is_some());
+    }
+
+    /// `reason` and `reason_code` are for the log: whatever a script put in
+    /// them, its decision stands.
+    #[tokio::test]
+    async fn a_block_stands_whatever_its_reason_is() {
+        for (fields, want) in [
+            ("reason_code: 1042, reason: 'x'", "1042: x"),
+            ("reason: { label: 'pii' }", "pii"),
+            ("reason: 'cut ' + '\\u{1F600}'.slice(0, 1)", "cut "),
+            ("reason: null, segments: 7", ""),
+        ] {
+            let cfg = config(&format!(
+                "export function checkInput() {{ return {{ action: 'block', {fields} }}; }}"
+            ));
+            let verdict = guardrail(&cfg, true).check_input(&request("hello")).await;
+            let GuardrailVerdict::Block {
+                reason,
+                unavailable: None,
+                ..
+            } = verdict
+            else {
+                panic!("{fields}: expected a decided Block, got {verdict:?}");
+            };
+            assert!(reason.contains(want), "{fields}: {reason}");
+        }
+    }
+
+    /// What a script returned as its action may be the text it was given.
+    #[tokio::test]
+    async fn a_malformed_verdict_is_logged_without_its_content() {
+        use crate::call_error::testing::*;
+        let cfg = config("export function checkInput(ctx) { return ctx.text; }");
+        let g = guardrail(&cfg, false);
+        let logged = capture_logs(|| async {
+            g.check_input(&request("my card is 4111")).await;
+        })
+        .await;
+        assert!(logged.contains("not a verdict object"), "{logged}");
+        assert!(!logged.contains("4111"), "{logged}");
     }
 }

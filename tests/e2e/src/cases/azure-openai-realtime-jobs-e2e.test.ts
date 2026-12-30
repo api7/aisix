@@ -15,8 +15,9 @@ import {
 // E2E: an `azure-openai` Provider Key's `api_version` also picks the route
 // for realtime sessions and the files / batches surface:
 //
-// - unset: the dated routes with their own defaults —
-//   `/openai/realtime?api-version=2024-10-01-preview&deployment=<d>` and
+// - unset: `/openai/v1/realtime?model=<d>`, or for a client that opts into
+//   the preview events (`OpenAI-Beta: realtime=v1`)
+//   `/openai/realtime?api-version=2024-10-01-preview&deployment=<d>`; and
 //   `/openai/files/<id>?api-version=2024-10-21`;
 // - a dated value: the same routes with that version;
 // - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files/<id>`, no
@@ -75,7 +76,10 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     if (!etcdReachable) return;
 
     realtime = await startRealtimeUpstream();
-    jobs = await startOpenAiUpstream({ nonStreamBody: { object: "list", data: [], has_more: false } });
+    jobs = await startOpenAiUpstream({ 
+      // Read as a batch, a finished one, so its output file is downloaded.
+      nonStreamBody: { object: "list", data: [], has_more: false, status: "completed", output_file_id: "file-out" },
+    });
     app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
     for (const [version, apiVersion] of Object.entries(VERSIONS) as [Version, string | undefined][]) {
@@ -113,11 +117,18 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     await jobs?.close();
   });
 
-  test.each(versions)("realtime session (%s)", async (version) => {
-    if (!etcdReachable || !app || !realtime) return;
-    const before = realtime.handshakes.length;
-    const c = new WsClient(`${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=az-rt-${version}`, {
-      headers: { authorization: `Bearer ${CALLER}` },
+  /** What the callers' own requests sent up, and the downloads of finished
+   * batches' output that follow them in the background. */
+  const sentSince = (before: number) => {
+    const all = jobs!.receivedRequests.slice(before);
+    const isOutput = (r: { path: string }) => r.path.includes("/file-out/");
+    return { calls: all.filter((r) => !isOutput(r)), outputs: all.filter(isOutput).map((r) => r.path) };
+  };
+
+  async function handshake(version: Version, query = "", beta = false): Promise<Handshake> {
+    const before = realtime!.handshakes.length;
+    const c = new WsClient(`${app!.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=az-rt-${version}${query}`, {
+      headers: { authorization: `Bearer ${CALLER}`, ...(beta ? { "openai-beta": "realtime=v1" } : {}) },
     });
     const relayed = await new Promise<string>((resolve, reject) => {
       c.on("open", () => c.send(JSON.stringify({ type: "session.update" })));
@@ -127,15 +138,83 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
     });
     c.terminate();
     expect(JSON.parse(relayed).type).toBe("session.updated");
+    return realtime!.handshakes[before]!;
+  }
 
-    const hs = realtime.handshakes[before]!;
-    const expected =
-      version === "v1"
-        ? `/openai/v1/realtime?model=${DEPLOYMENT}`
-        : `/openai/realtime?api-version=${version === "dated" ? DATED : "2024-10-01-preview"}&deployment=${DEPLOYMENT}`;
+  test.each([
+    ["unset", false, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+    ["unset", true, `/openai/realtime?api-version=2024-10-01-preview&deployment=${DEPLOYMENT}`],
+    ["dated", false, `/openai/realtime?api-version=${DATED}&deployment=${DEPLOYMENT}`],
+    ["v1", false, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+    ["v1", true, `/openai/v1/realtime?model=${DEPLOYMENT}`],
+  ] as [Version, boolean, string][])("realtime session (api_version %s, beta client %s)", async (version, beta, expected) => {
+    if (!etcdReachable || !app || !realtime) return;
+    const hs = await handshake(version, "", beta);
     expect(hs.url).toBe(expected);
     expect(hs.headers["api-key"]).toBe(SECRET);
     expect(hs.headers["authorization"]).toBeUndefined();
+  });
+
+  // The v1 route opens a transcription session when no model is named; it is
+  // the default for one, whichever events the client speaks: the beta default
+  // serves conversations.
+  test.for(versions.flatMap((v) => [[v, false], [v, true]] as [Version, boolean][]))("realtime transcription session (%s, beta client %s)", async ([version, beta], ctx) => {
+    if (!etcdReachable || !app || !realtime) return ctx.skip();
+    const hs = await handshake(version, "&intent=transcription", beta);
+    expect(hs.url).toBe(
+      version === "dated"
+        ? `/openai/realtime?api-version=${DATED}&deployment=${DEPLOYMENT}&intent=transcription`
+        : "/openai/v1/realtime?intent=transcription",
+    );
+  });
+
+  // The caller's `api-version` wins over the key's on every route; the v1
+  // route takes none. Nothing else of its query goes up.
+  test.for(versions)("the caller's api-version on every files, batches and fine-tuning call (%s)", async (version, ctx) => {
+    if (!etcdReachable || !app || !jobs) return ctx.skip();
+    const file = signedJobId("file-1", `az-jobs-${version}`, callerId);
+    const start = jobs.receivedRequests.length;
+    const job = signedJobId(`job-${version}`, `az-jobs-${version}`, callerId);
+    const upload = new FormData();
+    upload.set("model", `az-jobs-${version}`);
+    upload.set("purpose", "batch");
+    upload.set("file", new Blob(["{}\n"]), "in.jsonl");
+    const json = (body: unknown): RequestInit => ({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const calls: [string, string, RequestInit][] = [
+      ["/files", "/files", { method: "POST", body: upload }],
+      [`/files/${file}`, "/files/file-1", {}],
+      [`/files/${file}`, "/files/file-1", { method: "DELETE" }],
+      [`/files/${file}/content`, "/files/file-1/content", {}],
+      ["/batches", "/batches", json({ input_file_id: file, endpoint: "/v1/chat/completions", completion_window: "24h" })],
+      [`/batches/${job}`, `/batches/job-${version}`, {}],
+      [`/batches/${job}/cancel`, `/batches/job-${version}/cancel`, { method: "POST" }],
+      ["/fine_tuning/jobs", "/fine_tuning/jobs", json({ training_file: file, model: "gpt-4o" })],
+      [`/fine_tuning/jobs/${job}`, `/fine_tuning/jobs/job-${version}`, {}],
+      [`/fine_tuning/jobs/${job}/cancel`, `/fine_tuning/jobs/job-${version}/cancel`, { method: "POST" }],
+    ];
+    for (const [path, upstreamPath, init] of calls) {
+      const before = jobs.receivedRequests.length;
+      const res = await fetch(`${app.proxyUrl}/v1${path}?trace=1&api-version=2025-04-01-preview`, {
+        ...init,
+        headers: { ...init.headers, authorization: `Bearer ${CALLER}` },
+      });
+      expect(res.status, `${path}: ${await res.text()}`).toBe(200);
+      expect(sentSince(before).calls.map((r) => r.path)).toEqual([
+        version === "v1" ? `/openai/v1${upstreamPath}` : `/openai${upstreamPath}?api-version=2025-04-01-preview`,
+      ]);
+    }
+    // The finished batch's output is read under the same version.
+    await expect
+      .poll(() => sentSince(start).outputs, { timeout: 10_000 })
+      .toEqual([
+        version === "v1"
+          ? "/openai/v1/files/file-out/content"
+          : "/openai/files/file-out/content?api-version=2025-04-01-preview",
+      ]);
   });
 
   for (const route of ["files", "batches"] as const) {
@@ -148,7 +227,7 @@ describe("azure-openai api_version on realtime and the files/batches surface", (
       });
       const text = await res.text();
       expect(res.status, text).toBe(200);
-      const sent = jobs.receivedRequests.slice(before);
+      const sent = sentSince(before).calls;
       expect(sent).toHaveLength(1);
       const expected =
         version === "v1"

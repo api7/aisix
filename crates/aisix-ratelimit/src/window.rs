@@ -116,6 +116,18 @@ impl FixedWindowCounter {
             None
         }
     }
+
+    /// True when this counter holds no live usage at `now_secs` — either
+    /// zero units were recorded, or `now_secs` has advanced into a strictly
+    /// later window bucket. Clock rollback (`bucket_start < window_start`)
+    /// conservatively treats a non-zero counter as still live.
+    pub fn is_expired(&self, now_secs: u64) -> bool {
+        if self.count == 0 {
+            return true;
+        }
+        let bucket_start = (now_secs / self.window_secs) * self.window_secs;
+        bucket_start > self.window_start
+    }
 }
 
 /// Rolling-window counter built from epoch-aligned sub-buckets.
@@ -266,6 +278,19 @@ impl SlidingWindowCounter {
             .last()
             .map(|start| (start + self.window_secs + self.step_secs).saturating_sub(now_secs))
             .unwrap_or(0)
+    }
+
+    /// True when every sub-bucket holds zero count or lies strictly before
+    /// the rolling horizon `current_start(now_secs).saturating_sub(window_secs)`.
+    /// Preserves the oldest sub-bucket at exact `window_secs` boundaries
+    /// (e.g. the 25th hourly sub-bucket of a 24-hour sliding window).
+    pub fn is_expired(&self, now_secs: u64) -> bool {
+        let horizon = self
+            .current_start(now_secs)
+            .saturating_sub(self.window_secs);
+        self.slots
+            .iter()
+            .all(|&(slot_start, count)| count == 0 || slot_start < horizon)
     }
 }
 

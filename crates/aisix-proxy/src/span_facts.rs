@@ -11,7 +11,9 @@
 //! attempts resolved theirs, and must not move the cell's "last target".
 
 use aisix_core::{AisixSnapshot, ApiSurface, Model, ProviderKey};
-use aisix_obs::{genai_provider_name, InternalCallPurpose, UpstreamFacts, UsageEvent};
+use aisix_obs::{
+    clip_model_name, genai_provider_name, InternalCallPurpose, UpstreamFacts, UsageEvent,
+};
 
 /// The event's upstream, or `None` when it names none the snapshot holds:
 /// a pre-dispatch failure on a Model Group, a deleted row, a route with no
@@ -62,7 +64,9 @@ pub(crate) fn upstream_facts(
             .unwrap_or_default();
         let facts = UpstreamFacts {
             provider_name: genai_provider_name(vendor, pk.and_then(|p| p.adapter)),
-            request_model: request_model(model, event).unwrap_or_default(),
+            request_model: request_model(model, event)
+                .map(|name| clip_model_name(&name).to_string())
+                .unwrap_or_default(),
             request_model_caller_named: model.display_name.contains('*'),
             ..UpstreamFacts::default()
         };
@@ -187,6 +191,9 @@ fn upstream_base(
             }
             ChatUpstream::Unavailable => return None,
             ChatUpstream::DefaultBridge => {
+                if crate::dispatch::served_by_anthropic_bridge(pk) {
+                    return crate::dispatch::configured_base_url(pk, Some(ApiSurface::Messages));
+                }
                 if let Some(base) = pk.openai_chat_endpoint().and_then(|api| api.enabled_base()) {
                     return Some(base.to_owned());
                 }
@@ -240,6 +247,9 @@ pub(crate) fn chat_params(req: &aisix_gateway::ChatFormat) -> aisix_obs::GenAiRe
     if let Some(v) = req.top_p {
         body.insert("top_p".into(), Value::from(v));
     }
+    if let Some(v) = req.top_k {
+        body.insert("top_k".into(), Value::from(v));
+    }
     if let Some(v) = req.max_tokens {
         body.insert("max_tokens".into(), Value::from(v));
     }
@@ -252,6 +262,17 @@ pub(crate) fn chat_params(req: &aisix_gateway::ChatFormat) -> aisix_obs::GenAiRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_params_read_top_k_from_the_typed_field_and_the_extras() {
+        let request = |body| serde_json::from_value::<aisix_gateway::ChatFormat>(body).unwrap();
+        let mut req = request(serde_json::json!({"model": "m", "messages": []}));
+        assert_eq!(chat_params(&req).top_k, None);
+        req.top_k = Some(40);
+        assert_eq!(chat_params(&req).top_k, Some(40.0));
+        let extra = serde_json::json!({"model": "m", "messages": [], "top_k": 7});
+        assert_eq!(chat_params(&request(extra)).top_k, Some(7.0));
+    }
 
     #[test]
     fn reports_the_selected_chat_surface_address() {
@@ -287,6 +308,33 @@ mod tests {
             upstream_base(&model, &pk, "chat", "openai", false).as_deref(),
             Some("https://chat.example/v2")
         );
+    }
+
+    /// The Anthropic bridge dials `apis.messages.base` for every surface it
+    /// serves. An `openai` key goes to the OpenAI bridge whatever its adapter.
+    #[test]
+    fn reports_the_address_the_anthropic_bridge_dials() {
+        let model: Model = serde_json::from_str(
+            r#"{"display_name":"m","provider":"byo","model_name":"x","provider_key_id":"pk"}"#,
+        )
+        .unwrap();
+        for (provider, base) in [
+            ("anthropic", "https://messages.example"),
+            ("byo", "https://messages.example"),
+            ("openai", "https://shared.example"),
+        ] {
+            let pk: ProviderKey = serde_json::from_value(serde_json::json!({
+                "display_name": "k", "api_key": "k", "provider": provider,
+                "adapter": "anthropic", "api_base": "https://shared.example",
+                "apis": {"messages": {"base": "https://messages.example"}}
+            }))
+            .unwrap();
+            assert_eq!(
+                upstream_base(&model, &pk, "chat", "openai", false).as_deref(),
+                Some(base),
+                "{provider}"
+            );
+        }
     }
 
     /// A Responses attempt rerouted to the bridge because the request

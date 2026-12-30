@@ -426,7 +426,7 @@
   },
   "properties": {
     "anonymous_key_id": {
-      "description": "The API key this route's traffic runs as when `auth_mode` is `anonymous`: its `allowed_routes`, rate limits, budget and usage attribution all apply, so anonymous traffic keeps a stable, governable principal. Required for `anonymous`; ignored otherwise.",
+      "description": "The API key this route's traffic runs as when `auth_mode` is `anonymous`: its `allowed_routes`, rate limits, budget and usage attribution all apply, so anonymous traffic keeps a stable, governable principal. Required for `anonymous`; any other mode refuses the field.",
       "minLength": 1,
       "type": [
         "string",
@@ -434,7 +434,7 @@
       ]
     },
     "auth_header_name": {
-      "description": "Header carrying the gateway credential (API key or JWT) when `auth_mode` is `header_key`, e.g. `x-aisix-api-key`. Lets `Authorization` carry the caller's own upstream credential. The header is stripped before forwarding. Lowercase-only (matching is case-insensitive on the wire regardless); `authorization`, `proxy-authorization`, `cookie`, `set-cookie` and `x-api-key` are refused. Required for `header_key`; ignored otherwise.",
+      "description": "Header carrying the gateway credential (API key or JWT) when `auth_mode` is `header_key`, e.g. `x-aisix-api-key`. Lets `Authorization` carry the caller's own upstream credential. The header is stripped before forwarding. Lowercase-only (matching is case-insensitive on the wire regardless); `authorization`, `proxy-authorization`, `cookie`, `set-cookie` and `x-api-key` are refused. Required for `header_key`; any other mode refuses the field.",
       "minLength": 1,
       "pattern": "^[!#$%&'*+.^_`|~0-9a-z-]+$",
       "type": [
@@ -510,7 +510,7 @@
       "type": "boolean"
     },
     "provider_key_id": {
-      "description": "ProviderKey whose secret is injected upstream when `credential_mode` is `inject` (per-provider auth shape: `x-api-key` + `anthropic-version` for Anthropic, `Authorization: Bearer` otherwise; its `strip_headers` and TLS settings apply). Required for `inject`; forbidden for `forward_client`.",
+      "description": "ProviderKey whose secret is injected upstream when `credential_mode` is `inject` (per-provider auth shape: `x-api-key` + `anthropic-version` for Anthropic, `Authorization: Bearer` otherwise; its `strip_headers` and TLS settings apply). Its credential must be a single secret: a request to a route whose ProviderKey holds a JSON credential (AWS keys, a Google service account, a Microsoft Entra application) is refused with a `400`. Required for `inject`; forbidden for `forward_client`.",
       "minLength": 1,
       "type": [
         "string",

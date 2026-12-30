@@ -24,8 +24,8 @@
 //!   detected span (offsets from `payload`) with `[MASKED <TYPE>]` and
 //!   continue — honored on the segment path
 //!   (`moderate_*_segments`); the blob path (`check_*`) has no mask
-//!   write-back channel, so a maskable outcome maps to Block there
-//!   (same contract as kind=bedrock ANONYMIZE).
+//!   write-back channel, so the text is released there and the mask
+//!   reported, as is a detection without a usable position on either.
 //! - `flagged=true` with any non-PII detector (prompt injection,
 //!   jailbreak, moderated content) → Block.
 //!
@@ -51,16 +51,20 @@
 //! | 4xx (non-429, e.g. 401/400)     | true        | Bypass { "lakera_config_error" } |
 //! | any failure                     | false       | Block { "lakera unavailable …" } |
 
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aisix_core::models::{GuardrailHookPoint, LakeraConfig};
-use aisix_gateway::{ChatFormat, ChatResponse};
+use aisix_gateway::{ChatFormat, ChatResponse, Role};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::call_error::{CallClock, CallFailure};
-use crate::{Guardrail, GuardrailVerdict, SegmentsOutcome, StreamOutputPolicy};
+use crate::joined::Joined;
+use crate::{
+    Guardrail, GuardrailVerdict, MessageRef, SegmentMark, SegmentsOutcome, StreamOutputPolicy,
+};
 
 /// Default Lakera Guard endpoint (the config's `endpoint` overrides it).
 const DEFAULT_ENDPOINT: &str = "https://api.lakera.ai";
@@ -99,14 +103,12 @@ impl LakeraGuardrail {
         cfg: &LakeraConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             endpoint: cfg
                 .endpoint
@@ -123,7 +125,7 @@ impl LakeraGuardrail {
             max_buffer_bytes: usize::try_from(cfg.max_buffer_bytes).unwrap_or(usize::MAX),
             on_buffer_exceeded_fail_open: cfg.on_buffer_exceeded == "fail_open",
             client: Arc::new(client),
-        }
+        })
     }
 
     fn hook_enabled(&self, hook: GuardrailHookPoint) -> bool {
@@ -148,8 +150,7 @@ impl LakeraGuardrail {
         };
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(&url)
             .bearer_auth(&self.api_key)
             .json(&body)
@@ -201,54 +202,95 @@ impl LakeraGuardrail {
         }
     }
 
-    /// Blob-mode guard: one message, verdict only. Serves `check_input`/
-    /// `check_output` — the families with no mask write-back channel — so
-    /// a maskable (PII-only) outcome maps to Block there.
-    async fn guard_blob(
-        &self,
-        role: &'static str,
-        text: String,
-        fail_open: bool,
-    ) -> GuardrailVerdict {
-        let messages = [GuardMessage {
-            role,
-            content: &text,
-        }];
-        match self.call_api(&messages).await {
-            Ok(resp) => match classify_response(&resp) {
-                LakeraOutcome::Allow => GuardrailVerdict::Allow,
-                LakeraOutcome::Block(detectors) => self.block_verdict(&detectors),
-                LakeraOutcome::MaskPiiOnly(detectors) => GuardrailVerdict::block(format!(
-                    "lakera guard detected PII ({}) (row: {})",
-                    detectors.join(", "),
-                    self.row_name
-                )),
-            },
-            Err(failure) => self.handle_failure(failure, fail_open),
-        }
-    }
-
-    /// Segment-mode guard: one message per non-empty text slot, verdict +
-    /// positional mask write-back for PII-only detections.
-    async fn guard_segments(
+    /// Blob-mode guard: one message with all of `texts`, one per line. What
+    /// was detected as PII is masked by its offsets, each read off the line
+    /// its text is on.
+    async fn guard_joined(
         &self,
         role: &'static str,
         texts: &[String],
         fail_open: bool,
     ) -> SegmentsOutcome {
+        let joined = Joined::of(texts);
+        if crate::chunk::is_blank(&joined.text) {
+            return SegmentsOutcome::allow();
+        }
+        let messages = [GuardMessage {
+            role,
+            content: &joined.text,
+        }];
+        self.guard(&messages, fail_open, |resp| {
+            let whole = joined.text.chars().count();
+            let mut unplaced = unlocated(resp);
+            let mut payload = Vec::new();
+            for item in &resp.payload {
+                let detector_type = item.detector_type.clone();
+                let mut parts = Vec::new();
+                if let (Some(0), Some(start), Some(end)) = (item.message_id, item.start, item.end) {
+                    if end <= whole {
+                        parts.extend(joined.parts(start, end));
+                    }
+                }
+                if parts.is_empty() {
+                    count_unplaced(&mut unplaced, detector_type.as_deref());
+                }
+                payload.extend(parts.into_iter().map(|(slot, start, end)| PayloadItem {
+                    message_id: Some(slot),
+                    start: Some(start),
+                    end: Some(end),
+                    detector_type: detector_type.clone(),
+                }));
+            }
+            let slots: Vec<usize> = (0..texts.len()).collect();
+            let masked = mask_slots(texts, &slots, &payload, &mut unplaced);
+            (texts, masked, unplaced)
+        })
+        .await
+    }
+
+    /// [`Self::guard_joined`] on one hook.
+    async fn moderate_joined(&self, texts: &[String], input: bool) -> SegmentsOutcome {
+        let (hook, role, fail_open) = if input {
+            (GuardrailHookPoint::Input, "user", self.fail_open)
+        } else {
+            (
+                GuardrailHookPoint::Output,
+                "assistant",
+                self.output_fail_open,
+            )
+        };
+        if !self.hook_enabled(hook) {
+            return SegmentsOutcome::allow();
+        }
+        self.guard_joined(role, texts, fail_open).await
+    }
+
+    /// Segment-mode guard: one message per non-empty text slot, verdict +
+    /// positional mask write-back for PII-only detections.
+    ///
+    /// `from[i]` is the message `texts[i]` is from. The service trusts the
+    /// instructions, reads the last exchange and takes the rest as context,
+    /// so each text goes with its own role and in the conversation's order.
+    async fn guard_segments(
+        &self,
+        texts: &[String],
+        from: impl Fn(usize) -> MessageRef,
+        fail_open: bool,
+    ) -> SegmentsOutcome {
         // Lakera rejects empty message content; send only non-blank slots
         // and keep a map from message position back to slot index so the
         // response's `message_id` lands on the right slot.
-        let slot_of_message: Vec<usize> = texts
+        let mut slot_of_message: Vec<usize> = texts
             .iter()
             .enumerate()
             .filter(|(_, t)| !crate::chunk::is_blank(t))
             .map(|(i, _)| i)
             .collect();
+        slot_of_message.sort_by_key(|&i| from(i).at);
         let messages: Vec<GuardMessage<'_>> = slot_of_message
             .iter()
             .map(|&i| GuardMessage {
-                role,
+                role: wire_role(from(i).role),
                 content: &texts[i],
             })
             .collect();
@@ -256,32 +298,52 @@ impl LakeraGuardrail {
             return SegmentsOutcome::allow();
         }
 
-        match self.call_api(&messages).await {
-            Ok(resp) => match classify_response(&resp) {
-                LakeraOutcome::Allow => SegmentsOutcome::allow(),
-                LakeraOutcome::Block(detectors) => {
-                    SegmentsOutcome::from_verdict(self.block_verdict(&detectors))
+        self.guard(&messages, fail_open, |resp| {
+            let mut unplaced = unlocated(resp);
+            let masked = mask_slots(texts, &slot_of_message, &resp.payload, &mut unplaced);
+            (texts, masked, unplaced)
+        })
+        .await
+    }
+
+    /// One guard call and its verdict; `mask` places a PII-only detection on
+    /// the texts sent.
+    async fn guard<'a>(
+        &self,
+        messages: &[GuardMessage<'_>],
+        fail_open: bool,
+        mask: impl FnOnce(&GuardResponse) -> Placed<'a>,
+    ) -> SegmentsOutcome {
+        let resp = match self.call_api(messages).await {
+            Ok(resp) => resp,
+            Err(failure) => {
+                return SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open))
+            }
+        };
+        match classify_response(&resp) {
+            LakeraOutcome::Allow => SegmentsOutcome::allow(),
+            LakeraOutcome::Block(detectors) => {
+                SegmentsOutcome::from_verdict(self.block_verdict(&detectors))
+            }
+            LakeraOutcome::MaskPiiOnly => {
+                let (texts, masked, unplaced) = mask(&resp);
+                let unplaced = (!unplaced.is_empty()).then_some(unplaced);
+                if let Some(unplaced) = &unplaced {
+                    tracing::warn!(
+                        guardrail_name = %self.row_name,
+                        ?unplaced,
+                        "lakera guard detected PII without a usable position; releasing \
+                         that part as it was",
+                    );
                 }
-                LakeraOutcome::MaskPiiOnly(_) => {
-                    let (masked, counts) = mask_slots(texts, &slot_of_message, &resp.payload);
-                    if counts.is_empty() {
-                        // flagged with PII-only breakdown but no usable
-                        // payload spans — nothing to rewrite, so releasing
-                        // the content would defeat the policy. Block.
-                        return SegmentsOutcome::from_verdict(GuardrailVerdict::block(format!(
-                            "lakera guard flagged PII but returned no maskable spans (row: {})",
-                            self.row_name
-                        )));
-                    }
-                    SegmentsOutcome {
-                        verdict: GuardrailVerdict::Allow,
-                        masked: Some(masked),
-                        counts,
-                        monitor_hits: Vec::new(),
+                SegmentsOutcome {
+                    unplaced,
+                    ..match masked {
+                        Some((masked, counts)) => SegmentsOutcome::masked(texts, masked, counts),
+                        None => SegmentsOutcome::allow(),
                     }
                 }
-            },
-            Err(failure) => SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open)),
+            }
         }
     }
 
@@ -354,8 +416,8 @@ enum LakeraOutcome {
     Allow,
     /// Detected detector types, PII and non-PII alike (the block reason).
     Block(Vec<String>),
-    /// Every detected detector is `pii/*` — maskable on the segment path.
-    MaskPiiOnly(Vec<String>),
+    /// Every detected detector is `pii/*` — maskable.
+    MaskPiiOnly,
 }
 
 /// Classify per LiteLLM `_is_only_pii_violation`: flagged with a breakdown
@@ -366,9 +428,7 @@ fn classify_response(resp: &GuardResponse) -> LakeraOutcome {
         return LakeraOutcome::Allow;
     }
     let detected: Vec<String> = resp
-        .breakdown
-        .iter()
-        .filter(|b| b.detected)
+        .detected()
         .map(|b| b.detector_type.clone().unwrap_or_else(|| "unknown".into()))
         .collect();
     if detected.is_empty() {
@@ -377,7 +437,7 @@ fn classify_response(resp: &GuardResponse) -> LakeraOutcome {
         return LakeraOutcome::Block(vec!["unattributed".into()]);
     }
     if detected.iter().all(|d| d.starts_with("pii/")) {
-        LakeraOutcome::MaskPiiOnly(detected)
+        LakeraOutcome::MaskPiiOnly
     } else {
         LakeraOutcome::Block(detected)
     }
@@ -386,66 +446,115 @@ fn classify_response(resp: &GuardResponse) -> LakeraOutcome {
 /// Mask token for one detection: `pii/credit_card` → `[MASKED CREDIT_CARD]`
 /// (LiteLLM's token shape).
 fn mask_token(detector_type: &str) -> String {
-    let typ = detector_type
+    format!("[MASKED {}]", mask_name(detector_type))
+}
+
+/// The name inside the token, which counts go by: `CREDIT_CARD`.
+fn mask_name(detector_type: &str) -> String {
+    detector_type
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("PII")
-        .to_uppercase();
-    format!("[MASKED {typ}]")
+        .to_uppercase()
+}
+
+/// Detections per detector name in one slot.
+type SlotCounts = BTreeMap<String, u32>;
+
+/// The texts sent, what they read once masked (`None` when nothing is) with
+/// the counts per slot, and what could not be placed on them.
+type Placed<'a> = (
+    &'a [String],
+    Option<(Vec<String>, Vec<SlotCounts>)>,
+    SlotCounts,
+);
+
+fn count_unplaced(unplaced: &mut SlotCounts, detector_type: Option<&str>) {
+    *unplaced
+        .entry(mask_name(detector_type.unwrap_or_default()))
+        .or_insert(0) += 1;
+}
+
+/// What the breakdown detected and no payload item places.
+fn unlocated(resp: &GuardResponse) -> SlotCounts {
+    // Per detector, in one message and in any (`None`).
+    let mut located: HashSet<(Option<&str>, Option<usize>)> = HashSet::new();
+    for p in &resp.payload {
+        let detector = p.detector_type.as_deref();
+        located.insert((detector, p.message_id));
+        located.insert((detector, None));
+    }
+    let mut unplaced = SlotCounts::new();
+    for b in resp.detected() {
+        if !located.contains(&(b.detector_type.as_deref(), b.message_id)) {
+            count_unplaced(&mut unplaced, b.detector_type.as_deref());
+        }
+    }
+    unplaced
 }
 
 /// Apply the payload's span masks to the slots. `slot_of_message` maps the
 /// request's message positions (what `message_id` indexes) back to slot
 /// indices. Offsets are CHAR offsets into the message content (LiteLLM
-/// masks with Python string slicing); spans out of range or with
-/// `start >= end` are skipped. Returns the full positionally-aligned
-/// masked vec plus per-detector counts (detector NAMES only — the matched
-/// values are gone by construction).
+/// masks with Python string slicing). Spans that overlap are replaced as
+/// one, by the token of the first. Returns the full positionally-aligned
+/// masked vec plus each slot's per-detector counts (detector NAMES only —
+/// the matched values are gone by construction). A span that names no text
+/// sent is skipped and counted in `unplaced`. `None` when no span is usable.
 fn mask_slots(
     texts: &[String],
     slot_of_message: &[usize],
     payload: &[PayloadItem],
-) -> (Vec<String>, std::collections::BTreeMap<String, u32>) {
-    let mut masked: Vec<String> = texts.to_vec();
-    let mut counts = std::collections::BTreeMap::new();
-
-    // Group detections per message, then apply end→start so earlier
-    // offsets stay valid after each replacement.
-    for (msg_pos, &slot) in slot_of_message.iter().enumerate() {
-        let mut spans: Vec<(usize, usize, &str)> = payload
-            .iter()
-            .filter(|p| p.message_id == Some(msg_pos))
-            .filter_map(|p| {
-                let (start, end) = (p.start?, p.end?);
-                let dt = p.detector_type.as_deref()?;
-                (start < end).then_some((start, end, dt))
-            })
-            .collect();
-        if spans.is_empty() {
-            continue;
+    unplaced: &mut SlotCounts,
+) -> Option<(Vec<String>, Vec<SlotCounts>)> {
+    let lengths: Vec<usize> = texts.iter().map(|t| t.chars().count()).collect();
+    let mut counts = vec![SlotCounts::new(); texts.len()];
+    let mut spans: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(payload.len());
+    for item in payload {
+        let detector = item.detector_type.as_deref();
+        let span = || {
+            let slot = *slot_of_message.get(item.message_id?)?;
+            let (start, end) = (item.start?, item.end?);
+            (start < end && end <= lengths[slot]).then_some((slot, start, end, detector?))
+        };
+        match span() {
+            Some(span) => spans.push(span),
+            None => count_unplaced(unplaced, detector),
         }
-        spans.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-
-        let chars: Vec<char> = masked[slot].chars().collect();
-        let mut out = chars.clone();
-        for (start, end, dt) in spans {
-            if end > chars.len() {
-                continue;
-            }
-            let token: Vec<char> = mask_token(dt).chars().collect();
-            out.splice(start..end.min(out.len()), token);
-            let typ = mask_token(dt);
-            // count key: the TYPE inside the token, e.g. CREDIT_CARD
-            let typ = typ
-                .trim_start_matches("[MASKED ")
-                .trim_end_matches(']')
-                .to_owned();
-            *counts.entry(typ).or_insert(0) += 1;
-        }
-        masked[slot] = out.into_iter().collect();
     }
-    (masked, counts)
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize, usize, String)> = Vec::new();
+    for (slot, start, end, detector) in spans {
+        let token = mask_token(detector);
+        *counts[slot].entry(mask_name(detector)).or_insert(0) += 1;
+        match merged.last_mut() {
+            Some((s, _, e, _)) if *s == slot && start < *e => *e = end.max(*e),
+            _ => merged.push((slot, start, end, token)),
+        }
+    }
+    let mut merged = merged.into_iter().peekable();
+    let masked = texts
+        .iter()
+        .enumerate()
+        .map(|(slot, text)| {
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text.chars();
+            let mut at = 0;
+            while let Some((_, start, end, token)) = merged.next_if(|(s, ..)| *s == slot) {
+                out.extend(rest.by_ref().take(start - at));
+                out.push_str(&token);
+                rest.nth(end - start - 1);
+                at = end;
+            }
+            out.push_str(rest.as_str());
+            out
+        })
+        .collect();
+    Some((masked, counts))
 }
 
 // --- serde shapes for the wire protocol ------------------------------------
@@ -475,6 +584,12 @@ struct GuardResponse {
     breakdown: Vec<BreakdownItem>,
 }
 
+impl GuardResponse {
+    fn detected(&self) -> impl Iterator<Item = &BreakdownItem> {
+        self.breakdown.iter().filter(|b| b.detected)
+    }
+}
+
 #[derive(Deserialize)]
 struct PayloadItem {
     #[serde(default)]
@@ -489,6 +604,9 @@ struct PayloadItem {
 
 #[derive(Deserialize)]
 struct BreakdownItem {
+    /// Absent when the answer does not break down by message.
+    #[serde(default)]
+    message_id: Option<usize>,
     #[serde(default)]
     detected: bool,
     #[serde(default)]
@@ -535,26 +653,27 @@ impl Guardrail for LakeraGuardrail {
     }
 
     async fn check_input(&self, req: &ChatFormat) -> GuardrailVerdict {
-        if !self.hook_enabled(GuardrailHookPoint::Input) {
-            return GuardrailVerdict::Allow;
-        }
-        let text = collect_input_text(req);
-        if crate::chunk::is_blank(&text) {
-            return GuardrailVerdict::Allow;
-        }
-        self.guard_blob("user", text, self.fail_open).await
+        self.check_input_unmaskable(req).await.verdict
     }
 
     async fn check_output(&self, resp: &ChatResponse) -> GuardrailVerdict {
-        if !self.hook_enabled(GuardrailHookPoint::Output) {
-            return GuardrailVerdict::Allow;
+        self.check_output_unmaskable(resp).await.verdict
+    }
+
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        if !self.hook_enabled(GuardrailHookPoint::Input) {
+            return SegmentsOutcome::allow();
         }
-        let text = resp.guardrail_output_text();
-        if crate::chunk::is_blank(&text) {
-            return GuardrailVerdict::Allow;
-        }
-        self.guard_blob("assistant", text, self.output_fail_open)
+        let (texts, from) = turns(req);
+        self.guard_segments(&texts, |i| from[i], self.fail_open)
             .await
+            .release_mask()
+    }
+
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
+        self.moderate_joined(&[resp.guardrail_output_text()], false)
+            .await
+            .release_mask()
     }
 
     /// Lakera moderates via the segment pass on call sites that support
@@ -568,27 +687,88 @@ impl Guardrail for LakeraGuardrail {
         if !self.hook_enabled(GuardrailHookPoint::Input) {
             return SegmentsOutcome::allow();
         }
-        self.guard_segments("user", texts, self.fail_open).await
+        self.guard_segments(texts, |_| MessageRef::default(), self.fail_open)
+            .await
+    }
+
+    async fn moderate_marked_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        _model: Option<&str>,
+    ) -> SegmentsOutcome {
+        let outcome = if !input {
+            self.moderate_output_segments(texts).await
+        } else if self.hook_enabled(GuardrailHookPoint::Input) {
+            let from = |i: usize| marks.get(i).map(|m| m.message).unwrap_or_default();
+            self.guard_segments(texts, from, self.fail_open).await
+        } else {
+            SegmentsOutcome::allow()
+        };
+        outcome.settle_unwritable(texts, marks)
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
         if !self.hook_enabled(GuardrailHookPoint::Output) {
             return SegmentsOutcome::allow();
         }
-        self.guard_segments("assistant", texts, self.output_fail_open)
+        let answer = MessageRef {
+            role: Role::Assistant,
+            at: 0,
+        };
+        self.guard_segments(texts, |_| answer, self.output_fail_open)
             .await
+    }
+
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        _model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.moderate_joined(texts, input)
+            .await
+            .settle_unwritable(texts, marks)
     }
 }
 
-/// Concatenate all message contents into one blob for the blob-path input
-/// scan. Mirrors `bedrock::collect_input_text` — same semantic coverage.
-fn collect_input_text(req: &ChatFormat) -> String {
-    req.messages
-        .iter()
-        .map(crate::message_scan_text)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+fn wire_role(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::Developer => "developer",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool | Role::Function => "tool",
+    }
+}
+
+/// The texts of a request whose masks cannot be written back, one per run of
+/// messages with the same role: it may be a list of thousands of inputs.
+fn turns(req: &ChatFormat) -> (Vec<String>, Vec<MessageRef>) {
+    let mut texts: Vec<String> = Vec::new();
+    let mut from: Vec<MessageRef> = Vec::new();
+    for message in &req.messages {
+        let text = crate::message_scan_text(message);
+        if text.is_empty() {
+            continue;
+        }
+        match (texts.last_mut(), from.last()) {
+            (Some(run), Some(last)) if last.role == message.role => {
+                run.push('\n');
+                run.push_str(&text);
+            }
+            _ => {
+                from.push(MessageRef {
+                    role: message.role,
+                    at: texts.len(),
+                });
+                texts.push(text);
+            }
+        }
+    }
+    (texts, from)
 }
 
 // ---------------------------------------------------------------------------
@@ -624,6 +804,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -680,9 +861,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pii_only_blob_path_blocks() {
-        // The blob path has no write-back channel, so PII-only maps to
-        // Block there (kind=bedrock ANONYMIZE contract).
+    async fn pii_only_blob_path_releases_and_names_it() {
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/v2/guard"))
@@ -698,12 +877,45 @@ mod tests {
             .mount(&server)
             .await;
         let g = build(&server.uri(), false);
-        match g.check_input(&req("a@b.c hello")).await {
-            GuardrailVerdict::Block { reason, .. } => {
-                assert!(reason.contains("pii/email"), "reason: {reason}");
-            }
-            other => panic!("expected Block, got {other:?}"),
-        }
+        let out = g.check_input_unmaskable(&req("a@b.c hello")).await;
+        assert_eq!(
+            out,
+            SegmentsOutcome::released([("EMAIL".to_owned(), 1)].into())
+        );
+    }
+
+    /// The texts of an endpoint that is no conversation go as one message;
+    /// each detection is masked in the text it is in.
+    #[tokio::test]
+    async fn joined_texts_are_masked_by_offsets_of_the_whole() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({
+                "messages": [{ "role": "user", "content": "héllo\nmail a@b.c\nx" }]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "flagged": true,
+                "payload": [
+                    { "message_id": 0, "start": 11, "end": 16, "detector_type": "pii/email" },
+                    { "message_id": 0, "start": 90, "end": 95, "detector_type": "pii/phone" }
+                ],
+                "breakdown": [
+                    { "detector_type": "pii/email", "message_id": 0, "detected": true },
+                    { "detector_type": "pii/phone", "message_id": 0, "detected": true }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        let texts = ["héllo", "", "mail a@b.c", "x"].map(str::to_owned);
+        let out = g.moderate_joined(&texts, true).await;
+        assert_eq!(
+            out.masked.unwrap(),
+            ["héllo", "", "mail [MASKED EMAIL]", "x"]
+        );
+        assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
+        assert_eq!(out.unplaced, Some([("PHONE".to_owned(), 1)].into()));
     }
 
     #[tokio::test]
@@ -749,6 +961,100 @@ mod tests {
         assert_eq!(out.counts.get("CREDIT_CARD"), Some(&1));
     }
 
+    /// A detection inside another is masked whole; one whose span is unusable
+    /// is counted apart and does not keep the others from being masked.
+    #[test]
+    fn a_detection_with_a_usable_span_is_masked_whole() {
+        let mut left = SlotCounts::new();
+        let texts = ["go to https://x.io/a@b.c/profile now".to_owned()];
+        let item = |start, end, detector: &str| PayloadItem {
+            message_id: Some(0),
+            start: Some(start),
+            end: Some(end),
+            detector_type: Some(detector.to_owned()),
+        };
+        let nested = [item(19, 24, "pii/email"), item(6, 32, "pii/url")];
+        let (masked, counts) = mask_slots(&texts, &[0], &nested, &mut left).unwrap();
+        assert_eq!(masked, ["go to [MASKED URL] now"]);
+        assert_eq!((counts[0]["URL"], counts[0]["EMAIL"]), (1, 1));
+        assert!(left.is_empty());
+        let mut stray = item(0, 2, "pii/phone");
+        stray.message_id = Some(7);
+        let some = [item(6, 32, "pii/url"), item(30, 400, "pii/email"), stray];
+        let (masked, counts) = mask_slots(&texts, &[0], &some, &mut left).unwrap();
+        assert_eq!(masked, ["go to [MASKED URL] now"]);
+        assert_eq!(counts[0], [("URL".to_owned(), 1)].into());
+        let want = [("EMAIL".to_owned(), 1), ("PHONE".to_owned(), 1)];
+        assert_eq!(left, want.into());
+        assert!(mask_slots(&texts, &[0], &some[1..], &mut left).is_none());
+    }
+
+    /// Each text goes with the role of its message, in the conversation's
+    /// order whatever order the slots came in, and a mask lands on its slot.
+    #[tokio::test]
+    async fn texts_keep_the_role_and_the_order_of_their_messages() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "flagged": true,
+                "payload": [
+                    { "message_id": 3, "start": 0, "end": 5, "detector_type": "pii/email" }
+                ],
+                "breakdown": [{ "detector_type": "pii/email", "detected": true }]
+            })))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        let slots = [
+            ("be kind", Role::System, 0),
+            ("a@b.c", Role::User, 3),
+            ("lookup", Role::Assistant, 1),
+            ("found", Role::Tool, 2),
+        ];
+        let texts = slots.map(|(text, ..)| text.to_owned());
+        let marks = slots.map(|(_, role, at)| SegmentMark {
+            role: crate::SegmentRole::Rewritable,
+            in_latest_turn: true,
+            signed: false,
+            message: MessageRef { role, at },
+        });
+        let out = g.moderate_marked_segments(&texts, &marks, true, None).await;
+        assert_eq!(out.masked.unwrap()[1], "[MASKED EMAIL]");
+        let message = |(role, text): (Role, &str)| match role {
+            Role::System => ChatMessage::system(text),
+            Role::Assistant => ChatMessage::assistant(text),
+            Role::Tool => ChatMessage::tool(text),
+            _ => ChatMessage::user(text),
+        };
+        let chat = [
+            (Role::System, "be"),
+            (Role::System, "kind"),
+            (Role::User, "a@b.c"),
+        ];
+        let chat = ChatFormat::new("m", chat.map(message).to_vec());
+        g.check_input(&chat).await;
+        let sent = server.received_requests().await.unwrap();
+        let sent = |i: usize| -> serde_json::Value {
+            serde_json::from_slice::<serde_json::Value>(&sent[i].body).unwrap()["messages"].take()
+        };
+        assert_eq!(
+            sent(0),
+            json!([
+                { "role": "system", "content": "be kind" },
+                { "role": "assistant", "content": "lookup" },
+                { "role": "tool", "content": "found" },
+                { "role": "user", "content": "a@b.c" },
+            ])
+        );
+        assert_eq!(
+            sent(1),
+            json!([
+                { "role": "system", "content": "be\nkind" },
+                { "role": "user", "content": "a@b.c" },
+            ])
+        );
+    }
+
     #[tokio::test]
     async fn mixed_pii_and_injection_blocks_on_segment_path() {
         let server = MockServer::builder().start().await;
@@ -785,9 +1091,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pii_only_without_payload_spans_blocks_on_segment_path() {
-        // Maskable classification but no spans to rewrite — releasing the
-        // content would defeat the policy.
+    async fn pii_only_without_payload_spans_is_released_on_segment_path() {
+        // Something to mask and nothing that says where.
         let server = MockServer::builder().start().await;
         Mock::given(method("POST"))
             .and(path("/v2/guard"))
@@ -800,7 +1105,9 @@ mod tests {
             .await;
         let g = build(&server.uri(), false);
         let out = g.moderate_input_segments(&["a@b.c".to_owned()]).await;
-        assert!(out.verdict.is_block(), "got {:?}", out.verdict);
+        assert_eq!(out.verdict, GuardrailVerdict::Allow);
+        assert!(out.masked.is_none() && out.counts.is_empty());
+        assert_eq!(out.unplaced, Some([("EMAIL".to_owned(), 1)].into()));
     }
 
     #[tokio::test]
@@ -853,7 +1160,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.timeout_ms = 1;
-        let g = LakeraGuardrail::new("t", &c, GuardrailHookPoint::Both, true);
+        let g = LakeraGuardrail::new("t", &c, GuardrailHookPoint::Both, true).unwrap();
         assert_eq!(
             g.check_input(&req("x")).await,
             GuardrailVerdict::Bypass {
@@ -865,7 +1172,8 @@ mod tests {
     #[tokio::test]
     async fn input_only_hook_skips_output_and_stream_holdback() {
         let server = MockServer::builder().start().await;
-        let g = LakeraGuardrail::new("t", &cfg(&server.uri()), GuardrailHookPoint::Input, false);
+        let g = LakeraGuardrail::new("t", &cfg(&server.uri()), GuardrailHookPoint::Input, false)
+            .unwrap();
         assert!(!g.runs_on_output());
         let out = g.moderate_output_segments(&["x".to_owned()]).await;
         assert_eq!(out, SegmentsOutcome::allow());
@@ -879,26 +1187,17 @@ mod tests {
     }
 
     #[test]
-    fn mask_slots_handles_unicode_and_out_of_range() {
+    fn mask_slots_counts_offsets_in_characters() {
         let texts = vec!["héllo a@b.c".to_owned()];
-        let payload = vec![
-            PayloadItem {
-                message_id: Some(0),
-                start: Some(6),
-                end: Some(11),
-                detector_type: Some("pii/email".into()),
-            },
-            // out-of-range span: skipped, not a panic
-            PayloadItem {
-                message_id: Some(0),
-                start: Some(90),
-                end: Some(99),
-                detector_type: Some("pii/email".into()),
-            },
-        ];
-        let (masked, counts) = mask_slots(&texts, &[0], &payload);
+        let payload = vec![PayloadItem {
+            message_id: Some(0),
+            start: Some(6),
+            end: Some(11),
+            detector_type: Some("pii/email".into()),
+        }];
+        let (masked, counts) = mask_slots(&texts, &[0], &payload, &mut SlotCounts::new()).unwrap();
         assert_eq!(masked[0], "héllo [MASKED EMAIL]");
-        assert_eq!(counts.get("EMAIL"), Some(&1));
+        assert_eq!(counts[0].get("EMAIL"), Some(&1));
     }
 
     /// A refused connection is logged with its cause, not just `IoError`
@@ -979,5 +1278,67 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "lakera guard call failed", 403);
+    }
+
+    /// A detector that names no position is released beside one that does.
+    #[tokio::test]
+    async fn a_detection_without_a_position_is_released_beside_a_located_one() {
+        let found = |message: Option<usize>, detector: &str, detected: bool| json!({ "message_id": message, "detector_type": detector, "detected": detected });
+        for (other, left) in [
+            (found(None, "pii/name", true), Some("NAME")),
+            (found(None, "pii/name", false), None),
+            // The same detector, in another message.
+            (found(Some(1), "pii/email", true), Some("EMAIL")),
+            (found(Some(1), "pii/email", false), None),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "flagged": true,
+                    "payload": [
+                        { "message_id": 0, "start": 5, "end": 10, "detector_type": "pii/email" }
+                    ],
+                    "breakdown": [found(Some(0), "pii/email", true), other]
+                })))
+                .mount(&server)
+                .await;
+            let g = build(&server.uri(), false);
+            let texts = ["mail a@b.c for jane", "or d@e.f"].map(str::to_owned);
+            let out = g.moderate_output_segments(&texts).await;
+            assert_eq!(out.verdict, GuardrailVerdict::Allow, "{other}");
+            assert_eq!(
+                out.masked.unwrap(),
+                ["mail [MASKED EMAIL] for jane", "or d@e.f"]
+            );
+            assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into(), "{other}");
+            let left = left.map(|name| [(name.to_owned(), 1)].into());
+            assert_eq!(out.unplaced, left, "{other}");
+        }
+    }
+
+    /// A mask of a text that is forwarded as it was is not counted.
+    #[tokio::test]
+    async fn a_mask_that_is_not_applied_is_not_counted() {
+        let server = MockServer::builder().start().await;
+        let found =
+            |i| json!({ "message_id": i, "start": 5, "end": 10, "detector_type": "pii/email" });
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "flagged": true,
+                "payload": [found(0), found(1), found(2)],
+                "breakdown": [{ "detector_type": "pii/email", "detected": true }]
+            })))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        let (texts, marks) = crate::one_writable_of_three();
+        for input in [true, false] {
+            let out = g
+                .moderate_marked_segments(&texts, &marks, input, None)
+                .await;
+            let masked = out.masked.expect("masked");
+            assert_eq!(masked, ["mail [MASKED EMAIL]", &texts[1], &texts[2]]);
+            assert_eq!(out.counts, [("EMAIL".to_owned(), 1)].into());
+        }
     }
 }

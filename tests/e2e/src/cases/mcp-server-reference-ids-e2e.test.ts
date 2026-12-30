@@ -453,4 +453,39 @@ describe("mcp server reference ids: grants follow the server id, not its name", 
       429,
     );
   }, 60_000);
+
+  // Adds servers to the inventory, so it follows every case asserting on it.
+  test("two rows under one name: the call reaches the row the grant was checked against", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+
+    // Several names, because which of two rows is listed first varies.
+    const names = Array.from({ length: 8 }, (_, i) => `twin${i}`);
+    const olderIds = names.map(() => randomUUID());
+    for (const [i, name] of names.entries()) {
+      await seed.update("mcp_servers", olderIds[i], {
+        name,
+        url: alpha!.url,
+        enabled: true,
+      });
+      await seed.update("mcp_servers", randomUUID(), {
+        name,
+        url: beta!.url,
+        enabled: true,
+      });
+    }
+    const token = "sk-mcp-ids-twins";
+    await seed.createApiKey({
+      key_hash: sha256(token),
+      allowed_models: [],
+      mcp_access: {
+        allow: ["*"],
+        deny_ids: olderIds.map((server_id) => ({ server_id, tool: "*" })),
+      },
+    });
+    await waitConfigPropagation(async () => (await initialize(token)) === 200);
+
+    for (const name of names) {
+      expect((await callTool(token, `${name}__echo`)).text).toBe("beta:hi");
+    }
+  }, 60_000);
 });

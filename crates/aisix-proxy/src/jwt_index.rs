@@ -196,8 +196,8 @@ mod tests {
         assert_eq!(Arc::strong_count(&bound), 2);
         assert_eq!(index.by_provider.len(), 1);
         assert_eq!(index.by_provider["corp"].len(), 1);
-        let copy = snapshot.clone();
-        copy.models.insert(ResourceEntry::new(
+        let mut copy = snapshot.clone();
+        Arc::make_mut(&mut copy.models).insert(ResourceEntry::new(
             "model",
             serde_json::from_value(serde_json::json!({
                 "display_name":"model", "provider":"openai", "model_name":"model"

@@ -9,6 +9,7 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitStatusConfigSynced,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -142,6 +143,42 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
     await app?.exit();
     await Promise.all(upstreams.map((u) => u.close()));
     await Promise.all(otlps.map((o) => o.close()));
+  });
+
+  test("an inject route on a key that holds a structured credential refuses and sends nothing", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const upstream = await startOpenAiUpstream({ nonStreamBody: { ok: true } });
+    upstreams.push(upstream);
+    const credentials = {
+      bedrock: { access_key_id: "AKIA-route", secret_access_key: "route-secret", region: "us-east-1" },
+      vertex: { access_token: "route-secret", project: "p", region: "us-central1" },
+      entra: { tenant_id: "t", client_id: "c", client_secret: "route-secret" },
+    };
+    for (const [name, credential] of Object.entries(credentials)) {
+      const pk = await seed.createProviderKey({
+        display_name: `ptr-structured-${name}-pk`,
+        api_key: JSON.stringify(credential),
+        api_base: "http://unused-on-routes",
+      });
+      await seed.createPassthroughRoute({
+        name: `ptr-structured-${name}`,
+        path_prefix: `/structured/${name}`,
+        target_url: upstream.baseUrl,
+        provider_key_id: pk.id,
+      });
+    }
+    await waitStatusConfigSynced(app.metricsUrl, seed);
+    for (const name of Object.keys(credentials)) {
+      const res = await fetch(`${app.proxyUrl}/structured/${name}/files`, {
+        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
+      });
+      const text = await res.text();
+      expect(res.status, text).toBe(400);
+      expect(text).toContain("holds a structured credential");
+      expect(text).toContain(`ptr-structured-${name}`);
+      expect(text).not.toContain("route-secret");
+    }
+    expect(upstream.receivedRequests).toEqual([]);
   });
 
   test("inject route on the legacy prefix: /v1 dedup, verbatim body, Bearer injection", async (ctx) => {
@@ -988,7 +1025,7 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
     expect(upstream.receivedRequests).toHaveLength(upstreamCallsWhileStreaming + 2);
   });
 
-  test("a silent SSE gap terminates and releases the concurrency slot", async (ctx) => {
+  test("a silent SSE gap breaks the answer off and releases the concurrency slot", async (ctx) => {
     if (!etcdReachable || !app || !seed) {
       ctx.skip();
       return;
@@ -1060,7 +1097,13 @@ describe("passthrough-route e2e: explicit routes, BYO credentials, unclaimed pat
     const started = Date.now();
     const stalled = await call();
     expect(stalled.status).toBe(200);
-    const body = await stalled.text();
+    let body = "";
+    await expect(
+      (async () => {
+        const decoder = new TextDecoder();
+        for await (const chunk of stalled.body!) body += decoder.decode(chunk as Uint8Array);
+      })(),
+    ).rejects.toThrow();
     const elapsed = Date.now() - started;
     expect(body).toContain("first");
     expect(body).not.toContain("late");

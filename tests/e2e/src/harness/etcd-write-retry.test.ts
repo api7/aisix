@@ -25,7 +25,7 @@ async function fakeEtcd(replies: Array<[status: number, body: string]>) {
     req.on("data", (c: Buffer) => (body += c.toString("utf8")));
     req.on("end", () => {
       seen.push(`${req.url} ${body}`);
-      const [status, reply] = replies.shift() ?? [200, "{}"];
+      const [status, reply] = replies.shift() ?? [200, JSON.stringify({ header: { revision: "7" } })];
       res.writeHead(status, { "content-type": "application/json" }).end(reply);
     });
   });
@@ -36,7 +36,7 @@ async function fakeEtcd(replies: Array<[status: number, body: string]>) {
 
 test("a write etcd could not commit in time is sent again", async () => {
   const { client, seen } = await fakeEtcd([[503, TIMED_OUT]]);
-  await client.put("/k", "v");
+  expect(await client.put("/k", "v")).toBe(7);
   expect(seen).toHaveLength(2);
   expect(seen[1]).toBe(seen[0]);
 });

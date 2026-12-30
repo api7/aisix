@@ -126,6 +126,40 @@ const responsesFrames = (parts: string[], reasoning: string[] = []) => {
   ];
 };
 
+/** Two message items: the second one's text begins with a word the first
+ * one's finished events carry as their status. */
+const twoItemFrames = (first: string, second: string[]): string[] => {
+  let seq = 0;
+  const ev = (type: string, body: Record<string, unknown>) =>
+    `event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...body })}\n\n`;
+  const message = (id: string, status: string, text?: string) => ({
+    id,
+    type: "message",
+    role: "assistant",
+    status,
+    content: text === undefined ? [] : [{ type: "output_text", text, annotations: [] }],
+  });
+  const response = (status: string, output: unknown[]) => ({ id: "resp_two", object: "response", created_at: 1, status, model: "gpt-4o-mini", output });
+  const item = (index: number, deltas: string[]) => {
+    const id = `msg_${index}`;
+    const at = { item_id: id, output_index: index, content_index: 0 };
+    return [
+      ev("response.output_item.added", { output_index: index, item: message(id, "in_progress") }),
+      ...deltas.map((delta) => ev("response.output_text.delta", { ...at, delta })),
+      ev("response.output_text.done", { ...at, text: deltas.join("") }),
+      ev("response.output_item.done", { output_index: index, item: message(id, "completed", deltas.join("")) }),
+    ];
+  };
+  return [
+    ev("response.created", { response: response("in_progress", []) }),
+    ...item(0, [first]),
+    ...item(1, second),
+    ev("response.completed", {
+      response: response("completed", [message("msg_0", "completed", first), message("msg_1", "completed", second.join(""))]),
+    }),
+  ];
+};
+
 const geminiFrames = (parts: string[]) =>
   parts.map(
     (text, i) =>
@@ -398,6 +432,8 @@ async function startModeration(flag?: string): Promise<{ url: string; texts: str
       res.end(JSON.stringify({ categoriesAnalysis: [{ category: "Violence", severity }], blocklistsMatch: [] }));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return { url: `http://127.0.0.1:${port}`, texts, close: () => new Promise<void>((r) => server.close(() => r())) };
@@ -547,6 +583,27 @@ describe("window mode on every streaming relay", () => {
     const firstText = all.findIndex((f) => f.includes("text_delta") || f.includes("output_text.delta"));
     cases[`${r}-e`] = { relay: r, frames: [all.slice(0, firstText + 3).join(""), ...all.slice(firstText + 3)], rows: [pii], gated: true };
   }
+  // (f) generated audio and an image, neither of which a guardrail reads,
+  // then a sentence.
+  const media = [
+    chatEvent({ role: "assistant", content: null, audio: { id: "audio_1", transcript: "Hel" } }),
+    ...["AAAA", "BBBB", "CCCC"].map((data) => chatEvent({ audio: { data } })),
+    chatEvent({ images: [{ type: "image_url", image_url: { url: "data:image/png;base64,DDDD" } }] }),
+  ];
+  cases["chat-f"] = {
+    relay: "chat",
+    frames: [media.join(""), ...RELAYS.chat!.frames(pieces(CLEAN_TEXT, 30)).slice(1)],
+    rows: [pii],
+    gated: true,
+  };
+  // The same before a script, which may refuse a response for anything.
+  cases["chat-f-script"] = {
+    relay: "chat",
+    frames: [...media, chatEvent({}, "stop"), "data: [DONE]\n\n"],
+    rows: [() => ({ kind: "custom", script: `export function checkOutput() { return { action: "block", reason_code: "R" }; }` })],
+  };
+  const TWO_ITEMS = twoItemFrames("The report is ready. ", ["completed", " by the finance team. ", FILLER]);
+  cases["resp-nat-two"] = { relay: "resp-nat", frames: TWO_ITEMS, rows: [(u) => azure(u, 24)] };
   // (g) a passthrough route: an Azure row on its own 1,000-char window and a
   // monitor-mode Azure row on a 10,000-char one.
   const LONG = FILLER.repeat(40).slice(0, 3_000);
@@ -710,6 +767,43 @@ describe("window mode on every streaming relay", () => {
     expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
   });
 
+  test("(f) chat: generated audio and images reach the caller as they arrive", async (ctx) => {
+    if (!env) return ctx.skip();
+    const relay = RELAYS.chat!;
+    const res = await send(env.app, "chat-f", relay);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    const audio = (s: Reader) => s.events().map((e) => at(e, "choices", "0", "delta", "audio", "data") ?? "").join("");
+    const early = await sse.until((s) => audio(s) === "AAAABBBBCCCC" && s.raw.includes("DDDD"), 5_000);
+    expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
+    env.gates["chat-f"]!.open();
+    await sse.rest();
+    expect(audio(sse)).toBe("AAAABBBBCCCC");
+    expect(relay.text(sse.events())).toBe(CLEAN_TEXT);
+    expect(relay.done(sse.events())).toBe(true);
+  });
+
+  test("(f) chat: generated audio and images wait for a script's verdict", async (ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, "chat-f-script", RELAYS.chat!);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    expect(sse.raw).toContain("blocked by content policy");
+    expect(sse.raw).not.toMatch(/AAAA|DDDD/);
+  });
+
+  test("resp-nat: text not yet sent changes nothing in an earlier item's finished events", async (ctx) => {
+    if (!env) return ctx.skip();
+    const res = await send(env.app, "resp-nat-two", RELAYS["resp-nat"]!);
+    expect(res.status).toBe(200);
+    const sse = new Reader(res.body!.getReader());
+    await sse.rest();
+    const finished = (all: Ev[]) => all.filter((e) => (e.type as string).endsWith(".done"));
+    const sent = parse(TWO_ITEMS.map((f) => f.split("data: ")[1]!.trim()));
+    expect(finished(sent)).toHaveLength(4);
+    expect(finished(sse.events())).toEqual(finished(sent));
+  });
+
   test("(g) a passthrough route calls each row at its own window cadence", async (ctx) => {
     if (!env) return ctx.skip();
     const relay = RELAYS.route!;
@@ -766,13 +860,11 @@ describe("window mode: the content capture of a stopped stream holds no masked v
   }
   // A passthrough route forwards a mask rule's match unmasked, so the
   // address sits in the window the token refuses: that window is never
-  // sent, and the capture holds what was, plus that window masked.
+  // sent, and the capture holds what was.
   const ROUTE_ROW = () => ({ ...ROW(), window_size: 400, window_overlap_size: 8 });
   const routeText = pieces(`${FILLER.repeat(6)}Mail ${EMAIL} and the token ${JWT} now. ${FILLER.repeat(5)}`, 7);
   cases["route-refuse"] = { relay: "route", frames: RELAYS.route!.frames(routeText), rows: [ROUTE_ROW] };
   cases["route-full-refuse"] = { relay: "route", frames: RELAYS.route!.frames(routeText), rows: [() => ({ ...ROUTE_ROW(), stream_processing_mode: "buffer_full" })] };
-  // Held raw frames are captured by their decoded values, so the address
-  // split across them is masked whole.
   cases["route-raw-refuse"] = { relay: "route-raw", frames: RELAYS["route-raw"]!.frames(routeText), rows: [ROUTE_ROW] };
   // Tool-call arguments past a fail-open cap go out unscanned, on the
   // record. A block-only row holds no text tail, so only the arguments it
@@ -825,6 +917,19 @@ export async function checkOutput(ctx) {
           on_buffer_exceeded: "fail_open",
         }),
       ],
+    };
+  }
+
+  // Held whole, the text has not been to the script that masks it when the
+  // upstream fails.
+  const UNMASKED = ["chat", "gemini"];
+  for (const r of UNMASKED) {
+    const all = RELAYS[r]!.frames(pieces(`The account is ${CAP_MARKER} as on file. ${FILLER.repeat(2)}`, 7));
+    cases[`${r}-unmasked-error`] = {
+      relay: r,
+      frames: all,
+      disconnect: all.length - 3,
+      rows: [() => ({ kind: "custom", script: CAP_SCRIPT, timeout_ms: 5_000, stream_processing_mode: "buffer_full" })],
     };
   }
 
@@ -946,7 +1051,7 @@ export async function checkOutput(ctx) {
   // The caller already has the 200 head and reads the refusal in-stream; the
   // request is recorded as the 422 a refused non-streamed response gets.
   const REFUSED = [...WINDOWED.map((r) => `${r}-block`), "chat-status", "gemini-status", "route-status"];
-  test.for(REFUSED)("%s: a refused stream is recorded as a 422 guardrail block", async (alias, ctx) => {
+  test.concurrent.for(REFUSED)("%s: a refused stream is recorded as a 422 guardrail block", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const res = await send(env.app, alias, relay);
@@ -966,7 +1071,7 @@ export async function checkOutput(ctx) {
     expect(log.get("status_code")).toBe("422");
   });
 
-  test.for(["route-refuse", "route-full-refuse", "route-raw-refuse"])("(f) %s: the capture holds what was sent and the refused text masked", async (alias, ctx) => {
+  test.for(["route-refuse", "route-full-refuse", "route-raw-refuse"])("(f) %s: the capture holds what was sent and nothing of the refused text", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;
@@ -981,14 +1086,15 @@ export async function checkOutput(ctx) {
     await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
     const captured = decodedTextFor(sls, LOGSTORE, from);
     expect(captured).not.toContain(EMAIL);
-    expect(captured).toContain("[EMAIL_REDACTED]");
+    expect(captured).not.toContain("[EMAIL_REDACTED]");
+    expect(captured).not.toContain("and the token");
     // A raw frame goes out, and is captured, as its JSON source.
     expect(captured).toContain(alias === "route-raw-refuse" ? JSON.stringify(routeText[0]) : sent);
     if (alias === "route-full-refuse") expect(sent).toBe("");
     else expect(sent.length).toBeGreaterThan(0);
   });
 
-  test.for(Object.keys(cases).filter((c) => c.includes("-full-") && !c.startsWith("route-")))("(f) buffer_full %s: the capture masks the held text", async (alias, ctx) => {
+  test.for(Object.keys(cases).filter((c) => c.includes("-full-") && !c.startsWith("route-")))("(f) buffer_full %s: the capture masks what an upstream error left held and leaves a refused answer out", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;
@@ -1001,11 +1107,23 @@ export async function checkOutput(ctx) {
     expect(relay.done(sse.events())).toBe(alias.endsWith("-clean"));
     await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
     const captured = decodedTextFor(sls, LOGSTORE, from);
-    expect(captured).toContain("[EMAIL_REDACTED]");
+    if (alias.endsWith("-block")) expect(captured).not.toContain("[EMAIL_REDACTED]");
+    else expect(captured).toContain("[EMAIL_REDACTED]");
     expect(captured).not.toContain(EMAIL);
   });
 
-  test.for(Object.keys(cases).filter((c) => !c.endsWith("-toolopen") && !c.endsWith("-capopen") && !c.endsWith("-status") && !c.includes("-full-") && !c.startsWith("route-")))("(f) %s", async (alias, ctx) => {
+  test.for(UNMASKED.map((r) => `${r}-unmasked-error`))("%s: text the script that masks it never read is not captured", async (alias, ctx) => {
+    if (!env || !sls) return ctx.skip();
+    const relay = RELAYS[cases[alias]!.relay]!;
+    const prompt = `capture-${alias}-prompt-tok`;
+    const from = sls.requests.length;
+    const res = await send(env.app, alias, relay, prompt);
+    expect(await res.text()).not.toContain(CAP_MARKER);
+    await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
+    expect(decodedTextFor(sls, LOGSTORE, from)).not.toContain(CAP_MARKER);
+  });
+
+  test.for(Object.keys(cases).filter((c) => !c.endsWith("-unmasked-error") && !c.endsWith("-toolopen") && !c.endsWith("-capopen") && !c.endsWith("-status") && !c.includes("-full-") && !c.startsWith("route-")))("(f) %s", async (alias, ctx) => {
     if (!env || !sls) return ctx.skip();
     const relay = RELAYS[cases[alias]!.relay]!;
     const prompt = `capture-${alias}-prompt-tok`;
@@ -1025,6 +1143,11 @@ export async function checkOutput(ctx) {
     const captured = decodedTextFor(sls, LOGSTORE, from);
     expect(captured).toContain("[EMAIL_REDACTED]");
     expect(captured).not.toContain(EMAIL);
+    if (alias.endsWith("-block")) {
+      // What a refusal withheld was never the caller's, so it is not captured.
+      const flat = await waitForSlsLog(sls, FLAT_LOGSTORE, (l) => l.get("requested_model") === alias, alias);
+      expect(flat.get("response") ?? flat.get("output_messages")).toBe(relay.text(sse.events()));
+    }
   });
 });
 
@@ -1266,7 +1389,7 @@ export async function checkOutput(ctx) {
     expect(relay.done(sse.events())).toBe(false);
   });
 
-  test.for([...FRAME_RELAYS, ...CHUNK_RELAYS])("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
+  test.concurrent.for([...FRAME_RELAYS, ...CHUNK_RELAYS])("%s: a fail-open cap releases what is held with the masks already decided", async (r, ctx) => {
     if (!env) return ctx.skip();
     const relay = RELAYS[r]!;
     const res = await send(env.app, `${r}-maskopen`, relay);
@@ -1918,10 +2041,15 @@ describe("window mode: past a fail-open cap on tool-call text, the rest still st
     const res = await send(env.app, `overcap-${r}`, RELAYS[r]!);
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
-    const early = await sse.until((s) => s.raw.includes(T), 5_000);
+    // A converted Messages stream writes the text once the call's block has
+    // ended, which only the upstream's finish tells.
+    const due = (s: Reader) => (r === "msg-tr" ? deliveredArguments(s.events()) === LONG.join("") : s.raw.includes(T));
+    const early = await sse.until(due, 5_000);
     env.gates[`overcap-${r}`]!.open();
     expect(early, `before the upstream ended: ${sse.raw}`).toBe(true);
     await sse.rest();
+    expect(sse.raw).toContain(T);
+    expect(deliveredArguments(sse.events())).toBe([...LONG, '"}'].join(""));
   });
 });
 
@@ -2083,16 +2211,18 @@ describe("window mode: what a call whose arguments never parse holds back counts
     expect(sse.raw).not.toContain(T.at(-1)!);
   });
 
-  test.for(relays)("%s: fail_open lets the call out unscanned, on the record, and the text by window", async (r, ctx) => {
+  test.concurrent.for(relays)("%s: fail_open lets the call out unscanned, on the record, and the text by window", async (r, ctx) => {
     if (!env || !sls) return ctx.skip();
     const alias = `badargs-${r}-open`;
     const res = await send(env.app, alias, RELAYS[r]!);
     expect(res.status).toBe(200);
     const sse = new Reader(res.body!.getReader());
     // What windows scanned goes out before the upstream ends.
-    // So does the rest of the call, though no text follows it.
+    // So does the rest of the call, though no text follows it. A converted
+    // Messages stream writes the text once the call's block has ended.
+    const ahead = r === "msg-tr" ? [] : T.slice(0, 4);
     const early = await sse.until(
-      (s) => T.slice(0, 4).every((t) => s.raw.includes(t)) && s.raw.includes("LATEARGSMARK3"),
+      (s) => ahead.every((t) => s.raw.includes(t)) && s.raw.includes("LATEARGSMARK3"),
       5_000,
     );
     env.gates[alias]!.open();

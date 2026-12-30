@@ -17,7 +17,10 @@ import {
 // `message_delta` — the client goes away, or the upstream fails mid-stream.
 // Claude reports the input and cache counts on the first event,
 // `message_start`, so the usage event must carry those as reported rather
-// than an estimate of the prompt, as `/v1/messages` does. Covered for a chat
+// than an estimate of the prompt, as `/v1/messages` does. That includes a
+// client that leaves while Claude thinks silently, before the stream has
+// anything to show, whether the response was already committed or still
+// waited for its first chunk (a model with `stream_timeout`). Covered for a chat
 // completions stream (with and without `include_usage`) on Anthropic and on
 // Claude on Vertex AI, and for a Responses API stream on Anthropic.
 
@@ -64,10 +67,17 @@ const UPSTREAM_ERROR = `event: error\ndata: ${JSON.stringify({
   error: { type: "overloaded_error", message: "Overloaded" },
 })}\n\n`;
 
+const THINKING_START = `event: content_block_start\ndata: ${JSON.stringify({
+  type: "content_block_start",
+  index: 0,
+  content_block: { type: "thinking", thinking: "", signature: "" },
+})}\n\n`;
+
+let thinkingRequests = 0;
 const stalled: ServerResponse[] = [];
 
 function startUpstream(): Server {
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -75,6 +85,13 @@ function startUpstream(): Server {
       const body = JSON.parse(raw || "{}") as Record<string, unknown>;
       const target = path.includes(":stream") ? path : String(body.model ?? "");
       res.writeHead(200, { "content-type": "text/event-stream" });
+      if (target.includes("thinking")) {
+        // `display: "omitted"`: nothing more until the thinking is over.
+        res.write(startFrames().split("\n\n")[0] + "\n\n" + THINKING_START);
+        thinkingRequests += 1;
+        stalled.push(res);
+        return;
+      }
       res.write(startFrames());
       if (target.includes("cut-error")) {
         res.end(UPSTREAM_ERROR);
@@ -83,10 +100,19 @@ function startUpstream(): Server {
       }
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  return server;
 }
 
 const PLATFORMS = ["anthropic", "vertex"] as const;
 const MODES = ["cut-error", "cut-hang"] as const;
+const THINKING_MODELS: Record<string, Record<string, number>> = {
+  "early-stop-thinking-chat": {},
+  "early-stop-thinking-responses": {},
+  "early-stop-thinking-peek-chat": { stream_timeout: 60_000 },
+  "early-stop-thinking-peek-responses": { stream_timeout: 60_000 },
+};
 const modelName = (platform: string, mode: string) => `early-stop-${platform}-${mode}`;
 
 describe("a Claude stream that stops before message_delta accounts the reported input and cache counts", () => {
@@ -151,6 +177,16 @@ describe("a Claude stream that stops before message_delta accounts the reported 
         });
       }
     }
+    for (const [name, limits] of Object.entries(THINKING_MODELS)) {
+      names.push(name);
+      await seed.createModel({
+        display_name: name,
+        provider: "anthropic",
+        model_name: "claude-haiku-4-5-thinking",
+        provider_key_id: anthropicPk.id,
+        ...limits,
+      });
+    }
     // Seeded last: this key authenticating implies the whole seed set landed.
     await seed.createApiKey({ key_hash: CALLER_HASH, allowed_models: names });
     const probe = new ProxyClient(app.proxyUrl, CALLER);
@@ -189,18 +225,19 @@ describe("a Claude stream that stops before message_delta accounts the reported 
     return { status: res.status, requestId, raw };
   }
 
-  async function expectReportedInput(requestId: string) {
+  async function expectReportedInput(value: string, field = "request_id") {
     const row = await waitForSlsLog(
       sls!,
       LOGSTORE,
-      (l) => l.get("request_id") === requestId,
-      `usage row for ${requestId}`,
+      (l) => l.get(field) === value,
+      `usage row for ${value}`,
       15_000,
     );
     const all = JSON.stringify([...row]);
     expect(row.get("prompt_tokens"), all).toBe(String(INPUT));
     expect(row.get("cache_read_tokens"), all).toBe(String(CACHE_READ));
     expect(row.get("cache_creation_tokens"), all).toBe(String(CACHE_WRITE));
+    return row;
   }
 
   const MESSAGES = [{ role: "user", content: "Count to three." }];
@@ -228,6 +265,33 @@ describe("a Claude stream that stops before message_delta accounts the reported 
         });
       }
     }
+  }
+
+  for (const model of Object.keys(THINKING_MODELS)) {
+    const [path, body] = model.endsWith("-chat")
+      ? ["/v1/chat/completions", { messages: MESSAGES }]
+      : ["/v1/responses", { input: "Count to three." }];
+    test(`${path} ${model}: a client disconnect while Claude thinks silently`, async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const before = thinkingRequests;
+      const abort = new AbortController();
+      const sent = fetch(`${app.proxyUrl}${path}`, {
+        method: "POST",
+        signal: abort.signal,
+        headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+        body: JSON.stringify({ model, stream: true, ...body }),
+      })
+        .then((res) => res.text())
+        .catch(() => "");
+      await expect.poll(() => thinkingRequests).toBe(before + 1);
+      // The upstream wrote `message_start`; let the gateway read it.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      abort.abort();
+      await sent;
+      const row = await expectReportedInput(model, "requested_model");
+      expect(row.get("status_code")).toBe("499");
+      expect(row.get("completion_tokens")).toBe("0");
+    });
   }
 
   test("responses anthropic: a client disconnect", async (ctx) => {

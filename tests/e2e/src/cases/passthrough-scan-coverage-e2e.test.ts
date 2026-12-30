@@ -176,6 +176,15 @@ const STREAMS: Record<string, string[]> = {
     chatChunk({ tool_calls: [{ index: 0, function: { arguments: `{"q":"${OUT_LIT}"}` } }] }),
     "[DONE]",
   ],
+  "completions-empty-delta": [
+    JSON.stringify({ choices: [{ index: 0, text: "clean ", delta: { role: "assistant", content: "" }, finish_reason: null }] }),
+    JSON.stringify({ choices: [{ index: 0, text: "answer", delta: { content: null, tool_calls: [] }, finish_reason: "stop" }] }),
+    "[DONE]",
+  ],
+  "completions-repeated-content": [
+    `{"choices":[{"index":0,"text":"ok","delta":{"content":"${OUT_LIT}","content":""},"finish_reason":"stop"}]}`,
+    "[DONE]",
+  ],
   "responses-tool": [
     JSON.stringify({ type: "response.created", response: { id: "r", status: "in_progress", output: [] } }),
     JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc", output_index: 0, delta: `{"q":"${OUT_LIT}"}` }),
@@ -512,6 +521,31 @@ describe("passthrough guardrail scan coverage", () => {
     expect(upstream.receivedRequests.length).toBe(before + 1);
   });
 
+  test("output: chat frames answering a completions request cannot be read, so they are refused", async (ctx) => {
+    if (!ready(ctx)) return;
+    const res = await call("chat-tool", "/v1/completions", { model: "m", stream: true, prompt: "go" });
+    const body = await res.text();
+    expect(body).toContain("event: error");
+    expect(body).toContain("guardrail_unavailable");
+    expect(body).not.toContain(OUT_LIT);
+  });
+
+  test("output: every value of a repeated chat field is looked at", async (ctx) => {
+    if (!ready(ctx)) return;
+    const res = await call("completions-repeated-content", "/v1/completions", { model: "m", stream: true, prompt: "go" });
+    const body = await res.text();
+    expect(body).toContain("guardrail_unavailable");
+    expect(body).not.toContain(OUT_LIT);
+  });
+
+  test("output: a completions answer whose chat fields are empty is read and delivered", async (ctx) => {
+    if (!ready(ctx)) return;
+    const res = await call("completions-empty-delta", "/v1/completions", { model: "m", stream: true, prompt: "go" });
+    const data = (await res.text()).split("\n\n").filter(Boolean).map((f) => f.replace(/^data: /, ""));
+    expect(data.pop()).toBe("[DONE]");
+    expect(data.map((d) => (JSON.parse(d) as { choices: { text: string }[] }).choices[0].text).join("")).toBe("clean answer");
+  });
+
   test("output: a buffered Responses refusal is source-scanned", async (ctx) => {
     if (!ready(ctx)) return;
     const route = "responses-refusal-buffered";
@@ -581,7 +615,7 @@ describe("passthrough guardrail scan coverage", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain("event: error");
-    expect(body).toContain("guardrail_unavailable");
+    expect(body).toContain("response.failed");
     expect(body).toContain("output_buffer_exceeded");
     expect(body).not.toContain("x".repeat(CAP + 1));
     expect(upstream.receivedRequests.length).toBe(before + 1);
@@ -601,7 +635,7 @@ describe("passthrough guardrail scan coverage", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain("event: error");
-    expect(body).toContain("guardrail_unavailable");
+    expect(body).toContain("response.failed");
     expect(body).toContain("output_buffer_exceeded");
     expect(body).not.toContain("x".repeat(CAP + 1));
     expect(upstream.receivedRequests.length).toBe(before + 1);
@@ -1776,9 +1810,8 @@ describe("passthrough unevaluable-output fail-open", () => {
   });
 });
 
-// `fail_open` only permits an unevaluable frame to pass on a live stream. A
-// blocking guardrail still holds its prefix until it scans clean, so that
-// prefix must never be released just because the next frame is unevaluable.
+// `fail_open` lets a frame the guardrail cannot read pass, but only that frame:
+// what is held around it still goes out only once it scans clean.
 describe("passthrough Raw stream held fail-open continuity", () => {
   const caller = "sk-pt-scan-held-fail-open";
   const callerHash = createHash("sha256").update(caller).digest("hex");
@@ -1830,7 +1863,7 @@ describe("passthrough Raw stream held fail-open continuity", () => {
     await upstream?.close();
   });
 
-  test("refuses a held prefix before an unevaluable Raw SSE object can release it", async (ctx) => {
+  test("an unevaluable Raw SSE object does not release a held prefix unscanned", async (ctx) => {
     if (!etcdReachable || !app || !upstream) return ctx.skip();
 
     const before = upstream.receivedRequests.length;
@@ -1842,8 +1875,8 @@ describe("passthrough Raw stream held fail-open continuity", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain("event: error");
-    expect(body).toContain("guardrail_unavailable");
-    expect(body).toContain("unscannable_body");
+    expect(body).toContain("content_filter");
+    expect(body).toContain("pt-scan-held-fail-open-output");
     expect(body).not.toContain("FORBIDDEN");
     expect(upstream.receivedRequests.length).toBe(before + 1);
   });

@@ -99,6 +99,8 @@ async function startUpstream(): Promise<RecordingUpstream> {
       res.end(JSON.stringify(reply));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -185,6 +187,8 @@ describe("tool-result media across protocol conversion", () => {
       res.setHeader("content-type", pdf ? "application/pdf" : "image/png");
       res.end(Buffer.from(pdf ? PDF_B64 : PNG_B64, "base64"));
     });
+    media.keepAliveTimeout = 120_000;
+    media.headersTimeout = 125_000;
     await new Promise<void>((resolve) => media!.listen(0, "127.0.0.1", resolve));
     mediaPort = (media.address() as { port: number }).port;
     app = await spawnApp({

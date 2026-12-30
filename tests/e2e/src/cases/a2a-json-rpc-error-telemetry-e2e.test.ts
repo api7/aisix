@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  pickFreePort,
   scrapeMetrics,
   SeedClient,
   spawnApp,
@@ -46,17 +46,23 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
       rpcError: { code: -32004, message: SENTINEL },
       holdStreamAfterRpcError: true,
     });
-    const unused = createTcpServer();
-    await new Promise<void>((resolve) => unused.listen(0, "127.0.0.1", resolve));
-    const closedPort = (unused.address() as { port: number }).port;
-    await new Promise<void>((resolve) => unused.close(() => resolve()));
+    const closedPort = await pickFreePort();
     brokenAgent = createHttpServer((req, res) => {
       req.resume();
       res.writeHead(200, { "content-type": "text/event-stream" });
       const socket = res.socket;
-      res.write('data: {"jsonrpc":"2.0","id":1,"result":{"status":{"state":"working"}}}\n\n');
+      const say = (result: unknown) =>
+        res.write(`data: ${JSON.stringify({ jsonrpc: "2.0", id: 1, result })}\n\n`);
+      if (req.url === "/a2a/message") {
+        // The whole answer, on a stream the agent never closes.
+        say({ message: { messageId: "m", role: "ROLE_AGENT", parts: [{ text: "done" }] } });
+        return;
+      }
+      say({ status: { state: req.url === "/a2a/completed" ? "completed" : "working" } });
       setTimeout(() => socket?.destroy(), 100);
     });
+    brokenAgent.keepAliveTimeout = 120_000;
+    brokenAgent.headersTimeout = 125_000;
     await new Promise<void>((resolve) => brokenAgent!.listen(0, "127.0.0.1", resolve));
     const brokenPort = (brokenAgent.address() as { port: number }).port;
     sls = await startMockSls();
@@ -115,6 +121,14 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
       auth_type: "none",
       enabled: true,
     });
+    for (const name of ["message", "completed"]) {
+      await seed.update("a2a_agents", randomUUID(), {
+        name,
+        url: `http://127.0.0.1:${brokenPort}/a2a/${name}`,
+        auth_type: "none",
+        enabled: true,
+      });
+    }
     await seed.update("a2a_agents", randomUUID(), {
       name: "holder",
       url: holdingAgent.url,
@@ -205,6 +219,36 @@ describe("a JSON-RPC error from an agent inside a 200", () => {
     expect(row.get("status_code")).toBe("502");
     expect(row.get("error_class")).toBe("upstream_decode");
     expect(row.get("error_message")).toMatch(/^failed to read upstream A2A response(?:$|: )/);
+  });
+
+  test.concurrent("a connection cut after the task completed is not a failed call", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await request("completed", "message/stream");
+    const body = await res.text();
+    expect(body).toContain('"state":"completed"');
+    expect(body).not.toContain("error");
+
+    const row = await rowFor(res);
+    expect(row.get("status_code")).toBe("200");
+    expect(row.get("error_class") ?? "").toBe("");
+  });
+
+  test.concurrent("a caller that leaves with the agent's one Message has not abandoned the stream", async (ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const res = await request("message", "message/stream");
+    const reader = res.body!.getReader();
+    let seen = "";
+    while (!seen.includes("done")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += new TextDecoder().decode(value);
+    }
+    expect(seen).toContain("done");
+    await reader.cancel();
+
+    const row = await rowFor(res);
+    expect(row.get("status_code")).toBe("200");
+    expect(row.get("error_class") ?? "").toBe("");
   });
 
   test.for([

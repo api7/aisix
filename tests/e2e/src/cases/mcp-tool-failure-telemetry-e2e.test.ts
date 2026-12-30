@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { createServer as createTcpServer } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   metricDelta,
+  pickFreePort,
   SeedClient,
   scrapeMetrics,
   slsLogsFor,
@@ -89,6 +89,8 @@ describe.each(["full", "metadata_only"] as const)(
           JSON.stringify({ error: "invalid_client", error_description: TOKEN_SENTINEL }),
         );
       });
+      tokenEndpoint.keepAliveTimeout = 120_000;
+      tokenEndpoint.headersTimeout = 125_000;
       await new Promise<void>((resolve) => tokenEndpoint!.listen(0, "127.0.0.1", resolve));
       const tokenPort = (tokenEndpoint.address() as { port: number }).port;
       const oauth = {
@@ -151,7 +153,7 @@ describe.each(["full", "metadata_only"] as const)(
         enabled: true,
         timeout_ms: 500,
       });
-      const closedPort = await unusedPort();
+      const closedPort = await pickFreePort();
       await seed.update("mcp_servers", randomUUID(), {
         name: "gone",
         url: `http://127.0.0.1:${closedPort}/mcp`,
@@ -391,14 +393,6 @@ describe.each(["full", "metadata_only"] as const)(
         false,
       ],
       [
-        "an openapi tool that does not exist",
-        "erp__nosuchtool",
-        "erp",
-        "tool_not_found",
-        "MCP tool not found",
-        false,
-      ],
-      [
         "JSON-RPC error inside a 200",
         "faulty__rpcerror",
         "faulty",
@@ -432,7 +426,17 @@ describe.each(["full", "metadata_only"] as const)(
         "tool 'erp__failalways' is not available",
         "permission_denied", "MCP tool access denied",
       ],
-    ] as const)("invalid tool namespace %s %s", async ([path, name, message, errorClass, errorMessage], ctx) => {
+      [
+        "/mcp", "erp__nosuchtool",
+        "unknown tool 'erp__nosuchtool'",
+        "tool_not_found", "MCP tool not found",
+      ],
+      [
+        "/mcp/erp", "nosuchtool",
+        "unknown tool 'nosuchtool'",
+        "tool_not_found", "MCP tool not found",
+      ],
+    ] as const)("invalid tool name %s %s", async ([path, name, message, errorClass, errorMessage], ctx) => {
       if (!etcdReachable) return ctx.skip();
       const answer = await rpc("tools/call", { name, arguments: {} }, CALLER, path);
       expect(answer.status).toBe(200);
@@ -442,7 +446,7 @@ describe.each(["full", "metadata_only"] as const)(
 
     test.for([
       [{}, "missing required path parameter 'id'"],
-      [{ id: [] }, "path parameter 'id' must be a string, number, or boolean"],
+      [{ id: [] }, "path parameter 'id' must be a string, number, or boolean, or a non-empty list of them"],
     ] as const)("OpenAPI path argument %j is attributed to the gateway", async ([args, message], ctx) => {
       if (!etcdReachable) return ctx.skip();
       const before = await scrapeMetrics(app!.metricsUrl);
@@ -492,8 +496,9 @@ describe.each(["full", "metadata_only"] as const)(
       const requests = rejectsToken!.received.length;
       const answer = await callTool("rejectstoken__echo");
       expectJsonRpcFailure(answer, "rejectstoken");
-      expect(tokenRequests.slice(before)).toEqual(["POST"]);
-      expect(rejectsToken!.received.length - requests).toBe(1);
+      // The rejected token is replaced once, and the new one is rejected too.
+      expect(tokenRequests.slice(before)).toEqual(["POST", "POST"]);
+      expect(rejectsToken!.received.length - requests).toBe(2);
       await expectTelemetry(answer, {
         errorClass: "upstream_status",
         errorMessage: "upstream MCP server returned HTTP 401",
@@ -577,11 +582,3 @@ describe.each(["full", "metadata_only"] as const)(
     });
   },
 );
-
-async function unusedPort(): Promise<number> {
-  const server = createTcpServer();
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  const port = (server.address() as { port: number }).port;
-  await new Promise((r) => server.close(r));
-  return port;
-}

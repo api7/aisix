@@ -22,7 +22,10 @@
 //!   `fallback_on_statuses` lists 400. The client-addressed model plays no
 //!   part: it can be a group one turn and a direct model the next.
 //! - response `id` → `resp_` + base64url(`aisix:v1;<target id>;<original>`),
-//!   for a group's target only: a direct model has nothing to pin.
+//!   for a group's target only: a direct model has nothing to pin. With a
+//!   signing secret, a natively served response's id is then sealed for the
+//!   caller ([`crate::job_ids`]), this tag inside; a request opens the seal
+//!   first ([`ContextAffinity::open_request`]).
 //!
 //! Gateways before the key was recorded read the first ciphertext segment as
 //! a bare model id. Keeping the prefix and the segment boundary makes them
@@ -40,6 +43,8 @@
 //! ([`crate::routing`]).
 //!
 //! Who can read one origin's context is its [`Boundary`].
+
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use serde_json::Value;
@@ -226,7 +231,7 @@ fn unwrap_nested(
                             if matches!(path.last(), Some(PathSeg::Index(_))) {
                                 return true;
                             }
-                            map.remove(ENCRYPTED_CONTENT);
+                            map.shift_remove(ENCRYPTED_CONTENT);
                         }
                     }
                 }
@@ -301,7 +306,7 @@ fn remove_part_at(item: &mut Value, path: &[PathSeg]) {
     }
     match (target, cur) {
         (Ok(field), Value::Object(m)) => {
-            m.remove(field);
+            m.shift_remove(field);
         }
         (Err(i), Value::Array(a)) if i < a.len() => {
             a.remove(i);
@@ -335,19 +340,22 @@ fn remove_parts(item: &mut Value, paths: &[&[PathSeg]]) {
         }
         a.len().cmp(&b.len())
     }
-    let mut paths: Vec<&[PathSeg]> = paths
-        .iter()
-        .copied()
-        .filter(|path| {
-            let inner = part(path);
-            !paths.iter().any(|other| {
-                let outer = part(other);
-                outer.len() < inner.len() && inner.starts_with(outer)
-            })
-        })
-        .collect();
-    paths.sort_by(|a, b| cmp(b, a));
-    for path in paths {
+    let mut sorted = paths.to_vec();
+    sorted.sort_by(|a, b| cmp(part(a), part(b)).then_with(|| cmp(a, b)));
+    // A part sorts right before everything inside it, so the last part kept
+    // is the only one that can enclose the next.
+    let mut kept: Vec<&[PathSeg]> = Vec::with_capacity(sorted.len());
+    for path in sorted {
+        let inner = part(path);
+        let enclosed = kept.last().is_some_and(|last| {
+            let outer = part(last);
+            outer.len() < inner.len() && inner.starts_with(outer)
+        });
+        if !enclosed {
+            kept.push(path);
+        }
+    }
+    for path in kept.into_iter().rev() {
         remove_part_at(item, path);
     }
 }
@@ -403,6 +411,39 @@ impl ContextAffinity {
         affinity
     }
 
+    /// [`Self::unwrap_request`] for a request the caller sent: the ids the
+    /// gateway sealed for a caller — a stored response's, an uploaded
+    /// file's — are checked and replaced with what they wrap first. The
+    /// refusal of an id the caller may not use comes beside the affinity
+    /// rather than instead of it, so the body is free of tags either way.
+    pub(crate) fn open_request(
+        body: &mut Value,
+        ids: &crate::job_ids::IdOpener<'_>,
+    ) -> (Self, Result<(), crate::error::ProxyError>) {
+        let previous = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(|sent| ids.response_id(sent).map(|inner| (inner, sent.to_string())))
+            .transpose();
+        let (sent, opened) = match previous {
+            Ok(Some((Some(inner), sent))) => {
+                body["previous_response_id"] = Value::String(inner);
+                (Some(sent), Ok(()))
+            }
+            Ok(_) => (None, Ok(())),
+            Err(refused) => (None, Err(refused)),
+        };
+        let mut affinity = Self::unwrap_request(body);
+        if let Some(sent) = sent {
+            let original = body["previous_response_id"].as_str().unwrap_or_default();
+            affinity.previous_echo = Some((original.to_string(), sent));
+        }
+        let opened = opened
+            .and_then(|()| open_comparison_id(body, ids))
+            .and_then(|()| crate::request_file_ids::open_responses(body, ids));
+        (affinity, opened)
+    }
+
     /// What this request pins routing to ([`crate::context_pin`]): the
     /// stored `previous_response_id`'s origin first, else whatever the
     /// latest input item carrying reasoning state names — a tagged
@@ -452,7 +493,7 @@ impl ContextAffinity {
         target_id: &str,
         target_provider_key_id: Option<&str>,
     ) -> Option<Value> {
-        let unreadable: Vec<usize> = self
+        let unreadable: HashSet<usize> = self
             .encrypted
             .iter()
             .filter(|(_, origin)| {
@@ -460,27 +501,20 @@ impl ContextAffinity {
             })
             .map(|(idx, _)| *idx)
             .collect();
-        let unreadable_nested: Vec<(usize, &[PathSeg])> = self
-            .nested
-            .iter()
-            .filter(|(_, _, origin)| {
-                !Boundary::of(snapshot, origin).contains(target_id, target_provider_key_id)
-            })
-            .map(|(idx, path, _)| (*idx, path.as_slice()))
-            .collect();
+        let mut unreadable_nested: HashMap<usize, Vec<&[PathSeg]>> = HashMap::new();
+        for (idx, path, origin) in &self.nested {
+            if !Boundary::of(snapshot, origin).contains(target_id, target_provider_key_id) {
+                unreadable_nested.entry(*idx).or_default().push(path);
+            }
+        }
         if unreadable.is_empty() && unreadable_nested.is_empty() {
             return None;
         }
         let mut body = body.clone();
         if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
             for (idx, item) in input.iter_mut().enumerate() {
-                let paths: Vec<&[PathSeg]> = unreadable_nested
-                    .iter()
-                    .filter(|(i, _)| *i == idx)
-                    .map(|(_, path)| *path)
-                    .collect();
-                if !paths.is_empty() {
-                    remove_parts(item, &paths);
+                if let Some(paths) = unreadable_nested.get(&idx) {
+                    remove_parts(item, paths);
                 }
             }
             let items = std::mem::take(input);
@@ -509,7 +543,130 @@ impl ContextAffinity {
             target_provider_key_id: target_provider_key_id.map(str::to_string),
             tags_response_id: routed,
             previous_echo: self.previous_echo.clone(),
+            seal: None,
         }
+    }
+}
+
+/// Open the sealed ids in a request body that waits in a file for the
+/// provider to run it, be it a chat or a Responses one. No attempt of the
+/// gateway's follows, so what a group's id says about routing is dropped.
+pub(crate) fn open_stored_body(
+    body: &mut Value,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<(), crate::error::ProxyError> {
+    if let Some(slot) = body.get_mut("previous_response_id") {
+        open_response_id(slot, ids)?;
+    }
+    open_comparison_id(body, ids)?;
+    crate::request_file_ids::open_chat_body(body, ids)?;
+    crate::request_file_ids::open_responses(body, ids)
+}
+
+/// `prompt_cache_options.comparison_response_id`, the other request field
+/// that names a stored response.
+fn open_comparison_id(
+    body: &mut Value,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<(), crate::error::ProxyError> {
+    match body.pointer_mut("/prompt_cache_options/comparison_response_id") {
+        Some(slot) => open_response_id(slot, ids),
+        None => Ok(()),
+    }
+}
+
+fn open_response_id(
+    slot: &mut Value,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<(), crate::error::ProxyError> {
+    if let Some(id) = slot.as_str().map(|id| provider_response_id(id, ids)) {
+        if let Some(id) = id? {
+            *slot = Value::String(id);
+        }
+    }
+    Ok(())
+}
+
+/// The provider's own id for a sealed response id, without the routing tag
+/// a group's response carries inside. `None` for an id that is not sealed.
+fn provider_response_id(
+    id: &str,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<Option<String>, crate::error::ProxyError> {
+    Ok(ids
+        .response_id(id)?
+        .map(|inner| match decode_response_id(&inner) {
+            Some((_, original)) => original,
+            None => inner,
+        }))
+}
+
+/// [`provider_response_id`] on a passthrough route, where a sealed id this
+/// gateway did not issue is left for the upstream, which may have.
+fn passthrough_response_id(
+    id: &str,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<Option<String>, crate::error::ProxyError> {
+    if ids.sealed_here(id) {
+        provider_response_id(id, ids)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The path of a passthrough request with every segment that is a sealed
+/// response id replaced by the provider's own; `None` when there is none. A
+/// segment is read as the upstream would read it, percent-encoding resolved.
+pub(crate) fn passthrough_path(
+    path: &str,
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<Option<String>, crate::error::ProxyError> {
+    let mut opened = false;
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        let decoded = percent_encoding::percent_decode_str(segment).decode_utf8_lossy();
+        match passthrough_response_id(&decoded, ids)? {
+            Some(id) => {
+                // It becomes part of the upstream URL.
+                crate::jobs::require_safe_upstream_id(&id).map_err(|_| {
+                    crate::error::ProxyError::PreviousResponseNotFound(decoded.to_string())
+                })?;
+                opened = true;
+                segments.push(std::borrow::Cow::Owned(id));
+            }
+            None => segments.push(std::borrow::Cow::Borrowed(segment)),
+        }
+    }
+    Ok(opened.then(|| segments.join("/")))
+}
+
+/// A passthrough request body with the sealed response ids it names opened,
+/// every other byte as sent. `None` when it names none.
+pub(crate) fn passthrough_response_ids(
+    body: &[u8],
+    ids: &crate::job_ids::IdOpener<'_>,
+) -> Result<Option<Vec<u8>>, crate::error::ProxyError> {
+    if !crate::job_ids::mentions_sealed_response_id(body) {
+        return Ok(None);
+    }
+    let names_response = |path: &[PathSeg]| match path {
+        [field] => field.is_key("previous_response_id"),
+        [options, field] => {
+            options.is_key("prompt_cache_options") && field.is_key("comparison_response_id")
+        }
+        _ => false,
+    };
+    let mut refused = None;
+    let rewritten = crate::json_splice::rewrite_string_values(body, names_response, |id| {
+        passthrough_response_id(id, ids).unwrap_or_else(|e| {
+            refused.get_or_insert(e);
+            None
+        })
+    });
+    match refused {
+        Some(refused) => Err(refused),
+        // A body that is not JSON names no response.
+        None => Ok(rewritten.unwrap_or_default()),
     }
 }
 
@@ -576,8 +733,8 @@ pub(crate) fn passthrough_body(
 /// `None` when nothing readable is left to send.
 fn strip_ciphertext(mut item: Value) -> Option<Value> {
     let obj = item.as_object_mut()?;
-    obj.remove("encrypted_content");
-    obj.remove("id");
+    obj.shift_remove("encrypted_content");
+    obj.shift_remove("id");
     let readable = ["summary", "content"].iter().any(|key| {
         obj.get(*key)
             .and_then(Value::as_array)
@@ -599,6 +756,10 @@ pub(crate) struct ResponseMark {
     target_provider_key_id: Option<String>,
     tags_response_id: bool,
     previous_echo: Option<(String, String)>,
+    /// Seals the response id for the caller, naming the Model that served
+    /// it. `None` when nothing is stored upstream under the id, or the
+    /// environment has no signing secret.
+    seal: Option<(crate::job_ids::ResponseSealer, String)>,
 }
 
 #[derive(Clone, Copy)]
@@ -609,8 +770,19 @@ enum Slot {
 }
 
 impl ResponseMark {
+    /// Seal the response id with `sealer`, for a response `model` serves
+    /// natively.
+    pub(crate) fn sealed(
+        mut self,
+        sealer: Option<crate::job_ids::ResponseSealer>,
+        model: &str,
+    ) -> Self {
+        self.seal = sealer.map(|s| (s, model.to_string()));
+        self
+    }
+
     fn is_noop(&self) -> bool {
-        self.target_id.is_none() && self.previous_echo.is_none()
+        self.target_id.is_none() && self.previous_echo.is_none() && self.seal.is_none()
     }
 
     /// The `previous_response_id` as the client sent it, when it was tagged:
@@ -633,10 +805,18 @@ impl ResponseMark {
 
     fn rewrite(&self, slot: Slot, value: &str) -> Option<String> {
         match slot {
-            Slot::ResponseId => self
-                .response_id_target()
-                .filter(|_| !value.is_empty())
-                .map(|t| mark_response_id(t, value)),
+            Slot::ResponseId if value.is_empty() => None,
+            Slot::ResponseId => {
+                let tagged = self
+                    .response_id_target()
+                    .map(|t| mark_response_id(t, value));
+                match &self.seal {
+                    Some((sealer, model)) => {
+                        Some(sealer.seal(tagged.as_deref().unwrap_or(value), model))
+                    }
+                    None => tagged,
+                }
+            }
             // Carried state is judged by its own origins when it comes back
             // (`reasoning_envelope`), never pinned to the model that served it.
             Slot::EncryptedContent => self
@@ -845,7 +1025,7 @@ mod tests {
         let table = aisix_core::snapshot::ResourceTable::default();
         table.insert(aisix_core::ResourceEntry::new(id.to_string(), model, 1));
         aisix_core::AisixSnapshot {
-            models: table,
+            models: table.into(),
             ..Default::default()
         }
     }
@@ -1006,6 +1186,47 @@ mod tests {
         }
     }
 
+    /// Parts inside a removed part, parts beside one, fields whose keys start
+    /// alike, and two fields of one part.
+    #[test]
+    fn removed_parts_take_what_they_enclose_and_nothing_beside_them() {
+        let path = |segs: &str| -> Vec<PathSeg> {
+            segs.split('.')
+                .map(|s| match s.parse() {
+                    Ok(i) => PathSeg::Index(i),
+                    Err(_) => PathSeg::Key(s.to_string()),
+                })
+                .collect()
+        };
+        let mut item = json!({"content": [
+            {"x": 0, "in": [{"y": 0}, {"y": 1}]},
+            {"x": 1, "in": [{"y": 0, "z": {"e": 1}}, {"y": 1}, {"y": 2}]},
+            {"x": 2},
+            {"x": 3},
+        ], "e": 1, "extra": {"e": 1, "k": 1}});
+        let paths = [
+            "content.3.e",
+            "content.1.in.1.e",
+            "content.0.in.1.z.e",
+            "extra.e",
+            "content.0.in.0.e",
+            "content.0.e",
+            "e",
+            "content.1.in.0.z.e",
+            "content.3.e",
+        ]
+        .map(path);
+        let paths: Vec<&[PathSeg]> = paths.iter().map(Vec::as_slice).collect();
+        remove_parts(&mut item, &paths[..8]);
+        assert_eq!(
+            item,
+            json!({"content": [
+                {"x": 1, "in": [{"y": 0, "z": {}}, {"y": 2}]},
+                {"x": 2},
+            ], "extra": {"k": 1}})
+        );
+    }
+
     #[test]
     fn a_nested_part_nobody_can_read_goes_whole() {
         let tagged = mark_encrypted_content("m-1", Some("pk-1"), "CT");
@@ -1063,6 +1284,7 @@ mod tests {
             target_provider_key_id: Some("pk-1".into()),
             tags_response_id: true,
             previous_echo: Some(("resp_prev".into(), "resp_SENT".into())),
+            seal: None,
         };
         let frame = b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"previous_response_id\":\"resp_prev\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"CT\"}]}}\n\n";
         let out = mark.apply_to_sse_frame(frame).unwrap();

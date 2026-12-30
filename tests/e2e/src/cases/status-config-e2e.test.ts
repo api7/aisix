@@ -13,7 +13,6 @@ import {
   pickFreePorts,
   spawnApp,
   startOpenAiUpstream,
-  suiteThreadPerCore,
   waitConfigPropagation,
   type OpenAiUpstream,
   type SpawnedApp,
@@ -101,6 +100,9 @@ describe("status/config: etcd watch source", () => {
     upstream = await startOpenAiUpstream();
     app = await spawnApp();
     seed = new SeedClient(etcd, app.etcdPrefix);
+    // Another deployment on the same etcd whose prefix merely starts with
+    // this gateway's: its keys are not this gateway's to reject.
+    await etcd.put(`${app.etcdPrefix}-staging/models/${randomUUID()}`, "{}");
 
     const pk = await seed.createProviderKey({
       display_name: "status-pk",
@@ -371,7 +373,7 @@ describe("status/config: etcd watch source", () => {
     await etcd.delete(`${app.etcdPrefix}/provider_keys/${leakId}`);
   });
 
-  test("a lazy guardrail build failure degrades status and clears after repair", async (ctx) => {
+  test("a guardrail build failure degrades status and clears after repair", async (ctx) => {
     if (!etcdReachable || !app || !seed) {
       ctx.skip();
       return;
@@ -399,14 +401,13 @@ describe("status/config: etcd watch source", () => {
       return (await proxy.listModels()).status === 200;
     });
 
-    // Index construction is lazy: the first request after the snapshot swap
-    // is what discovers the script the loader deliberately accepted cannot
-    // compile.
+    // The script the loader deliberately accepted cannot compile, so the
+    // guardrail is not in force: traffic is served without it.
     expect(
       (
         await proxy.chat({
           model: "status-model",
-          messages: [{ role: "user", content: "trigger the lazy build" }],
+          messages: [{ role: "user", content: "served without the guardrail" }],
         })
       ).status,
     ).toBe(200);
@@ -452,7 +453,7 @@ describe("status/config: etcd watch source", () => {
       (
         await repairProxy.chat({
           model: "status-model",
-          messages: [{ role: "user", content: "trigger the repaired build" }],
+          messages: [{ role: "user", content: "served with the repaired guardrail" }],
         })
       ).status,
     ).toBe(200);
@@ -563,9 +564,6 @@ async function spawnPointedAtDeadEtcd(): Promise<MinimalApp> {
     proxy: {
       addr: `127.0.0.1:${proxyPort}`,
       request_body_limit_bytes: 10485760,
-      // This file spawns the binary itself, so it has to honour the
-      // suite-wide serving mode the shared harness applies.
-      ...(suiteThreadPerCore !== undefined ? { thread_per_core: suiteThreadPerCore } : {}),
     },
     admin: { addr: `127.0.0.1:${adminPort}`, admin_keys: [`admin-${randomUUID()}`] },
     observability: {

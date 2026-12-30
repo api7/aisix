@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use aisix_core::ResourceEntry;
 use aisix_core::{
     error_redaction::ErrorRedactor, snapshot::SnapshotHandle, AisixSnapshot, ObservabilityExporter,
 };
@@ -41,14 +42,14 @@ impl SseExport {
 
     pub(crate) fn capture(
         &self,
-        exporter: &ObservabilityExporter,
+        exporter: &ResourceEntry<ObservabilityExporter>,
     ) -> Option<(SseBinding, SseMode, Option<SseMode>)> {
         let current = self
             .snapshot
             .load()
             .observability_exporters
-            .get_by_name(&exporter.name)?;
-        if !current.value.enabled || current.value != *exporter {
+            .get_by_id(&exporter.id)?;
+        if !current.value.enabled || current.value != exporter.value {
             return None;
         }
         let targets = [&self.upstream, &self.downstream]
@@ -149,7 +150,9 @@ impl SseExport {
                 out.frames.reverse();
             }
             if let Some(reason) = credential_split_omission(&out.frames, &self.redactor) {
-                out.redacted_frames = out.frames.len() as u64;
+                if reason == "credential_redaction" {
+                    out.redacted_frames = out.frames.len() as u64;
+                }
                 out.omit(source.summary.frames, reason);
                 out.frames.clear();
                 remaining = starting_budget;
@@ -272,7 +275,7 @@ fn credential_split_omission(
     if redactor.is_empty() || frames.len() < 2 {
         return None;
     }
-    let mut fields = HashMap::new();
+    let mut events = Vec::with_capacity(frames.len());
     for frame in frames {
         let parsed = aisix_gateway::sse::parse_frame(frame.bytes.as_bytes());
         if let Some(data) = parsed.data.as_deref() {
@@ -299,10 +302,39 @@ fn credential_split_omission(
                 value["index"].as_u64(),
                 value["result"]["artifact"]["artifactId"].as_str(),
             );
-            let mut path = serde_json::to_string(&identity).expect("SSE identity is scalar");
-            if !append_string_fields(&value, &mut path, &mut fields) {
-                return Some("credential_scan_capacity");
+            let path = serde_json::to_string(&identity).expect("SSE identity is scalar");
+            events.push((path, value));
+        }
+    }
+    // Each string was checked by itself already, so only a field that comes
+    // more than once can hold a credential in pieces. The rest — a request
+    // echoed whole, tools and all — is not kept.
+    let mut repeated: HashMap<u64, bool> = HashMap::new();
+    for (path, value) in &mut events {
+        visit_string_fields(value, path, &mut |path, _| {
+            repeated
+                .entry(path_hash(path))
+                .and_modify(|repeated| *repeated = true)
+                .or_default();
+            true
+        });
+    }
+    let mut fields: HashMap<String, String> = HashMap::new();
+    for (path, value) in &mut events {
+        let kept = visit_string_fields(value, path, &mut |path, text| {
+            if repeated.get(&path_hash(path)) != Some(&true) {
+                return true;
             }
+            if path.len() > MAX_CREDENTIAL_SCAN_PATH_BYTES
+                || (fields.len() >= MAX_CREDENTIAL_SCAN_FIELDS && !fields.contains_key(path))
+            {
+                return false;
+            }
+            fields.entry(path.to_owned()).or_default().push_str(text);
+            true
+        });
+        if !kept {
+            return Some("credential_scan_capacity");
         }
     }
     fields
@@ -311,22 +343,22 @@ fn credential_split_omission(
         .then_some("credential_redaction")
 }
 
-fn append_string_fields(
+fn path_hash(path: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Call `visit` with the path and text of every string under `value`, until
+/// it answers `false`.
+fn visit_string_fields(
     value: &serde_json::Value,
     path: &mut String,
-    fields: &mut HashMap<String, String>,
+    visit: &mut impl FnMut(&str, &str) -> bool,
 ) -> bool {
-    if path.len() > MAX_CREDENTIAL_SCAN_PATH_BYTES {
-        return false;
-    }
     match value {
-        serde_json::Value::String(text) => {
-            if fields.len() >= MAX_CREDENTIAL_SCAN_FIELDS && !fields.contains_key(path) {
-                return false;
-            }
-            fields.entry(path.clone()).or_default().push_str(text);
-            true
-        }
+        serde_json::Value::String(text) => visit(path, text),
         serde_json::Value::Object(object) => object.iter().all(|(key, value)| {
             let start = path.len();
             path.push('/');
@@ -336,11 +368,8 @@ fn append_string_fields(
                     '~' => path.push_str("~0"),
                     char => path.push(char),
                 }
-                if path.len() > MAX_CREDENTIAL_SCAN_PATH_BYTES {
-                    return false;
-                }
             }
-            let kept = append_string_fields(value, path, fields);
+            let kept = visit_string_fields(value, path, visit);
             path.truncate(start);
             kept
         }),
@@ -349,7 +378,7 @@ fn append_string_fields(
             let start = path.len();
             let index = value["index"].as_u64().unwrap_or(index as u64);
             let _ = write!(path, "/{index}");
-            let kept = append_string_fields(value, path, fields);
+            let kept = visit_string_fields(value, path, visit);
             path.truncate(start);
             kept
         }),
@@ -511,6 +540,40 @@ mod tests {
         assert_eq!(
             secure_frame(normal, &redactor),
             Some((normal.into(), false))
+        );
+    }
+
+    /// A Responses stream repeats the request's tools in several events, each
+    /// once per event type.
+    #[test]
+    fn fields_that_come_once_take_no_room_in_the_credential_scan() {
+        let redactor = ErrorRedactor::default().secret("sk-secret-value");
+        let tools: Vec<serde_json::Value> = (0..2000)
+            .map(|i| serde_json::json!({"name": format!("t{i}"), "description": "d".repeat(20)}))
+            .collect();
+        let deep = "k".repeat(2 * MAX_CREDENTIAL_SCAN_PATH_BYTES);
+        let event = |kind: &str| {
+            serde_json::json!({"type": kind, "response": {"tools": tools, &deep: "x"}}).to_string()
+        };
+        let frame = |data: String| ExportedSseFrame {
+            seq: 0,
+            at_ms: 0,
+            bytes: format!("data: {data}\n\n"),
+            redacted: false,
+        };
+        let delta = |text: &str| {
+            serde_json::json!({"type": "response.output_text.delta", "delta": text}).to_string()
+        };
+        let mut frames = vec![
+            frame(event("response.created")),
+            frame(delta("sk-secret-")),
+            frame(event("response.completed")),
+        ];
+        assert_eq!(credential_split_omission(&frames, &redactor), None);
+        frames.push(frame(delta("value")));
+        assert_eq!(
+            credential_split_omission(&frames, &redactor),
+            Some("credential_redaction")
         );
     }
 

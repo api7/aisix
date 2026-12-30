@@ -110,6 +110,7 @@ describe("upstream header context e2e: ${...} variables + client-header allowlis
         "anthropic-beta",
         "x-trace-*",
         "x-overlap",
+        "x-tenant-id",
       ],
     };
 
@@ -265,6 +266,22 @@ describe("upstream header context e2e: ${...} variables + client-header allowlis
       // Single-valued, and the operator's value — not a two-valued
       // `from-operator, from-client` list.
       expect(sent[0]!.headers["x-overlap"]).toBe("from-operator");
+    },
+    30_000,
+  );
+
+  test(
+    "a default_headers name whose value does not resolve is not taken from the client",
+    async (ctx) => {
+      if (!etcdReachable || !app || !upstream) {
+        ctx.skip();
+        return;
+      }
+      const { status, sent } = await chat(TEAMLESS_PLAINTEXT, {
+        "X-Tenant-Id": "from-client",
+      });
+      expect(status).toBe(200);
+      expect(sent[0]!.headers["x-tenant-id"]).toBeUndefined();
     },
     30_000,
   );

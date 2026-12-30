@@ -141,6 +141,15 @@ describe("guardrail bypass reason across the handler family", () => {
       script: FAULTING_SCRIPT,
       timeout_ms: 5000,
     });
+    // Only observes, so it refuses nothing though its `fail_open` is off.
+    await seed.createGuardrail({
+      name: "bypass-observer",
+      enabled: true,
+      hook_point: "input",
+      enforcement_mode: "monitor",
+      kind: "keyword",
+      patterns: [{ kind: "literal", value: "zzz-never-present-zzz" }],
+    });
 
     const mk = async (
       display: string,
@@ -170,6 +179,7 @@ describe("guardrail bypass reason across the handler family", () => {
     // — a field independent of the one under test — without racing the
     // `/v1/messages` case above for the same name.
     await mk("bypass-unscannable", "anthropic", "claude-3-5-haiku-20241022", messagesUp);
+    await mk("bypass-uncounted", "anthropic", "claude-3-5-haiku-20241022", messagesUp);
     await mk("bypass-embeddings", "openai", "text-embedding-3-small", embeddingsUp, {
       kind: "embedding",
     });
@@ -289,5 +299,13 @@ describe("guardrail bypass reason across the handler family", () => {
       }),
       "an unscannable body a fail-open chain let through did not reach the bypass counter",
     ).toBe(1);
+  });
+
+  test("/v1/messages/count_tokens reports the unscannable tag too", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+
+    const res = await post("/v1/messages/count_tokens", { model: "bypass-uncounted" }, true);
+    expect(res.status, await res.text()).toBe(200);
+    await expectBypassReason("bypass-uncounted", UNSCANNABLE_TAG);
   });
 });

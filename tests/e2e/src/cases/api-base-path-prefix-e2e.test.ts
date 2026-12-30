@@ -283,8 +283,10 @@ describe("api_base path prefix is preserved on every endpoint", () => {
     );
     expect(listPath).toBe("/v2/batches?limit=100");
 
-    const batchPath = await onShared(() =>
-      fetch(`${app!.proxyUrl}/v1/batches`, {
+    // A key limited to some models has the input file read first.
+    const seen = upstream!.receivedRequests.length;
+    await (
+      await fetch(`${app!.proxyUrl}/v1/batches`, {
         method: "POST",
         headers: { ...auth, "content-type": "application/json" },
         body: JSON.stringify({
@@ -292,9 +294,12 @@ describe("api_base path prefix is preserved on every endpoint", () => {
           endpoint: "/v1/chat/completions",
           completion_window: "24h",
         }),
-      }),
-    );
-    expect(batchPath).toBe("/v2/batches");
+      })
+    ).text();
+    expect(upstream!.receivedRequests.slice(seen).map((r) => r.path)).toEqual([
+      "/v2/files/file-1/content",
+      "/v2/batches",
+    ]);
   });
 
   test("videos submit keeps the /v2 root", async () => {

@@ -1,11 +1,11 @@
 import { execFile as execFileCb } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, link, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { scrapeMetrics, suiteThreadPerCore, sumMetric, type MetricSample } from "../harness/index.js";
+import { scrapeMetrics, sumMetric, type MetricSample } from "../harness/index.js";
 
 // The published image, started the way it ships, on a kernel older than 6.4.
 //
@@ -25,7 +25,8 @@ const execFile = promisify(execFileCb);
 
 const REPO_ROOT = join(process.cwd(), "..", "..");
 const BINARY = process.env.AISIX_BIN ?? join(REPO_ROOT, "target", "debug", "aisix");
-const IMAGE_BUILD_TIMEOUT_MS = 300_000;
+// Up to 14 minutes of registry-retry.sh, then the build.
+const IMAGE_SETUP_TIMEOUT_MS = 1_140_000;
 
 const PR_GET_AUXV = 0x41555856;
 const EINVAL = 22;
@@ -66,12 +67,22 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
     await mkdir(join(context, "bin"), { recursive: true });
     await mkdir(join(context, "docker"));
     await copyFile(join(REPO_ROOT, "Dockerfile"), join(context, "Dockerfile"));
+    await copyFile(join(REPO_ROOT, ".dockerignore"), join(context, ".dockerignore"));
+    await copyFile(join(REPO_ROOT, "LICENSE"), join(context, "LICENSE"));
+    await copyFile(join(REPO_ROOT, "NOTICE"), join(context, "NOTICE"));
+    await copyFile(join(REPO_ROOT, "LICENSE-aws-lc-fips"), join(context, "LICENSE-aws-lc-fips"));
     await copyFile(join(REPO_ROOT, "config.managed.yaml"), join(context, "config.managed.yaml"));
     await copyFile(join(REPO_ROOT, "docker", "entrypoint.sh"), join(context, "docker", "entrypoint.sh"));
     const arch = process.arch === "arm64" ? "arm64" : "amd64";
     const staged = join(context, "bin", `aisix-${arch}`);
     // The debug binary is hundreds of megabytes; /tmp is often another device.
     await link(BINARY, staged).catch(() => copyFile(BINARY, staged));
+    // `docker build` makes one attempt at the registry, but takes a base image
+    // that is already on the machine.
+    const base = /^FROM (\S+)/m.exec(await readFile(join(context, "Dockerfile"), "utf8"))![1];
+    await docker("image", "inspect", base).catch(() =>
+      execFile(join(REPO_ROOT, "scripts", "registry-retry.sh"), ["docker", "pull", base]),
+    );
     await docker("build", "--quiet", "-t", image, context);
 
     const seccomp = join(dir, "seccomp.json");
@@ -96,7 +107,6 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
         "resources_file: /etc/aisix/resources.yaml",
         "proxy:",
         '  addr: "0.0.0.0:3000"',
-        ...(suiteThreadPerCore !== undefined ? [`  thread_per_core: ${suiteThreadPerCore}`] : []),
         "admin:",
         '  addr: "0.0.0.0:3001"',
         "  admin_keys: [e2e-admin-key]",
@@ -143,7 +153,7 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
     gatewayPid = await inContainer(
       'for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = aisix ] && echo "${p#/proc/}"; done; true',
     );
-  }, IMAGE_BUILD_TIMEOUT_MS);
+  }, IMAGE_SETUP_TIMEOUT_MS);
 
   afterAll(async () => {
     if (dir === undefined) return;
@@ -217,5 +227,17 @@ describe.skipIf(!hasDocker || process.platform !== "linux")("image default start
 
   test("nothing panicked", async () => {
     expect(await containerLogs()).not.toContain("panicked");
+  });
+
+  test("ships world-readable LICENSE, NOTICE, and LICENSE-aws-lc-fips in /usr/share/licenses/aisix and /usr/local/share/aisix", async () => {
+    for (const name of ["LICENSE", "NOTICE", "LICENSE-aws-lc-fips"]) {
+      const expected = await readFile(join(REPO_ROOT, name), "utf8");
+      for (const dir of ["/usr/share/licenses/aisix", "/usr/local/share/aisix"]) {
+        const { stdout } = await execFile("docker", ["exec", container, "cat", `${dir}/${name}`], {
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        expect(stdout, `${dir}/${name}`).toBe(expected);
+      }
+    }
   });
 });

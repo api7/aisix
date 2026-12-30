@@ -112,6 +112,8 @@ describe("OpenAI cache-write retention split on the usage event", () => {
       if (!responses) res.write("data: [DONE]\n\n");
       res.end();
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     const port = await pickFreePort();
     await new Promise<void>((resolve, reject) => {
       server!.once("error", reject);

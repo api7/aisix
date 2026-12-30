@@ -5,6 +5,9 @@
 # every wait in here polls the condition the tests need instead of sleeping.
 set -euo pipefail
 
+retry="$(dirname "$0")/registry-retry.sh"
+REDIS_IMAGE=redis:7-alpine
+
 # Up to 30 s for "$@" to succeed.
 wait_for() {
   local what=$1
@@ -25,6 +28,8 @@ wait_for() {
 # The second issues JWT tokens with a lifetime short enough for a test to sit
 # out a real expiry. It is a cluster of its own so that neither that lifetime,
 # nor the auth-store changes those tests make, can reach the first.
+# Their image is the one the job's `etcd` service container runs, so it is
+# already on the runner and needs no pull.
 start_auth_etcds() {
   # Signing key for the JWT cluster below. Generated per run and thrown away
   # with the runner: it authenticates nothing outside this job.
@@ -74,8 +79,9 @@ sentinel_resolves() {
 # cluster/sentinel connection modes. Host networking + announce-ip keep the
 # advertised addresses reachable from the test process.
 start_redis_topologies() {
+  "$retry" docker pull "$REDIS_IMAGE"
   for p in 7000 7001 7002; do
-    docker run -d --name "rediscl-$p" --network host redis:7-alpine \
+    docker run -d --name "rediscl-$p" --network host "$REDIS_IMAGE" \
       redis-server --port "$p" --cluster-enabled yes --cluster-config-file nodes.conf \
       --cluster-node-timeout 5000 --cluster-announce-ip 127.0.0.1 --appendonly no
   done
@@ -92,7 +98,7 @@ start_redis_topologies() {
 
   printf 'port 26379\nsentinel monitor mymaster 127.0.0.1 6379 1\nsentinel down-after-milliseconds mymaster 5000\nsentinel failover-timeout mymaster 10000\n' > /tmp/sentinel.conf
   docker run -d --name redis-sentinel --network host -v /tmp/sentinel.conf:/data/sentinel.conf \
-    redis:7-alpine redis-sentinel /data/sentinel.conf
+    "$REDIS_IMAGE" redis-sentinel /data/sentinel.conf
   wait_for "Sentinel 26379 did not resolve mymaster" \
     sentinel_resolves redis-sentinel 26379 mymaster '127\.0\.0\.1 +6379'
 
@@ -100,21 +106,21 @@ start_redis_topologies() {
   # monitoring `myfo`, so the failover/reconnect test can force a real
   # promotion. The sentinel conf dir is mounted (not a single file) so
   # sentinel can rewrite it on failover.
-  docker run -d --name redis-fo-master --network host redis:7-alpine redis-server --port 6381
-  docker run -d --name redis-fo-replica --network host redis:7-alpine \
+  docker run -d --name redis-fo-master --network host "$REDIS_IMAGE" redis-server --port 6381
+  docker run -d --name redis-fo-replica --network host "$REDIS_IMAGE" \
     redis-server --port 6382 --replicaof 127.0.0.1 6381 --replica-announce-ip 127.0.0.1
   wait_for "Failover replica 6382 did not sync from master 6381" \
     bash -c "docker exec redis-fo-replica redis-cli -p 6382 info replication | grep -q 'master_link_status:up'"
   mkdir -p /tmp/sentinel-fo
   printf 'port 26380\nsentinel monitor myfo 127.0.0.1 6381 1\nsentinel down-after-milliseconds myfo 5000\nsentinel failover-timeout myfo 10000\nsentinel parallel-syncs myfo 1\n' > /tmp/sentinel-fo/sentinel.conf
   docker run -d --name redis-fo-sentinel --network host -v /tmp/sentinel-fo:/data \
-    redis:7-alpine redis-sentinel /data/sentinel.conf
+    "$REDIS_IMAGE" redis-sentinel /data/sentinel.conf
   wait_for "Failover sentinel 26380 did not resolve myfo to the master" \
     sentinel_resolves redis-fo-sentinel 26380 myfo '127\.0\.0\.1 +6381'
 
   # A password-protected Redis for the credential-refusal tests. Its own
   # server because `requirepass` is server-wide.
-  docker run -d --name redis-auth --network host redis:7-alpine \
+  docker run -d --name redis-auth --network host "$REDIS_IMAGE" \
     redis-server --port 6390 --requirepass aisix-ci-redis
   wait_for "Authenticated Redis 6390 did not come up" \
     bash -c "docker exec redis-auth redis-cli -p 6390 -a aisix-ci-redis ping 2>/dev/null | grep -q PONG"

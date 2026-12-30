@@ -41,8 +41,9 @@
 //! | timeout                         | true        | Bypass { "openai_moderation_timeout" }      |
 //! | 429 Throttling                  | true        | Bypass { "openai_moderation_throttled" }    |
 //! | 5xx / IO error                  | true        | Bypass { "openai_moderation_5xx" }          |
+//! | no `flagged` and no thresholds  | true        | Bypass { "openai_moderation_5xx" }          |
 //! | 413, or size wording in the body | true       | Bypass { "openai_moderation_too_large" }    |
-//! | 4xx (non-429, e.g. 401/400)     | true        | Bypass { "openai_moderation_config_error" } |
+//! | 4xx (non-429), 429 out of quota | true        | Bypass { "openai_moderation_config_error" } |
 //! | any failure                     | false       | Block { "openai moderation unavailable …" } |
 
 use std::collections::BTreeMap;
@@ -95,14 +96,12 @@ impl OpenaiModerationGuardrail {
         cfg: &OpenaiModerationConfig,
         hook_point: GuardrailHookPoint,
         fail_open: bool,
-    ) -> Self {
+    ) -> Result<Self, reqwest::Error> {
         // Same connection-layer settings as every provider call: a bound
         // connect phase, TCP keepalive on, and pooled connections expired
         // before a hop in front of the guardrail service reaps them.
-        let client = aisix_gateway::client_builder()
-            .build()
-            .expect("guardrail http client builds");
-        Self {
+        let client = crate::http_client()?;
+        Ok(Self {
             row_name: row_name.into(),
             endpoint: cfg
                 .endpoint
@@ -118,7 +117,7 @@ impl OpenaiModerationGuardrail {
             output_fail_open: cfg.output_fail_open,
             timeout: Duration::from_millis(cfg.timeout_ms as u64),
             client: Arc::new(client),
-        }
+        })
     }
 
     fn hook_enabled(&self, hook: GuardrailHookPoint) -> bool {
@@ -145,8 +144,7 @@ impl OpenaiModerationGuardrail {
         };
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(&url)
             .bearer_auth(&self.api_key)
             .json(&body)
@@ -161,7 +159,30 @@ impl OpenaiModerationGuardrail {
 
         let status = resp.status();
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return Err(clock.fail(ModerationFailure::Throttled));
+            // Also how a spent balance or a text over the per-minute token
+            // budget is refused, which waiting does not cure: only the body
+            // tells them apart.
+            let response_body = clock
+                .within(crate::read_error_body_capped(resp, &self.row_name))
+                .await
+                .unwrap_or_default();
+            if response_body.contains("insufficient_quota") {
+                tracing::error!(
+                    guardrail_name = %self.row_name,
+                    http_status = status.as_u16(),
+                    response_body = %response_body,
+                    "openai moderation refused the call because the account is out of quota",
+                );
+                return Err(clock.fail(ModerationFailure::ConfigError));
+            }
+            let mut failure =
+                clock.fail(if crate::too_large::body_says_too_large(&response_body) {
+                    ModerationFailure::TooLarge
+                } else {
+                    ModerationFailure::Throttled
+                });
+            failure.error = (!response_body.is_empty()).then_some(response_body);
+            return Err(failure);
         }
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             return Err(clock.fail(ModerationFailure::TooLarge));
@@ -212,10 +233,17 @@ impl OpenaiModerationGuardrail {
             return Err(clock.fail(ModerationFailure::ConfigError));
         }
 
-        match clock.within(resp.json()).await {
-            Ok(r) => r.map_err(|e| clock.fail_with(ModerationFailure::ServerError, &e)),
-            Err(_) => Err(clock.fail(ModerationFailure::Timeout)),
+        let resp: ModerationResponse = match clock.within(resp.json()).await {
+            Ok(r) => r.map_err(|e| clock.fail_with(ModerationFailure::ServerError, &e))?,
+            Err(_) => return Err(clock.fail(ModerationFailure::Timeout)),
+        };
+        // A result that says neither yes nor no is no result, unless the
+        // rule reads the scores instead.
+        let undecided = resp.results.first().is_some_and(|r| r.flagged.is_none());
+        if undecided && self.category_thresholds.is_empty() {
+            return Err(clock.fail(ModerationFailure::ServerError));
         }
+        Ok(resp)
     }
 
     fn evaluate(&self, resp: &ModerationResponse) -> GuardrailVerdict {
@@ -225,7 +253,7 @@ impl OpenaiModerationGuardrail {
 
         if self.category_thresholds.is_empty() {
             // LiteLLM-baseline behavior: the API's own flagged boolean.
-            if !result.flagged {
+            if result.flagged != Some(true) {
                 return GuardrailVerdict::Allow;
             }
             let violated: Vec<&str> = result
@@ -336,8 +364,7 @@ struct ModerationResponse {
 
 #[derive(Deserialize)]
 struct ModerationResult {
-    #[serde(default)]
-    flagged: bool,
+    flagged: Option<bool>,
     #[serde(default)]
     categories: BTreeMap<String, bool>,
     #[serde(default)]
@@ -442,6 +469,7 @@ mod tests {
             GuardrailHookPoint::Both,
             fail_open,
         )
+        .unwrap()
     }
 
     fn req(msg: &str) -> ChatFormat {
@@ -528,7 +556,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.category_thresholds.insert("violence".into(), 0.3);
-        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false);
+        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false).unwrap();
         match g.check_input(&req("x")).await {
             GuardrailVerdict::Block { reason, .. } => {
                 assert!(reason.contains("violence=0.400"), "reason: {reason}");
@@ -558,7 +586,7 @@ mod tests {
             .await;
         let mut c = cfg(&server.uri());
         c.category_thresholds.insert("violence".into(), 0.8);
-        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false);
+        let g = OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false).unwrap();
         assert_eq!(g.check_input(&req("x")).await, GuardrailVerdict::Allow);
     }
 
@@ -579,6 +607,32 @@ mod tests {
         );
         let closed = build(&server.uri(), false);
         assert!(closed.check_input(&req("x")).await.is_block());
+    }
+
+    /// A result without `flagged` decides nothing: it is a failed check,
+    /// unless thresholds read the scores. No result at all stays clean.
+    #[tokio::test]
+    async fn a_result_without_flagged_is_a_failed_check() {
+        let server = MockServer::builder().start().await;
+        let answers = |body: serde_json::Value| {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .up_to_n_times(3)
+        };
+        answers(json!({ "results": [{ "category_scores": { "violence": 0.4 } }] }))
+            .mount(&server)
+            .await;
+        answers(json!({ "results": [] })).mount(&server).await;
+        let closed = build(&server.uri(), false);
+        assert!(closed.check_input(&req("x")).await.is_block());
+        let open = build(&server.uri(), true);
+        assert!(open.check_input(&req("x")).await.is_bypass());
+        let mut c = cfg(&server.uri());
+        c.category_thresholds.insert("violence".into(), 0.8);
+        let scored =
+            OpenaiModerationGuardrail::new("t", &c, GuardrailHookPoint::Both, false).unwrap();
+        assert_eq!(scored.check_input(&req("x")).await, GuardrailVerdict::Allow);
+        assert_eq!(closed.check_input(&req("x")).await, GuardrailVerdict::Allow);
     }
 
     #[tokio::test]
@@ -610,6 +664,7 @@ mod tests {
         // outage must still block the OUTPUT hook.
         let g = build(&server.uri(), true);
         let resp = aisix_gateway::ChatResponse {
+            provider_fields: Default::default(),
             logprobs: None,
             more_choices: Vec::new(),
             id: "r".into(),
@@ -630,7 +685,8 @@ mod tests {
             &cfg(&server.uri()),
             GuardrailHookPoint::Input,
             false,
-        );
+        )
+        .unwrap();
         assert!(!g.runs_on_output());
     }
 
@@ -694,5 +750,38 @@ mod tests {
         })
         .await;
         assert_stall_logged(&logged, "openai moderation call failed", 200);
+    }
+
+    /// A 429 is three things: a rate that passes, a balance that does not come
+    /// back by waiting, and a text too big to ever fit.
+    #[tokio::test]
+    async fn a_429_is_told_apart_by_its_body() {
+        for (body, want) in [
+            (
+                json!({ "error": { "code": "rate_limit_exceeded", "message": "Rate limit reached" } }),
+                "openai_moderation_throttled",
+            ),
+            (
+                json!({ "error": { "code": "insufficient_quota", "message": "You exceeded your current quota" } }),
+                "openai_moderation_config_error",
+            ),
+            (
+                json!({ "error": { "code": "rate_limit_exceeded", "message": "Request too large for m on tokens per min" } }),
+                "openai_moderation_too_large",
+            ),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(429).set_body_json(body))
+                .mount(&server)
+                .await;
+            let g = build(&server.uri(), true);
+            assert_eq!(
+                g.check_input(&req("x")).await,
+                GuardrailVerdict::Bypass {
+                    reason: want.into()
+                },
+            );
+        }
     }
 }

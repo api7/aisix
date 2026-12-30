@@ -122,6 +122,9 @@ async function startBatchUpstream(): Promise<BatchUpstream> {
       if (req.method === "POST" && path === "/v1/files") {
         return json({ id: "file-drain-in", object: "file", purpose: "batch", filename: "in.jsonl" });
       }
+      if (req.method === "GET" && path === "/v1/files/file-drain-in/content") {
+        return res.end('{"custom_id":"r1","method":"POST","url":"/v1/chat/completions"}\n');
+      }
       if (req.method === "POST" && path === "/v1/batches") {
         return json({ id: "batch_drain", object: "batch", status: "validating", input_file_id: "file-drain-in" });
       }
@@ -156,6 +159,8 @@ async function startBatchUpstream(): Promise<BatchUpstream> {
       json({ error: { message: `no mock for ${req.method} ${path}` } });
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   upstream.baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   upstream.close = () => new Promise<void>((r) => server.close(() => r()));

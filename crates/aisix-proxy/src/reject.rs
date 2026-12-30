@@ -332,7 +332,6 @@ mod tests {
             listeners: Vec::new(),
             real_ip: Default::default(),
             request_id: Default::default(),
-            thread_per_core: None,
             workers: None,
             url_rewrites: Vec::new(),
             expose_debug_headers: false,

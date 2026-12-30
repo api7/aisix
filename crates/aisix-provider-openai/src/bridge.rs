@@ -43,10 +43,11 @@ use crate::overrides::{
     apply_param_constraints, apply_param_renames_tracking, extract_reasoning_field,
 };
 use crate::wire::{
-    build_request, embed_request_body, embed_response_into, messages_from,
-    messages_with_system_policy, response_into_chat_response_from, stream_chunk_into_chat_chunks,
+    build_request, drop_replayed_reasoning, embed_request_body, embed_response_into,
+    has_mid_instruction, is_mistral, messages_from, messages_with_system_policy,
+    response_into_chat_response_from, stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
-    OpenAiEmbedResponse, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
+    OpenAiEmbedResponse, OpenAiRequest, OpenAiResponse, OpenAiStreamChunk, ToolCallIndexer,
 };
 
 /// Whether this dispatch moves `max_tokens` to `max_completion_tokens`.
@@ -78,7 +79,8 @@ fn developer_role_mode(ctx: &BridgeContext) -> DeveloperRoleMode {
 /// The request with its tool-call thought signatures shaped for the target.
 /// Google's OpenAI-compatible endpoint (a key of the `google` provider)
 /// takes them in `extra_content.google.thought_signature`; every other
-/// target sees base ids only.
+/// target sees base ids only, and Mistral, whose schema refuses unknown
+/// fields, no signature field either.
 fn with_thought_signatures_for_target<'a>(
     req: std::borrow::Cow<'a, ChatFormat>,
     ctx: &BridgeContext,
@@ -90,6 +92,8 @@ fn with_thought_signatures_for_target<'a>(
         .eq_ignore_ascii_case("google")
     {
         aisix_gateway::tool_calls::chat_with_google_thought_signatures(req, &ctx.provider_key_id)
+    } else if crate::wire::is_mistral(&ctx.provider_key.provider) {
+        aisix_gateway::tool_calls::chat_without_google_fields(req)
     } else {
         aisix_gateway::tool_calls::chat_without_thought_signatures(req)
     }
@@ -240,6 +244,18 @@ impl OpenAiBridge {
 }
 
 fn chat_messages<'a>(
+    req: &'a ChatFormat,
+    ctx: &BridgeContext,
+    url: &EndpointUrl,
+) -> Vec<crate::wire::OpenAiMessage<'a>> {
+    let mut messages = chat_messages_as_sent(req, ctx, url);
+    if is_mistral(&ctx.provider_key.provider) {
+        drop_replayed_reasoning(&mut messages);
+    }
+    messages
+}
+
+fn chat_messages_as_sent<'a>(
     req: &'a ChatFormat,
     ctx: &BridgeContext,
     url: &EndpointUrl,
@@ -428,6 +444,35 @@ where
     }
 }
 
+/// The wire bytes of a chat request nothing rewrites, and whether it is a
+/// translated one with an instruction after its opening messages
+/// ([`translated_chat_has_mid_instruction`]). Written straight from the typed
+/// request, since a JSON tree of it would be one more copy of every image it
+/// carries. `None` when the provider key's settings rewrite the body, or the
+/// gateway owes its schema the strict closing: those work on the tree.
+pub fn unrewritten_chat_body(
+    req: &ChatFormat,
+    mut typed: OpenAiRequest<'_>,
+    renames_token_cap: bool,
+    key: &aisix_core::ProviderKey,
+) -> Option<Result<(Bytes, bool), BridgeError>> {
+    let rewritten = req.gateway_strict_schema
+        || key.request.as_ref().is_some_and(|r| r.rewrites_body())
+        || key
+            .response
+            .as_ref()
+            .is_some_and(|r| r.content_list_to_string);
+    if rewritten {
+        return None;
+    }
+    if renames_token_cap {
+        typed.rename_token_cap();
+    }
+    let mid_instruction =
+        req.translated_from_other_api && has_mid_instruction(typed.messages.iter().map(|m| m.role));
+    Some(outbound_bytes(&typed).map(|body| (body, mid_instruction)))
+}
+
 /// Convert the typed [`build_request`] output to a `serde_json::Value`
 /// and apply every [`RequestOverrides`] / [`ResponseOverrides`] field
 /// whose primitive lives in [`crate::overrides`]. Issue #302 §5 lays
@@ -448,6 +493,33 @@ fn prepare_outbound_body<'a, T: serde::Serialize>(
     close_strict_response_format_schema(&mut body, gateway_strict_schema);
     let messages_field = apply_outbound_overrides(&mut body, renames_token_cap, request, response);
     Ok((body, messages_field))
+}
+
+/// The wire bytes of a chat request, and whether it is a translated one
+/// with an instruction after its opening messages.
+fn chat_body(
+    req: &ChatFormat,
+    typed: OpenAiRequest<'_>,
+    ctx: &BridgeContext,
+) -> Result<(Bytes, bool), BridgeError> {
+    let key = &ctx.provider_key;
+    let renames_token_cap = renames_token_cap(ctx);
+    if let Some(body) = unrewritten_chat_body(req, typed.clone(), renames_token_cap, key) {
+        ctx.note_chat_audio_format(req.extra.get("audio"));
+        return body;
+    }
+    let (outbound, messages_field) = prepare_outbound_body(
+        &typed,
+        req.gateway_strict_schema,
+        renames_token_cap,
+        key.request.as_ref(),
+        key.response.as_ref(),
+    )?;
+    ctx.note_chat_audio_format(outbound.get("audio"));
+    Ok((
+        outbound_bytes(&outbound)?,
+        translated_chat_has_mid_instruction(req, &outbound, messages_field),
+    ))
 }
 
 /// The override pipeline [`prepare_outbound_body`] runs, on a body the
@@ -489,9 +561,54 @@ fn apply_outbound_overrides<'a>(
 /// The wire bytes of an outbound body. Called where the `Value` is a
 /// temporary, so it is gone before the upstream is awaited — see
 /// [`aisix_gateway::json_body`].
-fn outbound_bytes(body: &Value) -> Result<Bytes, BridgeError> {
+fn outbound_bytes(body: &impl serde::Serialize) -> Result<Bytes, BridgeError> {
     aisix_gateway::json_body(body)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))
+}
+
+/// The wire bytes of `body` with the key's request overrides applied. A key
+/// that configures none has `body` written as it is, without a copy of it
+/// built first.
+pub fn request_bytes(
+    body: &impl serde::Serialize,
+    key: &aisix_core::ProviderKey,
+) -> Result<Bytes, BridgeError> {
+    let (request, response) = (key.request.as_ref(), key.response.as_ref());
+    if request.is_some_and(|r| r.rewrites_body())
+        || response.is_some_and(|r| r.content_list_to_string)
+    {
+        outbound_bytes(&prepare_outbound_body(body, false, false, request, response)?.0)
+    } else {
+        outbound_bytes(body)
+    }
+}
+
+/// A request object written with `model` in place of its own `model`, or
+/// without one.
+pub struct WithModel<'a> {
+    pub body: &'a Value,
+    pub model: Option<&'a str>,
+}
+
+impl serde::Serialize for WithModel<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Value::Object(fields) = self.body else {
+            return self.body.serialize(s);
+        };
+        let mut map = s.serialize_map(None)?;
+        for (key, value) in fields {
+            if key != "model" {
+                map.serialize_entry(key, value)?;
+            } else if let Some(model) = self.model {
+                map.serialize_entry(key, model)?;
+            }
+        }
+        if let Some(model) = self.model.filter(|_| !fields.contains_key("model")) {
+            map.serialize_entry("model", model)?;
+        }
+        map.end()
+    }
 }
 
 /// Apply OpenAI strict mode's schema rule at the edge that declares it,
@@ -574,7 +691,7 @@ fn build_request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    apply_request_headers(&mut headers, hdr).note_auth_source("authorization");
+    apply_request_headers(&mut headers, hdr, "authorization");
     Ok(headers)
 }
 
@@ -611,18 +728,7 @@ impl Bridge for OpenAiBridge {
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, false);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                renames_token_cap(ctx),
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            (
-                outbound_bytes(&outbound)?,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -652,9 +758,12 @@ impl Bridge for OpenAiBridge {
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
 
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::OpenAI,
+                started,
+            )
+            .await?;
             Ok(
                 response_into_chat_response_from(parsed, &ctx.provider_key_id)
                     .with_fallback_service_tier(header_tier),
@@ -671,31 +780,18 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
         let mut request = embed_request_body(req, upstream);
-        // The OpenRouter embeddings API accepts the retrieval purpose.
-        // https://openrouter.ai/docs/api/api-reference/embeddings/submit-an-embedding-request
-        if ctx
-            .provider_key
-            .provider
-            .trim()
-            .eq_ignore_ascii_case("openrouter")
-        {
+        // OpenAI's own API defines neither field; NVIDIA NIM, Voyage,
+        // OpenRouter and others on this wire do.
+        if developer_role_mode(ctx) != DeveloperRoleMode::Preserve {
             request.input_type = req.input_type.as_deref();
+            request.embedding_types = req.embedding_types.as_ref();
         }
 
         // Apply the PK's request overrides (param_renames / param_constraints /
         // default_body_fields / default_headers) just like `chat()` — operators
         // expect them on every endpoint that key serves, not chat only (#867
         // consistency follow-up). No-op when the PK carries no overrides.
-        let body = outbound_bytes(
-            &prepare_outbound_body(
-                &request,
-                false,
-                false,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?
-            .0,
-        )?;
+        let body = request_bytes(&request, &ctx.provider_key)?;
         let headers = build_request_headers(key, &ctx.request_id, false, &ctx.header_ctx())?;
         let url = cached_endpoint_url(
             &ctx.provider_key_id,
@@ -715,7 +811,7 @@ impl Bridge for OpenAiBridge {
                 .body(body)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -723,9 +819,12 @@ impl Bridge for OpenAiBridge {
                 return Err(map_http_error(status, resp).await);
             }
 
-            let parsed: OpenAiEmbedResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI)
-                    .await?;
+            let parsed: OpenAiEmbedResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::OpenAI,
+                started,
+            )
+            .await?;
             Ok(embed_response_into(parsed))
         })
         .await
@@ -739,25 +838,15 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
-        let outbound = {
-            // Replace the `model` field with the upstream provider id.
-            let mut outbound = body.clone();
-            if let Some(obj) = outbound.as_object_mut() {
-                obj.insert(
-                    "model".to_string(),
-                    serde_json::Value::String(upstream.to_string()),
-                );
-            }
-            // Apply the PK's request overrides like `chat()` (#867 consistency
-            // follow-up); no-op when none are configured.
-            apply_outbound_overrides(
-                &mut outbound,
-                false,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            );
-            outbound_bytes(&outbound)?
-        };
+        // The PK's request overrides apply like `chat()` (#867 consistency
+        // follow-up).
+        let outbound = request_bytes(
+            &WithModel {
+                body,
+                model: Some(upstream),
+            },
+            &ctx.provider_key,
+        )?;
         let headers = build_request_headers(key, &ctx.request_id, false, &ctx.header_ctx())?;
 
         let url = cached_endpoint_url(
@@ -778,7 +867,7 @@ impl Bridge for OpenAiBridge {
                 .body(outbound)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -786,7 +875,8 @@ impl Bridge for OpenAiBridge {
                 return Err(map_http_error(status, resp).await);
             }
 
-            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI).await
+            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI, started)
+                .await
         })
         .await
     }
@@ -799,25 +889,15 @@ impl Bridge for OpenAiBridge {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
 
-        let outbound = {
-            // Replace the `model` field with the upstream provider id.
-            let mut outbound = body.clone();
-            if let Some(obj) = outbound.as_object_mut() {
-                obj.insert(
-                    "model".to_string(),
-                    serde_json::Value::String(upstream.to_string()),
-                );
-            }
-            // Apply the PK's request overrides like `chat()` (#867 consistency
-            // follow-up); no-op when none are configured.
-            apply_outbound_overrides(
-                &mut outbound,
-                false,
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            );
-            outbound_bytes(&outbound)?
-        };
+        // The PK's request overrides apply like `chat()` (#867 consistency
+        // follow-up).
+        let outbound = request_bytes(
+            &WithModel {
+                body,
+                model: Some(upstream),
+            },
+            &ctx.provider_key,
+        )?;
         let headers = build_request_headers(key, &ctx.request_id, false, &ctx.header_ctx())?;
 
         let url = cached_endpoint_url(
@@ -838,7 +918,7 @@ impl Bridge for OpenAiBridge {
                 .body(outbound)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
 
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
@@ -846,7 +926,8 @@ impl Bridge for OpenAiBridge {
                 return Err(map_http_error(status, resp).await);
             }
 
-            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI).await
+            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI, started)
+                .await
         })
         .await
     }
@@ -875,18 +956,7 @@ impl Bridge for OpenAiBridge {
         let (body, has_mid_instruction) = {
             let messages = chat_messages(&req, ctx, &url);
             let typed = build_request(&req, upstream, &messages, true);
-            let (outbound, messages_field) = prepare_outbound_body(
-                &typed,
-                req.gateway_strict_schema,
-                renames_token_cap(ctx),
-                ctx.provider_key.request.as_ref(),
-                ctx.provider_key.response.as_ref(),
-            )?;
-            ctx.note_chat_audio_format(&outbound);
-            (
-                outbound_bytes(&outbound)?,
-                translated_chat_has_mid_instruction(&req, &outbound, messages_field),
-            )
+            chat_body(&req, typed, ctx)?
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
@@ -950,7 +1020,10 @@ where
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
             for event in decoder.feed(chunk.as_ref()).map_err(|e| BridgeError::UpstreamDecode(e.to_string()))? {
                 match event {
-                    SseEvent::Done => break 'outer,
+                    SseEvent::Done => {
+                        aisix_gateway::read_out(stream);
+                        break 'outer;
+                    }
                     SseEvent::Data(payload) => {
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                         for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
@@ -1008,6 +1081,43 @@ fn parse_stream_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A body whose only change is `model` keeps its fields where the caller
+    /// put them, with or without overrides to apply.
+    #[test]
+    fn a_request_body_changes_model_in_place() {
+        let body = serde_json::json!({"n": 1, "model": "alias", "prompt": ["a"]});
+        let bare = serde_json::json!({"prompt": "a"});
+        let plain: aisix_core::ProviderKey = serde_json::from_value(
+            serde_json::json!({"display_name": "k", "api_key": "s", "provider": "openai"}),
+        )
+        .unwrap();
+        let mut overridden = plain.clone();
+        overridden.request =
+            serde_json::from_value(serde_json::json!({"default_body_fields": {"x": 1}})).unwrap();
+        let bytes = |body, model, key| {
+            String::from_utf8(
+                request_bytes(&WithModel { body, model }, key)
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        for (key, tail) in [(&plain, "}"), (&overridden, r#","x":1}"#)] {
+            assert_eq!(
+                bytes(&body, Some("up"), key),
+                format!(r#"{{"n":1,"model":"up","prompt":["a"]{tail}"#)
+            );
+            assert_eq!(
+                bytes(&body, None, key),
+                format!(r#"{{"n":1,"prompt":["a"]{tail}"#)
+            );
+            assert_eq!(
+                bytes(&bare, Some("up"), key),
+                format!(r#"{{"prompt":"a","model":"up"{tail}"#)
+            );
+        }
+    }
 
     // ── strict structured outputs at the OpenAI edge ──────────────────
 
@@ -1133,6 +1243,64 @@ mod tests {
             r#"{{"display_name": "openai-prod", "api_key": "sk-test", "api_base": "{base}"}}"#
         );
         Arc::new(serde_json::from_str(&cfg).unwrap())
+    }
+
+    /// A request nothing rewrites skips the JSON tree; what goes out must
+    /// be what the tree would have carried.
+    #[test]
+    fn a_body_written_directly_holds_what_the_tree_holds() {
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+        let mixed = serde_json::json!([
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]},
+            {"role": "assistant", "content": null, "refusal": null, "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "c", "content": "done"},
+            {"role": "developer", "content": "d"},
+        ]);
+        let fields = [
+            serde_json::json!({}),
+            serde_json::json!({"max_tokens": 7, "temperature": 0.7, "top_p": 1}),
+            serde_json::json!({"max_tokens": 7, "max_completion_tokens": 9, "tools": tools}),
+            serde_json::json!({"max_tokens": 7, "max_completion_tokens": null}),
+            serde_json::json!({"stream_options": {"include_obfuscation": false}, "seed": 1}),
+        ];
+        let key: aisix_core::ProviderKey =
+            serde_json::from_value(serde_json::json!({"display_name": "k", "api_key": "k"}))
+                .unwrap();
+        for extra in fields {
+            for (renames, stream, translated) in [
+                (true, false, false),
+                (true, true, true),
+                (false, false, true),
+                (false, true, false),
+            ] {
+                let mut body = extra.clone();
+                body["model"] = "alias".into();
+                body["messages"] = mixed.clone();
+                let mut req: ChatFormat = serde_json::from_value(body).unwrap();
+                req.translated_from_other_api = translated;
+                let messages = messages_from(&req, DeveloperRoleMode::Preserve);
+                let typed = build_request(&req, "gpt-x", &messages, stream);
+                let (tree, field) =
+                    prepare_outbound_body(&typed, false, renames, None, None).unwrap();
+                let mid = translated_chat_has_mid_instruction(&req, &tree, field);
+                let (bytes, direct_mid) = unrewritten_chat_body(&req, typed, renames, &key)
+                    .expect("no rewrite is configured")
+                    .unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), tree);
+                assert_eq!(direct_mid, mid);
+                let text = std::str::from_utf8(&bytes).unwrap();
+                assert!(
+                    text.matches("\"max_completion_tokens\"").count() <= 1,
+                    "{text}"
+                );
+            }
+        }
     }
 
     fn sample_ctx(base: &str) -> BridgeContext {
@@ -2200,6 +2368,7 @@ data: {\"error\":{\"message\":\"The server had an error processing your request\
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         bridge
             .embed(&request, &ctx)

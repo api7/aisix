@@ -111,6 +111,8 @@ describe("Gemini ingress thought-signature origin", () => {
           : { role: "assistant", content: null, tool_calls: [call] },
         finish_reason: answered ? "stop" : "tool_calls" }] }));
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
     const base = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
     app = await spawnApp();

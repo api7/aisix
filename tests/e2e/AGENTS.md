@@ -26,6 +26,17 @@ Two things the gate must not be:
   Prefer a gate that cannot throw (`ProxyClient.listModels`) over a `try/catch`
   around an SDK call.
 
+## `/status/config` lags the snapshot requests are served from
+
+The supervisor publishes a batch's snapshot before it records that batch in
+`/status/config`, so a request that sees a new row says nothing about the
+status counts. Read `applied.resource_counts` through
+`waitStatusConfigSynced(app.metricsUrl, ...seeds)` (`harness/seed.ts`), passing
+a `SeedClient` for every prefix written to: it returns counts that include
+every write made under those prefixes before the call. Polling a count until
+it reaches an expected value is fine; a baseline read once and later compared
+against is the race.
+
 ## A log line is never readable when the request that produced it returns
 
 The gateway hands every event to a bounded queue drained by a dedicated
@@ -49,6 +60,14 @@ barrier that provably follows the last line it is counting, not a wait for
 the first. The barrier is a later request's own access-log line: whatever
 that request's predecessors wrote is ahead of it in the queue.
 
+## A test that waits for an exported event belongs in `test.concurrent`
+
+The gateway's exporters flush on an interval, so a test that reads its usage
+event back waits most of a second for it, and a file with hundreds of them
+runs for minutes one at a time. Give each test its own model, key or request
+id to find its event by, and mark it concurrent; a test that asserts over
+everything a mock received has to stay sequential.
+
 ## etcd is per-fork, and on CI it must be there
 
 CI runs one etcd cluster per vitest fork and hands each fork its own
@@ -62,10 +81,11 @@ otherwise copy:
   `AISIX_E2E_ETCD*` or writing a loopback literal on a port CI publishes
   its etcd clusters on; any other port passes it.
 
-- **`ping()` throws on CI**, so the familiar
-  `if (!(await etcd.ping())) ctx.skip()` prologue is a local-only escape
-  hatch there; do not add a second `if (process.env.CI) throw` beside
-  it. The skip exists for a developer with no etcd running. On CI a
+- **`ping()` throws on CI**, and locally once an endpoint is named in the
+  environment, so the familiar
+  `if (!(await etcd.ping())) ctx.skip()` prologue is an escape hatch only
+  for a developer with no etcd running; do not add a second
+  `if (process.env.CI) throw` beside it. On CI a
   skipped file contributes no assertions while the leg still reports
   green, and with a cluster per fork one dead endpoint would take out
   only the share of the suite bound to it — quietly.

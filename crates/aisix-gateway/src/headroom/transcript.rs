@@ -2,20 +2,65 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use bytes::Bytes;
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{json, Value};
 
 use super::{responses_view, Failure, Wire, RETRIEVE};
+use crate::instructions::USER_ANNOTATION;
+
+const IDENTITY: [&str; 6] = ["role", "type", "id", "call_id", "tool_call_id", "name"];
+
+/// A text of one history row that may be compressed.
+struct Slot {
+    row: usize,
+    /// JSON pointer within the row.
+    path: String,
+    /// `path` holds a list of text blocks that goes out as one text: Headroom
+    /// joins the blocks of a Messages tool result when it compresses them.
+    joined: bool,
+}
+
+impl Slot {
+    fn text<'a>(&self, row: &'a Value) -> Option<Cow<'a, str>> {
+        let value = row.pointer(&self.path)?;
+        if self.joined {
+            join_blocks(value.as_array()?).map(Cow::Owned)
+        } else {
+            value.as_str().map(Cow::Borrowed)
+        }
+    }
+
+    fn write(&self, row: &mut Value, text: &str) {
+        if let Some(slot) = row.pointer_mut(&self.path) {
+            *slot = if self.joined {
+                json!([{"type": "text", "text": text}])
+            } else {
+                json!(text)
+            };
+        }
+    }
+}
 
 pub(super) struct Transcript {
     original: Value,
     wire: Wire,
     key: &'static str,
-    slots: Vec<String>,
+    slots: Vec<Slot>,
     frozen: usize,
+    auto_cache_markers: bool,
 }
 
 impl Transcript {
-    pub(super) fn new(wire: Wire, original: Value) -> Option<Self> {
+    /// `question`: the text of the user's latest turn, when the last user
+    /// row of the body is not it ([`super::note_question`]).
+    /// `auto_cache_markers`: the breakpoints are the gateway's own
+    /// ([`super::note_auto_cache_markers`]) and freeze nothing.
+    pub(super) fn new(
+        wire: Wire,
+        original: Value,
+        question: Option<&str>,
+        auto_cache_markers: bool,
+    ) -> Option<Self> {
         if original.get("background").and_then(Value::as_bool) == Some(true) {
             return None;
         }
@@ -28,9 +73,26 @@ impl Transcript {
         {
             rows.len()
         } else {
-            rows.iter().rposition(has_breakpoint).map_or(0, |i| i + 1)
+            // The provider verifies a signed thinking block against everything
+            // before it, so nothing there may change once it is signed.
+            let signed = rows.iter().rposition(holds_signed_thinking).unwrap_or(0);
+            rows.iter()
+                .rposition(|row| !auto_cache_markers && has_breakpoint(row))
+                .map_or(signed, |i| signed.max(i + 1))
         };
-        let latest_user = rows.iter().rposition(is_user);
+        let latest_user = question
+            .and_then(|text| {
+                rows.iter()
+                    .rposition(|row| is_user(row) && holds_text(row, text))
+            })
+            .or_else(|| rows.iter().rposition(is_user));
+        // A client may add a reminder after a tool result, which then is the
+        // last user row; the question it works on is further up.
+        let question = latest_user.and_then(|latest| {
+            (0..=latest)
+                .rev()
+                .find(|&i| is_user(&rows[i]) && !follows_tool_result(rows, i))
+        });
         let latest_assistant = rows.iter().rposition(is_assistant);
         // A tool exchange is protected as a whole: the results of a call made
         // in the cached prefix, by the latest assistant turn, or alongside a
@@ -57,6 +119,7 @@ impl Transcript {
         let mut slots = Vec::new();
         for (i, row) in rows.iter().enumerate().skip(frozen) {
             if Some(i) == latest_user
+                || Some(i) == question
                 || is_tool_media(row)
                 || is_assistant(row)
                 || matches!(row["role"].as_str(), Some("system" | "developer"))
@@ -64,27 +127,37 @@ impl Transcript {
             {
                 continue;
             }
-            let path = format!("/{key}/{i}");
+            let mut push = |path: String, joined: bool| {
+                slots.push(Slot {
+                    row: i,
+                    path,
+                    joined,
+                });
+            };
             if wire == Wire::Responses && row["type"].as_str().is_some_and(is_responses_tool_result)
             {
-                text_slots(&row["output"], &format!("{path}/output"), &mut slots);
+                text_slots(&row["output"], "/output", &mut push);
             } else if wire == Wire::Gemini {
-                native_slots(row, &path, "parts", "functionResponse", &mut slots, &pinned);
+                native_slots(row, "parts", "functionResponse", &mut push, &pinned);
             } else if wire == Wire::Converse {
-                native_slots(row, &path, "content", "toolResult", &mut slots, &pinned);
+                native_slots(row, "content", "toolResult", &mut push, &pinned);
             } else if matches!(row["role"].as_str(), Some("user" | "tool" | "function")) {
-                text_slots(&row["content"], &format!("{path}/content"), &mut slots);
+                text_slots(&row["content"], "/content", &mut push);
                 if wire == Wire::Messages {
                     if let Some(parts) = row["content"].as_array() {
                         for (j, part) in parts.iter().enumerate() {
                             if part["type"] == "tool_result"
                                 && !result_id(part).is_some_and(|id| pinned.contains(id))
                             {
-                                text_slots(
-                                    &part["content"],
-                                    &format!("{path}/content/{j}/content"),
-                                    &mut slots,
-                                );
+                                let path = format!("/content/{j}/content");
+                                if part["content"]
+                                    .as_array()
+                                    .is_some_and(|b| b.len() > 1 && join_blocks(b).is_some())
+                                {
+                                    push(path, true);
+                                } else {
+                                    text_slots(&part["content"], &path, &mut push);
+                                }
                             }
                         }
                     }
@@ -97,6 +170,7 @@ impl Transcript {
             key,
             slots,
             frozen,
+            auto_cache_markers,
         })
     }
 
@@ -123,96 +197,111 @@ impl Transcript {
                 .any(|tool| tool_name(tool) == Some(RETRIEVE))
     }
 
-    pub(super) fn payload(&self, model: &str, relay_wire: Wire, redrive: bool) -> Value {
-        let original = &self.original;
-        let mut payload = json!({
-            "model": model,
-            "config": {"frozen_message_count": self.frozen},
-            "gateway": {"can_redrive": redrive, "can_relay_response": false, "session_affinity": true},
-        });
-        let history = self.headroom_view();
-        if relay_wire != self.wire {
-            payload["messages"] = responses_view::input_as_messages(&history);
-        } else {
-            payload[self.key] = history;
+    pub(super) fn payload<'a>(
+        &'a self,
+        model: &'a str,
+        relay_wire: Wire,
+        redrive: bool,
+    ) -> Payload<'a> {
+        Payload {
+            transcript: self,
+            model,
+            relay_wire,
+            redrive,
         }
-        // Anthropic's body can be ambiguous when all messages are strings.
-        // Keep the protocol discriminator without sending the system prompt.
-        if self.wire == Wire::Messages {
-            payload["system"] = json!("");
-        }
-        if let Some(stream) = original.get("stream") {
-            payload["stream"] = stream.clone();
-        }
-        if redrive {
-            payload["config"]["mode"] = json!("ccr");
-        }
-        payload
+    }
+
+    fn rows(&self) -> &[Value] {
+        self.original[self.key]
+            .as_array()
+            .expect("initialized with a transcript")
     }
 
     /// Headroom sees only the slots that [`Self::compressed`] copies back.
     /// Every other string becomes a stub that keeps the transcript's shape,
     /// so its compression, retrieval markers and token counts cover exactly
     /// the text that can reach the provider compressed.
-    fn headroom_view(&self) -> Value {
-        let mut history = self.original[self.key].clone();
-        stub_strings(&mut history);
-        let prefix = self.key.len() + 1;
-        for path in &self.slots {
-            if let (Some(slot), Some(text)) = (
-                history.pointer_mut(&path[prefix..]),
-                self.original.pointer(path),
-            ) {
-                slot.clone_from(text);
+    fn headroom_view(&self, i: usize, row: &Value) -> Value {
+        let mut view = stubbed(row, true);
+        if self.auto_cache_markers {
+            remove_breakpoints(&mut view);
+        }
+        let first = self.slots.partition_point(|slot| slot.row < i);
+        for slot in self.slots[first..].iter().take_while(|slot| slot.row == i) {
+            if let Some(text) = slot.text(row) {
+                slot.write(&mut view, &text);
             }
         }
-        history
+        view
+    }
+
+    /// Whether a text sent to Headroom already held this retrieval hash.
+    pub(super) fn sent_hash(&self, hash: &str) -> bool {
+        let hash = hash.to_ascii_lowercase();
+        self.slots.iter().any(|slot| {
+            slot.text(&self.rows()[slot.row])
+                .is_some_and(|text| text.to_ascii_lowercase().contains(&hash))
+        })
     }
 
     pub(super) fn compressed(
         self,
-        payload: &Value,
         answer: &Value,
         relay_wire: Wire,
         retrieval: bool,
     ) -> Result<Bytes, Failure> {
         let key = history_key(relay_wire);
         let from = answer[key].as_array().ok_or(Failure::InvalidAnswer)?;
-        let originals = payload[key]
-            .as_array()
-            .expect("initialized with a transcript");
+        let projected = relay_wire != self.wire;
+        let originals = self.rows();
+        let same = |before: &Value, after: &Value| {
+            if projected {
+                same_identity(&responses_view::item_as_message(before), after)
+            } else {
+                same_identity(before, after)
+            }
+        };
         if from.len() != originals.len()
             || originals
                 .iter()
                 .zip(from)
-                .any(|(before, after)| !same_identity(before, after))
+                .any(|(before, after)| !same(before, after))
         {
             return Err(Failure::InvalidAnswer);
         }
         let mut output = self.original;
-        let projected = relay_wire != self.wire;
-        for path in &self.slots {
-            let before = output
-                .pointer(path)
-                .and_then(Value::as_str)
-                .ok_or(Failure::InvalidAnswer)?;
+        let rows = output[self.key]
+            .as_array_mut()
+            .ok_or(Failure::InvalidAnswer)?;
+        for slot in &self.slots {
+            let row = &mut rows[slot.row];
             let answer_path = if projected {
-                Cow::Owned(responses_view::compressed_slot(path))
+                Cow::Owned(responses_view::compressed_slot(&slot.path))
             } else {
-                Cow::Borrowed(path.as_str())
+                Cow::Borrowed(slot.path.as_str())
             };
-            let after = answer
-                .pointer(&answer_path)
-                .and_then(Value::as_str)
-                .ok_or(Failure::InvalidAnswer)?;
-            if !retrieval && after != before && after.contains("<<ccr:") {
+            let after = from[slot.row].pointer(&answer_path);
+            let after = if slot.joined {
+                after.and_then(|blocks| match blocks.as_array()?.as_slice() {
+                    [block] => block["text"].as_str(),
+                    _ => None,
+                })
+            } else {
+                after.and_then(Value::as_str)
+            };
+            // A text the answer does not hold where it was sent stays as it is.
+            let (Some(before), Some(after)) = (slot.text(row), after) else {
+                continue;
+            };
+            if after.is_empty() || after == before {
+                continue;
+            }
+            if !retrieval && adds_marker(&before, after) {
                 return Err(Failure::InvalidAnswer);
             }
             // Wire metadata, including call ids and signatures, always
             // comes from the original request. Only these text slots move.
-            if after != before && !after.is_empty() {
-                *output.pointer_mut(path).ok_or(Failure::InvalidAnswer)? = json!(after);
-            }
+            slot.write(row, after);
         }
         if retrieval {
             let tools = output
@@ -244,6 +333,106 @@ impl Transcript {
         }
         encode(&output)
     }
+}
+
+/// The compression request. History rows are built one at a time while it is
+/// written out, so the transcript is never held a second time as a tree.
+pub(super) struct Payload<'a> {
+    transcript: &'a Transcript,
+    model: &'a str,
+    relay_wire: Wire,
+    redrive: bool,
+}
+
+impl Serialize for Payload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let transcript = self.transcript;
+        let mut config = json!({"frozen_message_count": transcript.frozen});
+        if self.redrive {
+            config["mode"] = json!("ccr");
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("model", self.model)?;
+        map.serialize_entry("config", &config)?;
+        map.serialize_entry(
+            "gateway",
+            &json!({"can_redrive": self.redrive, "can_relay_response": false, "session_affinity": true}),
+        )?;
+        map.serialize_entry(history_key(self.relay_wire), &Rows(self))?;
+        // A body whose messages are all strings fits both message protocols,
+        // and Headroom then picks one by the model's name. Name the protocol
+        // without sending the system prompt or the application's tools.
+        match self.relay_wire {
+            Wire::Messages => map.serialize_entry("system", "")?,
+            Wire::Chat => map.serialize_entry(
+                "tools",
+                &json!([{"type": "function", "function": {
+                    "name": "gateway_placeholder",
+                    "parameters": {"type": "object", "properties": {}},
+                }}]),
+            )?,
+            _ => {}
+        }
+        if let Some(stream) = transcript.original.get("stream") {
+            map.serialize_entry("stream", stream)?;
+        }
+        map.end()
+    }
+}
+
+struct Rows<'a>(&'a Payload<'a>);
+
+impl Serialize for Rows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Payload {
+            transcript,
+            relay_wire,
+            ..
+        } = self.0;
+        serializer.collect_seq(transcript.rows().iter().enumerate().map(|(i, row)| {
+            let view = transcript.headroom_view(i, row);
+            if *relay_wire == transcript.wire {
+                view
+            } else {
+                responses_view::item_as_message(&view)
+            }
+        }))
+    }
+}
+
+/// Whether `after` holds a retrieval marker that `before` did not.
+fn adds_marker(before: &str, after: &str) -> bool {
+    const MARKER: &str = "<<ccr:";
+    let after = after.to_ascii_lowercase();
+    if !after.contains(MARKER) {
+        return false;
+    }
+    let before = before.to_ascii_lowercase();
+    after.match_indices(MARKER).any(|(start, _)| {
+        let hash = &after[start + MARKER.len()..];
+        let end = hash
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(hash.len());
+        let marker = &after[start..start + MARKER.len() + end];
+        !before.match_indices(marker).any(|(at, _)| {
+            !before[at + marker.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        })
+    })
+}
+
+/// One text for a list made of text blocks alone, joined as Headroom does.
+fn join_blocks(blocks: &[Value]) -> Option<String> {
+    let mut joined = String::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if block["type"] != "text" {
+            return None;
+        }
+        joined.push_str(block["text"].as_str()?);
+        if i + 1 < blocks.len() && !joined.is_empty() && !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+    }
+    Some(joined)
 }
 
 pub(super) fn redrive(
@@ -343,9 +532,15 @@ fn history_key(wire: Wire) -> &'static str {
 fn same_identity(before: &Value, after: &Value) -> bool {
     before.is_object()
         && after.is_object()
-        && ["role", "type", "id", "call_id", "tool_call_id", "name"]
-            .iter()
-            .all(|key| before.get(key) == after.get(key))
+        && IDENTITY.iter().all(|key| before.get(key) == after.get(key))
+}
+
+/// What [`same_identity`] reads of a row, without its content.
+pub(super) fn identity(row: &Value) -> Value {
+    IDENTITY
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), row.get(key)?.clone())))
+        .collect()
 }
 
 fn has_breakpoint(value: &Value) -> bool {
@@ -360,6 +555,21 @@ fn has_breakpoint(value: &Value) -> bool {
     }
 }
 
+/// Take the breakpoints off, keeping every content item in its place.
+fn remove_breakpoints(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.shift_remove("cache_control");
+            object.shift_remove("cachePoint");
+            if let Some(content) = object.get_mut("content") {
+                remove_breakpoints(content);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(remove_breakpoints),
+        _ => {}
+    }
+}
+
 /// The user message a Chat Completions conversion inserts to carry a run
 /// of tool results' media: part of that tool exchange, not a user turn.
 fn is_tool_media(row: &Value) -> bool {
@@ -369,19 +579,91 @@ fn is_tool_media(row: &Value) -> bool {
 }
 
 fn is_user(row: &Value) -> bool {
-    !is_tool_media(row)
-        && row["role"] == "user"
-        && (row["content"].as_str().is_some()
-            || row["content"].as_array().is_some_and(|parts| {
-                parts
-                    .iter()
-                    .any(|part| part["type"] != "tool_result" && part.get("toolResult").is_none())
+    if row["role"] != "user" || is_tool_media(row) {
+        return false;
+    }
+    if let Some(text) = row["content"].as_str() {
+        return !text.starts_with(USER_ANNOTATION);
+    }
+    // Same-role rows are merged, so an operator instruction can follow the
+    // user's own parts. Nothing from its annotation on makes a user turn.
+    let own = |key: &str| {
+        row[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take_while(|part| !is_annotation(part))
+    };
+    // Converse carries a tool result's images beside it.
+    if own("content").any(|part| part.get("toolResult").is_some()) {
+        return own("content").any(|part| part_text(part).is_some());
+    }
+    own("content").any(|part| part["type"] != "tool_result")
+        || own("parts").any(|part| part.get("functionResponse").is_none())
+}
+
+/// Whether the user row `rows[i]` comes with or after the results of the
+/// calls the assistant is waiting for, instead of opening a turn.
+fn follows_tool_result(rows: &[Value], i: usize) -> bool {
+    rows[..=i]
+        .iter()
+        .rev()
+        .take_while(|row| !is_assistant(row))
+        .any(is_tool_result)
+}
+
+fn is_tool_result(row: &Value) -> bool {
+    matches!(row["role"].as_str(), Some("tool" | "function"))
+        || row["type"].as_str().is_some_and(is_responses_tool_result)
+        || [&row["content"], &row["parts"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|part| {
+                part["type"] == "tool_result"
+                    || part.get("toolResult").is_some()
+                    || part.get("functionResponse").is_some()
             })
-            || row["parts"].as_array().is_some_and(|parts| {
-                parts
-                    .iter()
-                    .any(|part| part.get("functionResponse").is_none())
-            }))
+}
+
+/// Whether a row replays thinking its provider signed: a Messages or
+/// Converse block, or a Chat reasoning part.
+fn holds_signed_thinking(row: &Value) -> bool {
+    row["content"].as_array().into_iter().flatten().any(|part| {
+        part["type"] == "redacted_thinking"
+            || crate::chat::reasoning_part_slots(part)
+                .iter()
+                .any(|slot| slot.signed)
+            || part.get("reasoningContent").is_some_and(|reasoning| {
+                reasoning.get("redactedContent").is_some()
+                    || reasoning
+                        .pointer("/reasoningText/signature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|signature| !signature.is_empty())
+            })
+    })
+}
+
+fn part_text(part: &Value) -> Option<&str> {
+    part["text"]
+        .as_str()
+        .or_else(|| part.pointer("/guardContent/text/text")?.as_str())
+}
+
+/// The part that opens an instruction a protocol conversion sent as a user
+/// message ([`crate::instructions`]).
+fn is_annotation(part: &Value) -> bool {
+    part_text(part).is_some_and(|text| text.starts_with(USER_ANNOTATION))
+}
+
+/// Whether `text` is the row's content or one of its text parts.
+fn holds_text(row: &Value, text: &str) -> bool {
+    row["content"] == text
+        || [&row["content"], &row["parts"]]
+            .into_iter()
+            .filter_map(Value::as_array)
+            .flatten()
+            .any(|part| part_text(part) == Some(text))
 }
 
 fn is_assistant(row: &Value) -> bool {
@@ -408,9 +690,10 @@ fn calls(row: &Value) -> Vec<(&str, &str)> {
     }
     if let Some(tools) = row["tool_calls"].as_array() {
         calls.extend(tools.iter().filter_map(|tool| {
-            tool["id"]
-                .as_str()
-                .zip(tool.pointer("/function/name").and_then(Value::as_str))
+            let name = tool
+                .pointer("/function/name")
+                .or_else(|| tool.pointer("/custom/name"));
+            tool["id"].as_str().zip(name.and_then(Value::as_str))
         }));
     }
     if let Some(content) = row["content"].as_array() {
@@ -434,13 +717,20 @@ fn calls(row: &Value) -> Vec<(&str, &str)> {
     calls
 }
 
-fn result_id(row: &Value) -> Option<&str> {
+/// The id of the call a tool result answers. A `local_shell_call_output`
+/// names it in `id`; on any other output item `id` is the output's own.
+pub(super) fn result_id(row: &Value) -> Option<&str> {
     if row["role"] == "function" {
         return row["name"].as_str();
     }
     ["tool_call_id", "tool_use_id", "call_id"]
         .into_iter()
         .find_map(|field| row[field].as_str())
+        .or_else(|| {
+            (row["type"] == "local_shell_call_output")
+                .then(|| row["id"].as_str())
+                .flatten()
+        })
 }
 
 fn continuation_result_ids(wire: Wire, row: &Value) -> impl Iterator<Item = Option<&str>> {
@@ -470,37 +760,38 @@ pub(super) fn is_responses_tool_result(kind: &str) -> bool {
 
 fn native_slots(
     row: &Value,
-    path: &str,
     key: &str,
     result_key: &str,
-    slots: &mut Vec<String>,
+    push: &mut impl FnMut(String, bool),
     pinned: &HashSet<&str>,
 ) {
-    if let Some(parts) = row[key].as_array() {
-        for (j, part) in parts.iter().enumerate() {
-            let path = format!("{path}/{key}/{j}");
-            if part["text"].is_string() {
-                slots.push(format!("{path}/text"));
-            } else if let Some(result) = part.get(result_key) {
-                if ["toolUseId", "id", "name"]
-                    .into_iter()
-                    .find_map(|key| result[key].as_str())
-                    .is_some_and(|id| pinned.contains(id))
-                {
-                    continue;
-                }
-                if result_key == "toolResult" {
-                    text_slots(
-                        &result["content"],
-                        &format!("{path}/toolResult/content"),
-                        slots,
-                    );
-                } else if let Some(response) = result["response"].as_object() {
-                    for (field, value) in response {
-                        if value.is_string() {
-                            let field = field.replace('~', "~0").replace('/', "~1");
-                            slots.push(format!("{path}/functionResponse/response/{field}"));
-                        }
+    let mut annotated = false;
+    for (j, part) in row[key].as_array().into_iter().flatten().enumerate() {
+        annotated |= is_annotation(part);
+        let path = format!("/{key}/{j}");
+        if part["text"].is_string() {
+            if !annotated {
+                push(format!("{path}/text"), false);
+            }
+        } else if let Some(result) = part.get(result_key) {
+            if ["toolUseId", "id", "name"]
+                .into_iter()
+                .find_map(|key| result[key].as_str())
+                .is_some_and(|id| pinned.contains(id))
+            {
+                continue;
+            }
+            if result_key == "toolResult" {
+                text_slots(
+                    &result["content"],
+                    &format!("{path}/toolResult/content"),
+                    push,
+                );
+            } else if let Some(response) = result["response"].as_object() {
+                for (field, value) in response {
+                    if value.is_string() {
+                        let field = field.replace('~', "~0").replace('/', "~1");
+                        push(format!("{path}/functionResponse/response/{field}"), false);
                     }
                 }
             }
@@ -512,36 +803,45 @@ fn native_slots(
 /// Tool inputs and outputs are payloads, so their keys are never identity.
 /// Tool inputs become empty: Headroom pairs calls by argument values such as
 /// a file path, and identical stubs would make unrelated calls look related.
-fn stub_strings(value: &mut Value) {
-    stub(value, true);
-}
-
-fn stub(value: &mut Value, structural: bool) {
+fn stubbed(value: &Value, structural: bool) -> Value {
     match value {
-        Value::String(text) => ".".clone_into(text),
-        Value::Array(items) => items.iter_mut().for_each(|item| stub(item, structural)),
-        Value::Object(fields) => {
-            for (key, field) in fields {
-                match key.as_str() {
+        Value::String(_) => json!("."),
+        Value::Array(items) => items.iter().map(|item| stubbed(item, structural)).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(key, field)| {
+                let stub = match key.as_str() {
                     "role" | "type" | "id" | "call_id" | "tool_call_id" | "tool_use_id"
                     | "toolUseId" | "name"
-                        if structural => {}
-                    "arguments" if field.is_string() => *field = json!("{}"),
-                    "args" | "input" if field.is_object() => *field = json!({}),
-                    "args" | "input" | "response" | "json" | "action" => stub(field, false),
-                    _ => stub(field, structural),
-                }
-            }
-        }
-        _ => {}
+                        if structural =>
+                    {
+                        field.clone()
+                    }
+                    "arguments" if field.is_string() => json!("{}"),
+                    "args" | "input" if field.is_object() => json!({}),
+                    "args" | "input" | "response" | "json" | "action" => stubbed(field, false),
+                    _ => stubbed(field, structural),
+                };
+                (key.clone(), stub)
+            })
+            .collect(),
+        _ => value.clone(),
     }
 }
 
-fn text_slots(content: &Value, path: &str, slots: &mut Vec<String>) {
-    if content.is_string() {
-        slots.push(path.to_owned());
+/// An instruction sent as a user message is not offered, nor is any text
+/// merged behind it: where the instruction ends cannot be told.
+fn text_slots(content: &Value, path: &str, push: &mut impl FnMut(String, bool)) {
+    if let Some(text) = content.as_str() {
+        if !text.starts_with(USER_ANNOTATION) {
+            push(path.to_owned(), false);
+        }
     } else if let Some(parts) = content.as_array() {
-        for (i, part) in parts.iter().enumerate() {
+        for (i, part) in parts
+            .iter()
+            .enumerate()
+            .take_while(|(_, part)| !is_annotation(part))
+        {
             if part["text"].is_string()
                 && (part.get("type").is_none()
                     || matches!(
@@ -549,7 +849,7 @@ fn text_slots(content: &Value, path: &str, slots: &mut Vec<String>) {
                         Some("text" | "input_text" | "output_text")
                     ))
             {
-                slots.push(format!("{path}/{i}/text"));
+                push(format!("{path}/{i}/text"), false);
             }
         }
     }
@@ -605,6 +905,11 @@ pub(super) fn calls_retrieve(wire: Wire, response: &Value) -> bool {
 mod tests {
     use super::*;
 
+    fn payload_of(wire: Wire, body: Value, question: Option<&str>) -> Value {
+        let transcript = Transcript::new(wire, body, question, false).unwrap();
+        serde_json::to_value(transcript.payload("model", wire, false)).unwrap()
+    }
+
     // The latest tool result, the current prompt and every other protected
     // row reach Headroom only as stubs, including tool payload keys and
     // Responses calls that carry no tool name.
@@ -640,13 +945,8 @@ mod tests {
             (Wire::Converse, converse),
             (Wire::Responses, responses),
         ] {
-            let sent = Transcript::new(wire, body)
-                .unwrap()
-                .payload("model", wire, false)
-                .to_string();
-            for kept in ["older question", "older result"] {
-                assert!(sent.contains(kept), "{sent}");
-            }
+            let sent = payload_of(wire, body, None).to_string();
+            assert!(sent.contains("older result"), "{sent}");
             for stubbed in [
                 "assistant text",
                 "latest call",
@@ -656,6 +956,40 @@ mod tests {
                 assert!(!sent.contains(stubbed), "{sent}");
             }
         }
+    }
+
+    #[test]
+    fn a_chat_custom_tool_result_is_pinned_like_a_function_result() {
+        let body = json!({"messages": [
+            {"role": "user", "content": "question"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "custom", "custom": {"name": "exec", "input": "ls"}}
+            ]},
+            {"role": "tool", "tool_call_id": "a", "content": "latest result"},
+            {"role": "tool", "tool_call_id": "z", "content": "unrelated result"}
+        ]});
+        let sent = payload_of(Wire::Chat, body, None).to_string();
+        assert!(!sent.contains("latest result"), "{sent}");
+        assert!(sent.contains("unrelated result"), "{sent}");
+    }
+
+    /// A local shell result names its call in `id`; the `id` of any other
+    /// result is its own and never pins it.
+    #[test]
+    fn a_local_shell_result_is_matched_to_its_call_by_id() {
+        let body = json!({"input": [
+            {"role": "user", "content": "question"},
+            {"type": "local_shell_call", "id": "lsh_1", "call_id": "b", "action": {"type": "exec", "command": ["ls"]}},
+            {"type": "local_shell_call_output", "id": "b", "output": "latest result"},
+            {"type": "function_call_output", "id": "b", "output": "unrelated result"}
+        ]});
+        let sent = payload_of(Wire::Responses, body, None).to_string();
+        assert!(!sent.contains("latest result"), "{sent}");
+        assert!(sent.contains("unrelated result"), "{sent}");
+        let view = responses_view::item_as_message(
+            &json!({"type": "local_shell_call_output", "id": "b", "output": "x"}),
+        );
+        assert_eq!(view["tool_call_id"], "b");
     }
 
     /// The user message carrying converted tool media neither takes the
@@ -676,13 +1010,234 @@ mod tests {
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBOR"}}
             ]}
         ]});
-        let sent = Transcript::new(Wire::Chat, body)
-            .unwrap()
-            .payload("model", Wire::Chat, false)
-            .to_string();
+        let sent = payload_of(Wire::Chat, body, None).to_string();
         assert!(sent.contains("older question"), "{sent}");
         assert!(!sent.contains("current prompt"), "{sent}");
         assert!(!sent.contains(boundary), "{sent}");
+    }
+
+    /// A tool output sent as a user message after the user's turn leaves
+    /// the turn its protection and is compressible itself.
+    #[test]
+    fn the_named_question_is_the_latest_user_turn() {
+        let q = "current prompt";
+        let text = |t: &str| json!({"role": "user", "content": [{"type": "text", "text": t}]});
+        for (wire, body) in [
+            (
+                Wire::Chat,
+                json!({"messages": [
+                {"role": "user", "content": q}, {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "ide context"}]}),
+            ),
+            (
+                Wire::Messages,
+                json!({"messages": [
+                text(q), {"role": "assistant", "content": "a"}, text("ide context")]}),
+            ),
+            (
+                Wire::Gemini,
+                json!({"contents": [
+                {"role": "user", "parts": [{"text": q}]}, {"role": "model", "parts": [{"text": "a"}]},
+                {"role": "user", "parts": [{"text": "ide context"}]}]}),
+            ),
+            (
+                Wire::Converse,
+                json!({"messages": [
+                {"role": "user", "content": [{"guardContent": {"text": {"text": q}}}]},
+                {"role": "assistant", "content": [{"text": "a"}]},
+                {"role": "user", "content": [{"text": "ide context"}]}]}),
+            ),
+        ] {
+            let sent = payload_of(wire, body, Some(q)).to_string();
+            assert!(!sent.contains(q), "{sent}");
+            assert!(sent.contains("ide context"), "{sent}");
+        }
+    }
+
+    /// An operator instruction a conversion sent as a user message, alone or
+    /// merged behind the user's own text, neither is offered nor takes the
+    /// user turn's protection.
+    #[test]
+    fn an_instruction_sent_as_a_user_message_is_not_a_user_turn() {
+        let (q, rule) = ("current prompt", "operator rule");
+        let text = |t: &str| json!({"type": "text", "text": t});
+        for (wire, body) in [
+            (
+                Wire::Chat,
+                json!({"messages": [
+                {"role": "user", "content": "older question"}, {"role": "assistant", "content": "a"},
+                {"role": "user", "content": q}, {"role": "assistant", "content": "a"},
+                {"role": "user", "content": format!("{USER_ANNOTATION}{rule}")}]}),
+            ),
+            (
+                Wire::Messages,
+                json!({"messages": [
+                {"role": "user", "content": [text("older question"), text(USER_ANNOTATION), text(rule)]},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": [text(q)]}, {"role": "assistant", "content": "a"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "z", "content": "result"},
+                    text(USER_ANNOTATION), text(rule)]}]}),
+            ),
+            (
+                Wire::Gemini,
+                json!({"contents": [
+                {"role": "user", "parts": [{"text": "older question"}]}, {"role": "model", "parts": [{"text": "a"}]},
+                {"role": "user", "parts": [{"text": q}]}, {"role": "model", "parts": [{"text": "a"}]},
+                {"role": "user", "parts": [{"text": USER_ANNOTATION}, {"text": rule}]}]}),
+            ),
+            (
+                Wire::Converse,
+                json!({"messages": [
+                {"role": "user", "content": [{"text": "older question"}]},
+                {"role": "assistant", "content": [{"text": "a"}]},
+                {"role": "user", "content": [{"text": q}]}, {"role": "assistant", "content": [{"text": "a"}]},
+                {"role": "user", "content": [
+                    {"toolResult": {"toolUseId": "z", "content": [{"text": "result"}]}},
+                    {"text": USER_ANNOTATION}, {"text": rule}]}]}),
+            ),
+        ] {
+            let sent = payload_of(wire, body, None).to_string();
+            assert!(sent.contains("older question"), "{sent}");
+            assert!(!sent.contains(q), "{sent}");
+            assert!(!sent.contains(rule), "{sent}");
+        }
+    }
+
+    /// Converse carries a tool result's images beside it; only text next to
+    /// a result is the user speaking.
+    #[test]
+    fn a_converse_tool_image_is_not_a_user_turn() {
+        let body = |beside: Value| {
+            json!({"messages": [
+                {"role": "user", "content": [{"text": "first prompt"}]},
+                {"role": "assistant", "content": [{"toolUse": {"toolUseId": "a", "name": "shot", "input": {}}}]},
+                {"role": "user", "content": [
+                    {"toolResult": {"toolUseId": "a", "content": [{"text": "screenshot"}]}}, beside]},
+                {"role": "assistant", "content": [{"text": "b"}, {"toolUse": {"toolUseId": "b", "name": "shot", "input": {}}}]},
+                {"role": "user", "content": [{"toolResult": {"toolUseId": "b", "content": [{"text": "latest"}]}}]}
+            ]})
+        };
+        let image = json!({"image": {"format": "png", "source": {"bytes": "aGk="}}});
+        let sent = payload_of(Wire::Converse, body(image), None).to_string();
+        assert!(!sent.contains("first prompt"), "{sent}");
+        assert!(sent.contains("screenshot"), "{sent}");
+        // Said beside a result, the text is protected with its row, and the
+        // question ahead of the call is too: nothing is left to offer.
+        assert!(
+            Transcript::new(Wire::Converse, body(json!({"text": "next"})), None, false).is_none()
+        );
+    }
+
+    /// A reminder after a tool result is protected, and so is the question
+    /// the tool loop is about.
+    #[test]
+    fn a_reminder_after_a_tool_result_leaves_the_question_protected() {
+        let (q, note) = ("current question", "remember the plan");
+        let chat = json!({"messages": [
+            {"role": "user", "content": "older question"}, {"role": "assistant", "content": "a"},
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "older result"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "b", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "result"},
+            {"role": "user", "content": note}]});
+        let messages = json!({"messages": [
+            {"role": "user", "content": "older question"}, {"role": "assistant", "content": "a"},
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "older result"}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "b", "name": "read", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": "result"},
+                {"type": "text", "text": note}]}]});
+        let responses = json!({"input": [
+            {"role": "user", "content": "older question"}, {"role": "assistant", "content": "a"},
+            {"role": "user", "content": q},
+            {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": "older result"},
+            {"type": "reasoning", "summary": []},
+            {"type": "function_call", "call_id": "b", "name": "read", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "b", "output": "result"},
+            {"role": "user", "content": note}]});
+        for (wire, body) in [
+            (Wire::Chat, chat),
+            (Wire::Messages, messages),
+            (Wire::Responses, responses),
+        ] {
+            let sent = payload_of(wire, body, None).to_string();
+            for stubbed in [q, note] {
+                assert!(!sent.contains(stubbed), "{sent}");
+            }
+            for offered in ["older question", "older result"] {
+                assert!(sent.contains(offered), "{sent}");
+            }
+        }
+    }
+
+    /// Nothing before the last signed thinking is offered; an unsigned block
+    /// protects nothing.
+    #[test]
+    fn the_history_a_signed_thinking_block_covers_is_not_offered() {
+        let messages = |thinking: Value| {
+            json!({"messages": [
+                {"role": "user", "content": "older question"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "read", "input": {}}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "older result"}]},
+                {"role": "assistant", "content": [thinking, {"type": "text", "text": "a"}]},
+                {"role": "user", "content": [{"type": "text", "text": "later question"}]},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "current prompt"}]})
+        };
+        for (wire, signed) in [
+            (
+                Wire::Messages,
+                json!({"type": "thinking", "thinking": "t", "signature": "s"}),
+            ),
+            (
+                Wire::Messages,
+                json!({"type": "redacted_thinking", "data": "d"}),
+            ),
+            (
+                Wire::Converse,
+                json!({"reasoningContent": {"reasoningText": {"text": "t", "signature": "s"}}}),
+            ),
+            (
+                Wire::Converse,
+                json!({"reasoningContent": {"redactedContent": "d"}}),
+            ),
+        ] {
+            let sent = payload_of(wire, messages(signed), None);
+            assert_eq!(sent["config"]["frozen_message_count"], 3);
+            let sent = sent.to_string();
+            for covered in ["older question", "older result"] {
+                assert!(!sent.contains(covered), "{sent}");
+            }
+            assert!(sent.contains("later question"), "{sent}");
+        }
+        // The gateway's own breakpoint, at the end, freezes nothing further.
+        let mut marked = messages(json!({"type": "thinking", "thinking": "t", "signature": "s"}));
+        marked["messages"][6]["content"] = json!([{"type": "text", "text": "current prompt",
+            "cache_control": {"type": "ephemeral"}}]);
+        let transcript = Transcript::new(Wire::Messages, marked, None, true).unwrap();
+        assert_eq!(transcript.frozen, 3);
+        let unsigned = json!({"type": "thinking", "thinking": "t"});
+        let sent = payload_of(Wire::Messages, messages(unsigned), None).to_string();
+        assert!(sent.contains("older result"), "{sent}");
+    }
+
+    #[test]
+    fn only_a_marker_the_text_did_not_hold_is_new() {
+        let old = "see <<ccr:ABCDEF012345>>";
+        assert!(!adds_marker(old, "<<ccr:abcdef012345>>"));
+        assert!(!adds_marker(old, "shorter"));
+        assert!(adds_marker(old, "<<ccr:abcdef01234>>"));
+        assert!(adds_marker(
+            old,
+            "<<ccr:abcdef012345>> <<ccr:0123456789ab>>"
+        ));
     }
 
     #[test]
@@ -695,10 +1250,7 @@ mod tests {
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "e", "content": "edited"}]},
             {"role": "user", "content": "current prompt"}
         ]});
-        let sent =
-            Transcript::new(Wire::Messages, body)
-                .unwrap()
-                .payload("model", Wire::Messages, false);
+        let sent = payload_of(Wire::Messages, body, None);
         assert_eq!(sent["messages"][1]["content"][0]["input"], json!({}));
         assert_eq!(sent["messages"][3]["content"][0]["input"], json!({}));
         assert_eq!(sent["messages"][2]["content"][0]["content"], "file a");
@@ -718,10 +1270,7 @@ mod tests {
             {"role": "assistant", "content": "done"},
             {"role": "user", "content": "current prompt"}
         ]});
-        let sent =
-            Transcript::new(Wire::Chat, body.clone())
-                .unwrap()
-                .payload("model", Wire::Chat, false);
+        let sent = payload_of(Wire::Chat, body.clone(), None);
         assert!(sent.to_string().contains("older question"), "{sent}");
         for stubbed in ["retrieved original", "parallel result"] {
             assert!(!sent.to_string().contains(stubbed), "{sent}");
@@ -732,9 +1281,7 @@ mod tests {
         cached["messages"][4]["content"] = json!("plain result");
         cached["messages"][4]["role"] = json!("user");
         cached["messages"][5]["content"] = json!("current prompt");
-        let sent = Transcript::new(Wire::Chat, cached)
-            .unwrap()
-            .payload("model", Wire::Chat, false);
+        let sent = payload_of(Wire::Chat, cached, None);
         assert_eq!(sent["config"]["frozen_message_count"], 4);
         assert!(sent.to_string().contains("plain result"), "{sent}");
         assert!(!sent.to_string().contains("older question"), "{sent}");

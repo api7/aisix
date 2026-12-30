@@ -99,6 +99,28 @@
           ]
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "period": {
+            "const": "hour"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "period_hours"
+        ]
+      }
+    },
+    {
+      "not": {
+        "required": [
+          "period_hours",
+          "quarterly"
+        ]
+      }
     }
   ],
   "definitions": {
@@ -171,7 +193,7 @@
       "description": "The budget is exhausted for everything it applies to.",
       "properties": {
         "period_end": {
-          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead.",
+          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead, and an hour-based window ends `period_hours` after its start.",
           "type": "string"
         },
         "period_start": {
@@ -197,7 +219,7 @@
       "description": "One member's share of a `team_member` budget is exhausted.",
       "properties": {
         "period_end": {
-          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead.",
+          "description": "Exclusive end of the exhausted period as an RFC 3339 timestamp. With both boundaries set, the block applies throughout that interval even if the policy timezone changes. Without an end, the gateway matches the start against the current period in the policy timezone. For day, week, and month budgets in managed mode it uses UTC instead, and an hour-based window ends `period_hours` after its start.",
           "type": "string"
         },
         "period_start": {
@@ -230,7 +252,8 @@
         "day",
         "week",
         "month",
-        "quarter"
+        "quarter",
+        "hour"
       ],
       "type": "string"
     },
@@ -431,7 +454,13 @@
           "$ref": "#/definitions/BudgetPeriod"
         }
       ],
-      "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00 on January 1, April 1, July 1, or October 1."
+      "description": "Accounting period. Calendar boundaries follow `budget_policy.timezone` when configured, or UTC when omitted: a day starts at 00:00, a week on Monday at 00:00, a month on the 1st at 00:00, and a quarter at 00:00 on January 1, April 1, July 1, or October 1. An `hour` period is a window of `period_hours` hours that starts at any instant."
+    },
+    "period_hours": {
+      "description": "Window length in hours. When present, the budget uses an hour-based window of this length whatever `period` says. Each exhaustion mark carries the start and end of its own window, so members of a `team_member` budget can have different windows.",
+      "format": "uint64",
+      "minimum": 1.0,
+      "type": "integer"
     },
     "quarterly": {
       "allOf": [

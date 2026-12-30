@@ -51,7 +51,7 @@ pub(crate) fn unwrap_json_tool_call(resp: &mut ChatResponse) {
     }
     let json = json_parts.join("\n");
     if !real_calls_remain {
-        resp.message.extra.remove("tool_calls");
+        resp.message.extra.shift_remove("tool_calls");
         if resp.finish_reason == FinishReason::ToolCalls {
             resp.finish_reason = FinishReason::Stop;
         }
@@ -79,8 +79,10 @@ pub(crate) fn response_into_stream_chunks(resp: ChatResponse) -> Vec<ChatChunk> 
         more_choices: _,
         usage,
         service_tier,
+        provider_fields,
     } = resp;
     let chunk = |delta, finish_reason, usage| ChatChunk {
+        provider_fields: Default::default(),
         id: id.clone(),
         model: model.clone(),
         choice_index: 0,
@@ -154,9 +156,11 @@ pub(crate) fn response_into_stream_chunks(resp: ChatResponse) -> Vec<ChatChunk> 
         None,
     );
     content.logprobs = logprobs;
+    let mut finish = chunk(ChatDelta::default(), Some(finish_reason), None);
+    finish.provider_fields = provider_fields;
     chunks.extend([
         content,
-        chunk(ChatDelta::default(), Some(finish_reason), None),
+        finish,
         chunk(ChatDelta::default(), None, Some(usage)),
     ]);
     chunks
@@ -171,6 +175,7 @@ mod tests {
         let mut message = ChatMessage::assistant("Here you go:");
         message.extra.insert("tool_calls".into(), calls);
         ChatResponse {
+            provider_fields: Default::default(),
             id: "r".into(),
             model: "m".into(),
             message,

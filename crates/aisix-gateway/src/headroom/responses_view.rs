@@ -5,34 +5,29 @@ use serde_json::{json, Value};
 
 use super::{transcript, Failure, Wire, RETRIEVE};
 
-pub(super) fn input_as_messages(input: &Value) -> Value {
-    Value::Array(
-        input
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|item| {
-                if item["type"]
-                    .as_str()
-                    .is_some_and(transcript::is_responses_tool_result)
-                {
-                    json!({
-                        "role": "tool",
-                        "tool_call_id": item["call_id"],
-                        "content": chat_content(&item["output"]),
-                    })
-                } else if let Some(call) = chat_call(item) {
-                    json!({"role": "assistant", "content": null, "tool_calls": [call]})
-                } else if let Some(role) = item["role"].as_str() {
-                    json!({"role": role, "content": chat_content(&item["content"])})
-                } else {
-                    // Keep item positions stable without handing opaque provider
-                    // state to a sidecar that cannot interpret it.
-                    json!({"role": "assistant", "content": null})
-                }
-            })
-            .collect(),
-    )
+pub(super) fn item_as_message(item: &Value) -> Value {
+    if item["type"]
+        .as_str()
+        .is_some_and(transcript::is_responses_tool_result)
+    {
+        let mut row = json!({
+            "role": "tool",
+            "content": chat_content(&item["output"]),
+        });
+        // An output may answer no call.
+        if let Some(id) = transcript::result_id(item) {
+            row["tool_call_id"] = json!(id);
+        }
+        row
+    } else if let Some(call) = chat_call(item) {
+        json!({"role": "assistant", "content": null, "tool_calls": [call]})
+    } else if let Some(role) = item["role"].as_str() {
+        json!({"role": role, "content": chat_content(&item["content"])})
+    } else {
+        // Keep item positions stable without handing opaque provider
+        // state to a sidecar that cannot interpret it.
+        json!({"role": "assistant", "content": null})
+    }
 }
 
 fn chat_content(content: &Value) -> Value {
@@ -64,8 +59,7 @@ fn chat_call(item: &Value) -> Option<Value> {
 }
 
 pub(super) fn compressed_slot(path: &str) -> String {
-    path.replacen("/input/", "/messages/", 1)
-        .replacen("/output", "/content", 1)
+    path.replacen("/output", "/content", 1)
 }
 
 pub(super) fn flatten_tool(tool: &Value) -> Result<Value, Failure> {
@@ -96,13 +90,17 @@ pub(super) fn relay_response(response: &Value) -> Value {
     })
 }
 
+/// The history rows of the turn, kept encoded and without their content
+/// while the provider answers: a continuation is only checked for the rows'
+/// identity.
 pub(super) struct TurnView {
-    history: Value,
+    history: Bytes,
 }
 
 impl TurnView {
-    pub(super) fn new(history: Value) -> Self {
-        Self { history }
+    pub(super) fn new(history: &[Value]) -> Result<Self, Failure> {
+        let history = history.iter().map(transcript::identity).collect();
+        transcript::encode(&history).map(|history| Self { history })
     }
 
     pub(super) fn redrive(
@@ -110,13 +108,14 @@ impl TurnView {
         request: &[u8],
         provider_response: &Value,
         relay_response: &Value,
-        mut offered: Value,
+        offered: &Value,
     ) -> Result<(Bytes, Self), Failure> {
-        let history = self.history.as_array().ok_or(Failure::InvalidAnswer)?;
+        let history: Vec<Value> =
+            serde_json::from_slice(&self.history).map_err(|_| Failure::InvalidAnswer)?;
         let next = offered["messages"]
             .as_array()
             .ok_or(Failure::InvalidAnswer)?;
-        let suffix = transcript::validate_continuation(Wire::Chat, history, next, relay_response)?;
+        let suffix = transcript::validate_continuation(Wire::Chat, &history, next, relay_response)?;
         let output = provider_response["output"]
             .as_array()
             .ok_or(Failure::InvalidAnswer)?;
@@ -146,6 +145,6 @@ impl TurnView {
             }));
         }
         let provider = transcript::encode(&provider)?;
-        Ok((provider, Self::new(offered["messages"].take())))
+        Ok((provider, Self::new(next)?))
     }
 }
