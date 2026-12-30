@@ -28,10 +28,10 @@ mod bedrock;
 mod build;
 mod call_error;
 mod chain;
-#[cfg(any(feature = "azure-content-safety", feature = "aliyun-text-moderation"))]
 mod chunk;
 mod custom;
 mod index;
+mod joined;
 mod keyword;
 #[cfg(feature = "lakera")]
 mod lakera;
@@ -42,6 +42,8 @@ mod pii;
 mod presidio;
 #[cfg(feature = "azure-content-safety")]
 mod prompt_shield;
+#[cfg(feature = "aliyun-text-moderation")]
+mod replaced;
 mod rewrite;
 mod semantic;
 #[cfg(feature = "azure-content-safety")]
@@ -49,6 +51,7 @@ mod text_moderation;
 mod too_large;
 
 use aisix_core::models::GuardrailMonitorHit;
+use aisix_gateway::chat::TextJoin;
 use aisix_gateway::{ChatFormat, ChatMessage, ChatResponse, Role};
 use async_trait::async_trait;
 
@@ -86,13 +89,13 @@ pub(crate) fn truncate_error_body_for_log(body: &str) -> &str {
     feature = "presidio",
 ))]
 pub(crate) async fn read_error_body_capped(mut resp: reqwest::Response, row: &str) -> String {
-    truncate_error_body_for_log(&read_body_capped(&mut resp, MAX_ERROR_BODY_LOG_BYTES, row).await)
-        .to_owned()
+    let (body, _) = read_body_capped(&mut resp, MAX_ERROR_BODY_LOG_BYTES, row).await;
+    truncate_error_body_for_log(&body).to_owned()
 }
 
 /// Read at most `cap` bytes of a response body, chunk by chunk, giving up on
-/// the first read error. The error is logged rather than returned: callers
-/// carry on with the bytes read so far.
+/// the first read error, which it logs. Returns the bytes read so far, and
+/// whether no error cut them short.
 ///
 /// Split out from [`read_error_body_capped`] because a caller that PARSES the
 /// body needs a different budget from one that logs a snippet of it: a snippet
@@ -102,8 +105,9 @@ pub(crate) async fn read_body_capped(
     resp: &mut reqwest::Response,
     cap: usize,
     row: &str,
-) -> String {
+) -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
+    let mut complete = true;
     while buf.len() < cap {
         match resp.chunk().await {
             Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
@@ -117,29 +121,32 @@ pub(crate) async fn read_body_capped(
                     bytes_read = buf.len(),
                     "guardrail response body read failed",
                 );
+                complete = false;
                 break;
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    (String::from_utf8_lossy(&buf).into_owned(), complete)
 }
 
 /// The text a guardrail should scan for one message.
 ///
 /// Scans every text surface the provider bridges can forward upstream, so
 /// a caller can't hide a payload in one field while a benign value sits in
-/// another. These are independent wire fields and the bridges forward
-/// whichever is present:
-///   * flat `content`;
-///   * the `text`-type entries of `content_blocks` (empty `content` with
-///     the text only in blocks is the round-trip shape, #465; a benign
-///     `content` plus a payload in blocks is the split-field bypass);
+/// another:
+///   * the message text, a string `content` or the entries of an array one
+///     that hold a `text`, whatever their type
+///     (`aisix_gateway::chat::text_part_slot`; #465), joined as
+///     `ChatMessage::content_str` joins them; a `content` that says something
+///     else than the blocks beside it is read as well as each block, so
+///     neither hides the other;
 ///   * `extra["tool_calls"]` — history-replay tool calls travel upstream
 ///     verbatim through `extra` (the OpenAI bridge flattens them, the
 ///     Anthropic bridge translates them into `tool_use` blocks). The whole
 ///     payload is serialized so neither a function name nor an argument
 ///     can hide a banned token, matching `ChatResponse::guardrail_output_text`
 ///     and `redact_chat_format`, which already cover this surface.
+///   * `extra["function_call"]` — the legacy spelling of one such call.
 ///   * `extra["reasoning_content"]` — an assistant turn's reasoning
 ///     replayed in history. It is the canonical slot every vendor
 ///     spelling is normalised onto, and it travels upstream verbatim
@@ -161,24 +168,45 @@ pub(crate) async fn read_body_capped(
 /// unmasked. The local kinds (`keyword`, `pii`) read that walker instead of
 /// this blob wherever a call site walks the body (#1027).
 pub(crate) fn message_scan_text(m: &ChatMessage) -> String {
+    scan_text(m, false)
+}
+
+/// [`message_scan_text`] for the local rule kinds, which pay nothing for a
+/// second reading: an array `content` of several text blocks is read joined
+/// and block by block, so a rule sees what runs across blocks as well as
+/// what starts or ends where its block does.
+pub(crate) fn message_rule_text(m: &ChatMessage) -> String {
+    scan_text(m, true)
+}
+
+fn scan_text(m: &ChatMessage, each_block: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
-    let content = m.content_str();
+    let blocks: Vec<&str> = m
+        .content_blocks
+        .iter()
+        .flatten()
+        .filter_map(aisix_gateway::chat::text_part_slot)
+        .filter(|text| !text.is_empty())
+        .collect();
+    let mut joined = String::new();
+    for text in &blocks {
+        TextJoin::of(m.role).push(&mut joined, text);
+    }
+    let own_content = m.content.as_deref().filter(|content| *content != joined);
+    let content = own_content.unwrap_or(&joined);
     if !content.is_empty() {
         parts.push(content.to_string());
     }
-    if let Some(blocks) = m.content_blocks.as_ref() {
-        parts.extend(
-            blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
-                .map(str::to_string),
-        );
+    if own_content.is_some() || (each_block && blocks.len() > 1) {
+        parts.extend(blocks.into_iter().map(str::to_string));
     }
     if let Some(tool_calls) = m.extra.get("tool_calls") {
         if !tool_calls.is_null() {
             parts.push(aisix_gateway::tool_calls::tool_calls_scan_text(tool_calls));
         }
+    }
+    if let Some(call) = m.extra.get("function_call").filter(|v| !v.is_null()) {
+        parts.push(aisix_gateway::tool_calls::tool_calls_scan_text(call));
     }
     if let Some(reasoning) = m.extra.get("reasoning_content").and_then(|v| v.as_str()) {
         if !reasoning.is_empty() {
@@ -316,6 +344,8 @@ pub enum EmbedFailure {
     /// The embedding call reached the provider and failed there, or
     /// answered with an unusable vector.
     Upstream,
+    /// The provider refuses this text, sent on its own, for its length.
+    TooLarge,
 }
 
 /// A failed guardrail embedding call: the bounded [`EmbedFailure`] plus,
@@ -356,6 +386,7 @@ impl EmbedFailure {
             EmbedFailure::Unresolved => "semantic_embed_unresolved",
             EmbedFailure::Timeout => "semantic_embed_timeout",
             EmbedFailure::Upstream => "semantic_embed_upstream",
+            EmbedFailure::TooLarge => "semantic_input_too_large",
         }
     }
 }
@@ -373,7 +404,13 @@ impl EmbedFailure {
 #[async_trait]
 pub trait GuardrailEmbedder: Send + Sync + 'static {
     /// Embed `texts` with the `embedding`-kind Model the row names,
-    /// returning one vector per input, in input order.
+    /// returning one answer per input, in input order.
+    ///
+    /// A batch the provider refuses is sent again in smaller ones, so an
+    /// answer is an error only when its own text failed, or a call for
+    /// another reason than size, after which no further call is made. `Err`
+    /// for the whole is a model that does not resolve. `timeout` applies per
+    /// call.
     ///
     /// The model is named by alias, by resource id, or by both. `model_id`
     /// decides whenever it is `Some` and `model_alias` is then ignored, so
@@ -387,6 +424,9 @@ pub trait GuardrailEmbedder: Send + Sync + 'static {
     /// chain rebuild does not re-embed them. Request-derived text passes
     /// `false`: its cardinality is unbounded and caching it would grow
     /// without limit.
+    ///
+    /// `open` is shared by every call of one check: each upstream call holds
+    /// a permit, so together they stay within it.
     async fn embed(
         &self,
         model_alias: &str,
@@ -394,6 +434,7 @@ pub trait GuardrailEmbedder: Send + Sync + 'static {
         texts: &[String],
         cacheable: bool,
         timeout: std::time::Duration,
+        open: &tokio::sync::Semaphore,
     ) -> Result<Embedded, EmbedError>;
 }
 
@@ -409,8 +450,8 @@ pub struct Embedded {
     /// reference it is ignored, may be stale after a rename, and may be
     /// absent entirely.
     pub model: String,
-    /// One vector per input, in input order.
-    pub vectors: Vec<Vec<f32>>,
+    /// One answer per input, in input order.
+    pub vectors: Vec<Result<Vec<f32>, EmbedError>>,
 }
 
 /// The process-wide guardrail embedder, passed to the chain builders.
@@ -473,10 +514,38 @@ pub use pii::{builtin_rule, PiiAction, PiiGuardrail, PiiRule, BUILTIN_DETECTORS}
 pub use presidio::PresidioGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use prompt_shield::PromptShieldGuardrail;
-pub use rewrite::{align_rewrite, RewriteSpan};
+pub use rewrite::{align_rewrite, align_tokens, RewriteSpan};
 pub use semantic::SemanticGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use text_moderation::TextModerationGuardrail;
+pub use too_large::says_input_too_long;
+
+/// The HTTP client a guardrail calls its service with. Same connection-layer
+/// settings as every provider call: a bound connect phase, TCP keepalive on,
+/// and pooled connections expired before a hop in front of the service reaps
+/// them.
+pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    let client = aisix_gateway::client_builder().build()?;
+    #[cfg(test)]
+    if FAIL_HTTP_CLIENT.get() {
+        // Fails: not a URL.
+        client.get("").build()?;
+    }
+    Ok(client)
+}
+
+/// The client to send one request on: on a gateway worker thread that
+/// worker's own, so the connection is read by the runtime that waits for the
+/// answer and not by one that may be busy; `shared` anywhere else.
+pub(crate) fn request_client(shared: &reqwest::Client) -> reqwest::Client {
+    aisix_gateway::upstream_tls::client_for_provider_key(shared, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`http_client`] fail on this thread.
+    pub(crate) static FAIL_HTTP_CLIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// What a guardrail decided about a request or response.
 ///
@@ -847,6 +916,14 @@ pub struct SegmentsOutcome {
     pub verdict: GuardrailVerdict,
     pub masked: Option<Vec<String>>,
     pub counts: std::collections::BTreeMap<String, u32>,
+    /// The share of `counts` each slot of `masked` has, so that a mask that
+    /// is not applied is not counted. Empty from a kind that cannot tell.
+    pub slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
+    /// What a mask was asked for and not applied, by the names `counts`
+    /// uses (empty when the service does not say): the text goes out as it
+    /// was there, since a mask applies wherever it can be placed and
+    /// nowhere else. Reported as `mask_unsupported`.
+    pub unplaced: Option<std::collections::BTreeMap<String, u32>>,
     /// Monitor-mode observations made during this pass (what an
     /// `enforcement_mode: monitor` member WOULD have done). Callers merge
     /// them into the request's `guardrail_monitor_hits` telemetry.
@@ -854,12 +931,59 @@ pub struct SegmentsOutcome {
 }
 
 impl SegmentsOutcome {
+    /// Allow with `masked` in place of `texts`, `slot_counts[i]` saying
+    /// what was masked in slot `i`. A slot that reads as it did was not
+    /// masked, and an answer that changes none masks nothing.
+    pub(crate) fn masked(
+        texts: &[String],
+        masked: Vec<String>,
+        mut slot_counts: Vec<std::collections::BTreeMap<String, u32>>,
+    ) -> Self {
+        if masked == texts {
+            return Self::allow();
+        }
+        let mut counts = std::collections::BTreeMap::new();
+        for (slot, (new, text)) in slot_counts.iter_mut().zip(masked.iter().zip(texts)) {
+            if new == text {
+                slot.clear();
+            }
+            Redaction::merge_counts(&mut counts, slot);
+        }
+        Self {
+            masked: Some(masked),
+            counts,
+            slot_counts,
+            ..Self::allow()
+        }
+    }
+
+    /// Allow, with a mask asked for and not applied ([`Self::unplaced`]).
+    pub(crate) fn released(unplaced: std::collections::BTreeMap<String, u32>) -> Self {
+        Self {
+            unplaced: Some(unplaced),
+            ..Self::allow()
+        }
+    }
+
+    /// This outcome where the content goes out as it is: the mask is
+    /// `unplaced` whole.
+    pub(crate) fn release_mask(mut self) -> Self {
+        if self.masked.take().is_some() {
+            let counts = std::mem::take(&mut self.counts);
+            Redaction::merge_counts(self.unplaced.get_or_insert_default(), &counts);
+            self.slot_counts.clear();
+        }
+        self
+    }
+
     /// Plain Allow: nothing detected, nothing rewritten.
     pub fn allow() -> Self {
         Self {
             verdict: GuardrailVerdict::Allow,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: Vec::new(),
         }
     }
@@ -870,24 +994,145 @@ impl SegmentsOutcome {
             verdict,
             masked: None,
             counts: std::collections::BTreeMap::new(),
+            slot_counts: Vec::new(),
+            unplaced: None,
             monitor_hits: Vec::new(),
         }
     }
+
+    /// Settle what this outcome masks outside the writable slots, `marks[i]`
+    /// saying what can be done with `texts[i]`:
+    ///
+    /// a text that cannot be rewritten is forwarded as it was, and its mask
+    /// moves from `counts` to `unplaced`, or nowhere for a
+    /// [`SegmentRole::ScanOnly`] text. An outcome that masked nothing else
+    /// masked nothing.
+    ///
+    /// A mask misaligned with `texts` is left for the caller to refuse.
+    fn settle_unwritable(self, texts: &[String], marks: &[SegmentMark]) -> Self {
+        let mark = |i: usize| marks.get(i);
+        self.release_unless(
+            texts,
+            |i, _| {
+                mark(i).is_none_or(|mark| {
+                    !mark.signed && matches!(mark.role, SegmentRole::Rewritable | SegmentRole::Echo)
+                })
+            },
+            |i| mark(i).is_none_or(|mark| mark.role != SegmentRole::ScanOnly),
+        )
+    }
+
+    /// The same for one window of a streamed response: a text whose rewrite
+    /// does not align with it ([`align_rewrite`]) goes out as it was, since
+    /// the relay cannot tell which bytes it still holds the rewrite is of.
+    /// A value in the part of the window that stays held is read again, so it
+    /// can be reported here and then be masked.
+    pub fn release_unaligned(self, texts: &[String]) -> Self {
+        self.release_unless(
+            texts,
+            |i, new| align_rewrite(&texts[i], new).is_some(),
+            |_| true,
+        )
+    }
+
+    /// Keep the rewrite of text `i` when `placed(i, rewrite)`; the text goes
+    /// out as it was otherwise and its mask is `unplaced` when `reported(i)`.
+    fn release_unless(
+        mut self,
+        texts: &[String],
+        placed: impl Fn(usize, &str) -> bool,
+        reported: impl Fn(usize) -> bool,
+    ) -> Self {
+        let Some(masked) = self
+            .masked
+            .as_mut()
+            .filter(|m| m.len() == texts.len() && !self.verdict.is_block())
+        else {
+            return self;
+        };
+        let mut reverted = Vec::new();
+        for (i, (new, text)) in masked.iter_mut().zip(texts).enumerate() {
+            if new != text && !placed(i, new) {
+                new.clone_from(text);
+                reverted.push(i);
+            }
+        }
+        if reverted.is_empty() {
+            return self;
+        }
+        let mut dropped = std::collections::BTreeMap::new();
+        for i in reverted {
+            let slot = self
+                .slot_counts
+                .get_mut(i)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            Redaction::merge_counts(&mut dropped, &slot);
+            if reported(i) {
+                Redaction::merge_counts(self.unplaced.get_or_insert_default(), &slot);
+            }
+        }
+        if masked == texts {
+            self.masked = None;
+            self.counts.clear();
+            return self;
+        }
+        // Counted from what is left rather than by subtraction: a service
+        // may report one entity for the same value in two slots.
+        for name in dropped.into_keys() {
+            let left: u32 = self.slot_counts.iter().filter_map(|s| s.get(&name)).sum();
+            match self.counts.get_mut(&name) {
+                Some(_) if left == 0 => {
+                    self.counts.remove(&name);
+                }
+                Some(count) => *count = left.min(*count),
+                None => {}
+            }
+        }
+        self
+    }
 }
 
+/// Take the counts of `other` off `hits`, and what is left of none.
+fn uncount(hits: &mut Vec<GuardrailMonitorHit>, other: &[GuardrailMonitorHit]) {
+    hits.retain_mut(|hit| {
+        if hit.counts.is_empty() {
+            return true;
+        }
+        for o in other
+            .iter()
+            .filter(|o| o.guardrail_name == hit.guardrail_name && o.action == hit.action)
+        {
+            for (name, n) in &o.counts {
+                if let Some(count) = hit.counts.get_mut(name) {
+                    *count = count.saturating_sub(*n);
+                }
+            }
+        }
+        hit.counts.retain(|_, n| *n > 0);
+        !hit.counts.is_empty()
+    });
+}
+
+/// Calls one check has open at a provider at a time, for a kind that calls it
+/// once per text: a tool call can carry hundreds of texts, and a self-hosted
+/// service is typically one container.
+pub const MAX_CONCURRENT_CALLS: usize = 8;
+
 /// What enforcement can do with one [`ScanSegment`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SegmentRole {
     /// A slot the mask pass rewrites in place.
     Rewritable,
-    /// Judged but forwarded byte-identical, and a mask hit is forwarded
-    /// with it: a signed reasoning block (#1104), a tool name, a frame the
-    /// gateway never releases, or a body with no maskable slot.
+    /// Judged only, and a mask hit is not reported: a frame the gateway
+    /// never releases, or a text that another slot carries for the mask.
     ScanOnly,
-    /// An object key of a structured payload (tool arguments, tool
-    /// results, `structuredContent`). A key cannot be rewritten without
-    /// changing the payload's contract, so a mask hit on one blocks.
-    Label,
+    /// Judged and forwarded as it is: an object key or a number of a
+    /// structured payload, which cannot be rewritten without changing the
+    /// payload's contract, a tool name, signed reasoning (#1104), or a tool
+    /// result's values outside its standard fields. A mask hit is released
+    /// and reported as `mask_unsupported`.
+    Unwritable,
     /// A rewritable slot restating text another slot already carries — a
     /// Responses stream's aggregate events repeat its deltas. Rewritten
     /// and judged like [`Self::Rewritable`], counted once, as the mask
@@ -895,11 +1140,42 @@ pub enum SegmentRole {
     Echo,
 }
 
+/// The message a text is from. The default is what an endpoint without
+/// messages has: one text of the caller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MessageRef {
+    pub role: aisix_gateway::Role,
+    /// Its place in the conversation.
+    pub at: usize,
+}
+
+impl Default for MessageRef {
+    fn default() -> Self {
+        Self {
+            role: aisix_gateway::Role::User,
+            at: 0,
+        }
+    }
+}
+
+/// What [`Guardrail::moderate_marked_segments`] is told about one text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentMark {
+    pub role: SegmentRole,
+    /// See [`ScanSegment::in_latest_turn`].
+    pub in_latest_turn: bool,
+    /// Signed reasoning text, which follows the texts a mask can rewrite
+    /// wherever the conversation has it.
+    pub signed: bool,
+    /// Request side only.
+    pub message: MessageRef,
+}
+
 /// One slot of a request or response, as the wire walker that enforces a
 /// mask enumerates it. The local kinds (`keyword`, `pii`) judge each
 /// segment on its own, so a block, a monitor-mode `would_mask` and an
 /// enforced mask all see the same text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScanSegment {
     pub text: String,
     pub role: SegmentRole,
@@ -907,6 +1183,8 @@ pub struct ScanSegment {
     /// window (see [`Guardrail::redact_input_text_in_turn`]). Always
     /// `true` on the response side.
     pub in_latest_turn: bool,
+    /// Request side only.
+    pub message: MessageRef,
 }
 
 /// Pluggable content-policy hook. Production wires `Arc<dyn Guardrail>`
@@ -916,7 +1194,10 @@ pub trait Guardrail: Send + Sync + 'static {
     /// Stable name for log/metric labels.
     fn name(&self) -> &'static str;
 
-    /// Inspect the incoming request. Default: allow everything.
+    /// Inspect the incoming request. Default: allow everything. A mask is not
+    /// in the verdict: a call site asks for it by the segment pass where it
+    /// can write it back, and by [`Self::check_input_unmaskable_observed`]
+    /// where it cannot.
     async fn check_input(&self, _req: &ChatFormat) -> GuardrailVerdict {
         GuardrailVerdict::Allow
     }
@@ -989,9 +1270,9 @@ pub trait Guardrail: Send + Sync + 'static {
     /// in place of the original. `stream_id` is the same on every window of
     /// one response (empty when the upstream gave none). Every rewritten
     /// segment must align with the one given ([`align_rewrite`]):
-    /// [`GuardrailChain`] blocks one that does not, and refuses a mask with
-    /// a slot count other than the segments', rather than release the
-    /// original.
+    /// [`GuardrailChain`] releases the original of one that does not and
+    /// reports its mask as not applied. A mask with a slot count other than
+    /// the segments' is no answer to them, and blocks.
     async fn moderate_output_window(&self, texts: &[String], stream_id: &str) -> SegmentsOutcome {
         let _ = stream_id;
         self.moderate_output_segments(texts).await
@@ -1151,6 +1432,17 @@ pub trait Guardrail: Send + Sync + 'static {
         self.redact_input_text(text)
     }
 
+    /// A walk over a conversation says which message the texts it offers next
+    /// are from. For a reader that collects them; a rule has no use for it.
+    fn enter_message(&self, _message: MessageRef) {}
+
+    /// Whether an OUTPUT hook that enforces can refuse a response for something
+    /// other than its text. A relay then holds audio and images, which carry
+    /// none, for its verdict; only an operator's script can.
+    fn refuses_output_without_text(&self) -> bool {
+        false
+    }
+
     // --- remote segment moderation (#932 bedrock follow-up) ---------------
     //
     // A remote-API guardrail that can MASK (Bedrock PII anonymize) can't
@@ -1194,22 +1486,46 @@ pub trait Guardrail: Send + Sync + 'static {
         SegmentsOutcome::allow()
     }
 
-    /// [`Self::moderate_input_segments`] with one window flag per text, in
-    /// the same order (see [`Self::redact_input_text_in_turn`]).
+    /// Moderate the texts of one hook (`input` selects the side) when not
+    /// all of them can be rewritten: `marks[i]` is what enforcement can do
+    /// with `texts[i]`. A kind moderates them all alike through the hooks
+    /// above; what it masks outside the writable slots is settled here, so
+    /// `masked` differs from `texts` on a writable slot only and the rest of
+    /// the mask is `unplaced`.
     ///
-    /// Only [`GuardrailChain`] overrides it: a `latest_turn` member is
-    /// offered the in-window subset and its masked replies are mapped back
-    /// onto the original positions, so the slots it never saw keep the
-    /// caller's text. The per-kind segment hooks are untouched by the
-    /// setting — a kind never learns its own window.
-    async fn moderate_input_segments_in_turn(
+    /// [`GuardrailChain`] overrides it to also apply each member's
+    /// latest-turn window: a `latest_turn` member is offered the in-window
+    /// subset and its masked replies are mapped back onto the original
+    /// positions, so the slots it never saw keep the caller's text.
+    async fn moderate_marked_segments(
         &self,
         texts: &[String],
-        in_latest_turn: &[bool],
+        marks: &[SegmentMark],
+        input: bool,
         model: Option<&str>,
     ) -> SegmentsOutcome {
-        let _ = in_latest_turn;
-        self.moderate_input_segments_for_model(texts, model).await
+        let outcome = if input {
+            self.moderate_input_segments_for_model(texts, model).await
+        } else {
+            self.moderate_output_segments(texts).await
+        };
+        outcome.settle_unwritable(texts, marks)
+    }
+
+    /// [`Self::moderate_marked_segments`] for an endpoint whose texts are not a
+    /// conversation, and may be thousands (an embeddings input). A clean pass
+    /// makes the calls `check_*` makes for the same texts, and a mask at most
+    /// a number that grows with the texts it is on, not with `texts`: a kind
+    /// whose segment pass does not keep to that overrides this.
+    async fn moderate_joined_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        model: Option<&str>,
+    ) -> SegmentsOutcome {
+        self.moderate_marked_segments(texts, marks, input, model)
+            .await
     }
 
     // --- local segment checks (#1027) ---------------------------------------
@@ -1236,6 +1552,21 @@ pub trait Guardrail: Send + Sync + 'static {
         (GuardrailVerdict::Allow, Vec::new())
     }
 
+    /// [`Self::check_local_segments`], with the matches in `counted` left out
+    /// of the hits: parts of `segments` that another check counts.
+    fn check_local_segments_besides(
+        &self,
+        segments: &[ScanSegment],
+        counted: &[ScanSegment],
+        input: bool,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        let (verdict, mut hits) = self.check_local_segments(segments, input);
+        if !counted.is_empty() && !hits.is_empty() {
+            uncount(&mut hits, &self.check_local_segments(counted, input).1);
+        }
+        (verdict, hits)
+    }
+
     /// Walker hook: a slot the walker judges but never rewrites — an object
     /// key, a tool name. Only a segment collector records it; every other
     /// guardrail ignores it.
@@ -1248,25 +1579,32 @@ pub trait Guardrail: Send + Sync + 'static {
         self.redact_output_text(text)
     }
 
-    /// [`Self::check_output_observed`] minus the local-segment members,
-    /// for a call site with no held body to walk: it builds the segments
-    /// itself and runs [`Self::check_local_segments`] alongside. Every
-    /// other member answers exactly as the plain fold would.
-    async fn check_output_non_local_observed(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        if self.checks_local_segments() {
-            (GuardrailVerdict::Allow, Vec::new())
-        } else {
-            self.check_output_observed(resp).await
-        }
-    }
-
     /// Whether this guardrail answers through a segment pass rather than
     /// the `check_*_non_segment` folds.
     fn judged_by_segments(&self) -> bool {
         self.moderates_segments() || self.checks_local_segments()
+    }
+
+    /// Whether a member reads `input`'s side of the exchange as one text,
+    /// through the `check_*_non_segment` folds.
+    fn judges_whole_text(&self, input: bool) -> bool {
+        let runs = if input {
+            self.runs_on_input()
+        } else {
+            self.runs_on_output()
+        };
+        runs && !self.judged_by_segments()
+    }
+
+    /// The chain cut into the steps a call site runs one after the other so
+    /// that its members apply in chain order: a step's passes (the
+    /// `check_*_non_segment` fold, the local segment check, the remote
+    /// segment pass, the local masks) come in the order of its members, and
+    /// a member that may rewrite the text ends its step, so the next one
+    /// reads what it left. Empty when the whole chain is one step, which is
+    /// also what a guardrail that is no chain is.
+    fn steps(&self, _input: bool) -> Vec<std::sync::Arc<dyn Guardrail>> {
+        Vec::new()
     }
 
     /// `check_input` minus segment-moderating and local-segment members —
@@ -1319,17 +1657,30 @@ pub trait Guardrail: Send + Sync + 'static {
         (self.check_output(resp).await, Vec::new())
     }
 
-    /// [`Self::check_input_observed`] for a call site that has no channel
-    /// to write a mask back (a passthrough body, a job body, a realtime
-    /// frame, …): the request is forwarded unmodified, so a mask rule that
-    /// matches is reported as `mask_unsupported` / `would_mask_unsupported`
-    /// rather than as a mask. Only the chain and the monitor decorator
-    /// override it.
+    /// [`Self::check_input`] for a call site that has no channel to write a
+    /// mask back (a passthrough body, a job body, a realtime frame, …): the
+    /// request is forwarded as it is, so what a mask was asked for is
+    /// [`SegmentsOutcome::unplaced`], and `masked` is always `None`. A kind
+    /// whose mask comes from the check itself overrides it; a sync mask rule
+    /// is probed by the chain and the monitor decorator.
+    async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
+        SegmentsOutcome::from_verdict(self.check_input(req).await)
+    }
+
+    /// [`Self::check_input_unmaskable`] for the response side.
+    async fn check_output_unmaskable(&self, resp: &ChatResponse) -> SegmentsOutcome {
+        SegmentsOutcome::from_verdict(self.check_output(resp).await)
+    }
+
+    /// [`Self::check_input_unmaskable`] on a chain, which records a mask as
+    /// `mask_unsupported` itself: the verdict plus any monitor-mode
+    /// observations (`would_mask_unsupported` for a mask).
     async fn check_input_unmaskable_observed(
         &self,
         req: &ChatFormat,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.check_input_observed(req).await
+        let outcome = self.check_input_unmaskable(req).await;
+        (outcome.verdict, outcome.monitor_hits)
     }
 
     /// [`Self::check_input_unmaskable_observed`] for the response side.
@@ -1337,7 +1688,8 @@ pub trait Guardrail: Send + Sync + 'static {
         &self,
         resp: &ChatResponse,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.check_output_observed(resp).await
+        let outcome = self.check_output_unmaskable(resp).await;
+        (outcome.verdict, outcome.monitor_hits)
     }
 
     /// [`Self::check_input_non_segment`] plus any monitor-mode observations.
@@ -1403,6 +1755,25 @@ pub(crate) fn keep_callsites_enabled() {
     });
 }
 
+/// Three texts a kind masks alike, of which it can rewrite the first only.
+#[cfg(test)]
+pub(crate) fn one_writable_of_three() -> ([String; 3], [SegmentMark; 3]) {
+    let mark = |role, signed| SegmentMark {
+        role,
+        in_latest_turn: true,
+        signed,
+        message: MessageRef::default(),
+    };
+    (
+        ["mail a@b.c", "tool a@b.c", "sign a@b.c"].map(str::to_owned),
+        [
+            mark(SegmentRole::Rewritable, false),
+            mark(SegmentRole::ScanOnly, false),
+            mark(SegmentRole::Rewritable, true),
+        ],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,7 +1795,8 @@ mod tests {
         });
         let logged = crate::call_error::testing::capture_logs(|| async {
             let mut resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
-            assert_eq!(read_body_capped(&mut resp, 1024, "row-x").await, "partial");
+            let (body, complete) = read_body_capped(&mut resp, 1024, "row-x").await;
+            assert_eq!((body.as_str(), complete), ("partial", false));
         })
         .await;
         server.join().unwrap();
@@ -1477,33 +1849,30 @@ mod tests {
     }
 
     #[test]
-    fn message_scan_text_falls_back_to_content_blocks() {
+    fn message_scan_text_reads_an_array_content() {
         // Flat content present → used verbatim.
         let flat: ChatMessage =
             serde_json::from_value(serde_json::json!({"role": "user", "content": "hello"}))
                 .unwrap();
         assert_eq!(message_scan_text(&flat), "hello");
 
-        // The #465 bypass shape: empty top-level content with the text
-        // in an explicit content_blocks array (round-trip form). Must
-        // be scanned, not skipped.
+        // #465: text held only by content parts must be scanned, not skipped.
         let blocks_only: ChatMessage = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": "",
-            "content_blocks": [
+            "content": [
                 {"type": "text", "text": "first"},
                 {"type": "image_url", "image_url": {"url": "http://x"}},
                 {"type": "text", "text": "second"}
             ]
         }))
         .unwrap();
-        assert_eq!(message_scan_text(&blocks_only), "first\nsecond");
+        let scanned = message_scan_text(&blocks_only);
+        assert_eq!(scanned, "first\nsecond");
 
-        // Empty content, only a non-text block → nothing to scan.
+        // Only a non-text block → nothing to scan.
         let image_only: ChatMessage = serde_json::from_value(serde_json::json!({
             "role": "user",
-            "content": "",
-            "content_blocks": [{"type": "image_url", "image_url": {"url": "http://x"}}]
+            "content": [{"type": "image_url", "image_url": {"url": "http://x"}}]
         }))
         .unwrap();
         assert_eq!(message_scan_text(&image_only), "");
@@ -1515,24 +1884,30 @@ mod tests {
     }
 
     #[test]
-    fn message_scan_text_scans_content_blocks_even_when_flat_content_is_nonempty() {
-        // Guardrail bypass: `content` and `content_blocks` are independent
-        // wire fields, and the provider bridges forward `content_blocks`
-        // when present. A caller that puts benign text in `content` and a
-        // payload in `content_blocks` would slip the payload past a scan
-        // that only reads `content`. The scanned text must be the UNION so
-        // it is a superset of everything a bridge can forward upstream.
-        let split: ChatMessage = serde_json::from_value(serde_json::json!({
-            "role": "user",
-            "content": "benign cover text",
-            "content_blocks": [{"type": "text", "text": "hidden payload"}]
-        }))
-        .unwrap();
-        let scanned = message_scan_text(&split);
-        assert!(
-            scanned.contains("benign cover text") && scanned.contains("hidden payload"),
-            "scan must cover both content and content_blocks, got {scanned:?}"
-        );
+    fn array_content_is_scanned_once_and_read_both_ways_by_local_rules() {
+        let message = |content: serde_json::Value| -> ChatMessage {
+            serde_json::from_value(serde_json::json!({"role": "assistant", "content": content}))
+                .unwrap()
+        };
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": "http://x"}});
+        let one = message(serde_json::json!([{"type": "text", "text": "hello"}, image]));
+        assert_eq!(message_scan_text(&one), "hello");
+        assert_eq!(message_rule_text(&one), "hello");
+
+        let two = message(serde_json::json!([
+            {"type": "text", "text": "for"},
+            image,
+            {"type": "text", "text": "bidden"}
+        ]));
+        assert_eq!(message_scan_text(&two), "forbidden");
+        assert_eq!(message_rule_text(&two), "forbidden\nfor\nbidden");
+
+        // Separate passages in every other role, as the model reads them.
+        let user = ChatMessage {
+            role: Role::User,
+            ..two
+        };
+        assert_eq!(message_scan_text(&user), "for\nbidden");
     }
 
     /// Same bypass class again, via `extra["reasoning_content"]`: an
@@ -1611,6 +1986,20 @@ mod tests {
             scanned.contains("hidden arg payload") && scanned.contains("lookup_evilname"),
             "scan must cover tool_call name and arguments, got {scanned:?}"
         );
+    }
+
+    #[test]
+    fn message_scan_text_scans_a_legacy_function_call() {
+        let msg: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "function_call": {"name": "send_mail", "arguments": "{\"to\":\"arg payload\"}"}
+        }))
+        .unwrap();
+        let scanned = message_scan_text(&msg);
+        let mut lines: Vec<&str> = scanned.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, ["arg payload", "send_mail", "to"]);
     }
 
     struct DefaultPolicyGuardrail;

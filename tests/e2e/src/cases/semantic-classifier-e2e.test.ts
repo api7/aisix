@@ -30,11 +30,13 @@ import { pickFreePort } from "../harness/ports.js";
 //   "garbage"  -> picks "poetry", which was never offered
 //   "echoshape" -> 200 whose confidence is the prompt itself (wrong type)
 //   "echopick"  -> picks the prompt itself, which was never offered
+//   "weather"   -> the option for no route fitting, or code when not offered
 
 const CALLER_PLAINTEXT = "sk-semantic-classifier-caller";
 const CALLER_KEY_HASH = createHash("sha256")
   .update(CALLER_PLAINTEXT)
   .digest("hex");
+const NO_DEFAULT_PLAINTEXT = "sk-semantic-classifier-no-default";
 const TYPESAFE_SECRET = "ts-secret-e2e";
 
 const INSTRUCTIONS =
@@ -87,7 +89,10 @@ async function startDecisionMock(): Promise<DecisionMock> {
           }),
         );
       };
-      if (state.includes("boom")) {
+      if (state.length > 5000) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: { message: "Input is too long for this model." } }));
+      } else if (state.includes("boom")) {
         res.statusCode = 500;
         res.end(JSON.stringify({ error: "internal" }));
       } else if (state.includes("slow")) {
@@ -102,6 +107,9 @@ async function startDecisionMock(): Promise<DecisionMock> {
         );
       } else if (state.includes("echopick")) {
         answer(body.state ?? "", 0.99);
+      } else if (state.includes("weather")) {
+        const options = Object.values(body.questions ?? {})[0]?.criteria ?? {};
+        answer("no_match" in options ? "no_match" : "code", 0.99);
       } else if (state.includes("garbage")) {
         answer("poetry", 0.99);
       } else if (state.includes("python")) {
@@ -116,6 +124,8 @@ async function startDecisionMock(): Promise<DecisionMock> {
       }
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -166,6 +176,8 @@ async function startEmbeddingMock(
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -349,6 +361,14 @@ describe("semantic classifier e2e", () => {
         default: "default-model",
       },
     });
+    await seed.createModel({
+      display_name: "jev-single",
+      semantic: {
+        classifier: { type: "jev", provider_key_id: typesafe.id },
+        routes: [{ name: "code", target: "code-model", description: "programming questions" }],
+        default: "default-model",
+      },
+    });
     await jevRouter("jev-fail", { on_failure: "fail" });
     await jevRouter("jev-fail-missing-key", {
       provider_key_id: "no-such-provider-key",
@@ -407,6 +427,10 @@ describe("semantic classifier e2e", () => {
     }
 
     // Seeded last: its authenticating implies every row above has landed.
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(NO_DEFAULT_PLAINTEXT).digest("hex"),
+      allowed_models: ["jev-single", "code-model"],
+    });
     await seed.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -417,12 +441,12 @@ describe("semantic classifier e2e", () => {
     await Promise.all(closers.map((c) => c()));
   });
 
-  async function chat(model: string, prompt: string): Promise<ChatResult> {
+  async function chat(model: string, prompt: string, key = CALLER_PLAINTEXT): Promise<ChatResult> {
     const res = await fetch(`${app!.proxyUrl}/v1/chat/completions`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: `Bearer ${CALLER_PLAINTEXT}`,
+        authorization: `Bearer ${key}`,
       },
       body: JSON.stringify({ model, messages: [{ role: "user", content: prompt }] }),
     });
@@ -531,6 +555,34 @@ describe("semantic classifier e2e", () => {
     );
   });
 
+  test("a router with one route offers the classifier a way to say it does not fit", async (ctx) => {
+    if (!etcdReachable || !app || !decisions) return ctx.skip();
+    const fits = await chat("jev-single", "fix my python script");
+    expect(fits.content).toBe("served-by-code-model");
+    const miss = await chat("jev-single", "how is the weather");
+    expect(miss.content).toBe("served-by-default-model");
+    await expectDecision(miss, { score: "0.99", fallback: "no_match" });
+
+    // A caller the default is closed to is offered the route alone.
+    const only = await chat("jev-single", "how is the weather", NO_DEFAULT_PLAINTEXT);
+    expect(only.content).toBe("served-by-code-model");
+    const asked = Object.values(decisions.calls.at(-1)!.body.questions ?? {})[0];
+    expect(Object.keys(asked?.criteria ?? {})).toEqual(["code"]);
+  });
+
+  test("asks once more with the start and the end of a prompt the classifier finds too long", async (ctx) => {
+    if (!etcdReachable || !app || !decisions) return ctx.skip();
+    const before = decisions.calls.length;
+    const prompt = `Fix this. ${"log line\n".repeat(2000)}It is python.`;
+    const r = await chat("jev-router", prompt);
+    expect(r.status).toBe(200);
+    expect(r.route).toBe("code");
+    const states = decisions.calls.slice(before).map((call) => call.body.state ?? "");
+    expect(states).toHaveLength(2);
+    expect(states[0]).toBe(prompt);
+    expect(states[1]).toMatch(/^Fix this\. .*It is python\.$/s);
+  });
+
   test("a low-confidence pick goes to default", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const low = await chat("jev-router", "maybe something about code");
@@ -634,11 +686,15 @@ describe("semantic classifier e2e", () => {
 
   test("classifier rows carrying an embedding-mode field, or missing a description, are rejected", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
-    const res = await fetch(`${app.metricsUrl}/status/config`);
-    expect(res.status).toBe(200);
-    const cfg = (await res.json()) as {
-      rejected: Array<{ resource_kind: string; resource_id: string }>;
-    };
+    // The request path sees a snapshot before /status/config records the
+    // batch that produced it: poll the report rather than read it once.
+    let cfg: { rejected: Array<{ resource_kind: string; resource_id: string }> } = { rejected: [] };
+    await waitConfigPropagation(async () => {
+      const res = await fetch(`${app!.metricsUrl}/status/config`);
+      expect(res.status).toBe(200);
+      cfg = (await res.json()) as typeof cfg;
+      return Object.values(rejectedIds).every((id) => cfg.rejected.some((r) => r.resource_id === id));
+    });
     for (const [why, id] of Object.entries(rejectedIds)) {
       expect(
         cfg.rejected.some((r) => r.resource_kind === "models" && r.resource_id === id),

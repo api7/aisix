@@ -80,6 +80,8 @@ export async function startMockSls(): Promise<MockSls> {
       res.end();
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {

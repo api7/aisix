@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -229,6 +229,24 @@ describe("outbound TLS trust (#860)", () => {
     expect(JSON.parse(body).choices[0].message.content).toBe("trusted");
   });
 
+  test("a ca_file holding a certificate that cannot be parsed still trusts the others", async (ctx) => {
+    if (!etcdReachable || !haveOpenssl) {
+      ctx.skip();
+      return;
+    }
+    const mixed = join(pki!.dir, "mixed.crt");
+    writeFileSync(
+      mixed,
+      "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" +
+        readFileSync(pki!.caCertPath, "utf8"),
+    );
+    const app = await gatewayFor({ ca_file: mixed });
+    await settle(app);
+
+    const { status, body } = await chat(app);
+    expect(status, body).toBe(200);
+  });
+
   test("upstream.tls.verify false accepts the certificate with no CA configured", async (ctx) => {
     if (!etcdReachable || !haveOpenssl) {
       ctx.skip();
@@ -283,6 +301,8 @@ describe("outbound TLS trust (#860)", () => {
         res.end();
       });
     });
+    s3.keepAliveTimeout = 120_000;
+    s3.headersTimeout = 125_000;
     await new Promise<void>((resolve) => s3.listen(0, "127.0.0.1", resolve));
     const port = (s3.address() as { port: number }).port;
     try {

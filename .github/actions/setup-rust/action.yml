@@ -1,25 +1,21 @@
 name: setup-rust
 description: >-
-  Install the stable Rust toolchain with the runner's own rustup and make it
-  the default. Cargo invoked inside the repository still resolves the toolchain
-  pinned by rust-toolchain.toml.
-inputs:
-  components:
-    description: Space-separated rustup components to add to stable.
-    default: ""
+  Install the toolchain rust-toolchain.toml pins, with the components it
+  names, using the runner's own rustup, and leave it the only one installed.
+  rust-cache hashes the version of every installed toolchain into its key, so
+  a floating `stable` (or the one the runner image carries) would throw away
+  every cache whenever it moves, although nothing here builds with it.
 runs:
   using: composite
   steps:
-    - name: rustup toolchain install stable
+    - name: install the pinned Rust toolchain
       shell: bash
-      env:
-        COMPONENTS: ${{ inputs.components }}
       run: |
         set -euo pipefail
-        flags=()
-        for c in $COMPONENTS; do flags+=(--component "$c"); done
-        rustup toolchain install stable --profile minimal --no-self-update "${flags[@]}"
-        rustup default stable
+        channel="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+        rustup toolchain install --no-self-update
+        rustup default "$channel"
+        rustup toolchain list --quiet | { grep -v "^$channel-" || true; } | xargs -r rustup toolchain uninstall
         if [ -z "${CARGO_INCREMENTAL+set}" ]; then echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"; fi
         if [ -z "${CARGO_TERM_COLOR+set}" ]; then echo CARGO_TERM_COLOR=always >> "$GITHUB_ENV"; fi
-        rustc +stable --version --verbose
+        rustc --version --verbose

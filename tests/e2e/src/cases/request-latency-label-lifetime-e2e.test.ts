@@ -136,6 +136,8 @@ describe("request latency labels survive buffering and configuration reloads", (
         pending.push({ res, terminal: [{ id: "chat-lifetime", model: "upstream", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }] });
       }
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     servers.push(server);
     const port = await pickFreePort();
     await new Promise<void>((resolve, reject) => {

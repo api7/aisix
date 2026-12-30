@@ -88,13 +88,16 @@ impl Adapter {
     }
 }
 
-/// Per-token price. Both values are per 1,000 tokens, in the organization's currency.
+/// Per-token price, used to rank routing targets by cost. Both values are
+/// per 1,000 tokens and must be in the same currency as every other price
+/// they are ranked against, including the pricing documents that the
+/// environment's models refer to.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq)]
 pub struct ModelCost {
-    /// Prompt token price per 1,000 tokens, in the organization's currency.
+    /// Prompt token price per 1,000 tokens.
     #[schemars(range(min = 0.0))]
     pub input_per_1k: f64,
-    /// Completion token price per 1,000 tokens, in the organization's currency.
+    /// Completion token price per 1,000 tokens.
     #[schemars(range(min = 0.0))]
     pub output_per_1k: f64,
 }
@@ -140,7 +143,7 @@ pub struct CooldownConfig {
     /// Whether to use the upstream's `Retry-After` header as the cooldown TTL when it contains seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honor_retry_after: Option<bool>,
-    /// Status codes that trigger cooldown, covering authentication failures, rate limits, and transient server errors. Caller-side validation errors such as `400`, `403`, and `422` are excluded.
+    /// Status codes that trigger cooldown, covering authentication failures, rate limits, transient server errors, and provider overload (`529`). Caller-side validation errors such as `400`, `403`, and `422` are excluded. Default: `401`, `408`, `429`, `500`, `502`, `503`, `504`, `529`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(inner(range(min = 100, max = 599)))]
     pub trigger_statuses: Option<Vec<u16>>,
@@ -154,7 +157,7 @@ pub struct CooldownConfig {
 
 /// Default cooldown trigger statuses applied when the operator does
 /// not override `trigger_statuses` on a direct model.
-pub const DEFAULT_COOLDOWN_TRIGGER_STATUSES: &[u16] = &[401, 408, 429, 500, 502, 503, 504];
+pub const DEFAULT_COOLDOWN_TRIGGER_STATUSES: &[u16] = &[401, 408, 429, 500, 502, 503, 504, 529];
 
 const DEFAULT_COOLDOWN_SECONDS: u64 = 30;
 const DEFAULT_COOLDOWN_MAX_SECONDS: u64 = 600;
@@ -324,7 +327,9 @@ pub struct Model {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding: Option<EmbeddingConfig>,
 
-    /// Per-token cost for budget tracking. Omit it when cost tracking is not needed.
+    /// Per-token price used to rank this model as a `least_cost` routing target.
+    /// It applies when `pricing_key` is omitted or matches no pricing document.
+    /// A target with no price from either source ranks last in its priority tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ModelCost>,
 
@@ -543,9 +548,17 @@ impl Model {
         };
         ranges
             .iter()
-            .filter_map(|cidr| cidr.parse::<ipnet::IpNet>().ok())
+            .filter_map(|range| parse_ip_range(range))
             .any(|net| net.contains(&ip))
     }
+}
+
+/// An entry of an address allow-list: a CIDR, or one address on its own.
+pub fn parse_ip_range(range: &str) -> Option<ipnet::IpNet> {
+    range
+        .parse()
+        .or_else(|_| range.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+        .ok()
 }
 
 /// The one cross-field invariant the runtime schema enforces that
@@ -1037,7 +1050,7 @@ mod tests {
         // both the constant and the test, surfaced as one diff.
         assert_eq!(
             DEFAULT_COOLDOWN_TRIGGER_STATUSES,
-            &[401, 408, 429, 500, 502, 503, 504]
+            &[401, 408, 429, 500, 502, 503, 504, 529]
         );
     }
 

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use object_store::aws::AmazonS3ConfigKey;
 use object_store::path::Path as ObjectPath;
 // `put` / `get` are on the `ObjectStoreExt` extension trait in object_store
 // 0.13; `ObjectStore` itself must also be in scope for `dyn ObjectStore`.
@@ -108,11 +109,45 @@ impl ObjectStoreSink {
             ObjectStoreCompression::Gzip => "ndjson.gz",
             ObjectStoreCompression::None => "ndjson",
         };
-        let prefix = self.prefix.trim_matches('/');
+        // An empty or `.` segment names no level, and the store's own path
+        // type refuses both.
+        let prefix = self
+            .prefix
+            .split('/')
+            .filter(|segment| !matches!(*segment, "" | "."))
+            .collect::<Vec<_>>()
+            .join("/");
         if prefix.is_empty() {
             format!("dt={date}/hh={hour}/{digest}.{ext}")
         } else {
             format!("{prefix}/dt={date}/hh={hour}/{digest}.{ext}")
+        }
+    }
+
+    /// Write one object holding `batch`, whose records share a partition.
+    async fn put(&self, batch: &EventBatch) -> Result<(), SinkError> {
+        let body = self.encode(batch)?;
+        let occurred_at = batch
+            .records
+            .first()
+            .map(|r| r.usage.occurred_at.as_str())
+            .unwrap_or("");
+        let key = self.object_key(&body, occurred_at);
+        let path = ObjectPath::parse(&key)
+            .map_err(|e| SinkError::Permanent(format!("object_store: bad key {key}: {e}")))?;
+
+        let store = if batch
+            .records
+            .iter()
+            .any(|record| record.sse_wire_bytes() > 0)
+        {
+            self.sse_store.as_ref().unwrap_or(&self.store)
+        } else {
+            &self.store
+        };
+        match store.put(&path, PutPayload::from(body)).await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(map_object_store_err(e)),
         }
     }
 }
@@ -134,14 +169,9 @@ impl ObservabilitySink for ObjectStoreSink {
             idempotency: IdempotencyScheme::None,
             // One object per flush; no cross-object ordering requirement.
             ordering: OrderingScope::None,
-            // Count-bounded by the pipeline today (bodies stay small on the
-            // metadata-only path). Byte-aware chunking is required before full
-            // prompt/response content rides these records — else a large-content
-            // batch buffers raw + gzip in RAM unbounded per flush. Declaring a
-            // ceiling the sink can't yet self-enforce would be a false promise,
-            // so it stays `None` until rollover/chunking lands (follow-up).
-            batch_unit: BatchUnit::Bytes,
-            max_batch_bytes: None,
+            batch_unit: BatchUnit::Both,
+            // Bounds what one flush encodes and compresses in memory.
+            max_batch_bytes: Some(32 * 1024 * 1024),
             // The object uploads whole or is retried whole.
             supports_partial_batch: false,
             supports_streaming_ingest: false,
@@ -152,32 +182,23 @@ impl ObservabilitySink for ObjectStoreSink {
         if batch.is_empty() {
             return Ok(SinkAck::default());
         }
-        let body = self.encode(batch)?;
-        let occurred_at = batch
-            .records
-            .first()
-            .map(|r| r.usage.occurred_at.as_str())
-            .unwrap_or("");
-        let key = self.object_key(&body, occurred_at);
-        let path = ObjectPath::parse(&key)
-            .map_err(|e| SinkError::Permanent(format!("object_store: bad key {key}: {e}")))?;
-
-        let store = if batch
-            .records
-            .iter()
-            .any(|record| record.sse_wire_bytes() > 0)
-        {
-            self.sse_store.as_ref().unwrap_or(&self.store)
-        } else {
-            &self.store
-        };
-        match store.put(&path, PutPayload::from(body)).await {
-            Ok(_) => Ok(SinkAck {
-                accepted: batch.len(),
-                ..SinkAck::default()
-            }),
-            Err(e) => Err(map_object_store_err(e)),
+        // A batch that crosses the hour is one object per partition. The keys
+        // are content-addressed, so a retry after one of them failed writes
+        // the others onto themselves.
+        let mut partitions: std::collections::BTreeMap<_, Vec<_>> = Default::default();
+        for record in &batch.records {
+            partitions
+                .entry(partition(&record.usage.occurred_at))
+                .or_default()
+                .push(Arc::clone(record));
         }
+        for records in partitions.into_values() {
+            self.put(&EventBatch::new(records)).await?;
+        }
+        Ok(SinkAck {
+            accepted: batch.len(),
+            ..SinkAck::default()
+        })
     }
 
     async fn healthcheck(&self) -> SinkHealth {
@@ -302,6 +323,13 @@ fn client_options_for(
             ),
         }
     }
+    if tls.client_identity.is_some() {
+        tracing::warn!(
+            "upstream.tls.client_cert_file does not apply to object-store exports: \
+             object_store::ClientOptions takes no client certificate, so a store that \
+             requires one refuses them."
+        );
+    }
     if !tls.verify {
         options = options.with_allow_invalid_certificates(true);
     }
@@ -338,6 +366,28 @@ fn build_object_store(
     )
 }
 
+/// `endpoint` with the bucket in its host, when it is an Alibaba Cloud OSS
+/// endpoint without one: OSS refuses path-style requests. `None` for any other
+/// endpoint. One that already names the bucket is used as it always was, which
+/// keeps the objects where they are.
+fn oss_bucket_endpoint(endpoint: &str, bucket: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(endpoint).ok()?;
+    let host = url.host_str()?;
+    if !host.ends_with(".aliyuncs.com") || host.starts_with(&format!("{bucket}.")) {
+        return None;
+    }
+    let host = format!("{bucket}.{host}");
+    url.set_host(Some(&host)).ok()?;
+    Some(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// An AWS service's endpoint in a China region, whose DNS suffix the client
+/// library does not know.
+fn china_endpoint(service: &str, region: Option<&str>) -> Option<String> {
+    let region = region.filter(|region| region.starts_with("cn-"))?;
+    Some(format!("https://{service}.{region}.amazonaws.com.cn"))
+}
+
 fn build_object_store_with_retry(
     provider: ObjectStoreProvider,
     bucket: &str,
@@ -367,11 +417,17 @@ fn build_object_store_with_retry(
             if let Some(t) = session_token {
                 b = b.with_token(t);
             }
-            if let Some(ep) = endpoint {
-                b = b.with_endpoint(ep);
+            let china = endpoint
+                .is_none()
+                .then(|| china_endpoint("s3", region))
+                .flatten();
+            if let Some(ep) = endpoint.or(china.as_deref()) {
                 // S3-compatible servers (MinIO / emulators) are path-style and
                 // often served over plain http.
-                b = b.with_virtual_hosted_style_request(false);
+                b = match oss_bucket_endpoint(ep, bucket) {
+                    Some(ep) => b.with_endpoint(ep).with_virtual_hosted_style_request(true),
+                    None => b.with_endpoint(ep).with_virtual_hosted_style_request(false),
+                };
                 if ep.starts_with("http://") {
                     b = b.with_allow_http(true);
                 }
@@ -496,6 +552,17 @@ fn build_object_store_ambient_with_retry(
                 .with_bucket_name(bucket);
             if let Some(r) = region {
                 b = b.with_region(r);
+            }
+            // The environment's own endpoints win.
+            for (key, service) in [
+                (AmazonS3ConfigKey::Endpoint, "s3"),
+                (AmazonS3ConfigKey::StsEndpoint, "sts"),
+            ] {
+                let region = b.get_config_value(&AmazonS3ConfigKey::Region);
+                let china = china_endpoint(service, region.as_deref());
+                if let (Some(url), None) = (china, b.get_config_value(&key)) {
+                    b = b.with_config(key, url);
+                }
             }
             let store = b.build().map_err(|e| {
                 SinkError::Permanent(format!("object_store: build s3 (cloud identity): {e}"))
@@ -707,7 +774,9 @@ fn resolve_object_store_credential_with(
         })
         .collect();
     let get = |field: &str| -> Option<String> {
-        lookup(&format!("OBJSTORE_CRED_{slug}_{field}")).filter(|v| !v.is_empty())
+        lookup(&format!("OBJSTORE_CRED_{slug}_{field}"))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
     };
     match provider {
         ObjectStoreProvider::S3 => Some(ObjectStoreCredentials::S3 {
@@ -759,7 +828,8 @@ fn partition(occurred_at: &str) -> (String, String) {
 /// Map an `object_store` error to the pipeline's retry/permanent decision.
 /// Auth, missing-bucket and unsupported-operation errors are permanent (a
 /// retry fails the same way), and so is any other 4xx the store answered
-/// except 408 / 429 — the classification every HTTP sink shares. Transport
+/// except 408 / 429 — the classification every HTTP sink shares — or a
+/// redirect to where the bucket really is. Transport
 /// failures, 5xx, 408 and 429 are transient. The detail is length-capped; the
 /// crate does not echo secrets in error text.
 fn map_object_store_err(e: object_store::Error) -> SinkError {
@@ -777,7 +847,12 @@ fn map_object_store_err(e: object_store::Error) -> SinkError {
         | E::NotImplemented { .. }
         | E::InvalidPath { .. }
         | E::UnknownConfigurationKey { .. } => SinkError::Permanent(detail),
+        // The bucket's region or the endpoint is wrong, and the client does not
+        // follow the redirect to the right one. A 307 passes: S3 answers it
+        // while a new bucket's name is still spreading.
+        _ if chain.contains("Received redirect without LOCATION") => SinkError::Permanent(detail),
         _ => match response_status(&chain) {
+            Some(status) if matches!(status.as_u16(), 301 | 308) => SinkError::Permanent(detail),
             Some(status)
                 if status.is_client_error()
                     && !super::is_retryable_status(status)
@@ -792,10 +867,14 @@ fn map_object_store_err(e: object_store::Error) -> SinkError {
 
 /// S3 error codes that arrive on a 4xx but clear on retry: the store timed
 /// out reading a slow upload (400), or a conflicting operation on the bucket
-/// was still in progress (409).
+/// was still in progress (409). The rest come from STS while it exchanges a
+/// web identity token: throttling, or an identity provider it could not reach.
 const TRANSIENT_4XX_CODES: &[&str] = &[
     "<Code>RequestTimeout</Code>",
     "<Code>OperationAborted</Code>",
+    "<Code>IDPCommunicationError</Code>",
+    "<Code>Throttling</Code>",
+    "<Code>ThrottlingException</Code>",
 ];
 
 /// How object_store renders a non-2xx response in its error chain.
@@ -1072,6 +1151,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_that_crosses_the_hour_is_split_between_the_partitions() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let s = sink(store.clone(), ObjectStoreCompression::None);
+        let at = |id: &str, occurred_at: &str| {
+            SinkRecord::metadata_only(UsageEvent {
+                occurred_at: occurred_at.into(),
+                ..event(id)
+            })
+        };
+        let batch = batch_of(vec![
+            at("a", "2026-05-01T23:59:58Z"),
+            at("b", "2026-05-02T00:00:01Z"),
+            at("c", "2026-05-01T23:59:59Z"),
+        ]);
+        for _ in 0..2 {
+            let ack = s.append_batch(&batch, &IdempotencyMarker::None).await;
+            assert_eq!(ack.unwrap().accepted, 3);
+        }
+
+        let mut lines_by_partition = Vec::new();
+        for key in list_keys(&store).await {
+            let body = store.get(&ObjectPath::from(key.as_str())).await.unwrap();
+            let body = String::from_utf8(body.bytes().await.unwrap().to_vec()).unwrap();
+            let partition = key.rsplit_once('/').unwrap().0.to_string();
+            lines_by_partition.push((partition, body.lines().count()));
+        }
+        lines_by_partition.sort();
+        assert_eq!(
+            lines_by_partition,
+            [
+                ("ai-gateway/dt=2026-05-01/hh=23".to_string(), 2),
+                ("ai-gateway/dt=2026-05-02/hh=00".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_china_region_gets_its_own_endpoint_unless_one_is_configured() {
+        let creds = ObjectStoreCredentials::S3 {
+            access_key_id: "a".into(),
+            secret_access_key: "s".into(),
+            session_token: None,
+        };
+        let build = |region: &str, endpoint: Option<&str>| {
+            build_object_store_with_retry(
+                ObjectStoreProvider::S3,
+                "b",
+                Some(region),
+                endpoint,
+                &creds,
+                export_retry_config(),
+            )
+            .map(|store| format!("{store:?}"))
+            .unwrap()
+        };
+        assert!(build("cn-north-1", None).contains("https://s3.cn-north-1.amazonaws.com.cn"));
+        assert!(!build("cn-north-1", Some("https://s3.example.com")).contains("amazonaws"));
+        assert!(!build("us-east-1", None).contains("amazonaws.com.cn"));
+        let ambient =
+            build_object_store_ambient(ObjectStoreProvider::S3, "b", Some("cn-northwest-1"), None);
+        let ambient = format!("{:?}", ambient.unwrap());
+        assert!(
+            ambient.contains("https://s3.cn-northwest-1.amazonaws.com.cn"),
+            "{ambient}"
+        );
+    }
+
+    #[tokio::test]
     async fn retry_of_same_batch_reuses_the_same_key() {
         // The pipeline retries the SAME batch on a transient error. The
         // content-addressed key must be identical so a downstream loader
@@ -1333,7 +1480,11 @@ mod tests {
     async fn receiver_answering(status: u16, body: String) -> wiremock::MockServer {
         let server = wiremock::MockServer::builder().start().await;
         wiremock::Mock::given(wiremock::matchers::method("PUT"))
-            .respond_with(wiremock::ResponseTemplate::new(status).set_body_string(body))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status)
+                    .insert_header("etag", "\"e\"")
+                    .set_body_string(body),
+            )
             .mount(&server)
             .await;
         server
@@ -1341,7 +1492,13 @@ mod tests {
 
     #[tokio::test]
     async fn s3_4xx_codes_that_clear_on_retry_stay_transient() {
-        for (status, code) in [(400u16, "RequestTimeout"), (409, "OperationAborted")] {
+        for (status, code) in [
+            (400u16, "RequestTimeout"),
+            (409, "OperationAborted"),
+            (400, "IDPCommunicationError"),
+            (400, "Throttling"),
+            (400, "ThrottlingException"),
+        ] {
             let server = receiver_answering(
                 status,
                 format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{code}</Code><Message>try again</Message></Error>"),
@@ -1383,6 +1540,30 @@ mod tests {
             .expect("build store against the mock endpoint")
     }
 
+    #[test]
+    fn an_oss_endpoint_takes_the_bucket_into_its_host() {
+        for (endpoint, expected) in [
+            (
+                "https://oss-cn-hangzhou.aliyuncs.com",
+                Some("https://logs.oss-cn-hangzhou.aliyuncs.com"),
+            ),
+            (
+                "https://s3.oss-ap-southeast-1-internal.aliyuncs.com/",
+                Some("https://logs.s3.oss-ap-southeast-1-internal.aliyuncs.com"),
+            ),
+            ("https://logs.oss-cn-hangzhou.aliyuncs.com", None),
+            ("http://minio.internal:9000", None),
+            ("https://account.r2.cloudflarestorage.com", None),
+            ("https://aliyuncs.com.example.com", None),
+        ] {
+            assert_eq!(
+                oss_bucket_endpoint(endpoint, "logs").as_deref(),
+                expected,
+                "{endpoint}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn rejected_put_4xx_is_permanent_for_every_provider() {
         for provider in [
@@ -1390,7 +1571,7 @@ mod tests {
             ObjectStoreProvider::Gcs,
             ObjectStoreProvider::AzureBlob,
         ] {
-            for status in [400u16, 405, 413] {
+            for status in [301u16, 308, 400, 405, 413] {
                 let server = rejecting_receiver(status).await;
                 let sink = ObjectStoreSink::new(
                     "obj-4xx",
@@ -1410,6 +1591,61 @@ mod tests {
                     "{provider:?} {status} must not be retried: {err}"
                 );
             }
+        }
+    }
+
+    /// Credentials are read without the line break a file ends in, and one that
+    /// still cannot go into a header fails its batches without ending the
+    /// exporter's worker.
+    #[tokio::test]
+    async fn a_credential_with_a_line_break_does_not_stop_the_exporter() {
+        let server = receiver_answering(200, String::new()).await;
+        let cfg = ObjectStoreConfig {
+            provider: ObjectStoreProvider::S3,
+            bucket: "b".into(),
+            prefix: "p".into(),
+            region: None,
+            endpoint: Some(server.uri()),
+            compression: ObjectStoreCompression::None,
+            auth_mode: ObjectStoreAuthMode::CredentialRef,
+            credential_ref: "acme".into(),
+        };
+        for (access_key_id, sent, dropped) in [("akid\n", 2, 0), ("ak\nid", 0, 2)] {
+            let sink =
+                build_object_store_sink_with("line-break".into(), &cfg, false, |key| match key {
+                    "OBJSTORE_CRED_ACME_AWS_ACCESS_KEY_ID" => Some(access_key_id.into()),
+                    "OBJSTORE_CRED_ACME_AWS_SECRET_ACCESS_KEY" => Some("secret\n".into()),
+                    _ => None,
+                });
+            let config = crate::sink::PipelineConfig {
+                max_batch: 1,
+                ..Default::default()
+            };
+            let (handle, worker) = crate::sink::SinkPipeline::new(sink, config);
+            for id in ["r1", "r2"] {
+                assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(event(id)))));
+            }
+            let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
+            cancel_tx
+                .send(Some(
+                    tokio::time::Instant::now() + crate::sink::DRAIN_RETRY_BUDGET,
+                ))
+                .unwrap();
+            tokio::spawn(worker.run(cancel))
+                .await
+                .expect("the worker outlives its deliveries");
+            let stats = handle.stats();
+            assert_eq!(
+                (stats.sent, stats.dropped),
+                (sent, dropped),
+                "{access_key_id:?}"
+            );
+            assert_eq!(
+                stats
+                    .last_error
+                    .is_some_and(|e| e.contains("check the exporter's credentials")),
+                dropped > 0
+            );
         }
     }
 
@@ -1449,7 +1685,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
         let run = tokio::spawn(worker.run(cancel));
         assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(event("r1")))));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1460,7 +1696,11 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "no delivery error");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        cancel_tx.send(true).unwrap();
+        cancel_tx
+            .send(Some(
+                tokio::time::Instant::now() + crate::sink::DRAIN_RETRY_BUDGET,
+            ))
+            .unwrap();
         run.await.unwrap();
 
         assert!(
@@ -1490,7 +1730,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
         let run = tokio::spawn(worker.run(cancel));
         assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(event("r1")))));
 
@@ -1517,7 +1757,11 @@ mod tests {
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
-        cancel_tx.send(true).unwrap();
+        cancel_tx
+            .send(Some(
+                tokio::time::Instant::now() + crate::sink::DRAIN_RETRY_BUDGET,
+            ))
+            .unwrap();
         run.await.unwrap();
     }
 

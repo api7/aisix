@@ -58,6 +58,17 @@ function b64u(data: Buffer | string): string {
   return Buffer.from(data).toString("base64url");
 }
 
+/**
+ * Listed first in every key set: a key type the gateway cannot verify with,
+ * which an identity provider may publish beside the ones it signs with.
+ */
+const ED448_JWK = {
+  ...generateKeyPairSync("ed448").publicKey.export({ format: "jwk" }),
+  kid: "ed448-1",
+  use: "sig",
+  alg: "EdDSA",
+};
+
 function newKey(kid: string): KeyEntry {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048,
@@ -87,7 +98,7 @@ export async function startMockIdp(): Promise<MockIdp> {
     if (path === "/jwks") {
       state.jwksFetches += 1;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ keys: keys.map((k) => k.jwk) }));
+      res.end(JSON.stringify({ keys: [ED448_JWK, ...keys.map((k) => k.jwk)] }));
       return;
     }
     if (path === "/.well-known/openid-configuration") {
@@ -103,6 +114,8 @@ export async function startMockIdp(): Promise<MockIdp> {
     res.statusCode = 404;
     res.end();
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
 
   function findSigner(opts?: SignOpts): KeyEntry {

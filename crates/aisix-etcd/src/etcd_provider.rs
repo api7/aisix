@@ -12,7 +12,7 @@
 //!   supervisor can trigger a full resync
 
 use async_trait::async_trait;
-use etcd_client::{ConnectOptions, EventType, GetOptions, WatchOptions};
+use etcd_client::{EventType, GetOptions, WatchOptions};
 use futures::{Stream, StreamExt};
 use std::collections::VecDeque;
 use std::pin::Pin;
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use crate::client::{
     announce_while_pending, classify, failed_on_transport, format_etcd_error, kv_client,
-    watch_client, CallError, ConnectError, LazyEtcdClient, DIAL_WAIT_LOG_INTERVAL,
+    watch_client, CallError, ConnectError, DialOptions, LazyEtcdClient, DIAL_WAIT_LOG_INTERVAL,
 };
 use crate::provider::{ConfigProvider, ProviderError, RawEntry, WatchEvent};
 
@@ -81,6 +81,15 @@ impl std::fmt::Debug for EtcdConfigProvider {
     }
 }
 
+/// `prefix` ending in `/`. etcd matches a prefix byte by byte, so `/aisix`
+/// also reads `/aisix-staging/…`, and a user granted `/aisix/` is refused it.
+fn directory_prefix(mut prefix: String) -> String {
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    prefix
+}
+
 impl EtcdConfigProvider {
     /// Connect for a gateway boot, splitting the failure by cause.
     ///
@@ -100,11 +109,11 @@ impl EtcdConfigProvider {
     pub async fn connect(
         endpoints: &[String],
         prefix: impl Into<String>,
-        options: Option<ConnectOptions>,
+        options: impl Into<DialOptions>,
         request_timeout: Option<Duration>,
         dial_timeout: Option<Duration>,
     ) -> Result<Self, ProviderError> {
-        let prefix = prefix.into();
+        let prefix = directory_prefix(prefix.into());
         let client = Arc::new(LazyEtcdClient::new(
             endpoints.to_vec(),
             options,
@@ -124,7 +133,7 @@ impl EtcdConfigProvider {
                      the proxy listener stays closed until a configuration is applied",
                 )
             }
-            Err(err @ ConnectError::Rejected(_)) => {
+            Err(err @ (ConnectError::Rejected(_) | ConnectError::Unusable(_))) => {
                 return Err(ProviderError::Rejected(err.detail().to_string()))
             }
         }
@@ -144,12 +153,12 @@ impl EtcdConfigProvider {
     pub async fn connect_with_policy(
         endpoints: &[String],
         prefix: impl Into<String>,
-        options: Option<ConnectOptions>,
+        options: impl Into<DialOptions>,
         request_timeout: Option<Duration>,
         dial_timeout: Option<Duration>,
         policy: ConnectPolicy,
     ) -> Result<Self, ProviderError> {
-        let prefix = prefix.into();
+        let prefix = directory_prefix(prefix.into());
         let client = Arc::new(LazyEtcdClient::new(
             endpoints.to_vec(),
             options,
@@ -166,7 +175,7 @@ impl EtcdConfigProvider {
                         request_timeout,
                     });
                 }
-                Err(err @ ConnectError::Rejected(_)) => {
+                Err(err @ (ConnectError::Rejected(_) | ConnectError::Unusable(_))) => {
                     return Err(ProviderError::Rejected(err.detail().to_string()))
                 }
                 Err(err @ (ConnectError::Unreachable(_) | ConnectError::Unauthenticated(_))) => {
@@ -202,6 +211,7 @@ impl From<ConnectError> for ProviderError {
         match &err {
             ConnectError::Unreachable(detail) => ProviderError::Connect(detail.clone()),
             ConnectError::Rejected(detail) => ProviderError::Rejected(detail.clone()),
+            ConnectError::Unusable(_) => ProviderError::Connect(err.to_string()),
             // Only the DIAL reaches here with this — a call's has been
             // re-authenticated and retried first (see `provider_error`).
             // A dial refused with `Unauthenticated` has nothing to
@@ -251,7 +261,9 @@ fn provider_error(
             // is the client certificate. Its own variant, and its own
             // line.
             ConnectError::Unauthenticated(detail) => ProviderError::Unauthenticated(detail),
-            ConnectError::Unreachable(_) => into_err(format_etcd_error(&err)),
+            ConnectError::Unreachable(_) | ConnectError::Unusable(_) => {
+                into_err(format_etcd_error(&err))
+            }
         },
     }
 }
@@ -523,7 +535,9 @@ impl Stream for EtcdWatchStream {
                     // this is the one call site where that is not true.
                     Poll::Ready(Some(Err(match classify(&err) {
                         ConnectError::Rejected(detail) => ProviderError::Rejected(detail),
-                        ConnectError::Unreachable(_) | ConnectError::Unauthenticated(_) => {
+                        ConnectError::Unreachable(_)
+                        | ConnectError::Unusable(_)
+                        | ConnectError::Unauthenticated(_) => {
                             if failed_on_transport(&err) {
                                 if let Some((client, generation)) = self.connection.take() {
                                     client.invalidate(generation);
@@ -564,6 +578,7 @@ impl Stream for EtcdWatchStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use etcd_client::ConnectOptions;
 
     /// Credentials for a dial. Any user is enough to make
     /// `Client::connect` issue the `Authenticate` RPC, which is the only
@@ -573,12 +588,55 @@ mod tests {
         Some(ConnectOptions::new().with_user("root", "rootpw"))
     }
 
-    /// An address nothing is listening on: every dial is refused.
-    async fn closed_endpoint() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        format!("http://{addr}")
+    /// An address that refuses every dial until the returned socket listens.
+    /// Holding the bound socket keeps the port from being handed to another
+    /// test in the meantime.
+    fn reserved_endpoint() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
+
+    #[tokio::test]
+    async fn tls_files_that_cannot_be_used_end_the_boot_with_the_reason() {
+        // `main` installs one before it dials; with both providers built in,
+        // rustls cannot pick by itself.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let options = ConnectOptions::new().with_tls(
+            etcd_client::TlsOptions::new()
+                .identity(etcd_client::Identity::from_pem("not a cert", "not a key")),
+        );
+        let err = EtcdConfigProvider::connect(
+            &["https://127.0.0.1:1".to_string()],
+            "/aisix",
+            Some(options),
+            None,
+            None,
+        )
+        .await
+        .expect_err("no wait mends these files");
+        let ProviderError::Rejected(detail) = &err else {
+            panic!("{err:?}");
+        };
+        assert_ne!(detail, "transport error: transport error");
+        assert!(detail.to_lowercase().contains("tls"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn the_prefix_read_ends_where_its_own_keys_begin() {
+        for prefix in ["/aisix", "/aisix/"] {
+            let provider = EtcdConfigProvider::connect(
+                &["http://127.0.0.1:1".to_string()],
+                prefix,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(provider.prefix(), "/aisix/");
+        }
     }
 
     /// An etcd that answers every call with one gRPC status and nothing
@@ -618,7 +676,7 @@ mod tests {
         // — and the boot path exited on it. An unauthenticated
         // deployment, whose connect performs no I/O, has always started
         // and waited. Both must wait.
-        let endpoint = closed_endpoint().await;
+        let endpoint = "http://127.0.0.1:1".to_string();
         let started = std::time::Instant::now();
         let provider = tokio::time::timeout(
             Duration::from_secs(5),
@@ -647,9 +705,7 @@ mod tests {
         // abandoned. Nothing about the provider has to be rebuilt for the
         // gateway to pick etcd up once it answers — which is what lets
         // the supervisor's retry loop bind a configuration on its own.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (socket, addr) = reserved_endpoint();
         let provider = EtcdConfigProvider::connect(
             &[format!("http://{addr}")],
             "/aisix",
@@ -667,7 +723,7 @@ mod tests {
         // The endpoint comes back — as a server that refuses the
         // credentials, which is an answer, and so proves the dial was
         // re-attempted rather than short-circuited by the first failure.
-        let server = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let server = socket.listen(1024).unwrap();
         tokio::spawn(async move {
             while let Ok((socket, _)) = server.accept().await {
                 tokio::spawn(async move {
@@ -854,9 +910,7 @@ mod tests {
         //
         // The endpoint is refused at connect time and only becomes the
         // silent one afterwards, so the dial under test is the read's.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let (socket, addr) = reserved_endpoint();
         let provider = EtcdConfigProvider::connect(
             &[format!("http://{addr}")],
             "/aisix",
@@ -867,7 +921,7 @@ mod tests {
         .await
         .expect("an unreachable etcd must not fail the boot");
 
-        serve_silently(tokio::net::TcpListener::bind(addr).await.unwrap());
+        serve_silently(socket.listen(1024).unwrap());
 
         let err = tokio::time::timeout(Duration::from_secs(10), provider.load_all())
             .await

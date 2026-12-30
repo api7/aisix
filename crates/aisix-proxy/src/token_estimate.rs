@@ -128,6 +128,33 @@ pub enum PromptInput {
     AnthropicWire(bytes::Bytes),
     /// Outbound Chat Completions bytes with the same deferred parsing.
     ChatWire(bytes::Bytes),
+    /// The `prompt` of a `/v1/completions` request.
+    Completions(Option<Value>),
+    /// Outbound `/v1/completions` bytes with the same deferred parsing.
+    CompletionsWire(bytes::Bytes),
+}
+
+/// A stream keeps its estimator until it ends, and almost never needs it:
+/// these hold the request as its JSON text, parsed only if estimation runs,
+/// where a second parsed copy costs many times the text for a request made
+/// of small values.
+impl PromptInput {
+    pub(crate) fn chat_text(req: &aisix_gateway::chat::ChatFormat) -> Self {
+        Self::ChatWire(json_text(&ChatPrompt(req)))
+    }
+
+    pub(crate) fn anthropic_text(body: &Value) -> Self {
+        Self::AnthropicWire(json_text(body))
+    }
+
+    pub(crate) fn responses_text(body: &Value) -> Self {
+        Self::ResponsesWire(json_text(body))
+    }
+}
+
+fn json_text(value: &impl serde::Serialize) -> bytes::Bytes {
+    // JSON values and string-keyed maps always serialize.
+    aisix_gateway::json_body(value).unwrap_or_default()
 }
 
 /// Prompt shape + the model name that selects the tokenizer encoding.
@@ -175,6 +202,13 @@ impl Estimator {
             PromptInput::ChatWire(wire) => serde_json::from_slice(wire)
                 .map(|req| count_chat_prompt(bpe, &req))
                 .unwrap_or(0),
+            PromptInput::Completions(prompt) => {
+                crate::completions::count_completion_prompt(&self.model, prompt.as_ref())
+            }
+            PromptInput::CompletionsWire(wire) => crate::completions::count_completion_prompt(
+                &self.model,
+                crate::util::outbound_value(wire).get("prompt"),
+            ),
         }
     }
 
@@ -196,13 +230,15 @@ impl Estimator {
     fn prompt_bytes_bound(&self) -> usize {
         use crate::estimate_pool::serialized_bytes_bound;
         match &*self.input {
-            PromptInput::Chat(req) => serialized_bytes_bound(&ChatPromptProbe(req)),
+            PromptInput::Chat(req) => serialized_bytes_bound(&ChatPrompt(req)),
             PromptInput::Anthropic(body) | PromptInput::Responses(body) => {
                 serialized_bytes_bound(body)
             }
+            PromptInput::Completions(prompt) => serialized_bytes_bound(prompt),
             PromptInput::ResponsesWire(wire)
             | PromptInput::AnthropicWire(wire)
-            | PromptInput::ChatWire(wire) => wire.len(),
+            | PromptInput::ChatWire(wire)
+            | PromptInput::CompletionsWire(wire) => wire.len(),
         }
     }
 }
@@ -222,44 +258,53 @@ pub fn count_texts<'a>(model: &str, texts: impl IntoIterator<Item = &'a str>) ->
         .fold(0u32, |n, text| n.saturating_add(enc(bpe, text)))
 }
 
-/// What [`count_chat_prompt`] reads of a chat request, for the size probe:
-/// the messages as stored and the request's extra fields (`tools`,
-/// `tool_choice`). `ChatMessage`'s own `Serialize` writes a block-array
-/// message's joined text out as `content`, which would build that text
-/// before the probe could stop.
-struct ChatPromptProbe<'a>(&'a aisix_gateway::chat::ChatFormat);
+/// What [`count_chat_prompt`] reads of a chat request, in the wire form
+/// [`PromptInput::ChatWire`] is parsed from. `ChatFormat`'s own `Serialize`
+/// is not that form: it writes a block-array message's joined text as
+/// `content` and the blocks beside it, and reading it back keeps the text
+/// alone.
+struct ChatPrompt<'a>(&'a aisix_gateway::chat::ChatFormat);
 
-struct ChatMessageProbe<'a>(&'a aisix_gateway::chat::ChatMessage);
+struct ChatPromptMessage<'a>(&'a aisix_gateway::chat::ChatMessage);
 
-impl serde::Serialize for ChatPromptProbe<'_> {
+impl serde::Serialize for ChatPrompt<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("ChatPromptProbe", 2)?;
-        s.serialize_field(
+        use serde::ser::SerializeMap;
+        let mut s = serializer.serialize_map(None)?;
+        s.serialize_entry("model", &self.0.model)?;
+        s.serialize_entry(
             "messages",
             &self
                 .0
                 .messages
                 .iter()
-                .map(ChatMessageProbe)
+                .map(ChatPromptMessage)
                 .collect::<Vec<_>>(),
         )?;
-        s.serialize_field("extra", &self.0.extra)?;
+        for key in ["tools", "tool_choice"] {
+            if let Some(value) = self.0.extra.get(key) {
+                s.serialize_entry(key, value)?;
+            }
+        }
         s.end()
     }
 }
 
-impl serde::Serialize for ChatMessageProbe<'_> {
+impl serde::Serialize for ChatPromptMessage<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
+        use serde::ser::SerializeMap;
         let m = self.0;
-        let mut s = serializer.serialize_struct("ChatMessageProbe", 6)?;
-        s.serialize_field("role", role_label(&m.role))?;
-        s.serialize_field("content", &m.content)?;
-        s.serialize_field("content_blocks", &m.content_blocks)?;
-        s.serialize_field("name", &m.name)?;
-        s.serialize_field("tool_call_id", &m.tool_call_id)?;
-        s.serialize_field("extra", &m.extra)?;
+        let mut s = serializer.serialize_map(None)?;
+        s.serialize_entry("role", role_label(&m.role))?;
+        match &m.content_blocks {
+            Some(blocks) => s.serialize_entry("content", blocks)?,
+            None => s.serialize_entry("content", &m.content)?,
+        }
+        s.serialize_entry("name", &m.name)?;
+        s.serialize_entry("tool_call_id", &m.tool_call_id)?;
+        for (key, value) in &m.extra {
+            s.serialize_entry(key, value)?;
+        }
         s.end()
     }
 }
@@ -503,6 +548,34 @@ pub(crate) async fn run_recorded_on_cancel<R: Send + 'static>(
     result
 }
 
+/// Run `first_chunk`, the wait for a stream's first chunk before the
+/// response is committed, so that a caller that hangs up during it is
+/// accounted for the usage the upstream had reported by then
+/// ([`aisix_gateway::response_tap::note_started_usage`]), charged to `rate`.
+pub(crate) async fn first_chunk_recorded_on_cancel<R>(
+    attempt_started: std::time::Instant,
+    rate: Option<RateCommit>,
+    first_chunk: impl std::future::Future<Output = R>,
+) -> R {
+    crate::attribution::publish_cancelled_usage(Box::new(move || {
+        let Some(usage) = aisix_gateway::response_tap::take_started_usage() else {
+            return CancelledUsage::default();
+        };
+        let usage = CancelledUsage {
+            usage,
+            answered_after_ms: Some(crate::attempt::measured_ms(attempt_started.elapsed())),
+            ..CancelledUsage::default()
+        };
+        if let Some(rate) = rate {
+            rate.commit(&usage);
+        }
+        usage
+    }));
+    let first = first_chunk.await;
+    crate::attribution::settle_cancelled_usage();
+    first
+}
+
 /// [`fill_missing`] for a non-streamed response, recorded by the cancel
 /// guard if the caller leaves while it is counted (see
 /// [`run_recorded_on_cancel`]). `upstream` is the response's usage as the
@@ -544,6 +617,83 @@ pub(crate) async fn fill_missing_recorded(
         rate,
     )
     .await
+}
+
+/// What a typed endpoint records off an upstream answer, for a passthrough
+/// route that relays the same protocol: the route hands the answer to the
+/// endpoint's own code and records what comes back.
+#[derive(Debug, Default)]
+pub(crate) struct AnswerRecord {
+    pub usage: aisix_gateway::chat::UsageStats,
+    /// The tokens the endpoint charges its token limits for this answer.
+    pub charged_tokens: u64,
+    pub usage_estimated: bool,
+    pub estimated_counts: aisix_obs::EstimatedCounts,
+    pub provider_request_id: String,
+    pub provider_model_version: String,
+    pub finish_reason: String,
+    pub service_tier: Option<String>,
+}
+
+impl AnswerRecord {
+    /// `usage` with what the estimate filled in place.
+    pub(crate) fn filled(
+        usage: aisix_gateway::chat::UsageStats,
+        filled: &Filled,
+        charged_tokens: fn(&aisix_gateway::chat::UsageStats) -> u64,
+    ) -> Self {
+        let usage = aisix_gateway::chat::UsageStats {
+            prompt_tokens: filled.prompt_tokens,
+            completion_tokens: filled.completion_tokens,
+            ..usage
+        };
+        Self {
+            charged_tokens: charged_tokens(&usage),
+            usage,
+            usage_estimated: filled.estimated,
+            estimated_counts: filled.counts,
+            ..Self::default()
+        }
+    }
+}
+
+/// What a relayed buffered answer's missing counts are estimated from, and
+/// the reservation they are charged to if the caller leaves during the count.
+#[derive(Clone, Copy)]
+pub(crate) struct RelayedCall<'a> {
+    pub model: &'a str,
+    pub request: &'a bytes::Bytes,
+    pub limiter: &'a std::sync::Arc<aisix_ratelimit::Limiter>,
+    pub reservation: &'a aisix_ratelimit::MultiReservation,
+    pub attempt_started: std::time::Instant,
+}
+
+impl RelayedCall<'_> {
+    pub(crate) fn rate(
+        &self,
+        tokens: fn(&aisix_gateway::chat::UsageStats) -> u64,
+    ) -> Option<RateCommit> {
+        RateCommit::new(self.limiter, [Some(self.reservation)], tokens)
+    }
+}
+
+/// A typed streaming endpoint's own reading of its upstream's events, for a
+/// passthrough route that relays the same protocol.
+#[async_trait::async_trait]
+pub(crate) trait StreamReader: Send {
+    /// Fold one event in; `false` when it is not one of the protocol's.
+    fn observe(&mut self, event: &Value) -> bool;
+
+    /// Whether the events so far reported a token count.
+    fn reported(&self) -> bool;
+
+    /// Count the estimate ahead (see [`CountedAhead`]). `delivered` as in
+    /// [`Self::settle`].
+    async fn count_ahead(&mut self, delivered: bool);
+
+    /// The stream's record. `delivered` is whether the client was sent
+    /// anything; `estimate` whether missing counts may be estimated.
+    fn settle(self: Box<Self>, delivered: bool, estimate: bool) -> AnswerRecord;
 }
 
 /// A count made ahead of the moment it is needed, keyed by the inputs it
@@ -627,6 +777,11 @@ pub struct StreamEstimate {
 }
 
 impl StreamEstimate {
+    /// Leave every missing count missing.
+    pub fn disable(&mut self) {
+        self.estimator = None;
+    }
+
     pub fn new(estimator: Option<Estimator>) -> Self {
         Self {
             estimator,
@@ -1477,7 +1632,7 @@ fn format_object_parameters(parameters: &Value, indent: usize) -> String {
     let Some(properties) = parameters.get("properties").and_then(|p| p.as_object()) else {
         return String::new();
     };
-    let required: Vec<&str> = parameters
+    let required: std::collections::HashSet<&str> = parameters
         .get("required")
         .and_then(|r| r.as_array())
         .map(|r| r.iter().filter_map(|v| v.as_str()).collect())
@@ -1487,7 +1642,7 @@ fn format_object_parameters(parameters: &Value, indent: usize) -> String {
         if let Some(desc) = props.get("description").and_then(|d| d.as_str()) {
             lines.push(format!("// {desc}"));
         }
-        let question = if required.contains(&key.as_str()) {
+        let question = if required.contains(key.as_str()) {
             ""
         } else {
             "?"
@@ -1548,6 +1703,46 @@ mod tests {
             name: None,
             tool_call_id: None,
             extra: serde_json::Map::new(),
+        }
+    }
+
+    /// The text a stream's estimator keeps counts as the request itself.
+    #[test]
+    fn a_chat_request_kept_as_text_counts_the_same() {
+        let requests = [
+            json!([{"role": "user", "content": "plain text", "name": "ann"}]),
+            json!([
+                {"role": "developer", "content": [{"type": "text", "text": "be brief"}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url", "image_url": {
+                        "url": "https://example.com/a.png", "detail": "high",
+                    }},
+                ]},
+            ]),
+            json!([
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"city\":\"Paris\"}"},
+                }]},
+                {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+            ]),
+        ];
+        for messages in requests {
+            let req: ChatFormat = serde_json::from_value(json!({
+                "model": "alias",
+                "messages": messages,
+                "tools": [{"type": "function", "function": {
+                    "name": "lookup", "description": "look a city up",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                }}],
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            }))
+            .unwrap();
+            let kept = Estimator::new("gpt-4o", PromptInput::chat_text(&req)).count_prompt();
+            assert_eq!(kept, chat_est("gpt-4o", req).count_prompt(), "{messages}");
+            assert_ne!(kept, 0);
         }
     }
 

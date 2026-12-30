@@ -409,7 +409,7 @@ pub struct AliyunTextModerationConfig {
     #[schemars(length(min = 1))]
     pub region: String,
     /// Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Aliyun AccessKey ID.
@@ -529,7 +529,7 @@ pub struct AliyunAiGuardrailConfig {
     #[schemars(length(min = 1))]
     pub region: String,
     /// Explicit endpoint override as a full URL with no trailing slash. When set, it takes precedence over `region`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Aliyun AccessKey ID.
@@ -614,51 +614,10 @@ fn default_aliyun_aig_service_level() -> String {
     "pro".to_owned()
 }
 
-/// One built-in detector selection for `kind: "pii"`. The `type` names the
-/// detector to enable; `action` optionally overrides the guardrail-level
-/// `default_action` for this detector only.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-pub struct PiiDetectorConfig {
-    /// Built-in detector to enable for this PII guardrail entry.
-    #[serde(rename = "type")]
-    #[schemars(length(min = 1))]
-    pub detector_type: String,
-    /// Per-detector action override. Falls back to the guardrail's
-    /// `default_action` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<String>,
-}
-
-/// One operator-supplied regex detector for `kind: "pii"`.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-pub struct PiiCustomPattern {
-    /// Detector name surfaced in the mask token (`[<NAME>_REDACTED]`),
-    /// telemetry counts, and block reasons. Never the matched value.
-    #[schemars(length(min = 1, max = 64))]
-    pub name: String,
-    /// Regular expression AISIX compiles when building the guardrail chain.
-    /// An invalid pattern makes AISIX log and skip the guardrail.
-    ///
-    /// When the expression declares at least one capture group, a `mask`
-    /// action rewrites only the first capture group of each match and keeps
-    /// the rest of the match unchanged. Use this to replace a value while
-    /// preserving its surrounding key or label, for example
-    /// `"version"\s*:\s*"([^"]*)"`. Without capture groups, the whole match
-    /// is rewritten.
-    #[schemars(length(min = 1))]
-    pub regex: String,
-    /// Per-pattern action override. Falls back to the guardrail's
-    /// `default_action` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub action: Option<String>,
-    /// Literal text that replaces the masked span, such as `***`. When
-    /// omitted, the span is rewritten to `[<NAME>_REDACTED]`. An empty
-    /// string removes the span. Only valid when the pattern's effective
-    /// action is `mask`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(max = 256))]
-    pub replacement: Option<String>,
-}
+/// The detector and custom-pattern entries of `kind: "pii"` live with the
+/// detection engine that reads them, so the gateway and the console's
+/// in-browser test build them the same way.
+pub use aisix_pii_core::config::{PiiCustomPattern, PiiDetectorConfig};
 
 /// Config block for `kind: "pii"`. Built-in sensitive-data detection and
 /// redaction. AISIX evaluates built-in detectors and custom regex patterns
@@ -769,8 +728,8 @@ fn default_aliyun_window_overlap_size() -> u32 {
 /// `ApplyGuardrail` on every governed request.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 pub struct BedrockConfig {
-    /// Guardrail identifier issued by the AWS console.
-    #[schemars(length(min = 1, max = 64))]
+    /// Guardrail identifier issued by the AWS console, or its ARN.
+    #[schemars(length(min = 1, max = 2048))]
     pub guardrail_id: String,
     /// Version label: `DRAFT`, `1`, `2`, ...
     #[schemars(length(min = 1, max = 16))]
@@ -806,7 +765,7 @@ pub struct LakeraConfig {
     pub api_key: String,
     /// Endpoint override, e.g. a regional or self-hosted Lakera deployment.
     /// The gateway appends `/v2/guard`. Defaults to `https://api.lakera.ai`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Lakera project whose policy applies (`project-...`). Omitted → the
@@ -862,7 +821,7 @@ pub struct OpenaiModerationConfig {
     pub api_key: String,
     /// Endpoint override, such as an Azure OpenAI deployment. AISIX appends
     /// `/moderations`. Defaults to `https://api.openai.com/v1`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub endpoint: Option<String>,
     /// Moderation model sent to the provider. The default is
@@ -1019,7 +978,7 @@ pub struct SemanticConfig {
     /// stopped screening. Empty resolves to nothing, so the row degrades
     /// per `fail_open` — fail-closed by default — rather than
     /// disappearing.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     #[schemars(length(min = 1))]
     pub embedding_model: String,
     /// Resource id of the `embedding`-kind Model used to embed both the
@@ -1062,11 +1021,11 @@ pub struct SemanticConfig {
     /// one against the model named in `embedding_model`, on your own
     /// traffic: a request that emits a usage event reports what it scored
     /// in `guardrail_scores`, including the requests this guardrail
-    /// allowed. Not every surface can produce that sample. `/a2a`,
-    /// `rerank`, `/v1/embeddings`, `/v1/images/*`, `/v1/videos`,
+    /// allowed. Not every surface can produce that sample. `rerank`,
+    /// `/v1/embeddings`, `/v1/images/*`, `/v1/videos`,
     /// `/v1/audio/speech` and the token-counting endpoints run the INPUT
     /// hook only, so an output-hook row scores nothing on them (audio
-    /// transcription and translation do run both); `/a2a` also resolves no
+    /// transcription and translation do run both); `/a2a` resolves no
     /// model and no MCP server, so only a row attached at the
     /// environment, API-key or team scope reaches it at all.
     // Defaulted at the TYPE level only so that a direction with no
@@ -1168,8 +1127,13 @@ fn default_semantic_text_source() -> String {
 ///
 /// A script can allow, block, or rewrite content. Rewriting returns a
 /// replacement for each slot in `ctx.segments`; where the call site cannot
-/// substitute text back, a rewrite request blocks instead of releasing the
-/// original. Scripts also get signing primitives (`crypto`) and access to
+/// substitute text back, the original is released and the rewrite is reported
+/// as `mask_unsupported`. The slots of a tool call are its arguments' string values and,
+/// after every text that can be rewritten, its name and its arguments'
+/// parameter names and numbers: return those unchanged, since a rewrite of
+/// one is not applied and is reported as `mask_unsupported`.
+/// `ctx.messages` leaves those out, unless there is nothing else: then its one
+/// entry is `ctx.text`. Scripts also get signing primitives (`crypto`) and access to
 /// the environment's embedding model (`aisix.embed`), so a script can
 /// express what the built-in kinds express. Applies on input, output, or
 /// both, including streamed output.
@@ -1351,8 +1315,10 @@ pub enum GuardrailKind {
     /// `MultiModalGuard` action: the verdict follows the policy configured in
     /// the provider's console. Content that policy marks for masking is
     /// released with the provider's desensitized text in place of the
-    /// original, and blocked when no desensitized text is returned. Applies
-    /// on input and/or output, including streaming output.
+    /// original, and blocked when no desensitized text is returned. Where the
+    /// call site cannot rewrite, it is released as it was and reported as
+    /// `mask_unsupported`. Applies on input and/or output, including streaming
+    /// output.
     AliyunAiGuardrail(AliyunAiGuardrailConfig),
     /// Built-in sensitive-data detection and redaction inside AISIX. Built-in
     /// detectors and custom regex patterns can mask matched spans or block
@@ -1455,9 +1421,10 @@ pub struct GuardrailMonitorHit {
     pub hook: String,
     /// `would_block` (a Block verdict was downgraded), `would_mask`
     /// (maskable spans were observed but not rewritten), or
-    /// `would_mask_unsupported` (a mask rule matched on a surface that
-    /// cannot rewrite content, such as a passthrough route, so enforcing
-    /// the rule would forward the content unmodified too).
+    /// `would_mask_unsupported` (a mask matched on a surface that cannot
+    /// rewrite content, such as a passthrough route, or on a text that
+    /// cannot be rewritten, so enforcing it would forward the content
+    /// unmodified there too).
     pub action: String,
     /// Code-owned summary of the suppressed Block's kind and outcome
     /// (`would_block` only; empty for both mask actions).
@@ -1514,10 +1481,15 @@ pub struct GuardrailEnforcedHit {
     ///   the chain's folded one (fail-closed when any output row is), so
     ///   the named row may itself be `fail_open`. Raising that cap, not
     ///   tuning the policy, is the remedy.
-    /// - `mask_unsupported` — a mask rule matched on a surface that cannot
-    ///   rewrite content (a passthrough route, a job body, a realtime
-    ///   frame, …), so the content was forwarded unmodified. Nothing was
-    ///   redacted: `redacted_entity_counts` does not count these spans.
+    /// - `mask_unsupported` — a mask that was not applied, so that content
+    ///   was forwarded unmodified: on a surface that cannot rewrite content
+    ///   (a passthrough route, a job body, a realtime frame, …), on a text
+    ///   that cannot be rewritten (a parameter name or number of a tool
+    ///   call, a tool name, signed reasoning, …), or one that cannot be
+    ///   attributed to a text (the service does not say where, or the
+    ///   rewrite of a streamed window does not line up with its text).
+    ///   `redacted_entity_counts` does not count these spans. What the same
+    ///   check could mask is an entry of its own (`masked`).
     pub action: String,
     /// Why the check was unavailable, on `blocked_unavailable` only: a
     /// short, bounded cause such as `lakera_timeout` or
@@ -1757,7 +1729,7 @@ pub struct Guardrail {
     #[serde(default = "default_direction")]
     pub direction: String,
 
-    /// RFC3339 creation timestamp. When present, guardrails are evaluated from oldest to newest. Resources without this timestamp sort after resources that have it.
+    /// RFC3339 creation timestamp. Informational: the order guardrails run in comes from the `priority` and scope of their attachments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 

@@ -23,7 +23,9 @@ A `text/event-stream` body needs a second wrapper for the same reason — nothin
 errors when it is missed. Pass it through `sse_keepalive::with_heartbeat(…,
 sse_keepalive::interval())` (or, on an axum `Sse`, `keep_alive` with that
 interval) so a model that is slow to its first token doesn't look like an
-abandoned connection to a proxy in front. Only for SSE: the same wrapper on an
+abandoned connection to a proxy in front. A response in Gemini's format takes
+`with_gemini_heartbeat` / `gemini::Wire::keep_alive` instead: Google's SDKs fail
+the stream on a comment line. Only for SSE: the same wrapper on an
 opaque binary passthrough (audio, images) corrupts it.
 
 ## Turning a buffered relay into a streamed one moves four things, not one
@@ -73,6 +75,25 @@ mock upstream that trickles its response, and a client read loop that
 counts chunks and measures first-byte against last-byte
 (`audio-stream-relay-e2e.test.ts`).
 
+## Every guardrail call site says whether it can write a mask back
+
+A mask is not part of a check's verdict, so a call site that only reads the
+verdict releases the content with no trace. Pick one:
+
+- The content can be rewritten: `redact::Screening::run`, or its wrappers
+  `screen_request_body` (no conversation: embeddings, images, …) and
+  `screen_response`. It takes the rules in priority order and stops at the
+  first block; each rule reads the body as the earlier ones left it. So `whole`
+  must build its text from the body it is given, never from a copy taken before
+  the run, and anything derived from the body (a cache key, the upstream
+  request) is derived after it. `redact::moderate_body` alone is for what a
+  streaming window releases, where each rule scans on its own window.
+- It cannot (a relayed body, a job, a realtime frame):
+  `check_{input,output}_unmaskable_observed`, which records the mask as
+  `mask_unsupported`.
+
+Never call plain `check_{input,output}{,_observed}` on a chain from a handler.
+
 ## A guardrail-raised refusal is gated on the direction, not on `is_empty()`
 
 `GuardrailIndex::resolve` matches on scope only — env / model / mcp_server /
@@ -87,7 +108,8 @@ is only justified when something would have read that side of the exchange.
 Gate the refusal on `Guardrail::refuses_unevaluable_input(&chain)` for a
 request-side one and `refuses_unevaluable_output(&chain)` for a response-side
 one. Those fold two conditions per member — the member reads that side, and its
-failure policy is fail-closed — and a chain is `any` over its members. Both
+failure policy is fail-closed, which a monitor row's never is — and a chain is
+`any` over its members. Both
 halves must hold on the same member, which is why there is a combined predicate
 rather than two you could `&&` together: a chain of [output-only fail-closed,
 input-only fail-open] reads the request and contains a fail-closed row, yet
@@ -144,11 +166,12 @@ the two agree by construction.
 Two rules follow, and both are enforced mechanically rather than by review:
 
 - A new `UsageEvent` literal in this crate sets the field — and
-  `applied_guardrails`, which rides the same log
-  (`usage_attr::applied_guardrails(audit)`) — or carries a
+  `applied_guardrails` and `guardrail_monitor_hits`, which ride the same log
+  (`usage_attr::applied_guardrails(audit)`,
+  `usage_attr::terminal_monitor_hits(terminal, audit)`) — or carries a
   `NO-GUARDRAIL-CHAIN: <why>` comment saying no chain was ever resolved
   (`usage_attr`'s `every_usage_event_this_crate_builds_answers_the_guardrail_questions`
-  parses the crate's own source for both).
+  parses the crate's own source for them).
 - A pass-through the proxy performs on a body it could not scan is recorded
   with `GuardrailChain::record_unevaluable_{input,output}_bypass`, never
   `record_bypass` directly. That pass has two causes and only one is a
@@ -158,13 +181,24 @@ Two rules follow, and both are enforced mechanically rather than by review:
   requests that were never going to be screened, which breaks the negative
   answer just as thoroughly as dropping the first.
 
+What the checks FOUND — enforced hits, monitor hits,
+`redacted_entity_counts`, scores — is request-scoped the other way round: the
+checks ran once, so the request's terminal event carries it and a superseded
+attempt or a non-terminal ensemble row never does. A failed or cancelled
+request reads all of it off the log, because the values a check returned are
+gone with the dispatch frame: an emitter calls
+`usage_attr::report_findings` on the event it built. A cancelled request has no
+emitter of its own, so resolve every chain through
+`ProxyState::resolve_guardrails` (or `resolve_output_guardrails`), which notes
+the log for its row, never through `guardrail_index` directly.
+
 Deliberately not recorded, so the next person does not read the gated
 unscannable sites as the full set: the places that scan a mangled copy
 unconditionally, with no failure policy involved. `jobs::scan_output_blob`
 scans `String::from_utf8_lossy` of a batch or fine-tuning response and, where
 the verdict lets it through, relays the original bytes whatever the row's
-failure policy says; `passthrough_route` scans the lossy body. Neither
-consults `refuses_unevaluable_*`, so a fail-CLOSED row does not refuse there
+failure policy says; `passthrough_route` scans the lossy text of a body that
+is neither JSON nor in a coding it decodes. Neither consults `refuses_unevaluable_*`, so a fail-CLOSED row does not refuse there
 either — not something telemetry can paper over, and making them refuse is a
 behaviour change rather than an observability one. Tagging them instead
 would fire the field on every job response and every passthrough body, which
@@ -247,7 +281,7 @@ telemetry, so the two can't drift apart):
 
 Authentication denials are the one early exit that writes its own line: the
 `AuthenticatedKey` extractor emits it, and records the request metrics, on
-every `Err` it returns, so a handler must not emit again for an auth failure (`/v1/messages` re-renders the error,
+every `Err` it returns, so a handler must not emit again for an auth failure (`AnthropicAuth` re-renders the error,
 it does not log it). A surface that authenticates without the extractor
 (`/v1/realtime`, passthrough routes) writes its line in its own error arm.
 
@@ -294,23 +328,33 @@ that returned `Pending`) hands every delivered stream a second, contradicting
 generator, so it fires on an unpolled drop, and that scope is the only reason
 the guard can see that it already spoke.
 
-## A passthrough route meters an identified protocol with the typed endpoint's parser
+## A passthrough route records an identified protocol with the typed endpoint's code
 
 `passthrough_route.rs` relays bytes verbatim (only the gateway's own
 markers are removed or resolved first), but it *identifies* the
-protocol of the exchange and extracts from it — there is no bridge behind it
-to fill anything in. Its usage is read by the typed endpoint's own parser for
-that protocol, never by a reader of its own — and never by guessing a
-protocol from a usage object's field names: a token field's
+protocol of the exchange and records it as the typed endpoint would. The answer
+goes to that endpoint's own code, never to a reader of the route's: buffered to
+its `read_relayed_answer`, streamed to its `token_estimate::StreamReader`. What
+comes back (`token_estimate::AnswerRecord`) is the usage, the token-limit
+charge, the estimate of counts the upstream left out, the response id, the
+served model, the finish reason and the service tier. So a fix to a typed
+endpoint reaches passthrough by itself as long as it lands in the function both
+share; a new field the typed event reads off the answer belongs in
+`AnswerRecord`; a new protocol needs one dispatch arm. Observations that are
+not parsed from the body still need setting on `RouteTelemetry` by hand.
+
+Never guess a protocol from a usage object's field names: a token field's
 meaning depends on the protocol that produced it (`cache_read_input_tokens`
 is additive beside Anthropic's `input_tokens` and a subset of an agent
 backend's whole-input `prompt_tokens`), so a reader keyed on field names
-mis-bills one of them. A new token dimension or a fix to a typed parser
-therefore reaches passthrough by itself; a new protocol needs one dispatch
-arm, and a shape no typed endpoint serves needs an adapter that states which
-counters are subsets and which are additive. Observations that are not
-parsed from the body still need wiring here by hand: a new attribution field
-needs setting on `RouteTelemetry`.
+mis-bills one of them. A shape no typed endpoint serves needs an adapter that
+states which counters are subsets and which are additive.
+
+Estimate only an answer that is the request's own protocol: not a non-2xx one,
+one the upstream compressed anyway, an in-band error, or a body no envelope
+identifies. And once the upstream has answered, a failure or a refusal goes
+through `RouteTelemetry::fail_answered`, not `RouteError`: the upstream may
+have billed, and `RouteError`'s event names no model, usage or provider key.
 
 Guardrail text and capture are the exception, and deliberately wider than
 the typed scans: the relay forwards every field, so they read every decoded
@@ -319,10 +363,16 @@ of the request — that narrows what the guardrail sees.
 
 Two rules bound the extraction:
 
-- An opaque (`Raw`) body is never mined for meaning. Opaque responses
-  are not probed for usage at all, buffered or streamed, except a flat token
-  report on a frame the server itself labelled one (`event: token_usage`) —
-  a caller-shaped body must not be able to mint tokens.
+- An opaque (`Raw`) body is never mined for meaning beyond the request's
+  top-level `model`, which is recorded as `requested_model`. Opaque responses
+  are not probed for usage, buffered or streamed — a caller-shaped body must
+  not be able to mint tokens — with two exceptions: a flat token report on a
+  frame the server itself labelled one (`event: token_usage`), and, behind a
+  JSON request, a buffered JSON answer's top-level `usage` in OpenAI's
+  spelling (`prompt_tokens`, `completion_tokens`, `total_tokens`), read by the
+  chat parser. Only that spelling, because its counters have one accounting;
+  `input_tokens` / `output_tokens` mean different things in different
+  protocols, so they record nothing.
 - Usage accumulates field-wise max across frames, never last-wins: one
   stream reports it in pieces (Anthropic's `message_start` carries the input
   and cache counters, its `message_delta` only the output ones), so an
@@ -491,7 +541,7 @@ With any exporter at `content_mode: full`, every usage event with a status of 40
 - **Note the request body before its first possible failure** with `usage_attr::note_failure_request`, and again after a guardrail masks it, in the representation the route's success path captures. A guardrail block returns before the mask runs: mask there too, so a blocked row never exports what the success path would have hidden. `usage_attr::note_client_error` holds the error body the terminal row reports when no upstream answered; a route that does not answer with the OpenAI envelope uses `note_client_error_body`.
 - **Read registered responses with `upstream_body`, `upstream_json`, `upstream_body_stream`, or `read_body_capped`.** They keep the bytes the route consumed, including a prefix before a failed read. A streaming body keeps the capture of its own attempt even after the response head is committed. Register model and agent responses only. Credential exchanges and other internal HTTP traffic use their own readers without registration. Under `metadata_only` there is no body copy or extra read.
 - **Use `upstream_sse_stream` before settling the attempt when the route has selected its SSE parser.** It can recognize a stream with a missing or incorrect content type while preserving the attempt's capture. Failed stream export keeps complete frames and can skip oversize ones.
-- **Call `ProxyState::resolve_output_guardrails` before reading a response the chain screens.** Input-only paths use the guardrail index directly. A surface that also screens non-2xx bodies captures them once the scan allows them. The route supplies the content it normally exports after screening or the gateway's actual rejection.
+- **Call `ProxyState::resolve_output_guardrails` before reading a response the chain screens.** Input-only paths call `ProxyState::resolve_guardrails`. A surface that also screens non-2xx bodies captures them once the scan allows them. The route supplies the content it normally exports after screening or the gateway's actual rejection.
 
 Every failure row also names the failure in `error_message`, at any `content_mode`, whoever wrote the text. A typed error goes through `attempt::gateway_error_message`. A non-2xx relayed as sent has no typed error: keep at most `MAX_RELAYED_ERROR_DETAIL_BYTES` of a body the route holds or relays anyway, without holding the relay for it, and build the row's fields with `attempt::relayed_failure`. A guardrail refusal stays `guardrail_block_message`: the message and the guardrail's name, never what it matched.
 

@@ -66,6 +66,11 @@ const MAX_RESOURCES: usize = 8192;
 /// one Provider Key, so this bounds the worst case the same way.
 const MAX_ROWS_PER_RESOURCE: usize = 1024;
 
+/// Longest upstream model id a row is keyed by. Rows are kept until restart,
+/// and a wildcard model's id is the caller's text; real ids, inference-profile
+/// ARNs included, are shorter.
+const MAX_KEYED_MODEL_BYTES: usize = 256;
+
 /// A ready-to-post endpoint URL.
 #[derive(Clone, Debug)]
 pub enum EndpointUrl {
@@ -117,8 +122,9 @@ pub fn cached_endpoint_url<E>(
 /// path, an Azure `deployments/<deployment>/…` segment.
 ///
 /// `upstream_model` is the operator-configured upstream id
-/// (`model.model_name`), not a caller-supplied string, so the row set is
-/// bounded by the configuration rather than by traffic.
+/// (`model.model_name`), or, for a wildcard model, what the caller wrote in
+/// its place. [`MAX_ROWS_PER_RESOURCE`] bounds how many names are kept and
+/// [`MAX_KEYED_MODEL_BYTES`] how long each is.
 pub fn cached_model_endpoint_url<E>(
     resource_id: &str,
     endpoint: &'static str,
@@ -129,9 +135,10 @@ pub fn cached_model_endpoint_url<E>(
     let Some(rows) = rows_for(resource_id) else {
         return Ok(parse_or_raw(build()?));
     };
-    if upstream_model.contains(KEY_SEP) {
-        // Cannot be keyed without risking a collision with another
-        // (endpoint, model) pair. Same URL, uncached.
+    if upstream_model.len() > MAX_KEYED_MODEL_BYTES || upstream_model.contains(KEY_SEP) {
+        // Too long to keep until restart, or cannot be keyed without risking
+        // a collision with another (endpoint, model) pair. Same URL,
+        // uncached.
         return Ok(parse_or_raw(build()?));
     }
     // Taken out of the cell rather than borrowed across `resolve`: a
@@ -481,6 +488,27 @@ mod tests {
         assert_eq!(n.load(Ordering::Relaxed), 2, "must not be cached");
     }
 
+    /// A wildcard model's upstream id is the caller's text: one too long to
+    /// be an id is served and not kept.
+    #[test]
+    fn a_model_id_past_the_key_limit_is_not_kept() {
+        let n = AtomicUsize::new(0);
+        for len in [MAX_KEYED_MODEL_BYTES, MAX_KEYED_MODEL_BYTES + 1] {
+            for _ in 0..2 {
+                cached_model_endpoint_url(
+                    "pk-long",
+                    "test/generate",
+                    &"m".repeat(len),
+                    &["https://x.example.com"],
+                    build_counted(&n, "https://x.example.com/long"),
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(n.load(Ordering::Relaxed), 3);
+        assert_eq!(rows_for("pk-long").expect("rows").len(), 1);
+    }
+
     #[test]
     fn empty_key_bypasses_cache_and_malformed_url_stays_raw() {
         let n = AtomicUsize::new(0);
@@ -583,15 +611,17 @@ mod tests {
         rust_sources(crates_dir, &mut files);
         let mut offenders = Vec::new();
         for file in files {
-            let path = file.to_string_lossy().replace('\\', "/");
-            if !(path.contains("/aisix-provider-") || path.contains("/aisix-proxy/")) {
+            let relative = file.strip_prefix(crates_dir).expect("under crates");
+            let path = relative.to_string_lossy().replace('\\', "/");
+            if !(path.starts_with("aisix-provider-") || path.starts_with("aisix-proxy/")) {
                 continue;
             }
             let src = std::fs::read_to_string(&file).expect("read source");
-            let production = src
-                .split("\n#[cfg(test)]\nmod ")
-                .next()
-                .expect("production half");
+            let production = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+                .iter()
+                .filter_map(|marker| src.find(marker))
+                .min()
+                .map_or(src.as_str(), |i| &src[..i]);
             for (n, line) in production.lines().enumerate() {
                 if line.trim_start().starts_with("//") {
                     continue;

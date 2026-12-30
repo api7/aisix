@@ -352,12 +352,20 @@ struct RuntimeEntry {
     cooldown_until: Option<SystemTime>,
     last_checked_at: Option<SystemTime>,
     last_check_status: Option<u16>,
+    /// When a background check last failed: `unhealthy` ages from here, not
+    /// from a later check whose status is ignored.
+    failed_check_at: Option<SystemTime>,
     status_reason: Option<String>,
     /// Last value published to the `aisix_deployment_state` gauge for this
     /// target, so [`ModelRuntimeStatusTracker::sync_deployment_state`] can
     /// skip a write when nothing changed. `None` = never published.
     emitted_state: Option<DeploymentState>,
 }
+
+/// `status_reason` of a background check whose failure does not count.
+pub(crate) const IGNORED_TRANSIENT_ERROR: &str = "ignored_transient_error";
+/// `status_reason` of a background check that failed.
+pub(crate) const BACKGROUND_CHECK_FAILED: &str = "background_check_failed";
 
 impl RuntimeEntry {
     /// Serving state as the router sees it: a target that is cooling down,
@@ -368,8 +376,9 @@ impl RuntimeEntry {
     /// transition". A cooldown lapses on its own with nothing calling back
     /// into the tracker, so an edge-triggered gauge misses the recovery and
     /// pins the target at Down forever.
-    fn deployment_state(&self, now: SystemTime) -> DeploymentState {
-        if self.unhealthy || self.cooldown_until.is_some_and(|until| until > now) {
+    fn deployment_state(&self, now: SystemTime, stale_after: Option<Duration>) -> DeploymentState {
+        let unhealthy = self.unhealthy && !self.is_stale(now, stale_after);
+        if unhealthy || self.cooldown_until.is_some_and(|until| until > now) {
             DeploymentState::Down
         } else {
             DeploymentState::Healthy
@@ -391,7 +400,12 @@ impl RuntimeEntry {
             cooldown_until,
             last_checked_at: self.last_checked_at,
             last_check_status: self.last_check_status,
-            status_reason: self.status_reason.clone(),
+            // A cooldown or a failed check that has lapsed explains nothing
+            // about a healthy status; an ignored check does.
+            status_reason: self
+                .status_reason
+                .clone()
+                .filter(|r| status != RuntimeStatus::Healthy || r == IGNORED_TRANSIENT_ERROR),
         }
     }
 
@@ -399,10 +413,10 @@ impl RuntimeEntry {
         let Some(stale_after) = stale_after else {
             return false;
         };
-        let Some(last_checked_at) = self.last_checked_at else {
+        let Some(failed_check_at) = self.failed_check_at else {
             return false;
         };
-        match now.duration_since(last_checked_at) {
+        match now.duration_since(failed_check_at) {
             Ok(elapsed) => elapsed > stale_after,
             Err(_) => false,
         }
@@ -597,6 +611,38 @@ pub struct HealthTracker {
 /// jitter, roughly matching LiteLLM's last-10-samples moving average.
 const LATENCY_EWMA_ALPHA: f64 = 0.3;
 
+/// How long a target's latency average outlives its last sample. A target
+/// `least_latency` stopped choosing gets no new ones, so without this one slow
+/// spell would keep it from being chosen for good.
+const LATENCY_SAMPLE_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// A target's latency average and when it last took a sample.
+#[derive(Debug, Clone, Copy)]
+struct LatencyAverage {
+    ewma_ms: f64,
+    sampled_at: Instant,
+}
+
+impl LatencyAverage {
+    fn is_current(&self) -> bool {
+        self.sampled_at.elapsed() < LATENCY_SAMPLE_TTL
+    }
+}
+
+/// How long a target whose latest attempt failed ranks last under
+/// `least_latency` before one request is routed by its normal rank again.
+const FAILED_TARGET_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A target whose latest attempt failed, as `least_latency` ranks it.
+#[derive(Debug, Clone, Copy)]
+struct FailedTarget {
+    /// When the failed attempt was sent. Only the success of an attempt sent
+    /// no earlier clears the failure.
+    sent_at: Instant,
+    /// The target ranks last until then.
+    retry_at: Instant,
+}
+
 /// Minimum gap between two `routing candidate excluded` lines for the same
 /// (target, reason). The exclusion happens on the per-request routing path,
 /// so an unthrottled line would be one log per request for as long as a
@@ -649,7 +695,25 @@ pub struct ModelRuntimeStatusTracker {
     /// strategy. Kept apart from `entries` for the same reason as
     /// `in_flight`: measuring a target must not create the entry a first
     /// success publishes `aisix_deployment_state` from.
-    latency_ewma_ms: DashMap<String, f64>,
+    latency_ewma_ms: DashMap<String, LatencyAverage>,
+    /// Targets without a current average that a request was chosen to sample,
+    /// each with the token that request holds until its answer starts.
+    latency_probes: DashMap<String, std::sync::Weak<()>>,
+    /// Targets whose latest attempt failed, also read by `least_latency`.
+    failed_targets: DashMap<String, FailedTarget>,
+}
+
+/// How long a failed background check of `model` keeps it out of rotation.
+pub(crate) fn stale_after(model: &aisix_core::Model) -> Option<Duration> {
+    model
+        .background_model_check
+        .as_ref()
+        .map(|cfg| Duration::from_secs(cfg.stale_after_seconds))
+}
+
+fn attempt_sent_at(now: Instant, latency_ms: u32) -> Instant {
+    now.checked_sub(Duration::from_millis(u64::from(latency_ms)))
+        .unwrap_or(now)
 }
 
 /// RAII guard that decrements a target's in-flight counter when dropped.
@@ -714,7 +778,8 @@ impl HealthTracker {
         }
     }
 
-    /// Record a failed upstream call (any non-4xx bridge error) for `model`.
+    /// Record a failed upstream call for `model`: a retryable error that names
+    /// nothing wrong with the request itself.
     pub fn record_failure(&self, model: &str) {
         self.entries
             .entry(model.to_string())
@@ -765,10 +830,12 @@ impl ModelRuntimeStatusTracker {
             exclusion_log: DashMap::new(),
             in_flight: DashMap::new(),
             latency_ewma_ms: DashMap::new(),
+            latency_probes: DashMap::new(),
+            failed_targets: DashMap::new(),
         }
     }
 
-    fn bookkeeping_active(&self) -> bool {
+    pub(crate) fn bookkeeping_active(&self) -> bool {
         self.flags.as_ref().is_none_or(|f| f.any_active())
     }
 
@@ -824,8 +891,12 @@ impl ModelRuntimeStatusTracker {
         // transition is counted, so a burst of failures re-marking an
         // already-cooled target doesn't inflate the counter.
         let entered_cooldown = entry.cooldown_until.is_none_or(|u| u <= now);
-        entry.cooldown_until = Some(until);
-        entry.status_reason = Some(reason);
+        // A failure during a longer cooldown, say one the upstream asked for,
+        // does not cut it short.
+        if entry.cooldown_until.is_none_or(|running| running < until) {
+            entry.cooldown_until = Some(until);
+            entry.status_reason = Some(reason);
+        }
         // Hold the DashMap entry guard across the emit so concurrent
         // cooldown/recovery on the same model can't publish the gauge out of
         // order (which would leave it stale until the next transition). The
@@ -837,44 +908,53 @@ impl ModelRuntimeStatusTracker {
         self.sync_deployment_state(model_id, &mut entry, now);
     }
 
+    /// Record a successful upstream answer: clear a failed background check.
+    /// A running cooldown stands until it expires, because the answer may
+    /// belong to a request sent before the failure that started it.
     pub fn mark_healthy(&self, model_id: &str) {
         if self.bookkeeping_active() {
-            if let Some(mut entry) = self.entries.get_mut(model_id) {
-                entry.unhealthy = false;
-                entry.cooldown_until = None;
-                entry.status_reason = None;
-                self.sync_deployment_state(model_id, &mut entry, SystemTime::now());
-            }
+            self.settle_success(model_id);
             return;
         }
         // Read-first path (no configured bookkeeping consumer): in the
         // steady state — entry clean, gauge already Healthy — a read
         // guard and a few field loads replace the per-request shard
         // write lock + wall-clock read. The write path below still runs
-        // whenever there is anything to do (cooldown early-recovery,
-        // the first-success Healthy publish on an entry begin_in_flight
-        // created), so the `aisix_deployment_state` series behaves
+        // whenever there is anything to do (an expired cooldown to
+        // clear, the first-success Healthy publish on an entry
+        // begin_in_flight created), so the `aisix_deployment_state` series behaves
         // exactly as before. A MISSING entry stays a no-op, exactly as
         // on the historical path: the single-attempt handlers call
         // mark_healthy without begin_in_flight, and their targets must
         // not grow a series they never had.
         let needs_write = match self.entries.get(model_id) {
             Some(e) => {
+                let cooling = e.cooldown_until.is_some_and(|u| u > SystemTime::now());
                 e.unhealthy
-                    || e.cooldown_until.is_some()
-                    || e.status_reason.is_some()
-                    || e.emitted_state != Some(DeploymentState::Healthy)
+                    || (!cooling
+                        && (e.cooldown_until.is_some()
+                            || e.status_reason.is_some()
+                            || e.emitted_state != Some(DeploymentState::Healthy)))
             }
             None => false,
         };
-        if !needs_write {
-            return;
+        if needs_write {
+            self.settle_success(model_id);
         }
+    }
+
+    fn settle_success(&self, model_id: &str) {
         if let Some(mut entry) = self.entries.get_mut(model_id) {
+            let now = SystemTime::now();
             entry.unhealthy = false;
-            entry.cooldown_until = None;
-            entry.status_reason = None;
-            self.sync_deployment_state(model_id, &mut entry, SystemTime::now());
+            let cooling = entry.cooldown_until.is_some_and(|until| until > now);
+            if !cooling {
+                entry.cooldown_until = None;
+            }
+            if !cooling || entry.status_reason.as_deref() == Some(BACKGROUND_CHECK_FAILED) {
+                entry.status_reason = None;
+            }
+            self.sync_deployment_state(model_id, &mut entry, now);
         }
     }
 
@@ -890,12 +970,41 @@ impl ModelRuntimeStatusTracker {
     /// concurrent cooldown/recovery on the same model can't publish out of
     /// order (see `mark_cooldown`).
     fn sync_deployment_state(&self, model_id: &str, entry: &mut RuntimeEntry, now: SystemTime) {
-        let state = entry.deployment_state(now);
+        self.publish_deployment_state(model_id, entry, entry.deployment_state(now, None));
+    }
+
+    fn publish_deployment_state(
+        &self,
+        model_id: &str,
+        entry: &mut RuntimeEntry,
+        state: DeploymentState,
+    ) {
         if entry.emitted_state == Some(state) {
             return;
         }
         entry.emitted_state = Some(state);
         self.emit_deployment_state(model_id, state);
+    }
+
+    /// Republish `aisix_deployment_state` for the targets that came back into
+    /// rotation with no request or check to say so: their cooldown expired, or
+    /// their failed check is older than the model's `stale_after_seconds`.
+    pub fn refresh_deployment_states(&self) {
+        let Some(snapshot) = self.snapshot.as_ref().map(SnapshotHandle::load) else {
+            return;
+        };
+        let now = SystemTime::now();
+        for mut entry in self.entries.iter_mut() {
+            if entry.emitted_state != Some(DeploymentState::Down) {
+                continue;
+            }
+            let Some(model) = snapshot.models.get_by_id(entry.key()) else {
+                continue;
+            };
+            let state = entry.deployment_state(now, stale_after(&model.value));
+            let id = entry.key().clone();
+            self.publish_deployment_state(&id, &mut entry, state);
+        }
     }
 
     /// Bump the `aisix_deployment_{requests,success_responses,failure_responses}_total`
@@ -991,36 +1100,59 @@ impl ModelRuntimeStatusTracker {
         );
     }
 
+    /// Drop the result of a failed background check for a model that is no
+    /// longer checked. Leaves every other model untouched.
+    pub(crate) fn forget_failed_check(&self, model_id: &str) {
+        if self.entries.get(model_id).is_some_and(|e| e.unhealthy) {
+            self.clear_unhealthy(model_id);
+        }
+    }
+
     pub fn clear_unhealthy(&self, model_id: &str) {
         if let Some(mut entry) = self.entries.get_mut(model_id) {
             entry.unhealthy = false;
-            if entry.status_reason.as_deref() == Some("background_check_failed") {
+            if entry.status_reason.as_deref() == Some(BACKGROUND_CHECK_FAILED) {
                 entry.status_reason = None;
             }
             self.sync_deployment_state(model_id, &mut entry, SystemTime::now());
         }
     }
 
-    pub fn mark_unhealthy(&self, model_id: &str, status: Option<u16>, reason: impl Into<String>) {
+    /// Record a background check the upstream answered.
+    pub(crate) fn record_passed_check(&self, model_id: &str) {
+        let now = SystemTime::now();
+        let mut entry = self.entries.entry(model_id.to_string()).or_default();
+        entry.unhealthy = false;
+        entry.last_checked_at = Some(now);
+        entry.last_check_status = Some(200);
+        if matches!(
+            entry.status_reason.as_deref(),
+            Some(BACKGROUND_CHECK_FAILED | IGNORED_TRANSIENT_ERROR)
+        ) {
+            entry.status_reason = None;
+        }
+        self.sync_deployment_state(model_id, &mut entry, now);
+    }
+
+    /// Record a failed background check; `true` when the model was not
+    /// already marked unhealthy.
+    pub fn mark_unhealthy(
+        &self,
+        model_id: &str,
+        status: Option<u16>,
+        reason: impl Into<String>,
+    ) -> bool {
         let now = SystemTime::now();
         let reason = reason.into();
-        let mut entry = self
-            .entries
-            .entry(model_id.to_string())
-            .and_modify(|entry| {
-                entry.unhealthy = true;
-                entry.last_checked_at = Some(now);
-                entry.last_check_status = status;
-                entry.status_reason = Some(reason.clone());
-            })
-            .or_insert_with(|| RuntimeEntry {
-                unhealthy: true,
-                last_checked_at: Some(now),
-                last_check_status: status,
-                status_reason: Some(reason),
-                ..RuntimeEntry::default()
-            });
+        let mut entry = self.entries.entry(model_id.to_string()).or_default();
+        let newly = !entry.unhealthy;
+        entry.unhealthy = true;
+        entry.last_checked_at = Some(now);
+        entry.failed_check_at = Some(now);
+        entry.last_check_status = status;
+        entry.status_reason = Some(reason);
         self.sync_deployment_state(model_id, &mut entry, now);
+        newly
     }
 
     pub fn record_ignored_check(&self, model_id: &str, status: u16, reason: impl Into<String>) {
@@ -1031,7 +1163,9 @@ impl ModelRuntimeStatusTracker {
             .and_modify(|entry| {
                 entry.last_checked_at = Some(now);
                 entry.last_check_status = Some(status);
-                entry.status_reason = Some(reason.clone());
+                if !entry.unhealthy {
+                    entry.status_reason = Some(reason.clone());
+                }
             })
             .or_insert_with(|| RuntimeEntry {
                 last_checked_at: Some(now),
@@ -1056,14 +1190,114 @@ impl ModelRuntimeStatusTracker {
         self.latency_ewma_ms
             .entry(model_id.to_string())
             .and_modify(|prev| {
-                *prev = LATENCY_EWMA_ALPHA * sample + (1.0 - LATENCY_EWMA_ALPHA) * *prev;
+                if prev.is_current() {
+                    prev.ewma_ms =
+                        LATENCY_EWMA_ALPHA * sample + (1.0 - LATENCY_EWMA_ALPHA) * prev.ewma_ms;
+                } else {
+                    prev.ewma_ms = sample;
+                }
+                prev.sampled_at = Instant::now();
             })
-            .or_insert(sample);
+            .or_insert_with(|| LatencyAverage {
+                ewma_ms: sample,
+                sampled_at: Instant::now(),
+            });
+        if self.latency_probes.contains_key(model_id) {
+            self.latency_probes.remove(model_id);
+        }
+        if self.failed_targets.contains_key(model_id) {
+            let sent_at = attempt_sent_at(Instant::now(), latency_ms);
+            self.failed_targets
+                .remove_if(model_id, |_, failed| sent_at >= failed.sent_at);
+        }
     }
 
-    /// Current latency EWMA (ms) for `model_id`, or `None` if never sampled.
+    /// Record a failed attempt that is the target's fault, so that
+    /// `least_latency` ranks it last for [`FAILED_TARGET_RETRY_INTERVAL`].
+    pub(crate) fn record_target_failure(&self, model_id: &str, latency_ms: u32) {
+        if !self.bookkeeping_active() {
+            return;
+        }
+        let now = Instant::now();
+        let sent_at = attempt_sent_at(now, latency_ms);
+        let retry_at = now + FAILED_TARGET_RETRY_INTERVAL;
+        self.failed_targets
+            .entry(model_id.to_string())
+            .and_modify(|failed| {
+                failed.sent_at = failed.sent_at.max(sent_at);
+                failed.retry_at = retry_at;
+            })
+            .or_insert(FailedTarget { sent_at, retry_at });
+    }
+
+    /// When a target that ranks last after a failure is next tried by its
+    /// normal rank; `None` when it already is.
+    pub(crate) fn ranks_last_until(&self, model_id: &str) -> Option<Instant> {
+        self.failed_targets
+            .get(model_id)
+            .map(|failed| failed.retry_at)
+            .filter(|retry_at| *retry_at > Instant::now())
+    }
+
+    /// A request is about to go to `model_id`. If the target failed and
+    /// is due another try, this request is that try: the target ranks last
+    /// for the others until it succeeds or the interval passes again.
+    pub(crate) fn claim_retry(&self, model_id: &str) {
+        if !self.failed_targets.contains_key(model_id) {
+            return;
+        }
+        if let Some(mut failed) = self.failed_targets.get_mut(model_id) {
+            let now = Instant::now();
+            if failed.retry_at <= now {
+                failed.retry_at = now + FAILED_TARGET_RETRY_INTERVAL;
+            }
+        }
+    }
+
+    /// Current latency EWMA (ms) for `model_id`, or `None` if it was not
+    /// sampled within [`LATENCY_SAMPLE_TTL`].
     pub fn latency_ewma_ms(&self, model_id: &str) -> Option<f64> {
-        self.latency_ewma_ms.get(model_id).map(|v| *v)
+        self.latency_ewma_ms
+            .get(model_id)
+            .filter(|avg| avg.is_current())
+            .map(|avg| avg.ewma_ms)
+    }
+
+    /// Whether a request is on its way to `model_id`, which has no current
+    /// latency average, and will give it one.
+    pub(crate) fn is_being_sampled(&self, model_id: &str) -> bool {
+        self.in_flight(model_id) > 0
+            || self
+                .latency_probes
+                .get(model_id)
+                .is_some_and(|request| request.strong_count() > 0)
+    }
+
+    /// `least_latency` put `model_id` first for a request. `false` when it was
+    /// first only for want of a sample and another request is already taking
+    /// one; otherwise it stays the caller's to sample while `request` lives.
+    pub(crate) fn claim_latency_probe(&self, model_id: &str, request: &Arc<()>) -> bool {
+        if !self.bookkeeping_active()
+            || self.latency_ewma_ms(model_id).is_some()
+            || self.ranks_last_until(model_id).is_some()
+        {
+            return true;
+        }
+        let mut holder = self.latency_probes.entry(model_id.to_string()).or_default();
+        if holder.strong_count() > 0 || self.in_flight(model_id) > 0 {
+            return false;
+        }
+        *holder = Arc::downgrade(request);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_latency_sample(&self, model_id: &str) {
+        if let Some(mut avg) = self.latency_ewma_ms.get_mut(model_id) {
+            avg.sampled_at = Instant::now()
+                .checked_sub(LATENCY_SAMPLE_TTL)
+                .expect("the host has been up for longer than a sample lives");
+        }
     }
 
     /// Mark one request as in flight to `model_id` and return a guard that
@@ -1420,19 +1654,55 @@ mod tests {
     }
 
     #[test]
-    fn inactive_mark_healthy_still_recovers_cooldown_early() {
-        let (_handle, t) = inactive_tracker();
-        t.mark_cooldown("d1", Duration::from_secs(3600), "upstream failure");
-        assert_eq!(t.status("d1").status, RuntimeStatus::Cooldown);
-        // A success during cooldown still recovers immediately — the
-        // read-first path detects the dirty entry and takes the full
-        // write path.
-        t.mark_healthy("d1");
-        assert_eq!(t.status("d1").status, RuntimeStatus::Healthy);
-        assert_eq!(
-            t.entries.get("d1").unwrap().emitted_state,
-            Some(DeploymentState::Healthy)
-        );
+    fn a_success_leaves_a_running_cooldown_in_place() {
+        let (_handle, inactive) = inactive_tracker();
+        for t in [ModelRuntimeStatusTracker::new(), inactive] {
+            t.mark_unhealthy("d1", Some(503), BACKGROUND_CHECK_FAILED);
+            t.mark_cooldown("d1", Duration::from_millis(50), "upstream_server_error");
+            t.mark_healthy("d1");
+            let cooling = t.status("d1");
+            assert_eq!(cooling.status, RuntimeStatus::Cooldown);
+            assert_eq!(
+                cooling.status_reason.as_deref(),
+                Some("upstream_server_error")
+            );
+
+            thread::sleep(Duration::from_millis(60));
+            assert_eq!(t.status("d1").status, RuntimeStatus::Healthy);
+            t.mark_healthy("d1");
+            assert_eq!(
+                t.entries.get("d1").unwrap().emitted_state,
+                Some(DeploymentState::Healthy)
+            );
+        }
+    }
+
+    /// Ages a recorded failure so the retry is due.
+    fn make_retry_due(t: &ModelRuntimeStatusTracker, id: &str) {
+        t.failed_targets.get_mut(id).unwrap().retry_at = Instant::now();
+    }
+
+    #[test]
+    fn a_due_retry_goes_to_one_request() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.record_target_failure("m", 0);
+        assert!(t.ranks_last_until("m").is_some());
+        make_retry_due(&t, "m");
+        assert!(t.ranks_last_until("m").is_none());
+        t.claim_retry("m");
+        assert!(t.ranks_last_until("m").is_some());
+        t.record_latency("m", 0);
+        assert!(t.ranks_last_until("m").is_none());
+    }
+
+    #[test]
+    fn a_success_sent_before_the_failed_attempt_does_not_clear_the_failure() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.record_target_failure("m", 10);
+        t.record_latency("m", 60_000);
+        assert!(t.ranks_last_until("m").is_some());
+        t.record_latency("m", 0);
+        assert!(t.ranks_last_until("m").is_none());
     }
 
     #[test]
@@ -1585,7 +1855,9 @@ mod tests {
         t.mark_cooldown("m-1", Duration::from_millis(5), "retryable_failure");
         assert_eq!(t.status("m-1").status, RuntimeStatus::Cooldown);
         thread::sleep(Duration::from_millis(10));
-        assert_eq!(t.status("m-1").status, RuntimeStatus::Healthy);
+        let lapsed = t.status("m-1");
+        assert_eq!(lapsed.status, RuntimeStatus::Healthy);
+        assert_eq!(lapsed.status_reason, None);
     }
 
     #[test]
@@ -1651,13 +1923,9 @@ mod tests {
         let count: f64 = cooled.rsplit(' ').next().unwrap().parse().unwrap();
         assert_eq!(count, 1.0, "cooldown counted once per transition: {cooled}");
 
-        // Recovery flips the gauge back to Healthy(0).
+        // A success while the target is still cooling does not bring it back.
         tracker.mark_healthy("m-cool");
-        assert_eq!(
-            deployment_state_gauge(&metrics),
-            Some(0.0),
-            "state gauge is Healthy(0) after recovery"
-        );
+        assert_eq!(deployment_state_gauge(&metrics), Some(2.0));
     }
 
     /// A cooldown that lapses on its own is the *ordinary* recovery: the
@@ -1746,6 +2014,91 @@ mod tests {
                 .contains("aisix_deployment_cooled_down_total"),
             "a never-cooled target must not emit the cooldown counter"
         );
+    }
+
+    /// Nothing calls back into the tracker when a cooldown lapses or a failed
+    /// check goes stale, so the gauge is brought up to date on a timer.
+    #[test]
+    fn a_target_back_in_rotation_is_republished_without_a_request() {
+        for stale_check in [false, true] {
+            let metrics = Arc::new(Metrics::new(false));
+            let mut model = model_json(None, true);
+            model
+                .background_model_check
+                .as_mut()
+                .unwrap()
+                .stale_after_seconds = 0;
+            let handle = SnapshotHandle::new(snapshot_with(Some(model)));
+            let tracker = ModelRuntimeStatusTracker::with_observability(
+                metrics.clone(),
+                handle.clone(),
+                BookkeepingFlags::new(handle),
+            );
+            if stale_check {
+                tracker.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED);
+            } else {
+                tracker.mark_cooldown("m-1", Duration::from_millis(40), "upstream_server_error");
+                tracker.refresh_deployment_states();
+            }
+            assert_eq!(deployment_state_gauge(&metrics), Some(2.0));
+            thread::sleep(Duration::from_millis(50));
+            tracker.refresh_deployment_states();
+            assert_eq!(deployment_state_gauge(&metrics), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn a_failure_does_not_cut_a_longer_cooldown_short() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.mark_cooldown("m-1", Duration::from_secs(300), "upstream_rate_limited");
+        let until = t.status("m-1").cooldown_until;
+        t.mark_cooldown("m-1", Duration::from_secs(5), "upstream_server_error");
+        let status = t.status("m-1");
+        assert_eq!(status.cooldown_until, until);
+        assert_eq!(
+            status.status_reason.as_deref(),
+            Some("upstream_rate_limited")
+        );
+        t.mark_cooldown("m-1", Duration::from_secs(600), "upstream_server_error");
+        assert!(t.status("m-1").cooldown_until > until);
+    }
+
+    #[test]
+    fn an_ignored_check_does_not_keep_an_old_failure_fresh() {
+        let t = ModelRuntimeStatusTracker::new();
+        t.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED);
+        thread::sleep(Duration::from_millis(60));
+        t.record_ignored_check("m-1", 429, IGNORED_TRANSIENT_ERROR);
+        // Still out of rotation for the failure, and says so.
+        let unhealthy = t.status_with_stale("m-1", Some(Duration::from_secs(60)));
+        assert_eq!(unhealthy.status, RuntimeStatus::Unhealthy);
+        assert_eq!(
+            unhealthy.status_reason.as_deref(),
+            Some(BACKGROUND_CHECK_FAILED)
+        );
+        assert_eq!(
+            t.status_with_stale("m-1", Some(Duration::from_millis(50)))
+                .status,
+            RuntimeStatus::Healthy
+        );
+    }
+
+    #[test]
+    fn a_passed_check_replaces_what_the_last_one_reported() {
+        let t = ModelRuntimeStatusTracker::new();
+        for failed in [true, false] {
+            if failed {
+                assert!(t.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED));
+                assert!(!t.mark_unhealthy("m-1", Some(503), BACKGROUND_CHECK_FAILED));
+            } else {
+                t.record_ignored_check("m-1", 429, IGNORED_TRANSIENT_ERROR);
+            }
+            t.record_passed_check("m-1");
+            let status = t.status("m-1");
+            assert_eq!(status.status, RuntimeStatus::Healthy);
+            assert_eq!(status.last_check_status, Some(200));
+            assert_eq!(status.status_reason, None);
+        }
     }
 
     /// Value of the single `aisix_deployment_state` series in the scrape.

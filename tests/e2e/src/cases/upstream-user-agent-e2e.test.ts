@@ -37,7 +37,7 @@ const routes = [
   },
 ];
 
-describe.each([false, true])("upstream User-Agent (threadPerCore=%s)", (threadPerCore) => {
+describe("upstream User-Agent", () => {
   let app: SpawnedApp | undefined;
   const upstreams: Record<string, OpenAiUpstream> = {};
   let version: string;
@@ -65,7 +65,7 @@ describe.each([false, true])("upstream User-Agent (threadPerCore=%s)", (threadPe
         usage: { input_tokens: 5, output_tokens: 1 },
       },
     });
-    app = await spawnApp({ threadPerCore });
+    app = await spawnApp();
     const seed = new SeedClient(etcd, app.etcdPrefix);
     for (const [provider, upstream] of Object.entries(upstreams)) {
       for (const pool of ["default", "provider-key"]) {

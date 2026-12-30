@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startOpenAiUpstream,
@@ -35,6 +36,8 @@ const STREAM_EVENTS = [
 describe("streaming /v1/messages output guardrail (#448)", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let refusing: OpenAiUpstream | undefined;
+  let moderation: OpenAiUpstream | undefined;
   let seed: SeedClient | undefined;
   let etcdReachable = false;
 
@@ -50,33 +53,54 @@ describe("streaming /v1/messages output guardrail (#448)", () => {
       api_key: "sk-anth-mock",
       api_base: upstream.baseUrl,
     });
-    await seed.createModel({
+    const native = await seed.createModel({
       display_name: "msgstream-gr",
       provider: "anthropic",
       model_name: "claude-3-5-haiku-20241022",
       provider_key_id: pk.id,
     });
-    await seed.createApiKey({ key_hash: HASH, allowed_models: ["msgstream-gr"] });
+    // A Chat upstream streams a refusal beside its content; the client reads
+    // it as answer text.
+    refusing = await startOpenAiUpstream({
+      streamEvents: [
+        ...["I cannot repeat forbidden", "streamtoken here."].map((refusal) => ({ refusal })), {},
+      ].map((delta, i) => JSON.stringify({
+        id: "chatcmpl-r", object: "chat.completion.chunk", created: 1, model: "gpt-4o",
+        choices: [{ index: 0, delta, finish_reason: i === 2 ? "stop" : null }],
+      })).concat("[DONE]"),
+    });
+    const chatPk = await seed.createProviderKey({ display_name: "msgstream-refusal-pk", api_key: "sk-mock", api_base: `${refusing.baseUrl}/v1` });
+    const model = await seed.createModel({ display_name: "msgstream-refusal", provider: "openai", model_name: "gpt-4o", provider_key_id: chatPk.id });
+    moderation = await startOpenAiUpstream({ nonStreamBody: { results: [{ flagged: true, categories: { violence: true }, category_scores: { violence: 1 } }] } });
+    const row = await seed.createGuardrail(
+      { name: "msgstream-refusal", kind: "openai_moderation", enabled: true, hook_point: "output", stream_processing_mode: "buffer_full", api_key: "sk-mod", endpoint: moderation.baseUrl },
+      { attach: false },
+    );
+    await seed.attachGuardrailToModel(row.id, model.id);
     await seed.createGuardrail({
       name: "msgstream-gr-output-keyword",
       enabled: true,
       hook_point: "output",
       kind: "keyword",
       patterns: [{ kind: "literal", value: FORBIDDEN }],
-    });
+    }, { attach: false }).then((row) => seed!.attachGuardrailToModel(row.id, native.id));
+    await seed.createApiKey({ key_hash: HASH, allowed_models: ["msgstream-gr", "msgstream-refusal"] });
+    const proxy = new ProxyClient(app.proxyUrl, CALLER);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
   });
 
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    await Promise.all([refusing?.close(), moderation?.close()]);
   });
 
-  const stream = () =>
+  const stream = (model = "msgstream-gr") =>
     fetch(`${app!.proxyUrl}/v1/messages`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": CALLER },
       body: JSON.stringify({
-        model: "msgstream-gr",
+        model,
         max_tokens: 64,
         stream: true,
         messages: [{ role: "user", content: "go" }],
@@ -88,12 +112,6 @@ describe("streaming /v1/messages output guardrail (#448)", () => {
       ctx.skip();
       return;
     }
-    await waitConfigPropagation(async () => {
-      const r = await stream();
-      const b = await r.text();
-      return b.includes("event: error");
-    });
-
     const res = await stream();
     expect(res.status).toBe(200); // stream starts 200; the block is in-band
     const body = await res.text();
@@ -116,5 +134,16 @@ describe("streaming /v1/messages output guardrail (#448)", () => {
     expect(payload.type).toBe("error");
     expect(payload.error.type).toBe("invalid_request_error");
     expect(payload.error.code).toBe("content_filter");
+  });
+
+  test("a refusal held back from the client is moderated like any answer", async (ctx) => {
+    if (!etcdReachable || !app || !upstream) {
+      ctx.skip();
+      return;
+    }
+    const body = await (await stream("msgstream-refusal")).text();
+    expect(moderation!.receivedRequests.at(-1)?.body).toContain(`I cannot repeat ${FORBIDDEN} here.`);
+    expect(body).toContain("event: error");
+    expect(body).not.toContain("I cannot");
   });
 });

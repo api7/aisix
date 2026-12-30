@@ -42,6 +42,7 @@ async fn connect_ns(url: &str, ns: &str) -> RedisSemanticCache {
 
 fn resp(content: &str) -> ChatResponse {
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: None,
         more_choices: Vec::new(),
         id: "cmpl-sem-1".into(),
@@ -569,6 +570,58 @@ async fn probe_fails_on_plain_redis() {
     assert!(store.probe().await.is_err());
 }
 
+/// Redis holds vector indexes on database 0 only, and still answers
+/// `FT._LIST` on the others.
+#[tokio::test]
+async fn probe_fails_on_a_database_that_holds_no_index() {
+    let Some(url) = vector_url() else {
+        return;
+    };
+    let on = |database| RedisConnConfig {
+        database: Some(database),
+        ..single(&url)
+    };
+    let store = |cfg: RedisConnConfig| async move {
+        RedisSemanticCache::connect(&cfg)
+            .await
+            .expect("connect")
+            .with_env_namespace(&unique("probe-db"))
+    };
+    let err = store(on(1)).await.probe().await.unwrap_err();
+    assert!(err.to_string().contains("db != 0"), "{err}");
+    let ns = unique("probe-left");
+    let zero = store(on(0)).await.with_env_namespace(&ns);
+    let mut conn = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    // Twice: the probe leaves nothing behind that fails the next one.
+    for _ in 0..2 {
+        zero.probe().await.unwrap();
+        let names: Vec<String> = redis::cmd("FT._LIST").query_async(&mut conn).await.unwrap();
+        assert!(!names.iter().any(|n| n.contains(&ns)), "{names:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_identical_vector_hits_at_threshold_one() {
+    let Some(url) = vector_url() else { return };
+    let policy = unique("p-identical");
+    let store = connect_ns(&url, &policy).await;
+    // Rounding differs from vector to vector, so one would prove nothing.
+    for i in 0..20u32 {
+        let vector: Vec<f32> = (0..64).map(|d| ((i * 64 + d) as f32 * 0.7).sin()).collect();
+        let scope = format!("fp-{i}");
+        store
+            .store(&policy, 0, &scope, "k", vector.clone(), resp("a"), TTL, 100)
+            .await
+            .unwrap();
+        let what = format!("identical vector {i}");
+        lookup_hit(&store, &policy, 0, &scope, &vector, 1.0, &what).await;
+    }
+}
+
 #[tokio::test]
 async fn lookup_recovers_after_external_index_loss() {
     // Redis restarting empty (or an operator dropping the index) must
@@ -631,4 +684,119 @@ async fn lookup_recovers_after_external_index_loss() {
         "re-created index must serve the rewarmed entry",
     )
     .await;
+}
+
+#[tokio::test]
+async fn invalidate_exact_honors_generation_scope_cold_replica_and_dims_rotation() {
+    let Some(url) = vector_url() else { return };
+    let policy = unique("p-inv-exact");
+    let store_a = connect_ns(&url, &policy).await;
+    let store_b = connect_ns(&url, &policy).await;
+    let store_cold = connect_ns(&url, &policy).await;
+
+    // 1. Seed 2-dim entries on both `store_a` and `store_b` so `store_b`
+    //    memoizes `dims = 2` in `self.ensured`.
+    store_a
+        .store(
+            &policy,
+            1,
+            "fp-a",
+            "k-shared",
+            vec![1.0, 0.0],
+            resp("old-2d"),
+            TTL,
+            100,
+        )
+        .await
+        .unwrap();
+    lookup_hit(
+        &store_b,
+        &policy,
+        1,
+        "fp-a",
+        &[1.0, 0.0],
+        0.9,
+        "warm store_b on 2d",
+    )
+    .await;
+
+    // 2. Cold replica (`store_cold` has empty `ensured`) invalidates via FT._LIST;
+    //    stale generation (< 1) is ignored first.
+    store_cold
+        .invalidate_exact(&policy, 0, "fp-a", "k-shared")
+        .await
+        .unwrap();
+    assert!(store_a
+        .lookup(&policy, 1, "fp-a", &[1.0, 0.0], 0.9)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Passing a mismatched `scope_fp` against `"k-shared"` must be rejected by
+    // `CONDITIONAL_DEL_LUA` so a document owned by another scope partition stays intact.
+    store_cold
+        .invalidate_exact(&policy, 1, "fp-other-scope", "k-shared")
+        .await
+        .unwrap();
+    assert!(
+        store_a
+            .lookup(&policy, 1, "fp-a", &[1.0, 0.0], 0.9)
+            .await
+            .unwrap()
+            .is_some(),
+        "mismatched scope_fp must not delete fp-a's document"
+    );
+
+    store_cold
+        .invalidate_exact(&policy, 1, "fp-a", "k-shared")
+        .await
+        .unwrap();
+    assert!(
+        store_a
+            .lookup(&policy, 1, "fp-a", &[1.0, 0.0], 0.9)
+            .await
+            .unwrap()
+            .is_none(),
+        "cold replica FT._LIST invalidation must delete matching document"
+    );
+
+    // 3. Rotate `store_a` in place to `dims = 3` at the SAME generation (1)
+    //    while `store_b` still holds stale `dims = 2` in its local `ensured` memo.
+    //    `store_b.invalidate_exact` must still find and delete the 3-dim document!
+    store_a
+        .store(
+            &policy,
+            1,
+            "fp-3d",
+            "k-rotated",
+            vec![1.0, 0.0, 0.0],
+            resp("rotated-3d"),
+            TTL,
+            100,
+        )
+        .await
+        .unwrap();
+    lookup_hit(
+        &store_a,
+        &policy,
+        1,
+        "fp-3d",
+        &[1.0, 0.0, 0.0],
+        0.9,
+        "3d entry live before cross-replica invalidate",
+    )
+    .await;
+
+    store_b
+        .invalidate_exact(&policy, 1, "fp-3d", "k-rotated")
+        .await
+        .unwrap();
+    assert!(
+        store_a
+            .lookup(&policy, 1, "fp-3d", &[1.0, 0.0, 0.0], 0.9)
+            .await
+            .unwrap()
+            .is_none(),
+        "replica holding stale 2d memo must still invalidate rotated 3d document"
+    );
 }

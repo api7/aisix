@@ -35,7 +35,7 @@ const PROMPT_MARKER = "embedredactionpromptmarker";
 const ROUTE_EXAMPLE = "embedredactionroutexample";
 
 function quotingServer(respond: (raw: string) => { status: number; body: unknown }): Server {
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c: Buffer) => (raw += c.toString("utf8")));
     req.on("end", () => {
@@ -45,6 +45,9 @@ function quotingServer(respond: (raw: string) => { status: number; body: unknown
       res.end(JSON.stringify(body));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  return server;
 }
 
 async function listen(server: Server): Promise<number> {

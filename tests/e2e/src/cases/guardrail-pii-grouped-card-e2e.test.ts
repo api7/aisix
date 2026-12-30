@@ -237,6 +237,9 @@ describe("bank_card recognises grouped numbers and values touching CJK text", ()
     "2026 1107 0012 3450",
     "2026 1107 0012 3451",
     "1234 5678 9012 3452",
+    // Passes Luhn: a millisecond timestamp, and a run starting with 0.
+    "1798502400003",
+    "0000001798502405",
     // Known limit: a leading number with a card's prefix hides the card behind it.
     "ref 4026 4111 1111 1111 1111",
   ] as const;
@@ -322,7 +325,8 @@ describe("bank_card recognises grouped numbers and values touching CJK text", ()
     const wire = await res.text();
     expect(res.status).toBe(200);
     expect(streamedText(wire)).toBe(`the card is ${MASKED} on file`);
-    expect(wire).not.toContain(digits);
+    // Every chunk carries the current time, which can contain these digits.
+    expect(wire.replace(/"created":\d+/g, "")).not.toContain(digits);
   });
 
   test.for([

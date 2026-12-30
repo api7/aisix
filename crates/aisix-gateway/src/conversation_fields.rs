@@ -7,8 +7,9 @@
 //! copy: relayed, it reaches the model unseen by the input guardrails, which
 //! read the conversation, or sits beside the gateway's copy as a duplicate
 //! key. Every bridge that relays `extra` filters it through
-//! [`is_conversation_field`]. The Gemini `generateContent` builder relays no
-//! `extra` field at all, so it needs no entry here.
+//! [`is_conversation_field`]. The Gemini `generateContent` builder relays only
+//! the few `extra` fields it names, none of them one of these, so it needs no
+//! entry here.
 
 /// An upstream request body a bridge builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub enum Wire {
     /// Bedrock Converse, its `additionalModelRequestFields` included (they
     /// merge into the model's own request body).
     Converse,
+    /// The OpenAI Responses body.
+    Responses,
 }
 
 impl Wire {
@@ -30,6 +33,7 @@ impl Wire {
             Self::OpenAiChat => &["messages"],
             Self::Anthropic => &["messages", "system"],
             Self::Converse => &["messages", "system"],
+            Self::Responses => &["input", "instructions", "prompt"],
         }
     }
 }

@@ -468,14 +468,20 @@ describe("per-user OAuth to an upstream MCP server", () => {
     await recovered.client.close();
   });
 
-  test("a refused refresh deletes the record and asks the client to sign in again", async () => {
+  test.each([
+    { status: 400, error: "invalid_grant" },
+    // An upstream with a word of its own for it, and with GitHub's status.
+    { status: 200, error: "bad_refresh_token" },
+  ])("a refresh refused with $error deletes the record and asks the client to sign in again", async (refusal) => {
     if (!etcdReachable) return;
+    const reset = await fetch(`${url("flaky")}/oauth/credential`, { method: "DELETE", headers: key(BOB) });
+    expect(reset.status).toBe(204);
     flaky.user = "dave";
     const state = new ClientAuthState();
     const { client } = await signIn(url("flaky"), key(BOB), state);
     expect(await whoami(client)).toBe("dave");
     flaky.revokeAccessTokens("dave");
-    flaky.refreshAnswer = { status: 400, error: "invalid_grant" };
+    flaky.refreshAnswer = refusal;
     const opens = state.browserOpens.length;
 
     // The SDK holds a placeholder and no refresh token, so the only thing it
@@ -761,6 +767,38 @@ describe("per-user OAuth to an upstream MCP server", () => {
     expect(registering.tokenRequests.at(-1)!.client_secret).toBeUndefined();
   });
 
+  test("a registered client the upstream has dropped is replaced by the next sign-in", async () => {
+    if (!etcdReachable) return;
+    const dropping = await upstream();
+    await addServer(stack, "dropping", dropping);
+    await waitConfigPropagation(
+      async () => (await fetch(`${stack.base}/.well-known/oauth-protected-resource/mcp/dropping`)).status === 200,
+    );
+    dropping.user = "alice";
+    await (await signIn(url("dropping"), key(ALICE))).client.close();
+
+    // Found out on a refresh.
+    dropping.forgetClients();
+    dropping.revokeAccessTokens("alice");
+    expect((await mcpPost(url("dropping"), key(ALICE), { jsonrpc: "2.0", id: 2, method: "tools/list" })).status).toBe(
+      401,
+    );
+    const again = await signIn(url("dropping"), key(ALICE));
+    expect(await whoami(again.client)).toBe("alice");
+    await again.client.close();
+    expect(dropping.registrations).toHaveLength(2);
+
+    // Found out while a sign-in redeems its code.
+    dropping.forgetClientsAfterAuthorize = true;
+    await expect(signIn(url("dropping"), key(BOB))).rejects.toThrow();
+    dropping.forgetClientsAfterAuthorize = false;
+    dropping.user = "bob";
+    const recovered = await signIn(url("dropping"), key(BOB));
+    expect(await whoami(recovered.client)).toBe("bob");
+    await recovered.client.close();
+    expect(dropping.registrations).toHaveLength(3);
+  });
+
   test("redirect URIs follow the rules and a downgrade of PKCE is refused", async () => {
     if (!etcdReachable) return;
     const authorize = (params: Record<string, string>) =>
@@ -800,6 +838,21 @@ describe("per-user OAuth to an upstream MCP server", () => {
     expect(landed.searchParams.get("error")).toBe("access_denied");
     expect(landed.searchParams.get("state")).toBe("mine");
     expect(landed.searchParams.get("code")).toBeNull();
+  });
+
+  test("a sign-in that fails before the client is approved is shown in the browser, not sent to a remote client", async () => {
+    if (!etcdReachable) return;
+    const browser = new Browser();
+    const authorize = authorizeUrl(url("main"), { redirect_uri: "https://chat.example.org/oauth/cb" });
+    const toUpstream = new URL((await browser.request(authorize.toString())).headers.get("location")!);
+    const callback = `${stack.base}/mcp-oauth/callback?state=${toUpstream.searchParams.get("state")}&error=access_denied`;
+    const back = await browser.request(callback);
+    expect(back.status).toBe(400);
+    expect(back.headers.get("location")).toBeNull();
+    expect(back.headers.get("content-type")).toContain("text/html");
+    expect(await back.text()).toContain("This sign-in did not finish");
+    // The browser forgot the sign-in.
+    expect(back.headers.get("set-cookie")).toMatch(/Max-Age=0/i);
   });
 
   test("the discovery documents are what the client relies on", async () => {

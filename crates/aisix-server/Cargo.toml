@@ -7,10 +7,22 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 description = "aisix — the single binary"
+# Or Cargo would take src/main.rs for a second binary.
+autobins = false
+
+# The program is a library, so that another binary can start it with
+# `aisix::main()`. The library has the binary's name because the name is part of
+# every log target.
+[lib]
+name = "aisix"
+path = "src/main.rs"
 
 [[bin]]
 name = "aisix"
-path = "src/main.rs"
+path = "src/bin/aisix.rs"
+# The tests are the library's. Without this, `cargo test` links the gateway once
+# more to run none.
+test = false
 
 [dependencies]
 aisix-core = { path = "../aisix-core" }
@@ -20,6 +32,7 @@ aisix-mcp = { path = "../aisix-mcp" }
 aisix-obs = { path = "../aisix-obs" }
 aisix-proxy = { path = "../aisix-proxy" }
 aisix-guardrails = { path = "../aisix-guardrails" }
+aisix-hooks = { path = "../aisix-hooks" }
 aisix-admin = { path = "../aisix-admin" }
 aisix-provider-openai = { path = "../aisix-provider-openai" }
 aisix-provider-anthropic = { path = "../aisix-provider-anthropic" }
@@ -32,6 +45,7 @@ aisix-cache = { path = "../aisix-cache", features = ["redis"] }
 tokio.workspace = true
 axum.workspace = true
 hyper.workspace = true
+http-body.workspace = true
 # Unused in code; carries the h2 floor the drain's GOAWAY depends on.
 h2.workspace = true
 tokio-rustls.workspace = true
@@ -67,6 +81,9 @@ socket2 = { version = "0.5", features = ["all"] }
 # bridge the accept loop needs. Version dispatch is the gateway's own
 # (`Downstream`), so `server-auto` is deliberately not enabled.
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
+# SIOCOUTQ, how much of a response the client has not taken yet; the tests
+# read TCP_INFO, the one place a listening socket's backlog shows.
+libc = "0.2"
 
 # jemalloc as the global allocator, only on the targets we ship and
 # bench (Linux glibc — the Docker image and both supported production
@@ -93,6 +110,7 @@ fips = [
 ]
 
 [dev-dependencies]
+futures.workspace = true
 tempfile = "3"
 # An HTTP/2 client, so the accept loop's retirement behaviour can be
 # asserted against a real peer rather than inspected.
@@ -101,5 +119,3 @@ http-body-util.workspace = true
 wiremock = "0.6"
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
-# TCP_INFO, the one place a listening socket's backlog can be read back.
-libc = "0.2"

@@ -42,9 +42,11 @@ const CALLER_KEY_HASH = createHash("sha256")
   .digest("hex");
 
 const MODEL_TRUSTED = "pk-tls-trusted";
+const MODEL_MIXED_BUNDLE = "pk-tls-mixed-bundle";
 const MODEL_WRONG_CA = "pk-tls-wrong-ca";
 const MODEL_NO_VERIFY = "pk-tls-no-verify";
 const MODEL_CA_AS_LEAF = "pk-tls-ca-as-leaf";
+const MODEL_UNREADABLE_CA = "pk-tls-unreadable-ca";
 
 const REPLY = {
   id: "cmpl-pk-tls",
@@ -147,7 +149,17 @@ describe("provider_key.tls (#860)", () => {
 
     const cases: Array<[string, Record<string, unknown>]> = [
       [MODEL_TRUSTED, { ca_cert: caA.certPem }],
+      [
+        MODEL_MIXED_BUNDLE,
+        {
+          ca_cert: `-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n${caA.certPem}`,
+        },
+      ],
       [MODEL_WRONG_CA, { ca_cert: caB.certPem }],
+      [
+        MODEL_UNREADABLE_CA,
+        { ca_cert: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" },
+      ],
       [MODEL_NO_VERIFY, { verify: false }],
     ];
     const bases: Record<string, string> = { [MODEL_CA_AS_LEAF]: caAsLeafUpstream.baseUrl };
@@ -168,7 +180,7 @@ describe("provider_key.tls (#860)", () => {
     }
     await seed.createApiKey({
       key_hash: CALLER_KEY_HASH,
-      allowed_models: [MODEL_TRUSTED, MODEL_WRONG_CA, MODEL_NO_VERIFY, MODEL_CA_AS_LEAF],
+      allowed_models: [MODEL_TRUSTED, MODEL_MIXED_BUNDLE, MODEL_WRONG_CA, MODEL_NO_VERIFY, MODEL_CA_AS_LEAF, MODEL_UNREADABLE_CA],
     });
     const proxy = new ProxyClient(app.proxyUrl, CALLER_PLAINTEXT);
     await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
@@ -208,6 +220,15 @@ describe("provider_key.tls (#860)", () => {
     expect(JSON.parse(body).choices[0].message.content).toBe("trusted");
   });
 
+  test("a key's bundle still works when one of its certificates cannot be parsed", async (ctx) => {
+    if (!etcdReachable || !haveOpenssl) {
+      ctx.skip();
+      return;
+    }
+    const { status, body } = await chat(MODEL_MIXED_BUNDLE);
+    expect(status, body).toBe(200);
+  });
+
   test("a key carrying a different CA is still rejected", async (ctx) => {
     if (!etcdReachable || !haveOpenssl) {
       ctx.skip();
@@ -223,6 +244,29 @@ describe("provider_key.tls (#860)", () => {
       "upstream communication failed: TLS certificate verification failed: " +
         "the upstream's certificate is not issued by a trusted CA",
     );
+  });
+
+  test("a CA that cannot be used is reported once, however many requests", async (ctx) => {
+    if (!etcdReachable || !haveOpenssl) {
+      ctx.skip();
+      return;
+    }
+    let last = "";
+    for (let i = 0; i < 3; i += 1) {
+      const { status, requestId } = await chat(MODEL_UNREADABLE_CA);
+      expect(status).toBe(502);
+      last = requestId;
+    }
+    await waitForLogLine(
+      app!,
+      (l) => l.includes("proxy request completed") && l.includes(`request_id="${last}"`),
+      `the access-log line for ${last}`,
+    );
+    const reports = app!
+      .output()
+      .split("\n")
+      .filter((l) => l.includes("provider_key.tls could not be applied"));
+    expect(reports.length, reports.join("\n")).toBe(1);
   });
 
   test("a CA certificate served as the server certificate is rejected with the reason", async (ctx) => {

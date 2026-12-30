@@ -464,12 +464,19 @@ describe("client-facing model echo e2e: the response names what the caller asked
       model_name: "wan-echo-upstream",
       provider_key_id: pk.id,
     });
+    // This row takes the hash over from the ones that earlier tests seeded, and
+    // a video belongs to the key row that submitted it. So it has to land before
+    // the submit: between submit and poll, it would turn the poll into a 404.
+    await seed.createApiKey({
+      key_hash: CALLER_KEY_HASH,
+      allowed_models: ["*"],
+    });
     // A wildcard row is deliberately absent from `/v1/models`, so it cannot
     // be the gate — and neither can the caller key, which earlier tests in
     // this suite already seeded under the same hash, leaving that condition
-    // true before this test writes anything. Seed a sentinel row AFTER the
-    // wildcard one instead: etcd applies in revision order, so the sentinel
-    // showing up implies the provider key and the wildcard row landed too.
+    // true before this test writes anything. Seed a sentinel row LAST
+    // instead: etcd applies in revision order, so the sentinel showing up
+    // implies that every row before it landed too.
     // The gate must not be a submit — that is behavior this test asserts, and
     // a broken submit would surface as a propagation timeout rather than as
     // the assertion naming the defect.
@@ -478,10 +485,6 @@ describe("client-facing model echo e2e: the response names what the caller asked
       provider: "alibaba",
       model_name: "wan-echo-upstream",
       provider_key_id: pk.id,
-    });
-    await seed.createApiKey({
-      key_hash: CALLER_KEY_HASH,
-      allowed_models: ["*"],
     });
     await waitConfigPropagation(async () => {
       const r = await fetch(`${app!.proxyUrl}/v1/models`, {

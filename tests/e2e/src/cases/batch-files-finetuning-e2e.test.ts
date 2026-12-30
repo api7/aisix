@@ -157,6 +157,8 @@ async function startJobsUpstream(): Promise<JobsUpstream> {
       return json(404, { error: { message: `no mock for ${req.method} ${path}` } });
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();

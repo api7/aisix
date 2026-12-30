@@ -75,11 +75,11 @@ rm -f "$OUT/aisix-$ARCH" "$OUT/pgo-verified-$ARCH.json"
 # `--locked` fails fast on a stale Cargo.lock instead of resolving fresh deps.
 case "$MODE" in
     thin)
-        cargo build --locked --profile release-thin --bin aisix "${FEATURES[@]}"
+        cargo build --locked --profile release-thin -p aisix-server --bin aisix "${FEATURES[@]}"
         install -m 0755 target/release-thin/aisix "$OUT/aisix-$ARCH"
         ;;
     release)
-        cargo build --locked --release --bin aisix "${FEATURES[@]}"
+        cargo build --locked --release -p aisix-server --bin aisix "${FEATURES[@]}"
         install -m 0755 target/release/aisix "$OUT/aisix-$ARCH"
         ;;
     pgo)
@@ -96,13 +96,13 @@ case "$MODE" in
         # is unaffected. Measured and checked against LLVM's source on Rust
         # 1.93.1 (LLVM 21); recheck on a toolchain bump.
         RUSTFLAGS="$CFG -Cprofile-generate=$PGO_DIR -Cllvm-args=-enable-machine-outliner=never" CARGO_TARGET_DIR="$ROOT/target-pgo-gen" \
-            cargo build --locked --release --bin aisix "${FEATURES[@]}"
+            cargo build --locked --release -p aisix-server --bin aisix "${FEATURES[@]}"
         CARGO_TARGET_DIR="$ROOT/bench/pgo-training/trainer/target" cargo build --locked --release \
             --manifest-path bench/pgo-training/trainer/Cargo.toml
         bash bench/pgo-training/train.sh "$ROOT/target-pgo-gen/release/aisix" "$PGO_DIR"
         PROFDATA="$(ls "$PGO_DIR"/merged-*.profdata)"
         RUSTFLAGS="$CFG -Cprofile-use=$PROFDATA" CARGO_TARGET_DIR="$ROOT/target-pgo" \
-            cargo build --locked --release --bin aisix "${FEATURES[@]}"
+            cargo build --locked --release -p aisix-server --bin aisix "${FEATURES[@]}"
         install -m 0755 target-pgo/release/aisix "$OUT/aisix-$ARCH"
         install -m 0644 "$PGO_DIR/train-manifest.json" "$OUT/pgo-verified-$ARCH.json"
         ;;

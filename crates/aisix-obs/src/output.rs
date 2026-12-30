@@ -11,7 +11,7 @@
 //!
 //! - Gemini: ordered text, thought text, and `functionCall` parts of candidate zero.
 //! - OpenAI Chat: `reasoning_content` (or `reasoning`), `content`, and
-//!   `tool_calls`.
+//!   `tool_calls` (or the legacy `function_call`).
 //! - Anthropic Messages: `text`, `thinking` and `tool_use` blocks.
 //!   `redacted_thinking` carries no readable text and is left out.
 //! - OpenAI Responses: `message` text, the readable summary and text of a
@@ -23,7 +23,8 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{json, Value};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{json, Map, Value};
 
 /// The client-facing protocol an output was written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +90,15 @@ pub struct OutputCapture {
 }
 
 impl OutputCapture {
+    /// Whether it holds anything the flat response text does not.
+    pub(crate) fn is_more_than_text(&self) -> bool {
+        self.parts.iter().any(|part| !matches!(part, Part::Text(_)))
+    }
+
+    pub(crate) fn text_bytes(&self) -> usize {
+        self.parts.iter().map(Part::len).sum()
+    }
+
     /// The conventions' message parts, `None` when nothing was captured.
     pub fn parts_json(&self) -> Option<Vec<Value>> {
         let parts: Vec<Value> = self.parts.iter().filter_map(Part::to_json).collect();
@@ -147,6 +157,10 @@ impl OutputCollector {
 
     /// Bytes of an SSE response, as handed to the caller.
     pub fn feed_sse(&mut self, bytes: &[u8]) {
+        // Nothing is added to a cut capture.
+        if self.truncated {
+            return;
+        }
         let Ok(events) = self.decoder.feed(bytes) else {
             // A frame outgrew the decoder: what follows is lost, so the
             // capture is incomplete.
@@ -154,8 +168,11 @@ impl OutputCollector {
             return;
         };
         for event in events {
+            if self.truncated {
+                return;
+            }
             if let aisix_gateway::SseEvent::Data(payload) = event {
-                if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+                if let Some(value) = read_fields(EVENT_FIELDS, &payload) {
                     self.observe_event(&value);
                 }
             }
@@ -163,9 +180,11 @@ impl OutputCollector {
     }
 
     pub fn finish(mut self) -> OutputCapture {
-        if let Ok(Some(aisix_gateway::SseEvent::Data(payload))) = self.decoder.finish() {
-            if let Ok(value) = serde_json::from_str::<Value>(&payload) {
-                self.observe_event(&value);
+        if !self.truncated {
+            if let Ok(Some(aisix_gateway::SseEvent::Data(payload))) = self.decoder.finish() {
+                if let Some(value) = read_fields(EVENT_FIELDS, &payload) {
+                    self.observe_event(&value);
+                }
             }
         }
         OutputCapture {
@@ -283,6 +302,11 @@ impl OutputCollector {
                 }
             }
             if let Some(call) = part.get("functionCall") {
+                // Arguments streamed piece by piece are not put together here.
+                if !array(call.get("partialArgs")).is_empty() {
+                    self.truncated = true;
+                    return;
+                }
                 if let Some(name) = call["name"].as_str() {
                     self.text_run = None;
                     let key = SlotKey {
@@ -346,15 +370,28 @@ impl OutputCollector {
             }
             _ => {}
         }
-        for (position, call) in array(m.get("tool_calls")).iter().enumerate() {
+        // The legacy form is one call, written without a wrapper or an id.
+        let legacy = m
+            .get("function_call")
+            .filter(|call| call.is_object())
+            .map(|call| json!({"index": u64::MAX, "function": call}));
+        for (position, call) in array(m.get("tool_calls"))
+            .iter()
+            .chain(legacy.as_ref())
+            .enumerate()
+        {
             let index = call
                 .get("index")
                 .and_then(Value::as_u64)
                 .unwrap_or(position as u64);
             let key = self.chat_tool_slot(index);
             let id = call.get("id").and_then(Value::as_str);
-            let function = call.get("function");
-            let name = function.and_then(|f| f.get("name")).and_then(Value::as_str);
+            // A custom tool's call carries free text in `input`.
+            let (def, raw) = match call.get("custom").filter(|c| c.is_object()) {
+                Some(custom) => (Some(custom), "input"),
+                None => (call.get("function"), "arguments"),
+            };
+            let name = def.and_then(|d| d.get("name")).and_then(Value::as_str);
             if !self.slots.contains_key(&key) {
                 let part = Part::ToolCall {
                     id: None,
@@ -378,7 +415,7 @@ impl OutputCollector {
                     }
                 }
             }
-            match function.and_then(|f| f.get("arguments")) {
+            match def.and_then(|d| d.get(raw)) {
                 Some(Value::String(args)) => self.append(key, unreachable_part, args),
                 Some(other) if !other.is_null() => {
                     self.append(key, unreachable_part, &other.to_string())
@@ -460,7 +497,7 @@ impl OutputCollector {
                     Some("input_json_delta") => delta.get("partial_json"),
                     _ => None,
                 };
-                if let Some(text) = fragment.and_then(Value::as_str) {
+                if let Some(text) = fragment.and_then(Value::as_str).filter(|t| !t.is_empty()) {
                     if self.placeholder_args.remove(&key) {
                         if let Some(Part::ToolCall { arguments, .. }) = self.slots.get_mut(&key) {
                             arguments.clear();
@@ -585,11 +622,7 @@ impl OutputCollector {
         match event.get("type").and_then(Value::as_str) {
             Some("response.output_item.added") => {
                 if let Some(item) = event.get("item") {
-                    if matches!(
-                        item.get("type").and_then(Value::as_str),
-                        Some("function_call" | "custom_tool_call")
-                    ) || is_client_tool_search_call(item)
-                    {
+                    if runs_by_caller(item) {
                         self.observe_responses_item(output_index, item);
                     }
                 }
@@ -639,32 +672,162 @@ impl OutputCollector {
     }
 }
 
+/// Every field [`OutputCollector::observe_event`] reads, on any wire. The rest
+/// of an event — log probabilities, a generated image, the response object a
+/// Responses stream repeats — can be many times what is read.
+const EVENT_FIELDS: &[&str] = &[
+    "args",
+    "arguments",
+    "call_id",
+    "candidates",
+    "choices",
+    "content",
+    "content_block",
+    "content_index",
+    "custom",
+    "delta",
+    "environment",
+    "execution",
+    "function",
+    "functionCall",
+    "function_call",
+    "id",
+    "index",
+    "input",
+    "item",
+    "name",
+    "output_index",
+    "partialArgs",
+    "partial_json",
+    "parts",
+    "reasoning",
+    "reasoning_content",
+    "summary",
+    "summary_index",
+    "text",
+    "thinking",
+    "thought",
+    "tool_calls",
+    "type",
+];
+
+/// Every field [`ResponsesFinishObserver`] and [`responses_finish_reason`] read.
+const FINISH_FIELDS: &[&str] = &[
+    "environment",
+    "execution",
+    "incomplete_details",
+    "output",
+    "reason",
+    "response",
+    "status",
+    "type",
+];
+
+/// A tool call's arguments, whose own fields the model named.
+const ARGUMENT_FIELDS: [&str; 3] = ["args", "arguments", "input"];
+
+/// `payload` with only the `keep` fields of its objects, at any depth;
+/// `None` when it is not JSON.
+fn read_fields(keep: &'static [&'static str], payload: &str) -> Option<Value> {
+    let mut de = serde_json::Deserializer::from_str(payload);
+    let value = Fields(keep).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(value)
+}
+
+#[derive(Clone, Copy)]
+struct Fields(&'static [&'static str]);
+
+impl<'de> DeserializeSeed<'de> for Fields {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Fields {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element_seed(self)? {
+            out.push(item);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut out = Map::new();
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if !self.0.contains(&key.as_ref()) {
+                map.next_value::<IgnoredAny>()?;
+            } else if ARGUMENT_FIELDS.contains(&key.as_ref()) {
+                out.insert(key.into_owned(), map.next_value()?);
+            } else {
+                out.insert(key.into_owned(), map.next_value_seed(self)?);
+            }
+        }
+        Ok(Value::Object(out))
+    }
+}
+
 fn is_client_execution(item: &Value) -> bool {
     item.get("execution").and_then(Value::as_str) == Some("client")
 }
 
-fn is_client_tool_search_call(item: &Value) -> bool {
-    item.get("type").and_then(Value::as_str) == Some("tool_search_call")
-        && is_client_execution(item)
+fn runs_by_caller(item: &Value) -> bool {
+    let text = |pointer| {
+        item.pointer(pointer)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    aisix_gateway::sse_observe::runs_by_caller(
+        text("/type"),
+        text("/execution"),
+        text("/environment/type"),
+    )
 }
 
 /// The finish reason a Responses result reports, in OpenAI chat's
 /// vocabulary (the one the usage event's `finish_reason` speaks for chat):
 /// a `completed` response is `tool_calls` when its output asks for a tool
-/// (a `function_call` or `custom_tool_call` item, or a `tool_search_call`
-/// the client executes) and `stop` otherwise; an
-/// `incomplete` one is `content_filter` when that is its reason and
+/// the caller has to run ([`aisix_gateway::sse_observe::runs_by_caller`])
+/// and `stop` otherwise; an `incomplete` one is `content_filter` when that is its reason and
 /// `length` otherwise. Any other status (`failed`, `cancelled`, …) names
 /// none.
 pub fn responses_finish_reason(response: &Value) -> Option<&'static str> {
     match response.get("status").and_then(Value::as_str)? {
         "completed" => {
-            let calls_tool = array(response.get("output")).iter().any(|item| {
-                matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("function_call") | Some("custom_tool_call")
-                ) || is_client_tool_search_call(item)
-            });
+            let calls_tool = array(response.get("output")).iter().any(runs_by_caller);
             Some(if calls_tool { "tool_calls" } else { "stop" })
         }
         "incomplete" => {
@@ -706,7 +869,7 @@ impl ResponsesFinishObserver {
             {
                 continue;
             }
-            if let Ok(value) = serde_json::from_str::<Value>(&payload) {
+            if let Some(value) = read_fields(FINISH_FIELDS, &payload) {
                 if matches!(
                     value.get("type").and_then(Value::as_str),
                     Some("response.completed" | "response.incomplete" | "response.failed")
@@ -828,6 +991,13 @@ mod tests {
             json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call"}]}}),
         ]));
         assert_eq!(o.finish(), Some("tool_calls"));
+        // One the provider ran in its own container leaves the caller nothing to do.
+        let mut o = ResponsesFinishObserver::default();
+        o.feed_sse(&sse(&[
+            json!({"type":"response.completed","response":{"status":"completed","output":[
+                {"type":"shell_call","environment":{"type":"container_reference"}}]}}),
+        ]));
+        assert_eq!(o.finish(), Some("stop"));
     }
 
     #[test]
@@ -903,6 +1073,63 @@ mod tests {
                 {"type":"tool_call","id":"tu_1","name":"lookup","arguments":{"q":1}},
             ])
         );
+    }
+
+    /// A Chat custom tool's call, buffered and streamed.
+    #[test]
+    fn chat_custom_tool_call_is_a_tool_call() {
+        let expected =
+            json!([{"type":"tool_call","id":"call_c","name":"exec","arguments":"ls -la"}]);
+        let body = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"call_c","type":"custom","custom":{"name":"exec","input":"ls -la"}}]}}]});
+        let out = OutputCollector::from_body(OutputWire::OpenAiChat, 4096, &body);
+        assert_eq!(parts(&out), expected);
+        let mut c = OutputCollector::new(OutputWire::OpenAiChat, 4096);
+        c.feed_sse(&sse(&[
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_c","type":"custom",
+                "custom":{"name":"exec","input":"ls "}}]}}]}),
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"custom":{"input":"-la"}}]}}]}),
+        ]));
+        assert_eq!(parts(&c.finish()), expected);
+    }
+
+    #[test]
+    fn a_tool_called_without_arguments_streams_as_an_empty_object() {
+        let mut c = OutputCollector::new(OutputWire::AnthropicMessages, 4096);
+        c.feed_sse(&sse(&[
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"now","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}),
+        ]));
+        assert_eq!(
+            parts(&c.finish()),
+            json!([{"type":"tool_call","id":"t","name":"now","arguments":{}}])
+        );
+    }
+
+    #[test]
+    fn a_chat_legacy_function_call_is_a_tool_call() {
+        let expected = json!([{"type":"tool_call","name":"f","arguments":{"a":1}}]);
+        let body = json!({"choices":[{"message":{"role":"assistant","content":null,
+            "function_call":{"name":"f","arguments":"{\"a\":1}"}}}]});
+        let out = OutputCollector::from_body(OutputWire::OpenAiChat, 4096, &body);
+        assert_eq!(parts(&out), expected);
+        let mut c = OutputCollector::new(OutputWire::OpenAiChat, 4096);
+        c.feed_sse(&sse(&[
+            json!({"choices":[{"index":0,"delta":{"function_call":{"name":"f","arguments":"{\"a\""}}}]}),
+            json!({"choices":[{"index":0,"delta":{"function_call":{"arguments":":1}"}}}]}),
+        ]));
+        assert_eq!(parts(&c.finish()), expected);
+    }
+
+    #[test]
+    fn gemini_arguments_streamed_in_pieces_are_reported_as_incomplete() {
+        let mut c = OutputCollector::new(OutputWire::Gemini, 4096);
+        c.feed_sse(&sse(&[
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"f","willContinue":true}}]}}]}),
+            json!({"candidates":[{"content":{"parts":[{"functionCall":{"willContinue":true,
+                "partialArgs":[{"jsonPath":"$.city","stringValue":"Os"}]}}]}}]}),
+        ]));
+        assert!(c.finish().truncated);
     }
 
     /// A freeform tool's call is a tool call whose arguments are its input
@@ -992,5 +1219,52 @@ mod tests {
                 {"type":"text","content":"Done"},
             ])
         );
+    }
+
+    #[test]
+    fn a_streamed_events_unread_fields_are_not_built_and_arguments_are_whole() {
+        let logprobs: Vec<Value> = (0..50)
+            .map(|i| json!({"token": "x", "bytes": [i]}))
+            .collect();
+        let event = json!({
+            "type": "response.output_item.done",
+            "output_index": 0,
+            "logprobs": logprobs,
+            "response": {"tools": [{"type": "function", "name": "f"}]},
+            "item": {"type": "tool_search_call", "call_id": "c", "execution": "client",
+                "result": "aGk=", "arguments": {"logprobs": [1], "query": {"response": "x"}}},
+        });
+        assert_eq!(
+            read_fields(EVENT_FIELDS, &event.to_string()).unwrap(),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {"type": "tool_search_call", "call_id": "c", "execution": "client",
+                    "arguments": {"logprobs": [1], "query": {"response": "x"}}},
+            })
+        );
+
+        let mut c = OutputCollector::new(OutputWire::OpenAiResponses, 4096);
+        c.feed_sse(&sse(&[event]));
+        assert_eq!(
+            parts(&c.finish()),
+            json!([{"type": "tool_call", "id": "c",
+                "name": aisix_gateway::tool_calls::CLIENT_TOOL_SEARCH_NAME,
+                "arguments": {"logprobs": [1], "query": {"response": "x"}}}])
+        );
+    }
+
+    #[test]
+    fn a_cut_responses_stream_keeps_the_text_captured_before_the_cut() {
+        let mut c = OutputCollector::new(OutputWire::OpenAiResponses, 8);
+        c.feed_sse(&sse(&[
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "kept"}),
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "past the cap"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message",
+                "content": [{"type": "output_text", "text": "kept past the cap"}]}}),
+        ]));
+        let out = c.finish();
+        assert!(out.truncated);
+        assert_eq!(parts(&out), json!([{"type": "text", "content": "kept"}]));
     }
 }

@@ -1,0 +1,9 @@
+[package]
+name = "aisix-hooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "aisix: the places where a program that embeds the gateway can attach its own code"

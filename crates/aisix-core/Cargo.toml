@@ -9,6 +9,8 @@ authors.workspace = true
 description = "aisix: core types (Config, ResourceEntry, Snapshot, errors)"
 
 [dependencies]
+# The PII detector ids the resource schema enumerates.
+aisix-pii-core = { path = "../aisix-pii-core", features = ["schema"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 arc-swap.workspace = true
@@ -40,6 +42,7 @@ ipnet.workspace = true
 # heartbeat / telemetry / budget call sites cannot be handed a value
 # reqwest fails to parse (AISIX-Cloud#1643).
 url.workspace = true
+percent-encoding.workspace = true
 # Header-name parsing/validation for proxy.request_id.accept_headers
 # (AISIX-Cloud#1288) — same role ipnet plays for real_ip.
 http.workspace = true

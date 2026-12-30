@@ -59,6 +59,7 @@ const SIZE_CEILING_BYTES = 6_000;
 // - any block containing "BLOCKME"   → INTERVENED, BLOCKED pii entity
 // - any block containing "MISALIGN"  → INTERVENED, ANONYMIZED, but ONE
 //   merged output for N input blocks (deliberately misaligned)
+// - a lone block containing "TOGETHER" → NONE; with others, as "MISALIGN"
 // - any block containing an email    → INTERVENED, ANONYMIZED, one output
 //   per input block with emails replaced by {EMAIL} (the real contract)
 // - otherwise                        → NONE
@@ -105,7 +106,10 @@ async function startMockBedrock(): Promise<MockBedrock> {
 
       const anonymizedAssessment = {
         sensitiveInformationPolicy: {
-          piiEntities: [{ match: EMAIL, type: "EMAIL", action: "ANONYMIZED" }],
+          // One entry per occurrence, over all blocks.
+          piiEntities: (texts.join("\n").match(EMAIL_RE) ?? ["TOGETHER"]).map((match) => ({
+            match, type: "EMAIL", action: "ANONYMIZED",
+          })),
           regexes: [],
         },
       };
@@ -125,7 +129,7 @@ async function startMockBedrock(): Promise<MockBedrock> {
             },
           ],
         };
-      } else if (texts.some((t) => t.includes("MISALIGN"))) {
+      } else if (texts.some((t) => t.includes("MISALIGN") || (t.includes("TOGETHER") && texts.length > 1))) {
         payload = {
           action: "GUARDRAIL_INTERVENED",
           outputs: [{ text: texts.join(" ").replace(EMAIL_RE, "{EMAIL}") }],
@@ -145,6 +149,8 @@ async function startMockBedrock(): Promise<MockBedrock> {
       res.end(JSON.stringify(payload));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) =>
     server.listen(port, "127.0.0.1", resolve),
@@ -418,15 +424,14 @@ describe("bedrock guardrail ANONYMIZE write-back (#932 follow-up)", () => {
   );
 
   test(
-    "misaligned masked outputs are not applied — originals pass through",
+    "misaligned masked outputs: each text is checked on its own, and released when nothing is found in it",
     async (ctx) => {
       if (!etcdReachable) {
         ctx.skip();
         return;
       }
       const upstreamBefore = upstream!.receivedRequests.length;
-      // Two slots, but the mock answers with ONE merged output — the
-      // fallback must keep the originals and continue.
+      // Two slots, but the mock answers with ONE merged output.
       const r = await chat(CALLER, "bmask-e2e", [
         { role: "user", content: `MISALIGN write to bob@example.org` },
         { role: "user", content: "second slot" },
@@ -434,8 +439,19 @@ describe("bedrock guardrail ANONYMIZE write-back (#932 follow-up)", () => {
       expect(r.status).toBe(200);
       await r.text();
       const sent = upstream!.receivedRequests.slice(upstreamBefore).at(-1)!;
-      expect(sent.body).toContain("bob@example.org");
-      expect(sent.body).not.toContain("{EMAIL}");
+      expect(sent.body).toContain("MISALIGN write to {EMAIL}");
+      expect(sent.body).toContain("second slot");
+      expect(sent.body).not.toContain("bob@example.org");
+
+      // Masked together, clean apart: nothing says where, so it goes out.
+      const released = await chat(CALLER, "bmask-e2e", [
+        { role: "user", content: "TOGETHER first" },
+        { role: "user", content: "second slot" },
+      ]);
+      expect(released.status).toBe(200);
+      await released.text();
+      expect(upstream!.receivedRequests.length).toBe(upstreamBefore + 2);
+      expect(upstream!.receivedRequests.at(-1)!.body).toContain("TOGETHER first");
     },
     60_000,
   );

@@ -69,7 +69,6 @@ fn cfg() -> ProxyConfig {
         expose_debug_headers: false,
         tls: None,
         listeners: Vec::new(),
-        thread_per_core: None,
         workers: None,
     }
 }

@@ -7,7 +7,10 @@ mod tools;
 
 /// Translation between Chat and Gemini GenerateContent.
 pub mod chat {
-    pub use super::request::{build_request, needs_media_fetch};
+    pub use super::request::{
+        add_vertex_labels, build_request, needs_media_fetch, refuse_audio_output,
+        without_partial_arguments,
+    };
     pub use super::response::{read_response, stream_response, ResponseSource};
     pub use super::stream_end::{preserve_stream_framing, PreservedHttpFraming, StreamEnd};
 }
@@ -56,6 +59,10 @@ pub struct GeminiUsageMetadata {
     /// fail the decode.
     #[serde(default, rename = "serviceTier")]
     service_tier: Option<serde_json::Value>,
+    /// How Vertex AI names the tier that served the request; it reports no
+    /// `serviceTier`. Raw for the same reason.
+    #[serde(default, rename = "trafficType")]
+    traffic_type: Option<serde_json::Value>,
 }
 
 impl GeminiUsageMetadata {
@@ -65,6 +72,15 @@ impl GeminiUsageMetadata {
                 .as_ref()
                 .and_then(serde_json::Value::as_str),
         )
+        .or_else(|| {
+            let tier = match self.traffic_type.as_ref()?.as_str()? {
+                "ON_DEMAND" => "standard",
+                "ON_DEMAND_PRIORITY" => "priority",
+                "ON_DEMAND_FLEX" => "flex",
+                _ => return None,
+            };
+            crate::chat::gemini_usage_service_tier(Some(tier))
+        })
     }
 
     pub fn reports_counts(&self) -> bool {
@@ -161,10 +177,12 @@ pub fn finish_with_tool_calls(reason: Option<&str>) -> FinishReason {
 /// <https://ai.google.dev/api/generate-content#FinishReason>:
 ///
 /// - `STOP` → `FinishReason::Stop`
-/// - `MAX_TOKENS` → `FinishReason::Length`
+/// - `MAX_TOKENS` / `CONTINUATION` (the per-response output limit) →
+///   `FinishReason::Length`
 /// - `SAFETY` / `RECITATION` / `BLOCKLIST` / `PROHIBITED_CONTENT` /
 ///   `SPII` / `IMAGE_SAFETY` / `IMAGE_PROHIBITED_CONTENT` / `IMAGE_RECITATION`
-///   / `IMAGE_OTHER` / `NO_IMAGE` / `LANGUAGE` → `FinishReason::ContentFilter`
+///   / `IMAGE_OTHER` / `NO_IMAGE` / `LANGUAGE` / `MODEL_ARMOR` /
+///   `ESCALATION` / `PUP_LIMITED_DISABLED` → `FinishReason::ContentFilter`
 /// - `MALFORMED_FUNCTION_CALL` / `UNEXPECTED_TOOL_CALL` / `OTHER` /
 ///   `FINISH_REASON_UNSPECIFIED` / unknown → `FinishReason::Stop`
 ///
@@ -175,7 +193,7 @@ pub fn finish_with_tool_calls(reason: Option<&str>) -> FinishReason {
 pub fn map_gemini_finish_reason(reason: Option<&str>) -> FinishReason {
     match reason {
         Some("STOP") => FinishReason::Stop,
-        Some("MAX_TOKENS") => FinishReason::Length,
+        Some("MAX_TOKENS" | "CONTINUATION") => FinishReason::Length,
         Some("SAFETY")
         | Some("RECITATION")
         | Some("BLOCKLIST")
@@ -186,7 +204,10 @@ pub fn map_gemini_finish_reason(reason: Option<&str>) -> FinishReason {
         | Some("IMAGE_RECITATION")
         | Some("IMAGE_OTHER")
         | Some("NO_IMAGE")
-        | Some("LANGUAGE") => FinishReason::ContentFilter,
+        | Some("LANGUAGE")
+        | Some("MODEL_ARMOR")
+        | Some("ESCALATION")
+        | Some("PUP_LIMITED_DISABLED") => FinishReason::ContentFilter,
         _ => FinishReason::Stop,
     }
 }

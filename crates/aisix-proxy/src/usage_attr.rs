@@ -56,6 +56,31 @@ pub(crate) fn enforced_hits(audit: &GuardrailAudit) -> Vec<aisix_core::Guardrail
     audit.as_ref().map(|a| a.snapshot()).unwrap_or_default()
 }
 
+/// Snapshot `audit` into the `guardrail_monitor_hits` of a terminal event
+/// that reports a failure. Same handle and same terminal-only rule as
+/// [`enforced_hits`].
+///
+/// A failure event reads the hits here because the checks returned them to a
+/// dispatch frame the `Err` has already left.
+pub(crate) fn monitor_hits(audit: &GuardrailAudit) -> Vec<aisix_core::GuardrailMonitorHit> {
+    audit
+        .as_ref()
+        .map(|a| a.monitor_hit_snapshot())
+        .unwrap_or_default()
+}
+
+/// The `redacted_entity_counts` that agree with `enforced`, for a terminal
+/// event that reports a failure: what the applied masks counted, by detector.
+pub(crate) fn redaction_counts(
+    enforced: &[aisix_core::GuardrailEnforcedHit],
+) -> crate::redact::RedactionCounts {
+    let mut counts = crate::redact::RedactionCounts::new();
+    for hit in enforced.iter().filter(|hit| hit.action == "masked") {
+        crate::redact::merge_counts(&mut counts, hit.counts.clone());
+    }
+    counts
+}
+
 /// Snapshot `audit` into a `UsageEvent`'s `applied_guardrails`: the
 /// `{kind, hook}` set of the chain the request resolved.
 ///
@@ -131,6 +156,49 @@ pub(crate) fn terminal_enforced_hits(
         enforced_hits(audit)
     } else {
         Vec::new()
+    }
+}
+
+/// [`monitor_hits`] for the retrying families — see
+/// [`terminal_enforced_hits`].
+pub(crate) fn terminal_monitor_hits(
+    terminal: bool,
+    audit: &GuardrailAudit,
+) -> Vec<aisix_core::GuardrailMonitorHit> {
+    if terminal {
+        monitor_hits(audit)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Make a request's terminal event report every finding its checks recorded.
+///
+/// A handler fills `guardrail_monitor_hits` and `redacted_entity_counts` from
+/// what the checks returned to it. A refusal, an upstream failure or a caller
+/// that leaves mid-check ends the request before some of that is returned,
+/// while `audit` holds each finding from the moment it was made. When every
+/// check returned, the two name the same findings. Called by every emitter on
+/// the event it built, whatever its status: a caller that leaves while a
+/// finished answer is being checked ends on a `200`. The mask counts of a
+/// request that succeeded are the handler's.
+pub(crate) fn report_findings(event: &mut UsageEvent, terminal: bool, audit: &GuardrailAudit) {
+    if audit.is_none() || !terminal {
+        return;
+    }
+    event.guardrail_monitor_hits = monitor_hits(audit);
+    if !is_failure_row(event) && !event.guardrail_blocked {
+        return;
+    }
+    // The handler dropped the counts of the pass that refused, whose masks the
+    // log has. On any other failure its own count stands where it has one: a
+    // stream that restates its text masks it again, which only the log sums.
+    let refused = event.guardrail_blocked;
+    for (detector, n) in redaction_counts(&event.guardrail_enforced_hits) {
+        let count = event.redacted_entity_counts.entry(detector).or_insert(n);
+        if refused {
+            *count = (*count).max(n);
+        }
     }
 }
 
@@ -606,17 +674,67 @@ pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
     )
 }
 
+/// The request side of a content capture, held while the upstream answers.
+/// Cut to the cap at once: a request body can be far larger than what is
+/// exported of it.
+#[derive(Clone)]
+pub(crate) struct CapturedRequest {
+    content: aisix_obs::CapturedContent,
+    pub(crate) cap: usize,
+}
+
+impl CapturedRequest {
+    /// `prompt` runs only under a full-content export.
+    pub(crate) fn new(content_cap: Option<u32>, prompt: impl FnOnce() -> String) -> Option<Self> {
+        let cap = content_cap? as usize;
+        Some(Self {
+            content: aisix_obs::CapturedContent::new(&prompt(), "", cap),
+            cap,
+        })
+    }
+
+    /// The capture once `response` is known.
+    pub(crate) fn answered(self, response: &str) -> aisix_obs::CapturedContent {
+        self.content.with_response(response, self.cap)
+    }
+
+    /// Hold this request for the failure rows, as [`note_failure_request`]
+    /// does.
+    pub(crate) fn note_for_failure(&self) {
+        crate::attribution::note_failure_request(self.content.clone());
+    }
+}
+
 /// Hold the request body every failure row of this request reports, in the
 /// representation the endpoint's success path captures. `prompt` runs only
 /// under a full-content export. Call again once a guardrail has masked the
 /// request: the latest note is the one reported.
 pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -> String) {
-    if let Some(cap) = content_cap(snap) {
-        crate::attribution::note_failure_request(aisix_obs::CapturedContent::new(
-            &prompt(),
-            "",
-            cap as usize,
-        ));
+    if let Some(request) = CapturedRequest::new(content_cap(snap), prompt) {
+        request.note_for_failure();
+    }
+}
+
+/// Mask a request refused because no guardrail could parse it, before its
+/// failure rows report it: every string of the body, since where its text
+/// sits is what could not be told.
+pub(crate) fn mask_unparsed_request(
+    chain: &aisix_guardrails::GuardrailChain,
+    body: &mut serde_json::Value,
+) {
+    let chain = chain.without_audit();
+    for (_, value) in body
+        .as_object_mut()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| *name != "model")
+    {
+        crate::redact::redact_value_strings(
+            &chain,
+            crate::redact::Direction::Input,
+            value,
+            &mut crate::redact::RedactionCounts::new(),
+        );
     }
 }
 
@@ -723,7 +841,7 @@ fn failure_row_content(
         // A failed stream may have delivered parts without a finish reason.
         let delivered = row
             .output
-            .as_ref()
+            .as_deref()
             .and_then(aisix_obs::OutputCapture::parts_json)
             .map(|parts| serde_json::Value::Array(parts).to_string());
         let response = delivered
@@ -815,8 +933,12 @@ pub(crate) fn emit_error_usage_event(
     // `blocked` hit lands — a guardrail refusal IS the error — so the
     // error event is the one that must not drop it. Drained by the caller
     // (`enforced_hits(&audit)`) rather than taken as a handle: the jobs
-    // surface accumulates across two separately resolved chains.
+    // surface accumulates across two separately resolved chains. The event's
+    // `redacted_entity_counts` are these hits' own mask counts.
     enforced: Vec<aisix_core::GuardrailEnforcedHit>,
+    // The request's monitor-mode hits, drained the same way: the checks ran
+    // before the failure, whatever failed after them.
+    monitor: Vec<aisix_core::GuardrailMonitorHit>,
     // The request's similarity scores (AISIX-Cloud#1467), drained the same
     // way. A refusal by a `kind: semantic` row lands HERE, so an error
     // event without them would leave the block — the one outcome an
@@ -829,7 +951,18 @@ pub(crate) fn emit_error_usage_event(
     // the field answerable only for the requests that succeeded.
     bypass: String,
 ) {
-    let event = build_error_usage_event(
+    // The failed request's own attribution, off the same cell
+    // `request_metrics::LastTarget` reads — so the usage-event counters and
+    // the request counters agree on which key a failure belongs to
+    // (AISIX-Cloud#1317 / #1325).
+    let attributed = crate::attribution::current().unwrap_or_default();
+    // Some surfaces read the caller's `model` only inside dispatch.
+    let requested_model = if requested_model.is_empty() && error.model.is_none() {
+        attributed.requested_model.as_str()
+    } else {
+        requested_model
+    };
+    let mut event = build_error_usage_event(
         inbound_protocol,
         request_id,
         requested_model,
@@ -840,16 +973,13 @@ pub(crate) fn emit_error_usage_event(
         client,
         applied,
         enforced,
+        monitor,
         scores,
         bypass,
     );
-    // The failed request's own attribution, off the same cell
-    // `request_metrics::LastTarget` reads — so the usage-event counters and
-    // the request counters agree on which key a failure belongs to
-    // (AISIX-Cloud#1317 / #1325).
-    let attributed = crate::attribution::current().unwrap_or_default();
     let pk = ResolvedPk::resolve(snap, &attributed.provider_key_id)
         .with_egress_protocol(attributed.upstream_protocol);
+    apply_pk_telemetry(&mut event, &pk);
     let model = usage_event_model_label(snap, requested_model);
     emit_prepared_usage_event(
         state,
@@ -877,9 +1007,9 @@ pub(crate) struct EventError {
 impl EventError {
     pub(crate) fn of(err: &ProxyError) -> Self {
         let model = match err {
-            ProxyError::ModelNotFound(model) | ProxyError::ModelForbidden(model) => {
-                Some(model.clone())
-            }
+            ProxyError::ModelNotFound(model)
+            | ProxyError::ModelForbidden(model)
+            | ProxyError::BatchLineModelForbidden { model, .. } => Some(model.clone()),
             _ => None,
         };
         Self {
@@ -901,8 +1031,8 @@ impl EventError {
 /// event. When there is none, pass `terminal_last` and the LAST failed
 /// attempt in `attempts` becomes the request's terminal event — the one carrying the
 /// request-scoped guardrail attribution (`guardrail_blocked`, the enforced
-/// hits, scores, `monitor_hits`, `redactions`), which the superseded
-/// attempts never repeat. No-op when nothing failed.
+/// and monitor hits, mask counts, scores), read off `audit`, which the
+/// superseded attempts never repeat. No-op when nothing failed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_failed_attempts(
     state: &ProxyState,
@@ -916,8 +1046,6 @@ pub(crate) fn emit_failed_attempts(
     attempts: &[crate::attempt::AttemptRecord],
     terminal_last: bool,
     guardrail_blocked: bool,
-    monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    redactions: crate::redact::RedactionCounts,
     audit: &GuardrailAudit,
 ) {
     emit_failed_attempts_as(
@@ -933,8 +1061,6 @@ pub(crate) fn emit_failed_attempts(
         attempts,
         terminal_last,
         guardrail_blocked,
-        monitor_hits,
-        redactions,
         audit,
     );
 }
@@ -955,14 +1081,13 @@ pub(crate) fn emit_failed_attempts_as(
     attempts: &[crate::attempt::AttemptRecord],
     terminal_last: bool,
     guardrail_blocked: bool,
-    mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    mut redactions: crate::redact::RedactionCounts,
     audit: &GuardrailAudit,
 ) {
     let last_failed = attempts.iter().rposition(|a| !a.success);
     let usage_model = usage_event_model_label(snap, requested_model).into_owned();
     for (i, rec) in attempts.iter().enumerate().filter(|(_, a)| !a.success) {
         let terminal = terminal_last && Some(i) == last_failed;
+        let enforced = terminal_enforced_hits(terminal, audit);
         let mut event = UsageEvent {
             request_id: request_id.to_string(),
             occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
@@ -977,17 +1102,9 @@ pub(crate) fn emit_failed_attempts_as(
             client_user_agent: client.user_agent.value.clone(),
             request_headers: client.request_headers.clone(),
             guardrail_blocked: terminal && guardrail_blocked,
-            guardrail_monitor_hits: if terminal {
-                std::mem::take(&mut monitor_hits)
-            } else {
-                Vec::new()
-            },
-            redacted_entity_counts: if terminal {
-                std::mem::take(&mut redactions)
-            } else {
-                crate::redact::RedactionCounts::new()
-            },
-            guardrail_enforced_hits: terminal_enforced_hits(terminal, audit),
+            guardrail_monitor_hits: terminal_monitor_hits(terminal, audit),
+            redacted_entity_counts: redaction_counts(&enforced),
+            guardrail_enforced_hits: enforced,
             guardrail_scores: terminal_guardrail_scores(terminal, audit),
             // Request-scoped, and every attempt of a request that failed
             // open went upstream unscreened — the same rule chat applies.
@@ -1079,6 +1196,7 @@ pub(crate) fn build_error_usage_event(
     client: &ClientContext,
     applied: Vec<aisix_core::AppliedGuardrail>,
     enforced: Vec<aisix_core::GuardrailEnforcedHit>,
+    monitor: Vec<aisix_core::GuardrailMonitorHit>,
     scores: Vec<aisix_core::GuardrailScore>,
     // See [`emit_error_usage_event`].
     bypass: String,
@@ -1102,7 +1220,9 @@ pub(crate) fn build_error_usage_event(
         request_headers: client.request_headers.clone(),
         guardrail_blocked,
         applied_guardrails: applied,
+        redacted_entity_counts: redaction_counts(&enforced),
         guardrail_enforced_hits: enforced,
+        guardrail_monitor_hits: monitor,
         guardrail_scores: scores,
         guardrail_bypassed_reason: bypass,
         ..Default::default()
@@ -1441,6 +1561,9 @@ pub(crate) fn emit_usage(
     } else {
         None
     };
+    if is_failure_row(&event) && event.prompt_tokens == 0 {
+        event.prompt_tokens = response.billed_prompt_tokens;
+    }
     if response.caller_credential {
         event.provider_key_id.clear();
     }
@@ -1468,6 +1591,17 @@ pub(crate) fn emit_usage(
         event.upstream_ttft_ms = 0;
     }
     stamp_resource_tags(state, snap, &mut event);
+    // A failure's caller waited until now, for whatever refused or ended the
+    // request. One that left (`499`) was answered nothing.
+    if terminal
+        && event.downstream_latency_ms == 0
+        && event.status_code != 499
+        && is_failure_row(&event)
+    {
+        event.downstream_latency_ms = crate::attribution::request_elapsed()
+            .map(crate::attempt::measured_ms)
+            .unwrap_or_default();
+    }
     // The request's access-log line, for the families that deferred it to
     // their stream (AISIX-Cloud#1571). Here, and after the stamping above,
     // so the line and the event cannot disagree about the outcome: one
@@ -1492,6 +1626,11 @@ pub(crate) fn emit_usage(
     // and the row cannot disagree — and only when that attempt reached an
     // upstream at all.
     if terminal && dispatched {
+        crate::attribution::record_image_tool_usage(
+            attribution.provider_key_id,
+            response.caller_credential,
+            &event.resource_tags.provider_key,
+        );
         crate::attribution::note_terminal_upstream(std::time::Duration::from_millis(u64::from(
             event.upstream_latency_ms,
         )));
@@ -1617,7 +1756,7 @@ pub(crate) fn emit_usage(
                     emission.as_ref(),
                     facts.as_ref(),
                     diagnostics.as_ref(),
-                    exporters.iter().map(|e| &e.value),
+                    exporters.iter().map(Arc::as_ref),
                 );
                 for child in children {
                     child.deliver(&fan_out, &exporters);
@@ -1637,7 +1776,7 @@ pub(crate) fn emit_usage(
                 emission.as_ref(),
                 facts.as_ref(),
                 diagnostics.as_ref(),
-                exporters.iter().map(|e| &e.value),
+                exporters.iter().map(Arc::as_ref),
             );
         }
     } else {
@@ -1646,7 +1785,7 @@ pub(crate) fn emit_usage(
             content,
             emission.as_ref(),
             facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(Arc::as_ref),
         );
     }
     // The gateway's own model calls for this request go out after its one
@@ -1711,7 +1850,7 @@ impl InternalCallExport {
             None,
             self.emission.as_ref(),
             self.facts.as_ref(),
-            exporters.iter().map(|e| &e.value),
+            exporters.iter().map(Arc::as_ref),
         );
     }
 }
@@ -1843,6 +1982,7 @@ fn internal_call_event(
         prompt_tokens: call.prompt_tokens,
         completion_tokens: call.completion_tokens,
         total_tokens: call.total_tokens,
+        modality_tokens: call.modality,
         usage_estimated: call.usage_estimated,
         upstream_latency_ms: call.latency_ms,
         status_code: call.status_code,
@@ -1964,7 +2104,6 @@ mod tests {
                 expose_debug_headers: false,
                 tls: None,
                 listeners: Vec::new(),
-                thread_per_core: None,
                 workers: None,
             },
         )
@@ -2025,7 +2164,6 @@ mod tests {
                 expose_debug_headers: false,
                 tls: None,
                 listeners: Vec::new(),
-                thread_per_core: None,
                 workers: None,
             },
         )
@@ -2152,7 +2290,7 @@ mod tests {
         .unwrap();
         table.insert(ResourceEntry::new("m-star", wildcard, 1));
         let snap = AisixSnapshot {
-            models: table,
+            models: table.into(),
             ..Default::default()
         };
         // Exact configured name labels as itself (the wildcard row's own
@@ -2383,11 +2521,12 @@ mod tests {
     }
 
     /// Every `UsageEvent` this crate builds must set
-    /// `guardrail_bypassed_reason` and `applied_guardrails`, and an emitter
+    /// `guardrail_bypassed_reason`, `applied_guardrails` and
+    /// `guardrail_monitor_hits`, and an emitter
     /// that genuinely has no chain behind it must say so where it is
     /// written.
     ///
-    /// Both fields default to empty, so an emitter that forgets one reports
+    /// All three default to empty, so an emitter that forgets one reports
     /// "nothing was bypassed" for a request that went upstream unscreened,
     /// or "no guardrail governed this" for one a guardrail refused — and no
     /// behavioural test can see the omission, because an unset field and an
@@ -2414,8 +2553,15 @@ mod tests {
             if block.contains(EXEMPT) {
                 continue;
             }
-            for field in ["guardrail_bypassed_reason", "applied_guardrails"] {
-                if !sets_field(block, field) {
+            for field in [
+                "guardrail_bypassed_reason",
+                "applied_guardrails",
+                "guardrail_monitor_hits",
+            ] {
+                // The cancel emitter's literals spread `base_event`, which is
+                // itself a literal this scan reads.
+                let inherited = block.contains("..base_event(");
+                if !inherited && !sets_field(block, field) {
                     missing.push(format!("{site} ({field})"));
                 }
             }
@@ -2438,6 +2584,75 @@ mod tests {
              `{EXEMPT} <why>` comment saying they have no guardrail chain: {missing:?}\n\
              An unset field reads as an unguarded request, so an emitter that skips it makes \
              the field unusable as a negative answer.",
+        );
+    }
+
+    /// The counts of a refused request include the pass that refused it, for a
+    /// detector the handler had counted on the input too; a stream that broke
+    /// off keeps the handler's count, and a served one is left alone.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn mask_counts_come_off_the_log_only_where_the_handler_lost_them() {
+        let counted = |pairs: &[(&str, u32)]| -> crate::redact::RedactionCounts {
+            pairs.iter().map(|(k, n)| (k.to_string(), *n)).collect()
+        };
+        let log = Arc::new(aisix_guardrails::GuardrailAuditLog::new());
+        for (hook, detector, n) in [
+            ("input", "email", 1),
+            ("output", "email", 2),
+            ("output", "ip", 1),
+        ] {
+            let counts = counted(&[(detector, n)]);
+            log.record(
+                "g",
+                hook,
+                "masked",
+                None,
+                std::time::Duration::ZERO,
+                &counts,
+            );
+        }
+        let audit = Some(log);
+        for (status_code, guardrail_blocked, want) in [
+            // An MCP refusal answers 200.
+            (200, true, counted(&[("email", 3), ("ip", 1)])),
+            (499, false, counted(&[("email", 1), ("ip", 1)])),
+            (200, false, counted(&[("email", 1)])),
+        ] {
+            let mut event = UsageEvent::default();
+            event.status_code = status_code;
+            event.guardrail_blocked = guardrail_blocked;
+            event.redacted_entity_counts = counted(&[("email", 1)]);
+            event.guardrail_enforced_hits = enforced_hits(&audit);
+            report_findings(&mut event, true, &audit);
+            assert_eq!(event.redacted_entity_counts, want, "{status_code}");
+        }
+    }
+
+    /// Every emitter that threads its findings from the handler hands the
+    /// event to [`report_findings`]: one that forgot it loses what a
+    /// check found before a refusal or a disconnect.
+    #[test]
+    fn every_emitter_reports_what_the_audit_log_holds() {
+        // These read the findings off the audit logs they were handed.
+        const READS_THE_LOG: [&str; 3] = ["cancel.rs:", "jobs.rs:", "usage_attr.rs:"];
+        let literals = usage_event_literals_in_context();
+        let checked: Vec<_> = literals
+            .iter()
+            .filter(|(site, block, _)| {
+                !READS_THE_LOG.iter().any(|f| site.starts_with(f))
+                    && !block.contains("NO-GUARDRAIL-CHAIN:")
+            })
+            .collect();
+        assert!(checked.len() >= 15, "the scan found only {}", checked.len());
+        let missing: Vec<&str> = checked
+            .iter()
+            .filter(|(_, _, rest)| !rest.contains("report_findings("))
+            .map(|(site, _, _)| site.as_str())
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "these UsageEvent literals are never handed to report_findings: {missing:?}"
         );
     }
 

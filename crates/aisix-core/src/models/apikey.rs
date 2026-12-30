@@ -21,7 +21,9 @@ use crate::resource::Resource;
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApiKey {
     /// SHA-256 hexadecimal hash of the plaintext bearer. The proxy hashes
-    /// incoming bearer tokens before lookup.
+    /// incoming bearer tokens before lookup. Letter case and surrounding
+    /// whitespace do not matter.
+    #[serde(deserialize_with = "normalized_hash")]
     #[schemars(length(min = 1))]
     pub key_hash: String,
 
@@ -207,6 +209,12 @@ pub struct ApiKey {
     pub(crate) runtime_id: String,
 }
 
+/// The form [`ApiKey::hash_bearer`] produces: several common tools print the
+/// digest in uppercase or with a line break after it.
+fn normalized_hash<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(String::deserialize(d)?.trim().to_ascii_lowercase())
+}
+
 impl ApiKey {
     /// The key's display name as the `api_key_name` telemetry label reads
     /// it: `None` when absent or empty, so both report as `unknown`.
@@ -275,6 +283,37 @@ impl ApiKey {
                 .iter()
                 .any(|n| crate::wildcard::wildcard_matches(n, model_name)),
         }
+    }
+
+    /// The names and single-`*` globs [`Self::can_access`] matches a model
+    /// name against.
+    pub fn granted_names(&self, snapshot: &super::AisixSnapshot) -> Vec<String> {
+        if self.allow_all_models {
+            return vec!["*".to_owned()];
+        }
+        match &self.allowed_model_ids {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| snapshot.models.get_by_id(id))
+                .map(|m| m.value.name().to_owned())
+                .collect(),
+            None => self.allowed_models.clone(),
+        }
+    }
+
+    /// True if this key may use every model name, so [`Self::can_access`]
+    /// cannot refuse one.
+    pub fn can_access_all_models(&self, snapshot: &super::AisixSnapshot) -> bool {
+        self.allow_all_models
+            || match &self.allowed_model_ids {
+                Some(ids) => ids.iter().any(|id| {
+                    snapshot
+                        .models
+                        .get_by_id(id)
+                        .is_some_and(|m| m.value.name() == "*")
+                }),
+                None => self.allowed_models.iter().any(|n| n == "*"),
+            }
     }
 
     /// The limits this key carries for one MCP server, named as it is
@@ -451,6 +490,16 @@ mod tests {
         assert_eq!(k.key_hash, SAMPLE_HASH);
         assert_eq!(k.allowed_models.len(), 2);
         assert_eq!(k.rate_limit.as_ref().unwrap().concurrency, Some(5));
+    }
+
+    #[test]
+    fn key_hash_matches_however_a_tool_printed_it() {
+        let hash = ApiKey::hash_bearer("sk-x");
+        for printed in [format!("{hash}\n"), format!(" {}", hash.to_uppercase())] {
+            let k: ApiKey =
+                serde_json::from_value(serde_json::json!({"key_hash": printed})).unwrap();
+            assert_eq!(k.name(), hash);
+        }
     }
 
     #[test]
@@ -780,6 +829,26 @@ mod tests {
             serde_json::from_str(r#"{"key_hash":"h","allowed_model_ids":["m-1"]}"#).unwrap();
         assert!(k.can_access(&snap, "gpt-4o"));
         assert!(!k.can_access(&snap, "claude-sonnet"));
+    }
+
+    #[test]
+    fn a_key_is_unrestricted_only_when_no_name_could_be_refused() {
+        let snap = snapshot_with_models(&[("m-all", "*"), ("m-1", "my-*")]);
+        for (grant, all) in [
+            (r#""allow_all_models":true"#, true),
+            (r#""allowed_models":["a","*"]"#, true),
+            (r#""allowed_model_ids":["m-1","m-all"]"#, true),
+            (r#""allowed_models":["my-*"]"#, false),
+            (
+                r#""allowed_models":["*"],"allowed_model_ids":["m-1"]"#,
+                false,
+            ),
+            (r#""allowed_model_ids":["m-gone"]"#, false),
+        ] {
+            let key: ApiKey =
+                serde_json::from_str(&format!(r#"{{"key_hash":"h",{grant}}}"#)).unwrap();
+            assert_eq!(key.can_access_all_models(&snap), all, "{grant}");
+        }
     }
 
     #[test]

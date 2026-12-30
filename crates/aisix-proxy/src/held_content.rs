@@ -50,6 +50,12 @@ impl HeldBuffer {
         self.raw = self.raw.saturating_add(raw);
     }
 
+    /// Undo [`Self::hold`] of a frame that is no longer held.
+    pub(crate) fn release(&mut self, content: usize, raw: usize) {
+        self.content = self.content.saturating_sub(content);
+        self.raw = self.raw.saturating_sub(raw);
+    }
+
     /// The generated content held.
     pub(crate) fn content(&self) -> usize {
         self.content
@@ -135,42 +141,6 @@ impl HeldBytes {
 impl Drop for HeldBytes {
     fn drop(&mut self) {
         self.clear();
-    }
-}
-
-/// The leading JSON values that fit in `cap` serialized bytes. Once one
-/// does not fit, nothing after it is kept, so the values stay a prefix of
-/// the stream.
-#[derive(Debug, Default)]
-pub(crate) struct BoundedValues {
-    values: Vec<Value>,
-    bytes: usize,
-    full: bool,
-}
-
-impl BoundedValues {
-    pub(crate) fn push(&mut self, v: &Value, cap: usize) {
-        if self.full {
-            return;
-        }
-        let len = json_len(v);
-        if self.bytes.saturating_add(len) > cap {
-            self.full = true;
-            return;
-        }
-        self.bytes += len;
-        self.values.push(v.clone());
-    }
-
-    /// Whether a value was refused for lack of room.
-    pub(crate) fn is_full(&self) -> bool {
-        self.full
-    }
-
-    /// The kept values, or `None` when there are none.
-    pub(crate) fn take(&mut self) -> Option<Vec<Value>> {
-        self.bytes = 0;
-        (!self.values.is_empty()).then(|| std::mem::take(&mut self.values))
     }
 }
 
@@ -283,6 +253,7 @@ pub(crate) struct ResponsesHeldContent {
 impl ResponsesHeldContent {
     /// Returns `None` when this is not one parseable Responses SSE frame; the
     /// caller then uses the conservative generic held-content extraction.
+    #[cfg(test)]
     pub(crate) fn observe_sse_frame(&mut self, frame: &[u8]) -> Option<usize> {
         if self.saturated {
             return None;
@@ -731,15 +702,17 @@ fn response_event_base(event: &Value) -> Option<String> {
 }
 
 fn response_item_base(event: &Value, item: &Value) -> Option<String> {
+    let output_index = event.get("output_index").and_then(Value::as_u64);
     let top_level_id = event.get("item_id").and_then(Value::as_str);
-    let item_id = item.get("id").and_then(Value::as_str)?;
-    if top_level_id.is_some_and(|top_level_id| top_level_id != item_id) {
+    let item_id = item.get("id").and_then(Value::as_str);
+    if output_index.is_none()
+        && top_level_id
+            .zip(item_id)
+            .is_some_and(|(top_level, nested)| top_level != nested)
+    {
         return None;
     }
-    response_base(
-        Some(item_id),
-        event.get("output_index").and_then(Value::as_u64),
-    )
+    response_base(top_level_id.or(item_id), output_index)
 }
 
 fn response_item_base_at(item: &Value, output_index: usize) -> Option<String> {
@@ -749,11 +722,16 @@ fn response_item_base_at(item: &Value, output_index: usize) -> Option<String> {
     )
 }
 
+/// One output item's key: its `output_index`, or its id when an event has no
+/// index. An upstream (GitHub Copilot) can give each event of one item a
+/// different `item_id`.
 fn response_base(item_id: Option<&str>, output_index: Option<u64>) -> Option<String> {
-    let item_id = item_id?;
-    let output_index = output_index?;
-    (!item_id.is_empty() && item_id.len() <= MAX_RESPONSES_HELD_ID_BYTES)
-        .then(|| format!("{}:{item_id}:{output_index}", item_id.len()))
+    if let Some(index) = output_index {
+        return Some(index.to_string());
+    }
+    item_id
+        .filter(|id| !id.is_empty() && id.len() <= MAX_RESPONSES_HELD_ID_BYTES)
+        .map(|id| format!("{}:{id}", id.len()))
 }
 
 fn responses_part_text(part: &Value) -> Option<(&'static str, &str)> {
@@ -846,6 +824,22 @@ fn responses_item_parts(parts: &mut Parts, item: &Value) {
         Some("custom_tool_call") => {
             parts.scan_str(item.get("name"));
             parts.scan_str(item.get("input"));
+        }
+        Some("tool_search_call") => {
+            parts.scan_str(item.get("name"));
+            match item.get("arguments") {
+                Some(Value::String(arguments)) => parts
+                    .scan
+                    .push_str(&aisix_gateway::tool_calls::arguments_scan_text(arguments)),
+                Some(arguments) => {
+                    parts
+                        .scan
+                        .push_str(&aisix_gateway::tool_calls::arguments_value_scan_text(
+                            arguments,
+                        ))
+                }
+                None => {}
+            }
         }
         _ => {}
     }
@@ -1013,8 +1007,11 @@ impl TranscriptHeld {
             let text = |key: &str| v.get(key).and_then(Value::as_str).map_or(0, str::len);
             match v.get("type").and_then(Value::as_str) {
                 Some("transcript.text.delta") => self.deltas += text("delta"),
-                Some("transcript.text.segment") => self.segments += text("text"),
-                Some("transcript.text.done") => self.done += text("text"),
+                Some("transcription.text.delta") => self.deltas += text("text"),
+                Some("transcript.text.segment" | "transcription.segment") => {
+                    self.segments += text("text");
+                }
+                Some("transcript.text.done" | "transcription.done") => self.done += text("text"),
                 // A chat-style chunk (`transcription.chunk`): each choice's
                 // `delta.content` is transcript text.
                 _ => {
@@ -1359,28 +1356,6 @@ mod tests {
         let mut b = HeldBuffer::default();
         b.hold(0, 10 * RAW_HOLD_FACTOR + 1);
         assert!(b.exceeds(10), "content-free bytes past the raw guard");
-    }
-
-    #[test]
-    fn bounded_values_stop_at_their_own_size() {
-        let empty_delta = json!({"index": 0});
-        let len = serde_json::to_string(&empty_delta).unwrap().len();
-        let mut kept = BoundedValues::default();
-        for _ in 0..1_000 {
-            kept.push(&empty_delta, 10 * len);
-        }
-        assert_eq!(kept.take().map(|v| v.len()), Some(10));
-        assert_eq!(kept.take(), None);
-    }
-
-    #[test]
-    fn bounded_values_stay_a_prefix() {
-        let mut kept = BoundedValues::default();
-        // 6 bytes fit, 10 more don't, and the 3 after them would.
-        kept.push(&json!("aaaa"), 10);
-        kept.push(&json!("bbbbbbbb"), 10);
-        kept.push(&json!("c"), 10);
-        assert_eq!(kept.take(), Some(vec![json!("aaaa")]));
     }
 
     #[test]

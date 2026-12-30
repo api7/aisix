@@ -285,6 +285,67 @@ async fn token_usage_is_shared_across_replicas() {
     );
 }
 
+/// A session's token check reads the shared counters and takes nothing: no
+/// request and no concurrency slot, on either replica.
+#[tokio::test]
+async fn a_token_check_counts_nothing_on_the_shared_backend() {
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: RATELIMIT_TEST_REDIS_URL not set");
+        return;
+    };
+    let a = store(&url).await;
+    let b = store(&url).await;
+    let key = unique_key("token-check");
+    let limits = RateLimit {
+        rpm: Some(1),
+        tpm: Some(10),
+        concurrency: Some(1),
+        ..rl()
+    };
+    for _ in 0..3 {
+        a.check_tokens(&key, &limits).await.expect("unspent");
+    }
+    b.acquire(&key, &limits, "b-1")
+        .await
+        .expect("the checks took neither the request nor the slot");
+    b.commit(&key, 10, "b-1", FIXED).await;
+    a.check_tokens(&key, &limits)
+        .await
+        .expect_err("spent on the other replica");
+}
+
+/// A token check that falls back during an outage must not give up the
+/// concurrency slot the running session holds on Redis.
+#[tokio::test]
+async fn a_token_check_during_an_outage_keeps_the_sessions_slot() {
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: RATELIMIT_TEST_REDIS_URL not set");
+        return;
+    };
+    let relay = RedisCutoff::start(&url).await;
+    let limiter = Limiter::with_store(Arc::new(
+        RedisStore::connect(&single(&relay.url())).await.unwrap(),
+    ));
+    let other = store(&url).await;
+    let key = unique_key("token-check-outage");
+    let limits = RateLimit {
+        tpm: Some(10),
+        concurrency: Some(1),
+        ..rl()
+    };
+    let session = MultiReservation::new(vec![limiter.pre_commit(&key, &limits).await.unwrap()]);
+
+    relay.cut();
+    assert!(session.check_tokens().await.is_ok());
+    relay.heal();
+    assert!(session.check_tokens().await.is_ok());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    other
+        .acquire(&key, &limits, "other")
+        .await
+        .expect_err("the session still holds the only slot");
+}
+
 /// #950: the shared backend must draw the boundary where the local one
 /// does. Committed usage landing EXACTLY on the token cap is a spent
 /// budget, so the next request — on any replica — is refused. A `>` here
@@ -370,6 +431,57 @@ async fn concurrency_slot_is_shared_and_released_across_replicas() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(acquired, "slot must free up cluster-wide after release");
+}
+
+/// A caller that goes away while Redis is still answering its acquire: the
+/// slot Redis then grants belongs to nobody, and has to come back without
+/// waiting out the lease.
+#[tokio::test]
+async fn an_acquire_dropped_before_its_answer_gives_the_slot_back() {
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: RATELIMIT_TEST_REDIS_URL not set");
+        return;
+    };
+    let limiter = Limiter::with_store(Arc::new(store(&url).await));
+    let mut raw = raw_conn(&url).await;
+    let limits = RateLimit {
+        concurrency: Some(1),
+        ..rl()
+    };
+    // Loads the script, so each acquire below is one command.
+    let warm = unique_key("warm");
+    drop(limiter.pre_commit(&warm, &limits).await.expect("allowed"));
+
+    // Dropped once Redis has granted the slot, and dropped while the
+    // command is still on its way, which the release then has to follow.
+    for granted_first in [true, false] {
+        let key = unique_key("dropped-acquire");
+        let conc = format!("aisix:rl:{{{key}}}:conc");
+        let mut acquire = Box::pin(limiter.pre_commit(&key, &limits));
+        // One poll sends the command; nothing reads the answer after it.
+        assert!(futures::poll!(&mut acquire).is_pending());
+        if granted_first {
+            while redis::cmd("ZCARD")
+                .arg(&conc)
+                .query_async::<u64>(&mut raw)
+                .await
+                .unwrap()
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        drop(acquire);
+
+        // The worker's ZREM and anything that overtook it have landed.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held: u64 = redis::cmd("ZCARD")
+            .arg(&conc)
+            .query_async(&mut raw)
+            .await
+            .unwrap();
+        assert_eq!(held, 0, "granted_first: {granted_first}");
+    }
 }
 
 #[tokio::test]
@@ -1966,4 +2078,38 @@ async fn refund_decrements_the_shared_sliding_sub_bucket() {
         .await
         .expect("refunded unit reopens");
     assert!(a.pre_commit(&key, &limits).await.is_err());
+}
+
+/// Redis refuses the token write of a commit, as it does at `maxmemory` with
+/// eviction off. The concurrency slot is still given back. A counter of the
+/// wrong type stands in for the full server, which other tests share.
+#[tokio::test]
+async fn commit_returns_the_slot_when_the_token_write_is_refused() {
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: RATELIMIT_TEST_REDIS_URL not set");
+        return;
+    };
+    let mut raw = raw_conn(&url).await;
+    let store = store(&url).await;
+    let key = unique_key("commit-refused");
+    let limits = sliding(RateLimit {
+        concurrency: Some(1),
+        ..rl()
+    });
+    store.acquire(&key, &limits, "m-1").await.expect("first");
+    let _: () = redis::cmd("SET")
+        .arg(format!("{DEFAULT_PREFIX}:{{{key}}}:sw:tpm"))
+        .arg("not a hash")
+        .arg("EX")
+        .arg(60)
+        .query_async(&mut raw)
+        .await
+        .expect("SET");
+    store
+        .commit(&key, 10, "m-1", RateLimitWindowType::Sliding)
+        .await;
+    store
+        .acquire(&key, &limits, "m-2")
+        .await
+        .expect("the slot is free again");
 }

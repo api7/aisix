@@ -359,11 +359,18 @@ impl SseRecorder {
     /// classification. A frame the budget cannot hold is still counted; only
     /// its classification is lost.
     fn reserve_summary(&mut self, len: usize) {
-        let wanted = len.min(SUMMARY_FRAME_BYTES);
-        if wanted <= self.buffer_cap() {
+        if len > SUMMARY_FRAME_BYTES {
+            // Never classified, so it holds none of the shared budget.
+            self.summary_permit = None;
+            self.summary_reserved = 0;
+            self.pending.truncate(self.capture_cap);
+            self.pending.shrink_to(self.capture_cap);
             return;
         }
-        let target = wanted
+        if len <= self.buffer_cap() {
+            return;
+        }
+        let target = len
             .next_multiple_of(SUMMARY_RESERVE_STEP)
             .min(SUMMARY_FRAME_BYTES);
         match self
@@ -418,6 +425,15 @@ impl SseRecorder {
         }
     }
 
+    /// The gateway stops reading. After an answer that said it ended, whole
+    /// frames and all, that is the end of the stream: an adapter does not wait
+    /// for the connection to close behind `[DONE]`.
+    pub fn stop_reading(&mut self) {
+        let ended = self.pending_len == 0
+            && matches!(self.side.summary.terminal, Some("success" | "incomplete"));
+        self.finish(if ended { SseEnd::Eof } else { SseEnd::Dropped });
+    }
+
     pub fn finish(&mut self, end: SseEnd) {
         if self.finished {
             return;
@@ -452,7 +468,7 @@ impl SseRecorder {
     }
 
     pub fn into_side(mut self) -> SseSide {
-        self.finish(SseEnd::Dropped);
+        self.stop_reading();
         self.side
     }
 
@@ -489,6 +505,12 @@ impl SseRecorder {
             }
         } else if lines.data {
             self.unknown = true;
+            if self.pending_len > SUMMARY_FRAME_BYTES {
+                s.classification_omission.get_or_insert("frame_size");
+            }
+            // An event too large to parse still says in its name that it
+            // ended the stream: `response.completed` carries the whole answer.
+            s.terminal = lines.terminal.or(s.terminal);
         }
         if substantive {
             if let Some(previous) = self.last_data_ms.replace(self.last_byte_ms) {
@@ -521,8 +543,8 @@ impl SseRecorder {
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Enough of a line to read its field name and a short value: a BOM plus
-/// `event: keepalive`.
-const LINE_HEAD: usize = 24;
+/// `event: response.incomplete`.
+const LINE_HEAD: usize = 32;
 
 /// Reads each line's field as the bytes arrive, so the frame counts hold
 /// even when the frame itself could not be buffered.
@@ -548,6 +570,8 @@ struct FrameLines {
     done: bool,
     /// The only `data` line is a bare `{"type":"ping"}` payload.
     ping: bool,
+    /// How the stream ended, when the last `event` names an end.
+    terminal: Option<&'static str>,
 }
 
 impl LineScan {
@@ -614,6 +638,12 @@ impl LineScan {
             f.substantive |= value_len != 0;
         } else if let Some((_, value)) = field(b"event") {
             f.keepalive = value == b"ping" || value == b"keepalive";
+            f.terminal = match value {
+                b"response.completed" | b"message_stop" => Some("success"),
+                b"response.failed" => Some("error"),
+                b"response.incomplete" => Some("incomplete"),
+                _ => None,
+            };
         }
     }
 
@@ -628,6 +658,8 @@ struct Facts {
     text: bool,
     reasoning: bool,
     tool: bool,
+    /// A Responses item the caller has to run.
+    calls: bool,
 }
 
 impl Facts {
@@ -640,7 +672,7 @@ impl Facts {
             for choice in choices {
                 self.text |= choice.text.0;
                 for part in [&choice.delta, &choice.message] {
-                    self.text |= part.content.filled;
+                    self.text |= part.content.filled || part.refusal.0;
                     self.reasoning |= part.reasoning_content.0 || part.reasoning.0;
                     self.tool |= part.tool_calls.0 || part.function_call.0;
                     for content in part.content.parts.iter() {
@@ -673,10 +705,12 @@ impl Facts {
                 self.part(item);
             }
             match response_event(kind) {
-                ResponseEvent::Text => self.text |= frame.delta.filled || frame.text.0,
+                ResponseEvent::Text => {
+                    self.text |= frame.delta.filled || frame.text.0 || frame.refusal.0
+                }
                 ResponseEvent::Completed => {
                     summary.terminal = Some("success");
-                    summary.finish_reason = Some(if self.tool { "tool_calls" } else { "stop" });
+                    summary.finish_reason = Some(if self.calls { "tool_calls" } else { "stop" });
                 }
                 ResponseEvent::Failed => summary.terminal = Some("error"),
                 ResponseEvent::Incomplete => {
@@ -684,7 +718,7 @@ impl Facts {
                     finish_reason(summary, incomplete.reason.as_str());
                 }
                 ResponseEvent::Reasoning => self.reasoning = true,
-                ResponseEvent::Tool => self.tool = true,
+                ResponseEvent::Tool => (self.tool, self.calls) = (true, true),
                 ResponseEvent::Other => {}
             }
             return true;
@@ -709,8 +743,13 @@ impl Facts {
     }
 
     fn part(&mut self, part: &Part<'_>) {
+        self.calls |= runs_by_caller(
+            part.kind.as_str(),
+            part.execution.as_str(),
+            part.environment.kind.as_str(),
+        );
         match part_kind(part.kind.as_str()) {
-            PartKind::Text => self.text |= part.text.0,
+            PartKind::Text => self.text |= part.text.0 || part.refusal.0,
             PartKind::Reasoning => self.reasoning = true,
             PartKind::Tool => self.tool = true,
             PartKind::Message => {
@@ -727,6 +766,7 @@ impl Facts {
     /// as they are, so it need not be parsed.
     fn settled_by(&self, skim: &skim::Skim<'_>) -> bool {
         let (mut text, mut reasoning, mut tool) = (skim.text, skim.reasoning, skim.tool);
+        let mut calls = skim.calls;
         let recognized = match skim.kind {
             "error" | "ping" => false,
             _ if skim.choices || skim.candidates => true,
@@ -740,7 +780,7 @@ impl Facts {
                     true
                 }
                 ResponseEvent::Tool => {
-                    tool = true;
+                    (tool, calls) = (true, true);
                     true
                 }
                 ResponseEvent::Other => true,
@@ -750,7 +790,11 @@ impl Facts {
             },
             kind => message_event(kind) && kind != "message_stop",
         };
-        recognized && (self.text || !text) && (self.reasoning || !reasoning) && (self.tool || !tool)
+        recognized
+            && (self.text || !text)
+            && (self.reasoning || !reasoning)
+            && (self.tool || !tool)
+            && (self.calls || !calls)
     }
 }
 
@@ -766,7 +810,7 @@ enum PartKind {
 
 fn part_kind(kind: &str) -> PartKind {
     match kind {
-        "text" | "text_delta" | "output_text" => PartKind::Text,
+        "text" | "text_delta" | "output_text" | "refusal" => PartKind::Text,
         "reasoning" | "summary_text" | "reasoning_text" | "thinking" | "thinking_delta"
         | "redacted_thinking" => PartKind::Reasoning,
         "tool_use"
@@ -778,10 +822,37 @@ fn part_kind(kind: &str) -> PartKind {
         | "file_search_call"
         | "code_interpreter_call"
         | "computer_call"
-        | "mcp_call" => PartKind::Tool,
+        | "mcp_call"
+        | "mcp_tool_use"
+        | "apply_patch_call"
+        | "shell_call"
+        | "local_shell_call"
+        | "tool_search_call"
+        | "image_generation_call" => PartKind::Tool,
         "message" => PartKind::Message,
         _ => PartKind::Other,
     }
+}
+
+/// Whether a Responses output item of type `kind` asks the caller to run
+/// something, rather than recording what the provider ran itself.
+/// `execution` and `environment` are the item's `execution` and
+/// `environment.type`, empty when absent: a `tool_search_call` is the
+/// caller's only when it says so, a `shell_call` unless it names a container
+/// of the provider's.
+pub fn runs_by_caller(kind: &str, execution: &str, environment: &str) -> bool {
+    match kind {
+        "function_call" | "custom_tool_call" | "computer_call" | "apply_patch_call"
+        | "local_shell_call" => true,
+        "tool_search_call" => execution == "client",
+        "shell_call" => environment != "container_reference",
+        _ => false,
+    }
+}
+
+/// Whether an item of type `kind` could be one [`runs_by_caller`] accepts.
+fn may_run_by_caller(kind: &str) -> bool {
+    runs_by_caller(kind, "client", "")
 }
 
 fn responses_frame(kind: &str, object: &str) -> bool {
@@ -801,7 +872,10 @@ enum ResponseEvent {
 
 fn response_event(kind: &str) -> ResponseEvent {
     match kind {
-        "response.output_text.delta" | "response.output_text.done" => ResponseEvent::Text,
+        "response.output_text.delta"
+        | "response.output_text.done"
+        | "response.refusal.delta"
+        | "response.refusal.done" => ResponseEvent::Text,
         "response.completed" => ResponseEvent::Completed,
         "response.failed" => ResponseEvent::Failed,
         "response.incomplete" => ResponseEvent::Incomplete,
@@ -1090,6 +1164,100 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
         assert_eq!(BUDGET.available_permits(), SUMMARY_BUDGET_BYTES);
     }
 
+    /// `response.completed` carries the whole answer and easily outgrows the
+    /// classification bound: the event name still tells the stream ended, the
+    /// omission says why the rest is unknown, and the budget goes back.
+    #[test]
+    fn an_oversized_terminal_event_still_ends_the_stream() {
+        static BUDGET: Semaphore = Semaphore::const_new(SUMMARY_BUDGET_BYTES);
+        let mut capture = SseRecorder::with_summary_budget(
+            Instant::now(),
+            200,
+            false,
+            false,
+            Vec::new(),
+            &BUDGET,
+        );
+        capture.feed(b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n");
+        let text = "x".repeat(SUMMARY_FRAME_BYTES);
+        let big = format!(
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"instructions\":\"{text}\"}}}}\n\n"
+        );
+        capture.feed(&big.as_bytes()[..big.len() - 2]);
+        assert_eq!(BUDGET.available_permits(), SUMMARY_BUDGET_BYTES);
+        capture.feed(b"\n\n");
+        capture.finish(SseEnd::Eof);
+        let summary = capture.into_side().summary;
+        assert_eq!(summary.terminal, Some("success"));
+        assert_eq!(summary.classification_omission, Some("frame_size"));
+        assert_eq!(summary.has_text, Some(true));
+        assert_eq!(summary.has_tool_call, None);
+    }
+
+    #[test]
+    fn a_response_stream_finishes_on_a_call_only_when_the_caller_runs_it() {
+        for (item, text, tool, finish) in [
+            (r#"{"type":"web_search_call"}"#, false, true, "stop"),
+            (
+                r#"{"type":"tool_search_call","execution":"server"}"#,
+                false,
+                true,
+                "stop",
+            ),
+            (
+                r#"{"type":"shell_call","environment":{"type":"container_reference"}}"#,
+                false,
+                true,
+                "stop",
+            ),
+            (
+                r#"{"type":"shell_call","environment":{"type":"local"}}"#,
+                false,
+                true,
+                "tool_calls",
+            ),
+            (r#"{"type":"apply_patch_call"}"#, false, true, "tool_calls"),
+            (r#"{"type":"computer_call"}"#, false, true, "tool_calls"),
+            (
+                r#"{"type":"message","content":[{"type":"refusal","refusal":"no"}]}"#,
+                true,
+                false,
+                "stop",
+            ),
+        ] {
+            let mut capture = recorder(&[]);
+            for payload in [
+                format!(r#"{{"type":"response.output_item.done","item":{item}}}"#),
+                r#"{"type":"response.completed","response":{"output":[]}}"#.to_string(),
+            ] {
+                capture.feed(format!("data: {payload}\n\n").as_bytes());
+            }
+            capture.finish(SseEnd::Eof);
+            let summary = capture.into_side().summary;
+            assert_eq!(summary.has_text, Some(text), "{item}");
+            assert_eq!(summary.has_tool_call, Some(tool), "{item}");
+            assert_eq!(summary.finish_reason, Some(finish), "{item}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_counts_as_text() {
+        for payload in [
+            r#"{"choices":[{"delta":{"refusal":"I can't help."}}]}"#,
+            r#"{"type":"response.refusal.delta","delta":"I can't help."}"#,
+            r#"{"type":"response.refusal.done","refusal":"I can't help."}"#,
+        ] {
+            let mut capture = recorder(&[]);
+            capture.feed(format!("data: {payload}\n\ndata: [DONE]\n\n").as_bytes());
+            capture.finish(SseEnd::Eof);
+            assert_eq!(
+                capture.into_side().summary.has_text,
+                Some(true),
+                "{payload}"
+            );
+        }
+    }
+
     #[test]
     fn a_frame_larger_than_any_before_it_grows_the_reservation() {
         static BUDGET: Semaphore = Semaphore::const_new(SUMMARY_FRAME_BYTES);
@@ -1202,6 +1370,7 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
             pub(super) text: bool,
             pub(super) reasoning: bool,
             pub(super) tool: bool,
+            pub(super) calls: bool,
         }
 
         fn string(v: &Value) -> &str {
@@ -1222,7 +1391,8 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
                     for choice in choices {
                         self.text |= !string(&choice["text"]).is_empty();
                         for part in [&choice["delta"], &choice["message"]] {
-                            self.text |= !string(&part["content"]).is_empty();
+                            self.text |= !string(&part["content"]).is_empty()
+                                || !string(&part["refusal"]).is_empty();
                             self.reasoning |= !string(&part["reasoning_content"]).is_empty()
                                 || !string(&part["reasoning"]).is_empty();
                             self.tool |= !items(&part["tool_calls"]).is_empty()
@@ -1258,14 +1428,18 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
                         self.part(item);
                     }
                     match kind {
-                        "response.output_text.delta" | "response.output_text.done" => {
+                        "response.output_text.delta"
+                        | "response.output_text.done"
+                        | "response.refusal.delta"
+                        | "response.refusal.done" => {
                             self.text |= !string(&value["delta"]).is_empty()
+                                || !string(&value["refusal"]).is_empty()
                                 || !string(&value["text"]).is_empty();
                         }
                         "response.completed" => {
                             summary.terminal = Some("success");
                             summary.finish_reason =
-                                Some(if self.tool { "tool_calls" } else { "stop" });
+                                Some(if self.calls { "tool_calls" } else { "stop" });
                         }
                         "response.failed" => summary.terminal = Some("error"),
                         "response.incomplete" => {
@@ -1279,7 +1453,7 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
                         kind if kind.starts_with("response.function_call_")
                             || kind.starts_with("response.custom_tool_call_") =>
                         {
-                            self.tool = true
+                            (self.tool, self.calls) = (true, true)
                         }
                         _ => {}
                     }
@@ -1313,9 +1487,15 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
             }
 
             fn part(&mut self, value: &Value) {
+                self.calls |= super::super::runs_by_caller(
+                    string(&value["type"]),
+                    string(&value["execution"]),
+                    string(&value["environment"]["type"]),
+                );
                 match string(&value["type"]) {
-                    "text" | "text_delta" | "output_text" => {
+                    "text" | "text_delta" | "output_text" | "refusal" => {
                         self.text |= !string(&value["text"]).is_empty()
+                            || !string(&value["refusal"]).is_empty()
                     }
                     "reasoning" | "summary_text" | "reasoning_text" | "thinking"
                     | "thinking_delta" | "redacted_thinking" => self.reasoning = true,
@@ -1328,7 +1508,13 @@ data: {"type":"response.completed","response":{"output":[{"type":"reasoning","su
                     | "file_search_call"
                     | "code_interpreter_call"
                     | "computer_call"
-                    | "mcp_call" => self.tool = true,
+                    | "mcp_call"
+                    | "mcp_tool_use"
+                    | "apply_patch_call"
+                    | "shell_call"
+                    | "local_shell_call"
+                    | "tool_search_call"
+                    | "image_generation_call" => self.tool = true,
                     "message" => {
                         for item in items(&value["content"]) {
                             self.part(item);
@@ -1564,8 +1750,18 @@ data: [DONE]
             let (value_facts, value_summary, value) = classify_value(payloads);
             assert_eq!(typed, value, "{payloads:?}");
             assert_eq!(
-                (typed_facts.text, typed_facts.reasoning, typed_facts.tool),
-                (value_facts.text, value_facts.reasoning, value_facts.tool),
+                (
+                    typed_facts.text,
+                    typed_facts.reasoning,
+                    typed_facts.tool,
+                    typed_facts.calls
+                ),
+                (
+                    value_facts.text,
+                    value_facts.reasoning,
+                    value_facts.tool,
+                    value_facts.calls
+                ),
                 "{payloads:?}"
             );
             assert_eq!(typed_summary, value_summary, "{payloads:?}");
@@ -1728,7 +1924,7 @@ data: [DONE]
                 .and_then(skim::skim)
                 .is_some_and(|skim| facts.settled_by(&skim));
             let before = (
-                (facts.text, facts.reasoning, facts.tool),
+                (facts.text, facts.reasoning, facts.tool, facts.calls),
                 serde_json::to_value(&summary).unwrap(),
             );
             let outcome = serde_json::from_slice::<Frame<'_>>(payload)
@@ -1739,7 +1935,7 @@ data: [DONE]
                 let shown = String::from_utf8_lossy(payload);
                 assert_eq!(outcome, Some((true, false)), "{shown}");
                 let after = (
-                    (facts.text, facts.reasoning, facts.tool),
+                    (facts.text, facts.reasoning, facts.tool, facts.calls),
                     serde_json::to_value(&summary).unwrap(),
                 );
                 assert_eq!(after, before, "{shown}");
@@ -1791,6 +1987,9 @@ data: [DONE]
             r#","choices":{}"#,
             r#","candidates":[]"#,
             r#","text":"x""#,
+            r#","refusal":"x""#,
+            r#","type":"function_call""#,
+            r#","type":"web_search_call""#,
             r#","content":"x""#,
             r#","delta":"x""#,
             r#","thought":true"#,

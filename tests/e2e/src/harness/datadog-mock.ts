@@ -30,6 +30,8 @@ export async function startMockDatadog(): Promise<MockDatadog> {
       res.end();
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

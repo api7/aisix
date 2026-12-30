@@ -18,7 +18,7 @@
 
 use std::ops::Range;
 
-use super::{part_kind, PartKind};
+use super::{may_run_by_caller, part_kind, PartKind};
 
 const MAX_DEPTH: usize = 64;
 const MAX_NUMBER: usize = 32;
@@ -38,6 +38,8 @@ pub(super) struct Skim<'a> {
     pub(super) text: bool,
     pub(super) reasoning: bool,
     pub(super) tool: bool,
+    /// A call the caller may have to run.
+    pub(super) calls: bool,
 }
 
 enum Value {
@@ -261,7 +263,7 @@ impl<'a> Reader<'a> {
         // Each key as the slots that read it under this name count it.
         match name {
             "finish_reason" | "finishReason" | "stop_reason" if value.filled() => return None,
-            "text" | "content" | "delta" => out.text |= value.filled(),
+            "text" | "content" | "delta" | "refusal" => out.text |= value.filled(),
             "reasoning_content" | "reasoning" => out.reasoning |= value.filled(),
             "thought" => out.reasoning |= matches!(value, Value::True),
             "tool_calls" => out.tool |= matches!(value, Value::Array { empty: false }),
@@ -273,7 +275,9 @@ impl<'a> Reader<'a> {
                 if escaped {
                     return None;
                 }
-                match part_kind(&text[range]) {
+                let kind = &text[range];
+                out.calls |= may_run_by_caller(kind);
+                match part_kind(kind) {
                     PartKind::Text => out.text = true,
                     PartKind::Reasoning => out.reasoning = true,
                     PartKind::Tool => out.tool = true,

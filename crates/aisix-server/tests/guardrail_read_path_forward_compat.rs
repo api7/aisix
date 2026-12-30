@@ -47,6 +47,7 @@ fn guardrail_with_an_unknown_nested_field_loads_and_still_masks() {
             kind: "guardrails".into(),
             field: "custom_patterns.[].future_knob".into(),
             count: 1,
+            resource_ids: vec!["g-1".into()],
         }],
         "the row loads, and the operator is told which field was ignored"
     );

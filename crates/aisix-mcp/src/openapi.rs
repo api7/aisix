@@ -25,14 +25,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use aisix_core::mcp_openapi::{generate, GeneratedTool};
+use aisix_core::mcp_openapi::{generate, GeneratedTool, ParamStyle};
 use aisix_core::snapshot::ResourceTable;
 use aisix_core::{McpAuthType, McpServer, ResourceEntry};
 use async_trait::async_trait;
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde_json::{json, Map, Value};
 
-use crate::bridge::{McpBridge, McpTool, McpToolResult, OAuthClientConfig};
+use crate::bridge::{
+    McpBridge, McpTool, McpToolResult, OAuthClientConfig, MAX_UPSTREAM_MESSAGE_BYTES,
+};
 use crate::error::{McpError, ToolCallFailure};
 
 /// Header the API key is sent under for `auth_type: api_key` when the
@@ -192,16 +194,17 @@ impl OpenApiBridge {
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::RequestBuilder, McpError> {
         let server = self.server();
-        // A forwarded client header wins the slot it names:
-        // `RequestBuilder::header` appends, so filling a slot twice would
-        // put two credentials on the wire and let the REST API pick
-        // between them.
+        // A credential the gateway holds is not sent beside one of the
+        // caller's, whichever slot either is in, nor in a slot a forwarded
+        // header names: `RequestBuilder::header` appends, and two credentials
+        // on the wire would let the REST API pick between them.
         //
         // The claimed set is read before anything fills a slot, so
         // suppressing the server credential and delivering the forwarded
         // value cannot disagree.
         let forwarded = &self.forwarded_client_headers;
         let claims = |name: &str| forwarded.iter().any(|(n, _)| n.as_str() == name);
+        let replaced = aisix_core::brings_api_credential(forwarded);
         let api_key_header = server
             .api_key_header
             .as_deref()
@@ -209,13 +212,12 @@ impl OpenApiBridge {
             .unwrap_or(DEFAULT_API_KEY_HEADER);
         let request = match server.auth_type {
             McpAuthType::None => request,
-            McpAuthType::Bearer if claims("authorization") => request,
+            McpAuthType::Bearer | McpAuthType::ApiKey | McpAuthType::OAuth2 if replaced => request,
             McpAuthType::Bearer => request.bearer_auth(server.secret.as_deref().unwrap_or("")),
             McpAuthType::ApiKey if claims(api_key_header.to_ascii_lowercase().as_str()) => request,
             McpAuthType::ApiKey => {
                 request.header(api_key_header, server.secret.as_deref().unwrap_or(""))
             }
-            McpAuthType::OAuth2 if claims("authorization") => request,
             McpAuthType::OAuth2 => {
                 let token =
                     crate::oauth::token(&OAuthClientConfig::from_mcp_server(server), deadline)
@@ -251,11 +253,11 @@ impl OpenApiBridge {
     async fn execute(
         &self,
         tool: &GeneratedTool,
-        arguments: &Value,
+        arguments: Value,
         deadline: tokio::time::Instant,
     ) -> Result<McpToolResult, McpError> {
-        let args = match arguments {
-            Value::Object(map) => map.clone(),
+        let mut args = match arguments {
+            Value::Object(map) => map,
             Value::Null => Map::new(),
             _ => {
                 return Err(McpError::Request(
@@ -279,18 +281,26 @@ impl OpenApiBridge {
             .map_err(|_| McpError::Request(format!("unsupported HTTP method {}", tool.method)))?;
 
         let query = build_query_pairs(tool, &args);
-        let body = if tool.has_body {
-            coerce_body(args.get("body"))
-        } else {
-            None
+        // As bytes, once for both attempts: the parsed arguments are many times
+        // larger and are not kept while the API answers.
+        let body = tool
+            .body_type
+            .is_some()
+            .then(|| coerce_body(args.shift_remove("body")))
+            .flatten()
+            .map(|body| bytes::Bytes::from(body.to_string()));
+        drop(args);
+        // A minted or exchanged token the REST API rejects is dropped and
+        // obtained afresh, once, as `bridge.rs` does for an MCP server.
+        let forwarded = &self.forwarded_client_headers;
+        let renewable = match server.auth_type {
+            McpAuthType::OAuth2 => !aisix_core::brings_api_credential(forwarded),
+            McpAuthType::OAuth2TokenExchange => {
+                !forwarded.iter().any(|(name, _)| name == "authorization")
+            }
+            _ => false,
         };
-        // An exchanged token the REST API rejects is dropped and exchanged
-        // afresh, once.
-        let attempts = if server.auth_type == McpAuthType::OAuth2TokenExchange {
-            2
-        } else {
-            1
-        };
+        let attempts = if renewable { 2 } else { 1 };
         let mut attempt = 0;
         let response = loop {
             attempt += 1;
@@ -300,16 +310,25 @@ impl OpenApiBridge {
                 request = request.query(&query);
             }
             if let Some(body) = &body {
-                request = request.json(body);
+                request = request.body(body.clone());
             }
 
             // The error text is logged server-side by the gateway and never
             // returned to the agent; sanitizing bounds it and strips
             // log-injection vectors. The URL stays out: it carries the tool's
             // arguments, and a long one would push the cause past the bound.
-            let request = request
+            let mut request = request
                 .build()
                 .map_err(|e| transport_error("upstream OpenAPI request", e))?;
+            if body.is_some() {
+                let declared = tool.body_type.as_deref().unwrap_or_default();
+                let media_type = http::HeaderValue::from_str(declared)
+                    .unwrap_or(http::HeaderValue::from_static("application/json"));
+                request
+                    .headers_mut()
+                    .entry(http::header::CONTENT_TYPE)
+                    .or_insert(media_type);
+            }
             let response = tokio::time::timeout_at(deadline, async {
                 crate::gateway::note_tool_dispatch();
                 http_client().execute(request).await
@@ -317,12 +336,9 @@ impl OpenApiBridge {
             .await
             .map_err(|_| openapi_timed_out("upstream OpenAPI request"))?
             .map_err(|e| transport_error("upstream OpenAPI request", e))?;
-            if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+            if !renewable || response.status() != reqwest::StatusCode::UNAUTHORIZED {
                 break response;
             }
-            // Mirrors the connect-time posture in `bridge.rs`: a 401 against a
-            // minted or exchanged token means it was revoked early — drop the
-            // cache entry so the next call re-mints instead of replaying it.
             match server.auth_type {
                 McpAuthType::OAuth2 => {
                     crate::oauth::invalidate(&OAuthClientConfig::from_mcp_server(server))
@@ -336,10 +352,24 @@ impl OpenApiBridge {
         };
 
         let status = response.status();
-        let body = tokio::time::timeout_at(deadline, response.text())
-            .await
-            .map_err(|_| openapi_timed_out("reading the upstream OpenAPI response"))?
-            .map_err(|e| transport_error("reading the upstream OpenAPI response", e))?;
+        let body = tokio::time::timeout_at(
+            deadline,
+            read_text_within(response, MAX_UPSTREAM_MESSAGE_BYTES),
+        )
+        .await
+        .map_err(|_| openapi_timed_out("reading the upstream OpenAPI response"))?
+        .map_err(|e| transport_error("reading the upstream OpenAPI response", e))?;
+        let Some(body) = body else {
+            let message = format!(
+                "the upstream response is larger than the {MAX_UPSTREAM_MESSAGE_BYTES} bytes \
+                 the gateway accepts"
+            );
+            crate::gateway::note_tool_failure(ToolCallFailure::Undecodable(message.clone()));
+            return Ok(McpToolResult {
+                upstream_status: (!status.is_success()).then_some(status.as_u16()),
+                ..tool_error(message)
+            });
+        };
 
         if status.is_success() {
             Ok(McpToolResult {
@@ -355,6 +385,22 @@ impl OpenApiBridge {
             })
         }
     }
+}
+
+/// The response body as text, or `None` once it outgrows `limit` bytes. The
+/// chunks are the decompressed body, and each is measured before it is kept.
+async fn read_text_within(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<String>, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - body.len() {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
 fn openapi_timed_out(phase: &str) -> McpError {
@@ -446,7 +492,8 @@ impl McpBridge for OpenApiBridge {
             .map(|t| McpTool {
                 name: t.name.clone(),
                 description: Some(t.description.clone()),
-                input_schema: t.input_schema.clone(),
+                input_schema: Arc::clone(&t.input_schema),
+                ..McpTool::default()
             })
             .collect())
     }
@@ -460,7 +507,7 @@ impl McpBridge for OpenApiBridge {
                 failure: ToolCallFailure::ToolNotFound,
                 detail: format!("upstream MCP request failed: unknown tool '{name}'"),
             })?;
-        self.execute(tool, &arguments, tokio::time::Instant::now() + self.timeout)
+        self.execute(tool, arguments, tokio::time::Instant::now() + self.timeout)
             .await
     }
 
@@ -485,10 +532,10 @@ impl McpBridge for OpenApiBridge {
 /// every tool stays callable.
 pub(crate) fn generate_tools(spec: &Value) -> Result<Vec<GeneratedTool>, McpError> {
     let generation = generate(spec).map_err(McpError::Request)?;
-    for skipped in &generation.skipped {
-        tracing::debug!(
-            operation = %skipped,
-            "skipping operation: request body has no application/json content"
+    if !generation.skipped.is_empty() {
+        tracing::warn!(
+            operations = %generation.skipped.join(", "),
+            "openapi operations without an application/json request body are not served as tools"
         );
     }
     Ok(generation.tools)
@@ -499,7 +546,8 @@ pub(crate) fn generate_tools(spec: &Value) -> Result<Vec<GeneratedTool>, McpErro
 /// Every `{param}` in the template must be supplied: OpenAPI path parameters
 /// are required by definition, and leaving a literal `{param}` in the URL
 /// (LiteLLM's behavior) produces a request that can only 404. Values are
-/// checked against traversal (`/`, `\`, `.`, `..`) and percent-encoded.
+/// checked against traversal (`/`, `\`, `.`, `..`) and percent-encoded; the
+/// items of an array are joined with commas.
 fn build_url(
     base_url: &str,
     tool: &GeneratedTool,
@@ -507,22 +555,40 @@ fn build_url(
 ) -> Result<String, String> {
     let mut path = tool.path.clone();
     for param in &tool.path_params {
-        let value = args.get(param.as_str()).unwrap_or(&Value::Null);
-        let raw = match value {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => b.to_string(),
-            Value::Null => return Err(format!("missing required path parameter '{param}'")),
-            _ => {
-                return Err(format!(
-                    "path parameter '{param}' must be a string, number, or boolean"
-                ))
-            }
+        let argument = param.argument.as_str();
+        let safe = match param.value(args) {
+            Some(Value::Array(items)) if !items.is_empty() => items
+                .iter()
+                .map(|item| path_value(item, argument))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(","),
+            value => path_value(value.unwrap_or(&Value::Null), argument)?,
         };
-        let safe = sanitize_path_value(&raw, param)?;
-        path = path.replace(&format!("{{{param}}}"), &safe);
+        path = path.replace(&format!("{{{}}}", param.name), &safe);
+    }
+    // Values are encoded, so a brace left here is the template's own.
+    if let Some((_, rest)) = path.split_once('{') {
+        let name = rest.split('}').next().unwrap_or(rest);
+        return Err(format!(
+            "the API document does not describe path parameter '{name}', so this tool cannot be called"
+        ));
     }
     Ok(format!("{}{}", base_url.trim_end_matches('/'), path))
+}
+
+fn path_value(value: &Value, param: &str) -> Result<String, String> {
+    let raw = match value {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => return Err(format!("missing required path parameter '{param}'")),
+        _ => {
+            return Err(format!(
+                "path parameter '{param}' must be a string, number, or boolean, or a non-empty list of them"
+            ))
+        }
+    };
+    sanitize_path_value(&raw, param)
 }
 
 /// Reject path values that could change the request target (segment
@@ -543,25 +609,53 @@ fn sanitize_path_value(raw: &str, param: &str) -> Result<String, String> {
 }
 
 /// Build the query string pairs from the declared query parameters present in
-/// the arguments: scalars serialize plainly, arrays repeat the key per item,
-/// and objects are JSON-encoded.
+/// the arguments: scalars serialize plainly, arrays and objects as the
+/// parameter's [`ParamStyle`] says.
 fn build_query_pairs(tool: &GeneratedTool, args: &Map<String, Value>) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for param in &tool.query_params {
-        let Some(value) = args.get(param.as_str()) else {
+        let Some(value) = param.value(args) else {
             continue;
         };
-        match value {
-            Value::Null => {}
-            Value::Array(items) => {
-                for item in items {
-                    pairs.push((param.clone(), scalar_to_string(item)));
+        let name = &param.name;
+        match (value, param.style) {
+            (Value::Null, _) => {}
+            (Value::Array(items), ParamStyle::Joined(separator)) => {
+                if !items.is_empty() {
+                    pairs.push((name.clone(), join(items.iter(), separator)));
                 }
             }
-            other => pairs.push((param.clone(), scalar_to_string(other))),
+            (Value::Array(items), _) => {
+                for item in items {
+                    pairs.push((name.clone(), scalar_to_string(item)));
+                }
+            }
+            (Value::Object(fields), ParamStyle::Exploded) => {
+                for (field, value) in fields {
+                    pairs.push((field.clone(), scalar_to_string(value)));
+                }
+            }
+            (Value::Object(fields), ParamStyle::DeepObject) => {
+                for (field, value) in fields {
+                    pairs.push((format!("{name}[{field}]"), scalar_to_string(value)));
+                }
+            }
+            (Value::Object(fields), ParamStyle::Joined(separator)) => {
+                let flat: Vec<Value> = fields
+                    .iter()
+                    .flat_map(|(field, value)| [json!(field), value.clone()])
+                    .collect();
+                pairs.push((name.clone(), join(flat.iter(), separator)));
+            }
+            (other, _) => pairs.push((name.clone(), scalar_to_string(other))),
         }
     }
     pairs
+}
+
+fn join<'a>(items: impl Iterator<Item = &'a Value>, separator: char) -> String {
+    let items: Vec<String> = items.map(scalar_to_string).collect();
+    items.join(&separator.to_string())
 }
 
 fn scalar_to_string(value: &Value) -> String {
@@ -575,11 +669,11 @@ fn scalar_to_string(value: &Value) -> String {
 /// objects and arrays pass through; a string is parsed as JSON when possible
 /// and wrapped as `{"data": <string>}` otherwise; other scalars wrap the same
 /// way; null/absent means no body.
-fn coerce_body(value: Option<&Value>) -> Option<Value> {
+fn coerce_body(value: Option<Value>) -> Option<Value> {
     match value? {
         Value::Null => None,
-        v @ (Value::Object(_) | Value::Array(_)) => Some(v.clone()),
-        Value::String(s) => match serde_json::from_str::<Value>(s) {
+        v @ (Value::Object(_) | Value::Array(_)) => Some(v),
+        Value::String(s) => match serde_json::from_str::<Value>(&s) {
             Ok(parsed) => Some(parsed),
             Err(_) => Some(json!({ "data": s })),
         },
@@ -589,7 +683,22 @@ fn coerce_body(value: Option<&Value>) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use aisix_core::mcp_openapi::ToolParam;
+
     use super::*;
+
+    fn plain(name: &str) -> ToolParam {
+        ToolParam {
+            name: name.into(),
+            argument: name.into(),
+            by_name: false,
+            style: ParamStyle::Unstated,
+        }
+    }
+
+    fn names(params: &[ToolParam]) -> Vec<&str> {
+        params.iter().map(|p| p.name.as_str()).collect()
+    }
 
     fn tool_names(spec: &Value) -> Vec<String> {
         generate_tools(spec)
@@ -734,9 +843,9 @@ mod tests {
         let tool = find(&tools, "updateitem");
         assert_eq!(tool.method, "patch");
         assert_eq!(tool.path, "/items/{id}");
-        assert_eq!(tool.path_params, vec!["id"]);
-        assert_eq!(tool.query_params, vec!["dry_run"]);
-        assert!(tool.has_body);
+        assert_eq!(names(&tool.path_params), ["id"]);
+        assert_eq!(names(&tool.query_params), ["dry_run"]);
+        assert_eq!(tool.body_type.as_deref(), Some("application/json"));
 
         let schema = &tool.input_schema;
         let props = schema.get("properties").unwrap();
@@ -775,7 +884,7 @@ mod tests {
         let tools = generate_tools(&spec).unwrap();
         let tool = find(&tools, "getx");
         assert_eq!(tool.input_schema["properties"]["v"]["type"], "integer");
-        assert_eq!(tool.path_params, vec!["v"]);
+        assert_eq!(names(&tool.path_params), ["v"]);
     }
 
     #[test]
@@ -809,7 +918,7 @@ mod tests {
         });
         let tools = generate_tools(&spec).unwrap();
         let tool = find(&tools, "createorder");
-        assert_eq!(tool.query_params, vec!["per_page"]);
+        assert_eq!(names(&tool.query_params), ["per_page"]);
         let body = &tool.input_schema["properties"]["body"];
         assert_eq!(body["properties"]["sku"]["type"], "string");
         // Nested ref resolved one level deeper.
@@ -1298,12 +1407,12 @@ mod tests {
         let tool = GeneratedTool {
             name: "t".into(),
             description: String::new(),
-            input_schema: json!({}),
+            input_schema: Default::default(),
             method: "get".into(),
             path: "/items/{id}/sub".into(),
-            path_params: vec!["id".into()],
+            path_params: vec![plain("id")],
             query_params: vec![],
-            has_body: false,
+            body_type: None,
         };
         let args = |v: Value| {
             let mut m = Map::new();
@@ -1341,12 +1450,12 @@ mod tests {
         let tool = GeneratedTool {
             name: "t".into(),
             description: String::new(),
-            input_schema: json!({}),
+            input_schema: Default::default(),
             method: "get".into(),
             path: "/".into(),
             path_params: vec![],
-            query_params: vec!["q".into(), "tags".into(), "filter".into(), "absent".into()],
-            has_body: false,
+            query_params: ["q", "tags", "filter", "absent"].map(plain).to_vec(),
+            body_type: None,
         };
         let mut args = Map::new();
         args.insert("q".into(), json!("text"));
@@ -1366,17 +1475,17 @@ mod tests {
 
     #[test]
     fn coerce_body_matches_litellm_semantics() {
-        assert_eq!(coerce_body(Some(&json!({"a": 1}))), Some(json!({"a": 1})));
+        assert_eq!(coerce_body(Some(json!({"a": 1}))), Some(json!({"a": 1})));
         assert_eq!(
-            coerce_body(Some(&json!(r#"{"parsed": true}"#))),
+            coerce_body(Some(json!(r#"{"parsed": true}"#))),
             Some(json!({"parsed": true}))
         );
         assert_eq!(
-            coerce_body(Some(&json!("plain text"))),
+            coerce_body(Some(json!("plain text"))),
             Some(json!({"data": "plain text"}))
         );
-        assert_eq!(coerce_body(Some(&json!(5))), Some(json!({"data": 5})));
-        assert_eq!(coerce_body(Some(&Value::Null)), None);
+        assert_eq!(coerce_body(Some(json!(5))), Some(json!({"data": 5})));
+        assert_eq!(coerce_body(Some(Value::Null)), None);
         assert_eq!(coerce_body(None), None);
     }
 
@@ -1413,6 +1522,35 @@ mod tests {
         let text = err.to_string();
         assert!(text.to_lowercase().contains("refused"), "{text}");
         assert!(!text.contains("secret-arg"), "{text}");
+    }
+
+    /// The cap is on the bytes kept, whatever the response declares.
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_not_kept() {
+        async fn body(limit: usize) -> Option<String> {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let _ = sock.read(&mut request).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n\
+                          4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n",
+                    )
+                    .await;
+            });
+            let response = http_client()
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap();
+            read_text_within(response, limit).await.unwrap()
+        }
+        assert_eq!(body(8).await.as_deref(), Some("abcdefgh"));
+        assert_eq!(body(7).await, None);
     }
 
     /// Answers one request with a `200` whose body stops short of its length.

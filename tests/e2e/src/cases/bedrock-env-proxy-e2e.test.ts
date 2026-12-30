@@ -70,6 +70,8 @@ async function listen(
     });
   };
   const server: Server = tls ? createHttpsServer(tls, onRequest) : createServer(onRequest);
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -99,6 +101,8 @@ async function startForwardProxy() {
     out.on("error", () => res.destroy());
     req.pipe(out);
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("connect", (req, client, head) => {
     seen.push(`CONNECT ${req.url}`);
     const [host, port] = (req.url ?? "").split(":");

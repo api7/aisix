@@ -148,6 +148,8 @@ async function startMockDatadog(): Promise<MockDatadog> {
       res.end();
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -439,6 +441,8 @@ async function startShapedUpstream(): Promise<{ baseUrl: string; close(): Promis
       if (shape.then === "drop") setTimeout(() => res.destroy(), 200);
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as { port: number };
   return {
@@ -572,11 +576,12 @@ describe("usage reported before the trailing usage frame is provisional", () => 
     ]);
     expect(frames[2]!.delta.text).toBe(ANSWER);
     expect(frames[4]!.delta.stop_reason).toBe("max_tokens");
-    expect(frames[4]!.usage).toEqual(
-      cached
+    expect(frames[4]!.usage).toEqual({
+      ...(cached
         ? { input_tokens: P - C, cache_read_input_tokens: C, output_tokens: O }
-        : { input_tokens: P, output_tokens: O },
-    );
+        : { input_tokens: P, output_tokens: O }),
+      output_tokens_details: { thinking_tokens: O },
+    });
     await expectUsageEvent(requestId, cached);
   });
 

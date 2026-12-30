@@ -16,22 +16,23 @@
 //! never cached — a cache keyed on user content would grow without
 //! limit and would double as a store of exactly the text a content
 //! guardrail exists to keep. The prototype half reuses the semantic
-//! ROUTER's cache, whose key is already
-//! `(embedding_model_id, dimensions, text)`, so the two features share
-//! a vector for the same text under the same model instead of each
-//! paying for it.
+//! ROUTER's cache, keyed by the text and its
+//! [`VectorSpace`](crate::semantic::VectorSpace), so the two features share a
+//! vector for the same text under the same model instead of each paying for
+//! it.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aisix_core::snapshot::SnapshotHandle;
-use aisix_core::{AisixSnapshot, Model};
+use aisix_core::AisixSnapshot;
 use aisix_gateway::{BridgeError, Hub};
 use aisix_guardrails::{EmbedError, EmbedFailure, Embedded, GuardrailEmbedder};
 use async_trait::async_trait;
 
 use crate::error::ProxyError;
-use crate::semantic::{EmbedTextsError, SemanticVectorCache};
+use crate::semantic::{EmbedTextsError, SemanticVectorCache, VectorSpace};
 
 pub struct ProxyGuardrailEmbedder {
     hub: Arc<Hub>,
@@ -68,6 +69,7 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
         texts: &[String],
         cacheable: bool,
         timeout: Duration,
+        open: &tokio::sync::Semaphore,
     ) -> Result<Embedded, EmbedError> {
         if texts.is_empty() {
             // No call, so nothing resolved and nothing to name. Safe
@@ -97,81 +99,59 @@ impl GuardrailEmbedder for ProxyGuardrailEmbedder {
         // answer the dispatch with a completion, not a vector, and the
         // resulting error would read as a provider outage rather than
         // the configuration mistake it is.
-        let Some(dimensions) = embedding_dimensions(&entry.value) else {
+        let Some(space) = VectorSpace::of(&snapshot, &entry) else {
             return Err(unresolved());
         };
 
         // Cache lookup first, so a fully warm example set costs no call.
-        let mut cached: Vec<Option<Vec<f32>>> = Vec::with_capacity(texts.len());
-        let mut misses: Vec<String> = Vec::new();
-        for text in texts {
-            let hit = if cacheable {
-                self.cache
-                    .get(&entry.id, dimensions, text)
-                    .map(|v| v.as_ref().clone())
-            } else {
-                None
-            };
-            if hit.is_none() {
-                misses.push(text.clone());
-            }
-            cached.push(hit);
-        }
-        if misses.is_empty() {
-            return Ok(Embedded {
-                model: entry.value.display_name.clone(),
-                vectors: cached.into_iter().map(Option::unwrap).collect(),
-            });
-        }
-
-        let fetched = crate::semantic::embed_texts(
-            &self.hub,
-            &snapshot,
-            &entry,
-            Some(timeout),
-            "guardrail-semantic",
-            aisix_obs::InternalCallPurpose::GuardrailEmbedding,
-            &misses,
-        )
-        .await
-        .map_err(|e| EmbedError {
-            model: Some(entry.value.display_name.clone()),
-            ..classify(e)
-        })?;
-        if fetched.len() != misses.len() {
-            return Err(EmbedError {
-                model: Some(entry.value.display_name.clone()),
-                ..EmbedFailure::Upstream.into()
-            });
-        }
-
-        if cacheable {
-            for (text, vector) in misses.iter().zip(fetched.iter()) {
-                self.cache
-                    .insert(&entry.id, dimensions, text, Arc::new(vector.clone()));
+        let mut vectors: Vec<Option<Result<Vec<f32>, EmbedError>>> = texts
+            .iter()
+            .map(|text| {
+                let hit = cacheable.then(|| self.cache.get(&space, text)).flatten()?;
+                Some(Ok(hit.as_ref().clone()))
+            })
+            .collect();
+        // Screened text, never cached, is all missing: not worth a copy.
+        let misses: Cow<'_, [String]> = if cacheable {
+            texts
+                .iter()
+                .zip(&vectors)
+                .filter(|(_, hit)| hit.is_none())
+                .map(|(text, _)| text.clone())
+                .collect()
+        } else {
+            Cow::Borrowed(texts)
+        };
+        if !misses.is_empty() {
+            let answers = crate::semantic::embed_each(
+                &crate::semantic::EmbedCall {
+                    hub: &self.hub,
+                    snapshot: &snapshot,
+                    embed_entry: &entry,
+                    timeout: Some(timeout),
+                    request_id: "guardrail-semantic",
+                    purpose: aisix_obs::InternalCallPurpose::GuardrailEmbedding,
+                    open,
+                },
+                &misses,
+            )
+            .await;
+            let holes = vectors.iter_mut().filter(|slot| slot.is_none());
+            for ((hole, text), answer) in holes.zip(misses.iter()).zip(answers) {
+                if let (true, Ok(vector)) = (cacheable, &answer) {
+                    self.cache.insert(&space, text, Arc::new(vector.clone()));
+                }
+                *hole = Some(answer.map_err(|e| EmbedError {
+                    model: Some(entry.value.display_name.clone()),
+                    ..classify(&e)
+                }));
             }
         }
-
-        // Re-interleave: `fetched` is in `misses` order, which is the
-        // order the `None` holes appear in.
-        let mut fetched = fetched.into_iter();
         Ok(Embedded {
             model: entry.value.display_name.clone(),
-            vectors: cached
-                .into_iter()
-                .map(|slot| match slot {
-                    Some(v) => v,
-                    None => fetched.next().expect("miss count checked above"),
-                })
-                .collect(),
+            vectors: vectors.into_iter().flatten().collect(),
         })
     }
-}
-
-/// The declared output dimension of an `embedding`-kind Model, or `None`
-/// when the alias is not one.
-fn embedding_dimensions(model: &Model) -> Option<u32> {
-    model.embedding.as_ref().map(|e| e.dimensions)
 }
 
 /// Map a dispatch failure onto the guardrail's bounded failure
@@ -187,8 +167,9 @@ fn embedding_dimensions(model: &Model) -> Option<u32> {
 /// the only place it is reported: nothing on the dispatch path logs it. Its
 /// text is [`crate::semantic::embed_failure_text`], which keeps anything an
 /// upstream response said out of it (#153).
-fn classify(err: EmbedTextsError) -> EmbedError {
-    let failure = match &err {
+fn classify(err: &EmbedTextsError) -> EmbedError {
+    let failure = match err {
+        err if crate::semantic::input_too_long(err) => EmbedFailure::TooLarge,
         EmbedTextsError::Dispatch(ProxyError::Bridge(BridgeError::Timeout { .. })) => {
             EmbedFailure::Timeout
         }
@@ -203,7 +184,7 @@ fn classify(err: EmbedTextsError) -> EmbedError {
     };
     EmbedError {
         failure,
-        error: Some(crate::semantic::embed_failure_text(&err)),
+        error: Some(crate::semantic::embed_failure_text(err)),
         model: None,
     }
 }

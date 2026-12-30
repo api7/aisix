@@ -26,6 +26,7 @@ chrono.workspace = true
 async-trait.workspace = true
 dashmap.workspace = true
 etcd-client.workspace = true
+aws-lc-rs.workspace = true
 aisix-obs = { path = "../aisix-obs" }
 
 [dev-dependencies]

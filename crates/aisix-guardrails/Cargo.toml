@@ -11,13 +11,16 @@ description = "aisix: pluggable guardrails (pre_call / during_call / post_call)"
 [dependencies]
 aisix-core = { path = "../aisix-core" }
 aisix-gateway = { path = "../aisix-gateway" }
+aisix-pii-core = { path = "../aisix-pii-core" }
 tokio.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tracing.workspace = true
 regex.workspace = true
+aho-corasick.workspace = true
 
 # kind=bedrock guardrail (PRD-09c §6 Phase 2). Behind a default
 # feature so a build that never touches Bedrock can opt out via

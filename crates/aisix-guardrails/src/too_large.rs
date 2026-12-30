@@ -69,6 +69,34 @@ pub(crate) fn body_says_too_large(body: &str) -> bool {
     TOO_LARGE_MARKERS.iter().any(|m| lowered.contains(m))
 }
 
+/// Wording an embeddings upstream uses when one input is too long for the
+/// model. OpenAI answers HTTP 400 `This model's maximum context length is 8192
+/// tokens, however you requested 10001 tokens`
+/// (<https://developers.openai.com/cookbook/examples/embedding_long_inputs/>),
+/// which vLLM repeats; Alibaba Cloud Model Studio `Range of input length
+/// should be [1, xxx]`
+/// (<https://www.alibabacloud.com/help/en/model-studio/error-code>); Ollama
+/// `the input length exceeds the context length` (its `server/routes.go`);
+/// Vertex AI, told not to truncate, `Input texts at positions {0} are longer
+/// than the maximum number of tokens for this model (2048)`.
+/// The last three are the wording other services share with
+/// [`TOO_LARGE_MARKERS`].
+const INPUT_TOO_LONG_MARKERS: &[&str] = &[
+    "maximum context length",
+    "range of input length should be",
+    "exceeds the context length",
+    "longer than the maximum number of tokens",
+    "too long",
+    "too large",
+    "exceeds the maximum",
+];
+
+/// Whether an embeddings upstream's error text says that an input is too long.
+pub fn says_input_too_long(body: &str) -> bool {
+    let lowered = body.to_ascii_lowercase();
+    INPUT_TOO_LONG_MARKERS.iter().any(|m| lowered.contains(m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +124,26 @@ mod tests {
                     The parser and NER models require roughly 1GB of temporary memory per \
                     100,000 characters in the input.";
         assert!(body_says_too_large(body));
+    }
+
+    #[test]
+    fn recognises_an_embedding_input_that_is_too_long() {
+        for body in [
+            "This model's maximum context length is 8192 tokens, however you requested 10001 \
+             tokens (10001 in your prompt; 0 for the completion).",
+            "<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 8192]",
+            "the input length exceeds the context length",
+            "Input texts at positions {0} are longer than the maximum number of tokens for this \
+             model (2048). Actual token counts: {4200}",
+        ] {
+            assert!(says_input_too_long(body), "missed: {body}");
+        }
+        for body in [
+            "Value error, batch size is invalid, it should not be larger than 10.",
+            "Invalid value for 'dimensions'",
+        ] {
+            assert!(!says_input_too_long(body), "false positive: {body}");
+        }
     }
 
     #[test]

@@ -24,9 +24,10 @@ import {
 // resource root on realtime and on the files / batches surface as it does on
 // chat completions, with each route's own path appended once:
 //
-// - unset or a dated `api_version`: `/openai/realtime?api-version=…&deployment=<d>`
-//   and `/openai/files/<id>?api-version=…`;
-// - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files/<id>`.
+// - a dated `api_version`: `/openai/realtime?api-version=…&deployment=<d>` and
+//   `/openai/files/<id>?api-version=…`;
+// - `v1`: `/openai/v1/realtime?model=<d>` and `/openai/v1/files/<id>`;
+// - unset: the `v1` realtime route and the dated files one.
 //
 // The resource host is real Azure, which a spec cannot stand up, so the
 // gateway runs behind a forward proxy (`HTTPS_PROXY`) that tunnels every
@@ -96,6 +97,8 @@ async function startResource(): Promise<Mock> {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ object: "list", data: [], has_more: false }));
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const wss = new WebSocketServer({ server });
   wss.on("connection", (socket, req) => {
     handshakes.push(req.url ?? "");
@@ -120,6 +123,8 @@ async function startResource(): Promise<Mock> {
 async function startConnectProxy(port: number): Promise<{ url: string; targets: string[]; close(): Promise<void> }> {
   const targets: string[] = [];
   const server: Server = createServer((_req, res) => res.writeHead(405).end());
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("connect", (req, client, head) => {
     targets.push(req.url ?? "");
     const up = netConnect(port, "127.0.0.1", () => {
@@ -233,9 +238,9 @@ describe("azure-openai api_base with a pasted /openai/v1 path on realtime and fi
     expect((await firstFrame(app, `az-base-${version}`)).type).toBe("session.updated");
     expect(proxy.targets.slice(tunnels)).toEqual([`${RESOURCE_HOST}:443`]);
     expect(resource.handshakes[before]).toBe(
-      version === "v1"
-        ? `/openai/v1/realtime?model=${DEPLOYMENT}`
-        : `/openai/realtime?api-version=${version === "dated" ? DATED : "2024-10-01-preview"}&deployment=${DEPLOYMENT}`,
+      version === "dated"
+        ? `/openai/realtime?api-version=${DATED}&deployment=${DEPLOYMENT}`
+        : `/openai/v1/realtime?model=${DEPLOYMENT}`,
     );
   });
 
@@ -287,6 +292,8 @@ async function startOverrideHost(): Promise<Mock> {
       res.end(JSON.stringify(body));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const wss = new WebSocketServer({ server });
   wss.on("connection", (socket, req) => {
     handshakes.push(req.url ?? "");

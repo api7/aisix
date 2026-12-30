@@ -3,7 +3,7 @@
 use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::chat::{gemini_header_service_tier, ChatChoice};
+use crate::chat::{gemini_header_service_tier, ChatChoice, Logprobs};
 use crate::{
     BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatMessage, ChatResponse, FinishReason,
     Role, ServiceTier, SseDecoder, SseEvent, UpstreamWire,
@@ -26,13 +26,14 @@ pub async fn read_response(
     upstream_model: &str,
     source: ResponseSource,
     provider_key: &str,
+    started: std::time::Instant,
 ) -> Result<ChatResponse, BridgeError> {
     let header_tier = gemini_header_service_tier(response.headers());
     let parsed = match source {
         ResponseSource::GeminiApi => {
-            crate::decode_success_body(response, UpstreamWire::Vertex).await?
+            crate::decode_success_body(response, UpstreamWire::Vertex, started).await?
         }
-        ResponseSource::Vertex => crate::upstream_json(response).await?,
+        ResponseSource::Vertex => crate::upstream_json(response, started).await?,
     };
     Ok(
         gemini_response_into_chat_response(parsed, upstream_model, &gemini_origin(provider_key))
@@ -60,7 +61,7 @@ pub fn stream_response(
     let mut end = super::stream_end::StreamEnd::for_response(&response);
     let mut byte_stream = Box::pin(crate::upstream_sse_stream(response));
     Box::pin(async_stream::try_stream! {
-        let mut decoder = SseDecoder::new();
+        let mut decoder = SseDecoder::new().with_bare_errors();
         let mut state = GeminiStreamState {
             service_tier: header_tier,
             origin: Some(origin),
@@ -87,6 +88,9 @@ pub fn stream_response(
                 if let SseEvent::Data(data) = event {
                     let frame = parse_stream_payload(&data, context)?;
                     end.observe(&data);
+                    // The caller may be slow to read the chunks below; an
+                    // image's text is not held beside them meanwhile.
+                    drop(data);
                     for chunk in gemini_chunk_into_chat_chunks(frame, &upstream_model, &mut state) {
                         yield chunk;
                     }
@@ -135,6 +139,8 @@ struct GeminiStreamState {
     service_tier: Option<ServiceTier>,
     /// The first `responseId` the stream reported, stamped on every chunk.
     response_id: Option<String>,
+    /// The first `modelVersion` the stream reported.
+    model_version: Option<String>,
     /// Who the stream's reasoning state comes from.
     origin: Option<ReasoningOrigin>,
 }
@@ -193,6 +199,9 @@ fn gemini_chunk_into_chat_chunks(
     if state.response_id.is_none() {
         state.response_id = raw.response_id.take().filter(|id| !id.is_empty());
     }
+    if state.model_version.is_none() {
+        state.model_version = raw.model_version.take().filter(|m| !m.is_empty());
+    }
     let blocked = raw.prompt_blocked();
     let candidates = raw.indexed_candidates();
     let mut usage = raw
@@ -201,10 +210,14 @@ fn gemini_chunk_into_chat_chunks(
         .map(GeminiUsageMetadata::into_usage_stats);
 
     let chunk = |choice_index: u32, delta: ChatDelta, state: &GeminiStreamState| ChatChunk {
+        provider_fields: Default::default(),
         choice_index,
         logprobs: None,
         id: state.response_id.clone().unwrap_or_default(),
-        model: upstream_id.to_string(),
+        model: state
+            .model_version
+            .clone()
+            .unwrap_or_else(|| upstream_id.to_string()),
         delta,
         finish_reason: None,
         usage: None,
@@ -233,7 +246,7 @@ fn gemini_chunk_into_chat_chunks(
         return chunks;
     }
     for (index, c) in candidates {
-        let logprobs = gemini_logprobs(c.logprobs_result.as_ref());
+        let logprobs = gemini_logprobs(c.logprobs_result);
         let GeminiMessageParts {
             text,
             reasoning,
@@ -364,6 +377,10 @@ struct GeminiGenerateContentResponse {
     prompt_feedback: Option<GeminiPromptFeedback>,
     #[serde(default, rename = "responseId")]
     response_id: Option<String>,
+    /// The model that answered; an alias such as `gemini-flash-latest`
+    /// resolves to one.
+    #[serde(default, rename = "modelVersion")]
+    model_version: Option<String>,
 }
 
 impl GeminiGenerateContentResponse {
@@ -409,44 +426,56 @@ struct GeminiCandidate {
 }
 
 /// Gemini's `logprobsResult` in OpenAI's `logprobs` shape: one `content`
-/// entry per chosen token, carrying that position's top candidates.
-fn gemini_logprobs(result: Option<&serde_json::Value>) -> Option<serde_json::Value> {
-    fn entry(candidate: &serde_json::Value) -> serde_json::Value {
+/// entry per chosen token, carrying that position's top candidates. Each
+/// candidate is released as it is converted: with 20 alternatives per token
+/// the two trees are far larger than the answer.
+fn gemini_logprobs(result: Option<serde_json::Value>) -> Option<Logprobs> {
+    use serde_json::{Map, Value};
+    fn entry(candidate: Value) -> Map<String, Value> {
         let token = candidate
             .get("token")
-            .and_then(serde_json::Value::as_str)
+            .and_then(Value::as_str)
             .unwrap_or_default();
-        serde_json::json!({
-            "token": token,
-            // Proto3 JSON omits a zero float: a certain token has no
-            // `logProbability`.
-            "logprob": candidate.get("logProbability").cloned().unwrap_or(0.0.into()),
-            "bytes": token.as_bytes(),
-        })
+        let mut out = Map::new();
+        out.insert("token".into(), token.into());
+        // Proto3 JSON omits a zero float: a certain token has no
+        // `logProbability`.
+        let logprob = candidate.get("logProbability").cloned();
+        out.insert("logprob".into(), logprob.unwrap_or(0.0.into()));
+        out.insert("bytes".into(), token.as_bytes().into());
+        out
     }
-    let result = result?;
-    let chosen = result.get("chosenCandidates")?.as_array()?;
-    let top = result
-        .get("topCandidates")
-        .and_then(serde_json::Value::as_array);
-    let content: Vec<serde_json::Value> = chosen
-        .iter()
-        .enumerate()
-        .map(|(i, candidate)| {
+    fn take_array(value: &mut Value, key: &str) -> Option<Vec<Value>> {
+        match value.get_mut(key)?.take() {
+            Value::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+    let mut result = result?;
+    let chosen = take_array(&mut result, "chosenCandidates")?;
+    let mut top = take_array(&mut result, "topCandidates")
+        .unwrap_or_default()
+        .into_iter();
+    let content: Vec<Value> = chosen
+        .into_iter()
+        .map(|candidate| {
             let mut out = entry(candidate);
-            let top_logprobs: Vec<serde_json::Value> = top
-                .and_then(|top| top.get(i))
-                .and_then(|t| t.get("candidates"))
-                .and_then(serde_json::Value::as_array)
+            let top_logprobs: Vec<Value> = top
+                .next()
+                .and_then(|mut position| take_array(&mut position, "candidates"))
                 .into_iter()
                 .flatten()
-                .map(entry)
+                .map(|candidate| Value::Object(entry(candidate)))
                 .collect();
-            out["top_logprobs"] = top_logprobs.into();
-            out
+            out.insert("top_logprobs".into(), top_logprobs.into());
+            Value::Object(out)
         })
         .collect();
-    Some(serde_json::json!({ "content": content }))
+    let logprobs = Value::Object(Map::from_iter([(
+        "content".to_owned(),
+        Value::Array(content),
+    )]));
+    Logprobs::of(&logprobs).ok()
 }
 
 #[derive(Debug, Deserialize)]
@@ -502,7 +531,7 @@ pub fn without_answer_text(part: &serde_json::Value) -> serde_json::Value {
     let mut part = part.clone();
     if answer_signature(&part).is_some() {
         if let Some(fields) = part.as_object_mut() {
-            fields.remove("text");
+            fields.shift_remove("text");
         }
     }
     part
@@ -615,6 +644,7 @@ fn gemini_response_into_chat_response(
             FinishReason::Stop
         };
         ChatChoice {
+            provider_fields: Default::default(),
             index: 0,
             message,
             finish_reason,
@@ -631,10 +661,14 @@ fn gemini_response_into_chat_response(
         .map(GeminiUsageMetadata::into_usage_stats)
         .unwrap_or_default();
     ChatResponse {
+        provider_fields: Default::default(),
         logprobs: first.logprobs,
         more_choices,
         id: raw.response_id.unwrap_or_default(),
-        model: upstream_id.to_string(),
+        model: raw
+            .model_version
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| upstream_id.to_string()),
         message: first.message,
         finish_reason: first.finish_reason,
         usage,
@@ -647,7 +681,7 @@ fn gemini_candidate_into_choice(
     c: GeminiCandidate,
     origin: &ReasoningOrigin,
 ) -> ChatChoice {
-    let logprobs = gemini_logprobs(c.logprobs_result.as_ref());
+    let logprobs = gemini_logprobs(c.logprobs_result);
     let GeminiMessageParts {
         text,
         reasoning,
@@ -687,6 +721,7 @@ fn gemini_candidate_into_choice(
         finish_with_tool_calls(c.finish_reason.as_deref())
     };
     ChatChoice {
+        provider_fields: Default::default(),
         index,
         message,
         finish_reason,
@@ -724,6 +759,43 @@ mod tests {
         assert!(chunks[0].usage.is_some());
     }
 
+    /// The model that answered replaces the configured alias, and Vertex's
+    /// `trafficType` names the tier that served it.
+    #[test]
+    fn the_answering_model_and_tier_are_the_upstreams() {
+        for (traffic, tier) in [
+            ("ON_DEMAND_PRIORITY", Some("priority")),
+            ("ON_DEMAND_FLEX", Some("flex")),
+            ("ON_DEMAND", Some("standard")),
+            ("PROVISIONED_THROUGHPUT", None),
+        ] {
+            let raw = || -> GeminiGenerateContentResponse {
+                serde_json::from_value(serde_json::json!({
+                    "candidates": [{"content": {"parts": [{"text": "A"}]}, "finishReason": "CONTINUATION"}],
+                    "modelVersion": "gemini-3.1-flash-002",
+                    "usageMetadata": {"totalTokenCount": 5, "trafficType": traffic},
+                }))
+                .unwrap()
+            };
+            let tier = tier.map(|t| ServiceTier::Native(t.into()));
+            let resp = gemini_response_into_chat_response(
+                raw(),
+                "gemini-flash-latest",
+                &gemini_origin("pk"),
+            );
+            assert_eq!(resp.model, "gemini-3.1-flash-002");
+            assert_eq!(resp.service_tier, tier);
+            assert_eq!(resp.finish_reason, FinishReason::Length);
+            let chunks = gemini_chunk_into_chat_chunks(
+                raw(),
+                "gemini-flash-latest",
+                &mut Default::default(),
+            );
+            assert_eq!(chunks[1].model, "gemini-3.1-flash-002");
+            assert_eq!(chunks[1].service_tier, tier);
+        }
+    }
+
     fn logprobs_result(token: &str) -> serde_json::Value {
         serde_json::json!({
             "chosenCandidates": [{"token": token, "logProbability": -0.5}],
@@ -732,6 +804,10 @@ mod tests {
                 {"token": "x", "logProbability": -2.0}
             ]}]
         })
+    }
+
+    fn logprobs_json(logprobs: &Option<Logprobs>) -> serde_json::Value {
+        serde_json::to_value(logprobs).unwrap()
     }
 
     fn openai_logprobs(token: &str) -> serde_json::Value {
@@ -760,12 +836,15 @@ mod tests {
             gemini_response_into_chat_response(raw, "gemini-2.5-flash", &gemini_origin("pk"));
         assert_eq!(resp.message.content.as_deref(), Some("A"));
         assert_eq!(resp.finish_reason, FinishReason::Stop);
-        assert_eq!(resp.logprobs, Some(openai_logprobs("A")));
+        assert_eq!(logprobs_json(&resp.logprobs), openai_logprobs("A"));
         assert_eq!(resp.more_choices.len(), 1);
         assert_eq!(resp.more_choices[0].index, 1);
         assert_eq!(resp.more_choices[0].message.content.as_deref(), Some("B"));
         assert_eq!(resp.more_choices[0].finish_reason, FinishReason::Length);
-        assert_eq!(resp.more_choices[0].logprobs, Some(openai_logprobs("B")));
+        assert_eq!(
+            logprobs_json(&resp.more_choices[0].logprobs),
+            openai_logprobs("B")
+        );
     }
 
     #[test]
@@ -782,7 +861,7 @@ mod tests {
         assert_eq!(resp.more_choices[0].index, 1);
         // Proto3 JSON omits a zero `logProbability`.
         assert_eq!(
-            resp.more_choices[0].logprobs.as_ref().unwrap()["content"][0]["logprob"],
+            logprobs_json(&resp.more_choices[0].logprobs)["content"][0]["logprob"],
             0.0
         );
     }
@@ -840,7 +919,7 @@ mod tests {
                 (1, None, Some("B".into())),
             ]
         );
-        assert_eq!(first[1].logprobs, Some(openai_logprobs("A")));
+        assert_eq!(logprobs_json(&first[1].logprobs), openai_logprobs("A"));
         let last = gemini_chunk_into_chat_chunks(
             frame(serde_json::json!({
                 "candidates": [

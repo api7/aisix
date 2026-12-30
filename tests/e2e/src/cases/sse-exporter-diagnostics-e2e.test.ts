@@ -74,6 +74,8 @@ async function listen(handler: (req: IncomingMessage, res: ServerResponse, body:
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => handler(req, res, Buffer.concat(chunks)));
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("missing server address");
@@ -476,8 +478,8 @@ describe("SSE exporter diagnostics", () => {
       expect(res.status).toBe(200);
       await res.text();
       const { summary } = fields(await slsRow(id));
-      expect(summary.upstream).toMatchObject({ status: 200, has_text: upstreamText, has_tool_call: tool });
-      expect(summary.downstream).toMatchObject({ status: 200, has_text: downstreamText, has_tool_call: tool });
+      expect(summary.upstream).toMatchObject({ status: 200, end: "eof", has_text: upstreamText, has_tool_call: tool });
+      expect(summary.downstream).toMatchObject({ status: 200, end: "eof", has_text: downstreamText, has_tool_call: tool });
       if (model === "responses-native") {
         const received = await spanRow(debug!, id, "sse-debug");
         expect(JSON.parse(String(received.sse_capture))).toMatchObject({ mode: "full" });

@@ -173,6 +173,26 @@ pub trait RateStore: Send + Sync + 'static {
         member: &str,
     ) -> Result<AcquireStamp, RateLimitError>;
 
+    /// Refuse when a token window of `limits` has reached its cap, as
+    /// [`Self::acquire`] would, and count nothing: no request, no slot.
+    async fn check_tokens(&self, key: &str, limits: &RateLimit) -> Result<(), RateLimitError> {
+        // Not the caller's own member: the refund below would give up the
+        // slot it holds.
+        let member = &uuid::Uuid::new_v4().to_string();
+        let tokens_only = RateLimit {
+            tpm: limits.tpm,
+            tpd: limits.tpd,
+            window_type: limits.window_type,
+            ..RateLimit::default()
+        };
+        let stamp = self.acquire(key, &tokens_only, member).await?;
+        // A per-process store counts every acquire as in flight.
+        if !stamp.shared {
+            self.refund(key, &tokens_only, member, stamp).await;
+        }
+        Ok(())
+    }
+
     /// Undo one successful acquire: decrement by one every request window
     /// `limits` counts, in the window / sub-bucket `stamp` names, and
     /// release `member`'s concurrency slot. A window that has rolled since
@@ -193,6 +213,21 @@ pub trait RateStore: Send + Sync + 'static {
     /// detached release (the concurrency set self-heals via TTL pruning
     /// even if the spawn is lost).
     fn release(&self, key: &str, member: &str);
+
+    /// Release a reservation while indicating whether its layer configured a
+    /// concurrency cap (`has_concurrency_slot`). Local `in_flight` counters
+    /// are always decremented, while shared backends may skip remote slot
+    /// removal when the layer could never have acquired a remote concurrency
+    /// slot.
+    fn release_reservation(&self, key: &str, member: &str, _has_concurrency_slot: bool) {
+        self.release(key, member);
+    }
+
+    /// Release the slot an [`Self::acquire`] may have taken for `member`
+    /// although its caller was dropped before the answer came. Only a store
+    /// that suspends between asking and answering needs it, and only for the
+    /// shared slot: nothing was counted in this process.
+    fn release_unanswered(&self, _key: &str, _member: &str) {}
 
     /// Post-stream token accounting: add `tokens` to tpm/tpd only (no
     /// concurrency change). Sync so it can run from the synchronous SSE

@@ -272,6 +272,9 @@ pub static METRIC_DEFINITIONS: &[MetricDefinition] = &[
         M_REQUESTS_TOTAL,
         &["provider", "model", "status", "outcome"]
     ),
+    metric!(M_HEADROOM_TOKENS_BEFORE_TOTAL, &[]),
+    metric!(M_HEADROOM_TOKENS_AFTER_TOTAL, &[]),
+    metric!(M_HEADROOM_TOKENS_SAVED_TOTAL, &[]),
     metric!(M_REQUEST_DURATION, &["provider", "model", "status"]),
     metric!(
         M_RATELIMIT_REJECTIONS,
@@ -448,6 +451,7 @@ pub static METRIC_DEFINITIONS: &[MetricDefinition] = &[
     metric!(M_CACHE_SEMANTIC_EMBED_FAILURES_TOTAL, &["policy", "cause"]),
     metric!(M_CACHE_SEMANTIC_STORE_FAILURES_TOTAL, &["policy", "op"]),
     metric!(M_OTLP_FANOUT_DROPS_TOTAL, &["exporter", "reason"]),
+    metric!(M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL, &["exporter"]),
     metric!(M_OTLP_FANOUT_FAILURES_TOTAL, &["exporter"]),
     metric!(
         M_REQUEST_E2E_LATENCY_SECONDS,

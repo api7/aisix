@@ -8,31 +8,31 @@ import { BaseSequencer, type TestSpecification } from "vitest/node";
 export type Timings = Record<string, number>;
 
 /**
- * Splits `files` into `count` shards of about equal total duration: longest
- * first, each onto the shard with the least so far. A file `timings` does not
- * know (a new one) is charged the median of the known ones, never dropped.
- * Every shard computes the whole plan from the same inputs and keeps its own
- * part, so the plan must not depend on the order `files` arrive in.
+ * Longest first, after the files `timings` does not know (new ones): one of
+ * those that turns out long, started last, would hold up its shard alone.
  */
-export function planShards(files: string[], timings: Timings, count: number): string[][] {
-  const fallback = median(Object.values(timings));
-  const cost = (file: string) => timings[file] ?? fallback;
-  const ordered = [...new Set(files)].sort(
-    (a, b) => cost(b) - cost(a) || (a < b ? -1 : a > b ? 1 : 0),
-  );
-  const shards = Array.from({ length: count }, () => ({ files: [] as string[], load: 0 }));
-  for (const file of ordered) {
-    const lightest = shards.reduce((min, s) => (s.load < min.load ? s : min));
-    lightest.files.push(file);
-    lightest.load += cost(file);
-  }
-  return shards.map((s) => s.files);
+export function longestFirst(files: string[], timings: Timings): string[] {
+  const rank = (file: string) => timings[file] ?? Number.MAX_VALUE;
+  return [...files].sort((a, b) => rank(b) - rank(a) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
-function median(values: number[]): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)];
+/**
+ * Splits `files` into `count` shards of about equal total duration: each file,
+ * longest first, onto the shard with the least so far. A file `timings` does
+ * not know is charged the mean of the known ones, never dropped. Every shard
+ * computes the whole plan from the same inputs and keeps its own part, so the
+ * plan must not depend on the order `files` arrive in.
+ */
+export function planShards(files: string[], timings: Timings, count: number): string[][] {
+  const known = Object.values(timings);
+  const mean = known.reduce((sum, ms) => sum + ms, 0) / Math.max(known.length, 1);
+  const shards = Array.from({ length: count }, () => ({ files: [] as string[], load: 0 }));
+  for (const file of longestFirst([...new Set(files)], timings)) {
+    const lightest = shards.reduce((min, s) => (s.load < min.load ? s : min));
+    lightest.files.push(file);
+    lightest.load += timings[file] ?? mean;
+  }
+  return shards.map((s) => s.files);
 }
 
 /**
@@ -89,10 +89,8 @@ export class DurationSequencer extends BaseSequencer {
 
   override async sort(specs: TestSpecification[]): Promise<TestSpecification[]> {
     if (!this.timings) return super.sort(specs);
-    const timings = this.timings;
-    const fallback = median(Object.values(timings));
-    const cost = (s: TestSpecification) => timings[this.key(s)] ?? fallback;
-    return [...specs].sort((a, b) => cost(b) - cost(a));
+    const order = longestFirst(specs.map((s) => this.key(s)), this.timings);
+    return [...specs].sort((a, b) => order.indexOf(this.key(a)) - order.indexOf(this.key(b)));
   }
 
   private key(spec: TestSpecification): string {

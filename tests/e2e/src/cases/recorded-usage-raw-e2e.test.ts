@@ -58,12 +58,16 @@ const GEMINI_STREAM_MODEL = "raw-usage-gemini-stream";
 const OPENAI_MODEL = "raw-usage-openai";
 const OPENAI_NO_TOTAL_MODEL = "raw-usage-openai-no-total";
 const GEMINI_NO_TOTAL_MODEL = "raw-usage-gemini-no-total";
+const XAI_MODEL = "raw-usage-xai";
+const XAI_STREAM_MODEL = "raw-usage-xai-stream";
 const ALL_MODELS = [
   GEMINI_MODEL,
   GEMINI_STREAM_MODEL,
   OPENAI_MODEL,
   OPENAI_NO_TOTAL_MODEL,
   GEMINI_NO_TOTAL_MODEL,
+  XAI_MODEL,
+  XAI_STREAM_MODEL,
 ];
 
 const GEMINI_BODY = {
@@ -124,6 +128,21 @@ const OAI_PROMPT = 40;
 const OAI_COMPLETION = 25;
 const OAI_REASONING = 10;
 const OAI_TOTAL = OAI_PROMPT + OAI_COMPLETION;
+
+// xAI's Chat Completions counts reasoning beside the completion, as Gemini
+// does: 32 + 9 + 94 == 135.
+const XAI_USAGE = {
+  prompt_tokens: 32,
+  completion_tokens: 9,
+  total_tokens: 135,
+  completion_tokens_details: { reasoning_tokens: 94 },
+};
+const XAI_CHUNK = { id: "x-1", object: "chat.completion.chunk", created: 1_700_000_000, model: "grok-4" };
+const XAI_STREAM_FRAMES = [
+  { ...XAI_CHUNK, choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] },
+  { ...XAI_CHUNK, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+  { ...XAI_CHUNK, choices: [], usage: XAI_USAGE },
+].map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`);
 
 function openAiChatBody(withTotal: boolean): unknown {
   return {
@@ -255,7 +274,11 @@ describe("the usage record carries upstream usage as reported", () => {
     const openai = await startOpenAiUpstream({ nonStreamBody: openAiChatBody(true) });
     const openaiNoTotal = await startOpenAiUpstream({ nonStreamBody: openAiChatBody(false) });
     const geminiNoTotal = await startOpenAiUpstream({ nonStreamBody: GEMINI_NO_TOTAL_BODY });
-    upstreams.push(gemini, geminiStream, openai, openaiNoTotal, geminiNoTotal);
+    const xai = await startOpenAiUpstream({
+      nonStreamBody: { ...(openAiChatBody(true) as object), usage: XAI_USAGE },
+    });
+    const xaiStream = await startOpenAiUpstream({ rawStreamFrames: XAI_STREAM_FRAMES });
+    upstreams.push(gemini, geminiStream, openai, openaiNoTotal, geminiNoTotal, xai, xaiStream);
 
     // The access log is an `info` event; the harness defaults to `warn`.
     app = await spawnApp({
@@ -302,6 +325,8 @@ describe("the usage record carries upstream usage as reported", () => {
     for (const [model, upstream] of [
       [OPENAI_MODEL, openai],
       [OPENAI_NO_TOTAL_MODEL, openaiNoTotal],
+      [XAI_MODEL, xai],
+      [XAI_STREAM_MODEL, xaiStream],
     ] as const) {
       const pk = await seed.createProviderKey({
         display_name: `${model}-pk`,
@@ -479,6 +504,38 @@ describe("the usage record carries upstream usage as reported", () => {
     expect(log.get("completion_tokens")).toBe(String(OAI_COMPLETION));
     expect(log.get("reasoning_tokens")).toBe(String(OAI_REASONING));
     expect(log.get("total_tokens")).toBe(String(OAI_TOTAL));
+  });
+
+  test.concurrent("an OpenAI-compatible upstream counting reasoning beside its completion is read like Gemini", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+    const messages = [{ role: "user", content: "hi" }];
+    for (const [model, stream] of [[XAI_MODEL, false], [XAI_STREAM_MODEL, true]] as const) {
+      const chat = await call("/v1/chat/completions", {
+        model,
+        stream,
+        ...(stream ? { stream_options: { include_usage: true } } : {}),
+        messages,
+      });
+      expect(chat.status, chat.text).toBe(200);
+      const usage = stream ? usageFromSse(chat.text, (f) => f.usage) : JSON.parse(chat.text).usage;
+      expect(usage.completion_tokens, `stream=${stream}`).toBe(103);
+      expect(usage.total_tokens).toBe(135);
+      expect(usage.completion_tokens_details.reasoning_tokens).toBe(94);
+
+      const anthropic = await call("/v1/messages", { model, max_tokens: 64, stream, messages });
+      expect(anthropic.status, anthropic.text).toBe(200);
+      const output = stream
+        ? usageFromSse(anthropic.text, (f) => (f.type === "message_delta" ? f.usage : undefined))
+        : JSON.parse(anthropic.text).usage;
+      expect(output.output_tokens, `stream=${stream}`).toBe(103);
+
+      for (const res of [chat, anthropic]) {
+        const log = await recorded(res.requestId);
+        expect(log.get("completion_tokens")).toBe("9");
+        expect(log.get("reasoning_tokens")).toBe("94");
+        expect(log.get("total_tokens")).toBe("135");
+      }
+    }
   });
 });
 

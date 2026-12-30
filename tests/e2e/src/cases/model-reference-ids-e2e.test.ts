@@ -97,6 +97,8 @@ async function startEmbeddingMock(
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   const port = await pickFreePort();
   await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
@@ -519,9 +521,10 @@ describe("model references by resource id", () => {
     const byName = await chat("mr-group-dangling-name", "hello");
     expect(byId.status).toBe(byName.status);
     expect(byId.body).toBe(byName.body);
-    // Not a 5xx and not a dropped row: the group still resolves as a
-    // model, it just has no target to dispatch to.
-    expect(byId.status).toBeLessThan(500);
+    // Not a dropped row, which would be a 404: the group still resolves as
+    // a model, it just has no target to dispatch to.
+    expect(byId.status).toBe(500);
+    expect(JSON.parse(byId.body).error.type).toBe("config_error");
   });
 
   // ───────────────────────── ensemble members ────────────────────────
@@ -668,10 +671,8 @@ describe("model references by resource id", () => {
     // with no attachment in force governs nothing, so `mr-beta` answers
     // 200 and the comparison below fails on a request that was never
     // screened. Gating on one of the two made that a scheduler-dependent
-    // race (it reproduced on the work-stealing leg while the
-    // thread-per-core leg passed on identical code). The gate is still a
-    // real check: if either spelling stopped failing closed it would never
-    // be satisfied and the test times out.
+    // race. The gate is still a real check: if either spelling stopped
+    // failing closed it would never be satisfied and the test times out.
     await waitConfigPropagation(async () => {
       const [a, b] = await Promise.all([
         chat("mr-alpha", "what is the weather"),

@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -169,6 +171,7 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
             model: "sora-2-mock",
             status: "in_progress",
             progress: 40,
+            size: "1280x720",
             created_at: 1770000000,
           },
         },
@@ -403,6 +406,45 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
     }
   });
 
+  test("a video download that stalls part-way is broken off", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    // Without a `Content-Length`, which would show the short read by itself.
+    const upstream = createServer((req, res) => {
+      if (!req.url!.endsWith("/content")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(completed));
+        return;
+      }
+      res.writeHead(200, { "content-type": "video/mp4" });
+      res.write("partial");
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    try {
+      const pk = await seed.createProviderKey({
+        display_name: "sora-stall-pk",
+        provider: "openai",
+        api_key: PROVIDER_SECRET,
+        api_base: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}/v1`,
+      });
+      const model = await seed.createModel({
+        display_name: "sora-stall",
+        provider: "openai",
+        model_name: "sora-2-mock",
+        provider_key_id: pk.id,
+        stream_timeout: 500,
+      });
+      await readyAfterWrites();
+      const res = await getVideo(syntheticId(model.id, "sora-stall", "video_attempt"), "/content");
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      expect(Buffer.from((await reader.read()).value!).toString()).toBe("partial");
+      await expect(reader.read()).rejects.toThrow();
+    } finally {
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
   test("a forwarded credential avoids the stored key's exhausted tag budget", async (ctx) => {
     if (!etcdReachable || !app || !seed) return ctx.skip();
     const upstream = await startOpenAiUpstream({
@@ -476,6 +518,7 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
     const polled = (await poll.json()) as Record<string, unknown>;
     expect(polled.status).toBe("in_progress");
     expect(polled.progress).toBe(40);
+    expect(polled.size).toBe("1280x720");
     expect(soraUpstream!.receivedRequests[1]!.path).toBe(
       "/v1/videos/video_e2e_1",
     );
@@ -504,6 +547,82 @@ describe("videos e2e: openai Sora content-streaming proxy", () => {
     expect(contentReq!.headers["authorization"]).toBe(
       `Bearer ${PROVIDER_SECRET}`,
     );
+  });
+
+  test("sora: a download is relayed as the upstream answers it", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const paths: string[] = [];
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://upstream");
+      if (!url.pathname.endsWith("/content")) {
+        res.setHeader("content-type", "application/json");
+        return res.end(JSON.stringify({ ...completed, id: "video_dl" }));
+      }
+      paths.push(url.pathname + url.search);
+      if (url.searchParams.get("variant") === "a b&c") {
+        res.setHeader("content-type", "image/webp");
+        return res.end("WEBP");
+      }
+      res.setHeader("content-type", "video/mp4");
+      if (url.searchParams.get("variant") === "stall") {
+        // Chunked, and never ended.
+        return res.write(MP4_BYTES);
+      }
+      const from = Number(/^bytes=(\d+)-$/.exec(req.headers.range ?? "")?.[1] ?? 0);
+      const part = MP4_BYTES.slice(from);
+      res.setHeader("accept-ranges", "bytes");
+      res.setHeader("etag", '"v1"');
+      res.setHeader("content-length", part.length);
+      if (from > 0) {
+        res.statusCode = 206;
+        res.setHeader("content-range", `bytes ${from}-${MP4_BYTES.length - 1}/${MP4_BYTES.length}`);
+      }
+      return res.end(part);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const pk = await seed.createProviderKey({
+        display_name: "sora-download-pk",
+        provider: "openai",
+        api_key: PROVIDER_SECRET,
+        api_base: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+        request: { forward_client_headers: ["range"] },
+      });
+      const model = await seed.createModel({
+        display_name: "sora-download",
+        provider: "openai",
+        model_name: "sora-2-mock",
+        provider_key_id: pk.id,
+        stream_timeout: 1_000,
+      });
+      await readyAfterWrites();
+      const id = syntheticId(model.id, "sora-download", "video_dl");
+      const download = (query: string, extra: Record<string, string> = {}) =>
+        fetch(`${app!.proxyUrl}/v1/videos/${id}/content${query}`, {
+          headers: { authorization: headers.authorization, ...extra },
+        });
+
+      const image = await download(`?variant=${encodeURIComponent("a b&c")}&other=1`);
+      expect(image.status).toBe(200);
+      expect(image.headers.get("content-type")).toBe("image/webp");
+      expect(image.headers.get("content-disposition")).toBeNull();
+      expect(await image.text()).toBe("WEBP");
+      expect(paths).toEqual(["/v1/videos/video_dl/content?variant=a+b%26c"]);
+
+      const part = await download("", { range: "bytes=4-" });
+      expect(part.status).toBe(206);
+      expect(part.headers.get("content-range")).toBe(`bytes 4-${MP4_BYTES.length - 1}/${MP4_BYTES.length}`);
+      expect(part.headers.get("accept-ranges")).toBe("bytes");
+      expect(part.headers.get("etag")).toBe('"v1"');
+      expect(await part.text()).toBe(MP4_BYTES.slice(4));
+
+      const stalled = await download("?variant=stall");
+      expect(stalled.status).toBe(200);
+      await expect(stalled.text()).rejects.toThrow();
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   test("sora: upstream 403 on content GET → JSON error envelope, not a video body", async (ctx) => {

@@ -118,8 +118,9 @@ pub struct Config {
     /// gateway serving the same callers. Unset, and without that resource,
     /// the files, batches, fine-tuning and videos endpoints answer 503. It also
     /// seals the reasoning state a translated `/v1/responses` turn hands the
-    /// client to replay; without it that state is not carried. A secret:
-    /// supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
+    /// client to replay, and the response ids that endpoint returns; without
+    /// it that state is not carried and those ids are the provider's own. A
+    /// secret: supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
     #[serde(default)]
     pub id_signing_key: Option<crate::models::HmacSecret>,
     /// Keys the loaded file or environment carried that name no setting:
@@ -157,12 +158,8 @@ pub struct EtcdConfig {
     /// (see the note on `0` under [`EtcdConfig::request_timeout`]),
     /// leaving it to the OS TCP stack.
     ///
-    /// The whole dial gets this budget once per configured endpoint —
-    /// `dial_timeout_ms × max(1, endpoints)`, see
-    /// [`EtcdConfig::dial_budget`] — and the value also reaches the
-    /// connector as its per-TCP-connect bound. The TLS handshake and the
-    /// `Authenticate` exchange sit outside that connector option, which
-    /// is why the whole-dial bound exists at all.
+    /// Per endpoint: one that did not answer in time is given up for the
+    /// next one configured, see [`EtcdConfig::dial_timeout`].
     ///
     /// The default is finite, unlike `request_timeout_ms`, because the
     /// two bound different things. A range read's cost scales with the
@@ -186,10 +183,12 @@ pub struct EtcdConfig {
     /// Bound on a single request/response etcd call, in milliseconds.
     /// Unset — the default — and `0` both mean unbounded (see the note on
     /// `0` below), except the watch-create handshake, which then gets four
-    /// `dial_budget`s (at least 30 s), and a count-only point read of
+    /// `dial_timeout_ms` per endpoint tried (at least 30 s), and a count-only point read of
     /// `<prefix>/aisix-liveness-probe` that precedes the unbounded reads
     /// under the same bound. With `dial_timeout_ms: 0` as well, those are
     /// unbounded too.
+    ///
+    /// Applied to each endpoint a call is tried on.
     ///
     /// When set it covers the configuration range read (`load_all`), the
     /// watch-create handshake, and the admin surface's reads — including
@@ -220,11 +219,8 @@ pub struct EtcdConfig {
 }
 
 /// Paths to the mTLS bundle used for etcd client auth. Files are read
-/// lazily at connect time — absent files surface as a BootstrapError.
-///
-/// When `domain_name` is unset, callers typically derive it from the
-/// first endpoint's hostname so the tonic TLS layer knows what SNI /
-/// cert-subject-alt-name to match against.
+/// at boot, where an absent one is fatal, and again on every connect, so
+/// a certificate renewed in place is used from the next connect on.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct EtcdTlsConfig {
@@ -234,9 +230,10 @@ pub struct EtcdTlsConfig {
     pub client_cert_file: String,
     /// PEM-encoded client private key. Paired with `client_cert_file`.
     pub client_key_file: String,
-    /// Expected server name for TLS verification. Usually the hostname
-    /// portion of `etcd.endpoints[0]`. Only required when the CA issues
-    /// certs under a different SNI than the endpoint DNS name.
+    /// Server name every endpoint's certificate is verified against.
+    /// Unset, each endpoint is verified against its own host name. Only
+    /// required when the certificates carry a different name, or one name
+    /// shared by all members.
     #[serde(default)]
     pub domain_name: Option<String>,
 }
@@ -286,12 +283,12 @@ pub struct ManagedConfig {
     /// additional trust root for outbound calls to the CP and the etcd
     /// v3 gRPC connection.
     ///
-    /// In production the CP terminates TLS with a public-CA-issued
-    /// certificate that the system trust store already covers, so
-    /// this is `None`. In e2e / dev / on-prem deployments the CP
-    /// often serves a self-signed or private-CA-signed cert; pointing
-    /// this at the issuing CA's PEM bundle lets the DP trust it
-    /// without disabling verification entirely.
+    /// Needed whenever another CA than the one in the certificate bundle
+    /// this DP was issued signed the server certificate, whether that CA
+    /// is self-signed, private or public. The etcd connection trusts the
+    /// bundle's CA and this file only, never the system trust store: a
+    /// public-CA certificate on the CP's etcd port without this set
+    /// leaves the DP heartbeating but receiving no configuration.
     ///
     /// The file is read at boot — rotation requires a DP restart.
     /// When set but unreadable the boot fails fast with the path so
@@ -402,21 +399,57 @@ impl ManagedConfig {
         self.enabled
     }
 
-    /// True when the operator pre-provisioned a cert/key/CA bundle
-    /// via the api7ee-parity dashboard flow — either inlined as
-    /// PEM env vars (`cp_cert_pem` / `cp_key_pem` / `cp_ca_pem`) or
-    /// referenced by file path (`cp_cert_file` / `cp_key_file` /
-    /// `cp_ca_file`). All three slots in the same triplet must be
-    /// present together; mixing inline-and-file forms within a
-    /// single role is rejected at boot for clarity.
-    pub fn cert_bundle_provided(&self) -> bool {
-        let has_pem = self.cp_cert_pem.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_key_pem.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_ca_pem.as_deref().is_some_and(|s| !s.is_empty());
-        let has_file = self.cp_cert_file.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_key_file.as_deref().is_some_and(|s| !s.is_empty())
-            && self.cp_ca_file.as_deref().is_some_and(|s| !s.is_empty());
-        has_pem || has_file
+    /// Whether the operator supplied the control-plane certificate bundle:
+    /// inline (`cp_cert_pem` / `cp_key_pem` / `cp_ca_pem`) or by file path
+    /// (`cp_cert_file` / `cp_key_file` / `cp_ca_file`). `Ok(false)` when
+    /// none of the six is set, which leaves the bundle already in
+    /// `mtls_dir`. An empty value counts as unset.
+    ///
+    /// An `Err` says what is wrong with material that is neither: part of a
+    /// bundle, or the two forms mixed. Taking it for "none supplied" would
+    /// go on using the old certificate while the operator believes the new
+    /// one is in place.
+    pub fn cert_bundle_provided(&self) -> Result<bool, String> {
+        let inline = [
+            ("cp_cert_pem", &self.cp_cert_pem),
+            ("cp_key_pem", &self.cp_key_pem),
+            ("cp_ca_pem", &self.cp_ca_pem),
+        ];
+        let file = [
+            ("cp_cert_file", &self.cp_cert_file),
+            ("cp_key_file", &self.cp_key_file),
+            ("cp_ca_file", &self.cp_ca_file),
+        ];
+        let names = |slots: &[(&str, &Option<String>)], set: bool| {
+            slots
+                .iter()
+                .filter(|(_, value)| value.as_deref().is_some_and(|v| !v.is_empty()) == set)
+                .map(|(name, _)| format!("managed.{name} (AISIX_MANAGED__{})", name.to_uppercase()))
+                .collect::<Vec<_>>()
+        };
+        let (has_inline, has_file) = (names(&inline, true), names(&file, true));
+        if !has_inline.is_empty() && !has_file.is_empty() {
+            return Err(format!(
+                "the control-plane certificate bundle mixes inline and file settings: {} with {}; \
+                 give all three parts inline or all three as files",
+                has_inline.join(", "),
+                has_file.join(", "),
+            ));
+        }
+        let missing = if has_file.is_empty() {
+            names(&inline, false)
+        } else {
+            names(&file, false)
+        };
+        match missing.len() {
+            0 => Ok(true),
+            3 => Ok(false),
+            _ => Err(format!(
+                "the control-plane certificate bundle is incomplete: {} not set; give all three \
+                 parts, or none to use the bundle already in managed.mtls_dir",
+                missing.join(", "),
+            )),
+        }
     }
 
     /// Resolve the optional cache only after the operator enables it.
@@ -595,50 +628,20 @@ impl EtcdConfig {
     fn default_prefix() -> String {
         "/aisix".into()
     }
-    /// What a whole dial may spend, as opposed to one attempt of it.
+    /// What dialling ONE endpoint may spend — the value the operator wrote.
     ///
     /// `None` only when `dial_timeout_ms` is an explicit `0` — omitting
     /// the key gets [`DEFAULT_ETCD_DIAL_TIMEOUT_MS`]. See
     /// [`EtcdConfig::request_timeout`] for why `0` means unbounded here
     /// and "fall back to the next level" elsewhere in this repo.
     ///
-    /// One budget per configured endpoint, as headroom rather than as a
-    /// claim about the client's internals. `Client::connect` opens one
-    /// balanced channel over the whole set and the driver exposes no
-    /// per-endpoint bound to set instead, so the only lever is the total
-    /// — and a total sized for one endpoint would cut a dial that has to
-    /// get past unreachable members, which is the deployment a multi-
-    /// endpoint cluster exists to survive.
-    ///
-    /// `× max(1, endpoints)`, with no `+1`: unlike the Redis side, where
-    /// a sentinel or cluster walk ends in a connection to a node the walk
-    /// merely pointed at, the channel here IS the endpoints and there is
-    /// no extra hop to pay for.
-    ///
-    /// What an operator actually sees is the window in which no listener
-    /// is bound, and boot dials TWO providers (the environment prefix and
-    /// the shared pricing catalog) one after the other — so against a
-    /// wholly unreachable cluster that window is
-    /// `dial_timeout_ms × endpoints × 2`.
-    ///
-    /// Blank entries are excluded from the count because they are not
-    /// endpoints anything can dial: `Client::connect` rejects the whole
-    /// set at URI parsing if one is present, which ends the boot. Paying
-    /// a budget for them would be paying for a dial that cannot happen.
-    pub fn dial_budget(&self) -> Option<Duration> {
-        let endpoints = self
-            .endpoints
-            .iter()
-            .filter(|e| !e.trim().is_empty())
-            .count()
-            .max(1);
-        self.dial_timeout()
-            .map(|per_attempt| per_attempt.saturating_mul(endpoints.try_into().unwrap_or(u32::MAX)))
-    }
-
-    /// What ONE connection attempt inside a dial may spend — the value
-    /// the operator wrote. [`Self::dial_budget`] is what the whole dial
-    /// gets.
+    /// A connection goes to one endpoint, and one that did not answer is
+    /// given up for the next, so getting past the whole list costs
+    /// `dial_timeout_ms × endpoints`. What an operator actually sees is
+    /// the window in which no listener is bound, and boot dials TWO
+    /// providers (the environment prefix and the shared pricing catalog)
+    /// one after the other — so against a wholly unreachable cluster that
+    /// window is `dial_timeout_ms × endpoints × 2`.
     pub const fn dial_timeout(&self) -> Option<Duration> {
         Self::bound(self.dial_timeout_ms)
     }
@@ -758,31 +761,23 @@ pub struct ProxyConfig {
     /// request id in (AISIX-Cloud#1288).
     #[serde(default)]
     pub request_id: RequestIdConfig,
-    /// Serve the proxy from independent worker threads — each with its
-    /// own runtime, its own `SO_REUSEPORT` listener on `addr`, and its
-    /// own upstream connection pool — instead of one shared runtime
-    /// whose threads hand work to each other.
-    ///
-    /// Omitted, the default, enables it on Linux and disables it
-    /// elsewhere: the kernel spreads incoming connections across
-    /// same-port listeners on Linux, and other platforms do not.
-    /// Set `false` to serve from one shared runtime on any platform.
-    ///
-    /// A request is handled end to end on the thread that accepted it,
-    /// which removes a cross-thread handoff per request. On a small
-    /// number of client connections (fewer than about four per worker)
-    /// the kernel's per-connection spreading can leave workers unevenly
-    /// loaded; throughput at that size may be lower than with a shared
-    /// runtime.
-    ///
-    /// Applied at startup. Changing it requires a restart.
-    #[serde(default)]
-    pub thread_per_core: Option<bool>,
     /// Number of proxy worker threads.
     ///
-    /// Omitted, the default, uses the parallelism available to the
+    /// Each worker has its own runtime, its own `SO_REUSEPORT` listener on
+    /// every proxy address, and its own upstream connection pool, and
+    /// handles a request end to end on the thread that accepted it.
+    ///
+    /// Omitted, the default on Linux is the parallelism available to the
     /// process, which follows the CPU limits applied by a container
-    /// runtime, cgroup, or `taskset`. Must be at least 1.
+    /// runtime, cgroup, or `taskset`. On every other platform it is 1: only
+    /// Linux spreads incoming connections across listeners that share a
+    /// port, and elsewhere one listener typically receives them all and
+    /// further workers idle. An explicit value applies on every platform.
+    /// Must be at least 1.
+    ///
+    /// The kernel assigns whole connections, not requests, so with fewer
+    /// than about four client connections per worker the load can be uneven
+    /// across workers.
     ///
     /// Also sizes the token-estimate pool: one thread per worker, each holding
     /// one tokenizer instance per encoding it has counted with (about 17 MiB
@@ -842,21 +837,21 @@ impl ProxyConfig {
         }
     }
 
-    /// Whether the proxy serves from thread-per-core workers, resolving
-    /// the platform default when unset.
-    pub fn thread_per_core_enabled(&self) -> bool {
-        self.thread_per_core.unwrap_or(cfg!(target_os = "linux"))
-    }
-
     /// Proxy worker-thread count, resolving the default when unset.
     ///
     /// `available_parallelism` reports the CPUs this process may actually
     /// run on, so a cgroup CPU limit or a `taskset` affinity mask sizes
-    /// the pool correctly without the operator restating it here. Falls
-    /// back to 1 on the platforms that cannot report it.
+    /// the pool correctly without the operator restating it here. Only
+    /// Linux spreads connections across same-port listeners, so elsewhere
+    /// the default is a single worker.
     pub fn worker_threads(&self) -> usize {
-        self.workers
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        self.workers.unwrap_or_else(|| {
+            if cfg!(target_os = "linux") {
+                std::thread::available_parallelism().map_or(1, |n| n.get())
+            } else {
+                1
+            }
+        })
     }
 }
 
@@ -1107,11 +1102,7 @@ impl RealIpConfig {
     pub fn parse_trusted(&self) -> Result<Vec<ipnet::IpNet>, String> {
         self.trusted_proxies
             .iter()
-            .map(|s| {
-                s.parse::<ipnet::IpNet>()
-                    .or_else(|_| s.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
-                    .map_err(|_| s.clone())
-            })
+            .map(|s| crate::models::parse_ip_range(s).ok_or_else(|| s.clone()))
             .collect()
     }
 }
@@ -1873,11 +1864,13 @@ pub struct UpstreamConfig {
     pub connect_timeout_ms: u64,
     /// Idle seconds before the kernel sends its first TCP keepalive probe.
     /// Keeps a long wait for a slow first token from being reaped by a NAT
-    /// or LB idle timer.
+    /// or LB idle timer. `0` turns keepalive off.
     pub tcp_keepalive_secs: u64,
-    /// Seconds between subsequent keepalive probes.
+    /// Seconds between subsequent keepalive probes. `0` leaves it to the
+    /// operating system.
     pub tcp_keepalive_interval_secs: u64,
-    /// Unacknowledged probes before the kernel drops the connection.
+    /// Unacknowledged probes before the kernel drops the connection. `0`
+    /// leaves it to the operating system.
     pub tcp_keepalive_retries: u32,
     /// How long an idle connection may sit in the pool before it is
     /// discarded. **Keep this below the shortest idle timeout on the path
@@ -1887,9 +1880,11 @@ pub struct UpstreamConfig {
     /// Cap on idle connections kept per upstream host. `null` (the
     /// default) leaves reqwest's unbounded behaviour.
     pub pool_max_idle_per_host: Option<usize>,
-    /// Retry attempts after a retryable upstream failure, applied to every
+    /// Retry attempts after a 5xx or transport failure, applied to every
     /// dispatch that does not override it via `Model.retries` or a model
     /// group's `routing.retries`. `0` disables retrying deployment-wide.
+    /// This default does not re-send a request that timed out, nor retry
+    /// while a group has another target to move on to; the two overrides do.
     ///
     /// The default matches the OpenAI SDK / LiteLLM router default (2), so
     /// a transient upstream fault is absorbed instead of surfacing to the
@@ -2226,21 +2221,39 @@ pub struct DownstreamConfig {
     /// this **above** the pool idle timeout of whatever sits in front, and
     /// only when idle connections need reclaiming.
     ///
-    /// An in-flight request is never interrupted, however long it runs: the
-    /// timer only arms once the connection is between requests.
+    /// This timeout never interrupts a request in flight, however long it
+    /// runs: it only arms once the connection is between requests. A client
+    /// that stops sending its body or stops taking the response is bounded by
+    /// the two stall timeouts below.
     ///
     /// A newly accepted connection is bounded either way: one that has not
     /// sent its first bytes within 60 seconds (or within this timeout when it
     /// is set and shorter), or has not completed its TLS handshake within 60
     /// seconds, is closed.
     pub idle_timeout_secs: u64,
-    /// Interval between SSE heartbeat comments (`:\n\n`) sent on a
-    /// streaming response while the upstream produces nothing.
+    /// Interval between SSE heartbeats sent on a streaming response while
+    /// the upstream produces nothing: a comment (`:\n\n`), or on a Gemini
+    /// stream a response with no candidates.
     ///
     /// Keeps a proxy between the client and the gateway from treating a
     /// model that is slow to its first token as an abandoned connection.
     /// `0` disables the heartbeat.
     pub sse_keepalive_interval_secs: u64,
+    /// How long a request body may go without delivering another byte while
+    /// the gateway is waiting for it, before the request is answered `408`
+    /// and its HTTP/1.1 connection closed.
+    ///
+    /// Measured between two arrivals, never over the whole upload: a slow
+    /// upload that keeps moving is not affected however long it takes.
+    /// `0` waits forever.
+    pub request_body_stall_timeout_secs: u64,
+    /// How long response bytes may wait for a client that takes none of
+    /// them, before its connection (HTTP/2: that one stream) is closed.
+    ///
+    /// Runs only while the gateway holds data the client is not accepting.
+    /// An upstream that is silent, or the pause between two heartbeats, does
+    /// not count. `0` waits forever.
+    pub write_stall_timeout_secs: u64,
 }
 
 impl Default for DownstreamConfig {
@@ -2248,6 +2261,8 @@ impl Default for DownstreamConfig {
         Self {
             idle_timeout_secs: 0,
             sse_keepalive_interval_secs: 15,
+            request_body_stall_timeout_secs: 60,
+            write_stall_timeout_secs: 300,
         }
     }
 }
@@ -2427,6 +2442,9 @@ impl EnvOverrides {
 /// array instead. The test `env_only_deployments_can_set_every_sequence_field`
 /// derives the sequence fields from the config types and fails on any that
 /// neither mechanism covers.
+///
+/// Every other variable reaches its field as the text it is: guessing a
+/// number or a boolean first would rewrite a password such as `0123456`.
 const ENV_LIST_PARSE_KEYS: &[&str] = &[
     "etcd.endpoints",
     "admin.admin_keys",
@@ -2446,6 +2464,28 @@ const ENV_LIST_PARSE_KEYS: &[&str] = &[
     "proxy.tls.key_exchange_groups",
     "admin.tls.key_exchange_groups",
 ];
+
+/// Splits the variables naming one of [`ENV_LIST_PARSE_KEYS`] off, under
+/// that key, from the ones holding a single value.
+fn split_list_variables(
+    vars: impl Iterator<Item = (String, String)>,
+) -> (Vec<(&'static str, String)>, HashMap<String, String>) {
+    let mut lists = Vec::new();
+    let mut scalars = HashMap::new();
+    for (name, value) in vars {
+        let key = name.to_lowercase().replace("__", ".");
+        let list = key
+            .strip_prefix("aisix_")
+            .and_then(|key| ENV_LIST_PARSE_KEYS.iter().find(|k| **k == key));
+        match list {
+            Some(list) => lists.push((*list, value)),
+            None => {
+                scalars.insert(name, value);
+            }
+        }
+    }
+    (lists, scalars)
+}
 
 /// The `AISIX_*` variable among `names` that set `key` or a value
 /// containing it (`outbound.ssrf_protection.allowed_hosts[1]` comes from
@@ -2591,24 +2631,24 @@ impl Config {
         // distinct: `AISIX_` strips the prefix, `__` splits keys.
         let overrides = EnvOverrides::from_env();
         let env_names: Vec<String> = overrides.source.keys().cloned().collect();
-        let mut env = Environment::with_prefix("AISIX")
+        // Only the variables `EnvOverrides` kept. Handing the source an
+        // explicit map is what lets a variable this process did not name be
+        // dropped before config-rs turns it into a key the root struct has
+        // to recognise.
+        let (lists, scalars): (Vec<_>, HashMap<_, _>) =
+            split_list_variables(overrides.source.into_iter());
+        builder = builder.add_source(
+            Environment::with_prefix("AISIX")
                 .prefix_separator("_")
                 .separator("__")
-                // Only the variables `EnvOverrides` kept. Handing the
-                // source an explicit map is what lets a variable this
-                // process did not name be dropped before config-rs turns
-                // it into a key the root struct has to recognise.
-                .source(Some(overrides.source))
-                // Per-key list parsing: setting `list_separator` without
-                // `with_list_parse_key` would comma-split EVERY string env
-                // override, breaking secrets that contain a comma. See
-                // `ENV_LIST_PARSE_KEYS`.
-                .list_separator(",")
-                .try_parsing(true);
-        for key in ENV_LIST_PARSE_KEYS {
-            env = env.with_list_parse_key(key);
+                .source(Some(scalars)),
+        );
+        for (key, value) in lists {
+            let items: Vec<&str> = value.split(',').collect();
+            builder = builder
+                .set_override(key, items)
+                .map_err(|e| BootstrapError::Config(format!("environment: {e}")))?;
         }
-        builder = builder.add_source(env);
 
         let raw = builder
             .build()
@@ -2633,6 +2673,10 @@ impl Config {
         let cfg = result.map_err(|e| {
             let key = e.path().to_string();
             BootstrapError::Config(match key.as_str() {
+                // The type error quotes the value, which is a key here.
+                "admin.admin_keys" => {
+                    "deserialize: admin.admin_keys: expected a list of keys".into()
+                }
                 "." => format!("deserialize: {}", e.inner()),
                 _ => match env_var_setting(&env_names, &key) {
                     Some(var) => format!("deserialize: {key} (set by {var}): {}", e.inner()),
@@ -2784,15 +2828,11 @@ impl Config {
                 )));
             };
             // A repeated address does NOT report itself at the bind. The
-            // thread-per-core listeners set `SO_REUSEPORT`, so two entries
+            // workers' listeners set `SO_REUSEPORT`, so two entries
             // on one address co-bind happily and the kernel then hands
             // each connection to whichever entry's accept loop it picks —
             // a port that answers TLS or plaintext at random when the two
-            // entries differ in `tls`. On the shared runtime it is an
-            // `EADDRINUSE` raised after the first-configuration gate,
-            // which is exactly the arbitrarily-late failure the boot probe
-            // exists to prevent (and the probe cannot see it either: it
-            // drops each socket before binding the next).
+            // entries differ in `tls`.
             if let Some(first) = bound.iter().position(|seen| *seen == addr) {
                 return Err(BootstrapError::Config(format!(
                     "proxy.listeners[{i}].addr {addr} is already bound by \
@@ -2804,6 +2844,17 @@ impl Config {
         if let Err(bad) = self.proxy.real_ip.parse_trusted() {
             return Err(BootstrapError::Config(format!(
                 "proxy.real_ip.trusted_proxies invalid CIDR/IP: {bad}"
+            )));
+        }
+        // Such a name matches no header, so every request would be
+        // attributed to the proxy in front.
+        let real_ip = &self.proxy.real_ip;
+        if !real_ip.trusted_proxies.is_empty()
+            && http::HeaderName::from_bytes(real_ip.header.as_bytes()).is_err()
+        {
+            return Err(BootstrapError::Config(format!(
+                "proxy.real_ip.header {:?} is not a valid HTTP header name",
+                real_ip.header
             )));
         }
         // A malformed name here would otherwise just never match any
@@ -2823,9 +2874,7 @@ impl Config {
         // boot, report healthy, and refuse every connection.
         if self.proxy.workers == Some(0) {
             return Err(BootstrapError::Config(
-                "proxy.workers must be at least 1 (omit it to use the \
-                 parallelism available to the process)"
-                    .into(),
+                "proxy.workers must be at least 1 (omit it to use the default)".into(),
             ));
         }
         // The dedicated metrics listener address must be a bindable
@@ -3323,62 +3372,6 @@ admin:
             Some(Duration::from_millis(DEFAULT_ETCD_DIAL_TIMEOUT_MS))
         );
         assert_eq!(cfg.etcd.request_timeout(), None);
-    }
-
-    // The whole dial gets a budget per endpoint, because the client
-    // opens ONE balanced channel over all of them and a single
-    // authentication call may fail over across the set. A flat bound
-    // would cut a dial working exactly as designed on the one topology
-    // built to survive a dead member.
-    #[test]
-    fn the_dial_budget_pays_for_every_configured_endpoint() {
-        // `ms` is written out on every case: a struct literal cannot
-        // express "the key was omitted" — that is serde's job, and the
-        // load test above pins it. What is pinned here is the arithmetic
-        // built on top of whatever value arrives.
-        let cfg = |endpoints: Vec<&str>, ms: Option<u64>| EtcdConfig {
-            endpoints: endpoints.into_iter().map(String::from).collect(),
-            dial_timeout_ms: ms,
-            ..Default::default()
-        };
-        let per = DEFAULT_ETCD_DIAL_TIMEOUT_MS;
-        let dflt = Some(per);
-
-        assert_eq!(
-            cfg(vec!["http://a:2379"], dflt).dial_budget(),
-            Some(Duration::from_millis(per))
-        );
-        assert_eq!(
-            cfg(
-                vec!["http://a:2379", "http://b:2379", "http://c:2379"],
-                dflt
-            )
-            .dial_budget(),
-            Some(Duration::from_millis(per * 3))
-        );
-        // Blank entries are dropped before anything is dialled, so they
-        // must not buy a budget the dial will never spend.
-        assert_eq!(
-            cfg(vec!["http://a:2379", "  ", ""], dflt).dial_budget(),
-            Some(Duration::from_millis(per))
-        );
-        // No endpoints at all is a config `validate` rejects; the floor
-        // keeps the arithmetic from reading as "no budget".
-        assert_eq!(
-            cfg(vec![], dflt).dial_budget(),
-            Some(Duration::from_millis(per))
-        );
-        // Unbounded scales to unbounded, not to zero.
-        assert_eq!(
-            cfg(vec!["http://a:2379", "http://b:2379"], Some(0)).dial_budget(),
-            None
-        );
-        // And the per-attempt value is untouched by the count — it is
-        // what reaches the connector for one TCP connect.
-        assert_eq!(
-            cfg(vec!["http://a:2379", "http://b:2379"], Some(1500)).dial_timeout(),
-            Some(Duration::from_millis(1500))
-        );
     }
 
     #[test]
@@ -4417,6 +4410,66 @@ admin:
         }
     }
 
+    /// Text that looks like a number or a boolean stays the text it is, and
+    /// a list of one such element is still a list.
+    #[test]
+    fn env_values_are_not_rewritten_on_the_way_to_their_field() {
+        if !in_child_with_env(
+            "config::tests::env_values_are_not_rewritten_on_the_way_to_their_field",
+            "TEST_ENV_VALUES_CHILD",
+            &[
+                ("AISIX_RESOURCES_FILE", "/etc/aisix/resources.yaml"),
+                ("AISIX_PROXY__ADDR", "0.0.0.0:3000"),
+                ("AISIX_PROXY__REAL_IP__RECURSIVE", "TRUE"),
+                ("AISIX_ADMIN__ADMIN_KEYS", "00123"),
+                ("AISIX_SHUTDOWN__MIN_DRAIN_SECS", "7"),
+                ("AISIX_RATELIMIT__REDIS__URL", "redis://127.0.0.1:6379"),
+                ("AISIX_RATELIMIT__REDIS__USERNAME", "TRUE"),
+                ("AISIX_RATELIMIT__REDIS__PASSWORD", "0123456"),
+            ],
+        ) {
+            return;
+        }
+        let cfg = Config::load_from_path(None).unwrap();
+        assert!(cfg.proxy.real_ip.recursive);
+        assert_eq!(cfg.admin.admin_keys, ["00123"]);
+        assert_eq!(cfg.shutdown.min_drain_secs, 7);
+        let redis = cfg.ratelimit.redis.unwrap();
+        assert_eq!(redis.username.as_deref(), Some("TRUE"));
+        assert_eq!(redis.password.as_deref(), Some("0123456"));
+    }
+
+    #[test]
+    fn a_single_admin_key_that_is_no_list_is_refused_without_printing_it() {
+        let f = write_yaml(
+            "etcd:\n  endpoints: [\"http://localhost:2379\"]\nproxy:\n  addr: \"0.0.0.0:3000\"\n\
+             admin:\n  admin_keys: \"the-admin-key\"\n",
+        );
+        let err = Config::load_from_path(Some(f.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("admin.admin_keys"), "{err}");
+        assert!(!err.contains("the-admin-key"), "{err}");
+    }
+
+    #[test]
+    fn a_real_ip_header_no_request_can_carry_is_refused() {
+        let load = |header: &str, trusted: &str| {
+            let f = write_yaml(&format!(
+                "etcd:\n  endpoints: [\"http://localhost:2379\"]\nproxy:\n  addr: \"0.0.0.0:3000\"\n  \
+                 real_ip:\n    trusted_proxies: [{trusted}]\n    header: \"{header}\"\n\
+                 admin:\n  admin_keys: [\"k1\"]\n"
+            ));
+            Config::load_from_path(Some(f.path())).map(|_| ())
+        };
+        let err = load("X-Real-IP:", "\"10.0.0.0/8\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("proxy.real_ip.header"), "{err}");
+        load("X-Real-IP", "\"10.0.0.0/8\"").unwrap();
+        load("X-Real-IP:", "").unwrap();
+    }
+
     #[test]
     fn env_sequence_values_reach_the_typed_fields() {
         // Content-level companion to the structural guard above: real
@@ -4625,7 +4678,7 @@ admin:
 
         #[test]
         fn a_repeated_address_is_rejected_naming_both_entries() {
-            // SO_REUSEPORT lets the thread-per-core listeners co-bind a
+            // SO_REUSEPORT lets the workers' listeners co-bind a
             // repeated address, so nothing downstream of here would fail:
             // the port would just answer whichever entry's accept loop the
             // kernel picked, TLS or plaintext, per connection.
@@ -5042,6 +5095,8 @@ admin:
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
         assert_eq!(cfg.downstream.idle_timeout_secs, 0);
         assert_eq!(cfg.downstream.sse_keepalive_interval_secs, 15);
+        assert_eq!(cfg.downstream.request_body_stall_timeout_secs, 60);
+        assert_eq!(cfg.downstream.write_stall_timeout_secs, 300);
     }
 
     #[test]
@@ -5473,7 +5528,38 @@ observability:
             cfg.managed.cp_etcd_endpoint.as_deref(),
             Some("etcd.example.com:7943")
         );
-        assert!(cfg.managed.cert_bundle_provided());
+        assert_eq!(cfg.managed.cert_bundle_provided(), Ok(true));
+    }
+
+    #[test]
+    fn a_partial_or_mixed_cert_bundle_names_what_is_wrong() {
+        let set = || Some("x".to_string());
+        let none = ManagedConfig {
+            cp_key_file: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(none.cert_bundle_provided(), Ok(false));
+
+        let partial = ManagedConfig {
+            cp_cert_file: set(),
+            cp_ca_file: set(),
+            ..Default::default()
+        };
+        let err = partial.cert_bundle_provided().unwrap_err();
+        assert!(err.contains("AISIX_MANAGED__CP_KEY_FILE"), "{err}");
+        assert!(!err.contains("cp_cert_file"), "{err}");
+
+        let mixed = ManagedConfig {
+            cp_cert_file: set(),
+            cp_key_pem: set(),
+            cp_ca_file: set(),
+            ..Default::default()
+        };
+        let err = mixed.cert_bundle_provided().unwrap_err();
+        assert!(
+            err.contains("cp_key_pem") && err.contains("cp_cert_file"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -6218,11 +6304,8 @@ admin:
         assert_eq!(tls.domain_name.as_deref(), Some("etcd.aisix.cloud"));
     }
 
-    /// Serving topology is a startup decision, so every existing config
-    /// — none of which names it — has to keep loading and resolve to the
-    /// platform's answer.
     #[test]
-    fn serving_topology_defaults_to_the_platform_answer() {
+    fn proxy_workers_default_to_the_platform_answer() {
         let f = write_yaml(
             r#"
 etcd:
@@ -6235,32 +6318,22 @@ admin:
 "#,
         );
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
-        assert_eq!(cfg.proxy.thread_per_core, None);
         assert_eq!(cfg.proxy.workers, None);
-        assert_eq!(
-            cfg.proxy.thread_per_core_enabled(),
-            cfg!(target_os = "linux"),
-            "thread-per-core is the default where the kernel spreads \
-             connections across same-port listeners, and only there"
-        );
-        assert_eq!(
-            cfg.proxy.worker_threads(),
-            std::thread::available_parallelism().map_or(1, |n| n.get()),
-        );
+        #[cfg(target_os = "linux")]
+        let expected = std::thread::available_parallelism().unwrap().get();
+        #[cfg(not(target_os = "linux"))]
+        let expected = 1;
+        assert_eq!(cfg.proxy.worker_threads(), expected);
     }
 
-    /// The fallback an operator reaches for when thread-per-core is the
-    /// wrong shape for their traffic. It has to win on every platform,
-    /// including the one where it is also the default.
     #[test]
-    fn explicit_serving_topology_overrides_the_platform_default() {
+    fn explicit_proxy_workers_override_the_platform_default() {
         let f = write_yaml(
             r#"
 etcd:
   endpoints: ["http://localhost:2379"]
 proxy:
   addr: "0.0.0.0:3000"
-  thread_per_core: false
   workers: 3
 admin:
   addr: "127.0.0.1:3001"
@@ -6268,8 +6341,6 @@ admin:
 "#,
         );
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
-        assert_eq!(cfg.proxy.thread_per_core, Some(false));
-        assert!(!cfg.proxy.thread_per_core_enabled());
         assert_eq!(cfg.proxy.worker_threads(), 3);
     }
 

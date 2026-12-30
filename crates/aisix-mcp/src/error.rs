@@ -7,7 +7,7 @@
 //! traffic into the shared error-translation path.
 
 /// Error surfaced by an [`crate::McpBridge`].
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum McpError {
     /// The upstream MCP session could not be established — DNS/TCP/TLS
     /// failure, the `initialize` handshake was rejected, or the URL/auth is

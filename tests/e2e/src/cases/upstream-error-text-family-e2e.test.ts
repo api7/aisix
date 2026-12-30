@@ -118,6 +118,8 @@ describe("an upstream's failure reads the same on every route that sends its own
         res.end(body);
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     servers.push(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -151,6 +153,8 @@ describe("an upstream's failure reads the same on every route that sends its own
         return failing === "poll" ? fail() : task("completed");
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     servers.push(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -169,6 +173,8 @@ describe("an upstream's failure reads the same on every route that sends its own
         res.end();
       });
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     servers.push(server);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -473,7 +479,7 @@ describe("an upstream's failure reads the same on every route that sends its own
     ["videos", "/v1/videos", (model) => json({ model, prompt: "hi" }), "openai"],
   ];
 
-  describe.each([500, 400])("on an upstream %i", (upstream) => {
+  describe.concurrent.each([500, 400])("on an upstream %i", (upstream) => {
     test.each(ROUTES)("%s answers and records what chat does", async (_what, path, init, provider) => {
       if (!etcdReachable) return;
       const chat = await send(
@@ -717,7 +723,7 @@ describe("an upstream's failure reads the same on every route that sends its own
   });
 
   const messages = [{ role: "user", content: "hi" }];
-  describe.each(["top-level", "string", "detail", "detail-object", "blank-envelope"])("a body with a %s message", (shape) => {
+  describe.concurrent.each(["top-level", "string", "detail", "detail-object", "blank-envelope"])("a body with a %s message", (shape) => {
     test.each([
       ["chat", "/v1/chat/completions", "openai", { messages }],
       ["chat to anthropic", "/v1/chat/completions", "anthropic", { messages }],

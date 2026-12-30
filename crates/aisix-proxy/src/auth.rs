@@ -11,6 +11,7 @@ use aisix_core::resource::ResourceEntry;
 use aisix_core::ApiKey;
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
+use axum::response::Response;
 use std::sync::Arc;
 
 use crate::error::ProxyError;
@@ -258,6 +259,29 @@ where
     }
 }
 
+/// [`AuthenticatedKey`] for the Anthropic-protocol routes: a refusal is
+/// rendered in the envelope the Claude SDK parses (#336).
+///
+/// A handler takes this rather than a `Result<AuthenticatedKey, _>` it
+/// unwraps itself: a `Result` never rejects, so the body extractor after it
+/// would still read the whole request before the refusal is answered.
+pub(crate) struct AnthropicAuth(pub(crate) AuthenticatedKey);
+
+#[axum::async_trait]
+impl FromRequestParts<ProxyState> for AnthropicAuth {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &ProxyState,
+    ) -> Result<Self, Self::Rejection> {
+        AuthenticatedKey::from_request_parts(parts, state)
+            .await
+            .map(Self)
+            .map_err(|err| err.into_anthropic_response())
+    }
+}
+
 /// Count a request the extractor refused in the request families, as every
 /// other refusal is: without it a 401 / 403 on a typed route existed in the
 /// access log and nowhere in `aisix_proxy_*` / `aisix_llm_*`.
@@ -327,6 +351,11 @@ pub(crate) fn emit_denial_access_log(parts: &Parts, started: std::time::Instant,
     });
 }
 
+/// Request extension: the denial this request is about to get is already
+/// counted, under the reason anonymous access was refused for.
+#[derive(Clone)]
+pub(crate) struct DenialRecorded;
+
 async fn extract_authenticated_key<S>(
     parts: &mut Parts,
     state: &S,
@@ -351,21 +380,9 @@ where
     let token = match extract_bearer(parts) {
         Ok(t) => t,
         Err(e) => {
-            // No credential at all: the scanner-probe shape, so the
-            // `aisix::auth` line stays at debug.
-            proxy_state
-                .metrics
-                .record_auth_decision("none", false, "missing_credentials");
-            tracing::debug!(
-                target: "aisix::auth",
-                method = "none",
-                reason = "missing_credentials",
-                http_method = %ctx.method,
-                path = %ctx.path,
-                request_id = %ctx.request_id,
-                source_ip = %ctx.source_ip.resolve(),
-                "rejected inbound request without a credential",
-            );
+            if parts.extensions.get::<DenialRecorded>().is_none() {
+                note_missing_credential(&proxy_state, &ctx);
+            }
             return Err(e);
         }
     };
@@ -382,6 +399,24 @@ where
         parts.extensions.insert(jwt.clone());
     }
     Ok(authed)
+}
+
+/// Count a request that carries no usable credential. The scanner-probe
+/// shape, so the `aisix::auth` line stays at debug.
+pub(crate) fn note_missing_credential(state: &ProxyState, ctx: &DenialContext<'_>) {
+    state
+        .metrics
+        .record_auth_decision("none", false, "missing_credentials");
+    tracing::debug!(
+        target: "aisix::auth",
+        method = "none",
+        reason = "missing_credentials",
+        http_method = %ctx.method,
+        path = %ctx.path,
+        request_id = %ctx.request_id,
+        source_ip = %ctx.source_ip.resolve(),
+        "rejected inbound request without a credential",
+    );
 }
 
 /// Authenticate a plaintext bearer and enforce key lifecycle. The single
@@ -626,6 +661,7 @@ fn extract_bearer(parts: &Parts) -> Result<String, ProxyError> {
 mod tests {
     use super::*;
     use axum::http::{HeaderMap, HeaderValue, Request};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A tracing writer that appends every emitted byte into a shared buffer
     /// so a test can assert what a log line carried.
@@ -759,7 +795,6 @@ mod tests {
             .apikeys
             .insert(ResourceEntry::new("ak-ctx-1", apikey, 1));
         let cfg = ProxyConfig {
-            thread_per_core: None,
             workers: None,
             addr: "127.0.0.1:0".into(),
             request_body_limit_bytes: 1 << 20,
@@ -840,6 +875,120 @@ mod tests {
         assert!(logs.contains("reason=key_disabled"), "got: {logs}");
         assert!(logs.contains("ak-ctx-1"), "got: {logs}");
         assert!(logs.contains("source_ip=203.0.113.7"), "got: {logs}");
+    }
+
+    /// Send `request` with an upload that is still under way: its second
+    /// half comes only after the answer. Returns the answer, and whether
+    /// that half was then read.
+    async fn answer_during_upload(request: axum::http::request::Builder) -> (Response, bool) {
+        use futures::StreamExt;
+        use tower::ServiceExt;
+
+        let (send_rest, rest) = tokio::sync::oneshot::channel::<()>();
+        let read = Arc::new(AtomicBool::new(false));
+        let flag = read.clone();
+        let first = futures::stream::once(async { Ok::<_, std::io::Error>(r#"{"model":"m","#) });
+        let second = futures::stream::once(async move {
+            rest.await.expect("the answer came");
+            flag.store(true, Ordering::Relaxed);
+            Ok(r#""messages":[]}"#)
+        });
+        let body = axum::body::Body::from_stream(first.chain(second));
+        let response = router_with_key(false)
+            .oneshot(request.body(body).unwrap())
+            .await
+            .expect("router responds");
+        let _ = send_rest.send(());
+        tokio::task::yield_now().await;
+        (response, read.load(Ordering::Relaxed))
+    }
+
+    /// The Anthropic routes refuse a credential in their own envelope (#336)
+    /// and, like every other route, from the headers alone.
+    #[tokio::test]
+    async fn the_anthropic_routes_refuse_a_credential_without_reading_the_body() {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            for bearer in [None, Some("sk-nope")] {
+                let case = format!("{path}, bearer {bearer:?}");
+                let mut request = Request::post(path).header("content-type", "application/json");
+                if let Some(b) = bearer {
+                    request = request.header("authorization", format!("Bearer {b}"));
+                }
+
+                let (response, _) = answer_during_upload(request).await;
+
+                assert_eq!(
+                    response.status(),
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    "{case}"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(envelope["type"], "error", "{case}: {envelope}");
+                assert_eq!(
+                    envelope["error"]["type"], "authentication_error",
+                    "{case}: {envelope}"
+                );
+            }
+        }
+    }
+
+    /// The drain stops short of an upload this long, and of one that stalled.
+    #[tokio::test]
+    async fn an_upload_that_will_not_be_read_to_its_end_closes_the_connection() {
+        use axum::http::{header, StatusCode, Version};
+
+        for (status, declared, closes) in [
+            (StatusCode::UNAUTHORIZED, 1024, false),
+            (StatusCode::UNAUTHORIZED, 40 * 1024 * 1024, true),
+            (StatusCode::REQUEST_TIMEOUT, 1024, true),
+        ] {
+            let mut response = axum::response::IntoResponse::into_response(status);
+            let unread = crate::attribution::UnreadRequestBody {
+                body: axum::body::Body::from("{"),
+                begun: true,
+            };
+            crate::settle_unread_body(
+                &Version::HTTP_11,
+                false,
+                false,
+                Some(declared),
+                unread,
+                &mut response,
+            );
+            let connection = response.headers().get(header::CONNECTION);
+            assert_eq!(connection.is_some(), closes, "{status}, {declared} bytes");
+        }
+    }
+
+    /// What an answer leaves unread of an upload is drained behind it, which
+    /// keeps the connection. HTTP/2 resets the stream instead, and a client
+    /// that sent `Expect: 100-continue` has not started: its connection closes.
+    #[tokio::test]
+    async fn an_upload_answered_early_is_drained_behind_the_answer() {
+        use axum::http::{header, Version};
+
+        for path in ["/v1/messages", "/v1/chat/completions", "/no/such/route"] {
+            for (version, expect, closes, drained) in [
+                (Version::HTTP_11, None, false, true),
+                (Version::HTTP_11, Some("100-continue"), true, false),
+                (Version::HTTP_2, None, false, false),
+            ] {
+                let mut request = Request::post(path).version(version);
+                if let Some(e) = expect {
+                    request = request.header(header::EXPECT, e);
+                }
+
+                let (response, read) = answer_during_upload(request).await;
+
+                let case = format!("{path}, {version:?}, expect {expect:?}");
+                assert_eq!(read, drained, "{case}");
+                let connection = response.headers().get(header::CONNECTION);
+                assert_eq!(connection.is_some_and(|c| c == "close"), closes, "{case}");
+            }
+        }
     }
 
     fn parts_with(headers: HeaderMap) -> Parts {

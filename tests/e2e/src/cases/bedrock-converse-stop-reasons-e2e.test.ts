@@ -96,6 +96,8 @@ describe("Bedrock Converse stop reasons on every route", () => {
         }
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((resolve) => upstream!.listen(0, "127.0.0.1", resolve));
     const addr = upstream.address();
     if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -176,7 +178,7 @@ describe("Bedrock Converse stop reasons on every route", () => {
     [false, true].map((stream) => [stop, stream, want] as [string, boolean, Want]),
   );
 
-  test.for(cases)("chat: %s stream=%s", async ([stop, stream, want], ctx) => {
+  test.concurrent.for(cases)("chat: %s stream=%s", async ([stop, stream, want], ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const { text, requestId } = await call("/v1/chat/completions", {
       model: MODEL,
@@ -193,7 +195,7 @@ describe("Bedrock Converse stop reasons on every route", () => {
     expect(await usageFinishReason(requestId)).toBe(want.usage);
   });
 
-  test.for(cases)("messages: %s stream=%s", async ([stop, stream, want], ctx) => {
+  test.concurrent.for(cases)("messages: %s stream=%s", async ([stop, stream, want], ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const { text, requestId } = await call("/v1/messages", {
       model: MODEL,
@@ -210,7 +212,7 @@ describe("Bedrock Converse stop reasons on every route", () => {
     expect(await usageFinishReason(requestId)).toBe(want.usage);
   });
 
-  test.for(cases)("responses: %s stream=%s", async ([stop, stream, want], ctx) => {
+  test.concurrent.for(cases)("responses: %s stream=%s", async ([stop, stream, want], ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const { text, requestId } = await call("/v1/responses", {
       model: MODEL,

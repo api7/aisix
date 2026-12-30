@@ -13,13 +13,14 @@
 //! responsibility to drop or translate.
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::reasoning_state::{ReasoningDelta, ReasoningItem};
 
 /// Role of a chat message. Provider bridges are responsible for preserving
 /// roles that their upstream accepts and translating the others.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     System,
@@ -65,8 +66,8 @@ impl Role {
 ///
 /// We split the array form across two fields, and store its text once:
 ///   * [`Self::content`] holds the string of the non-array shapes (`None`
-///     for `null`). For the array shape it is `None`: the text is the
-///     concatenated text of the text blocks, derived on read by
+///     for `null`). For the array shape it is `None`: the text is that of
+///     the text blocks ([`blocks_text`]), derived on read by
 ///     [`Self::text`] / [`Self::content_str`] and emitted as `content` on
 ///     serialization, so a request carrying megabytes of text blocks does
 ///     not hold them twice. Read text through those accessors, never the
@@ -152,20 +153,17 @@ impl Serialize for ChatMessage {
 /// deserialize through this struct and split into the `(text, blocks)`
 /// pair on the way to [`ChatMessage`].
 ///
-/// `content_blocks` is also accepted on the wire for round-trip
-/// safety: the derived `Serialize` on [`ChatMessage`] emits both
-/// `content` and `content_blocks` as separate top-level fields, so
-/// re-deserialising must capture them both. (Without this, a cache
-/// store-then-load round-trip would silently drop the typed blocks
-/// into `extra` and the OpenAI bridge would forward only the
-/// concatenated text, defeating vision.)
+/// `content_blocks` is the gateway's own field: [`ChatMessage`]'s
+/// `Serialize` writes it, and only the response cache reads it back
+/// ([`cached_message`]). One a client sends is discarded here, so a
+/// message has a single content and the field reaches no upstream.
 #[derive(Debug, Deserialize)]
 struct ChatMessageRaw {
     role: Role,
     #[serde(default)]
     content: Value,
-    #[serde(default)]
-    content_blocks: Option<Vec<Value>>,
+    #[serde(default, rename = "content_blocks")]
+    _content_blocks: serde::de::IgnoredAny,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -178,21 +176,16 @@ impl TryFrom<ChatMessageRaw> for ChatMessage {
     type Error = String;
 
     fn try_from(raw: ChatMessageRaw) -> Result<Self, Self::Error> {
-        let (content, derived_blocks) = split_content(raw.content)?;
-        // If the wire form supplied `content_blocks` explicitly
-        // (round-trip from a previous serialization), prefer it over
-        // anything we'd derive from `content`. Otherwise use the
-        // blocks extracted from the array-form of `content`.
-        let content_blocks = raw.content_blocks.or(derived_blocks);
+        let (content, content_blocks) = split_content(raw.content)?;
         let mut extra = raw.extra;
         // A replayed `thinking_blocks` is the gateway's to restore, never a
         // field forwarded as sent.
         let reasoning_blocks = extra
-            .remove("thinking_blocks")
+            .shift_remove("thinking_blocks")
             .filter(|_| raw.role == Role::Assistant)
             .map(|v| crate::reasoning_state::from_thinking_blocks(&v))
             .unwrap_or_default();
-        let mut message = Self {
+        Ok(Self {
             role: raw.role,
             content,
             content_blocks,
@@ -200,22 +193,51 @@ impl TryFrom<ChatMessageRaw> for ChatMessage {
             tool_call_id: raw.tool_call_id,
             extra,
             reasoning_blocks,
-        };
-        // A serialized block-array message (a cache round trip) carries the
-        // derived text beside its blocks; it is not stored twice either.
-        message.drop_derived_content();
-        Ok(message)
+        })
     }
 }
 
-/// The text of a content-block array: the `text` of every `text` block,
-/// concatenated.
-pub fn blocks_text(blocks: &[Value]) -> String {
-    blocks
+/// How the text blocks of one message become one string. Every place that
+/// flattens blocks joins them through this, so the text a message derives
+/// from its blocks is the same wherever it is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextJoin {
+    /// One passage in pieces, run together: an assistant answer, which a
+    /// cited one splits in the middle of a sentence.
+    Continuous,
+    /// Separate passages, a line apart: user and system content, and tool
+    /// results.
+    Lines,
+}
+
+impl TextJoin {
+    pub fn of(role: Role) -> Self {
+        match role {
+            Role::Assistant => Self::Continuous,
+            _ => Self::Lines,
+        }
+    }
+
+    /// Append one block's text to `out`. An empty one adds nothing.
+    pub fn push(self, out: &mut String, text: &str) {
+        if self == Self::Lines && !out.is_empty() && !text.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(text);
+    }
+}
+
+/// The text of a content-block array: the `text` of every `text` block.
+pub fn blocks_text(blocks: &[Value], join: TextJoin) -> String {
+    let mut out = String::new();
+    for text in blocks
         .iter()
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|b| b.get("text").and_then(Value::as_str))
-        .collect()
+    {
+        join.push(&mut out, text);
+    }
+    out
 }
 
 /// One text slot of a reasoning content part, and whether a non-empty
@@ -266,6 +288,15 @@ fn is_reasoning_entry(entry: &Value) -> bool {
 /// Whether `part` is a reasoning content part (see [`reasoning_part_slots`]).
 pub fn is_reasoning_part(part: &Value) -> bool {
     reasoning_shape(part).is_some()
+}
+
+/// The `text` of a content part that is not a reasoning part, whatever its
+/// `type`: `text`, and the Responses spellings `input_text` and
+/// `output_text`, which some upstreams read here too.
+pub fn text_part_slot(part: &Value) -> Option<&str> {
+    part.get("text")
+        .and_then(Value::as_str)
+        .filter(|_| !is_reasoning_part(part))
 }
 
 /// The text slots of one reasoning content part, empty for any other
@@ -343,10 +374,7 @@ pub fn reasoning_part_text(part: &Value) -> Option<String> {
 ///   * null → (None, None) — OpenAI's assistant-with-tool_calls history
 ///     shape per <https://platform.openai.com/docs/api-reference/chat/create>.
 ///     Preserved as `None` so it round-trips back to `null` (#395).
-///   * Array → (Some(concatenated text from `{type:"text", text}`
-///     blocks), Some(raw array)) — vision / multimodal input. Non-text
-///     blocks (e.g. `image_url`) are skipped on the text-extraction path
-///     but preserved verbatim in the raw array for forwarding.
+///   * Array → (None, Some(raw array)) — vision / multimodal input.
 ///   * Anything else is not a `content` any OpenAI role takes, and is
 ///     refused rather than read as absent text.
 fn split_content(v: Value) -> Result<(Option<String>, Option<Vec<Value>>), String> {
@@ -430,7 +458,10 @@ impl ChatMessage {
     pub fn text(&self) -> Option<std::borrow::Cow<'_, str>> {
         match (&self.content, &self.content_blocks) {
             (Some(text), _) => Some(std::borrow::Cow::Borrowed(text)),
-            (None, Some(blocks)) => Some(std::borrow::Cow::Owned(blocks_text(blocks))),
+            (None, Some(blocks)) => Some(std::borrow::Cow::Owned(blocks_text(
+                blocks,
+                TextJoin::of(self.role),
+            ))),
             (None, None) => None,
         }
     }
@@ -468,30 +499,46 @@ impl ChatMessage {
     /// something else is kept as it is.
     pub fn drop_derived_content(&mut self) {
         if let (Some(text), Some(blocks)) = (&self.content, &self.content_blocks) {
-            if *text == blocks_text(blocks) {
+            if *text == blocks_text(blocks, TextJoin::of(self.role)) {
                 self.content = None;
             }
         }
     }
 
-    /// An assistant turn whose only payload is reasoning — the
-    /// `reasoning_content` slot, reasoning content parts (see
-    /// [`Self::reasoning_text`]) or reasoning state: no text, no other
-    /// content blocks, no tool calls. A client replaying a model's earlier chain-of-thought
-    /// that no answer followed sends one (the `/v1/responses` bridge
-    /// builds it from such a `reasoning` item). A bridge whose wire has no
-    /// slot for replayed reasoning must skip it rather than render an
-    /// empty assistant turn, which those upstreams reject.
-    pub fn is_reasoning_only(&self) -> bool {
+    /// What an assistant turn says, for a wire whose assistant turns hold
+    /// text only: its text, or the refusal it gave instead. `None` when it
+    /// says nothing but whitespace.
+    pub fn answer_text(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let said = |text: &str| !text.trim().is_empty();
+        self.text().filter(|text| said(text)).or_else(|| {
+            let field = self.extra.get("refusal").and_then(Value::as_str);
+            let parts = self.content_blocks.iter().flatten().filter_map(|part| {
+                (part.get("type").and_then(Value::as_str) == Some("refusal"))
+                    .then(|| part.get("refusal").and_then(Value::as_str))?
+            });
+            field
+                .into_iter()
+                .chain(parts)
+                .find(|text| said(text))
+                .map(std::borrow::Cow::Borrowed)
+        })
+    }
+
+    /// An assistant turn with nothing to say on a wire whose assistant
+    /// turns hold text and tool calls: no [`Self::answer_text`] and no tool
+    /// call. A client replays one for a turn that ended empty, or for an
+    /// earlier chain-of-thought that no answer followed (the
+    /// `/v1/responses` bridge builds it from such a `reasoning` item). A
+    /// bridge with no slot for what else the turn holds must skip it rather
+    /// than render an empty assistant turn, which those upstreams reject.
+    pub fn is_silent_turn(&self) -> bool {
         matches!(self.role, Role::Assistant)
-            && self.text().is_none_or(|t| t.is_empty())
-            && self.content_blocks.iter().flatten().all(is_reasoning_part)
+            && self.answer_text().is_none()
             && self
                 .extra
                 .get("tool_calls")
                 .and_then(Value::as_array)
                 .is_none_or(Vec::is_empty)
-            && (self.reasoning_text().is_some() || !self.reasoning_blocks.is_empty())
     }
 }
 
@@ -555,6 +602,16 @@ pub struct ChatFormat {
     /// The gateway decoded this request from another API protocol.
     #[serde(skip)]
     pub translated_from_other_api: bool,
+    /// Indices of the user messages that carry a tool output answering no
+    /// call, which no chat protocol has another place for. The caller did
+    /// not write them as its question: whatever looks for the user's turn
+    /// leaves them out.
+    #[serde(skip)]
+    pub tool_output_turns: Vec<usize>,
+    /// Indices of the `tool` messages whose tool failed (`is_error` on a
+    /// `/v1/messages` tool result), which Chat has no field for.
+    #[serde(skip)]
+    pub failed_tool_results: Vec<usize>,
     /// The `store` a `/v1/responses` caller set, kept off the chat wire.
     /// Only a Responses-API chat upstream sends it; Chat has no `store`
     /// with that meaning, so every other bridge ignores it.
@@ -589,6 +646,8 @@ impl ChatFormat {
             thinking_budget_tokens: None,
             thoughts_requested: false,
             translated_from_other_api: false,
+            tool_output_turns: Vec::new(),
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
         }
@@ -620,6 +679,25 @@ pub enum FinishReason {
     ContentFilter,
     ToolCalls,
     Other(String),
+    /// The provider failed while generating and said so on the choice. Holds
+    /// the `error` it reported there, `null` when it gave none.
+    Failed(Value),
+}
+
+impl FinishReason {
+    /// The standard reason a vendor's own name for one stands for, for an
+    /// ingress whose protocol has a closed set of them.
+    pub fn standard(&self) -> &FinishReason {
+        match self {
+            // Mistral's `model_length`; Zhipu's other two.
+            Self::Other(name) => match name.as_str() {
+                "model_length" | "model_context_window_exceeded" => &Self::Length,
+                "sensitive" => &Self::ContentFilter,
+                _ => self,
+            },
+            _ => self,
+        }
+    }
 }
 
 /// Token usage stats from one upstream chat completion. The four
@@ -1546,6 +1624,63 @@ pub fn anthropic_usage_service_tier(usage: &serde_json::Value) -> Option<String>
     anthropic_service_tier(field("speed"), field("service_tier"))
 }
 
+/// The thinking tokens an Anthropic `usage` object itemizes, a subset of its
+/// `output_tokens`.
+/// <https://platform.claude.com/docs/en/api/messages#output_tokens_details>
+pub fn anthropic_thinking_tokens(output_tokens_details: Option<&serde_json::Value>) -> u32 {
+    output_tokens_details
+        .and_then(|details| details.get("thinking_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32
+}
+
+/// An Anthropic `usage` object with every sampling iteration counted. The
+/// top-level counts leave a server-side compaction out, so where the upstream
+/// itemizes `iterations` their sum stands in for them. An advisor's tokens
+/// belong to another model and stay out, as they do at the top level.
+pub fn anthropic_usage_with_iterations(
+    usage: &serde_json::Value,
+) -> std::borrow::Cow<'_, serde_json::Value> {
+    use std::borrow::Cow;
+    let iterations: Vec<&Value> = usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| i.is_object() && i["type"] != "advisor_message")
+        .collect();
+    if iterations.is_empty() {
+        return Cow::Borrowed(usage);
+    }
+    let sum = |path: &str| -> Option<Value> {
+        let counts: Vec<u64> = iterations
+            .iter()
+            .filter_map(|i| i.pointer(path).and_then(Value::as_u64))
+            .collect();
+        (!counts.is_empty()).then(|| counts.into_iter().fold(0, u64::saturating_add).into())
+    };
+    let mut total = usage.clone();
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ] {
+        if let Some(n) = sum(&format!("/{key}")) {
+            total[key] = n;
+        }
+    }
+    let split: serde_json::Map<String, Value> =
+        ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), sum(&format!("/cache_creation/{key}"))?)))
+            .collect();
+    if !split.is_empty() {
+        total["cache_creation"] = Value::Object(split);
+    }
+    Cow::Owned(total)
+}
+
 /// MIME type for a Chat Completions audio output format.
 /// <https://platform.openai.com/docs/api-reference/chat/create#chat-create-audio>
 pub fn audio_mime_type(format: &str) -> Option<&'static str> {
@@ -1557,6 +1692,91 @@ pub fn audio_mime_type(format: &str) -> Option<&'static str> {
         "opus" => Some("audio/opus"),
         "pcm16" => Some("audio/pcm"),
         _ => None,
+    }
+}
+
+/// What an upstream answers with beyond the fields the gateway models, under
+/// the upstream's own names.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderFields {
+    /// Beside the answer, at the top level.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub response: serde_json::Map<String, Value>,
+    /// Beside the message (or delta) of the choice carried: the first one of
+    /// a [`ChatResponse`], a chunk's own of a [`ChatChunk`].
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub choice: serde_json::Map<String, Value>,
+    /// The streamed frame named no choice at all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_choice: bool,
+}
+
+impl ProviderFields {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A choice's `logprobs`, kept as the JSON text it arrived as: a stream asked
+/// for them carries thousands of entries, and as a tree they take over thirty
+/// times their size on the wire.
+#[derive(Debug, Clone)]
+pub struct Logprobs(Box<RawValue>);
+
+impl Logprobs {
+    /// `value` written as JSON.
+    pub fn of(value: &impl Serialize) -> serde_json::Result<Self> {
+        serde_json::value::to_raw_value(value).map(Self)
+    }
+
+    /// What a choice reports once its text was rewritten.
+    pub fn null() -> Self {
+        Self(RawValue::NULL.to_owned())
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.as_str() == "null"
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+}
+
+impl Serialize for Logprobs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Logprobs {
+    /// Reads the text without the whitespace between its tokens, so it takes
+    /// one line of an SSE frame however the upstream formatted it.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(d)?;
+        let json = raw.get();
+        let is_space = |b: u8| matches!(b, b' ' | b'\n' | b'\r' | b'\t');
+        if !json.bytes().any(is_space) {
+            return Ok(Self(raw));
+        }
+        let mut compact = String::with_capacity(json.len());
+        let (mut in_string, mut escaped, mut kept) = (false, false, 0);
+        for (i, b) in json.bytes().enumerate() {
+            if in_string {
+                in_string = escaped || b != b'"';
+                escaped = !escaped && b == b'\\';
+            } else if b == b'"' {
+                in_string = true;
+            } else if is_space(b) {
+                compact.push_str(&json[kept..i]);
+                kept = i + 1;
+            }
+        }
+        compact.push_str(&json[kept..]);
+        RawValue::from_string(compact)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -1572,17 +1792,62 @@ pub struct ChatResponse {
     pub finish_reason: FinishReason,
     /// The first choice's `logprobs`, verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<Value>,
+    pub logprobs: Option<Logprobs>,
     /// Every choice after the first (`n > 1`), in upstream order. A
     /// renderer whose protocol has one answer per response reads only the
     /// first choice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more_choices: Vec<ChatChoice>,
     pub usage: UsageStats,
+    /// The fields the upstream reports that no other member of this struct
+    /// carries.
+    #[serde(default, skip_serializing_if = "ProviderFields::is_empty")]
+    pub provider_fields: ProviderFields,
     /// Not serialized: a cached response was served by no upstream, so a
     /// cache hit reports no tier.
     #[serde(skip)]
     pub service_tier: Option<ServiceTier>,
+}
+
+impl ChatResponse {
+    /// The failure a choice reports in place of finishing. The upstream
+    /// answered and billed the tokens in `usage`, but what the choice holds
+    /// is no answer.
+    pub fn failure(&self) -> Option<crate::BridgeError> {
+        let mut reasons = std::iter::once(&self.finish_reason)
+            .chain(self.more_choices.iter().map(|c| &c.finish_reason));
+        let error = reasons.find_map(|reason| match reason {
+            FinishReason::Failed(error) => Some(error),
+            _ => None,
+        })?;
+        Some(broken_off_error(error))
+    }
+}
+
+/// What a choice of an OpenAI-shaped answer reports when the provider broke
+/// off while generating it, under `error` or as `finish_reason: "error"`
+/// alone (`null`).
+pub fn choice_failure(
+    finish_reason: Option<&str>,
+    error: Option<&serde_json::Value>,
+) -> Option<serde_json::Value> {
+    error
+        .filter(|error| crate::in_band_error_reported(error))
+        .cloned()
+        .or_else(|| (finish_reason == Some("error")).then_some(serde_json::Value::Null))
+}
+
+/// The error for a failure [`choice_failure`] found.
+pub fn broken_off_error(error: &serde_json::Value) -> crate::BridgeError {
+    let wire = crate::UpstreamWire::OpenAI;
+    crate::capture_in_band_error_value(&serde_json::json!({ "error": error }), wire).unwrap_or(
+        crate::BridgeError::UpstreamInBand {
+            status: None,
+            message: "the provider failed during generation".into(),
+            parsed: None,
+            wire,
+        },
+    )
 }
 
 /// One choice of a multi-choice response, past the first.
@@ -1594,13 +1859,17 @@ pub struct ChatChoice {
     pub message: ChatMessage,
     pub finish_reason: FinishReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<Value>,
+    pub logprobs: Option<Logprobs>,
+    /// See [`ProviderFields::choice`].
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub provider_fields: serde_json::Map<String, Value>,
 }
 
 /// A response message as the response cache stores it: the message's own
-/// serialization plus its reasoning state, under a key only this
-/// round trip writes and reads, so a cache hit hands back the same state
-/// while no client request can supply it.
+/// serialization (its `content_blocks` included) plus its reasoning state,
+/// under a key only this round trip writes. Both are read back here alone,
+/// so a cache hit hands back the same message while no client request can
+/// supply either.
 mod cached_message {
     use super::ChatMessage;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1627,9 +1896,21 @@ mod cached_message {
         deserializer: D,
     ) -> Result<ChatMessage, D::Error> {
         let mut value = serde_json::Value::deserialize(deserializer)?;
-        let state = value.as_object_mut().and_then(|fields| fields.remove(KEY));
+        let mut take = |key| {
+            value
+                .as_object_mut()
+                .and_then(|fields| fields.shift_remove(key))
+        };
+        let state = take(KEY);
+        let blocks = take("content_blocks");
         let mut message: ChatMessage =
             serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        if let Some(blocks) = blocks {
+            message.content_blocks =
+                serde_json::from_value(blocks).map_err(serde::de::Error::custom)?;
+            // The stored `content` is the text those blocks derive.
+            message.drop_derived_content();
+        }
         if let Some(state) = state {
             message.reasoning_blocks =
                 serde_json::from_value(state).map_err(serde::de::Error::custom)?;
@@ -1658,6 +1939,147 @@ impl ChatResponse {
         self
     }
 
+    /// Approximate heap-allocated byte footprint owned by this response
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            id,
+            model,
+            message,
+            finish_reason,
+            logprobs,
+            more_choices,
+            usage: _,
+            provider_fields,
+            service_tier,
+        } = self;
+        id.capacity()
+            + model.capacity()
+            + message.heap_bytes()
+            + finish_reason.heap_bytes()
+            + logprobs.as_ref().map_or(0, |l| l.as_str().len())
+            + more_choices.capacity() * std::mem::size_of::<ChatChoice>()
+            + more_choices
+                .iter()
+                .map(ChatChoice::heap_bytes)
+                .sum::<usize>()
+            + json_map_heap_bytes(&provider_fields.response)
+            + json_map_heap_bytes(&provider_fields.choice)
+            + service_tier.as_ref().map_or(0, ServiceTier::heap_bytes)
+    }
+
+    /// Approximate heap-allocated byte footprint owned by this response
+    /// after stripping transient per-call `service_tier` metadata (matching
+    /// what response caches store).
+    pub fn cached_heap_bytes(&self) -> usize {
+        self.heap_bytes().saturating_sub(
+            self.service_tier
+                .as_ref()
+                .map_or(0, ServiceTier::heap_bytes),
+        )
+    }
+}
+
+fn json_map_heap_bytes(map: &serde_json::Map<String, Value>) -> usize {
+    if map.is_empty() {
+        return 0;
+    }
+    // With `preserve_order`, `serde_json::Map` is an `IndexMap`: a `Vec` of
+    // `(hash, key, value)` entries plus a hash table of `usize` positions
+    // (one control byte each, at most 7/8 full, a power of two in size). Both
+    // grow by doubling and neither capacity is readable through `Map`.
+    let slots = (map.len() * 8 / 7 + 1).next_power_of_two().max(4);
+    let table_bytes = slots * (std::mem::size_of::<usize>() + 1);
+    let entry_bytes = map.len().next_power_of_two().max(4)
+        * (std::mem::size_of::<(String, Value)>() + std::mem::size_of::<u64>());
+    table_bytes
+        + entry_bytes
+        + map
+            .iter()
+            .map(|(k, val)| k.capacity() + json_value_heap_bytes(val))
+            .sum::<usize>()
+}
+
+pub(crate) fn json_value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => s.capacity(),
+        Value::Array(arr) => {
+            arr.capacity() * std::mem::size_of::<Value>()
+                + arr.iter().map(json_value_heap_bytes).sum::<usize>()
+        }
+        Value::Object(map) => json_map_heap_bytes(map),
+    }
+}
+
+impl FinishReason {
+    /// Approximate heap-allocated byte footprint owned by this finish reason.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Stop | Self::Length | Self::ContentFilter | Self::ToolCalls => 0,
+            Self::Other(s) => s.capacity(),
+            Self::Failed(error) => json_value_heap_bytes(error),
+        }
+    }
+}
+
+impl ServiceTier {
+    /// Approximate heap-allocated byte footprint owned by this service tier.
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::OpenAi(s) | Self::Native(s) => s.capacity(),
+        }
+    }
+}
+
+impl ChatChoice {
+    /// Approximate heap-allocated byte footprint owned by this choice
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            index: _,
+            message,
+            finish_reason,
+            logprobs,
+            provider_fields,
+        } = self;
+        message.heap_bytes()
+            + finish_reason.heap_bytes()
+            + logprobs.as_ref().map_or(0, |l| l.as_str().len())
+            + json_map_heap_bytes(provider_fields)
+    }
+}
+
+impl ChatMessage {
+    /// Approximate heap-allocated byte footprint owned by this message
+    /// (excluding `std::mem::size_of::<Self>()`).
+    pub fn heap_bytes(&self) -> usize {
+        let Self {
+            role: _,
+            content,
+            content_blocks,
+            name,
+            tool_call_id,
+            extra,
+            reasoning_blocks,
+        } = self;
+        content.as_ref().map_or(0, String::capacity)
+            + content_blocks.as_ref().map_or(0, |blocks| {
+                blocks.capacity() * std::mem::size_of::<Value>()
+                    + blocks.iter().map(json_value_heap_bytes).sum::<usize>()
+            })
+            + name.as_ref().map_or(0, String::capacity)
+            + tool_call_id.as_ref().map_or(0, String::capacity)
+            + json_map_heap_bytes(extra)
+            + reasoning_blocks.capacity() * std::mem::size_of::<ReasoningItem>()
+            + reasoning_blocks
+                .iter()
+                .map(ReasoningItem::heap_bytes)
+                .sum::<usize>()
+    }
+}
+
+impl ChatResponse {
     /// The client-visible output text that content/DLP output guardrails
     /// must inspect: the assistant `content` plus any `tool_calls`
     /// material (function names + arguments, and Anthropic `tool_use`
@@ -1675,23 +2097,31 @@ impl ChatResponse {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&message.content_str());
-            if let Some(refusal) = message.extra.get("refusal").and_then(Value::as_str) {
+            out.push_str(&message.guardrail_output_text());
+        }
+        out
+    }
+}
+
+impl ChatMessage {
+    /// One choice's part of [`ChatResponse::guardrail_output_text`].
+    pub fn guardrail_output_text(&self) -> String {
+        let mut out = self.content_str().into_owned();
+        if let Some(refusal) = self.extra.get("refusal").and_then(Value::as_str) {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(refusal);
+        }
+        for key in ["tool_calls", "function_call"] {
+            if let Some(calls) = self.extra.get(key).filter(|v| !v.is_null()) {
                 if !out.is_empty() {
                     out.push('\n');
                 }
-                out.push_str(refusal);
-            }
-            for key in ["tool_calls", "function_call"] {
-                if let Some(calls) = message.extra.get(key).filter(|v| !v.is_null()) {
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    // Serialize the whole tool-call payload so no function
-                    // name or argument can escape inspection regardless of
-                    // the provider-specific shape (tool-call ids left out).
-                    out.push_str(&crate::tool_calls::tool_calls_scan_text(calls));
-                }
+                // Serialize the whole tool-call payload so no function
+                // name or argument can escape inspection regardless of
+                // the provider-specific shape (tool-call ids left out).
+                out.push_str(&crate::tool_calls::tool_calls_scan_text(calls));
             }
         }
         out
@@ -1714,9 +2144,12 @@ pub struct ChatChunk {
     pub finish_reason: Option<FinishReason>,
     /// The choice's streamed `logprobs`, verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<Value>,
+    pub logprobs: Option<Logprobs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageStats>,
+    /// See [`ChatResponse::provider_fields`].
+    #[serde(default, skip_serializing_if = "ProviderFields::is_empty")]
+    pub provider_fields: ProviderFields,
     /// The tier the upstream reported so far on this stream; see
     /// [`ChatResponse::service_tier`] for why it is not serialized.
     #[serde(skip)]
@@ -1739,8 +2172,9 @@ impl ChatChunk {
         self
     }
 
-    /// Carries nothing for the caller but a finish reason or usage: no
-    /// delta payload of any kind.
+    /// Carries nothing of an answer but a finish reason or usage: no delta
+    /// payload of any kind. The fields beside the answer
+    /// ([`ProviderFields::response`]) are no part of it.
     pub fn has_no_payload(&self) -> bool {
         let d = &self.delta;
         d.role.is_none()
@@ -1751,6 +2185,7 @@ impl ChatChunk {
             && d.reasoning_blocks.is_empty()
             && d.extra.is_empty()
             && self.logprobs.is_none()
+            && self.provider_fields.choice.is_empty()
     }
 
     /// Carries nothing but reasoning state a Chat Completions caller is
@@ -1771,6 +2206,7 @@ impl ChatChunk {
             && d.audio.is_none()
             && d.extra.is_empty()
             && self.logprobs.is_none()
+            && self.provider_fields.is_empty()
     }
 
     /// This chunk as a renderer with one answer per response reads it: a
@@ -1788,6 +2224,10 @@ impl ChatChunk {
             finish_reason: None,
             logprobs: None,
             usage: self.usage.clone(),
+            provider_fields: ProviderFields {
+                response: self.provider_fields.response.clone(),
+                ..Default::default()
+            },
             service_tier: self.service_tier.clone(),
             accounting_usage: self.accounting_usage.clone(),
         })
@@ -1848,9 +2288,9 @@ pub struct ChatDelta {
 ///     for payload-size reasons see the same bytes the upstream
 ///     returned.
 ///
-/// The gateway does NOT translate between the two formats. If a
-/// future caller needs cross-format translation, that belongs at
-/// the dispatcher, not the wire layer.
+/// The wire layer does not translate between the two formats; the
+/// embeddings handler encodes floats for a caller that asked for base64
+/// ([`Self::into_base64`]).
 ///
 /// Reference: <https://platform.openai.com/docs/api-reference/embeddings/object>.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1858,6 +2298,21 @@ pub struct ChatDelta {
 pub enum EmbeddingVector {
     Float(Vec<f32>),
     Base64(String),
+}
+
+impl EmbeddingVector {
+    /// The vector as OpenAI's `encoding_format: "base64"`: the base64 text
+    /// of its little-endian `f32`s.
+    pub fn into_base64(self) -> Self {
+        use base64::Engine;
+        match self {
+            Self::Float(values) => {
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                Self::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
+            }
+            encoded => encoded,
+        }
+    }
 }
 
 /// Single embedding object as returned by a provider.
@@ -1911,18 +2366,43 @@ pub struct EmbeddingRequest {
     /// (Cohere's `embedding_types`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_types: Option<serde_json::Value>,
+    /// Have the upstream refuse a text over its input limit instead of
+    /// embedding the front of it. Set by the gateway for its own calls;
+    /// honoured where the upstream truncates by default and takes a switch
+    /// (Vertex `autoTruncate`).
+    #[serde(skip)]
+    pub reject_truncation: bool,
     /// The caller's `input` when it is token ids (`[1, 2]` or
     /// `[[1, 2], [3]]`), verbatim; `input` is then empty. Only an
     /// OpenAI-wire upstream takes it; any other refuses the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_input: Option<serde_json::Value>,
+    pub token_input: Option<TokenInput>,
     /// Every other field the caller sent (`user`, …), forwarded as is to
     /// an OpenAI-wire upstream.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Token ids to embed: one input, or several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TokenInput {
+    One(Vec<u64>),
+    Many(Vec<Vec<u64>>),
+}
+
 impl EmbeddingRequest {
+    /// Whether the caller is owed base64 vectors: it asked for them, and for
+    /// no native representation other than floats.
+    pub fn wants_base64(&self) -> bool {
+        self.encoding_format.as_deref() == Some("base64")
+            && self.embedding_types.as_ref().is_none_or(|types| {
+                types
+                    .as_array()
+                    .is_some_and(|types| types.as_slice() == ["float"])
+            })
+    }
+
     /// Refuse token-id input on an upstream that takes text only.
     pub fn require_text_input(&self) -> Result<(), crate::BridgeError> {
         match self.token_input {
@@ -1990,6 +2470,7 @@ mod tests {
             Publisher, RawWire, ReasoningDelta, ReasoningItem, ReasoningOrigin,
         };
         let with = |item: ReasoningItem| ChatChunk {
+            provider_fields: Default::default(),
             delta: ChatDelta {
                 reasoning_blocks: vec![ReasoningDelta { index: 0, item }],
                 ..ChatDelta::default()
@@ -2043,12 +2524,14 @@ mod tests {
         );
 
         let response = ChatResponse {
+            provider_fields: Default::default(),
             id: "r".into(),
             model: "m".into(),
             message: message.clone(),
             finish_reason: FinishReason::Stop,
             logprobs: None,
             more_choices: vec![ChatChoice {
+                provider_fields: Default::default(),
                 index: 1,
                 message: message.clone(),
                 finish_reason: FinishReason::Stop,
@@ -2100,43 +2583,55 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_of_reasoning_parts_alone_is_reasoning_only() {
-        let msg = |v: serde_json::Value| -> ChatMessage { serde_json::from_value(v).unwrap() };
-        let thinking = serde_json::json!({"type": "thinking",
-            "thinking": [{"type": "text", "text": "t"}]});
-        assert!(
-            msg(serde_json::json!({"role": "assistant", "content": [thinking.clone()]}))
-                .is_reasoning_only()
-        );
-        assert!(msg(serde_json::json!({"role": "assistant",
-            "content": [{"type": "thinking", "thinking": "t", "signature": "s"}]}))
-        .is_reasoning_only());
-        assert!(msg(
-            serde_json::json!({"role": "assistant", "content": [{"type": "reasoning",
-            "summary": [{"type": "summary_text", "text": "t", "signature": "s"}]}]})
-        )
-        .is_reasoning_only());
-        // Beside text, a tool call, or with no text in it, it is not.
-        assert!(!msg(serde_json::json!({"role": "assistant",
-            "content": [thinking.clone(), {"type": "text", "text": "a"}]}))
-        .is_reasoning_only());
-        assert!(!msg(
-            serde_json::json!({"role": "assistant", "content": [thinking],
-            "tool_calls": [{"id": "c", "type": "function",
-                "function": {"name": "f", "arguments": "{}"}}]})
-        )
-        .is_reasoning_only());
-        assert!(!msg(
-            serde_json::json!({"role": "assistant", "content": [{"type": "thinking",
-            "thinking": [{"type": "text", "text": ""}]}]})
-        )
-        .is_reasoning_only());
+    fn an_assistant_turn_without_text_or_calls_is_silent() {
+        let msg = |mut v: serde_json::Value| -> ChatMessage {
+            v["role"] = "assistant".into();
+            serde_json::from_value(v).unwrap()
+        };
+        let call = serde_json::json!({"id": "c", "type": "function",
+            "function": {"name": "f", "arguments": "{}"}});
+        for silent in [
+            serde_json::json!({"content": ""}),
+            serde_json::json!({"content": null, "tool_calls": [], "refusal": null}),
+            serde_json::json!({"content": [{"type": "text", "text": " \n"}]}),
+            serde_json::json!({"content": "", "reasoning_content": "t"}),
+            serde_json::json!({"content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": "t"}]}]}),
+        ] {
+            assert!(msg(silent.clone()).is_silent_turn(), "{silent}");
+        }
+        for (spoken, text) in [
+            (serde_json::json!({"content": " a "}), Some(" a ")),
+            (
+                serde_json::json!({"content": "\n", "tool_calls": [call]}),
+                None,
+            ),
+            (
+                serde_json::json!({"content": null, "refusal": "no"}),
+                Some("no"),
+            ),
+            (
+                serde_json::json!({"content": [{"type": "refusal", "refusal": "no"}]}),
+                Some("no"),
+            ),
+            (
+                serde_json::json!({"content": "a", "refusal": "no"}),
+                Some("a"),
+            ),
+        ] {
+            let m = msg(spoken.clone());
+            assert!(!m.is_silent_turn(), "{spoken}");
+            assert_eq!(m.answer_text().as_deref(), text, "{spoken}");
+        }
+        assert!(!ChatMessage::user("").is_silent_turn());
     }
 
     #[test]
     fn chat_format_round_trips_through_json() {
         let f = ChatFormat {
             translated_from_other_api: true,
+            tool_output_turns: vec![0],
+            failed_tool_results: Vec::new(),
             responses_store: None,
             responses_reasoning_summary: None,
             gateway_strict_schema: false,
@@ -2158,6 +2653,7 @@ mod tests {
         let json = serde_json::to_string(&f).unwrap();
         let back: ChatFormat = serde_json::from_str(&json).unwrap();
         assert!(!json.contains("translated_from_other_api"));
+        assert!(!json.contains("tool_output_turns"));
         assert!(!back.translated_from_other_api);
         assert_eq!(back.model, "my-gpt4");
         assert_eq!(back.messages.len(), 2);
@@ -2271,20 +2767,37 @@ mod tests {
     }
 
     #[test]
-    fn content_array_concatenates_multiple_text_blocks() {
+    fn the_text_of_an_array_content_joins_its_blocks_by_role() {
         let m: ChatMessage = serde_json::from_str(
             r#"{
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "line one\n"},
-                    {"type": "text", "text": "line two"}
+                    {"type": "text", "text": "Total: 12"},
+                    {"type": "text", "text": ""},
+                    {"type": "text", "text": "34 items"}
                 ]
             }"#,
         )
         .unwrap();
-        assert_eq!(m.text().as_deref(), Some("line one\nline two"));
+        assert_eq!(m.text().as_deref(), Some("Total: 12\n34 items"));
         // Derived from the blocks, not stored beside them.
         assert_eq!(m.content, None);
+        let text = |role: &str, blocks: serde_json::Value| {
+            let m: ChatMessage =
+                serde_json::from_value(serde_json::json!({"role": role, "content": blocks}))
+                    .unwrap();
+            m.content_str().into_owned()
+        };
+        let two = serde_json::json!([
+            {"type": "text", "text": "a"}, {"type": "text", "text": "b"}
+        ]);
+        for role in ["system", "developer", "tool"] {
+            assert_eq!(text(role, two.clone()), "a\nb", "{role}");
+        }
+        // An answer comes in pieces of one passage.
+        assert_eq!(text("assistant", two), "ab");
+        let one = serde_json::json!([{"type": "text", "text": " a\n"}]);
+        assert_eq!(text("user", one), " a\n");
     }
 
     #[test]
@@ -2298,44 +2811,39 @@ mod tests {
         .unwrap();
         assert_eq!(
             serde_json::to_string(&m).unwrap(),
-            r#"{"role":"user","content":"ab","content_blocks":[{"text":"a","type":"text"},{"image_url":{"url":"u"},"type":"image_url"},{"text":"b","type":"text"}],"name":"n"}"#
+            r#"{"role":"user","content":"a\nb","content_blocks":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"u"}},{"type":"text","text":"b"}],"name":"n"}"#
         );
-        // A stored `content` the blocks do not derive is kept as it is.
-        let explicit: ChatMessage = serde_json::from_str(
-            r#"{"role":"user","content":"","content_blocks":[{"type":"text","text":"x"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(explicit.content.as_deref(), Some(""));
     }
 
     #[test]
-    fn content_blocks_round_trip_through_serialization() {
-        // Regression test for PR #184 audit (C2): without this, a
-        // cache store-then-load (or any debug serialise→deserialise)
-        // would silently drop `content_blocks` into `extra` and the
-        // OpenAI bridge would forward only the concatenated text,
-        // defeating vision. ChatMessageRaw must accept
-        // `content_blocks` on the wire.
-        let original: ChatMessage = serde_json::from_str(
-            r#"{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "describe"},
-                    {"type": "image_url", "image_url": {"url": "https://example.com/cat.jpg"}}
-                ]
-            }"#,
-        )
+    fn only_the_response_cache_reads_content_blocks_back() {
+        // Sent by a client, the gateway's own field is discarded.
+        let sent: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": "one",
+            "content_blocks": [{"type": "text", "text": "two"}]
+        }))
         .unwrap();
-        assert!(original.content_blocks.is_some());
+        assert_eq!(sent.content.as_deref(), Some("one"));
+        assert_eq!(sent.content_blocks, None);
+        assert!(!sent.extra.contains_key("content_blocks"));
 
-        // Serialise → string → deserialise. Blocks must survive.
-        let json = serde_json::to_string(&original).unwrap();
-        let round_tripped: ChatMessage = serde_json::from_str(&json).unwrap();
-        assert_eq!(round_tripped.content, original.content);
-        assert_eq!(round_tripped.content_blocks, original.content_blocks);
-        // `content_blocks` MUST NOT have leaked into `extra` (which
-        // would happen if ChatMessageRaw didn't capture the field).
-        assert!(!round_tripped.extra.contains_key("content_blocks"));
+        // A cached response keeps its parts, and its text once.
+        let mut resp: ChatResponse = serde_json::from_value(serde_json::json!({
+            "id": "1", "model": "m", "message": {"role": "assistant", "content": ""},
+            "finish_reason": "stop", "usage": UsageStats::default()
+        }))
+        .unwrap();
+        resp.message.content = None;
+        resp.message.content_blocks = Some(vec![
+            serde_json::json!({"type": "text", "text": "a"}),
+            serde_json::json!({"type": "image_url", "image_url": {"url": "u"}}),
+            serde_json::json!({"type": "text", "text": "b"}),
+        ]);
+        let stored = serde_json::to_string(&resp).unwrap();
+        let back: ChatResponse = serde_json::from_str(&stored).unwrap();
+        assert_eq!(back.message.content, None);
+        assert_eq!(back.message.content_blocks, resp.message.content_blocks);
     }
 
     #[test]
@@ -2978,6 +3486,7 @@ mod tests {
     #[test]
     fn chat_chunk_omits_optional_fields_on_wire() {
         let chunk = ChatChunk {
+            provider_fields: Default::default(),
             choice_index: 0,
             logprobs: None,
             id: "cmpl-1".into(),
@@ -3000,5 +3509,151 @@ mod tests {
         assert!(!json.contains("\"finish_reason\""));
         assert!(!json.contains("\"usage\""));
         assert!(json.contains("\"content\":\"hello\""));
+    }
+
+    #[test]
+    fn chat_response_heap_bytes_counts_every_heap_owning_field() {
+        use crate::reasoning_state::{Publisher, RawWire, ReasoningItem, ReasoningOrigin};
+
+        let base = ChatResponse {
+            provider_fields: Default::default(),
+            id: String::new(),
+            model: String::new(),
+            message: ChatMessage {
+                role: Role::Assistant,
+                content: None,
+                content_blocks: None,
+                name: None,
+                tool_call_id: None,
+                extra: serde_json::Map::new(),
+                reasoning_blocks: Vec::new(),
+            },
+            finish_reason: FinishReason::Stop,
+            logprobs: None,
+            more_choices: Vec::new(),
+            usage: UsageStats::default(),
+            service_tier: None,
+        };
+        assert_eq!(base.heap_bytes(), 0);
+
+        let assert_counted = |mutate: fn(&mut ChatResponse)| {
+            let mut r = base.clone();
+            mutate(&mut r);
+            assert!(
+                r.heap_bytes() >= 4096,
+                "heap_bytes={} < 4096",
+                r.heap_bytes()
+            );
+        };
+
+        assert_counted(|r| r.id = String::with_capacity(4096));
+        assert_counted(|r| r.model = String::with_capacity(4096));
+        assert_counted(|r| r.message.content = Some(String::with_capacity(4096)));
+        assert_counted(|r| {
+            r.message.content_blocks = Some(vec![serde_json::json!({"text": "x".repeat(4096)})]);
+        });
+        assert_counted(|r| r.message.name = Some(String::with_capacity(4096)));
+        assert_counted(|r| r.message.tool_call_id = Some(String::with_capacity(4096)));
+        assert_counted(|r| {
+            r.message
+                .extra
+                .insert("tool_calls".into(), serde_json::json!(["x".repeat(4096)]));
+        });
+        assert_counted(|r| r.finish_reason = FinishReason::Other(String::with_capacity(4096)));
+        assert_counted(|r| r.logprobs = Some(Logprobs::of(&["x".repeat(4096)]).unwrap()));
+        assert_counted(|r| {
+            r.service_tier = Some(ServiceTier::Native(String::with_capacity(4096)));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, &"p".repeat(4096)),
+                String::new(),
+                None,
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                "t".repeat(4096),
+                None,
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::thinking(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                String::new(),
+                Some("s".repeat(4096)),
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::redacted(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                "r".repeat(4096),
+            ));
+        });
+        assert_counted(|r| {
+            r.message.reasoning_blocks.push(ReasoningItem::raw(
+                ReasoningOrigin::new(Publisher::Claude, ""),
+                RawWire::Responses,
+                serde_json::json!({"encrypted_content": "e".repeat(4096)}),
+            ));
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                provider_fields: Default::default(),
+                index: 1,
+                message: ChatMessage::assistant("c".repeat(4096)),
+                finish_reason: FinishReason::Stop,
+                logprobs: None,
+            });
+        });
+        assert_counted(|r| {
+            r.service_tier = Some(ServiceTier::OpenAi(String::with_capacity(4096)));
+        });
+        assert_counted(|r| r.more_choices = Vec::with_capacity(64));
+        assert_counted(|r| r.message.content_blocks = Some(Vec::with_capacity(256)));
+        assert_counted(|r| r.message.reasoning_blocks = Vec::with_capacity(128));
+        assert_counted(|r| {
+            r.message
+                .extra
+                .insert("k".repeat(4096), serde_json::Value::Null);
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                provider_fields: Default::default(),
+                index: 1,
+                message: ChatMessage::assistant(""),
+                finish_reason: FinishReason::Other(String::with_capacity(4096)),
+                logprobs: None,
+            });
+        });
+        assert_counted(|r| {
+            r.more_choices.push(ChatChoice {
+                provider_fields: Default::default(),
+                index: 1,
+                message: ChatMessage::assistant(""),
+                finish_reason: FinishReason::Stop,
+                logprobs: Some(Logprobs::of(&["x".repeat(4096)]).unwrap()),
+            });
+        });
+
+        let mut with_tier = base.clone();
+        with_tier.service_tier = Some(ServiceTier::OpenAi(String::with_capacity(4096)));
+        assert_eq!(with_tier.cached_heap_bytes(), 0);
+        with_tier.message.content = Some(String::with_capacity(4096));
+        assert!(with_tier.cached_heap_bytes() >= 4096);
+    }
+
+    #[test]
+    fn logprobs_are_kept_as_one_line_of_the_json_they_came_as() {
+        let read = |json: &str| serde_json::from_str::<Option<Logprobs>>(json).unwrap();
+        let text = |json: &str| read(json).unwrap().as_str().to_owned();
+        assert_eq!(
+            text("{\n  \"content\": [ {\"token\": \" a\\\" \\\\\", \"logprob\" : -1.50 } ],\r\n\t\"refusal\": null\n}"),
+            r#"{"content":[{"token":" a\" \\","logprob":-1.50}],"refusal":null}"#
+        );
+        assert_eq!(text(r#"{"content":[]}"#), r#"{"content":[]}"#);
+        assert!(read("null").is_none());
+        assert_eq!(serde_json::to_string(&Logprobs::null()).unwrap(), "null");
     }
 }

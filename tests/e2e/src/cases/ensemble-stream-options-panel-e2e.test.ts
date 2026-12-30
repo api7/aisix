@@ -20,7 +20,7 @@ interface Received {
 
 // Answers the way OpenAI does: `stream_options` without `stream` is a 400.
 function startUpstream(received: Received[]): Server {
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -63,6 +63,9 @@ function startUpstream(received: Received[]): Server {
       );
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
+  return server;
 }
 
 describe("streamed ensemble with stream_options", () => {

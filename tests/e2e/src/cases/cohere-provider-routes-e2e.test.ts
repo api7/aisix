@@ -252,7 +252,7 @@ describe("Cohere retrieval through provider keys", () => {
         model_name: "production-retrieval",
         provider_key_id: pk.id,
         timeout: slowBody || unavailable ? 1000 : 350,
-        retries: unavailable || (route === "rerank" && slowBody) ? 1 : 0,
+        retries: unavailable ? 1 : 0,
         ...(unavailable ? { cooldown: { enabled: true, trigger_statuses: [503] } } : {}),
       });
       if (unavailable) unavailableModelId = model.id;
@@ -272,6 +272,23 @@ describe("Cohere retrieval through provider keys", () => {
       provider: "openrouter",
       model_name: "cohere/embed-5-fast",
       provider_key_id: openRouterKey.id,
+    });
+
+    const nvidiaEmbed = await startOpenAiUpstream({ nonStreamBody: openAiEmbedResponse });
+    upstreams.set("nvidia-embed", nvidiaEmbed);
+    const nvidiaKey = await seed.createProviderKey({
+      display_name: "nvidia-embed-key",
+      provider: "nvidia",
+      adapter: "openai",
+      api_base: `${nvidiaEmbed.baseUrl}/v1`,
+      api_key: "nvidia-embed-test-key",
+      request: { default_body_fields: { input_type: "passage" } },
+    });
+    await seed.createModel({
+      display_name: "nvidia-embed",
+      provider: "nvidia",
+      model_name: "nvidia/nv-embedqa-e5-v5",
+      provider_key_id: nvidiaKey.id,
     });
 
     const bedrockEmbeddings = [
@@ -379,8 +396,7 @@ describe("Cohere retrieval through provider keys", () => {
     if (!app || !entra) return ctx.skip();
     const { name, route, slowBody } = testCase;
     const request = route === "rerank" ? rerankRequest : { input: query };
-    const status = slowBody && route === "rerank" ? 502 : 504;
-    const { sent } = await send(route, name, request, status);
+    const { sent } = await send(route, name, request, 504);
     expect(entra.receivedRequests.filter((req) => req.path === `/${name}/oauth2/v2.0/token`)).toHaveLength(1);
     expect(sent).toHaveLength(slowBody ? 1 : 0);
     if (slowBody) expect(sent[0].headers.authorization).toBe("Bearer entra-token");
@@ -509,6 +525,15 @@ describe("Cohere retrieval through provider keys", () => {
       input_type: "search_query",
     });
     expect(JSON.parse(text)).toEqual({ ...openAiEmbedResponse, model: "openrouter-embed" });
+  });
+
+  test("any other OpenAI-compatible upstream takes input_type and embedding_types from the caller, then from its key", async (ctx) => {
+    if (!app) return ctx.skip();
+    const own = { input_type: "query", embedding_types: ["float"] };
+    const fromCaller = await send("embeddings", "nvidia-embed", { input: query, ...own });
+    expect(JSON.parse(fromCaller.sent[0].body)).toEqual({ model: "nvidia/nv-embedqa-e5-v5", input: query, ...own });
+    const fromKey = await send("embeddings", "nvidia-embed", { input: query });
+    expect(JSON.parse(fromKey.sent[0].body).input_type).toBe("passage");
   });
 
   test.for(["float", "base64"])("Bedrock Cohere Embed v4 returns %s and forwards text parameters", async (encoding, ctx) => {

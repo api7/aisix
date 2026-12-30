@@ -247,6 +247,8 @@ export async function startMockControlPlane({ requireClientCert = false } = {}):
       }
     });
   });
+  rest.keepAliveTimeout = 120_000;
+  rest.headersTimeout = 125_000;
   rest.listen(0, "127.0.0.1");
   await once(rest, "listening");
 

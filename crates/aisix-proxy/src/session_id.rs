@@ -73,7 +73,7 @@ pub(crate) fn resolve(headers: &HeaderMap, metadata: Option<&Value>) -> Option<S
                 .iter()
                 .filter_map(|v| v.to_str().ok())
                 .find_map(baggage_session_id)
-                .and_then(usable)
+                .and_then(|v| usable(&v))
         })
 }
 
@@ -144,12 +144,17 @@ fn user_id_session(metadata: &Value) -> Option<String> {
     }
 }
 
-/// `session.id` in a W3C Baggage header (`session.id=abc,user.id=42`).
-fn baggage_session_id(baggage: &str) -> Option<&str> {
+/// `session.id` in a W3C Baggage header (`session.id=abc,user.id=42`): the
+/// value is percent-encoded, and properties may follow it after a `;`.
+fn baggage_session_id(baggage: &str) -> Option<String> {
     baggage.split(',').find_map(|member| {
         let (key, value) = member.trim().split_once('=')?;
-        let value = value.trim();
-        (key.trim() == "session.id" && !value.is_empty()).then_some(value)
+        let value = value.split(';').next().unwrap_or_default().trim();
+        (key.trim() == "session.id" && !value.is_empty()).then(|| {
+            percent_encoding::percent_decode_str(value)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
     })
 }
 
@@ -387,6 +392,12 @@ mod tests {
                 vec![("baggage", "user.id=42, session.id=bag-1")],
                 None,
                 Some("bag-1"),
+            ),
+            (
+                "baggage value decoded, without its properties",
+                vec![("baggage", "session.id=caf%C3%A9%201;ttl=30, user.id=42")],
+                None,
+                Some("café 1"),
             ),
             (
                 "baggage without session",

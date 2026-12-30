@@ -256,6 +256,8 @@ async function startUpstream(): Promise<Upstream> {
       res.end(JSON.stringify({ message: `no route ${path}` }));
     });
   });
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
   if (addr === null || typeof addr === "string") throw new Error("no port");
@@ -322,6 +324,15 @@ function frames(text: string): any[] {
     .map((l) => JSON.parse(l.slice(6)));
 }
 
+// A body whose features are behind a beta, and the caller's header: one beta
+// the body uses, one it does not.
+const COUNTED_FEATURES = {
+  context_management: { edits: [{ type: "clear_tool_uses_20250919" }] },
+  tools: [{ type: "computer_20250124", name: "computer", display_width_px: 1024, display_height_px: 768 }],
+  messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+};
+const COUNTED_BETAS = "computer-use-2025-01-24,interleaved-thinking-2025-05-14";
+
 describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", () => {
   let app: SpawnedApp | undefined;
   let upstream: Upstream | undefined;
@@ -354,6 +365,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       project: SLS_PROJECT,
       logstore: LOGSTORE,
       credential_ref: CREDENTIAL_REF,
+      content_mode: "full",
     });
     const bedrockPk = await seed.createProviderKey({
       display_name: "nm-bedrock-pk",
@@ -656,6 +668,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "interleaved-thinking-2025-05-14",
       "output-128k-2025-02-19",
       "structured-outputs-2025-11-13",
+      "thinking-binding-controls-2026-08-01",
       "thinking-token-count-2026-05-13",
       "token-efficient-tools-2025-02-19",
       "tool-examples-2025-10-29",
@@ -666,7 +679,6 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       "files-api-2025-04-14",
       "prompt-caching-2024-07-31",
       "prompt-caching-scope-2026-01-05",
-      "thinking-binding-controls-2026-08-01",
       "thinking-display-updates-2026-08-18",
       "token-counting-2024-11-01",
     ];
@@ -756,7 +768,7 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
         expect(JSON.parse(sent.upstream.body).anthropic_beta, `${model} stream=${stream}`).toEqual(expected);
       }
 
-      // CountTokens takes no beta.
+      // CountTokens gets the betas the body needs, here none.
       const counted = await send("/v1/messages/count_tokens", { model, messages }, callerBetas);
       expect(counted.status, counted.text).toBe(200);
       expect(counted.upstream.headers["anthropic-beta"], model).toBeUndefined();
@@ -818,6 +830,63 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     }
   });
 
+  test("chat's thinking.block_binding goes to Claude with the beta it needs", async (ctx) => {
+    if (skip(ctx)) return;
+    const beta = "thinking-binding-controls-2026-08-01";
+    const thinking = {
+      type: "enabled",
+      budget_tokens: 1024,
+      block_binding: { prefix_mismatch_behavior: "drop_block" },
+    };
+    const chat = { max_tokens: 2000, thinking, messages: [{ role: "user", content: "What is 17*23?" }] };
+
+    const invoke = await send("/v1/chat/completions", { ...chat, model: BEDROCK });
+    expect(invoke.upstream.path).toBe(`/model/${BEDROCK_ID}/invoke`);
+    expect(JSON.parse(invoke.upstream.body)).toMatchObject({ thinking, anthropic_beta: [beta] });
+
+    const converse = await send("/v1/chat/completions", { ...chat, model: BEDROCK, requestMetadata: { team: "a" } });
+    expect(converse.upstream.path).toBe(`/model/${BEDROCK_ID}/converse`);
+    expect(JSON.parse(converse.upstream.body).additionalModelRequestFields).toMatchObject({
+      thinking,
+      anthropic_beta: [beta],
+    });
+
+    for (const stream of [false, true]) {
+      const vertex = await send("/v1/chat/completions", { ...chat, model: VERTEX_OPERATOR_BETAS, stream });
+      expect(vertex.upstream.headers["anthropic-beta"]).toBe(`context-1m-2025-08-07,${beta}`);
+      expect(JSON.parse(vertex.upstream.body).thinking).toEqual(thinking);
+    }
+  });
+
+  // Bedrock's CountTokens refuses the setting and its beta, which the other
+  // counts take.
+  test("a count of thinking.block_binding carries what each platform's count takes", async (ctx) => {
+    if (skip(ctx)) return;
+    const beta = "thinking-binding-controls-2026-08-01";
+    const block_binding = { prefix_mismatch_behavior: "drop_block" };
+    const thinking = { type: "enabled", budget_tokens: 1024 };
+    const body = { thinking: { ...thinking, block_binding }, messages: [{ role: "user", content: "hello" }] };
+    for (const [path, extra] of [
+      ["/v1/messages/count_tokens", {}],
+      ["/v1/responses/input_tokens", { input: "hello", anthropic_beta: [beta] }],
+    ] as const) {
+      const bedrock = await send(path, { model: BEDROCK, ...body, ...extra }, beta);
+      expect(bedrock.status, bedrock.text).toBe(200);
+      const invoke = JSON.parse(
+        Buffer.from(JSON.parse(bedrock.upstream.body).input.invokeModel.body, "base64").toString("utf8"),
+      );
+      expect(invoke.thinking, path).toEqual(thinking);
+      expect(invoke, path).not.toHaveProperty("anthropic_beta");
+    }
+
+    for (const model of [VERTEX, BEDROCK_MANTLE_ONLY]) {
+      const counted = await send("/v1/messages/count_tokens", { model, ...body }, beta).catch(() => undefined);
+      const sent = counted?.upstream ?? upstream!.received.at(-1)!;
+      expect(sent.headers["anthropic-beta"], model).toBe(beta);
+      expect(JSON.parse(sent.body).thinking.block_binding, model).toEqual(block_binding);
+    }
+  });
+
   // Vertex AI reads betas from the header. Chat to Claude there sends the
   // provider key's `anthropic-beta` (its `default_headers`, or else the
   // forwarded caller's) filtered to the betas Vertex AI takes.
@@ -847,6 +916,22 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       expect(sent.status, sent.text).toBe(200);
       const body = JSON.parse(sent.upstream.body);
       expect(body.messages[2].content[0].content[1], model).toEqual(BASE64_IMAGE);
+    }
+  });
+
+  test("the exported request is the one the platform was sent", async (ctx) => {
+    if (skip(ctx)) return;
+    const image = { type: "image", source: { type: "url", url: `http://localhost:${upstream!.port}/img.png` } };
+    for (const model of [BEDROCK, VERTEX]) {
+      for (const stream of [false, true]) {
+        const sent = await send("/v1/messages", agentTurn(model, stream, image));
+        expect(sent.status, sent.text).toBe(200);
+        const row = await usageRow(sent.requestId);
+        const exported = JSON.parse(row.get("input_messages") ?? "[]");
+        expect(exported, `${model} stream=${stream}`).toHaveLength(3);
+        // The downloaded image, not the URL the caller sent.
+        expect(exported[2].parts[0].response[1].source).toMatchObject({ type: "base64", media_type: "image/png" });
+      }
     }
   });
 
@@ -924,6 +1009,15 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
       expect(input).not.toHaveProperty("converse");
       return JSON.parse(Buffer.from(input.invokeModel.body, "base64").toString("utf8"));
     };
+    // The betas the counted body needs go along, the caller's others do not.
+    const withFeatures = await send("/v1/messages/count_tokens", { model: BEDROCK, ...COUNTED_FEATURES }, COUNTED_BETAS);
+    expect(withFeatures.status, withFeatures.text).toBe(200);
+    const featured = JSON.parse(
+      Buffer.from(JSON.parse(withFeatures.upstream.body).input.invokeModel.body, "base64").toString("utf8"),
+    );
+    expect(featured.anthropic_beta).toEqual(["computer-use-2025-01-24", "context-management-2025-06-27"]);
+    expect(featured.context_management).toEqual(COUNTED_FEATURES.context_management);
+
     const plain = await counted((text) => text);
     const blocks = await counted((text) => [{ type: "text", text }]);
     expect(plain.thinking).toEqual({ type: "enabled", budget_tokens: 2048 });
@@ -953,12 +1047,28 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     expect(String(mantle.headers.authorization)).toMatch(
       /^AWS4-HMAC-SHA256 Credential=AKIA-native-messages\/\d{8}\/us-west-2\/bedrock\/aws4_request/,
     );
+    expect(mantle.headers["anthropic-beta"]).toBeUndefined();
     expect(JSON.parse(mantle.body)).toEqual({
       model: "anthropic.claude-opus-5-5",
       system: "Be brief.",
       thinking: { type: "enabled", budget_tokens: 2048 },
       messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
     });
+
+    const featured = await fetch(`${app!.proxyUrl}/v1/messages/count_tokens`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${CALLER}`,
+        "content-type": "application/json",
+        "anthropic-beta": COUNTED_BETAS,
+      },
+      body: JSON.stringify({ model: BEDROCK_MANTLE_ONLY, ...COUNTED_FEATURES }),
+    });
+    expect(featured.status, await featured.text()).toBe(200);
+    const counted = upstream!.received.at(-1)!;
+    expect(counted.path).toBe("/anthropic/v1/messages/count_tokens");
+    expect(counted.headers["anthropic-beta"]).toBe("computer-use-2025-01-24,context-management-2025-06-27");
+    expect(JSON.parse(counted.body)).toEqual({ model: "anthropic.claude-opus-5-5", ...COUNTED_FEATURES });
   });
 
   test("a platform that cannot count a model's tokens hands count_tokens to the group's next target", async (ctx) => {
@@ -1113,5 +1223,11 @@ describe("Claude on Amazon Bedrock and Vertex AI on their own Messages routes", 
     expect(body).not.toHaveProperty("gateway_unknown_field");
     expect(body.metadata).toEqual({ user_id: "u-1" });
     expect(body.system[0].cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+    expect(sent.upstream.headers["anthropic-beta"]).toBeUndefined();
+
+    // Only the betas the body needs.
+    const featured = await send("/v1/messages/count_tokens", { model: VERTEX, ...COUNTED_FEATURES }, COUNTED_BETAS);
+    expect(featured.status, featured.text).toBe(200);
+    expect(featured.upstream.headers["anthropic-beta"]).toBe("computer-use-2025-01-24,context-management-2025-06-27");
   });
 });

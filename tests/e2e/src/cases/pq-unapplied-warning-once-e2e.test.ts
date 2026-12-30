@@ -144,6 +144,8 @@ describe("provider_key.tls.post_quantum_key_exchange=false on Bedrock", () => {
         );
       });
     });
+    upstream.keepAliveTimeout = 120_000;
+    upstream.headersTimeout = 125_000;
     await new Promise<void>((r) => upstream!.listen(0, "127.0.0.1", r));
     const addr = upstream.address();
     if (addr === null || typeof addr === "string") throw new Error("no upstream port");

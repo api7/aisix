@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
@@ -114,6 +114,14 @@ describe("videos e2e: unified submit/poll/content surface", () => {
             },
             usage: { duration: 8 },
             request_id: "req-poll-02",
+          },
+        },
+        // How wan2.5 and earlier report the duration.
+        {
+          nonStreamBody: {
+            output: { task_id: "task-happy-01", task_status: "SUCCEEDED" },
+            usage: { video_count: 1, video_duration: 5, video_ratio: "1280*720" },
+            request_id: "req-poll-03",
           },
         },
       ],
@@ -273,6 +281,7 @@ describe("videos e2e: unified submit/poll/content surface", () => {
     expect(content.headers.get("location")).toBe(
       "https://cdn.example.com/videos/task-happy-01.mp4",
     );
+    expect(await (await getVideo(id)).json()).toMatchObject({ status: "completed", seconds: "5" });
   });
 
   test("model rpm=1: second submit is a gateway 429; polling stays exempt", async (ctx) => {
@@ -310,6 +319,63 @@ describe("videos e2e: unified submit/poll/content surface", () => {
       const polled = (await poll.json()) as { object?: unknown };
       expect(polled.object).toBe("video");
     }
+  });
+
+  test("a poll refused by an exhausted provider-key budget leaves the caller's limit alone", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const upstream = await startOpenAiUpstream({
+      nonStreamBody: { output: { task_id: "task-budget", task_status: "RUNNING" }, request_id: "r" },
+    });
+    upstreams.push(upstream);
+    const pk = await seed.createProviderKey({
+      display_name: "videos-e2e-budget-pk", api_key: "sk-mock", api_base: upstream.baseUrl, provider: "alibaba",
+    });
+    const model = await seed.createModel({
+      display_name: "videos-e2e-budget-model", provider: "alibaba", model_name: "wan-mock", provider_key_id: pk.id,
+    });
+    const now = new Date();
+    const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const budget = randomUUID();
+    await seed.update("budgets", budget, {
+      scope: "provider_key", scope_ref: pk.id, period: "month",
+      exhausted: {
+        period_start: start.toISOString().replace(".000Z", "Z"),
+        reason: { scope: "provider_key", scope_ref: pk.id, message: "out" },
+      },
+    });
+    // Each key is written after the budget change it stands for.
+    const addKey = async (extra: Record<string, unknown>) => {
+      const secret = `sk-${randomUUID()}`;
+      const { id } = await seed!.createApiKey({
+        key_hash: createHash("sha256").update(secret).digest("hex"), allowed_models: ["*"], ...extra,
+      });
+      await waitConfigPropagation(async () => {
+        const res = await fetch(`${app!.proxyUrl}/v1/models`, {
+          headers: { authorization: `Bearer ${secret}` },
+        });
+        await res.arrayBuffer();
+        return res.status === 200;
+      });
+      return { id, secret };
+    };
+    await awaitWindowHeadroom();
+    const caller = await addKey({ rate_limit: { rpm: 1 } });
+    const poll = async () => {
+      const res = await fetch(
+        `${app!.proxyUrl}/v1/videos/${signedVideoId(model.id, "wan-mock", "task-budget", caller.id)}`,
+        { headers: { authorization: `Bearer ${caller.secret}` } },
+      );
+      return { status: res.status, text: await res.text() };
+    };
+
+    const refused = await poll();
+    expect(refused.text).toContain("budget_exceeded");
+    expect(upstream.receivedRequests).toHaveLength(0);
+    await seed.delete("budgets", budget);
+    await addKey({});
+    const served = await poll();
+    expect(served.status, served.text).toBe(200);
+    expect((await poll()).status).toBe(429);
   });
 
   test("unknown video id: 404 without contacting any upstream", async (ctx) => {

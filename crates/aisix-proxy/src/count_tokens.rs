@@ -2,7 +2,7 @@
 //!
 //! - `POST /v1/messages/count_tokens` (Anthropic)
 //! - `POST /v1/responses/input_tokens` (OpenAI)
-//! - `POST /v1beta/models/{model}:countTokens` (Gemini), entered from
+//! - `POST /v1beta/models/{model}:countTokens` and its `/v1` spelling (Gemini), entered from
 //!   `gemini::entry`
 //!
 //! Coding agents size their context with these, some of them dozens of times
@@ -53,7 +53,7 @@ use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use crate::auth::AuthenticatedKey;
+use crate::auth::{AnthropicAuth, AuthenticatedKey};
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::responses_affinity::ContextAffinity;
@@ -118,6 +118,15 @@ impl CountRequest {
         }
     }
 
+    fn open_ids(&mut self, ids: &crate::job_ids::IdOpener<'_>) -> Result<(), ProxyError> {
+        let Payload::Responses(affinity) = &mut self.payload else {
+            return Ok(());
+        };
+        let (read, opened) = ContextAffinity::open_request(&mut self.body, ids);
+        *affinity = read;
+        opened
+    }
+
     fn additional_tools(&self) -> bool {
         aisix_gateway::tool_calls::responses_declares_additional_tools(&self.body)
     }
@@ -164,18 +173,11 @@ impl CountRequest {
 
 pub async fn count_tokens(
     State(state): State<ProxyState>,
-    auth: Result<AuthenticatedKey, ProxyError>,
+    AnthropicAuth(auth): AnthropicAuth,
     client: ClientContext,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    // Auth / body-extractor rejections must render the Anthropic-shape
-    // envelope so the Claude SDK's parser recognises them (#336) — same
-    // policy as /v1/messages.
-    let auth = match auth {
-        Ok(a) => a,
-        Err(e) => return e.into_anthropic_response(),
-    };
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     match body {
         Ok(Json(body)) => {
             let request = CountRequest {
@@ -203,14 +205,12 @@ pub async fn input_tokens(
     client: ClientContext,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     match body {
-        Ok(Json(mut body)) => {
-            // Before anything reads the body, as on `/v1/responses`.
-            let affinity = ContextAffinity::unwrap_request(&mut body);
+        Ok(Json(body)) => {
             let request = CountRequest {
                 body,
-                payload: Payload::Responses(affinity),
+                payload: Payload::Responses(ContextAffinity::default()),
             };
             serve(&state, auth, client, request, started).await
         }
@@ -281,6 +281,8 @@ async fn serve(
 
     // One snapshot for the whole request (#941) — see `embeddings`.
     let snapshot = state.load_dispatch_snapshot();
+    // Before anything reads the body, as on `/v1/responses`.
+    let opened = request.open_ids(&crate::job_ids::IdOpener::new(state, &snapshot, &auth));
 
     // Filled inside `dispatch`, so the failure branch — where a guardrail
     // block lands — stamps the enforced hits too (AISIX-Cloud#1330 / #1024).
@@ -292,6 +294,7 @@ async fn serve(
         &snapshot,
         &auth,
         &mut request,
+        opened,
         &request_id,
         &client,
         &mut screening,
@@ -337,8 +340,6 @@ async fn serve(
                 &routing.attempts,
                 false,
                 false,
-                Vec::new(),
-                crate::redact::RedactionCounts::new(),
                 &screening.audit,
             );
             emit_usage_event(
@@ -433,8 +434,6 @@ async fn serve(
                 &routing.attempts,
                 failed_terminal,
                 err.is_guardrail_block(),
-                screening.monitor_hits.clone(),
-                screening.redactions.clone(),
                 &screening.audit,
             );
             // A failed count_tokens is a request the operator has to be
@@ -457,6 +456,7 @@ async fn serve(
                     &client,
                     crate::usage_attr::applied_guardrails(&screening.audit),
                     crate::usage_attr::enforced_hits(&screening.audit),
+                    crate::usage_attr::monitor_hits(&screening.audit),
                     crate::usage_attr::guardrail_scores(&screening.audit),
                     crate::usage_attr::bypass_reason(&screening.audit),
                 );
@@ -502,30 +502,29 @@ async fn screen_input(
     request: &mut CountRequest,
     screening: &mut InputScreening,
 ) -> Result<(), ProxyError> {
+    use crate::redact::WholeText;
     use aisix_guardrails::Guardrail;
     let endpoint = request.endpoint();
-    let chain = state
-        .guardrail_index
-        .resolve(&aisix_guardrails::RequestContext {
-            passthrough_route_id: "",
-            model_id: &model_entry.id,
-            model_tags: Some(&model_entry.value.tags),
-            mcp_server_id: "",
-            api_key_id: &auth.entry.id,
-            team_id: auth.key().team_id.as_deref(),
-        });
+    let chain = state.resolve_guardrails(&aisix_guardrails::RequestContext {
+        passthrough_route_id: "",
+        model_id: &model_entry.id,
+        model_tags: Some(&model_entry.value.tags),
+        mcp_server_id: "",
+        api_key_id: &auth.entry.id,
+        team_id: auth.key().team_id.as_deref(),
+    });
     screening.applied = chain.applied().to_vec();
     screening.audit = chain.audit_log();
     if chain.is_empty() {
         return Ok(());
     }
     let body = &request.body;
-    let chat = match &request.payload {
+    let parsed = match &request.payload {
         // Fail closed on a body the scanner cannot read — see the same arm
         // in `messages.rs`. Only when some guardrail would both read the
         // request and refuse when it cannot evaluate it.
         Payload::Messages => match aisix_provider_anthropic::parse_inbound_request_for_scan(body) {
-            Ok(chat) => Cow::Owned(chat),
+            Ok(chat) => Some(chat),
             Err(err) => {
                 if !chain.refuses_unevaluable_input() {
                     tracing::debug!(
@@ -548,6 +547,8 @@ async fn screen_input(
                     error = %err,
                     "cannot scan the request body for guardrails; blocking",
                 );
+                crate::usage_attr::mask_unparsed_request(&chain, &mut request.body);
+                crate::usage_attr::note_failure_request(snapshot, || request.captured());
                 return Err(crate::error::guardrail_block_error(
                     "request",
                     None,
@@ -555,35 +556,55 @@ async fn screen_input(
                 ));
             }
         },
-        Payload::Responses(_) => {
-            Cow::Owned(crate::responses::responses_input_to_chat(model_name, body))
+        Payload::Responses(_) => Some(crate::responses::responses_input_to_chat(model_name, body)),
+        Payload::Gemini(_) if chain.runs_on_input() && crate::gemini::needs_policy_input(body) => {
+            Some(crate::gemini::policy_input(model_name, body)?)
         }
-        Payload::Gemini(_) if chain.runs_on_input() && crate::gemini::has_execution(body) => {
-            Cow::Owned(crate::gemini::policy_input(model_name, body)?)
-        }
-        Payload::Gemini(chat) => Cow::Borrowed(&**chat),
+        // Its chat form is already at hand.
+        Payload::Gemini(_) => None,
     };
-    let (verdict, monitor_hits) = chain.check_input_non_segment_observed(&chat).await;
-    drop(chat);
-    screening.monitor_hits = monitor_hits;
     // Same scan-only submission as the generation endpoints: they screen the
     // same body with the same chain and must reach the same verdict.
-    let signed_reasoning = match &request.payload {
+    let signed = match &request.payload {
         Payload::Messages => crate::redact::anthropic_signed_reasoning_texts(&request.body),
         Payload::Responses(_) => Vec::new(),
         Payload::Gemini(chat) => crate::redact::chat_signed_reasoning_texts(chat),
     };
-    let verdict = crate::redact::moderate_body_scanning(
-        &chain,
-        crate::redact::Direction::Input,
-        Some(model_name),
-        verdict,
-        &mut screening.redactions,
-        &mut screening.monitor_hits,
-        signed_reasoning,
-        |g| request.redact(g),
+    let screened = crate::redact::Screening {
+        chain: &chain,
+        dir: crate::redact::Direction::Input,
+        model: Some(model_name),
+        signed,
+        unreleased: Vec::new(),
+        joined: false,
+        redactions: &mut screening.redactions,
+        monitor_hits: &mut screening.monitor_hits,
+    }
+    .run(
+        &mut (&mut *request, parsed),
+        |(request, parsed), rewritten| {
+            let body = &request.body;
+            let reread = match (&request.payload, parsed) {
+                (Payload::Messages, Some(chat)) => {
+                    return crate::redact::anthropic_whole_text(body, chat, rewritten)
+                }
+                (_, Some(chat)) if !rewritten => return WholeText::Request(Cow::Borrowed(chat)),
+                (Payload::Gemini(chat), None) if !rewritten => {
+                    return WholeText::Request(Cow::Borrowed(chat))
+                }
+                (Payload::Gemini(_), Some(_)) => crate::gemini::policy_input(model_name, body),
+                (Payload::Gemini(_), None) => crate::gemini::translate(model_name, false, body),
+                _ => Ok(crate::responses::responses_input_to_chat(model_name, body)),
+            };
+            match reread {
+                Ok(chat) => WholeText::Request(Cow::Owned(chat)),
+                Err(_) => WholeText::raw_request(model_name, body),
+            }
+        },
+        |g, (request, _)| request.redact(g),
     )
     .await;
+    let verdict = screened.verdict;
     if let aisix_guardrails::GuardrailVerdict::Block {
         reason,
         guardrail_name,
@@ -611,10 +632,7 @@ async fn screen_input(
             unavailable.as_deref(),
         ));
     }
-    // Merged, not discarded: the generation endpoints merge the same pass
-    // into the counts their events report (#932).
-    crate::redact::merge_counts(&mut screening.redactions, request.redact(&chain));
-    if !screening.redactions.is_empty() {
+    if screened.rewritten {
         request.retranslate()?;
     }
     Ok(())
@@ -648,6 +666,8 @@ async fn dispatch(
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
     request: &mut CountRequest,
+    // Whether the caller may use the stored objects the request names.
+    opened: Result<(), ProxyError>,
     request_id: &str,
     client: &ClientContext,
     screening: &mut InputScreening,
@@ -681,8 +701,10 @@ async fn dispatch(
 
     // Client-IP allowlist gate (#557): reject before guardrails / upstream.
     crate::dispatch::check_ip_access(&model_entry.value, &client.source_ip)?;
+    crate::dispatch::refuse_ensemble(&model_entry.value)?;
     let semantic_routes =
         crate::semantic::authorize_routes(snapshot, &model_entry.value, &model_name, auth.key())?;
+    opened?;
 
     screen_input(
         state,
@@ -774,12 +796,13 @@ async fn dispatch(
     let fallback_statuses: &[u16] = plan.fallback_statuses(&model_entry.value);
 
     let is_routing_request = crate::dispatch_plan::is_routing_request(&model_entry.value);
-    *routing = crate::attempt::RoutingTelemetry::for_request(&model_entry.value.display_name)
+    *routing = crate::attempt::RoutingTelemetry::for_token_count(&model_entry.value.display_name)
         .with_trace(client.trace.clone());
     let mut last_err: Option<ProxyError> = None;
     'targets: for (target_idx, target) in attempt_models.iter().enumerate() {
         crate::dispatch::prepare_target_model(&state.hub, snapshot, &target.model).await;
         let pk_id = target.model.provider_key_id.clone().unwrap_or_default();
+        crate::attribution::note_target(&target.model, &pk_id);
         // The routing target's name on the attempt record; empty for a
         // direct model, whose `model_id` already identifies it.
         let target_model = if is_routing_request {
@@ -820,7 +843,7 @@ async fn dispatch(
                 });
                 tokio::time::sleep(crate::routing::retry_backoff(attempt_idx as u32, hint)).await;
             }
-            let (index, kind) = routing.begin_attempt(attempt_target);
+            let (index, kind) = routing.begin_attempt(&state.runtime_status, attempt_target);
             // An over-budget target is skipped for the remaining ones, as
             // the generation endpoints do. Its rate limits do not apply.
             if let Err(e) = crate::quota::check_attempt_budget(
@@ -867,6 +890,7 @@ async fn dispatch(
                                 crate::attempt::ms_since(attempt_started)
                             },
                             dispatched: !local,
+                            request_error: false,
                         },
                     );
                     // Only when it parses: an empty value would hurt log
@@ -912,18 +936,21 @@ async fn dispatch(
                             error_message,
                             latency_ms: crate::attempt::ms_since(attempt_started),
                             dispatched: crate::attempt::attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     let retryable = matches!(
                         &e,
                         ProxyError::Bridge(be) if crate::routing::is_retryable(be, retry_on_429, fallback_statuses)
                     );
+                    let moves_on =
+                        retryable || crate::routing::target_unusable(snapshot, &target.model, &e);
                     crate::routing::log_attempt_failure(
                         request_id,
                         &target.model.display_name,
                         attempt_idx + 1,
                         &e,
-                        retryable,
+                        moves_on,
                         fallback_statuses,
                     );
                     // See `RetryBudget::covers`: a default budget skips
@@ -938,11 +965,12 @@ async fn dispatch(
                     // there moves on to the group's next target rather than
                     // ending the request a target behind it could have
                     // answered.
-                    let moves_on = has_fallback
-                        && matches!(&e, ProxyError::Bridge(_))
-                        && attempt.platform_may_not_count();
+                    let moves_on = moves_on
+                        || (has_fallback
+                            && matches!(&e, ProxyError::Bridge(_))
+                            && attempt.platform_may_not_count());
                     last_err = Some(e);
-                    if !retryable && !moves_on {
+                    if !moves_on {
                         return Err(last_err.unwrap_or(ProxyError::ProviderUnavailable));
                     }
                     if !retryable || !budget_covers {
@@ -1015,6 +1043,7 @@ fn emit_usage_event(
     }
     crate::usage_attr::apply_pk_telemetry(&mut event, pk);
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
+    crate::usage_attr::report_findings(&mut event, true, &screening.audit);
     let usage_model =
         crate::usage_attr::usage_event_model_label(snap, &event.requested_model).into_owned();
     crate::usage_attr::emit_usage(
@@ -1105,7 +1134,6 @@ mod tests {
             expose_debug_headers: false,
             tls: None,
             listeners: Vec::new(),
-            thread_per_core: None,
             workers: None,
         }
     }

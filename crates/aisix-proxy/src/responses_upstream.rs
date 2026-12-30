@@ -20,11 +20,14 @@
 //! `thinking_blocks` ([`seal_message`], [`open_replayed`]).
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use aisix_core::ApiSurface;
-use aisix_gateway::reasoning_envelope::{is_envelope, EnvelopeKey, TurnState};
+use aisix_gateway::conversation_fields::{is_conversation_field, Wire};
+use aisix_gateway::json_keep::{self, Keep};
+use aisix_gateway::reasoning_envelope::{holds_nothing, is_envelope, EnvelopeKey, TurnState};
 use aisix_gateway::reasoning_state::{
     Publisher, RawWire, ReasoningBlock, ReasoningDelta, ReasoningItem, ReasoningOrigin,
 };
@@ -32,13 +35,14 @@ use aisix_gateway::tool_calls::{legacy_functions_as_tools, LegacyFunctionCalling
 use aisix_gateway::url_cache::EndpointUrl;
 use aisix_gateway::{
     Bridge, BridgeContext, BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatFormat,
-    ChatMessage, ChatResponse, FinishReason, Role, ServiceTier, SseDecoder, SseEvent, UpstreamWire,
-    UsageStats,
+    ChatMessage, ChatResponse, FinishReason, Logprobs, Role, ServiceTier, SseDecoder, SseEvent,
+    UpstreamWire, UsageStats,
 };
 use async_trait::async_trait;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use futures::StreamExt;
 use serde_json::{json, Map, Value};
+use sha2::Digest as _;
 
 pub(crate) fn bridge(azure: bool) -> Arc<dyn Bridge> {
     static OPENAI: LazyLock<Arc<dyn Bridge>> =
@@ -99,9 +103,12 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
-        let (resp, legacy) = self.send(req, ctx, false).await?;
+        let started = Instant::now();
+        let (resp, legacy, image_tool) = self.send(req, ctx, false).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
-        let body: Value = aisix_gateway::decode_success_body(resp, self.wire()).await?;
+        let body: ResponseBody =
+            aisix_gateway::decode_success_body(resp, self.wire(), started).await?;
+        image_tool.record(&body.0);
         let response = response_into_chat(body, &ctx.provider_key_id, self.wire())?;
         Ok(legacy.reply(response))
     }
@@ -111,11 +118,11 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
-        let (resp, legacy) = self.send(req, ctx, true).await?;
+        let (resp, legacy, image_tool) = self.send(req, ctx, true).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
         let stream = event_stream(
             aisix_gateway::upstream_sse_stream(resp),
-            ctx.provider_key_id.clone(),
+            image_tool,
             self.wire(),
         );
         Ok(legacy.reply_stream(Box::pin(stream)))
@@ -128,20 +135,31 @@ impl ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
         streaming: bool,
-    ) -> Result<(reqwest::Response, LegacyFunctionCalling), BridgeError> {
+    ) -> Result<(reqwest::Response, LegacyFunctionCalling, ImageToolCall), BridgeError> {
         let pk = &ctx.provider_key;
         let model = upstream_model(ctx)?;
+        if let Some(choice) = req.extra.get("tool_choice") {
+            aisix_gateway::tool_calls::check_allowed_tools(choice)?;
+        }
         let (req, legacy) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        check_request(&req)?;
         let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
         drop(req);
         if let Some(r) = pk.request.as_ref() {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut body, r);
         }
+        let mut image_tool = ImageToolCall {
+            model: crate::hosted_tools::image_tool_model(&body).map(str::to_owned),
+            caller_credential: false,
+            provider_key_id: ctx.provider_key_id.clone(),
+            provider_key_tags: pk.tags.clone(),
+        };
         let bytes =
             aisix_gateway::json_body(&body).map_err(|e| BridgeError::Config(e.to_string()))?;
         drop(body);
 
+        let token_started = Instant::now();
         let (url, auth) = if self.azure {
             let url = aisix_provider_azure_openai::endpoint_url(
                 &ctx.provider_key_id,
@@ -149,17 +167,23 @@ impl ResponsesChatBridge {
                 model,
                 aisix_provider_azure_openai::AzureOperation::Responses,
             )?;
-            let credential = aisix_provider_azure_openai::resolve_credential(&pk.api_key).await?;
+            let credential =
+                aisix_provider_azure_openai::resolve_credential(&pk.api_key, ctx.deadline).await?;
             (url, aisix_provider_azure_openai::auth_header(&credential)?)
         } else {
             openai_route(ctx, "proxy/responses", "/responses")?
         };
+        let deadline = ctx
+            .deadline
+            .map(|d| d.saturating_sub(token_started.elapsed()));
         let headers = request_headers(ctx, auth, streaming)?;
+        image_tool.caller_credential =
+            aisix_gateway::response_tap::upstream_used_caller_credential();
 
         let client = crate::http_client::client_for(pk.upstream_connection().as_ref());
         let mut request = url.post_on(&client).headers(headers).body(bytes);
         if !streaming {
-            if let Some(deadline) = ctx.deadline {
+            if let Some(deadline) = deadline {
                 request = request.timeout(deadline);
             }
         }
@@ -170,15 +194,40 @@ impl ResponsesChatBridge {
         )
         .await?;
         let connect = if streaming { ctx.deadline } else { None };
-        let resp = crate::stream_timeout::send_prepared(prepared, connect, Instant::now()).await?;
+        let resp =
+            crate::stream_timeout::send_prepared(prepared, connect.and(deadline), Instant::now())
+                .await?;
         if resp.status().is_success() {
-            return Ok((resp, legacy));
+            return Ok((resp, legacy, image_tool));
         }
         let azure = self.azure;
         Err(aisix_gateway::upstream_error_within(connect, resp, |resp| {
             crate::dispatch::held_route_http_error(azure, resp)
         })
         .await)
+    }
+}
+
+/// The upstream call an answer's image tool usage is recorded for.
+#[derive(Default)]
+struct ImageToolCall {
+    /// The image model the request named.
+    model: Option<String>,
+    provider_key_id: String,
+    /// The call went out on the caller's own credential.
+    caller_credential: bool,
+    provider_key_tags: aisix_core::Tags,
+}
+
+impl ImageToolCall {
+    fn record(&self, answer: &Value) {
+        crate::attribution::record_call_image_tool_usage(
+            answer,
+            self.model.as_deref(),
+            &self.provider_key_id,
+            self.caller_credential,
+            &self.provider_key_tags,
+        );
     }
 }
 
@@ -232,12 +281,16 @@ fn request_headers(
             HeaderValue::from_static("text/event-stream"),
         );
     }
-    aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx())
-        .note_auth_source(auth_name.as_str());
+    aisix_gateway::apply_request_headers(&mut headers, &ctx.header_ctx(), auth_name.as_str());
     Ok(headers)
 }
 
 // ─── Token counting ─────────────────────────────────────────────────────────
+
+/// Whether `host` is OpenAI's own API, a regional endpoint included.
+pub(crate) fn is_openai_host(host: &str) -> bool {
+    host == "api.openai.com" || host.ends_with(".api.openai.com")
+}
 
 /// A vendor whose API counts a Responses request at
 /// `/responses/input_tokens`.
@@ -251,9 +304,8 @@ impl CountApi {
     /// The vendor whose own API host `host` is.
     pub(crate) fn of_host(host: &str) -> Option<Self> {
         match host {
-            "api.openai.com" => Some(Self::OpenAi),
             "api.mistral.ai" => Some(Self::Mistral),
-            _ if host.ends_with(".api.openai.com") => Some(Self::OpenAi),
+            _ if is_openai_host(host) => Some(Self::OpenAi),
             _ => None,
         }
     }
@@ -285,14 +337,16 @@ impl CountApi {
         let model = upstream_model(ctx)?;
         let (req, _) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        check_request(&req)?;
         let mut body = build_request(&req, model, &ctx.provider_key_id, false);
         drop(req);
         // A summary is output, and asking for one is refused on accounts
         // that may still count.
         if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
-            reasoning.remove("summary");
+            reasoning.shift_remove("summary");
             if reasoning.is_empty() {
-                body.as_object_mut().and_then(|b| b.remove("reasoning"));
+                body.as_object_mut()
+                    .and_then(|b| b.shift_remove("reasoning"));
             }
         }
         Self::apply_overrides(&mut body, ctx);
@@ -359,7 +413,8 @@ impl CountApi {
         if !resp.status().is_success() {
             return Err(crate::dispatch::held_route_http_error(false, resp).await);
         }
-        let answer: Value = aisix_gateway::decode_success_body(resp, UpstreamWire::OpenAI).await?;
+        let answer: Value =
+            aisix_gateway::decode_success_body(resp, UpstreamWire::OpenAI, started).await?;
         answer
             .get("input_tokens")
             .and_then(Value::as_u64)
@@ -376,6 +431,12 @@ fn upstream_model(ctx: &BridgeContext) -> Result<&str, BridgeError> {
 }
 
 // ─── Request ────────────────────────────────────────────────────────────────
+
+/// The smallest `max_output_tokens` the Responses API takes.
+const MIN_OUTPUT_TOKENS: u64 = 16;
+
+/// The longest `call_id` the Responses API takes.
+const MAX_CALL_ID_CHARS: usize = 64;
 
 /// Chat request fields the Responses API has no place for.
 const DROPPED_FIELDS: &[&str] = &[
@@ -410,6 +471,41 @@ const MAPPED_FIELDS: &[&str] = &[
     "text",
 ];
 
+/// Refuse what [`build_request`] would leave out of the body: `tools` and
+/// `response_format` of the wrong shape, which the upstream then never gets
+/// to refuse.
+fn check_request(req: &ChatFormat) -> Result<(), BridgeError> {
+    aisix_gateway::structured_output::response_format(req)?;
+    let tools = match req.extra.get("tools") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(tools)) => tools,
+        Some(_) => return Err(BridgeError::InvalidRequest("tools must be an array".into())),
+    };
+    for (i, tool) in tools.iter().enumerate() {
+        let invalid = |what: &str| BridgeError::InvalidRequest(format!("tools[{i}]{what}"));
+        if !tool.is_object() {
+            return Err(invalid(" must be an object"));
+        }
+        let Some(kind @ ("function" | "custom")) = tool.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let definition = tool
+            .get(kind)
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid(&format!(".{kind} is required")))?;
+        if !definition.get("name").is_some_and(Value::is_string) {
+            return Err(invalid(&format!(".{kind}.name is required")));
+        }
+        if definition
+            .get("parameters")
+            .is_some_and(|p| !p.is_null() && !p.is_object())
+        {
+            return Err(invalid(&format!(".{kind}.parameters must be an object")));
+        }
+    }
+    Ok(())
+}
+
 /// The Responses request body for `req`, sent to `model` through the key
 /// `provider_key`.
 fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: bool) -> Value {
@@ -430,6 +526,12 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
         .cloned()
         .or_else(|| req.max_tokens.map(Value::from));
     if let Some(cap) = cap {
+        // The Responses API refuses a cap below 16, which the other two
+        // protocols take (Claude Code probes a model with 1).
+        let cap = match cap.as_u64() {
+            Some(1..MIN_OUTPUT_TOKENS) => MIN_OUTPUT_TOKENS.into(),
+            _ => cap,
+        };
         body.insert("max_output_tokens".into(), cap);
     }
     if let Some(t) = req.temperature {
@@ -453,7 +555,7 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
                 .get_mut("user_location")
                 .and_then(Value::as_object_mut)
             {
-                if let Some(Value::Object(approximate)) = location.remove("approximate") {
+                if let Some(Value::Object(approximate)) = location.shift_remove("approximate") {
                     location.extend(approximate);
                 }
             }
@@ -525,12 +627,8 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
     if let Some(top) = extra.get("top_logprobs").filter(|v| !v.is_null()) {
         body.insert("top_logprobs".into(), top.clone());
     }
-    let mut seen = Vec::with_capacity(include.len());
-    include.retain(|v| {
-        let new = !seen.contains(v);
-        seen.push(v.clone());
-        new
-    });
+    let mut seen = HashSet::with_capacity(include.len());
+    include.retain(|v| seen.insert(v.clone()));
     if !include.is_empty() {
         body.insert("include".into(), include.into());
     }
@@ -538,6 +636,7 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
     for (key, value) in extra {
         if !DROPPED_FIELDS.contains(&key.as_str())
             && !MAPPED_FIELDS.contains(&key.as_str())
+            && !is_conversation_field(Wire::Responses, key)
             && !body.contains_key(key)
         {
             body.insert(key.clone(), value.clone());
@@ -560,7 +659,7 @@ fn build_request(req: &ChatFormat, model: &str, provider_key: &str, streaming: b
 /// the reasoning items it carries from `provider_key`'s upstream, its text
 /// as an assistant message, then its tool calls.
 fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
-    let custom_calls: Vec<&str> = messages
+    let custom_calls: HashSet<&str> = messages
         .iter()
         .filter(|m| m.role == Role::Assistant)
         .filter_map(|m| m.extra.get("tool_calls").and_then(Value::as_array))
@@ -572,9 +671,18 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
     for m in messages {
         match m.role {
             Role::Assistant => {
-                items.extend(restored_reasoning(m, provider_key));
-                if let Some(text) = m.text().filter(|t| !t.is_empty()) {
-                    items.push(json!({"type": "message", "role": "assistant", "content": text}));
+                let (phases, reasoning): (Vec<_>, Vec<_>) =
+                    restored_state(m, provider_key).partition(|item| item["type"] == "message");
+                items.extend(reasoning);
+                if let Some(text) = m.text() {
+                    items.extend(phased_messages(&text, &phases));
+                }
+                if let Some(refusal) = refusal(m) {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "refusal", "refusal": refusal}],
+                    }));
                 }
                 for call in m
                     .extra
@@ -597,12 +705,14 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
                     ),
                     _ => m.content_str().into_owned().into(),
                 };
-                let kind = if custom_calls.contains(&call_id.as_str()) {
+                let kind = if custom_calls.contains(call_id.as_str()) {
                     "custom_tool_call_output"
                 } else {
                     "function_call_output"
                 };
-                items.push(json!({"type": kind, "call_id": call_id, "output": output}));
+                items.push(
+                    json!({"type": kind, "call_id": self::call_id(&call_id), "output": output}),
+                );
             }
             role => {
                 let role = match role {
@@ -626,8 +736,37 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
     items
 }
 
-/// The `reasoning` items `provider_key`'s upstream returned on this turn.
-fn restored_reasoning<'a>(
+/// What an assistant turn refused with: its `refusal` field, else its
+/// `refusal` content parts.
+fn refusal(m: &ChatMessage) -> Option<String> {
+    let field = m.extra.get("refusal").and_then(Value::as_str);
+    let text = match field.filter(|r| !r.is_empty()) {
+        Some(refusal) => refusal.to_owned(),
+        None => m
+            .content_blocks
+            .iter()
+            .flatten()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("refusal"))
+            .filter_map(|p| p.get("refusal").and_then(Value::as_str))
+            .collect(),
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// `id` as a `call_id`: one longer than the API takes, from an upstream that
+/// writes the function's name into it, becomes a digest of itself, so a call
+/// and its result still match.
+fn call_id(id: &str) -> Cow<'_, str> {
+    use sha2::Digest as _;
+    if id.chars().nth(MAX_CALL_ID_CHARS).is_none() {
+        return Cow::Borrowed(id);
+    }
+    Cow::Owned(hex::encode(sha2::Sha256::digest(id.as_bytes())))
+}
+
+/// The `reasoning` items `provider_key`'s upstream returned on this turn, and
+/// the [`message_phase`] carried beside them.
+fn restored_state<'a>(
     m: &'a ChatMessage,
     provider_key: &'a str,
 ) -> impl Iterator<Item = Value> + 'a {
@@ -647,7 +786,10 @@ fn restored_reasoning<'a>(
 }
 
 fn function_call_item(call: &Value) -> Value {
-    let id = call.get("id").cloned().unwrap_or_default();
+    let id = match call.get("id") {
+        Some(Value::String(id)) => call_id(id).into(),
+        id => id.cloned().unwrap_or_default(),
+    };
     if call.get("type").and_then(Value::as_str) == Some("custom") {
         let custom = call.get("custom");
         return json!({
@@ -670,6 +812,14 @@ fn function_call_item(call: &Value) -> Value {
 /// part has no input slot (the turn's reasoning state travels as reasoning
 /// items); a part this translation does not know is sent as it is.
 fn content_part(part: &Value, role: Role) -> Option<Value> {
+    let mut out = translated_part(part, role)?;
+    if let Some(breakpoint) = part.get("prompt_cache_breakpoint") {
+        out["prompt_cache_breakpoint"] = breakpoint.clone();
+    }
+    Some(out)
+}
+
+fn translated_part(part: &Value, role: Role) -> Option<Value> {
     match part.get("type").and_then(Value::as_str).unwrap_or_default() {
         "text" => Some(json!({
             "type": "input_text",
@@ -784,9 +934,7 @@ fn tool_choice(choice: &Value) -> Value {
             named(kind, choice).unwrap_or_else(|| choice.clone())
         }
         Some("allowed_tools") => {
-            let Some(allowed) = choice.get("allowed_tools") else {
-                return choice.clone();
-            };
+            let allowed = &choice["allowed_tools"];
             let tools: Vec<Value> = allowed
                 .get("tools")
                 .and_then(Value::as_array)
@@ -801,7 +949,7 @@ fn tool_choice(choice: &Value) -> Value {
                 .collect();
             json!({
                 "type": "allowed_tools",
-                "mode": allowed.get("mode").cloned().unwrap_or("auto".into()),
+                "mode": allowed["mode"],
                 "tools": tools,
             })
         }
@@ -834,8 +982,9 @@ fn text_format(format: &Value, gateway_strict_schema: bool) -> Option<Value> {
 
 /// The input item a returned `reasoning` item goes back as on a later turn:
 /// its id, which the upstream resolves, its summary, and its
-/// `encrypted_content` when the upstream returned one. An item with
-/// neither an id nor encrypted content is not replayed.
+/// `encrypted_content` and raw reasoning text (`content`) when the upstream
+/// returned them. An item with neither an id nor encrypted content is not
+/// replayed.
 fn replayable(item: &Value) -> Option<Value> {
     let encrypted = item
         .get("encrypted_content")
@@ -855,7 +1004,78 @@ fn replayable(item: &Value) -> Option<Value> {
     if let Some(encrypted) = encrypted {
         out.insert("encrypted_content".into(), encrypted.clone());
     }
+    if let Some(content) = item.get("content").filter(|c| !holds_nothing(c)) {
+        out.insert("content".into(), content.clone());
+    }
     Some(Value::Object(out))
+}
+
+/// The `phase` (`commentary`, `final_answer`) of an output `message` item, to
+/// be carried beside the turn's reasoning state: the API asks for it back on
+/// the replayed message, and no other protocol has a place for it. A turn's
+/// messages become one text, in which this one follows `before`.
+fn message_phase(item: &Value, before: &TextSoFar, provider_key: &str) -> Option<ReasoningItem> {
+    let phase = item.get("phase").and_then(Value::as_str)?;
+    (item.get("type").and_then(Value::as_str) == Some("message")).then(|| {
+        ReasoningItem::raw(
+            origin(provider_key),
+            RawWire::Responses,
+            json!({"type": "message", "phase": phase, "start": before.len, "before": before.digest()}),
+        )
+    })
+}
+
+/// The answer text ahead of a message: its length and digest, by which the
+/// replayed text is known to still divide there.
+#[derive(Default)]
+struct TextSoFar {
+    len: usize,
+    hash: sha2::Sha256,
+}
+
+impl TextSoFar {
+    fn push(&mut self, text: &str) {
+        self.len += text.len();
+        self.hash.update(text);
+    }
+
+    fn digest(&self) -> String {
+        hex::encode(self.hash.clone().finalize())
+    }
+}
+
+/// An assistant turn's text as the messages it was made of, each with the
+/// phase [`message_phase`] carried for it. A text that was rewritten since (by
+/// a guardrail or the client) is one message, with the last phase.
+fn phased_messages(text: &str, phases: &[Value]) -> Vec<Value> {
+    let message = |part: &str, phase: Option<&Value>| {
+        let mut item = json!({"type": "message", "role": "assistant", "content": part});
+        if let Some(carried) = phase {
+            item["phase"] = carried["phase"].clone();
+        }
+        item
+    };
+    let mut before = TextSoFar::default();
+    let mut messages = Vec::new();
+    let mut current = None;
+    for phase in phases {
+        let start = phase["start"].as_u64().unwrap_or_default() as usize;
+        let part = text.get(before.len..start);
+        before.push(part.unwrap_or_default());
+        if part.is_none() || phase["before"] != before.digest() {
+            messages.clear();
+            messages.extend((!text.is_empty()).then(|| message(text, phases.last())));
+            return messages;
+        }
+        messages.extend(
+            part.filter(|part| !part.is_empty())
+                .map(|part| message(part, current)),
+        );
+        current = Some(phase);
+    }
+    let rest = &text[before.len..];
+    messages.extend((!rest.is_empty()).then(|| message(rest, current)));
+    messages
 }
 
 fn origin(provider_key: &str) -> ReasoningOrigin {
@@ -884,32 +1104,68 @@ fn reasoning_item_text(item: &Value) -> String {
 
 const REASONING_SEPARATOR: &str = "\n\n";
 
+/// A part or a delta event with its `logprobs` left as text, for
+/// [`token_logprobs`].
+const TEXT_PART: Keep = Keep::Except(&[("logprobs", Keep::Text)]);
+
+/// A Responses answer, read whole but for its [`TEXT_PART`]s.
+struct ResponseBody(Value);
+
+impl<'de> serde::Deserialize<'de> for ResponseBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        const ITEM: Keep = Keep::Except(&[("content", Keep::Each(&TEXT_PART))]);
+        const BODY: Keep = Keep::Except(&[("output", Keep::Each(&ITEM))]);
+        serde::de::DeserializeSeed::deserialize(BODY, d).map(Self)
+    }
+}
+
 /// The token log probabilities on an `output_text` part or delta event,
 /// which share the Chat Completions entry shape (`token`, `logprob`,
-/// `bytes`, `top_logprobs`).
-fn token_logprobs(value: &Value) -> impl Iterator<Item = Value> + '_ {
-    value
-        .get("logprobs")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .cloned()
+/// `bytes`, `top_logprobs`): the entries' JSON text, without the array's
+/// brackets.
+fn token_logprobs(part: &Value) -> Option<&str> {
+    let entries = part.get("logprobs")?.as_str()?;
+    let entries = entries.strip_prefix('[')?.strip_suffix(']')?.trim();
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// A choice's `logprobs` in the Chat Completions shape; `None` when the
 /// upstream returned none.
-fn chat_logprobs(content: Vec<Value>) -> Option<Value> {
-    (!content.is_empty()).then(|| json!({"content": content, "refusal": null}))
+fn chat_logprobs(entries: &str) -> Option<Logprobs> {
+    if entries.is_empty() {
+        return None;
+    }
+    serde_json::from_str(&format!(r#"{{"content":[{entries}],"refusal":null}}"#)).ok()
 }
 
 /// A Responses `url_citation` annotation in the Chat Completions shape.
-fn chat_annotation(annotation: &Value) -> Option<Value> {
+/// Responses counts its positions from the start of the text part, which is
+/// `offset` characters into the message Chat Completions counts from.
+fn chat_annotation(annotation: &Value, offset: u64) -> Option<Value> {
     if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
         return None;
     }
     let mut citation = annotation.as_object()?.clone();
-    citation.remove("type");
+    citation.shift_remove("type");
+    for position in ["start_index", "end_index"] {
+        if let Some(at) = citation.get(position).and_then(Value::as_u64) {
+            citation.insert(position.into(), (at + offset).into());
+        }
+    }
     Some(json!({"type": "url_citation", "url_citation": citation}))
+}
+
+/// An `image_generation_call` item's image as an element of the message's
+/// `images`, the shape a Gemini upstream's images are returned in.
+fn chat_image(item: &Value, index: usize) -> Option<Value> {
+    let data = item.get("result")?.as_str().filter(|d| !d.is_empty())?;
+    let format = item.get("output_format").and_then(Value::as_str);
+    let url = format!("data:image/{};base64,{data}", format.unwrap_or("png"));
+    Some(json!({
+        "type": "image_url",
+        "image_url": {"url": url, "detail": "auto"},
+        "index": index,
+    }))
 }
 
 fn chat_tool_call(item: &Value) -> Option<Value> {
@@ -995,7 +1251,7 @@ fn reported_error(error: Option<&Value>, wire: UpstreamWire) -> BridgeError {
 }
 
 fn response_into_chat(
-    raw: Value,
+    ResponseBody(raw): ResponseBody,
     provider_key: &str,
     wire: UpstreamWire,
 ) -> Result<ChatResponse, BridgeError> {
@@ -1012,12 +1268,15 @@ fn response_into_chat(
         _ => {}
     }
     let mut text = String::new();
-    let mut logprobs = Vec::new();
+    let mut logprobs = String::new();
     let mut refusal = String::new();
     let mut annotations = Vec::new();
     let mut reasoning = Vec::new();
     let mut calls = Vec::new();
     let mut items = Vec::new();
+    let mut images = Vec::new();
+    let mut phases = Vec::new();
+    let mut so_far = TextSoFar::default();
     for item in raw
         .get("output")
         .and_then(Value::as_array)
@@ -1026,6 +1285,7 @@ fn response_into_chat(
     {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
+                phases.extend(message_phase(item, &so_far, provider_key));
                 for part in item
                     .get("content")
                     .and_then(Value::as_array)
@@ -1034,16 +1294,23 @@ fn response_into_chat(
                 {
                     match part.get("type").and_then(Value::as_str) {
                         Some("output_text") => {
-                            text.push_str(
-                                part.get("text").and_then(Value::as_str).unwrap_or_default(),
-                            );
-                            logprobs.extend(token_logprobs(part));
+                            let offset = text.chars().count() as u64;
+                            let part_text =
+                                part.get("text").and_then(Value::as_str).unwrap_or_default();
+                            text.push_str(part_text);
+                            so_far.push(part_text);
+                            if let Some(entries) = token_logprobs(part) {
+                                if !logprobs.is_empty() {
+                                    logprobs.push(',');
+                                }
+                                logprobs.push_str(entries);
+                            }
                             annotations.extend(
                                 part.get("annotations")
                                     .and_then(Value::as_array)
                                     .into_iter()
                                     .flatten()
-                                    .filter_map(chat_annotation),
+                                    .filter_map(|a| chat_annotation(a, offset)),
                             );
                         }
                         Some("refusal") => refusal.push_str(
@@ -1064,6 +1331,7 @@ fn response_into_chat(
                     ReasoningItem::raw(origin(provider_key), RawWire::Responses, item)
                 }));
             }
+            Some("image_generation_call") => images.extend(chat_image(item, images.len())),
             _ => calls.extend(chat_tool_call(item)),
         }
     }
@@ -1083,13 +1351,20 @@ fn response_into_chat(
             .extra
             .insert("annotations".into(), annotations.into());
     }
+    if !images.is_empty() {
+        message.extra.insert("images".into(), images.into());
+    }
     let finish_reason = finish_reason(&raw, !calls.is_empty());
     if !calls.is_empty() {
         message.extra.insert("tool_calls".into(), calls.into());
     }
+    if !items.is_empty() {
+        items.extend(phases);
+    }
     message.reasoning_blocks = items;
     let usage = usage(&raw)?.unwrap_or_default();
     Ok(ChatResponse {
+        provider_fields: Default::default(),
         id: raw
             .get("id")
             .and_then(Value::as_str)
@@ -1102,7 +1377,7 @@ fn response_into_chat(
             .to_owned(),
         message,
         finish_reason,
-        logprobs: chat_logprobs(logprobs),
+        logprobs: chat_logprobs(&logprobs),
         more_choices: Vec::new(),
         usage,
         service_tier: service_tier(&raw),
@@ -1116,12 +1391,25 @@ struct StreamState {
     id: String,
     model: String,
     service_tier: Option<ServiceTier>,
-    provider_key: String,
+    image_tool: ImageToolCall,
     /// Output item id → (tool call index, whether arguments streamed).
     calls: Vec<(String, u32, bool)>,
     reasoning_items: u32,
+    /// The latest reasoning item, until the next output item tells whether a
+    /// message's `phase` goes with it.
+    held_reasoning: Option<ReasoningItem>,
     reasoning_streamed: bool,
     pending_separator: bool,
+    /// Characters of answer text streamed so far.
+    text_chars: u64,
+    text_so_far: TextSoFar,
+    /// The phase of a message that began after the reasoning state was sent,
+    /// until its text arrives.
+    pending_phase: Option<ReasoningItem>,
+    /// Where each text part, by its item and part index, starts in the
+    /// message.
+    part_starts: HashMap<(u64, u64), u64>,
+    images: usize,
     /// A terminal `response.completed` / `response.incomplete` arrived.
     finished: bool,
 }
@@ -1129,6 +1417,7 @@ struct StreamState {
 impl StreamState {
     fn chunk(&self, delta: ChatDelta) -> ChatChunk {
         ChatChunk {
+            provider_fields: Default::default(),
             id: self.id.clone(),
             model: self.model.clone(),
             choice_index: 0,
@@ -1139,6 +1428,23 @@ impl StreamState {
             service_tier: self.service_tier.clone(),
             accounting_usage: None,
         }
+    }
+
+    fn phase_of(&self, item: &Value) -> Option<ReasoningItem> {
+        message_phase(item, &self.text_so_far, &self.image_tool.provider_key_id)
+    }
+
+    fn state_chunk(&mut self, items: impl IntoIterator<Item = ReasoningItem>) -> ChatChunk {
+        let mut reasoning_blocks = Vec::new();
+        for item in items {
+            let index = self.reasoning_items;
+            self.reasoning_items += 1;
+            reasoning_blocks.push(ReasoningDelta { index, item });
+        }
+        self.chunk(ChatDelta {
+            reasoning_blocks,
+            ..Default::default()
+        })
     }
 
     fn call(&self, item_id: &str) -> Option<&(String, u32, bool)> {
@@ -1176,7 +1482,17 @@ impl StreamState {
     ) -> Result<Vec<ChatChunk>, BridgeError> {
         let str_of = |key: &str| event.get(key).and_then(Value::as_str).unwrap_or_default();
         let mut out = Vec::new();
-        match str_of("type") {
+        let kind = str_of("type");
+        if kind.starts_with("response.") {
+            if let Some(reasoning) = self.held_reasoning.take() {
+                let item = event.get("item").unwrap_or(&Value::Null);
+                let phase = self.phase_of(item);
+                out.push(self.state_chunk(std::iter::once(reasoning).chain(phase)));
+            } else if kind == "response.output_item.added" && self.reasoning_items > 0 {
+                self.pending_phase = self.phase_of(event.get("item").unwrap_or(&Value::Null));
+            }
+        }
+        match kind {
             "response.created" => {
                 let response = event.get("response").unwrap_or(&Value::Null);
                 self.id = response
@@ -1189,7 +1505,6 @@ impl StreamState {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .into();
-                self.service_tier = service_tier(response);
                 out.push(self.chunk(ChatDelta {
                     role: Some(Role::Assistant),
                     ..Default::default()
@@ -1239,16 +1554,19 @@ impl StreamState {
                 let item = event.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
                     Some("reasoning") => {
-                        if let Some(item) = replayable(item) {
-                            let index = self.reasoning_items;
-                            self.reasoning_items += 1;
-                            let item = ReasoningItem::raw(
-                                origin(&self.provider_key),
+                        self.held_reasoning = replayable(item).map(|item| {
+                            ReasoningItem::raw(
+                                origin(&self.image_tool.provider_key_id),
                                 RawWire::Responses,
                                 item,
-                            );
+                            )
+                        });
+                    }
+                    Some("image_generation_call") => {
+                        if let Some(image) = chat_image(item, self.images) {
+                            self.images += 1;
                             out.push(self.chunk(ChatDelta {
-                                reasoning_blocks: vec![ReasoningDelta { index, item }],
+                                extra: Map::from_iter([("images".into(), json!([image]))]),
                                 ..Default::default()
                             }));
                         }
@@ -1262,8 +1580,8 @@ impl StreamState {
                                 if let Some(mut call) = chat_tool_call(item) {
                                     call["index"] = index.into();
                                     if let Some(c) = call.as_object_mut() {
-                                        c.remove("id");
-                                        c.remove("type");
+                                        c.shift_remove("id");
+                                        c.shift_remove("type");
                                     }
                                     for slot in ["/function/name", "/custom/name"] {
                                         if let Some(name) = call.pointer_mut(slot) {
@@ -1294,7 +1612,16 @@ impl StreamState {
             }
             "response.output_text.delta" => {
                 let delta = str_of("delta");
-                let logprobs = chat_logprobs(token_logprobs(event).collect());
+                self.part_starts
+                    .entry(part_key(event))
+                    .or_insert(self.text_chars);
+                self.text_chars += delta.chars().count() as u64;
+                self.text_so_far.push(delta);
+                if !delta.is_empty() {
+                    let phase = self.pending_phase.take();
+                    out.extend(phase.map(|phase| self.state_chunk([phase])));
+                }
+                let logprobs = token_logprobs(event).and_then(chat_logprobs);
                 if !delta.is_empty() || logprobs.is_some() {
                     let mut chunk = self.chunk(ChatDelta {
                         content: (!delta.is_empty()).then(|| delta.into()),
@@ -1314,7 +1641,12 @@ impl StreamState {
                 }
             }
             "response.output_text.annotation.added" => {
-                if let Some(annotation) = event.get("annotation").and_then(chat_annotation) {
+                let offset = self.part_starts.get(&part_key(event)).copied();
+                let offset = offset.unwrap_or(self.text_chars);
+                if let Some(annotation) = event
+                    .get("annotation")
+                    .and_then(|a| chat_annotation(a, offset))
+                {
                     out.push(self.chunk(ChatDelta {
                         extra: Map::from_iter([("annotations".into(), json!([annotation]))]),
                         ..Default::default()
@@ -1323,10 +1655,10 @@ impl StreamState {
             }
             "response.completed" | "response.incomplete" => {
                 let response = event.get("response").unwrap_or(&Value::Null);
-                if let Some(tier) = service_tier(response) {
-                    self.service_tier = Some(tier);
-                }
+                // Only here: `response.created` may name the requested tier.
+                self.service_tier = service_tier(response);
                 self.finished = true;
+                self.image_tool.record(response);
                 let mut last = self.chunk(ChatDelta::default());
                 last.finish_reason = Some(finish_reason(response, !self.calls.is_empty()));
                 last.usage = usage(response)?;
@@ -1339,10 +1671,15 @@ impl StreamState {
                 ));
             }
             "error" => {
+                // OpenAI documents the fields on the event itself, and sends
+                // them, as Azure does, under `error`.
+                if let Some(error) = event.get("error").filter(|e| !holds_nothing(e)) {
+                    return Err(reported_error(Some(error), wire));
+                }
                 let mut error = event.clone();
                 if let Some(e) = error.as_object_mut() {
-                    e.remove("type");
-                    e.remove("sequence_number");
+                    e.shift_remove("type");
+                    e.shift_remove("sequence_number");
                 }
                 return Err(reported_error(Some(&error), wire));
             }
@@ -1352,6 +1689,12 @@ impl StreamState {
     }
 }
 
+/// The text part a stream event belongs to.
+fn part_key(event: &Value) -> (u64, u64) {
+    let index = |key| event.get(key).and_then(Value::as_u64).unwrap_or(0);
+    (index("output_index"), index("content_index"))
+}
+
 fn strip_nulls(value: &mut Value) {
     if let Value::Object(map) = value {
         map.retain(|_, v| !v.is_null());
@@ -1359,22 +1702,73 @@ fn strip_nulls(value: &mut Value) {
     }
 }
 
+/// The largest stream event read. The events that end a response repeat all
+/// of it, `logprobs` included, which a long answer takes past
+/// [`aisix_gateway::sse::MAX_SSE_FRAME_BYTES`].
+const MAX_EVENT_BYTES: usize = 128 * 1024 * 1024;
+
+/// An event past this size is looked at before it is read, for whether it
+/// only repeats text that already streamed.
+const LARGE_EVENT_BYTES: usize = 16 * 1024;
+
+/// A stream event as [`StreamState::on_event`] reads it: whole, less what a
+/// large one repeats of the answer.
+fn read_event(payload: &str) -> Result<Value, BridgeError> {
+    const KIND: Keep = Keep::Only(&[
+        ("type", Keep::All),
+        ("item", Keep::Only(&[("type", Keep::All)])),
+    ]);
+    // What `crate::hosted_tools` reads.
+    const TOOL: Keep = Keep::Only(&[("type", Keep::All), ("model", Keep::All)]);
+    const CALL: Keep = Keep::Only(&[("svg_usage", Keep::All)]);
+    const TERMINAL: Keep = Keep::Only(&[
+        ("type", Keep::All),
+        (
+            "response",
+            Keep::Only(&[
+                ("status", Keep::All),
+                ("incomplete_details", Keep::All),
+                ("usage", Keep::All),
+                ("service_tier", Keep::All),
+                ("tools", Keep::Each(&TOOL)),
+                ("tool_usage", Keep::All),
+                ("output", Keep::Each(&CALL)),
+            ]),
+        ),
+    ]);
+    let read = |keep| {
+        json_keep::parse(payload, keep)
+            .map_err(|e| BridgeError::upstream_json_decode("Responses stream event", &e))
+    };
+    if payload.len() <= LARGE_EVENT_BYTES {
+        return read(TEXT_PART);
+    }
+    let kind = read(KIND)?;
+    let named = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+    match named(kind.get("type")).as_deref() {
+        Some("response.output_text.done" | "response.content_part.done") => Ok(kind),
+        Some("response.output_item.done")
+            if named(kind.pointer("/item/type")).as_deref() == Some("message") =>
+        {
+            Ok(kind)
+        }
+        Some("response.completed" | "response.incomplete") => read(TERMINAL),
+        _ => read(TEXT_PART),
+    }
+}
+
 fn event_stream<S>(
     byte_stream: S,
-    provider_key: String,
+    image_tool: ImageToolCall,
     wire: UpstreamWire,
 ) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
-        let mut state = StreamState { provider_key, ..Default::default() };
-        let mut decoder = SseDecoder::new();
+        let mut state = StreamState { image_tool, ..Default::default() };
+        let mut decoder = SseDecoder::with_max_frame_bytes(MAX_EVENT_BYTES);
         let mut stream = Box::pin(byte_stream);
-        let parse = |payload: &str| {
-            serde_json::from_str::<Value>(payload)
-                .map_err(|e| BridgeError::upstream_json_decode("Responses stream event", &e))
-        };
         'outer: while let Some(next) = stream.next().await {
             let bytes = next.map_err(|e| BridgeError::http_transport(&e))?;
             let events = decoder
@@ -1382,7 +1776,7 @@ where
                 .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?;
             for event in events {
                 if let SseEvent::Data(payload) = event {
-                    for chunk in state.on_event(&parse(&payload)?, wire)? {
+                    for chunk in state.on_event(&read_event(&payload)?, wire)? {
                         yield chunk;
                     }
                     // The terminal event ends the response; the upstream
@@ -1398,7 +1792,7 @@ where
                 .finish()
                 .map_err(|e| BridgeError::UpstreamDecode(e.to_string()))?
             {
-                for chunk in state.on_event(&parse(&payload)?, wire)? {
+                for chunk in state.on_event(&read_event(&payload)?, wire)? {
                     yield chunk;
                 }
             }
@@ -1463,6 +1857,7 @@ pub(crate) fn seal_message(message: &mut ChatMessage, key: Option<&EnvelopeKey>)
 /// envelope, with the item's readable reasoning streamed so far.
 pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> ChatChunkStream {
     let mut reasoning = String::new();
+    let mut sealed: u32 = 0;
     Box::pin(stream.map(move |chunk| {
         let mut chunk = chunk?;
         if let Some(text) = &chunk.delta.reasoning_content {
@@ -1484,20 +1879,14 @@ pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> 
         let Some(key) = &key else {
             return Ok(chunk);
         };
-        let blocks: Vec<Value> = items
-            .into_iter()
-            .filter_map(|d| {
-                let envelope = seal(vec![d.item], key)?;
-                let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
-                block["index"] = d.index.into();
-                Some(block)
-            })
-            .collect();
-        if !blocks.is_empty() {
+        if let Some(envelope) = seal(items.into_iter().map(|d| d.item).collect(), key) {
+            let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
+            block["index"] = sealed.into();
+            sealed += 1;
             chunk
                 .delta
                 .extra
-                .insert("thinking_blocks".into(), blocks.into());
+                .insert("thinking_blocks".into(), json!([block]));
         }
         Ok(chunk)
     }))
@@ -1547,8 +1936,88 @@ pub(crate) fn open_replayed(req: &mut ChatFormat, key: Option<&EnvelopeKey>) {
 mod tests {
     use super::*;
 
+    fn image_tool(provider_key_id: &str) -> ImageToolCall {
+        ImageToolCall {
+            provider_key_id: provider_key_id.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// An answer as it is read off the wire.
+    fn answer(body: Value) -> ResponseBody {
+        serde_json::from_str(&body.to_string()).unwrap()
+    }
+
     fn chat(body: Value) -> ChatFormat {
         serde_json::from_value(body).unwrap()
+    }
+
+    /// A client may merge two turns into one message, whose phases then name
+    /// positions in each turn's own text.
+    #[test]
+    fn phases_of_merged_turns_never_repeat_text() {
+        let mut before = TextSoFar::default();
+        let mut phases = Vec::new();
+        for text in ["", "Looking."] {
+            before.push(text);
+            phases.push(
+                json!({"phase": "commentary", "start": before.len, "before": before.digest()}),
+            );
+        }
+        phases.push(json!({"phase": "final_answer", "start": 0, "before": phases[0]["before"]}));
+        assert_eq!(
+            phased_messages("Looking.Found.Done.", &phases),
+            [
+                json!({"type": "message", "role": "assistant", "content": "Looking.Found.Done.", "phase": "final_answer"})
+            ]
+        );
+    }
+
+    /// The events that end a response repeat its text and `logprobs`. However
+    /// large they are, the answer that already streamed ends normally.
+    #[tokio::test]
+    async fn closing_events_past_the_usual_frame_size_end_the_answer_normally() {
+        let entry =
+            json!({"token": "hi", "logprob": -0.5, "bytes": [104, 105], "top_logprobs": []});
+        let entries = vec![json!({"token": "hi".repeat(50_000), "logprob": -0.5}); 200];
+        let part = json!({"type": "output_text", "text": "hi", "logprobs": entries});
+        let item = json!({"type": "message", "id": "m", "content": [part]});
+        let events = [
+            json!({"type": "response.created", "response": {"id": "r", "model": "x"}}),
+            json!({"type": "response.output_text.delta", "delta": "hi", "logprobs": [entry]}),
+            json!({"type": "response.output_text.done", "text": "hi", "logprobs": entries}),
+            json!({"type": "response.content_part.done", "part": part}),
+            json!({"type": "response.output_item.done", "item": item}),
+            json!({"type": "response.completed", "response": {
+                "status": "completed", "service_tier": "flex", "output": [item],
+                "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}}}),
+        ]
+        .map(|e| format!("data: {e}\n\n"));
+        let largest = events.iter().map(String::len).max().unwrap();
+        assert!(largest > aisix_gateway::sse::MAX_SSE_FRAME_BYTES);
+        let wire = bytes::Bytes::from(events.concat());
+        let reads = (0..wire.len())
+            .step_by(64 * 1024)
+            .map(move |at| Ok(wire.slice(at..wire.len().min(at + 64 * 1024))));
+        let chunks: Vec<ChatChunk> = event_stream(
+            futures::stream::iter(reads),
+            image_tool("pk"),
+            UpstreamWire::OpenAI,
+        )
+        .map(|c| c.unwrap())
+        .collect()
+        .await;
+        let [_, text, last] = chunks.as_slice() else {
+            panic!("{} chunks", chunks.len());
+        };
+        assert_eq!(text.delta.content.as_deref(), Some("hi"));
+        assert_eq!(
+            serde_json::to_value(&text.logprobs).unwrap(),
+            json!({"content": [entry], "refusal": null})
+        );
+        assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+        assert_eq!(last.usage.as_ref().unwrap().prompt_tokens, 3);
+        assert!(last.service_tier.is_some());
     }
 
     /// A consumer that finishes its response at the end of the stream must
@@ -1565,7 +2034,7 @@ mod tests {
             .chain(futures::stream::pending());
         let chunks = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            event_stream(upstream, "pk".into(), UpstreamWire::OpenAI).collect::<Vec<_>>(),
+            event_stream(upstream, image_tool("pk"), UpstreamWire::OpenAI).collect::<Vec<_>>(),
         )
         .await
         .expect("the stream did not end at response.completed");
@@ -1718,6 +2187,44 @@ mod tests {
     }
 
     #[test]
+    fn include_keeps_the_first_of_each_entry_in_the_callers_order() {
+        let req = chat(json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}], "logprobs": true,
+            "include": ["b", {"k": [1]}, "a", "b", 1, {"k": [1]}, 1.0, null, null],
+        }));
+        assert_eq!(
+            build_request(&req, "gpt-x", "pk", false)["include"],
+            json!(["b", {"k": [1]}, "a", 1, 1.0, null, "message.output_text.logprobs"])
+        );
+    }
+
+    #[test]
+    fn a_tool_result_takes_the_kind_of_the_call_it_answers() {
+        let req = chat(json!({"model": "m", "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "custom", "custom": {"name": "run", "input": "x"}},
+                {"id": "f1", "type": "function", "function": {"name": "look", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "f1", "content": "1"},
+            {"role": "tool", "tool_call_id": "c1", "content": "2"},
+            {"role": "tool", "tool_call_id": "none", "content": "3"},
+        ]}));
+        let body = build_request(&req, "gpt-x", "pk", false);
+        let kinds: Vec<_> = body["input"].as_array().unwrap()[2..]
+            .iter()
+            .map(|i| (i["type"].as_str().unwrap(), i["call_id"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("function_call_output", "f1"),
+                ("custom_tool_call_output", "c1"),
+                ("function_call_output", "none"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_reasoning_item_goes_back_by_id_with_what_it_carries() {
         let item = json!({"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "t"}],
             "status": "completed"});
@@ -1773,7 +2280,7 @@ mod tests {
             "usage": {"input_tokens": 10, "input_tokens_details": {"cached_tokens": 4},
                       "output_tokens": 7, "output_tokens_details": {"reasoning_tokens": 3}, "total_tokens": 17},
         });
-        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(resp.message.content.as_deref(), Some("hi"));
         assert_eq!(resp.message.extra["reasoning_content"], json!("think"));
         assert_eq!(
@@ -1819,7 +2326,7 @@ mod tests {
     fn a_background_run_is_not_an_answer() {
         let raw = json!({"status": "queued", "output": []});
         assert!(matches!(
-            response_into_chat(raw, "pk", UpstreamWire::OpenAI),
+            response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI),
             Err(BridgeError::InvalidRequest(_))
         ));
     }
@@ -1829,26 +2336,68 @@ mod tests {
         let entry =
             json!({"token": "hi", "logprob": -0.5, "bytes": [104, 105], "top_logprobs": []});
         let raw = json!({"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "hi", "annotations": [], "logprobs": [entry]},
             {"type": "output_text", "text": "hi", "annotations": [], "logprobs": [entry]}]}]});
-        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(
-            resp.logprobs,
-            Some(json!({"content": [entry], "refusal": null}))
+            serde_json::to_value(&resp.logprobs).unwrap(),
+            json!({"content": [entry, entry], "refusal": null})
         );
         let plain = json!({"status": "completed", "output": [{"type": "message", "content": [
             {"type": "output_text", "text": "hi", "annotations": [], "logprobs": []}]}]});
         assert_eq!(
-            response_into_chat(plain, "pk", UpstreamWire::OpenAI)
+            response_into_chat(answer(plain), "pk", UpstreamWire::OpenAI)
                 .unwrap()
-                .logprobs,
+                .logprobs
+                .map(|l| l.as_str().to_owned()),
             None
+        );
+    }
+
+    /// The item a later turn hands back must keep what the upstream needs:
+    /// one that stores nothing returns the reasoning text itself.
+    #[test]
+    fn a_reasoning_item_keeps_the_text_an_upstream_wrote_into_it() {
+        let content = json!([{"type": "reasoning_text", "text": "because"}]);
+        let item = json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": content});
+        assert_eq!(replayable(&item), Some(item));
+        let empty = json!({"type": "reasoning", "id": "rs_1", "summary": [], "content": []});
+        assert_eq!(replayable(&empty).unwrap().get("content"), None);
+    }
+
+    fn stream_chunks(
+        events: Vec<Value>,
+        wire: UpstreamWire,
+    ) -> Vec<Result<ChatChunk, BridgeError>> {
+        let wire_bytes: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        let reads = futures::stream::iter([Ok(bytes::Bytes::from(wire_bytes))]);
+        futures::executor::block_on(event_stream(reads, image_tool("pk"), wire).collect())
+    }
+
+    /// `response.created` may name the requested tier, so a stream that
+    /// never ended names none.
+    #[test]
+    fn only_the_terminal_event_names_the_service_tier() {
+        let created = json!({"type": "response.created",
+            "response": {"id": "r", "model": "m", "service_tier": "priority"}});
+        let delta = json!({"type": "response.output_text.delta", "delta": "hi"});
+        let done = json!({"type": "response.completed",
+            "response": {"status": "completed", "service_tier": "default"}});
+        let cut = stream_chunks(vec![created.clone(), delta.clone()], UpstreamWire::OpenAI);
+        assert!(matches!(cut.last(), Some(Err(BridgeError::StreamAborted))));
+        assert!(cut.iter().flatten().all(|c| c.service_tier.is_none()));
+        let whole = stream_chunks(vec![created, delta, done], UpstreamWire::OpenAI);
+        let last = whole.last().unwrap().as_ref().unwrap();
+        assert_eq!(
+            last.service_tier,
+            ServiceTier::openai(Some("default".into()))
         );
     }
 
     #[test]
     fn an_incomplete_response_finishes_on_length() {
         let raw = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "output": []});
-        let resp = response_into_chat(raw, "pk", UpstreamWire::OpenAI).unwrap();
+        let resp = response_into_chat(answer(raw), "pk", UpstreamWire::OpenAI).unwrap();
         assert_eq!(resp.finish_reason, FinishReason::Length);
     }
 

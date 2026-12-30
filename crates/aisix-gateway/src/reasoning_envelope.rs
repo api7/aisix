@@ -32,6 +32,7 @@
 //! An envelope never reaches an upstream: it is unpacked on a converting
 //! ingress and removed from a body forwarded natively.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
@@ -123,14 +124,14 @@ const MODELLED_FIELDS: &[&str] = &[
 
 /// `null` or an empty string, array or object: what an upstream writes on
 /// every message (`refusal: null`, `annotations: []`) whatever it returned,
-/// so it is not state.
+/// so it is not state. Nor is a flag or a number (`prefix: false`): reasoning
+/// state is text or structure.
 pub fn holds_nothing(value: &Value) -> bool {
     match value {
-        Value::Null => true,
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
         Value::String(s) => s.is_empty(),
         Value::Array(a) => a.is_empty(),
         Value::Object(o) => o.is_empty(),
-        _ => false,
     }
 }
 
@@ -154,8 +155,9 @@ pub struct CarriedFields {
 }
 
 impl CarriedFields {
-    /// The fields of `extra` the ingress does not render (`rendered`), as
-    /// returned by `provider_key`'s upstream. `None` when none is left.
+    /// The fields of `extra` the ingress does not render (`rendered`) and a
+    /// replay would put back ([`TurnState::restore_onto`]), as returned by
+    /// `provider_key`'s upstream. `None` when none is left.
     pub fn unrendered(
         extra: &Map<String, Value>,
         rendered: &[&str],
@@ -163,7 +165,11 @@ impl CarriedFields {
     ) -> Option<Self> {
         let fields: Map<String, Value> = extra
             .iter()
-            .filter(|(k, v)| !rendered.contains(&k.as_str()) && !holds_nothing(v))
+            .filter(|(k, v)| {
+                !rendered.contains(&k.as_str())
+                    && !MODELLED_FIELDS.contains(&k.as_str())
+                    && !holds_nothing(v)
+            })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         (!fields.is_empty() && !provider_key.is_empty()).then(|| Self {
@@ -176,7 +182,7 @@ impl CarriedFields {
     /// the value streamed so far, anything else replaces it. A `null`
     /// fragment carries nothing.
     pub fn merge_streamed(fields: &mut Map<String, Value>, key: &str, value: &Value) {
-        if holds_nothing(value) {
+        if holds_nothing(value) || MODELLED_FIELDS.contains(&key) {
             return;
         }
         match (fields.get_mut(key), value) {
@@ -202,17 +208,41 @@ impl TurnState {
         // A Gemini answer part's text is the answer the client already
         // holds, after any output masking; the envelope keeps its signature
         // only, so it never carries text the client was not shown.
-        let mut state = self.clone();
-        for item in &mut state.items {
-            if let ReasoningBlock::Raw {
-                wire: RawWire::Gemini,
-                block,
-            } = &mut item.block
-            {
-                *block = crate::gemini::response::without_answer_text(block);
-            }
+        #[derive(Serialize)]
+        struct Sealed<'a> {
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            items: Vec<Cow<'a, ReasoningItem>>,
+            /// Apart from `items`: a gateway that does not know them sends
+            /// every item it opens upstream.
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            phases: Vec<Cow<'a, ReasoningItem>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            fields: &'a Option<CarriedFields>,
         }
-        let mut sealed = serde_json::to_vec(&state).ok()?;
+        let (phases, items): (Vec<_>, Vec<_>) =
+            self.items.iter().partition(|item| item.is_message_phase());
+        let items = items
+            .into_iter()
+            .map(|item| match &item.block {
+                ReasoningBlock::Raw {
+                    wire: RawWire::Gemini,
+                    block,
+                } => Cow::Owned(ReasoningItem {
+                    origin: item.origin.clone(),
+                    block: ReasoningBlock::Raw {
+                        wire: RawWire::Gemini,
+                        block: crate::gemini::response::without_answer_text(block),
+                    },
+                }),
+                _ => Cow::Borrowed(item),
+            })
+            .collect();
+        let mut sealed = serde_json::to_vec(&Sealed {
+            items,
+            phases: phases.into_iter().map(Cow::Borrowed).collect(),
+            fields: &self.fields,
+        })
+        .ok()?;
         let nonce = key
             .key
             .seal_in_place_append_tag(Aad::from(PREFIX.as_bytes()), &mut sealed)
@@ -236,7 +266,21 @@ impl TurnState {
             .key
             .open_in_place(nonce, Aad::from(PREFIX.as_bytes()), &mut sealed)
             .ok()?;
-        serde_json::from_slice(plain).ok()
+        #[derive(Deserialize)]
+        struct Opened {
+            #[serde(default)]
+            items: Vec<ReasoningItem>,
+            #[serde(default)]
+            phases: Vec<ReasoningItem>,
+            fields: Option<CarriedFields>,
+        }
+        let Opened {
+            mut items,
+            phases,
+            fields,
+        } = serde_json::from_slice(plain).ok()?;
+        items.extend(phases);
+        Some(Self { items, fields })
     }
 
     #[cfg(not(feature = "fips"))]
@@ -268,9 +312,7 @@ impl TurnState {
             }));
         if let Some(carried) = self.fields.filter(|c| same_key(Some(&c.provider_key))) {
             for (key, value) in carried.fields {
-                if !MODELLED_FIELDS.contains(&key.as_str()) {
-                    CarriedFields::merge_streamed(&mut message.extra, &key, &value);
-                }
+                CarriedFields::merge_streamed(&mut message.extra, &key, &value);
             }
         }
     }
@@ -332,6 +374,17 @@ mod tests {
         assert_eq!(TurnState::open("aisix_enc_v1:state_v2.!!", &key()), None);
         assert_eq!(TurnState::open("aisix_enc_v1:state_v1.!!", &key()), None);
         assert_eq!(TurnState::open("aisix_enc_v1:abc;x", &key()), None);
+    }
+
+    /// MiniMax puts a `name` on every message and delta: a replay never puts
+    /// it back, so it alone makes no envelope.
+    #[test]
+    fn a_field_no_replay_restores_is_not_carried() {
+        let extra = Map::from_iter([("name".to_string(), json!("MiniMax AI"))]);
+        assert_eq!(CarriedFields::unrendered(&extra, &[], "pk"), None);
+        let mut streamed = Map::new();
+        CarriedFields::merge_streamed(&mut streamed, "name", &json!("MiniMax AI"));
+        assert!(streamed.is_empty());
     }
 
     /// The client can neither read an envelope nor write one: a changed

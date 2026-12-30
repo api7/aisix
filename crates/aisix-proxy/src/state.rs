@@ -49,6 +49,103 @@ use crate::routing::RoutingRegistry;
 /// the process.
 pub type SemanticRedisCell = std::sync::OnceLock<Arc<dyn SemanticCacheStore>>;
 
+const CACHE_WRITE_EPOCH_STRIPES: usize = 4096;
+
+struct CacheEpochStripe {
+    /// Even when no post-upstream cache mutation is in progress on this stripe;
+    /// odd while an L2+L1 refresh or invalidation critical section is active.
+    epoch: std::sync::atomic::AtomicU64,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl Default for CacheEpochStripe {
+    fn default() -> Self {
+        Self {
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            lock: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
+/// Fixed-size striped epoch coordinator that prevents concurrent L2->L1
+/// backfills from resurrecting stale responses across an L2+L1 refresh or
+/// oversized invalidation. Never held across remote embedding HTTP calls.
+pub struct CacheWriteEpochs {
+    stripes: Box<[CacheEpochStripe]>,
+    hasher: std::collections::hash_map::RandomState,
+}
+
+pub struct CacheEpochWriteGuard<'a> {
+    stripe: &'a CacheEpochStripe,
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for CacheEpochWriteGuard<'_> {
+    fn drop(&mut self) {
+        // Advance from odd (in-flight write) to the next even epoch while
+        // `_guard` is still held (struct fields drop after `Drop::drop`).
+        self.stripe.epoch.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Default for CacheWriteEpochs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CacheWriteEpochs {
+    pub fn new() -> Self {
+        let mut vec = Vec::with_capacity(CACHE_WRITE_EPOCH_STRIPES);
+        vec.resize_with(CACHE_WRITE_EPOCH_STRIPES, CacheEpochStripe::default);
+        Self {
+            stripes: vec.into_boxed_slice(),
+            hasher: std::collections::hash_map::RandomState::new(),
+        }
+    }
+
+    fn stripe(&self, partition_key: &str) -> &CacheEpochStripe {
+        use std::hash::BuildHasher;
+        let idx = (self.hasher.hash_one(partition_key) as usize) % CACHE_WRITE_EPOCH_STRIPES;
+        &self.stripes[idx]
+    }
+
+    /// Lock-free epoch read taken immediately before `SemanticCacheStore::lookup`.
+    pub fn snapshot(&self, partition_key: &str) -> u64 {
+        self.stripe(partition_key).epoch.load(Ordering::Acquire)
+    }
+
+    /// Enter an L2+L1 post-upstream write/invalidation critical section.
+    pub async fn begin_write(&self, partition_key: &str) -> CacheEpochWriteGuard<'_> {
+        let stripe = self.stripe(partition_key);
+        let guard = stripe.lock.lock().await;
+        stripe.epoch.fetch_add(1, Ordering::AcqRel);
+        CacheEpochWriteGuard {
+            stripe,
+            _guard: guard,
+        }
+    }
+
+    /// Acquire the stripe mutex for an L2->L1 backfill only if no write was
+    /// active at `observed_epoch` and no write has occurred since.
+    pub async fn lock_if_unchanged(
+        &self,
+        partition_key: &str,
+        observed_epoch: u64,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        if observed_epoch & 1 != 0 {
+            return None;
+        }
+        let stripe = self.stripe(partition_key);
+        let guard = stripe.lock.lock().await;
+        if stripe.epoch.load(Ordering::Acquire) == observed_epoch {
+            Some(guard)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CacheBackends {
     memory: Arc<dyn Cache>,
@@ -101,21 +198,37 @@ pub struct CacheBackends {
     /// embedding call.
     exact_degraded: Arc<AtomicBool>,
     semantic_degraded: Arc<AtomicBool>,
+    write_epochs: Arc<CacheWriteEpochs>,
 }
 
 impl CacheBackends {
     pub fn new(memory: Arc<dyn Cache>, redis: Option<Arc<dyn Cache>>) -> Self {
+        Self::with_stores(memory, Arc::new(MemorySemanticCache::new()), redis)
+    }
+
+    /// Construct with explicit exact and semantic in-process stores (used by
+    /// `new` and deterministic cross-layer interleaving tests).
+    pub fn with_stores(
+        memory: Arc<dyn Cache>,
+        semantic_memory: Arc<dyn SemanticCacheStore>,
+        redis: Option<Arc<dyn Cache>>,
+    ) -> Self {
         Self {
             memory,
             redis,
-            semantic_memory: Arc::new(MemorySemanticCache::new()),
+            semantic_memory,
             semantic_redis: Arc::new(SemanticRedisCell::new()),
             redis_warned: Arc::new(DashSet::new()),
             semantic_redis_warned: Arc::new(DashSet::new()),
             semantic_resolve_warned: Arc::new(DashSet::new()),
             exact_degraded: Arc::new(AtomicBool::new(false)),
             semantic_degraded: Arc::new(AtomicBool::new(false)),
+            write_epochs: Arc::new(CacheWriteEpochs::new()),
         }
+    }
+
+    pub(crate) fn write_epochs(&self) -> &CacheWriteEpochs {
+        &self.write_epochs
     }
 
     /// Entries held by the in-process exact-match response cache.
@@ -138,7 +251,7 @@ impl CacheBackends {
     ///
     /// Read before write: this runs on every cache MISS, the commonest
     /// branch there is, and an unconditional store is a cross-core line
-    /// invalidation per request under thread-per-core serving. The
+    /// invalidation per request across the proxy workers. The
     /// healthy path only ever reads.
     pub fn note_exact_success(&self) {
         if self.exact_degraded.load(Ordering::Relaxed) {
@@ -273,9 +386,8 @@ pub struct ProxyStateInner {
     /// logical embedding batch contains only the prompt.
     pub semantic_cache: Arc<crate::semantic::SemanticVectorCache>,
     /// Per-request guardrail index. Resolves the applicable chain from
-    /// attachment scope + priority on each request. Rebuilds lazily
-    /// when the snapshot version changes. Default is an empty index
-    /// (no-op); the server bootstrap wires a live handle at startup.
+    /// attachment scope + priority on each request. Rebuilt by the
+    /// configuration apply that changes a guardrail or an attachment.
     pub guardrail_index: Arc<LiveGuardrailIndex>,
     /// Prices by `pricing_key`, derived from the two pricing tables and
     /// rebuilt only when one of them changes. Every reader of a model's
@@ -319,6 +431,8 @@ pub struct ProxyStateInner {
     /// no-exporters case = empty snapshot table = no spawned tasks).
     pub otlp_fan_out: OtlpHttpFanOut,
     pub request_body_limit_bytes: usize,
+    /// `downstream.request_body_stall_timeout_secs`; `None` waits forever.
+    pub request_body_stall_timeout: Option<std::time::Duration>,
     /// Pre-parsed `proxy.real_ip` config for resolving the downstream
     /// client IP on each request (#492). Default = trust nothing → the
     /// logged source IP is the immediate TCP peer.
@@ -413,13 +527,25 @@ impl ProxyState {
         snapshot
     }
 
+    /// Resolve the guardrail chain that governs this request. The one way in,
+    /// so that the row of a request its caller abandons reports what the
+    /// chain had found (see [`crate::cancel`]).
+    pub(crate) fn resolve_guardrails(
+        &self,
+        context: &aisix_guardrails::RequestContext<'_>,
+    ) -> aisix_guardrails::GuardrailChain {
+        let chain = self.guardrail_index.resolve(context);
+        crate::attribution::note_guardrail_audit(chain.audit_log());
+        chain
+    }
+
     /// Resolve a chain this endpoint runs on responses before reading upstream output.
     pub(crate) fn resolve_output_guardrails(
         &self,
         context: &aisix_guardrails::RequestContext<'_>,
     ) -> aisix_guardrails::GuardrailChain {
         use aisix_guardrails::Guardrail;
-        let chain = self.guardrail_index.resolve(context);
+        let chain = self.resolve_guardrails(context);
         if (aisix_gateway::wants_upstream_error_body()
             || aisix_gateway::response_tap::observes_sse())
             && (chain.redacts_output() || chain.stream_output_policy().holds_back())
@@ -427,12 +553,6 @@ impl ProxyState {
             aisix_gateway::protect_upstream_output();
         }
         chain
-    }
-
-    /// This state's embedding dispatcher, for callers that rebuild the
-    /// guardrail index and must not drop the embedder while doing so.
-    pub fn guardrail_embedder(&self) -> aisix_guardrails::GuardrailEmbedderSlot {
-        guardrail_embedder_slot(&self.hub, &self.snapshot, &self.semantic_cache)
     }
 }
 
@@ -489,6 +609,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            request_body_stall_timeout: None,
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -549,6 +670,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            request_body_stall_timeout: None,
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -568,6 +690,10 @@ impl ProxyState {
     /// Full constructor used by the server bootstrap — lets the same
     /// Metrics handle be shared with the admin `/metrics` endpoint and
     /// lets the caller supply the configured cache backends.
+    ///
+    /// `guardrail_index` builds the live index around this state's embedding
+    /// dispatcher. Taken here rather than swapped in afterwards, because
+    /// creating an index builds every guardrail of the configuration.
     pub fn with_components(
         snapshot: SnapshotHandle<AisixSnapshot>,
         hub: Arc<Hub>,
@@ -575,16 +701,13 @@ impl ProxyState {
         metrics: Arc<Metrics>,
         cache: Option<CacheBackends>,
         cfg: &ProxyConfig,
+        guardrail_index: impl FnOnce(aisix_guardrails::GuardrailEmbedderSlot) -> Arc<LiveGuardrailIndex>,
     ) -> Self {
         let semantic_cache = Arc::new(crate::semantic::SemanticVectorCache::default());
         let shared_store: Arc<dyn aisix_mcp::SharedStore> =
             Arc::new(aisix_mcp::MemoryStore::default());
-        let guardrail_index = LiveGuardrailIndex::new_with_sink(
-            snapshot.clone(),
-            None,
-            Some(metrics.clone()),
-            guardrail_embedder_slot(&hub, &snapshot, &semantic_cache),
-        );
+        let guardrail_index =
+            guardrail_index(guardrail_embedder_slot(&hub, &snapshot, &semantic_cache));
         // The bootstrap constructor is the one place the tracker gets a
         // metrics sink + snapshot handle, so cooldown transitions emit
         // `aisix_deployment_*`. Clone both before they are moved into the
@@ -623,6 +746,7 @@ impl ProxyState {
             usage_sink: UsageSink::disabled(),
             otlp_fan_out: fan_out,
             request_body_limit_bytes: cfg.request_body_limit_bytes,
+            request_body_stall_timeout: None,
             real_ip: Arc::new(ResolvedRealIp::from_config(&cfg.real_ip)),
             request_id_accept: cfg
                 .request_id
@@ -652,8 +776,7 @@ impl ProxyState {
         self
     }
 
-    /// Replace the guardrail index. Used by the server bootstrap to
-    /// wire a live snapshot-backed index; tests can substitute a
+    /// Replace the guardrail index, for tests that substitute a
     /// deterministic one via `LiveGuardrailIndex::new(stub_handle, None)`.
     pub fn with_guardrail_index(mut self, index: Arc<LiveGuardrailIndex>) -> Self {
         Arc::make_mut(&mut self.inner).guardrail_index = index;
@@ -702,6 +825,11 @@ impl ProxyState {
     /// Apply the startup `id_signing_key`.
     pub fn with_id_signing_key(mut self, secret: Option<aisix_core::models::HmacSecret>) -> Self {
         Arc::make_mut(&mut self.inner).id_signing_key = secret;
+        self
+    }
+
+    pub fn with_request_body_stall_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
+        self.request_body_stall_timeout = timeout;
         self
     }
 
@@ -772,7 +900,6 @@ mod tests {
                 listeners: Vec::new(),
                 real_ip: Default::default(),
                 request_id: Default::default(),
-                thread_per_core: None,
                 workers: None,
                 url_rewrites: Vec::new(),
                 expose_debug_headers: false,

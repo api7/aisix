@@ -23,11 +23,25 @@
 //!   must declare a key carrying the bucket hash tag so the `EVAL` routes
 //!   to the slot owning every key it touches — callers are responsible
 //!   for that (see `aisix-ratelimit`).
-//! - **sentinel** — a [`SentinelClient`] that resolves the current master
-//!   for `master_name`. `redis` 0.27 has no auto-reconnecting sentinel
-//!   connection, so on a master failover the cached connection breaks;
-//!   [`RedisConn::note_error`] drops it and the next `acquire` re-resolves
-//!   the new master through the sentinels.
+//! - **sentinel** — the sentinels are asked for the current master of
+//!   `master_name`, and the connection goes to it.
+//!
+//! # When a connection is opened again
+//!
+//! The same rules hold for all three modes, and none of them runs on the
+//! request path:
+//!
+//! - **Redis stopped answering** (an I/O error or a timeout) opens the
+//!   breaker below. Its prober opens every connection of the subsystem
+//!   again — the driver's own reconnect can give up for good, keep using a
+//!   stale address, or lose the connection again while it sits idle — and
+//!   closes the breaker once each new connection has answered a command.
+//! - **Redis answered that this node cannot serve the command**
+//!   ([`is_wrong_node`]: `READONLY`, `MASTERDOWN`, `LOADING`) opens every
+//!   connection again in the background, at most once per
+//!   [`BREAKER_WINDOW`], and leaves the breaker alone.
+//! - **Any other reply** (`OOM`, `MISCONF`, `NOREPLICAS`, a script error)
+//!   changes nothing: a new connection would get the same answer.
 //!
 //! # Bounded failure
 //!
@@ -55,22 +69,20 @@
 //!   return an error immediately, with no round trip, so each consumer's
 //!   existing fail-open branch runs at once.
 //! - **A background prober closes it.** Opening the breaker starts a task
-//!   that PINGs Redis when the window expires, closes the breaker on
-//!   success and re-arms the window on failure. Business commands keep
-//!   short-circuiting until it closes, so none of them is ever the
-//!   half-open probe: a probe that lands on a still-unreachable Redis
-//!   pays the full command budget, and during a minutes-long outage that
-//!   is one request per window paying it for nothing. The recovery
-//!   latency is unchanged — the breaker still closes within one window of
-//!   Redis coming back — it is simply no longer billed to a caller.
-//!   What a PING proves is narrower than what the old probe proved,
-//!   because the old probe was a real command: a server that answers
-//!   PING while the operations this subsystem actually runs keep timing
-//!   out (a loaded vector search, a partly-down cluster) closes the
-//!   breaker, and the commands behind it each pay one budget until the
-//!   first failure re-opens it. That is one window's worth of concurrent
-//!   commands rather than one command — bounded, and the alternative is
-//!   billing a caller for detection on every window of every outage.
+//!   that opens the subsystem's connections again when the window expires,
+//!   closes the breaker on success and re-arms the window on failure.
+//!   Business commands keep short-circuiting until it closes, so none of
+//!   them is ever the half-open probe. A connection the peer closed is
+//!   re-tested at once instead of after a window: the server is usually
+//!   there, having only dropped an idle connection.
+//!   What the probe proves is narrower than what a business command would:
+//!   a server that answers it while the operations this subsystem actually
+//!   runs keep timing out (a loaded vector search, a partly-down cluster)
+//!   closes the breaker, and the commands behind it each pay one budget
+//!   until the first failure re-opens it. That is one window's worth of
+//!   concurrent commands rather than one command — bounded, and the
+//!   alternative is billing a caller for detection on every window of
+//!   every outage.
 //!
 //! The same reasoning applies to the connection a subsystem opens at
 //! **boot**, which nothing else bounds: [`connect_bounded`] spends at
@@ -88,7 +100,7 @@
 //! consumers' existing `aisix_redis_failures_total{operation=...}` calls
 //! with no new metric.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use aisix_core::{RedisConnConfig, RedisMode};
@@ -97,9 +109,7 @@ use redis::aio::{
 };
 use redis::cluster::ClusterClient;
 use redis::cluster_async::ClusterConnection;
-use redis::sentinel::{SentinelClient, SentinelNodeConnectionInfo, SentinelServerType};
-use redis::{AsyncConnectionConfig, IntoConnectionInfo, RedisResult};
-use tokio::sync::Mutex;
+use redis::{AsyncConnectionConfig, FromRedisValue, IntoConnectionInfo, RedisResult};
 
 /// How long commands short-circuit after a connectivity failure. Fixed,
 /// not configurable: it trades at most this much staleness (a Redis that
@@ -162,21 +172,52 @@ impl ConnSlot {
             None => Err(not_connected_error()),
         }
     }
-
-    /// [`RedisConn::note_error`] on the connection if there is one.
-    pub async fn note_error(&self) {
-        if let Some(conn) = self.get() {
-            conn.note_error().await;
-        }
-    }
 }
 
-/// A long-lived Redis client handle. Cheap to [`Clone`] (every variant is
+/// A long-lived Redis client handle. Cheap to [`Clone`] (it is
 /// `Arc`-backed). Build one with [`connect`].
 #[derive(Clone)]
 pub struct RedisConn {
-    inner: ConnKind,
+    link: Arc<Link>,
     guard: Arc<Guard>,
+}
+
+/// One connection of a subsystem, and what it takes to open it again.
+struct Link {
+    dialer: Dialer,
+    mode: RedisMode,
+    timeout: Duration,
+    /// What opening it may spend, see [`discovery_budget`].
+    dial_budget: Duration,
+    live: arc_swap::ArcSwap<LiveConn>,
+}
+
+impl Link {
+    /// Open the connection again and use it from now on. Commands already
+    /// running finish on the old one.
+    async fn reopen(&self) -> RedisResult<()> {
+        let mut conn = tokio::time::timeout(self.dial_budget, self.dialer.dial(self.timeout))
+            .await
+            .map_err(|_| connect_timed_out_error(self.dial_budget, self.timeout))??;
+        match prove_with(&mut conn, proof_command(self.mode), self.timeout).await {
+            Err(e)
+                if e.is_io_error() || classify_connect_failure(&e) == ConnectFailure::Refused =>
+            {
+                return Err(e)
+            }
+            // Any other reply is still Redis answering.
+            _ => {}
+        }
+        self.live.store(Arc::new(conn));
+        Ok(())
+    }
+}
+
+async fn reopen_all(links: &[Arc<Link>]) -> RedisResult<()> {
+    for link in links {
+        link.reopen().await?;
+    }
+    Ok(())
 }
 
 // `Single` (the hot, common path) is the largest variant; boxing it to
@@ -184,27 +225,150 @@ pub struct RedisConn {
 // shrink the rarer ones — not worth it for a handful of instances.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
-enum ConnKind {
+enum LiveConn {
     Single(ConnectionManager),
     Cluster(ClusterConnection),
-    Sentinel(SentinelPool),
+    Sentinel(MultiplexedConnection),
 }
 
-/// Sentinel client plus the most recently resolved master connection.
-/// The cache is cleared on error ([`RedisConn::note_error`]) so the next
-/// [`RedisConn::acquire`] re-discovers the master after a failover.
-#[derive(Clone)]
-pub struct SentinelPool {
-    client: Arc<Mutex<SentinelClient>>,
-    cached: Arc<Mutex<Option<MultiplexedConnection>>>,
-    /// Budget for one master discovery, which is NOT one round trip: the
-    /// client library walks the sentinels **serially** and applies no
-    /// timeout of its own to the sentinel hops, so a single budget for
-    /// the whole walk would let one unreachable sentinel consume it and
-    /// starve the healthy ones — they would never be tried, and the
-    /// master would never resolve even with quorum intact. One budget per
-    /// sentinel, plus one for the master connection that follows.
-    discovery_timeout: Duration,
+/// How each mode opens a connection.
+#[allow(clippy::large_enum_variant)]
+enum Dialer {
+    Single(redis::Client),
+    Cluster(ClusterClient),
+    Sentinel(SentinelDialer),
+}
+
+impl Dialer {
+    /// One attempt. The driver's own retry schedule for `single` waits
+    /// minutes and reports only its last error.
+    async fn dial(&self, timeout: Duration) -> RedisResult<LiveConn> {
+        Ok(match self {
+            Dialer::Single(client) => {
+                let cfg = ConnectionManagerConfig::new()
+                    .set_connection_timeout(timeout)
+                    .set_response_timeout(timeout)
+                    .set_number_of_retries(0);
+                LiveConn::Single(ConnectionManager::new_with_config(client.clone(), cfg).await?)
+            }
+            Dialer::Cluster(client) => LiveConn::Cluster(client.get_async_connection().await?),
+            Dialer::Sentinel(dialer) => LiveConn::Sentinel(dialer.dial(timeout).await?),
+        })
+    }
+}
+
+/// Finds the master through the sentinels and connects to it. The driver's
+/// own sentinel client puts no deadline on a sentinel it is asking and
+/// stops at the first one that answers, so one unreachable or outdated
+/// sentinel would hide the others.
+struct SentinelDialer {
+    sentinels: Vec<redis::Client>,
+    master_name: String,
+    tls: Option<redis::TlsCertificates>,
+    /// `Some(insecure)` when the master is reached over TLS.
+    master_tls: Option<bool>,
+    master_settings: redis::RedisConnectionInfo,
+}
+
+impl SentinelDialer {
+    async fn dial(&self, timeout: Duration) -> RedisResult<MultiplexedConnection> {
+        let mut tried = Vec::new();
+        let mut failure: Option<redis::RedisError> = None;
+        for sentinel in &self.sentinels {
+            let attempt = match ask_sentinel(sentinel, &self.master_name, timeout).await {
+                Ok(addr) if tried.contains(&addr) => continue,
+                Ok(addr) => {
+                    tried.push(addr.clone());
+                    tokio::time::timeout(timeout, self.connect_master(addr, timeout))
+                        .await
+                        .unwrap_or_else(|_| Err(timed_out_error(timeout)))
+                }
+                Err(e) => Err(e),
+            };
+            match attempt {
+                Ok(conn) => return Ok(conn),
+                // A refusal says what to fix; keep it over a later sentinel
+                // that is merely unreachable.
+                Err(e) => {
+                    if !failure
+                        .as_ref()
+                        .is_some_and(|f| classify_connect_failure(f) == ConnectFailure::Refused)
+                    {
+                        failure = Some(e);
+                    }
+                }
+            }
+        }
+        // `InvalidClientConfig` is also what a host name resolving to
+        // nothing raises, and here it must not read as a local error.
+        Err(failure
+            .filter(|e| !is_boot_fatal(e))
+            .unwrap_or_else(master_not_found_error))
+    }
+
+    async fn connect_master(
+        &self,
+        (host, port): (String, u16),
+        timeout: Duration,
+    ) -> RedisResult<MultiplexedConnection> {
+        let addr = match self.master_tls {
+            None => redis::ConnectionAddr::Tcp(host, port),
+            Some(insecure) => redis::ConnectionAddr::TcpTls {
+                host,
+                port,
+                insecure,
+                tls_params: None,
+            },
+        };
+        let mut conn = open_client(
+            redis::ConnectionInfo {
+                addr,
+                redis: self.master_settings.clone(),
+            },
+            &self.tls,
+        )?
+        .get_multiplexed_async_connection_with_config(&conn_config(timeout))
+        .await?;
+        // A sentinel cut off from the others keeps naming the old master.
+        let role: Vec<redis::Value> = redis::cmd("ROLE").query_async(&mut conn).await?;
+        let is_master = role
+            .first()
+            .and_then(|r| String::from_redis_value(r).ok())
+            .is_some_and(|r| r == "master");
+        if is_master {
+            Ok(conn)
+        } else {
+            Err(master_not_found_error())
+        }
+    }
+}
+
+fn master_not_found_error() -> redis::RedisError {
+    redis::RedisError::from((
+        redis::ErrorKind::MasterNameNotFoundBySentinel,
+        "no sentinel named a reachable master",
+    ))
+}
+
+/// The master's address according to one sentinel.
+async fn ask_sentinel(
+    sentinel: &redis::Client,
+    master_name: &str,
+    timeout: Duration,
+) -> RedisResult<(String, u16)> {
+    tokio::time::timeout(timeout, async {
+        let mut conn = sentinel
+            .get_multiplexed_async_connection_with_config(&conn_config(timeout))
+            .await?;
+        redis::cmd("SENTINEL")
+            .arg("get-master-addr-by-name")
+            .arg(master_name)
+            .query_async::<Option<(String, u16)>>(&mut conn)
+            .await?
+            .ok_or_else(master_not_found_error)
+    })
+    .await
+    .unwrap_or_else(|_| Err(timed_out_error(timeout)))
 }
 
 /// A live connection usable for one or more operations. Implements
@@ -212,15 +376,8 @@ pub struct SentinelPool {
 /// the timeout and breaker of the [`RedisConn`] it came from applied to
 /// every command.
 pub struct RedisConnHandle {
-    inner: HandleKind,
+    inner: LiveConn,
     guard: Arc<Guard>,
-}
-
-#[allow(clippy::large_enum_variant)]
-enum HandleKind {
-    Single(ConnectionManager),
-    Cluster(ClusterConnection),
-    Sentinel(MultiplexedConnection),
 }
 
 /// One command budget and one breaker. Reached through [`FailurePolicy`],
@@ -228,13 +385,14 @@ enum HandleKind {
 struct Guard {
     timeout: Duration,
     breaker: Breaker,
-    /// A connection the background prober tests Redis on while the breaker
-    /// is open, registered by the first [`connect_with`] against this
-    /// policy. Every connection a subsystem opens addresses the same
-    /// server, so one of them answers for all of them — and the prober
-    /// must hold its own handle because the `RedisConn`s it belongs to
-    /// are not reachable from here.
-    prober: std::sync::Mutex<Option<ConnKind>>,
+    /// Every connection opened against this policy, for the background
+    /// prober and [`Guard::refresh`] to open again. Weak, so a connection
+    /// its subsystem has dropped is not kept alive or tested.
+    links: std::sync::Mutex<Vec<Weak<Link>>>,
+    /// The runtime the first connection was opened on, where every later one
+    /// is opened too: a connection is driven by the runtime that opened it,
+    /// and the one a request runs on is a single proxy worker's.
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 /// The failure policy of one Redis **subsystem**: a command budget and a
@@ -279,7 +437,8 @@ impl FailurePolicy {
             // all" unreachable rather than merely unconfigurable.
             timeout: Duration::from_secs(cfg.timeout_secs.max(1)),
             breaker: Breaker::new(BREAKER_WINDOW),
-            prober: std::sync::Mutex::new(None),
+            links: Default::default(),
+            runtime: Default::default(),
         }))
     }
 }
@@ -296,16 +455,6 @@ impl Guard {
         guard: &Arc<Self>,
         fut: impl std::future::Future<Output = RedisResult<T>>,
     ) -> RedisResult<T> {
-        Self::run_with(guard, guard.timeout, fut).await
-    }
-
-    /// [`Guard::run`] with a budget other than the per-command one. Only
-    /// sentinel master discovery uses it — see [`SentinelPool`].
-    async fn run_with<T>(
-        guard: &Arc<Self>,
-        budget: Duration,
-        fut: impl std::future::Future<Output = RedisResult<T>>,
-    ) -> RedisResult<T> {
         // The generation `admit` returns is read before the await, because
         // a command already in flight when the outage began can land its
         // success after a *concurrent* command opened the breaker, and
@@ -314,7 +463,7 @@ impl Guard {
         let Some(seen) = guard.breaker.admit() else {
             return Err(breaker_open_error());
         };
-        match tokio::time::timeout(budget, fut).await {
+        match tokio::time::timeout(guard.timeout, fut).await {
             Ok(Ok(v)) => {
                 guard.breaker.close_unless_reopened(seen);
                 Ok(v)
@@ -327,60 +476,106 @@ impl Guard {
                 // — return instantly, so the caller already failed open
                 // without paying anything and has nothing to cool off from.
                 if e.is_io_error() {
-                    Self::trip(guard);
+                    Self::trip(guard, e.is_connection_dropped());
                 }
                 Err(e)
             }
             Err(_) => {
-                Self::trip(guard);
-                Err(timed_out_error(budget))
+                Self::trip(guard, false);
+                Err(timed_out_error(guard.timeout))
             }
         }
     }
 
     /// Open the breaker and put a background prober in charge of closing
     /// it, so the command that re-tests Redis is never a business one.
+    /// `dropped` is a connection the peer closed, which is re-tested at
+    /// once.
     ///
     /// Without a registered connection there is nothing to probe with —
     /// the only way in is a failure during [`connect_with`] itself, before
     /// any connection exists — and the breaker falls back to admitting one
     /// caller once the window expires, or it would never close at all.
-    fn trip(guard: &Arc<Self>) {
-        guard.breaker.open();
-        let Some(conn) = lock(&guard.prober).clone() else {
+    fn trip(guard: &Arc<Self>, dropped: bool) {
+        guard.breaker.open(dropped);
+        if guard.links().is_empty() {
             return;
-        };
+        }
         let Some(claim) = guard.breaker.claim_prober() else {
             return;
         };
-        let guard = Arc::clone(guard);
-        tokio::spawn(async move { probe_until_closed(guard, conn, claim).await });
+        guard.spawn(probe_until_closed(Arc::clone(guard), claim));
+    }
+
+    /// Run `task` where the connections are driven. Only called once a
+    /// connection is registered, which is what sets the runtime.
+    fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.spawn(task);
+        }
+    }
+
+    /// Open the subsystem's connections again in the background, at most
+    /// once per window. The breaker stays as it is: Redis answered. A
+    /// failed attempt does not use the window up, or a failover would last
+    /// that long whenever the old master steps down before the sentinels
+    /// name a new one.
+    fn refresh(guard: &Arc<Self>) {
+        if !guard.breaker.claim_refresh() {
+            return;
+        }
+        let task = Arc::clone(guard);
+        guard.spawn(async move {
+            let guard = task;
+            match reopen_all(&guard.links()).await {
+                Ok(()) => tracing::info!(
+                    target: "aisix::redis",
+                    "redis answered from a node that cannot serve; reconnected"
+                ),
+                Err(e) => {
+                    tracing::debug!(
+                        target: "aisix::redis",
+                        error = %e,
+                        "redis answered from a node that cannot serve; reconnecting failed"
+                    );
+                    tokio::time::sleep(REFRESH_RETRY_WAIT).await;
+                    guard.breaker.lock().refreshed_at = None;
+                }
+            }
+        });
+    }
+
+    fn links(&self) -> Vec<Arc<Link>> {
+        let mut links = lock(&self.links);
+        links.retain(|l| l.strong_count() > 0);
+        links.iter().filter_map(Weak::upgrade).collect()
     }
 }
 
-/// Re-test Redis once per window until the breaker closes. Runs detached,
-/// off the request path; exactly one of these exists per open breaker
-/// ([`Breaker::claim_prober`]).
-async fn probe_until_closed(guard: Arc<Guard>, conn: ConnKind, claim: u64) {
-    // What one probe can cost at worst. Not the command budget for a
-    // sentinel, where a probe may re-walk the sentinels to re-resolve the
-    // master first — and `timeout_secs` has no upper bound, so a deadline
-    // sized on a constant would expire under a live prober on some
-    // configurations and let callers pay the budget after all.
-    let probe_budget = match &conn {
-        ConnKind::Sentinel(pool) => pool.discovery_timeout + guard.timeout,
-        _ => guard.timeout,
-    };
+/// How long after a failed [`Guard::refresh`] the next one may run.
+const REFRESH_RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// Re-test Redis until the breaker closes, by opening every connection
+/// again. Runs detached, off the request path; exactly one of these exists
+/// per open breaker ([`Breaker::claim_prober`]).
+async fn probe_until_closed(guard: Arc<Guard>, claim: u64) {
+    let mut wait = guard.breaker.probe_delay();
     loop {
-        if !guard
-            .breaker
-            .hold_off(claim, guard.breaker.window + probe_budget)
-        {
+        let links = guard.links();
+        if links.is_empty() {
             return;
         }
-        tokio::time::sleep(guard.breaker.window).await;
+        // What one probe can cost at worst. `timeout_secs` has no upper
+        // bound, so a deadline sized on a constant would expire under a
+        // live prober on some configurations and let callers pay the
+        // budget after all.
+        let probe_budget: Duration = links.iter().map(|l| l.dial_budget + l.timeout).sum();
+        if !guard.breaker.hold_off(claim, wait + probe_budget) {
+            return;
+        }
+        tokio::time::sleep(wait).await;
         let seen = guard.breaker.generation();
-        match probe_ping(&conn, guard.timeout).await {
+        match reopen_all(&links).await {
             Ok(()) => {
                 if guard.breaker.close_from_prober(claim, seen) {
                     tracing::info!(
@@ -392,6 +587,7 @@ async fn probe_until_closed(guard: Arc<Guard>, conn: ConnKind, claim: u64) {
                 // A command that was already in flight when the outage
                 // began landed its failure while this probe ran. Its
                 // evidence is newer than this probe's — keep probing.
+                wait = guard.breaker.probe_delay();
             }
             Err(e) => {
                 tracing::debug!(
@@ -400,50 +596,29 @@ async fn probe_until_closed(guard: Arc<Guard>, conn: ConnKind, claim: u64) {
                     window_secs = guard.breaker.window.as_secs(),
                     "redis cool-off probe failed; commands keep short-circuiting"
                 );
+                wait = guard.breaker.window;
             }
         }
     }
 }
 
-/// One PING for the prober. Deliberately outside [`Guard::run`]: the
-/// breaker is open, so the guard would short-circuit the very command
-/// that is meant to reach the network.
-async fn probe_ping(kind: &ConnKind, budget: Duration) -> RedisResult<()> {
-    async fn ping<C: ConnectionLike + Send>(conn: &mut C, budget: Duration) -> RedisResult<()> {
-        match tokio::time::timeout(budget, redis::cmd("PING").query_async(conn)).await {
-            Ok(r) => r,
-            Err(_) => Err(timed_out_error(budget)),
-        }
-    }
+/// Whether a reply says the node on this connection cannot serve commands
+/// where another one might: a demoted master, a replica that lost its
+/// master, a node still loading its data.
+fn is_wrong_node(code: &str, detail: Option<&str>) -> bool {
+    matches!(code, "READONLY" | "MASTERDOWN" | "LOADING")
+        // Before Redis 7 an error raised by a command inside a script is
+        // reported as `ERR` with the original error in its text.
+        || detail.is_some_and(|d| d.contains("-READONLY "))
+}
 
-    match kind {
-        ConnKind::Single(c) => ping(&mut c.clone(), budget).await,
-        ConnKind::Cluster(c) => ping(&mut c.clone(), budget).await,
-        ConnKind::Sentinel(pool) => {
-            let cached = pool.cached.lock().await.clone();
-            let mut conn = match cached {
-                Some(conn) => conn,
-                None => {
-                    let mut client = pool.client.lock().await;
-                    match tokio::time::timeout(
-                        pool.discovery_timeout,
-                        client.get_async_connection_with_config(&conn_config(budget)),
-                    )
-                    .await
-                    {
-                        Ok(conn) => conn?,
-                        Err(_) => return Err(timed_out_error(pool.discovery_timeout)),
-                    }
-                }
-            };
-            let answered = ping(&mut conn, budget).await;
-            // A failed probe drops the cached master so the next one
-            // re-resolves it: an outage that was really a failover leaves
-            // this connection pointing at a demoted node.
-            *pool.cached.lock().await = answered.is_ok().then_some(conn);
-            answered
-        }
-    }
+fn error_is_wrong_node(e: &redis::RedisError) -> bool {
+    is_wrong_node(e.code().unwrap_or_default(), e.detail())
+}
+
+/// A server error reaches this layer as a value, except in `cluster` mode.
+fn value_is_wrong_node(v: &redis::Value) -> bool {
+    matches!(v, redis::Value::ServerError(e) if is_wrong_node(e.code(), e.details()))
 }
 
 /// Nothing under these locks can panic, so they cannot be poisoned;
@@ -469,6 +644,10 @@ struct Breaker {
 struct BreakerState {
     open_until: Option<Instant>,
     generation: u64,
+    /// Whether the latest opening was a connection the peer closed.
+    dropped: bool,
+    /// When [`Guard::refresh`] last ran.
+    refreshed_at: Option<Instant>,
     /// The prober in charge of closing this breaker, if any. An id rather
     /// than a flag, because the claim can change hands: a prober whose
     /// deadline lapsed has it taken back by the caller that got through,
@@ -551,8 +730,9 @@ impl Breaker {
         }
     }
 
-    fn open(&self) {
+    fn open(&self, dropped: bool) {
         let mut st = self.lock();
+        st.dropped = dropped;
         st.open_until = Some(Instant::now() + self.window);
         st.generation = st.generation.wrapping_add(1);
     }
@@ -568,6 +748,28 @@ impl Breaker {
         st.claims += 1;
         st.prober = Some(st.claims);
         st.prober
+    }
+
+    /// How long to wait before re-testing Redis after the latest failure.
+    fn probe_delay(&self) -> Duration {
+        if self.lock().dropped {
+            Duration::ZERO
+        } else {
+            self.window
+        }
+    }
+
+    fn claim_refresh(&self) -> bool {
+        let mut st = self.lock();
+        let now = Instant::now();
+        if st
+            .refreshed_at
+            .is_some_and(|at| now.duration_since(at) < self.window)
+        {
+            return false;
+        }
+        st.refreshed_at = Some(now);
+        true
     }
 
     fn generation(&self) -> u64 {
@@ -755,63 +957,19 @@ fn timed_out_error(budget: Duration) -> redis::RedisError {
 }
 
 impl RedisConn {
-    /// Obtain a live connection. For `single`/`cluster` this is an
-    /// infallible cheap clone of the multiplexed connection. For
-    /// `sentinel` it returns the cached master connection, resolving one
-    /// through the sentinels on the first call or after a failover.
+    /// Obtain a live connection: a cheap clone of the current one, which
+    /// never waits on the network.
     ///
-    /// While the breaker is open this returns the short-circuit error
-    /// without touching the network, so the caller's fail-open branch
-    /// runs immediately — including for `sentinel`, whose master
-    /// re-resolution is itself a round trip to a host that may be gone.
+    /// While the breaker is open this returns the short-circuit error, so
+    /// the caller's fail-open branch runs immediately.
     pub async fn acquire(&self) -> RedisResult<RedisConnHandle> {
         if self.guard.breaker.is_open() {
             return Err(breaker_open_error());
         }
-        let inner = match &self.inner {
-            ConnKind::Single(c) => HandleKind::Single(c.clone()),
-            ConnKind::Cluster(c) => HandleKind::Cluster(c.clone()),
-            ConnKind::Sentinel(pool) => {
-                let cached = pool.cached.lock().await.clone();
-                match cached {
-                    Some(conn) => HandleKind::Sentinel(conn),
-                    None => {
-                        let mut client = pool.client.lock().await;
-                        let cfg = conn_config(self.guard.timeout);
-                        let conn = Guard::run_with(
-                            &self.guard,
-                            pool.discovery_timeout,
-                            client.get_async_connection_with_config(&cfg),
-                        )
-                        .await?;
-                        *pool.cached.lock().await = Some(conn.clone());
-                        HandleKind::Sentinel(conn)
-                    }
-                }
-            }
-        };
         Ok(RedisConnHandle {
-            inner,
+            inner: LiveConn::clone(&self.link.live.load()),
             guard: Arc::clone(&self.guard),
         })
-    }
-
-    /// Invalidate any cached connection after an operation error. Only
-    /// meaningful for `sentinel`, where it forces the next [`acquire`] to
-    /// re-resolve the master (the prior one may have failed over).
-    ///
-    /// Re-resolution is not immediate any more: the failure that prompted
-    /// this call also opened the breaker, so the next `acquire` inside
-    /// [`BREAKER_WINDOW`] short-circuits and the master is re-discovered
-    /// by the first probe after it. A failover therefore costs up to one
-    /// window of per-replica counting / cache misses — fail-open, and the
-    /// alternative is every request racing to re-walk the sentinels.
-    ///
-    /// [`acquire`]: RedisConn::acquire
-    pub async fn note_error(&self) {
-        if let ConnKind::Sentinel(pool) = &self.inner {
-            *pool.cached.lock().await = None;
-        }
     }
 }
 
@@ -820,6 +978,19 @@ fn conn_config(timeout: Duration) -> AsyncConnectionConfig {
     AsyncConnectionConfig::new()
         .set_connection_timeout(timeout)
         .set_response_timeout(timeout)
+}
+
+/// The credential the `redis:` block itself names. A deployment that sets
+/// `AISIX_…__PASSWORD` to nothing has not named one, so an empty value counts
+/// as unset — except an empty password beside a username, which is the login
+/// of a passwordless ACL user.
+fn explicit_credential(cfg: &RedisConnConfig) -> (Option<String>, Option<String>) {
+    let username = cfg.username.clone().filter(|u| !u.is_empty());
+    let password = cfg
+        .password
+        .clone()
+        .filter(|p| !p.is_empty() || username.is_some());
+    (username, password)
 }
 
 /// Apply the explicitly configured connection settings on top of what
@@ -841,9 +1012,10 @@ fn conn_config(timeout: Duration) -> AsyncConnectionConfig {
 /// `database` is left alone in `cluster` mode, where Redis has only DB 0
 /// and `SELECT` is rejected outright.
 fn apply_explicit_settings(info: &mut redis::RedisConnectionInfo, cfg: &RedisConnConfig) {
-    if cfg.username.is_some() || cfg.password.is_some() {
-        info.username = cfg.username.clone();
-        info.password = cfg.password.clone();
+    let (username, password) = explicit_credential(cfg);
+    if username.is_some() || password.is_some() {
+        info.username = username;
+        info.password = password;
     }
     match cfg.mode {
         // Redis Cluster has only DB 0 and rejects `SELECT` outright, so
@@ -876,21 +1048,6 @@ pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
              so Redis TLS connections keep the default key-exchange groups."
         );
     }
-    let sentinel_tls = cfg.mode == RedisMode::Sentinel
-        && cfg
-            .sentinels
-            .iter()
-            .map(|s| s.trim())
-            .find(|s| !s.is_empty())
-            .is_some_and(|u| u.starts_with("rediss://"));
-    if sentinel_tls && cfg.tls.ca_file.is_some() {
-        tracing::warn!(
-            target: "aisix::redis",
-            "redis.tls.ca_file is not applied in sentinel mode: the client library \
-             accepts no custom trust roots for the sentinel-discovered master. Put \
-             the CA in the system trust store, or point SSL_CERT_FILE at it."
-        );
-    }
 }
 
 /// Say so when a credential is configured in both places, since only one
@@ -907,7 +1064,7 @@ pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
 /// being noticed — and it now outranks the URL's. Never the values, and
 /// never the URL: both carry the secret.
 pub fn warn_on_credential_shadowing(cfg: &RedisConnConfig) {
-    if cfg.username.is_none() && cfg.password.is_none() {
+    if explicit_credential(cfg) == (None, None) {
         return;
     }
     let in_url = |url: &String| {
@@ -1021,64 +1178,35 @@ enum Probe {
 /// Ask the data node directly whether it refuses the settings we would
 /// connect with, and return the refusal if it does.
 ///
-/// This exists because none of the three drivers will say so. Each hides
-/// it differently and all three land in the same place — the gateway
-/// concludes the backend is merely unreachable, binds its listeners and
-/// serves fail-open for the life of the process against configuration
-/// that is never going to start working, while the log blames the
-/// network:
+/// This exists for the two modes whose connect hides it, landing in the
+/// same place — the gateway concludes the backend is merely unreachable,
+/// binds its listeners and serves fail-open for the life of the process
+/// against configuration that is never going to start working, while the
+/// log blames the network:
 ///
-/// - `single` — the connection manager's retry ladder swallows every
-///   attempt's error but the last, and runs past the boot budget, so the
-///   caller only ever sees the budget expire. This catches a refused
-///   password and equally a `database` the server does not have, which
-///   the same ladder hides the same way.
 /// - `cluster` — a seed that refuses is dropped from the initial
 ///   connection map; an empty map is an `IoError`.
 /// - `sentinel` — a master that refuses fails discovery's `ROLE` check
 ///   and is skipped, so the group reads as not found.
 ///
-/// A plain connection has none of that machinery, so the server's own
-/// answer is what returns. It runs a command rather than only
-/// connecting, because connecting proves nothing: a `requirepass` server
-/// accepts the socket and refuses the *commands*, which is how a
-/// `password` that never reached the handshake could look like a healthy
-/// boot and then fail every operation.
+/// It is asked even with nothing configured, because a `requirepass`
+/// backend addressed with no credential is hidden the same way. `single`
+/// does not need it: its connect returns the server's own answer.
+///
+/// A plain connection has none of that machinery. It runs a command rather
+/// than only connecting, because connecting proves nothing: a
+/// `requirepass` server accepts the socket and refuses the *commands*.
 ///
 /// It reports ONLY a refusal. Every other outcome is discarded and the
 /// mode's own error stands, so this can never turn a slow or unreachable
-/// backend into a boot failure. `Ok(true)` means the data node answered
-/// us, which is what lets the caller skip proving the same thing a
-/// second time.
-///
-/// What it costs a boot differs by mode, and neither case lengthens one.
-/// `cluster` and `sentinel` call it only after their own connect has
-/// already failed, so it spends what is left of a budget that is already
-/// forfeit. `single` calls it BEFORE the connection manager, so against
-/// an unreachable endpoint the probe is what spends that mode's single
-/// budget and the manager never gets to attempt inside it — the boot
-/// then reports the same non-permanent connect timeout, on the same
-/// deadline, that it reported when the manager spent the budget itself,
-/// and the background re-attach follows as before.
+/// backend into a boot failure.
 async fn settings_refusal(
     cfg: &RedisConnConfig,
     tls: &Option<redis::TlsCertificates>,
     timeout: Duration,
 ) -> Result<bool, redis::RedisError> {
-    // Nothing configured that the server could reject, so there is
-    // nothing to ask. Not an optimisation: it is what keeps a plain
-    // deployment from paying for the question — one connection on a
-    // healthy boot, and against an unreachable backend a share of the
-    // budget, which would make an outage take longer to report than it
-    // does today.
-    if !probe_is_worth_asking(cfg) {
-        return Ok(false);
-    }
     let probed = match cfg.mode {
-        RedisMode::Single => match cfg.url.as_deref() {
-            Some(url) => probe(url, cfg, tls, timeout).await,
-            None => Probe::Silent,
-        },
+        RedisMode::Single => Probe::Silent,
         RedisMode::Cluster => {
             // All seeds at once, not one after another. One answer
             // settles the question for every node, since the settings are
@@ -1116,53 +1244,6 @@ async fn settings_refusal(
         Probe::Refused(e) => Err(e),
         Probe::Answered => Ok(true),
         Probe::Silent => Ok(false),
-    }
-}
-
-/// Whether the question is worth asking at all.
-///
-/// Two reasons it is. The obvious one is that something is configured
-/// that the server could reject. The other is `cluster` and `sentinel`,
-/// where it is worth asking even when NOTHING is configured: a
-/// `requirepass` backend addressed with no credential answers `NOAUTH`,
-/// and both drivers bury that behind a failure of their own — an empty
-/// initial connection map for cluster, a master that failed its `ROLE`
-/// check for sentinel — so the gateway would report a live server as
-/// unreachable. `single` needs no such exception: its connection opens,
-/// and [`prove`] on that connection gets the `NOAUTH` directly.
-///
-/// Asking costs nothing a boot can feel. The probe runs alongside the
-/// connect rather than before it, so it spends wall clock the connect
-/// was spending anyway, and against a black-holed backend both meet the
-/// same deadline.
-fn probe_is_worth_asking(cfg: &RedisConnConfig) -> bool {
-    cfg.mode != RedisMode::Single || settings_the_server_can_reject(cfg)
-}
-
-/// Whether anything is configured that the data node itself can reject —
-/// a credential, from the explicit fields or from inside its own URL, or
-/// a `database` it may not have.
-///
-/// The Sentinel-discovered master has no URL of its own, so in that mode
-/// the fields are the only source; the `sentinels` URLs carry the
-/// sentinels' credentials, which are a different thing. `database` is
-/// not counted for `cluster`, which never sends it.
-fn settings_the_server_can_reject(cfg: &RedisConnConfig) -> bool {
-    if cfg.username.is_some() || cfg.password.is_some() {
-        return true;
-    }
-    if cfg.mode != RedisMode::Cluster && cfg.database.is_some_and(|db| db != 0) {
-        return true;
-    }
-    let in_url = |url: &String| {
-        url.trim().into_connection_info().is_ok_and(|i| {
-            i.redis.username.is_some() || i.redis.password.is_some() || i.redis.db != 0
-        })
-    };
-    match cfg.mode {
-        RedisMode::Single => cfg.url.as_ref().is_some_and(in_url),
-        RedisMode::Cluster => cfg.nodes.iter().any(in_url),
-        RedisMode::Sentinel => false,
     }
 }
 
@@ -1234,10 +1315,7 @@ async fn probe(
 
 /// `host:port` of the monitored master, asked of the sentinels directly.
 ///
-/// redis-rs offers no way to get the address without also connecting to
-/// it and validating it — which is the step that swallows the refusal
-/// this is trying to find. So the raw command, on the first sentinel
-/// that answers it. The sentinels carry their own credentials in their
+/// The first sentinel that answers is enough. The sentinels carry their own credentials in their
 /// URLs, independent of the master's, and are reached exactly the way
 /// the real discovery reaches them — same `insecure_url` treatment, same
 /// trust material — or this would go silent on every TLS deployment and
@@ -1250,27 +1328,10 @@ async fn sentinel_master_address(
     let master_name = cfg.master_name.as_deref()?;
     for sentinel in &cfg.sentinels {
         let sentinel = insecure_url(sentinel.trim(), cfg);
-        let client = match tls {
-            Some(certs) => redis::Client::build_with_tls(sentinel.as_str(), certs.clone()),
-            None => redis::Client::open(sentinel.as_str()),
+        let Ok(client) = open_client(sentinel.as_str(), tls) else {
+            continue;
         };
-        let Ok(client) = client else { continue };
-        let addr = async {
-            let mut conn = client
-                .get_multiplexed_async_connection_with_config(&conn_config(timeout))
-                .await?;
-            tokio::time::timeout(
-                timeout,
-                redis::cmd("SENTINEL")
-                    .arg("get-master-addr-by-name")
-                    .arg(master_name)
-                    .query_async::<(String, String)>(&mut conn),
-            )
-            .await
-            .map_err(|_| timed_out_error(timeout))?
-        }
-        .await;
-        if let Ok((host, port)) = addr {
+        if let Ok((host, port)) = ask_sentinel(&client, master_name, timeout).await {
             // The master's scheme follows the sentinels', the same
             // uniform-TLS assumption the sentinel connect itself makes.
             let scheme = if sentinel.starts_with("rediss://") {
@@ -1292,13 +1353,17 @@ impl ConnectionLike for RedisConnHandle {
         &'a mut self,
         cmd: &'a redis::Cmd,
     ) -> redis::RedisFuture<'a, redis::Value> {
-        let guard = Arc::clone(&self.guard);
-        let fut = match &mut self.inner {
-            HandleKind::Single(c) => c.req_packed_command(cmd),
-            HandleKind::Cluster(c) => c.req_packed_command(cmd),
-            HandleKind::Sentinel(c) => c.req_packed_command(cmd),
-        };
-        Box::pin(async move { Guard::run(&guard, fut).await })
+        Box::pin(async move {
+            let reply = Guard::run(&self.guard, self.inner.req_packed_command(cmd)).await;
+            let wrong_node = match &reply {
+                Ok(v) => value_is_wrong_node(v),
+                Err(e) => error_is_wrong_node(e),
+            };
+            if wrong_node {
+                Guard::refresh(&self.guard);
+            }
+            reply
+        })
     }
 
     fn req_packed_commands<'a>(
@@ -1307,20 +1372,58 @@ impl ConnectionLike for RedisConnHandle {
         offset: usize,
         count: usize,
     ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
-        let guard = Arc::clone(&self.guard);
-        let fut = match &mut self.inner {
-            HandleKind::Single(c) => c.req_packed_commands(cmd, offset, count),
-            HandleKind::Cluster(c) => c.req_packed_commands(cmd, offset, count),
-            HandleKind::Sentinel(c) => c.req_packed_commands(cmd, offset, count),
-        };
-        Box::pin(async move { Guard::run(&guard, fut).await })
+        Box::pin(async move {
+            let replies = Guard::run(
+                &self.guard,
+                self.inner.req_packed_commands(cmd, offset, count),
+            )
+            .await;
+            let wrong_node = match &replies {
+                Ok(vs) => vs.iter().any(value_is_wrong_node),
+                Err(e) => error_is_wrong_node(e),
+            };
+            if wrong_node {
+                Guard::refresh(&self.guard);
+            }
+            replies
+        })
     }
 
     fn get_db(&self) -> i64 {
-        match &self.inner {
-            HandleKind::Single(c) => c.get_db(),
-            HandleKind::Cluster(c) => c.get_db(),
-            HandleKind::Sentinel(c) => c.get_db(),
+        self.inner.get_db()
+    }
+}
+
+impl ConnectionLike for LiveConn {
+    fn req_packed_command<'a>(
+        &'a mut self,
+        cmd: &'a redis::Cmd,
+    ) -> redis::RedisFuture<'a, redis::Value> {
+        match self {
+            LiveConn::Single(c) => c.req_packed_command(cmd),
+            LiveConn::Cluster(c) => c.req_packed_command(cmd),
+            LiveConn::Sentinel(c) => c.req_packed_command(cmd),
+        }
+    }
+
+    fn req_packed_commands<'a>(
+        &'a mut self,
+        cmd: &'a redis::Pipeline,
+        offset: usize,
+        count: usize,
+    ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
+        match self {
+            LiveConn::Single(c) => c.req_packed_commands(cmd, offset, count),
+            LiveConn::Cluster(c) => c.req_packed_commands(cmd, offset, count),
+            LiveConn::Sentinel(c) => c.req_packed_commands(cmd, offset, count),
+        }
+    }
+
+    fn get_db(&self) -> i64 {
+        match self {
+            LiveConn::Single(c) => c.get_db(),
+            LiveConn::Cluster(c) => c.get_db(),
+            LiveConn::Sentinel(c) => c.get_db(),
         }
     }
 }
@@ -1337,46 +1440,35 @@ pub async fn connect(cfg: &RedisConnConfig) -> RedisResult<RedisConn> {
 /// [`connect_with`], bounded in aggregate by the subsystem's command
 /// budget (`redis.timeout_secs`) rather than only per attempt.
 ///
-/// `connect_with` sets the budget natively on the driver, which bounds
-/// each connection ATTEMPT — but not the call, because the single-node
-/// connection manager retries the initial connect on the driver's own
-/// schedule before it reports a failure. That schedule is not derived
-/// from anything the operator configured and it runs to minutes: a boot
-/// against a black-holed Redis measured **eight minutes** on `redis`
-/// 0.27 at `timeout_secs: 2`, with no log line and no error until the
-/// last attempt gave up. Boot awaits this connection before it binds a
-/// listener, so the gateway answered nothing at all for that whole
-/// stretch. The budget the operator set is what a boot may spend on it.
+/// `single` tries again within that budget, so a Redis that comes up a
+/// moment after the gateway is still used from the start, and a failure
+/// is reported with the reason the last attempt gave. The other modes
+/// spend the budget walking their endpoints.
 ///
-/// Reconnects after a successful start are NOT bounded here — they run
-/// inside the driver on that same schedule, behind the breaker and the
-/// per-command budget, so they cost a caller nothing.
+/// Boot awaits this connection before it binds a listener, so what it may
+/// spend is the budget the operator set.
 pub async fn connect_bounded(
     cfg: &RedisConnConfig,
     policy: &FailurePolicy,
 ) -> RedisResult<RedisConn> {
     let per_attempt = policy.0.timeout;
     let budget = discovery_budget(configured_endpoints(cfg), per_attempt);
-    // Started ALONGSIDE the connect, not before it. Sequentially the two
-    // would share one budget, and in `single` mode that budget covers
-    // exactly one connection — so a healthy endpoint with a slow
-    // handshake (TLS across a WAN) would have had to complete two of
-    // them inside the time allowed for one, and would have started
-    // degraded for it. Run together they share the wall clock instead:
-    // a healthy connect gets the whole budget, and a black-holed one
-    // still reports on the same deadline, because both time out on it.
-    let probe = probe_is_worth_asking(cfg).then(|| {
+    if cfg.mode == RedisMode::Single {
+        return connect_single_until(cfg, policy, budget).await;
+    }
+    // Started alongside the connect, not after it, so asking costs no
+    // extra wall clock.
+    let probe = {
         let (cfg, timeout) = (cfg.clone(), per_attempt);
         tokio::spawn(async move {
             let tls = load_tls(&cfg).ok().flatten();
             settings_refusal(&cfg, &tls, timeout).await
         })
-    });
+    };
     let outcome = match tokio::time::timeout(budget, connect_with(cfg, policy)).await {
         Ok(r) => r,
         Err(_) => Err(connect_timed_out_error(budget, per_attempt)),
     };
-    let Some(probe) = probe else { return outcome };
     let Err(e) = outcome else {
         probe.abort();
         return outcome;
@@ -1397,6 +1489,34 @@ pub async fn connect_bounded(
         Ok(Ok(Err(refusal))) => Err(refusal),
         _ => Err(e),
     }
+}
+
+/// Wait between two attempts of [`connect_single_until`].
+const SINGLE_RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// Try a `single` endpoint until it answers or `budget` is spent. What the
+/// server refused, or this process cannot use, is final at once.
+async fn connect_single_until(
+    cfg: &RedisConnConfig,
+    policy: &FailurePolicy,
+    budget: Duration,
+) -> RedisResult<RedisConn> {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut last = None;
+    while let Ok(attempt) = tokio::time::timeout_at(deadline, connect_with(cfg, policy)).await {
+        match attempt {
+            Err(e) if classify_connect_failure(&e) == ConnectFailure::Unreachable => last = Some(e),
+            done => return done,
+        }
+        if tokio::time::Instant::now() + SINGLE_RETRY_WAIT >= deadline {
+            break;
+        }
+        tokio::time::sleep(SINGLE_RETRY_WAIT).await;
+    }
+    // The driver says only "timed out", which does not name the setting.
+    Err(last
+        .filter(|e| !e.is_timeout())
+        .unwrap_or_else(|| connect_timed_out_error(budget, policy.0.timeout)))
 }
 
 /// How many endpoints a connect may have to pay for before it lands.
@@ -1465,30 +1585,15 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
     let tls = load_tls(cfg)?;
     let guard = Arc::clone(&policy.0);
     let timeout = guard.timeout;
-    let inner = match cfg.mode {
+    let dialer = match cfg.mode {
         RedisMode::Single => {
             let url = insecure_url(cfg.url.as_deref().unwrap_or_default(), cfg);
             let mut info = url.as_str().into_connection_info()?;
             apply_explicit_settings(&mut info.redis, cfg);
-            let client = match &tls {
+            Dialer::Single(match &tls {
                 Some(certs) => redis::Client::build_with_tls(info, certs.clone())?,
                 None => redis::Client::open(info)?,
-            };
-            // Only the two timeouts are set; the retry policy stays the
-            // library default, which is what the boot retry loop is tuned
-            // around.
-            let manager_cfg = ConnectionManagerConfig::new()
-                .set_connection_timeout(timeout)
-                .set_response_timeout(timeout);
-            let mut conn = ConnectionManager::new_with_config(client, manager_cfg).await?;
-            prove(&mut conn, cfg.mode, timeout).await?;
-            tracing::info!(
-                target: "aisix::redis",
-                mode = "single",
-                timeout_secs = timeout.as_secs(),
-                "connected"
-            );
-            ConnKind::Single(conn)
+            })
         }
         RedisMode::Cluster => {
             let nodes: Vec<String> = cfg
@@ -1523,32 +1628,20 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
                     Ok(info)
                 })
                 .collect::<RedisResult<Vec<_>>>()?;
+            // `certs` alone means "verify", whatever the node URLs say.
+            let mode = match nodes.first().map(|n| &n.addr) {
+                Some(redis::ConnectionAddr::TcpTls { insecure: true, .. }) => {
+                    redis::cluster::TlsMode::Insecure
+                }
+                _ => redis::cluster::TlsMode::Secure,
+            };
             let mut builder = ClusterClient::builder(nodes)
                 .connection_timeout(timeout)
                 .response_timeout(timeout);
             if let Some(certs) = &tls {
-                builder = builder.certs(certs.clone());
+                builder = builder.tls(mode).certs(certs.clone());
             }
-            let client = builder.build()?;
-            let mut conn = match client.get_async_connection().await {
-                Ok(conn) => conn,
-                // A seed that refuses the credential is not added to the
-                // initial connection map, and an empty map is reported as
-                // `Failed to create initial connections` — the same
-                // `IoError` an unplugged cluster gets. Unlike `single`
-                // this arrives fast, with the budget barely touched, so
-                // the question can be asked after the fact.
-                Err(e) => return Err(e),
-            };
-            prove(&mut conn, cfg.mode, timeout).await?;
-            tracing::info!(
-                target: "aisix::redis",
-                mode = "cluster",
-                nodes = cfg.nodes.len(),
-                timeout_secs = timeout.as_secs(),
-                "connected"
-            );
-            ConnKind::Cluster(conn)
+            Dialer::Cluster(builder.build()?)
         }
         RedisMode::Sentinel => {
             let sentinels: Vec<String> = cfg
@@ -1558,102 +1651,113 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
                 .filter(|s| !s.is_empty())
                 .map(|s| insecure_url(s, cfg))
                 .collect();
-            let sentinels_len = sentinels.len().max(1);
-            let master_name = cfg.master_name.clone().unwrap_or_default();
             // The master/data node may need its own auth and TLS; the
             // sentinels themselves carry theirs in `sentinels` URLs. Derive
             // the master's TLS from whether the sentinels are reached over
             // `rediss://`, the common uniform-TLS deployment.
-            let tls_mode = sentinels
+            let master_tls = sentinels
                 .first()
                 .filter(|u| u.starts_with("rediss://"))
-                .map(|_| {
-                    if cfg.tls.verify {
-                        redis::TlsMode::Secure
-                    } else {
-                        redis::TlsMode::Insecure
-                    }
-                });
-            // `SentinelClient::build` takes no `TlsCertificates`, so the
-            // master connection redis-rs opens after discovery can only
-            // use the built-in trust store; `warn_on_unapplied_tls_settings`
-            // says so at boot.
-            // Auth/DB for the discovered master. It has no URL of its own,
-            // so ACL username/password and the DB index are configured
-            // here; this is independent of the sentinels' own auth.
-            let redis_connection_info =
-                if cfg.username.is_some() || cfg.password.is_some() || cfg.database.is_some() {
-                    Some(redis::RedisConnectionInfo {
-                        db: cfg.database.unwrap_or(0),
-                        username: cfg.username.clone(),
-                        password: cfg.password.clone(),
-                        ..Default::default()
-                    })
-                } else {
-                    None
-                };
-            let node_info = SentinelNodeConnectionInfo {
-                tls_mode,
-                redis_connection_info,
-            };
-            let mut client = SentinelClient::build(
-                sentinels,
-                master_name,
-                Some(node_info),
-                SentinelServerType::Master,
-            )?;
-            // Eagerly resolve the master once so a broken sentinel/master
-            // setup fails at boot, and seed the cache.
-            //
-            // Discovery talks to the sentinels before it reaches the
-            // master, and `connection_timeout` bounds only the individual
-            // connect attempts inside it — so the whole exchange gets an
-            // outer budget too, or an unreachable sentinel stalls the
-            // boot attempt indefinitely.
-            let discovery_timeout = discovery_budget(sentinels_len, timeout);
-            let discovered = tokio::time::timeout(
-                discovery_timeout,
-                client.get_async_connection_with_config(&conn_config(timeout)),
-            )
-            .await
-            .map_err(|_| connect_timed_out_error(discovery_timeout, timeout))
-            .and_then(|r| r);
-            let mut conn = match discovered {
-                Ok(conn) => conn,
-                // Discovery validates a candidate master by running
-                // `ROLE` on it, so a master that refuses the credential
-                // fails that check and is skipped — and a correctly
-                // configured group comes back as
-                // `MasterNameNotFoundBySentinel`, which is also what a
-                // typo'd `master_name` returns. Same fast failure as
-                // cluster, same question asked afterwards.
-                Err(e) => return Err(e),
-            };
-            prove(&mut conn, cfg.mode, timeout).await?;
-            tracing::info!(
-                target: "aisix::redis",
-                mode = "sentinel",
-                master = %cfg.master_name.as_deref().unwrap_or_default(),
-                timeout_secs = timeout.as_secs(),
-                "connected"
-            );
-            ConnKind::Sentinel(SentinelPool {
-                client: Arc::new(Mutex::new(client)),
-                cached: Arc::new(Mutex::new(Some(conn))),
-                discovery_timeout,
+                .map(|_| !cfg.tls.verify);
+            let (username, password) = explicit_credential(cfg);
+            Dialer::Sentinel(SentinelDialer {
+                sentinels: sentinels
+                    .iter()
+                    .map(|url| open_client(url.as_str(), &tls))
+                    .collect::<RedisResult<_>>()?,
+                master_name: cfg.master_name.clone().unwrap_or_default(),
+                tls,
+                master_tls,
+                // The discovered master has no URL of its own, so its
+                // credential and DB index are configured here, independently
+                // of the sentinels' own.
+                master_settings: redis::RedisConnectionInfo {
+                    db: cfg.database.unwrap_or(0),
+                    username,
+                    password,
+                    ..Default::default()
+                },
             })
         }
     };
-    // The first connection built against this policy is the one the
-    // background prober tests Redis on while the breaker is open.
-    lock(&guard.prober).get_or_insert_with(|| inner.clone());
-    Ok(RedisConn { inner, guard })
+    let dial_budget = discovery_budget(configured_endpoints(cfg), timeout);
+    let dial = dialer.dial(timeout);
+    let dialed = match cfg.mode {
+        RedisMode::Sentinel => tokio::time::timeout(dial_budget, dial)
+            .await
+            .map_err(|_| connect_timed_out_error(dial_budget, timeout))?,
+        _ => dial.await,
+    };
+    // Past this point the configuration was accepted, so nothing the dial
+    // raises may read as a local error: a host name resolving to nothing
+    // comes back with the same kind as an unparsable URL.
+    let mut conn = dialed.map_err(|e| {
+        if is_boot_fatal(&e) {
+            redis::RedisError::from((
+                redis::ErrorKind::IoError,
+                "redis connect failed",
+                e.to_string(),
+            ))
+        } else {
+            e
+        }
+    })?;
+    prove(&mut conn, cfg.mode, timeout).await?;
+    tracing::info!(
+        target: "aisix::redis",
+        mode = match cfg.mode {
+            RedisMode::Single => "single",
+            RedisMode::Cluster => "cluster",
+            RedisMode::Sentinel => "sentinel",
+        },
+        timeout_secs = timeout.as_secs(),
+        "connected"
+    );
+    let link = Arc::new(Link {
+        dialer,
+        mode: cfg.mode,
+        timeout,
+        dial_budget,
+        live: arc_swap::ArcSwap::from_pointee(conn),
+    });
+    guard.runtime.get_or_init(tokio::runtime::Handle::current);
+    lock(&guard.links).push(Arc::downgrade(&link));
+    Ok(RedisConn { link, guard })
+}
+
+/// Whether any address of the configured mode is a `rediss://` one.
+fn uses_tls(cfg: &RedisConnConfig) -> bool {
+    let tls = |url: &String| url.trim().starts_with("rediss://");
+    match cfg.mode {
+        RedisMode::Single => cfg.url.as_ref().is_some_and(tls),
+        RedisMode::Cluster => cfg.nodes.iter().any(tls),
+        RedisMode::Sentinel => cfg.sentinels.iter().any(tls),
+    }
+}
+
+/// A client for `info`, with the configured certificates when it is a TLS
+/// address: the driver refuses them on a plaintext one.
+fn open_client(
+    info: impl redis::IntoConnectionInfo,
+    tls: &Option<redis::TlsCertificates>,
+) -> RedisResult<redis::Client> {
+    let info = info.into_connection_info()?;
+    match (&info.addr, tls) {
+        (redis::ConnectionAddr::TcpTls { .. }, Some(certs)) => {
+            redis::Client::build_with_tls(info, certs.clone())
+        }
+        _ => redis::Client::open(info),
+    }
 }
 
 /// Read the `redis.tls` PEM files into the shape redis-rs wants, or
 /// `None` when the operator configured no custom trust material (the
-/// built-in root set, plus `SSL_CERT_FILE`, then applies).
+/// built-in root set then applies) or no address
+/// uses TLS, where handing the driver certificates would fail the connect.
 fn load_tls(cfg: &RedisConnConfig) -> RedisResult<Option<redis::TlsCertificates>> {
+    if !uses_tls(cfg) {
+        return Ok(None);
+    }
     let read = |path: &str, field: &str| -> RedisResult<Vec<u8>> {
         std::fs::read(path).map_err(|e| {
             redis::RedisError::from((
@@ -1697,15 +1801,7 @@ fn insecure_url(url: &str, cfg: &RedisConnConfig) -> String {
     if cfg.tls.verify || !url.starts_with("rediss://") || url.contains('#') {
         return url.to_string();
     }
-    // The fragment must follow a path segment: redis-rs parses the URL
-    // with the `url` crate, and `rediss://host:6379#insecure` leaves the
-    // fragment attached to an empty path, which it then reads as a
-    // database index.
-    if url.rsplit('/').next().is_some_and(|s| s.contains(':')) {
-        format!("{url}/#insecure")
-    } else {
-        format!("{url}#insecure")
-    }
+    format!("{url}#insecure")
 }
 
 /// Re-export so dependents don't need a direct `redis` dependency just to
@@ -1738,25 +1834,57 @@ mod tls_tests {
         );
     }
 
-    /// redis-rs reads the fragment only after a path separator; without
-    /// the trailing slash it parses `6379#insecure` as the database
-    /// index and the connection fails to open at all.
     #[test]
-    fn verify_false_appends_the_insecure_fragment_after_a_path_separator() {
-        let cfg = cfg_with("rediss://redis.internal:6379", false);
-        assert_eq!(
-            insecure_url("rediss://redis.internal:6379", &cfg),
-            "rediss://redis.internal:6379/#insecure"
-        );
+    fn verify_false_turns_verification_off_and_changes_nothing_else() {
+        for url in [
+            "rediss://redis.internal:6379",
+            "rediss://redis.internal:6379/2",
+            "rediss://redis.internal:6379?protocol=resp3",
+        ] {
+            let plain = url.into_connection_info().unwrap();
+            let info = insecure_url(url, &cfg_with(url, false))
+                .as_str()
+                .into_connection_info()
+                .unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert!(
+                matches!(
+                    &info.addr,
+                    redis::ConnectionAddr::TcpTls { host, port: 6379, insecure: true, .. }
+                        if host == "redis.internal"
+                ),
+                "{url}: {:?}",
+                info.addr
+            );
+            assert_eq!(info.redis.db, plain.redis.db, "{url}");
+            assert_eq!(info.redis.protocol, plain.redis.protocol, "{url}");
+        }
     }
 
-    #[test]
-    fn verify_false_keeps_an_existing_path() {
-        let cfg = cfg_with("rediss://redis.internal:6379/2", false);
-        assert_eq!(
-            insecure_url("rediss://redis.internal:6379/2", &cfg),
-            "rediss://redis.internal:6379/2#insecure"
-        );
+    /// The `tls` block is documented as ignored on plaintext, so its files
+    /// are not even read there.
+    #[tokio::test]
+    async fn a_tls_block_is_ignored_for_plaintext_addresses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        drop(listener);
+        for mode in [RedisMode::Single, RedisMode::Cluster, RedisMode::Sentinel] {
+            let cfg = RedisConnConfig {
+                mode,
+                url: Some(url.clone()),
+                nodes: vec![url.clone()],
+                sentinels: vec![url.clone()],
+                master_name: Some("m".into()),
+                tls: OutboundTlsConfig {
+                    ca_file: Some("/nonexistent/redis-ca.pem".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let Err(err) = connect(&cfg).await else {
+                panic!("nothing listens there")
+            };
+            assert!(!is_boot_fatal(&err), "{mode:?}: {err}");
+        }
     }
 
     /// A plaintext connection never negotiates TLS, and redis-rs rejects
@@ -1853,15 +1981,36 @@ mod boot_check_tests {
     }
 
     #[test]
-    fn an_unset_credential_leaves_the_urls_alone() {
-        let mut info = redis::RedisConnectionInfo {
-            username: Some("alice".into()),
-            password: Some("s3cret".into()),
-            ..Default::default()
+    fn an_unset_or_empty_credential_leaves_the_urls_alone() {
+        for empty in [None, Some(String::new())] {
+            let mut info = redis::RedisConnectionInfo {
+                username: Some("alice".into()),
+                password: Some("s3cret".into()),
+                ..Default::default()
+            };
+            let cfg = RedisConnConfig {
+                username: empty.clone(),
+                password: empty,
+                ..cfg(RedisMode::Single)
+            };
+            apply_explicit_settings(&mut info, &cfg);
+            assert_eq!(info.username.as_deref(), Some("alice"));
+            assert_eq!(info.password.as_deref(), Some("s3cret"));
+        }
+    }
+
+    /// The login of an ACL user that needs no password.
+    #[test]
+    fn an_empty_password_beside_a_username_is_sent() {
+        let cfg = RedisConnConfig {
+            username: Some("app".into()),
+            password: Some(String::new()),
+            ..cfg(RedisMode::Single)
         };
-        apply_explicit_settings(&mut info, &cfg(RedisMode::Single));
-        assert_eq!(info.username.as_deref(), Some("alice"));
-        assert_eq!(info.password.as_deref(), Some("s3cret"));
+        assert_eq!(
+            explicit_credential(&cfg),
+            (Some("app".into()), Some(String::new()))
+        );
     }
 
     /// Two classifications the operator's next step depends on, and
@@ -1952,62 +2101,6 @@ mod boot_check_tests {
         assert_eq!(with_db(RedisMode::Sentinel), 7);
         assert_eq!(with_db(RedisMode::Cluster), 0);
     }
-
-    /// `cluster` and `sentinel` ask even when nothing is configured,
-    /// because their drivers bury a `NOAUTH` behind a failure of their
-    /// own — measured against a live `requirepass` topology, both
-    /// reported `Unreachable` without this, for a server that was
-    /// answering. `single` does not need the exception: its connection
-    /// opens and `prove` gets the `NOAUTH` on it directly.
-    #[test]
-    fn cluster_and_sentinel_ask_even_with_nothing_configured() {
-        let plain = |mode| RedisConnConfig {
-            url: Some("redis://127.0.0.1:6379".into()),
-            nodes: vec!["redis://127.0.0.1:6379".into()],
-            sentinels: vec!["redis://127.0.0.1:26379".into()],
-            master_name: Some("mymaster".into()),
-            ..cfg(mode)
-        };
-        assert!(probe_is_worth_asking(&plain(RedisMode::Cluster)));
-        assert!(probe_is_worth_asking(&plain(RedisMode::Sentinel)));
-        // …and single stays gated, which is what keeps a plain
-        // deployment from opening a connection it does not need.
-        assert!(!probe_is_worth_asking(&plain(RedisMode::Single)));
-        assert!(probe_is_worth_asking(&RedisConnConfig {
-            password: Some("pw".into()),
-            ..plain(RedisMode::Single)
-        }));
-    }
-
-    /// The gate that keeps a plain deployment from paying for a question
-    /// whose answer is already known — and the reason the black-holed
-    /// boot still reports on the same deadline it always did.
-    #[test]
-    fn nothing_rejectable_configured_means_no_probe() {
-        let plain = RedisConnConfig {
-            url: Some("redis://127.0.0.1:6379".into()),
-            ..cfg(RedisMode::Single)
-        };
-        assert!(!settings_the_server_can_reject(&plain));
-        assert!(settings_the_server_can_reject(&RedisConnConfig {
-            password: Some("pw".into()),
-            ..plain.clone()
-        }));
-        assert!(settings_the_server_can_reject(&RedisConnConfig {
-            database: Some(3),
-            ..plain.clone()
-        }));
-        assert!(settings_the_server_can_reject(&RedisConnConfig {
-            url: Some("redis://:pw@127.0.0.1:6379".into()),
-            ..plain.clone()
-        }));
-        // DB 0 is the default the URL already means, so it is not a
-        // setting the operator asked for.
-        assert!(!settings_the_server_can_reject(&RedisConnConfig {
-            database: Some(0),
-            ..plain
-        }));
-    }
 }
 
 #[cfg(test)]
@@ -2023,6 +2116,24 @@ mod tests {
         };
         // Any error is fine — the point is it returns Err, not panics.
         assert!(connect(&cfg).await.is_err());
+    }
+
+    /// The reason is what tells an operator whether to look at the port,
+    /// the certificate or the network.
+    #[tokio::test]
+    async fn a_failed_start_reports_why_and_not_that_time_ran_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let cfg = RedisConnConfig {
+            url: Some(url),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let Err(err) = connect_bounded(&cfg, &FailurePolicy::new(&cfg)).await else {
+            panic!("nothing listens there")
+        };
+        assert!(err.is_connection_refusal(), "{err}");
     }
 }
 
@@ -2046,7 +2157,8 @@ mod guard_tests {
         Arc::new(Guard {
             timeout: Duration::from_millis(timeout_ms),
             breaker: Breaker::new(Duration::from_millis(window_ms)),
-            prober: std::sync::Mutex::new(None),
+            links: Default::default(),
+            runtime: Default::default(),
         })
     }
 
@@ -2336,37 +2448,93 @@ mod probe_tests {
     /// would make every case here a minute long.
     const WINDOW: Duration = Duration::from_millis(250);
 
-    /// A server that speaks just enough RESP for redis-rs to connect and
-    /// PING, and that can stop answering without closing the socket —
-    /// what a dropped-packet policy or a paused container looks like from
-    /// the client end. A refusal would be the cheap failure (the client
-    /// learns at once and spends no budget) and would not exercise this.
+    /// A server that speaks just enough RESP for redis-rs to connect to it
+    /// as a Redis, a sentinel or a cluster node, and that can stop
+    /// answering without closing the socket — what a dropped-packet policy
+    /// or a paused container looks like from the client end. A refusal
+    /// would be the cheap failure (the client learns at once and spends no
+    /// budget) and would not exercise this.
     struct FakeRedis {
         url: String,
+        port: u16,
         answering: Arc<AtomicBool>,
         reset: tokio::sync::broadcast::Sender<()>,
+        state: Arc<std::sync::Mutex<FakeState>>,
     }
+
+    struct FakeState {
+        auth: &'static str,
+        ping: &'static str,
+        role: &'static str,
+        /// Reply to a command that is not part of a handshake. A connection
+        /// keeps the one in force when it was accepted.
+        command: &'static str,
+        /// Port a sentinel names as the master's, and a cluster node as the
+        /// owner of every slot.
+        points_at: u16,
+        accepted: usize,
+    }
+
+    const OK: &str = "+OK\r\n";
 
     impl FakeRedis {
         async fn start() -> Self {
+            Self::start_with(None).await
+        }
+
+        async fn start_with(tls: Option<tokio_rustls::TlsAcceptor>) -> Self {
+            let scheme = if tls.is_some() { "rediss" } else { "redis" };
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            let url = format!("redis://{}", listener.local_addr().expect("addr"));
+            let port = listener.local_addr().expect("addr").port();
             let answering = Arc::new(AtomicBool::new(true));
             let (reset, _) = tokio::sync::broadcast::channel(8);
+            let state = Arc::new(std::sync::Mutex::new(FakeState {
+                auth: OK,
+                ping: "+PONG\r\n",
+                role: "master",
+                command: OK,
+                points_at: port,
+                accepted: 0,
+            }));
             tokio::spawn({
                 let answering = Arc::clone(&answering);
                 let reset = reset.clone();
+                let state = Arc::clone(&state);
                 async move {
                     while let Ok((sock, _)) = listener.accept().await {
-                        tokio::spawn(serve(sock, Arc::clone(&answering), reset.subscribe()));
+                        lock(&state).accepted += 1;
+                        let answering = Arc::clone(&answering);
+                        let reset = reset.subscribe();
+                        let state = Arc::clone(&state);
+                        let tls = tls.clone();
+                        tokio::spawn(async move {
+                            match tls {
+                                None => serve(sock, answering, reset, state).await,
+                                Some(tls) => {
+                                    if let Ok(sock) = tls.accept(sock).await {
+                                        serve(sock, answering, reset, state).await;
+                                    }
+                                }
+                            }
+                        });
                     }
                 }
             });
             Self {
-                url,
+                url: format!("{scheme}://127.0.0.1:{port}"),
+                port,
                 answering,
                 reset,
+                state,
             }
+        }
+
+        fn set(&self, change: impl FnOnce(&mut FakeState)) {
+            change(&mut lock(&self.state));
+        }
+
+        fn accepted(&self) -> usize {
+            lock(&self.state).accepted
         }
 
         fn blackhole(&self) {
@@ -2378,15 +2546,21 @@ mod probe_tests {
         /// un-answered commands, and the driver reconnects on its own.
         fn heal(&self) {
             self.answering.store(true, Ordering::SeqCst);
+            self.close_connections();
+        }
+
+        fn close_connections(&self) {
             let _ = self.reset.send(());
         }
     }
 
     async fn serve(
-        mut sock: tokio::net::TcpStream,
+        mut sock: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         answering: Arc<AtomicBool>,
         mut reset: tokio::sync::broadcast::Receiver<()>,
+        state: Arc<std::sync::Mutex<FakeState>>,
     ) {
+        let command_reply = lock(&state).command;
         let mut buf = [0u8; 4096];
         let mut pending: Vec<u8> = Vec::new();
         loop {
@@ -2401,11 +2575,29 @@ mod probe_tests {
                         continue;
                     }
                     pending.extend_from_slice(&buf[..n]);
-                    for _ in 0..take_commands(&mut pending) {
-                        // Every command this fake sees is a handshake
-                        // `CLIENT SETINFO` (whose reply redis-rs ignores)
-                        // or the prober's PING.
-                        if sock.write_all(b"+PONG\r\n").await.is_err() {
+                    for command in take_commands(&mut pending) {
+                        let reply = {
+                            let st = lock(&state);
+                            let port = st.points_at.to_string();
+                            match command.as_str() {
+                                "AUTH" => st.auth.to_string(),
+                                "PING" => st.ping.to_string(),
+                                "CLIENT" => OK.to_string(),
+                                "ROLE" => {
+                                    format!("*1\r\n${}\r\n{}\r\n", st.role.len(), st.role)
+                                }
+                                "SENTINEL" => format!(
+                                    "*2\r\n$9\r\n127.0.0.1\r\n${}\r\n{port}\r\n",
+                                    port.len()
+                                ),
+                                "CLUSTER" => format!(
+                                    "*1\r\n*3\r\n:0\r\n:16383\r\n\
+                                     *2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n"
+                                ),
+                                _ => command_reply.to_string(),
+                            }
+                        };
+                        if sock.write_all(reply.as_bytes()).await.is_err() {
                             return;
                         }
                     }
@@ -2414,52 +2606,45 @@ mod probe_tests {
         }
     }
 
-    /// Consume whole RESP commands from `buf` and return how many: a
+    /// Consume whole RESP commands from `buf` and return their names: a
     /// `*N\r\n` header followed by N `$len\r\n<bytes>\r\n` bulk strings.
-    fn take_commands(buf: &mut Vec<u8>) -> usize {
+    fn take_commands(buf: &mut Vec<u8>) -> Vec<String> {
         let mut at = 0usize;
-        let mut commands = 0usize;
+        let mut commands = Vec::new();
         let line_end = |buf: &[u8], from: usize| {
             buf[from..]
                 .windows(2)
                 .position(|w| w == b"\r\n")
                 .map(|p| from + p)
         };
-        while let Some(end) = line_end(buf, at) {
-            if buf[at] != b'*' {
-                break;
-            }
-            let Ok(argc) = std::str::from_utf8(&buf[at + 1..end])
-                .unwrap_or_default()
+        let number = |buf: &[u8], from: usize, to: usize| {
+            std::str::from_utf8(&buf[from..to])
+                .ok()?
                 .parse::<usize>()
-            else {
+                .ok()
+        };
+        'commands: while let Some(end) = line_end(buf, at) {
+            let Some(argc) = number(buf, at + 1, end) else {
                 break;
             };
             let mut cursor = end + 2;
-            let mut complete = true;
+            let mut name = None;
             for _ in 0..argc {
                 let Some(head) = line_end(buf, cursor) else {
-                    complete = false;
-                    break;
+                    break 'commands;
                 };
-                let Ok(len) = std::str::from_utf8(&buf[cursor + 1..head])
-                    .unwrap_or_default()
-                    .parse::<usize>()
-                else {
-                    complete = false;
-                    break;
+                let Some(len) = number(buf, cursor + 1, head) else {
+                    break 'commands;
                 };
-                cursor = head + 2 + len + 2;
+                let arg = head + 2;
+                cursor = arg + len + 2;
                 if cursor > buf.len() {
-                    complete = false;
-                    break;
+                    break 'commands;
                 }
-            }
-            if !complete {
-                break;
+                name.get_or_insert_with(|| String::from_utf8_lossy(&buf[arg..arg + len]).into());
             }
             at = cursor;
-            commands += 1;
+            commands.push(name.unwrap_or_default());
         }
         buf.drain(..at);
         commands
@@ -2469,7 +2654,8 @@ mod probe_tests {
         FailurePolicy(Arc::new(Guard {
             timeout,
             breaker: Breaker::new(window),
-            prober: std::sync::Mutex::new(None),
+            links: Default::default(),
+            runtime: Default::default(),
         }))
     }
 
@@ -2609,6 +2795,338 @@ mod probe_tests {
         let (outcome, elapsed) = command(&conn).await;
         outcome.expect("Redis is back, so the command goes through");
         assert!(elapsed < BUDGET, "{elapsed:?}");
+    }
+
+    /// A command that is not part of any handshake, so the fake answers it
+    /// with what a test configured.
+    async fn get(conn: &RedisConn) -> RedisResult<redis::Value> {
+        let mut handle = conn.acquire().await?;
+        redis::cmd("GET").arg("k").query_async(&mut handle).await
+    }
+
+    async fn wait_until_served(conn: &RedisConn, within: Duration) {
+        let started = Instant::now();
+        while let Err(e) = get(conn).await {
+            assert!(
+                started.elapsed() < within,
+                "commands must reach Redis again within {within:?}: {e}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn sentinel_cfg(sentinels: &[&FakeRedis]) -> RedisConnConfig {
+        RedisConnConfig {
+            mode: RedisMode::Sentinel,
+            sentinels: sentinels.iter().map(|s| s.url.clone()).collect(),
+            master_name: Some("mymaster".into()),
+            ..Default::default()
+        }
+    }
+
+    /// The sentinels and the master both present a private CA's certificate
+    /// and ask for the client's.
+    #[tokio::test]
+    async fn a_sentinel_deployment_uses_the_configured_certificates() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                    .build()
+                    .unwrap(),
+            )
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let fake = FakeRedis::start_with(Some(Arc::new(server).into())).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, pem: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, pem).unwrap();
+            Some(path.to_str().unwrap().to_string())
+        };
+        let mut cfg = sentinel_cfg(&[&fake]);
+        cfg.tls.ca_file = file("ca.pem", ca.pem());
+        cfg.tls.client_cert_file = file("client.pem", cert.pem());
+        cfg.tls.client_key_file = file("client.key", key.serialize_pem());
+
+        let conn = connect_with(&cfg, &policy(BUDGET, WINDOW))
+            .await
+            .expect("connect");
+        get(&conn).await.expect("served");
+    }
+
+    /// The driver gives up reconnecting for good once an attempt is refused,
+    /// so the recovery cannot depend on it.
+    #[tokio::test]
+    async fn a_credential_refused_for_a_while_does_not_disable_redis_for_good() {
+        let fake = FakeRedis::start().await;
+        let policy = policy(BUDGET, WINDOW);
+        let cfg = RedisConnConfig {
+            url: Some(fake.url.clone()),
+            password: Some("s3cret".into()),
+            ..Default::default()
+        };
+        let conn = connect_with(&cfg, &policy).await.expect("connect");
+
+        fake.set(|s| s.auth = "-WRONGPASS invalid username-password pair\r\n");
+        fake.close_connections();
+        get(&conn).await.expect_err("the connection was closed");
+        tokio::time::sleep(WINDOW * 6).await;
+        assert!(policy.0.breaker.is_open(), "Redis still refuses");
+
+        fake.set(|s| s.auth = OK);
+        wait_until_served(&conn, WINDOW * 4).await;
+    }
+
+    #[tokio::test]
+    async fn a_user_not_allowed_to_ping_recovers_from_an_outage() {
+        let fake = FakeRedis::start().await;
+        fake.set(|s| s.ping = "-NOPERM this user has no permissions to run the 'ping' command\r\n");
+        for cfg in [
+            RedisConnConfig {
+                url: Some(fake.url.clone()),
+                ..Default::default()
+            },
+            sentinel_cfg(&[&fake]),
+        ] {
+            let policy = policy(BUDGET, WINDOW);
+            let conn = connect_with(&cfg, &policy).await.expect("connect");
+            fake.blackhole();
+            get(&conn).await.expect_err("Redis does not answer");
+            fake.heal();
+            wait_until_served(&conn, WINDOW * 8).await;
+        }
+    }
+
+    /// Redis closes a connection that sat idle past its `timeout`. The
+    /// server is there, so that must not cost a whole cool-off window —
+    /// also when several commands lose the connection together.
+    #[tokio::test]
+    async fn a_connection_the_server_closed_is_reopened_at_once() {
+        let fake = FakeRedis::start().await;
+        for cfg in [
+            RedisConnConfig {
+                url: Some(fake.url.clone()),
+                ..Default::default()
+            },
+            sentinel_cfg(&[&fake]),
+        ] {
+            let conn = connect_with(&cfg, &policy(BUDGET, BREAKER_WINDOW))
+                .await
+                .expect("connect");
+            fake.blackhole();
+            let mut inflight = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                let conn = conn.clone();
+                inflight.spawn(async move { get(&conn).await });
+            }
+            tokio::time::sleep(BUDGET / 4).await;
+            fake.heal();
+            while let Some(outcome) = inflight.join_next().await {
+                outcome
+                    .expect("join")
+                    .expect_err("the connection was closed");
+            }
+            wait_until_served(&conn, Duration::from_secs(5)).await;
+        }
+    }
+
+    /// The address now reaches the new master while the open connection
+    /// still ends at the old one, which answers every write `READONLY`.
+    #[tokio::test]
+    async fn a_connection_left_on_a_demoted_master_is_replaced() {
+        for reply in [
+            "-READONLY You can't write against a read only replica.\r\n",
+            // A script's error before Redis 7.
+            "-ERR Error running script (call to f_0): @user_script:1: @user_script: 1: \
+             -READONLY You can't write against a read only replica. \r\n",
+        ] {
+            let fake = FakeRedis::start().await;
+            for cfg in [
+                RedisConnConfig {
+                    url: Some(fake.url.clone()),
+                    ..Default::default()
+                },
+                sentinel_cfg(&[&fake]),
+            ] {
+                fake.set(|s| s.command = reply);
+                let policy = policy(BUDGET, BREAKER_WINDOW);
+                let conn = connect_with(&cfg, &policy).await.expect("connect");
+                fake.set(|s| s.command = OK);
+                get(&conn).await.expect_err("the old master is read-only");
+                assert!(!policy.0.breaker.is_open(), "Redis answered");
+                wait_until_served(&conn, Duration::from_secs(5)).await;
+            }
+        }
+    }
+
+    /// The old master steps down before any sentinel names a reachable new
+    /// one, so the first reconnect finds nothing.
+    #[tokio::test]
+    async fn a_failed_reconnect_after_a_demotion_is_repeated_soon() {
+        let fake = FakeRedis::start().await;
+        fake.set(|s| s.command = "-READONLY You can't write against a read only replica.\r\n");
+        let conn = connect_with(&sentinel_cfg(&[&fake]), &policy(BUDGET, BREAKER_WINDOW))
+            .await
+            .expect("connect");
+        fake.set(|s| (s.command, s.role) = (OK, "slave"));
+        get(&conn).await.expect_err("the old master is read-only");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fake.set(|s| s.role = "master");
+        wait_until_served(&conn, REFRESH_RETRY_WAIT * 4).await;
+    }
+
+    /// A request runs on a proxy worker's own runtime; what its failure
+    /// reopens must not be driven there.
+    #[test]
+    fn connections_are_reopened_on_the_runtime_that_opened_them() {
+        let control = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (fake, conn) = control.block_on(async {
+            let fake = FakeRedis::start().await;
+            fake.set(|s| s.command = "-READONLY You can't write against a read only replica.\r\n");
+            let conn = connected(&fake, &policy(BUDGET, BREAKER_WINDOW)).await;
+            fake.set(|s| s.command = OK);
+            (fake, conn)
+        });
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        worker
+            .block_on(get(&conn))
+            .expect_err("the old master is read-only");
+        // The worker is not polled again, and is gone in the end.
+        drop(worker);
+        control.block_on(async {
+            wait_until_served(&conn, Duration::from_secs(5)).await;
+            assert_eq!(fake.accepted(), 2, "reopened though the worker is gone");
+        });
+    }
+
+    /// A gateway pointed at a read-only replica on purpose keeps being
+    /// served from it, and does not reconnect per failed write.
+    #[tokio::test]
+    async fn a_node_that_stays_read_only_is_reconnected_once_per_window() {
+        let fake = FakeRedis::start().await;
+        fake.set(|s| s.command = "-READONLY You can't write against a read only replica.\r\n");
+        let policy = policy(BUDGET, BREAKER_WINDOW);
+        let conn = connected(&fake, &policy).await;
+        for _ in 0..20 {
+            get(&conn).await.expect_err("read-only");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(fake.accepted(), 2, "the first connection and one more");
+        command(&conn).await.0.expect("reads are still served");
+    }
+
+    /// Reconnecting cannot change what a full or write-protected master
+    /// answers, and in `sentinel` mode it made requests queue behind each
+    /// other's master discovery.
+    #[tokio::test]
+    async fn an_error_another_connection_would_get_too_does_not_reconnect() {
+        for reply in [
+            "-OOM command not allowed when used memory > 'maxmemory'.\r\n",
+            "-MISCONF Redis is configured to save RDB snapshots, but it's currently unable to \
+             persist to disk.\r\n",
+            "-NOREPLICAS Not enough good replicas to write.\r\n",
+        ] {
+            let fake = FakeRedis::start().await;
+            fake.set(|s| s.command = reply);
+            let conn = connect_with(&sentinel_cfg(&[&fake]), &policy(BUDGET, BREAKER_WINDOW))
+                .await
+                .expect("connect");
+            let connected = fake.accepted();
+            for _ in 0..20 {
+                get(&conn).await.expect_err("the master refuses writes");
+            }
+            assert_eq!(fake.accepted(), connected, "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sentinel_that_does_not_answer_does_not_hide_the_others() {
+        let (silent, healthy) = (FakeRedis::start().await, FakeRedis::start().await);
+        let cfg = sentinel_cfg(&[&silent, &healthy]);
+        let policy = policy(BUDGET, WINDOW);
+        silent.blackhole();
+        let conn = connect_with(&cfg, &policy).await.expect("connect");
+
+        healthy.close_connections();
+        get(&conn).await.expect_err("the connection was closed");
+        wait_until_served(&conn, BUDGET * 4).await;
+    }
+
+    /// A sentinel cut off from the others keeps naming the old master,
+    /// which is a replica by now or gone.
+    #[tokio::test]
+    async fn a_sentinel_naming_the_old_master_does_not_hide_the_others() {
+        let (old, outdated, healthy) = (
+            FakeRedis::start().await,
+            FakeRedis::start().await,
+            FakeRedis::start().await,
+        );
+        outdated.set(|s| s.points_at = old.port);
+        old.set(|s| s.role = "slave");
+        let cfg = sentinel_cfg(&[&outdated, &healthy]);
+        for gone in [false, true] {
+            if gone {
+                old.blackhole();
+            }
+            let before = healthy.accepted();
+            let conn = connect_with(&cfg, &policy(BUDGET, WINDOW))
+                .await
+                .expect("connect");
+            get(&conn).await.expect("served by the new master");
+            assert_eq!(healthy.accepted(), before + 2, "asked, then connected to");
+        }
+    }
+
+    /// The driver keeps sending to a slot owner that went silent: a command
+    /// given up on does not make it look at the topology again.
+    #[tokio::test]
+    async fn a_cluster_whose_slot_owner_went_silent_follows_the_new_owner() {
+        let (seed, old, new) = (
+            FakeRedis::start().await,
+            FakeRedis::start().await,
+            FakeRedis::start().await,
+        );
+        seed.set(|s| s.points_at = old.port);
+        let cfg = RedisConnConfig {
+            mode: RedisMode::Cluster,
+            nodes: vec![seed.url.clone()],
+            ..Default::default()
+        };
+        let conn = connect_with(&cfg, &policy(BUDGET, WINDOW))
+            .await
+            .expect("connect");
+        get(&conn).await.expect("served by the old owner");
+
+        old.blackhole();
+        seed.set(|s| s.points_at = new.port);
+        get(&conn).await.expect_err("the old owner does not answer");
+        wait_until_served(&conn, (WINDOW + BUDGET) * 3).await;
+        for _ in 0..5 {
+            get(&conn).await.expect("served by the new owner");
+        }
     }
 }
 

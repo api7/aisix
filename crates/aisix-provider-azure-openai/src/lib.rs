@@ -72,6 +72,7 @@ mod aad_token_mint;
 mod bridge;
 mod cohere;
 mod endpoint;
+mod entra_default_chain;
 mod wire;
 
 pub use bridge::{

@@ -25,8 +25,6 @@
 //! values tokenize on punctuation, so the raw fingerprint string (which
 //! contains `:` separators) is hashed to a plain hex token first.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use aisix_core::RedisConnConfig;
@@ -34,6 +32,7 @@ use aisix_gateway::ChatResponse;
 use aisix_obs::metrics::Metrics;
 use aisix_redis::RedisConn;
 use async_trait::async_trait;
+use aws_lc_rs::digest;
 use dashmap::DashMap;
 
 use crate::cache::CacheError;
@@ -72,22 +71,70 @@ impl std::fmt::Debug for RedisSemanticCache {
     }
 }
 
-/// Which kind of answer a failed `FT._LIST` is.
+/// Which kind of answer a failed probe command is.
 ///
 /// An I/O error — a command timeout, a dropped connection, the
 /// connection layer's cool-off — says nothing about whether the server
-/// has the search module. Everything else is the server replying, which
-/// on this command means it does not know it.
+/// has the search module, and nor does a server that is not ready to
+/// answer. Everything else is the server replying, which on these commands
+/// means it cannot serve a vector index.
 fn classify_probe_error(e: &redis::RedisError) -> ProbeOutcome {
-    if e.is_io_error() {
+    let not_ready = matches!(
+        e.code(),
+        Some("LOADING" | "MASTERDOWN" | "CLUSTERDOWN" | "TRYAGAIN" | "OOM" | "READONLY")
+    );
+    if e.is_io_error() || not_ready {
         ProbeOutcome::Inconclusive(CacheError::Backend(format!(
             "vector-search probe did not complete (cache.redis unreachable \
              or too slow; this does not mean the server lacks vector search): {e}"
         )))
     } else {
         ProbeOutcome::Unsupported(CacheError::Backend(format!(
-            "vector search unsupported (requires Redis 8+ or the search module): {e}"
+            "vector search unsupported (requires Redis 8+ or the search module, \
+             on a database that can hold an index): {e}"
         )))
+    }
+}
+
+/// Create a vector index over the documents under `doc_prefix`; one that
+/// another replica, or an earlier run, already created will do.
+async fn create_index(
+    conn: &mut aisix_redis::RedisConnHandle,
+    index: &str,
+    doc_prefix: &str,
+    dims: usize,
+) -> Result<(), redis::RedisError> {
+    let created = redis::cmd("FT.CREATE")
+        .arg(index)
+        .arg("ON")
+        .arg("HASH")
+        .arg("PREFIX")
+        .arg(1)
+        .arg(doc_prefix)
+        .arg("SCHEMA")
+        .arg("scope_fp")
+        .arg("TAG")
+        .arg("embedding")
+        .arg("VECTOR")
+        .arg("HNSW")
+        .arg(6)
+        .arg("TYPE")
+        .arg("FLOAT32")
+        .arg("DIM")
+        .arg(dims)
+        .arg("DISTANCE_METRIC")
+        .arg("COSINE")
+        .query_async::<()>(conn)
+        .await;
+    match created {
+        Err(e)
+            if e.to_string()
+                .to_ascii_lowercase()
+                .contains("already exists") =>
+        {
+            Ok(())
+        }
+        created => created,
     }
 }
 
@@ -216,7 +263,21 @@ impl RedisSemanticCache {
             ));
         }
         match redis::cmd("FT._LIST").query_async::<()>(&mut conn).await {
-            Ok(()) => ProbeOutcome::Supported,
+            Ok(()) => {}
+            Err(e) => return classify_probe_error(&e),
+        }
+        // A server can know the commands and still refuse the index: Redis
+        // holds indexes on database 0 only.
+        let index = format!("{}:probe", self.prefix);
+        match create_index(&mut conn, &index, &format!("{index}:"), 1).await {
+            Ok(()) => {
+                // One left behind is empty, and the next probe takes it over.
+                let _ = redis::cmd("FT.DROPINDEX")
+                    .arg(&index)
+                    .query_async::<()>(&mut conn)
+                    .await;
+                ProbeOutcome::Supported
+            }
             Err(e) => classify_probe_error(&e),
         }
     }
@@ -238,12 +299,9 @@ impl RedisSemanticCache {
 
     /// TAG-safe token for the partition fingerprint: TAG fields
     /// tokenize on punctuation and the raw value contains separators,
-    /// so it is hashed to bare hex (same 64-bit space as the cache
-    /// fingerprints themselves).
+    /// so it is hashed to bare hex, as the cache fingerprints are.
     fn scope_tag(scope_fp: &str) -> String {
-        let mut h = DefaultHasher::new();
-        scope_fp.hash(&mut h);
-        format!("{:016x}", h.finish())
+        crate::key::hex(digest::digest(&digest::SHA256, scope_fp.as_bytes()))
     }
 
     /// Make sure the index for `(policy, generation, dims)` exists,
@@ -271,40 +329,9 @@ impl RedisSemanticCache {
         let index = self.index_name(policy_id, generation, dims);
         let doc_prefix = self.doc_prefix(policy_id, generation, dims);
         let mut conn = self.acquire().await?;
-        let created = redis::cmd("FT.CREATE")
-            .arg(&index)
-            .arg("ON")
-            .arg("HASH")
-            .arg("PREFIX")
-            .arg(1)
-            .arg(&doc_prefix)
-            .arg("SCHEMA")
-            .arg("scope_fp")
-            .arg("TAG")
-            .arg("embedding")
-            .arg("VECTOR")
-            .arg("HNSW")
-            .arg(6)
-            .arg("TYPE")
-            .arg("FLOAT32")
-            .arg("DIM")
-            .arg(dims)
-            .arg("DISTANCE_METRIC")
-            .arg("COSINE")
-            .query_async::<()>(&mut conn)
-            .await;
-        match created {
-            Ok(()) => {}
-            // Another replica (or an earlier run) already created it.
-            Err(e)
-                if e.to_string()
-                    .to_ascii_lowercase()
-                    .contains("already exists") => {}
-            Err(e) => {
-                self.note_failure("semantic_index");
-                self.conn.note_error().await;
-                return Err(CacheError::Backend(format!("redis FT.CREATE: {e}")));
-            }
+        if let Err(e) = create_index(&mut conn, &index, &doc_prefix, dims).await {
+            self.note_failure("semantic_index");
+            return Err(CacheError::Backend(format!("redis FT.CREATE: {e}")));
         }
         // Publish under the entry lock, re-checking monotonicity: a
         // concurrent task may have ensured a NEWER identity while our
@@ -517,7 +544,6 @@ impl SemanticCacheStore for RedisSemanticCache {
             Ok(v) => v,
             Err(e) => {
                 self.note_failure("semantic_lookup");
-                self.conn.note_error().await;
                 let err = CacheError::Backend(format!("redis FT.SEARCH: {e}"));
                 self.forget_missing_index(policy_id, &err);
                 return Err(err);
@@ -538,7 +564,7 @@ impl SemanticCacheStore for RedisSemanticCache {
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| CacheError::Backend("redis FT.SEARCH: missing dist".into()))?;
         let similarity = 1.0 - dist;
-        if !(similarity >= threshold && similarity > 0.0) {
+        if !(similarity + crate::semantic::ROUNDING >= threshold && similarity > 0.0) {
             return Ok(None);
         }
         let response: ChatResponse = field(fields, "response")
@@ -556,7 +582,6 @@ impl SemanticCacheStore for RedisSemanticCache {
             Ok(v) => v,
             Err(e) => {
                 self.note_failure("semantic_lookup");
-                self.conn.note_error().await;
                 return Err(CacheError::Backend(format!("redis PTTL: {e}")));
             }
         };
@@ -596,7 +621,9 @@ impl SemanticCacheStore for RedisSemanticCache {
         let json = serde_json::to_string(&response)
             .map_err(|e| CacheError::Backend(format!("redis encode: {e}")))?;
         let mut conn = self.acquire().await?;
+        // One transaction: a document without its TTL would never expire.
         let mut pipe = redis::pipe();
+        pipe.atomic();
         pipe.cmd("HSET")
             .arg(&doc_key)
             .arg("scope_fp")
@@ -612,12 +639,79 @@ impl SemanticCacheStore for RedisSemanticCache {
             .ignore();
         if let Err(e) = pipe.query_async::<()>(&mut conn).await {
             self.note_failure("semantic_store");
-            self.conn.note_error().await;
             let err = CacheError::Backend(format!("redis HSET: {e}"));
             self.forget_missing_index(policy_id, &err);
             return Err(err);
         }
         Ok(())
+    }
+
+    async fn invalidate_exact(
+        &self,
+        policy_id: &str,
+        generation: u32,
+        scope_fp: &str,
+        exact_key: &str,
+    ) -> Result<(), CacheError> {
+        const CONDITIONAL_DEL_LUA: &str =
+            "if redis.call('HGET', KEYS[1], 'scope_fp') == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
+
+        let memo_index = match self.ensured.get(policy_id) {
+            Some(e) if generation < e.generation => return Ok(()),
+            Some(e) if e.generation == generation => Some(e.index.clone()),
+            _ => None,
+        };
+        let mut conn = self.acquire().await?;
+        let names: Vec<String> = match redis::cmd("FT._LIST").query_async(&mut conn).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.note_failure("semantic_store");
+                return Err(CacheError::Backend(format!("redis FT._LIST: {e}")));
+            }
+        };
+        if let Some(ref idx) = memo_index {
+            if !names.iter().any(|n| n == idx) {
+                // Another replica rotated dimensions or dropped this index.
+                self.ensured.remove_if(policy_id, |_, v| &v.index == idx);
+            }
+        }
+        let idx_prefix = format!("{}:idx:{policy_id}:{generation}:", self.prefix);
+        let dims_list: Vec<usize> = names
+            .into_iter()
+            .filter_map(|n| n.strip_prefix(&idx_prefix)?.parse::<usize>().ok())
+            .collect();
+        if dims_list.is_empty() {
+            return Ok(());
+        }
+        let expected_tag = Self::scope_tag(scope_fp);
+        let script = redis::Script::new(CONDITIONAL_DEL_LUA);
+        for dims in dims_list {
+            let doc_key = format!(
+                "{}{exact_key}",
+                self.doc_prefix(policy_id, generation, dims)
+            );
+            if let Err(e) = script
+                .key(&doc_key)
+                .arg(&expected_tag)
+                .invoke_async::<i64>(&mut conn)
+                .await
+            {
+                self.note_failure("semantic_store");
+                return Err(CacheError::Backend(format!("redis DEL: {e}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod scope_tag_tests {
+    #[test]
+    fn a_scope_tag_is_a_whole_sha256_digest() {
+        assert_eq!(
+            super::RedisSemanticCache::scope_tag("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }
 
@@ -640,6 +734,20 @@ mod probe_classification_tests {
             matches!(classify_probe_error(&blip), ProbeOutcome::Inconclusive(_)),
             "an I/O failure says nothing about the search module"
         );
+
+        for not_ready in [
+            redis::ErrorKind::BusyLoadingError,
+            redis::ErrorKind::MasterDown,
+            redis::ErrorKind::ClusterDown,
+            redis::ErrorKind::TryAgain,
+            redis::ErrorKind::ReadOnly,
+        ] {
+            let err = redis::RedisError::from((not_ready, "not ready"));
+            assert!(
+                matches!(classify_probe_error(&err), ProbeOutcome::Inconclusive(_)),
+                "{err}"
+            );
+        }
 
         // …while a server that answered has answered.
         let answered = redis::RedisError::from((

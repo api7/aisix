@@ -33,6 +33,7 @@ pub mod model_ref;
 pub mod observability_exporter;
 pub mod oidc_provider;
 pub mod passthrough_route;
+pub use aisix_pii_core::detectors as pii_detectors;
 pub mod policy_conditions;
 pub mod pricing;
 pub mod provider_key;
@@ -76,7 +77,7 @@ pub use mcp_server::{
     McpTokenExchangeProfile, McpTransport,
 };
 pub use model::{
-    Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort,
+    parse_ip_range, Adapter, BackgroundModelCheck, CooldownConfig, EffortAction, MappedEffort,
     MidConversationSystem, Model, DEFAULT_COOLDOWN_TRIGGER_STATUSES,
 };
 pub use model_ref::resolve_model_ref;

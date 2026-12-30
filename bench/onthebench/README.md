@@ -43,7 +43,7 @@ Replicates the published onthebench setup (https://onthebench.ai/gateways/perfor
   `proxy.addr` (bind: the port the harness drives), `admin.admin_keys` (boot:
   config refuses to load without one), plus a resources file wiring the mock
   as the only upstream and minting the single client key (boot: AISIX has no
-  anonymous mode). Everything else — thread-per-core, worker count, telemetry —
+  anonymous mode). Everything else — worker count, telemetry —
   is whatever the defaults do.
 - **Load grid** — fixed concurrency, the api7/aisix#891 grid by default:
   c=16/32/128 against the 0-delay mock, c=768 against the 10ms-TTFT mock

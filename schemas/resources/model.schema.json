@@ -153,7 +153,7 @@
           "type": "boolean"
         },
         "trigger_statuses": {
-          "description": "Status codes that trigger cooldown, covering authentication failures, rate limits, and transient server errors. Caller-side validation errors such as `400`, `403`, and `422` are excluded.",
+          "description": "Status codes that trigger cooldown, covering authentication failures, rate limits, transient server errors, and provider overload (`529`). Caller-side validation errors such as `400`, `403`, and `422` are excluded. Default: `401`, `408`, `429`, `500`, `502`, `503`, `504`, `529`.",
           "items": {
             "format": "uint16",
             "maximum": 599.0,
@@ -243,7 +243,7 @@
           "type": "array"
         },
         "timeout_ms": {
-          "description": "Per-call upstream deadline applied to each panel member and the judge. Set `0` or omit it to disable the ensemble-level deadline.",
+          "description": "Per-call upstream deadline applied to each panel member and the judge. When the judge's answer is streamed, it bounds connecting and the wait for each chunk instead of the whole answer. Set `0` or omit it to disable the ensemble-level deadline.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
@@ -383,16 +383,16 @@
     },
     "ModelCost": {
       "additionalProperties": false,
-      "description": "Per-token price. Both values are per 1,000 tokens, in the organization's currency.",
+      "description": "Per-token price, used to rank routing targets by cost. Both values are per 1,000 tokens and must be in the same currency as every other price they are ranked against, including the pricing documents that the environment's models refer to.",
       "properties": {
         "input_per_1k": {
-          "description": "Prompt token price per 1,000 tokens, in the organization's currency.",
+          "description": "Prompt token price per 1,000 tokens.",
           "format": "double",
           "minimum": 0.0,
           "type": "number"
         },
         "output_per_1k": {
-          "description": "Completion token price per 1,000 tokens, in the organization's currency.",
+          "description": "Completion token price per 1,000 tokens.",
           "format": "double",
           "minimum": 0.0,
           "type": "number"
@@ -1253,7 +1253,7 @@
       "description": "Behavior when every routing target is unavailable because of runtime health or cooldown state.",
       "oneOf": [
         {
-          "description": "Return `503` with a fixed `Retry-After` hint.",
+          "description": "Return `503`. Its `Retry-After` is the shortest remaining cooldown, or `30` when no target is cooling down. A group with a single target still sends requests to it during its cooldown.",
           "enum": [
             "fail"
           ],
@@ -1590,7 +1590,7 @@
           "$ref": "#/definitions/ModelCost"
         }
       ],
-      "description": "Per-token cost for budget tracking. Omit it when cost tracking is not needed."
+      "description": "Per-token price used to rank this model as a `least_cost` routing target. It applies when `pricing_key` is omitted or matches no pricing document. A target with no price from either source ranks last in its priority tier."
     },
     "display_name": {
       "description": "Operator-facing unique label. Surfaces on `/v1/models`, `req.model` on chat completions, `ApiKey.allowed_models`, and the dashboard model list. `Resource::name()` returns this.",

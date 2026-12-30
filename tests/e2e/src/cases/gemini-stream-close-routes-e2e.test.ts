@@ -109,6 +109,8 @@ describe("Gemini streams that close without TLS close_notify, every route", () =
       // Close TCP after flushing the data without sending TLS close_notify.
       res.write(stream, () => req.socket.destroy());
     });
+    server.keepAliveTimeout = 120_000;
+    server.headersTimeout = 125_000;
     upstream = server;
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const origin = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;

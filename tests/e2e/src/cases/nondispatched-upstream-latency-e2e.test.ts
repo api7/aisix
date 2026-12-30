@@ -21,8 +21,8 @@ import {
 // served from the cache contacted no upstream, so their rows must carry 0
 // there — not the gateway's own handling time dressed up as an upstream
 // call. What the caller waited for (`downstream_latency_ms`) is unaffected:
-// a cache hit still reports it, and a refused request records it exactly as
-// a request whose upstream failed does.
+// a cache hit still reports it, and so does every request that failed, whether
+// it was refused or its upstream failed.
 //
 // Read off the Aliyun SLS exporter, which writes every UsageEvent field.
 
@@ -149,18 +149,12 @@ describe("rows that reached no upstream carry no upstream latency", () => {
 
   test("a chat request blocked by an input guardrail", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
-    const failed = await post("/v1/chat/completions", chat("nd-failing", "reference failure"));
-    const failedRow = await row(failed.requestId, "reference failure");
-
     const blocked = await post("/v1/chat/completions", chat("nd-ok", `say ${FORBIDDEN}`));
     expect(blocked.status).toBeGreaterThanOrEqual(400);
     expect(blocked.status).toBeLessThan(500);
     const blockedRow = await row(blocked.requestId, "chat guardrail block");
     expect(blockedRow.get("guardrail_blocked")).toBe("true");
     expect(unmeasured(blockedRow), "no upstream was contacted").toBe("0");
-    // The caller's wait follows the same rule as a request whose upstream
-    // failed: refusing earlier does not change whether it is recorded.
-    expect(downstreamLatency(blockedRow) > 0).toBe(downstreamLatency(failedRow) > 0);
   });
 
   test("a chat request for a model that does not exist", async (ctx) => {
@@ -208,5 +202,34 @@ describe("rows that reached no upstream carry no upstream latency", () => {
     const blockedRow = await row(blocked.requestId, "responses guardrail block");
     expect(blockedRow.get("guardrail_blocked")).toBe("true");
     expect(unmeasured(blockedRow)).toBe("0");
+  });
+
+  test.concurrent.for([
+    ["/v1/chat/completions", chat("nd-failing", "wait")],
+    ["/v1/chat/completions", { ...chat("nd-failing", "wait"), stream: true }],
+    ["/v1/messages", { ...chat("nd-failing", "wait"), max_tokens: 16 }],
+    ["/v1/responses", { model: "nd-failing", input: "wait" }],
+    ["/v1/completions", { model: "nd-failing", prompt: "wait" }],
+    ["/v1/embeddings", { model: "nd-failing", input: "wait" }],
+    ["/v1/rerank", { model: "nd-failing", query: "wait", documents: ["a"] }],
+    ["/v1/images/generations", { model: "nd-failing", prompt: "wait" }],
+    ["/v1/audio/speech", { model: "nd-failing", input: "wait", voice: "alloy" }],
+    ["/v1/chat/completions", chat("nd-ok", `say ${FORBIDDEN}`)],
+    ["/v1/messages", { ...chat("nd-ok", `say ${FORBIDDEN}`), max_tokens: 16 }],
+    ["/v1/responses", { model: "nd-ok", input: `say ${FORBIDDEN}` }],
+    ["/v1/embeddings", { model: "nd-no-such-model", input: "wait" }],
+  ] as const)("a failed request reports a downstream latency not below its upstream latency: %s %j", async ([path, body], ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const failed = await post(path, body);
+    expect(failed.status).toBeGreaterThanOrEqual(400);
+    const final = await waitForSlsLog(
+      sls!,
+      LOGSTORE,
+      (l) => l.get("request_id") === failed.requestId && l.get("is_final_attempt") === "true",
+      path,
+      15_000,
+    );
+    expect(downstreamLatency(final)).toBeGreaterThanOrEqual(Math.max(1, upstreamLatency(final)));
+    expect(final.get("gateway_overhead_ms")).toBeDefined();
   });
 });

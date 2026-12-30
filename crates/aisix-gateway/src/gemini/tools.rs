@@ -29,6 +29,8 @@
 //! instead, whatever the model.
 //! <https://cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures>
 
+use std::collections::{HashMap, HashSet};
+
 use crate::{
     tool_calls::{
         replayed_thought_signature, signed_id, split_thought_signature, strip_thought_signature,
@@ -196,10 +198,8 @@ pub(super) fn restrict_allowed_function_calls(
     if choice["type"] != "allowed_tools" {
         return Ok(());
     }
+    crate::tool_calls::check_allowed_tools(choice)?;
     let mode = &choice["allowed_tools"]["mode"];
-    if mode != "auto" && mode != "required" {
-        return Ok(());
-    }
     let names = allowed_function_names(&choice["allowed_tools"])?;
     if names.is_empty() {
         *tools = None;
@@ -218,16 +218,18 @@ pub(super) fn restrict_allowed_function_calls(
         .and_then(|tools| tools.first_mut())
         .and_then(|tool| tool["functionDeclarations"].as_array_mut())
         .ok_or_else(invalid)?;
-    if names
+    let names: HashSet<&str> = names.into_iter().collect();
+    let declared: HashSet<&str> = declarations
         .iter()
-        .any(|name| !declarations.iter().any(|tool| tool["name"] == *name))
-    {
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    if !names.is_subset(&declared) {
         return Err(invalid());
     }
     declarations.retain(|tool| {
         tool["name"]
             .as_str()
-            .is_some_and(|name| names.contains(&name))
+            .is_some_and(|name| names.contains(name))
     });
     Ok(())
 }
@@ -290,34 +292,44 @@ pub(super) fn function_call_parts(
     Ok(parts)
 }
 
+/// The function name of every tool call an assistant turn made so far, by the
+/// call's base id. The latest call with an id wins.
+#[derive(Default)]
+pub(super) struct CalledFunctions<'a>(HashMap<&'a str, Option<&'a str>>);
+
+impl<'a> CalledFunctions<'a> {
+    pub(super) fn record(&mut self, calls: &'a [Value]) {
+        for call in calls {
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                let name = call.pointer("/function/name").and_then(Value::as_str);
+                self.0.insert(strip_thought_signature(id), name);
+            }
+        }
+    }
+
+    fn name(&self, base_id: &str) -> Option<&'a str> {
+        self.0.get(base_id).copied().flatten()
+    }
+}
+
 /// A `role: "tool"` result → a `functionResponse` part.
 ///
 /// Gemini keys the response by function name, which an OpenAI tool
 /// message does not carry: it is recovered from the latest earlier
 /// assistant call with the same base id, else from the message's own
 /// `name`. A JSON-object result is passed as the response itself;
-/// anything else is wrapped as `{"content": <text>}`. The result's media
-/// go in `functionResponse.parts`.
+/// anything else is wrapped as `{"content": <text>}`. A result whose tool
+/// `failed` goes under `error`, the key Gemini reads a failure from. The
+/// result's media go in `functionResponse.parts`.
 pub(super) fn function_response_part(
     message: &ChatMessage,
-    prior_tool_calls: &[&Value],
+    failed: bool,
+    called: &CalledFunctions<'_>,
     media: Vec<Value>,
 ) -> Result<Value, BridgeError> {
     let call_id = message.tool_call_id.as_deref();
-    let base_id = call_id.map(strip_thought_signature);
-    let name = prior_tool_calls
-        .iter()
-        .rev()
-        .find(|call| {
-            base_id.is_some()
-                && call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(strip_thought_signature)
-                    == base_id
-        })
-        .and_then(|call| call.pointer("/function/name"))
-        .and_then(Value::as_str)
+    let name = call_id
+        .and_then(|id| called.name(strip_thought_signature(id)))
         .or(message.name.as_deref())
         .filter(|name| !name.is_empty())
         .ok_or_else(|| {
@@ -334,6 +346,16 @@ pub(super) fn function_response_part(
         }
     } else {
         json!({ "content": content })
+    };
+    let response = match response {
+        Value::Object(mut wrapped) if failed => {
+            let error = match wrapped.len() {
+                1 => wrapped.shift_remove("content"),
+                _ => None,
+            };
+            json!({ "error": error.unwrap_or(Value::Object(wrapped)) })
+        }
+        response => response,
     };
     let mut function_response = Map::new();
     if let Some(id) = call_id
@@ -621,10 +643,12 @@ mod tests {
     #[test]
     fn tool_results_recover_the_function_name_and_carry_the_id() {
         let calls = [call("call_a__thought__SIG", "get_weather", "{}")];
-        let prior: Vec<&Value> = calls.iter().collect();
+        let mut called = CalledFunctions::default();
+        called.record(&calls);
         let part = function_response_part(
             &tool_message("call_a__thought__SIG", "sunny"),
-            &prior,
+            false,
+            &called,
             vec![],
         )
         .unwrap();
@@ -635,12 +659,29 @@ mod tests {
         );
         let part = function_response_part(
             &tool_message("call_a__thought__SIG", r#" {"temp": 21}"#),
-            &prior,
+            false,
+            &called,
             vec![],
         )
         .unwrap();
         assert_eq!(part["functionResponse"]["response"], json!({"temp": 21}));
-        let part = function_response_part(&tool_message("x", "[1,2]"), &[], vec![]);
+        for (text, error) in [
+            ("boom", json!("boom")),
+            (r#"{"code": 7}"#, json!({"code": 7})),
+        ] {
+            let part = function_response_part(&tool_message("call_a", text), true, &called, vec![])
+                .unwrap();
+            assert_eq!(
+                part["functionResponse"]["response"],
+                json!({ "error": error })
+            );
+        }
+        let part = function_response_part(
+            &tool_message("x", "[1,2]"),
+            false,
+            &CalledFunctions::default(),
+            vec![],
+        );
         assert!(matches!(part, Err(BridgeError::InvalidRequest(_))));
     }
 
@@ -682,13 +723,41 @@ mod tests {
 
     #[test]
     fn a_result_finds_its_call_by_base_id_in_any_earlier_turn() {
-        let first = call("call_a__thought__SIG", "get_weather", "{}");
-        let second = call("call_b", "get_time", "{}");
-        let prior = [&first, &second];
+        let first = [call("call_a__thought__SIG", "get_weather", "{}")];
+        let second = [call("call_b", "get_time", "{}")];
+        let mut called = CalledFunctions::default();
+        called.record(&first);
+        called.record(&second);
         // The suffix was stripped on the way through another hop.
-        let part =
-            function_response_part(&tool_message("call_a", "sunny"), &prior, vec![]).unwrap();
+        let part = function_response_part(&tool_message("call_a", "sunny"), false, &called, vec![])
+            .unwrap();
         assert_eq!(part["functionResponse"]["name"], "get_weather");
+    }
+
+    #[test]
+    fn a_result_takes_its_name_from_the_latest_call_with_its_id() {
+        let turns = [
+            [call("call_a", "get_weather", "{}")],
+            [call("call_a__thought__SIG", "get_time", "{}")],
+            [json!({"id": "call_b", "type": "function"})],
+        ];
+        let mut called = CalledFunctions::default();
+        for calls in &turns {
+            called.record(calls);
+        }
+        let name = |message: &ChatMessage| {
+            function_response_part(message, false, &called, vec![])
+                .map(|part| part["functionResponse"]["name"].clone())
+        };
+        assert_eq!(name(&tool_message("call_a", "noon")).unwrap(), "get_time");
+
+        // Else from the message itself.
+        let mut result = tool_message("call_b", "ok");
+        assert!(matches!(name(&result), Err(BridgeError::InvalidRequest(_))));
+        result.name = Some("own_name".into());
+        assert_eq!(name(&result).unwrap(), "own_name");
+        result.tool_call_id = None;
+        assert_eq!(name(&result).unwrap(), "own_name");
     }
 
     #[test]

@@ -44,6 +44,7 @@ interface StatusConfig {
     resource_kind: string;
     field: string;
     count: number;
+    resource_ids?: string[];
   }>;
 }
 
@@ -185,6 +186,7 @@ describe("config forward-compat: unknown fields from a newer control plane", () 
       resource_kind: "api_keys",
       field: "quota_profile",
       count: 1,
+      resource_ids: [yellowKeyId],
     });
 
     // And on the metrics listener as a per-kind gauge.
@@ -477,6 +479,7 @@ describe("config backward-compat: a provider key written by an older control pla
   const CALLER = "sk-older-cp-provider-key";
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let pkId = "";
   let etcdReachable = false;
 
   beforeAll(async () => {
@@ -497,6 +500,7 @@ describe("config backward-compat: a provider key written by an older control pla
         error_envelope: "openai",
       },
     });
+    pkId = pk.id;
     await seed.createModel({
       display_name: "older-cp-model",
       provider: "openai",
@@ -545,18 +549,26 @@ describe("config backward-compat: a provider key written by an older control pla
     expect(streamed.status, sse).toBe(200);
     expect(sse).toContain("data: [DONE]");
 
-    const cfg = await getStatusConfig(app);
+    // The request path sees a snapshot before /status/config records the
+    // batch that produced it: poll the report rather than read it once.
+    let cfg = await getStatusConfig(app);
+    await waitConfigPropagation(async () => {
+      cfg = await getStatusConfig(app!);
+      return cfg.partially_compatible.filter((p) => p.resource_kind === "provider_keys").length >= 2;
+    });
     expect(cfg.state).toBe("synced");
     expect(cfg.rejected).toHaveLength(0);
     expect(cfg.partially_compatible).toContainEqual({
       resource_kind: "provider_keys",
       field: "response.stream_done_marker",
       count: 1,
+      resource_ids: [pkId],
     });
     expect(cfg.partially_compatible).toContainEqual({
       resource_kind: "provider_keys",
       field: "response.error_envelope",
       count: 1,
+      resource_ids: [pkId],
     });
   });
 });

@@ -20,5 +20,5 @@ pub mod wire;
 
 pub use bridge::{
     close_strict_response_format_schema, held_route_http_error, parse_openai_error_envelope,
-    OpenAiBridge, OPENAI_DEFAULT_BASE,
+    request_bytes, unrewritten_chat_body, OpenAiBridge, WithModel, OPENAI_DEFAULT_BASE,
 };

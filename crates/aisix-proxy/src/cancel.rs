@@ -35,19 +35,17 @@
 //! not yet exist. Once the body has been polled, or once the handler has
 //! emitted its own terminal event, the guard stays silent.
 //!
-//! Two things this path deliberately does NOT carry. A cancelled request's
-//! events have no guardrail attribution (`applied_guardrails`,
-//! `guardrail_enforced_hits`, `guardrail_scores`, the bypass reason): those
-//! come off a chain each handler resolves for itself, with no chokepoint a
-//! guard could read, and ten opt-in call sites is the drift this design
-//! exists to avoid. And an attempt that had already SUCCEEDED is not
-//! re-emitted: its token counts live in the handler's response processing,
-//! not in the attempt record, so there is nothing to bill it with.
+//! The events carry the guardrail attribution the handler's own would have:
+//! every chain is resolved through [`ProxyState::resolve_guardrails`], which
+//! notes the chain's audit log on the cell, and the log holds what the
+//! checks had found by the time the caller left.
 //!
-//! An ensemble's returned sub-calls are the exception to both: the ensemble
-//! publishes each one's accounting as it returns, together with the input-side
-//! guardrail attribution its rows carry on every other path, so those rows
-//! are re-emitted with their tokens and that attribution.
+//! One thing this path deliberately does NOT carry: an attempt that had
+//! already SUCCEEDED is not re-emitted, because its token counts live in the
+//! handler's response processing, not in the attempt record, so there is
+//! nothing to bill it with. An ensemble's returned sub-calls are the
+//! exception: the ensemble publishes each one's accounting as it returns, so
+//! those rows are re-emitted with their tokens.
 
 use aisix_obs::UsageEvent;
 
@@ -152,8 +150,7 @@ pub(crate) fn emit(
         return;
     }
     // `/mcp` and `/a2a` resolve their principal without this extractor, so
-    // they reach here with none — and their own events carry no source IP
-    // or user agent either, which is exactly what the default renders.
+    // they reach here with none; `base_event` reads theirs elsewhere.
     let client = ctx.client.clone().unwrap_or_default();
     let snap = state.snapshot.load();
     // Same reason: this family's own events state their protocol outright,
@@ -172,14 +169,6 @@ pub(crate) fn emit(
     for rec in ctx.failed_attempts.iter().filter(|_| !ctx.emitted_any) {
         let pk = ResolvedPk::resolve(&snap, &rec.provider_key_id);
         let event = UsageEvent {
-            // NO-GUARDRAIL-CHAIN: this emitter runs from `Drop` with no
-            // handler. `applied_guardrails`, the enforced hits, the scores
-            // and the bypass reason all come off a chain each handler
-            // resolves for itself, inside a crate this side cannot call
-            // back into — there is no chokepoint a guard could read, and
-            // ten opt-in call sites is the drift this whole design exists
-            // to avoid. A cancelled request therefore reports no guardrail
-            // attribution at all rather than a wrong one.
             model_id: rec.target_model_id.clone(),
             status_code: rec.status,
             upstream_latency_ms: rec.latency_ms,
@@ -188,7 +177,15 @@ pub(crate) fn emit(
             attempt_model: rec.target_model.clone(),
             error_class: rec.error_class.clone(),
             error_message: rec.error_message.clone(),
-            ..base_event(request_id, resolved, &ctx, &client, inbound_protocol, &pk)
+            ..base_event(
+                request_id,
+                resolved,
+                &ctx,
+                &client,
+                inbound_protocol,
+                &pk,
+                /* terminal */ false,
+            )
         };
         emit_one(
             state,
@@ -234,11 +231,9 @@ pub(crate) fn emit(
             // `begin_attempt` publishes an attempt BEFORE the target's own
             // rate-limit reservation and before the bridge assembles the
             // request, so an attempt in flight has not necessarily reached
-            // a provider — `AttemptRecord::dispatched` records exactly that
-            // case as false. Claiming it would make `emit_usage` fabricate
-            // an upstream span for a call nobody made, and there is no
-            // latency to report that would mean what an attempt's normally
-            // means.
+            // a provider, and there is no latency to report that would mean
+            // what an attempt's normally means. Its span is a CLIENT one
+            // all the same (`abandon_attempt` below).
             dispatched: false,
             latency_ms: 0,
         })
@@ -256,14 +251,6 @@ pub(crate) fn emit(
         });
     let pk = ResolvedPk::resolve(&snap, &resolved.provider_key_id);
     let event = UsageEvent {
-        // NO-GUARDRAIL-CHAIN: this emitter runs from `Drop` with no
-        // handler. `applied_guardrails`, the enforced hits, the scores
-        // and the bypass reason all come off a chain each handler
-        // resolves for itself, inside a crate this side cannot call
-        // back into — there is no chokepoint a guard could read, and
-        // ten opt-in call sites is the drift this whole design exists
-        // to avoid. A cancelled request therefore reports no guardrail
-        // attribution at all rather than a wrong one.
         // The target this request had committed to, in narrowing order: the
         // attempt above, else the last attempt that settled (the cancel
         // landed in the retry backoff between two failures), else the entry
@@ -298,17 +285,33 @@ pub(crate) fn emit(
             .unwrap_or_default(),
         error_class: crate::CLIENT_DISCONNECTED_KIND.to_string(),
         error_message: phase.message().to_string(),
-        ..base_event(request_id, resolved, &ctx, &client, inbound_protocol, &pk)
+        ..base_event(
+            request_id,
+            resolved,
+            &ctx,
+            &client,
+            inbound_protocol,
+            &pk,
+            /* terminal */ true,
+        )
     };
     let mut event = event;
     let mut dispatched = attempt.as_ref().is_some_and(|a| a.dispatched);
+    if let Some(call) = &ctx.route.answered_call {
+        dispatched = true;
+        event.upstream_latency_ms =
+            crate::attempt::measured_ms(call.took.unwrap_or_else(|| call.started.elapsed()));
+    }
     if let Some(usage) = cancelled_usage {
         dispatched |= usage.answered_after_ms.is_some();
         usage.apply(&mut event);
     }
     // The selected target alone is insufficient: a cancel can drop a
     // reservation or request preparation before it reaches the upstream.
-    if ctx.in_flight.is_some() {
+    if let Some(in_flight) = &ctx.in_flight {
+        if let Some(trace) = trace {
+            trace.abandon_attempt(in_flight.index);
+        }
         if (dispatched || crate::attribution::observed_upstream_response())
             && !aisix_gateway::response_tap::upstream_used_caller_credential()
         {
@@ -355,17 +358,15 @@ fn base_event(
     client: &ClientContext,
     inbound_protocol: &'static str,
     pk: &ResolvedPk<'_>,
+    // Whether this event ends the request. What the guardrails found is
+    // request-scoped, so the terminal event alone carries it: the checks ran
+    // once, however many attempts followed them.
+    terminal: bool,
 ) -> UsageEvent {
     let tags = pk.telemetry_tags();
+    let audits = || ctx.guardrail_audits.iter().filter(move |_| terminal);
+    let enforced: Vec<_> = audits().flat_map(|a| a.snapshot()).collect();
     let mut event = UsageEvent {
-        // NO-GUARDRAIL-CHAIN: this emitter runs from `Drop` with no
-        // handler. `applied_guardrails`, the enforced hits, the scores
-        // and the bypass reason all come off a chain each handler
-        // resolves for itself, inside a crate this side cannot call
-        // back into — there is no chokepoint a guard could read, and
-        // ten opt-in call sites is the drift this whole design exists
-        // to avoid. A cancelled request therefore reports no guardrail
-        // attribution at all rather than a wrong one.
         request_id: request_id.to_string(),
         occurred_at: aisix_obs::UsageEvent::occurred_at_now(),
         api_key_id: ctx.api_key_id.clone(),
@@ -388,25 +389,34 @@ fn base_event(
         // Empty everywhere else, exactly as those families' own events
         // leave the fields they do not fill.
         passthrough_route_name: ctx.route.passthrough_route.clone(),
+        client_identity: ctx.route.client_identity.clone(),
         mcp_server_name: ctx.route.mcp_server.clone(),
         mcp_tool_name: ctx.route.mcp_tool.clone(),
         a2a_agent_name: ctx.route.a2a_agent.clone(),
         a2a_method: ctx.route.a2a_method.clone(),
         a2a_operation: ctx.route.a2a_operation.clone(),
+        applied_guardrails: applied_guardrails(ctx),
+        redacted_entity_counts: usage_attr::redaction_counts(&enforced),
+        guardrail_enforced_hits: enforced,
+        guardrail_monitor_hits: audits().flat_map(|a| a.monitor_hit_snapshot()).collect(),
+        guardrail_scores: audits().flat_map(|a| a.score_snapshot()).collect(),
+        guardrail_bypassed_reason: ctx
+            .guardrail_audits
+            .iter()
+            .find_map(|a| a.bypass_reason())
+            .unwrap_or_default(),
         ..Default::default()
     };
-    // The caller's identity, from the [`ClientContext`] the client-facing
-    // families resolve, or from the auth extractor alone on `/mcp` and
-    // `/a2a`, which never build one. Both read the same `api_key` row.
-    match ctx.client.as_ref() {
-        Some(client) => {
-            usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller)
-        }
-        None => {
-            if let Some(auth) = ctx.auth.as_ref() {
-                usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
-            }
-        }
+    if ctx.client.is_none() {
+        event.client_source_ip.clone_from(&ctx.origin.source_ip);
+        event.client_user_agent.clone_from(&ctx.origin.user_agent);
+    }
+    // From the key itself where there is one: a handler that authenticates
+    // on its own registers its [`ClientContext`] before it knows the caller.
+    if let Some(auth) = ctx.auth.as_ref() {
+        usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
+    } else if let Some(client) = ctx.client.as_ref() {
+        usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
     }
     // Anonymous traffic must not read as the principal's own here either
     // (see `AuthenticatedKey::anonymous`).
@@ -414,6 +424,23 @@ fn base_event(
         usage_attr::apply_auth_type(&mut event, auth);
     }
     event
+}
+
+/// The `{kind, hook}` set that governed the request. Every chain a request
+/// resolves is resolved in the same context, so the first one's set is it.
+/// An A2A call names the output rows only once the answer was screened, as
+/// its own event does.
+fn applied_guardrails(ctx: &CancelContext) -> Vec<aisix_core::AppliedGuardrail> {
+    let Some(audit) = ctx.guardrail_audits.first() else {
+        return Vec::new();
+    };
+    let screened_answers = ctx.route.a2a_agent.is_empty();
+    audit
+        .applied()
+        .iter()
+        .filter(|g| screened_answers || g.hook != "output")
+        .cloned()
+        .collect()
 }
 
 /// Emit one built event.

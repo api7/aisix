@@ -16,6 +16,7 @@ use futures::StreamExt as _;
 use crate::gemini::native::FrameStream;
 
 /// Tracks which choices of one stream have finished.
+#[derive(Clone)]
 pub(crate) struct AnswerFinish {
     model: String,
     /// `None` where the response holds one answer: only choice 0 counts.
@@ -34,6 +35,11 @@ impl AnswerFinish {
     pub(crate) fn for_request(model: &str, req: &ChatFormat) -> Self {
         let n = req.extra.get("n").and_then(serde_json::Value::as_u64);
         let n = n.map_or(1, |n| u32::try_from(n).unwrap_or(u32::MAX));
+        Self::for_choices(model, n)
+    }
+
+    /// For `n` choices.
+    pub(crate) fn for_choices(model: &str, n: u32) -> Self {
         Self::of(model, Some(n.max(1)))
     }
 
@@ -46,13 +52,18 @@ impl AnswerFinish {
     }
 
     /// Record the finish reason `choice` ended on. `error` names a failed
-    /// answer, and an empty string no reason at all.
+    /// answer. An empty string is no reason at all, and neither is the text
+    /// `null`, which some servers send on every chunk before the last.
     pub(crate) fn finished_with(&mut self, choice: u32, reason: &str) {
         *self.choices.entry(choice).or_default() |=
-            !reason.is_empty() && !reason.eq_ignore_ascii_case("error");
+            !matches!(reason, "" | "null") && !reason.eq_ignore_ascii_case("error");
     }
 
-    fn observe(&mut self, chunk: &ChatChunk) {
+    pub(crate) fn has_finished(&self, choice: u32) -> bool {
+        self.choices.get(&choice) == Some(&true)
+    }
+
+    pub(crate) fn observe(&mut self, chunk: &ChatChunk) {
         match &chunk.finish_reason {
             Some(FinishReason::Other(reason)) => self.finished_with(chunk.choice_index, reason),
             Some(_) => self.finished_with(chunk.choice_index, "stop"),

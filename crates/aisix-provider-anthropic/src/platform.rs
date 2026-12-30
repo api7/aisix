@@ -120,7 +120,9 @@ pub fn override_fields(overrides: Option<&RequestOverrides>) -> impl Iterator<It
 
 /// `anthropic-beta` values Bedrock accepts, keyed by the Anthropic name.
 /// A value not listed is dropped: Bedrock answers an unknown one with 400
-/// ("invalid beta flag"). Measured against Claude Sonnet 4.5 `InvokeModel`.
+/// ("invalid beta flag"). Measured against Claude Sonnet 4.5 and Haiku 4.5
+/// `InvokeModel`; `CountTokens` takes fewer
+/// ([`bedrock_count_tokens_invoke_body`]).
 const BEDROCK_BETAS: &[(&str, &str)] = &[
     (
         "advanced-tool-use-2025-11-20",
@@ -161,6 +163,7 @@ const BEDROCK_BETAS: &[(&str, &str)] = &[
         "structured-outputs-2025-11-13",
         "structured-outputs-2025-11-13",
     ),
+    (THINKING_BINDING_BETA, THINKING_BINDING_BETA),
     (
         "thinking-token-count-2026-05-13",
         "thinking-token-count-2026-05-13",
@@ -196,10 +199,7 @@ const VERTEX_BETAS: &[(&str, &str)] = &[
         "interleaved-thinking-2025-05-14",
     ),
     ("per-turn-control-2026-07-01", "per-turn-control-2026-07-01"),
-    (
-        "thinking-binding-controls-2026-08-01",
-        "thinking-binding-controls-2026-08-01",
-    ),
+    (THINKING_BINDING_BETA, THINKING_BINDING_BETA),
     (
         "thinking-display-updates-2026-08-18",
         "thinking-display-updates-2026-08-18",
@@ -219,12 +219,39 @@ pub fn platform_beta(platform: Platform, beta: &str) -> Option<&'static str> {
     table.iter().find(|(k, _)| *k == beta).map(|(_, v)| *v)
 }
 
+const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 const COMPACT_BETA: &str = "compact-2026-01-12";
 const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+/// The beta each computer-use tool version needs.
+const COMPUTER_USE_BETAS: &[(&str, &str)] = &[
+    ("computer_20250124", "computer-use-2025-01-24"),
+    ("computer_20251124", "computer-use-2025-11-24"),
+];
 const TOOL_SEARCH_BETA: &str = "tool-search-tool-2025-10-19";
 const WEB_SEARCH_BETA: &str = "web-search-2025-03-05";
 const DANGEROUS_TOOL_USE_BETA: &str = "dangerous-tool-use-2026-09-03";
 const PER_TURN_CONTROL_BETA: &str = "per-turn-control-2026-07-01";
+
+/// The beta a body's `thinking.block_binding` needs. Without it every
+/// upstream answers the field with a 400, and an OpenAI-format caller has no
+/// `anthropic-beta` of its own to name it in.
+pub fn thinking_binding_beta(body: &Map<String, Value>) -> Option<&'static str> {
+    body.get("thinking")?
+        .get("block_binding")
+        .map(|_| THINKING_BINDING_BETA)
+}
+
+/// Add `beta` to the `anthropic-beta` values `headers` already carry.
+pub fn add_header_beta(headers: &mut http::HeaderMap, beta: &'static str) {
+    let mut betas = header_betas(Some(headers));
+    if betas.iter().any(|b| b == beta) {
+        return;
+    }
+    betas.push(beta.to_string());
+    if let Ok(value) = http::HeaderValue::from_str(&betas.join(",")) {
+        headers.insert("anthropic-beta", value);
+    }
+}
 
 /// The `context_management.edits` types Bedrock `InvokeModel` runs, with
 /// the beta each needs. Any other edit is refused there with a 400.
@@ -243,6 +270,29 @@ pub fn header_betas(headers: Option<&http::HeaderMap>) -> Vec<String> {
         .flat_map(|v| v.split(','))
         .map(str::trim)
         .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Take the betas a body carries in `anthropic_beta`: a list, or one string
+/// of comma-separated values.
+pub fn take_body_betas(body: &mut Map<String, Value>) -> Vec<String> {
+    let written = match body.shift_remove("anthropic_beta") {
+        Some(Value::String(betas)) => vec![betas],
+        Some(Value::Array(betas)) => betas
+            .into_iter()
+            .filter_map(|beta| match beta {
+                Value::String(beta) => Some(beta),
+                _ => None,
+            })
+            .collect(),
+        _ => return Vec::new(),
+    };
+    written
+        .iter()
+        .flat_map(|betas| betas.split(','))
+        .map(str::trim)
+        .filter(|beta| !beta.is_empty())
         .map(str::to_string)
         .collect()
 }
@@ -274,15 +324,15 @@ pub fn shape_request(
     let Some(obj) = body.as_object_mut() else {
         return Vec::new();
     };
-    obj.remove("model");
+    obj.shift_remove("model");
     if platform == Platform::Bedrock {
-        obj.remove("stream");
+        obj.shift_remove("stream");
     }
     obj.insert(
         "anthropic_version".to_string(),
         Value::String(platform.anthropic_version().to_string()),
     );
-    if let Some(metadata) = obj.remove("metadata") {
+    if let Some(metadata) = obj.shift_remove("metadata") {
         let mut kept = Map::new();
         if let Some(user_id) = metadata.get("user_id").filter(|v| v.is_string()) {
             kept.insert("user_id".to_string(), user_id.clone());
@@ -296,6 +346,9 @@ pub fn shape_request(
     let mut wanted: BTreeSet<String> = betas.into_iter().collect();
     match platform {
         Platform::Bedrock => {
+            // Bedrock's own place for betas: the caller or the provider
+            // key's body fields may have written some there.
+            wanted.extend(take_body_betas(obj));
             if uses_tool_search(obj) {
                 wanted.insert(TOOL_SEARCH_BETA.to_string());
             }
@@ -303,21 +356,7 @@ pub fn shape_request(
             retain_bedrock_thinking_display(obj);
         }
         Platform::Vertex => {
-            if let Some(edits) = obj
-                .get("context_management")
-                .and_then(|c| c.get("edits"))
-                .and_then(Value::as_array)
-            {
-                for edit in edits {
-                    let beta =
-                        if edit.get("type").and_then(Value::as_str) == Some("compact_20260112") {
-                            COMPACT_BETA
-                        } else {
-                            CONTEXT_MANAGEMENT_BETA
-                        };
-                    wanted.insert(beta.to_string());
-                }
-            }
+            wanted.extend(context_edit_betas(obj).map(str::to_string));
             if tools(obj).any(|t| {
                 t.get("type")
                     .and_then(Value::as_str)
@@ -378,18 +417,58 @@ pub fn shape_request(
     sent
 }
 
+/// The beta each `context_management` edit in the body needs.
+fn context_edit_betas(obj: &Map<String, Value>) -> impl Iterator<Item = &'static str> + '_ {
+    obj.get("context_management")
+        .and_then(|c| c.get("edits"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|edit| match edit.get("type").and_then(Value::as_str) {
+            Some("compact_20260112") => COMPACT_BETA,
+            _ => CONTEXT_MANAGEMENT_BETA,
+        })
+}
+
+fn computer_use_betas(obj: &Map<String, Value>) -> impl Iterator<Item = &'static str> + '_ {
+    tools(obj).filter_map(|tool| {
+        let kind = tool.get("type")?.as_str()?;
+        COMPUTER_USE_BETAS
+            .iter()
+            .find(|(version, _)| *version == kind)
+            .map(|(_, beta)| *beta)
+    })
+}
+
+/// The `anthropic-beta` values a token count of `body` needs to be
+/// accepted. The caller's own header is not relayed there: a value the body
+/// does not use would turn a count that works into a 400.
+pub fn count_tokens_betas(body: &Value) -> Vec<&'static str> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
+    };
+    context_edit_betas(obj)
+        .chain(computer_use_betas(obj))
+        .chain(thinking_binding_beta(obj))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 /// The token-counting body for Bedrock `CountTokens` with the
 /// `invokeModel` input: the body `/v1/messages` would send to InvokeModel
 /// ([`shape_request`]), carrying the `max_tokens` the `InvokeModel` schema
 /// requires — above any thinking budget, which InvokeModel validates and
 /// which does not change the count. A plain-string message content goes in
 /// as one text block, so a body counts the same in either content form,
-/// `thinking` included.
+/// `thinking` included. `CountTokens` refuses `thinking.block_binding` with
+/// or without its beta, and the beta alone, so neither is sent.
 pub fn bedrock_count_tokens_invoke_body(
     body: &Value,
     overrides: Option<&RequestOverrides>,
 ) -> Value {
     let mut out = body.clone();
+    remove_thinking_binding(&mut out);
     for message in out
         .get_mut("messages")
         .and_then(Value::as_array_mut)
@@ -404,7 +483,20 @@ pub fn bedrock_count_tokens_invoke_body(
             message["content"] = serde_json::json!([{"type": "text", "text": text}]);
         }
     }
-    shape_request(&mut out, Platform::Bedrock, Vec::new(), overrides);
+    let betas = out
+        .as_object()
+        .into_iter()
+        .flat_map(computer_use_betas)
+        .map(str::to_string)
+        .collect();
+    shape_request(&mut out, Platform::Bedrock, betas, overrides);
+    if let Some(Value::Array(betas)) = out.get_mut("anthropic_beta") {
+        betas.retain(|beta| beta != THINKING_BINDING_BETA);
+        if betas.is_empty() {
+            out.as_object_mut()
+                .map(|obj| obj.shift_remove("anthropic_beta"));
+        }
+    }
     let budget = out
         .get("thinking")
         .and_then(|t| t.get("budget_tokens"))
@@ -423,6 +515,14 @@ pub fn bedrock_count_tokens_invoke_body(
     out
 }
 
+/// Take `thinking.block_binding` off a body bound for a count that refuses
+/// it.
+pub fn remove_thinking_binding(body: &mut Value) {
+    if let Some(thinking) = body.get_mut("thinking").and_then(Value::as_object_mut) {
+        thinking.shift_remove("block_binding");
+    }
+}
+
 /// The body for Vertex AI's count-tokens model: the fields, `metadata` and
 /// `cache_control` adjustments `/v1/messages` gets there, with `model` —
 /// which this route reads from the body — set to `model`.
@@ -434,8 +534,8 @@ pub fn vertex_count_tokens_body(
     let mut out = body.clone();
     shape_request(&mut out, Platform::Vertex, Vec::new(), overrides);
     if let Some(obj) = out.as_object_mut() {
-        obj.remove("anthropic_version");
-        obj.remove("stream");
+        obj.shift_remove("anthropic_version");
+        obj.shift_remove("stream");
         obj.insert("model".to_string(), Value::String(model.to_string()));
     }
     out
@@ -604,8 +704,8 @@ fn uses_tool_search(obj: &Map<String, Value>) -> bool {
 
 /// The legacy top-level `output_format` moves into `output_config.format`,
 /// winning over one already there.
-fn fold_output_format(obj: &mut Map<String, Value>) {
-    let Some(format) = obj.remove("output_format") else {
+pub fn fold_output_format(obj: &mut Map<String, Value>) {
+    let Some(format) = obj.shift_remove("output_format") else {
         return;
     };
     if !format.is_object() {
@@ -625,8 +725,14 @@ fn fold_output_format(obj: &mut Map<String, Value>) {
 }
 
 /// Keep only the `anthropic_beta` values Bedrock takes in a body bound for
-/// it, under Bedrock's names, and drop the field when none is left.
+/// it, under Bedrock's names, with the one `thinking.block_binding` needs,
+/// and drop the field when none is left.
 pub fn retain_bedrock_betas(obj: &mut Map<String, Value>) {
+    if let Some(beta) = thinking_binding_beta(obj) {
+        let mut betas = take_body_betas(obj);
+        betas.push(beta.to_string());
+        obj.insert("anthropic_beta".to_string(), betas.into());
+    }
     let Some(Value::Array(betas)) = obj.get("anthropic_beta") else {
         return;
     };
@@ -643,7 +749,7 @@ pub fn retain_bedrock_betas(obj: &mut Map<String, Value>) {
         );
     }
     if kept.is_empty() {
-        obj.remove("anthropic_beta");
+        obj.shift_remove("anthropic_beta");
     } else {
         let kept = kept
             .into_iter()
@@ -665,7 +771,7 @@ pub fn retain_bedrock_thinking_display(obj: &mut Map<String, Value>) {
     };
     if !matches!(value.as_str(), Some("summarized" | "omitted")) {
         tracing::debug!(display = %value, "thinking.display Bedrock refuses was not sent");
-        thinking.remove("display");
+        thinking.shift_remove("display");
     }
 }
 
@@ -676,7 +782,7 @@ fn filter_bedrock_context_management(obj: &mut Map<String, Value>, betas: &mut B
         return;
     };
     let Some(edits) = cm.get_mut("edits").and_then(Value::as_array_mut) else {
-        obj.remove("context_management");
+        obj.shift_remove("context_management");
         return;
     };
     edits.retain(|e| {
@@ -692,7 +798,7 @@ fn filter_bedrock_context_management(obj: &mut Map<String, Value>, betas: &mut B
         beta.is_some()
     });
     if edits.is_empty() {
-        obj.remove("context_management");
+        obj.shift_remove("context_management");
     }
 }
 
@@ -717,6 +823,33 @@ mod tests {
             "service_tier": "auto",
             "unknown_future_field": 1
         })
+    }
+
+    /// Betas the body already holds, from the provider key's body fields or
+    /// the caller, join the header's and pass the same filter.
+    #[test]
+    fn betas_in_a_bedrock_body_are_merged_and_filtered() {
+        let shape = |in_body: Value, header: &[&str]| {
+            let mut body = json!({"anthropic_beta": in_body, "messages": []});
+            let header = header.iter().map(|b| b.to_string()).collect();
+            shape_request(&mut body, Platform::Bedrock, header, None);
+            body.get("anthropic_beta").cloned()
+        };
+        assert_eq!(
+            shape(
+                json!(["context-1m-2025-08-07", "no-such-beta"]),
+                &["interleaved-thinking-2025-05-14"]
+            ),
+            Some(json!([
+                "context-1m-2025-08-07",
+                "interleaved-thinking-2025-05-14"
+            ]))
+        );
+        assert_eq!(
+            shape(json!("context-1m-2025-08-07"), &[]),
+            Some(json!(["context-1m-2025-08-07"]))
+        );
+        assert_eq!(shape(json!(["no-such-beta"]), &[]), None);
     }
 
     #[test]
