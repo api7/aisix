@@ -39,6 +39,18 @@ struct Routers {
 
 impl BeforeRouting {
     pub(crate) fn new(state: ProxyState, routes: Router, host_entry: Router) -> Self {
+        // An answer to HEAD gets its `content-length` from the router around
+        // the one that dropped the body. With rewrites that has always been
+        // before the request id was added, and without them after it: one
+        // more router keeps the order of the two headers.
+        let around = |router: Router| {
+            if state.url_rewrites.is_empty() {
+                router
+            } else {
+                Router::new().fallback_service(router)
+            }
+        };
+        let (routes, host_entry) = (around(routes), around(host_entry));
         Self(Arc::new(Routers {
             state,
             routes,
