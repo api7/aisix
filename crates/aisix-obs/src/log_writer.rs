@@ -193,6 +193,42 @@ impl Batch {
     }
 }
 
+/// A sink that is non-blocking and full (`WouldBlock`) is waited for, as a
+/// blocking one is: a second of access log lines in one go is more than the
+/// 64 KiB of a pipe, however fast its reader is. One that takes nothing for
+/// [`Self::patience`] refuses each line at once from then on, until it takes
+/// one again.
+struct Patient<S> {
+    sink: S,
+    patience: Duration,
+    /// Since when the sink has taken nothing.
+    full_since: Option<Instant>,
+}
+
+impl<S: Write> Write for Patient<S> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        loop {
+            match self.sink.write(bytes) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let since = *self.full_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= self.patience {
+                        return Err(error);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => {
+                    self.full_since = None;
+                    return result;
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sink.flush()
+    }
+}
+
 /// Handle for `MakeWriter`: cloned per event, holds no lock.
 #[derive(Clone)]
 pub(crate) struct QueueWriter {
@@ -297,9 +333,14 @@ impl LogWriter {
 
     fn start_flushing_every(
         interval: Duration,
-        mut sink: impl Write + Send + 'static,
+        sink: impl Write + Send + 'static,
         capacity: usize,
     ) -> (LogQueue, LogWriter) {
+        let mut sink = Patient {
+            sink,
+            patience: interval,
+            full_since: None,
+        };
         let shared = Arc::new(Shared {
             queue: ArrayQueue::new(capacity),
             queued_bytes: AtomicUsize::new(0),
@@ -854,6 +895,79 @@ mod tests {
             assert!(write.len() <= BATCH_BYTES || lines == 1, "{lines} lines");
         }
         assert!(writes.len() * 3 < n, "{n} lines in {} writes", writes.len());
+    }
+
+    /// A non-blocking pipe: it holds so many bytes, and is full until its
+    /// reader takes them.
+    #[derive(Clone, Default)]
+    struct Pipe(Arc<Mutex<Vec<u8>>>);
+
+    impl Pipe {
+        const HOLDS: usize = 8192;
+        fn read(&self) -> Vec<u8> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    impl Write for Pipe {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut held = self.0.lock().unwrap();
+            if held.len() + bytes.len() > Self::HOLDS {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            held.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_non_blocking_sink_gets_every_line_that_its_reader_has_time_for() {
+        let _owns = owning_the_drop_counter();
+        let before = dropped_total();
+        let pipe = Pipe::default();
+        let (queue, writer) =
+            LogWriter::start_flushing_every(Duration::from_secs(5), pipe.clone(), CAPACITY);
+        // All at once, and many times what the pipe holds.
+        let sent: Vec<u8> = (0..5000).flat_map(line).collect();
+        for n in 0..5000 {
+            queue.make_writer().write_all(&line(n)).unwrap();
+        }
+        let mut read = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while read.len() < sent.len() {
+            assert!(Instant::now() < deadline, "{} bytes came", read.len());
+            read.extend(pipe.read());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(read == sent, "every line once, in order");
+        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert_eq!(dropped_total(), before);
+    }
+
+    #[test]
+    fn a_non_blocking_sink_that_nobody_reads_is_not_waited_for_again_and_again() {
+        let _owns = owning_the_drop_counter();
+        let before = dropped_total();
+        let pipe = Pipe::default();
+        let patience = Duration::from_millis(100);
+        let (queue, writer) = LogWriter::start_flushing_every(patience, pipe.clone(), CAPACITY);
+        let from = Instant::now();
+        for n in 0..5000 {
+            queue.make_writer().write_all(&line(n)).unwrap();
+        }
+        assert!(writer.flush(Duration::from_secs(5)));
+        assert!(from.elapsed() < Duration::from_secs(2), "one wait for all");
+        let read = pipe.read();
+        let whole = read.iter().filter(|b| **b == b'\n').count() as u64;
+        assert!(whole > 0 && read.ends_with(b"\n"));
+        assert_eq!(dropped_total() - before, 5000 - whole);
+        // It takes lines again once there is room.
+        queue.make_writer().write_all(b"later\n").unwrap();
+        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert!(pipe.read().starts_with(b"later\n"));
     }
 
     /// What reaches a sink that takes some bytes and refuses others, line by
