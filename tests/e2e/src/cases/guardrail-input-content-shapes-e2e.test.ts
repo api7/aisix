@@ -127,6 +127,11 @@ describe("guardrails read every shape a request carries text in", () => {
         display_name: `shapes-${name}`, provider: "openai", model_name: "gpt-4o-mini", provider_key_id: pk.id,
       });
       await seed.attachGuardrailToModel(guard.id, model.id);
+      // DeepSeek speaks Chat Completions, so its Responses requests are translated.
+      const chatOnly = await seed.createModel({
+        display_name: `shapes-${name}-chat-only`, provider: "deepseek", model_name: "deepseek-chat", provider_key_id: pk.id,
+      });
+      await seed.attachGuardrailToModel(guard.id, chatOnly.id);
       if (name === "block") {
         await seed.update("guardrail_attachments", crypto.randomUUID(), {
           guardrail_id: guard.id, scope_type: "api_key", scope_id: passthroughKey.id, priority: 1,
@@ -162,6 +167,29 @@ describe("guardrails read every shape a request carries text in", () => {
     expect(sent).toMatchObject(JSON.parse(JSON.stringify(body).replaceAll(EMAIL, MASKED)) as Body);
 
     const blocked = await post(path, { model: "shapes-block", ...body });
+    expect(blocked.status, await blocked.text()).toBe(422);
+    expect(upstream.receivedRequests).toHaveLength(before + 1);
+  });
+
+  const record = (source: string) => ({ text: "Refund policy", source });
+  test.for<[string, unknown, string]>([
+    ["a list of records", [record(EMAIL)], JSON.stringify([record(MASKED)])],
+    ["a part and a record", [{ type: "input_text", text: "Found:" }, record(EMAIL)], `Found:\n${JSON.stringify(record(MASKED))}`],
+    ["an object with a content part type", { type: "text", ...record(EMAIL) }, JSON.stringify({ type: "text", ...record(MASKED) })],
+  ])("a function result that is %s reaches a Chat upstream whole and masked", async ([, output, expected], ctx) => {
+    if (!etcdReachable || !app || !upstream) return ctx.skip();
+    const [path, body] = responses(
+      call("function_call", { name: "lookup", arguments: "{}" }), call("function_call_output", { output }),
+    );
+
+    const before = upstream.receivedRequests.length;
+    const masked = await post(path, { model: "shapes-mask-chat-only", ...body });
+    expect(masked.status, await masked.text()).toBe(200);
+    expect(upstream.receivedRequests).toHaveLength(before + 1);
+    const sent = JSON.parse(upstream.receivedRequests.at(-1)!.body) as { messages: Body[] };
+    expect(sent.messages.at(-1)).toMatchObject({ role: "tool", tool_call_id: "call_1", content: expected });
+
+    const blocked = await post(path, { model: "shapes-block-chat-only", ...body });
     expect(blocked.status, await blocked.text()).toBe(422);
     expect(upstream.receivedRequests).toHaveLength(before + 1);
   });
