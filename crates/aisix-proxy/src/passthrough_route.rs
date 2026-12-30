@@ -709,6 +709,8 @@ async fn dispatch(
                     &auth,
                 )
             })?;
+            crate::dispatch::require_resolved(&entry.value)
+                .map_err(|e| RouteError::of(ProxyError::Bridge(e), &auth))?;
             if entry.value.api_key.is_empty() {
                 return Err(RouteError::of(
                     ProxyError::InvalidRequest(format!(

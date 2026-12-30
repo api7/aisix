@@ -200,8 +200,10 @@ async fn check_direct_model(
 ) -> Result<bool, BridgeError> {
     let _provider =
         dispatch::require_provider(model).map_err(|e| BridgeError::Config(e.to_string()))?;
-    let pk_entry = dispatch::resolve_provider_key(snapshot, model)
-        .map_err(|e| BridgeError::Config(e.to_string()))?;
+    let pk_entry = dispatch::resolve_provider_key(snapshot, model).map_err(|e| match e {
+        crate::error::ProxyError::Bridge(e) => e,
+        e => BridgeError::Config(e.to_string()),
+    })?;
     // A Chat probe cannot determine the health of a key serving only other APIs.
     let upstream = dispatch::chat_upstream(&pk_entry.value);
     if upstream == dispatch::ChatUpstream::Unavailable {

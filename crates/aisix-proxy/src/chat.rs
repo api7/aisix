@@ -78,8 +78,10 @@ fn resolve_target<'m, 'b>(
 > {
     let provider = crate::dispatch::require_provider(model)
         .map_err(|_| BridgeError::Config("model has no provider".into()))?;
-    let pk = crate::dispatch::resolve_provider_key(snapshot, model)
-        .map_err(|_| BridgeError::Config("model references unknown provider_key_id".into()))?;
+    let pk = crate::dispatch::resolve_provider_key(snapshot, model).map_err(|e| match e {
+        ProxyError::Bridge(e) => e,
+        _ => BridgeError::Config("model references unknown provider_key_id".into()),
+    })?;
     // Two-tier dispatch: specialized vendor (ProviderKey.provider) first,
     // then adapter family (ProviderKey.adapter).
     let target = ChatTarget::resolve(state, model, &pk.value, native_body).ok_or_else(|| {
@@ -4570,9 +4572,12 @@ async fn dispatch_ensemble(
             Err(e) => {
                 tracing::warn!(error = %e, "ensemble judge provider key unresolved");
                 crate::attribution::settle_ensemble();
-                let err = BridgeError::InvalidUpstreamConfig(
-                    "ensemble judge has an unresolved provider key".into(),
-                );
+                let err = match e {
+                    ProxyError::Bridge(e) => e,
+                    _ => BridgeError::InvalidUpstreamConfig(
+                        "ensemble judge has an unresolved provider key".into(),
+                    ),
+                };
                 let failure = emit_panel_then_fail(
                     &panel,
                     &failed,

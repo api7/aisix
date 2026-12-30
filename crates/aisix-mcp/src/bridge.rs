@@ -273,6 +273,9 @@ pub enum McpAuth {
     /// Send the access token the caller obtained by signing in to this server
     /// as `Authorization: Bearer <access_token>` (see [`crate::user_oauth`]).
     UserOAuth(UserOAuthAuth),
+    /// The gateway-held credential could not be read from its secret store,
+    /// for this reason.
+    Unresolved(String),
 }
 
 /// The per-request halves of [`McpAuth::UserOAuth`].
@@ -409,6 +412,7 @@ impl std::fmt::Debug for McpAuth {
             McpAuth::None => f.write_str("None"),
             McpAuth::Bearer(_) => f.write_str("Bearer(***redacted***)"),
             McpAuth::ApiKey(_) => f.write_str("ApiKey(***redacted***)"),
+            McpAuth::Unresolved(reason) => f.debug_tuple("Unresolved").field(reason).finish(),
             // Delegates to the redacting `OAuthClientConfig` impl above.
             McpAuth::OAuth2(cfg) => f.debug_tuple("OAuth2").field(cfg).finish(),
             McpAuth::Delegate(value) => f
@@ -771,6 +775,11 @@ impl RmcpBridge {
                     // header map, mirroring this module's redaction posture.
                     value.set_sensitive(true);
                     custom.insert(HeaderName::from_static(API_KEY_HEADER), value);
+                }
+            }
+            McpAuth::Unresolved(reason) => {
+                if !replaced {
+                    return Err(McpError::credential_failure(reason.as_str()).into());
                 }
             }
             McpAuth::OAuth2(cfg) => {
@@ -1531,15 +1540,23 @@ pub fn forwarded_client_headers(
     )
 }
 
+/// Why the gateway cannot use `server`'s credential, empty when it can.
+pub(crate) fn unresolved_secret(server: &McpServer) -> String {
+    let unresolved = server.unresolved_secret.as_ref();
+    unresolved.map_or_else(String::new, |unresolved| format!("MCP server {unresolved}"))
+}
+
 pub fn upstream_from_mcp_server(server: &McpServer) -> McpUpstream {
     let auth = match server.auth_type {
         McpAuthType::None => McpAuth::None,
+        // Holds nothing of the gateway's.
+        McpAuthType::OauthDelegate => McpAuth::Delegate(None),
+        _ if server.unresolved_secret.is_some() => McpAuth::Unresolved(unresolved_secret(server)),
         McpAuthType::Bearer => McpAuth::Bearer(server.secret.clone().unwrap_or_default()),
         McpAuthType::ApiKey => McpAuth::ApiKey(server.secret.clone().unwrap_or_default()),
         McpAuthType::OAuth2 => McpAuth::OAuth2(OAuthClientConfig::from_mcp_server(server)),
         // The caller-held halves are filled per request
         // (`McpUpstream::with_caller_credentials`).
-        McpAuthType::OauthDelegate => McpAuth::Delegate(None),
         McpAuthType::OAuth2TokenExchange => McpAuth::TokenExchange(TokenExchangeAuth {
             config: token_exchange_config(server),
             subject: None,

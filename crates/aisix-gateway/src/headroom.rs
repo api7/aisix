@@ -48,6 +48,8 @@ pub struct Policy {
     pub name: String,
     fail_open: bool,
     config: HeadroomConfig,
+    /// Set when `config.api_key` could not be read from its secret store.
+    unresolved: Option<String>,
 }
 
 impl Policy {
@@ -57,12 +59,14 @@ impl Policy {
         name: &str,
         fail_open: bool,
         config: &HeadroomConfig,
+        unresolved: Option<&aisix_core::models::UnresolvedSecret>,
     ) -> Self {
         Self {
             cache_key: format!("{id}:{revision}"),
             name: name.to_owned(),
             fail_open,
             config: config.clone(),
+            unresolved: unresolved.map(ToString::to_string),
         }
     }
 
@@ -108,6 +112,8 @@ impl Phase {
 enum Failure {
     #[error("invalid Headroom base URL")]
     InvalidBase,
+    #[error("{0}")]
+    Unresolved(String),
     #[error("Headroom call timed out")]
     Timeout,
     #[error("Headroom transport failed")]
@@ -465,6 +471,9 @@ async fn call<T: serde::de::DeserializeOwned>(
     phase: Phase,
     payload: &impl Serialize,
 ) -> Result<T, Failure> {
+    if let Some(reason) = &policy.unresolved {
+        return Err(Failure::Unresolved(reason.clone()));
+    }
     static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {

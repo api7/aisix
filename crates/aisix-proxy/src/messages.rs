@@ -805,7 +805,7 @@ async fn dispatch(
         crate::dispatch::CredentialSurface::Messages,
     );
     'targets: for (i, target) in attempt_models.iter().enumerate() {
-        let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
+        let pk_id = crate::dispatch::referenced_provider_key(snapshot, &target.model)
             .map(|e| e.id.clone())
             .unwrap_or_default();
         // How many times to re-hit the SAME target (with backoff) on a

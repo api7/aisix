@@ -432,6 +432,16 @@ pub(crate) async fn begin_relay(
     }
 }
 
+/// Whether `login.client_secret` is there to use, if it is set at all.
+fn has_client_secret(provider: &OidcProvider) -> bool {
+    if let Some(unresolved) = &provider.unresolved_secret {
+        tracing::warn!(target: "aisix::mcp_oauth", provider = %provider.name,
+            reason = %unresolved, "cannot sign a user in");
+        return false;
+    }
+    true
+}
+
 /// The interactive mode's `authorize`: to the trust provider's login.
 pub(crate) async fn begin_login(
     state: &ProxyState,
@@ -444,6 +454,9 @@ pub(crate) async fn begin_login(
     let (Some(login), Some(issuer)) = (&provider.login, &provider.issuer) else {
         return failure_response(snapshot, &oauth.name, UserOAuthFailure::Misconfigured);
     };
+    if !has_client_secret(provider) {
+        return failure_response(snapshot, &oauth.name, UserOAuthFailure::Misconfigured);
+    }
     let keys = match state.mcp_oauth.session_keys_for_sign_in().await {
         Ok(keys) => keys,
         Err(failure) => return failure_response(snapshot, &oauth.name, failure),
@@ -567,6 +580,9 @@ async fn handle_login_callback(state: &ProxyState, request: Parts) -> Result<Res
             relayed.push(("error_description", description));
         }
         return Ok(back_to_client(&base, &flow, &relayed));
+    }
+    if !has_client_secret(provider) {
+        return Err(misconfigured_page());
     }
     let code = param("code").ok_or_else(|| {
         error_page(

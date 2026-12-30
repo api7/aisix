@@ -556,6 +556,11 @@ fn build_one_inner(
     embedder: &GuardrailEmbedderSlot,
     #[cfg_attr(not(feature = "presidio"), allow(unused_variables))] salt: Option<&str>,
 ) -> Result<Option<Arc<dyn Guardrail>>, BuildError> {
+    if row.unresolved_secret.is_some() {
+        return Ok(Some(Arc::new(crate::unresolved::UnresolvedGuardrail::new(
+            row,
+        ))));
+    }
     match &row.config {
         GuardrailKind::Headroom(_) => Ok(None),
         GuardrailKind::Keyword(cfg) => {
@@ -1763,6 +1768,7 @@ fn build_index_from_snapshot_reported(
                         &row.name,
                         row.fail_open,
                         config,
+                        row.unresolved_secret.as_ref(),
                     )));
                 (Arc::clone(&guardrail_arc), policy)
             }

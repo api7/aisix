@@ -192,9 +192,12 @@ impl ModelCaller for ProxyModelCaller<'_> {
         // it the same way as the get_by_name path: detail to server logs only.
         let pk_entry = crate::dispatch::resolve_provider_key(self.snapshot, model).map_err(|e| {
             tracing::warn!(member = %target, error = %e, "ensemble member provider key unresolved");
-            BridgeError::InvalidUpstreamConfig(
-                "ensemble member has an unresolved provider key".to_string(),
-            )
+            match e {
+                crate::error::ProxyError::Bridge(e) => e,
+                _ => BridgeError::InvalidUpstreamConfig(
+                    "ensemble member has an unresolved provider key".to_string(),
+                ),
+            }
         })?;
         // A member whose provider key's budget is exhausted is a failed
         // member; for the judge, a failed ensemble.

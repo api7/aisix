@@ -526,10 +526,7 @@ mod tests {
         seen
     }
 
-    fn paths<T: CredentialFields>(row: Value) -> Vec<String>
-    where
-        T: serde::de::DeserializeOwned,
-    {
+    fn paths<T: CredentialFields + serde::de::DeserializeOwned>(row: Value) -> Vec<String> {
         let mut row: T = serde_json::from_value(row).expect("fixture deserializes");
         fields(&mut row).into_iter().map(|(path, _)| path).collect()
     }

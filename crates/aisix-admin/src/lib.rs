@@ -82,6 +82,9 @@ pub struct MetricsState {
     pub metrics: Arc<Metrics>,
     pub config_status: ConfigStatus,
     pub models_status: ModelsStatusState,
+    /// Whether every referenced secret store has answered, or was waited
+    /// for long enough.
+    pub secrets_ready: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// Sources behind `GET /status/models` on the metrics/status listener:
@@ -227,11 +230,13 @@ pub fn metrics_router(
     config_status: ConfigStatus,
     prometheus: &PrometheusConfig,
     models_status: ModelsStatusState,
+    secrets_ready: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Router {
     let state = MetricsState {
         metrics,
         config_status,
         models_status,
+        secrets_ready,
     };
     Router::new()
         .route(
@@ -382,7 +387,8 @@ async fn status_config_handler(
 }
 
 /// `GET /status/ready` — 503 with "no configuration available" until the
-/// first valid configuration is applied, 200 afterward. A liveness-agnostic
+/// first valid configuration is applied, 503 while a starting gateway waits
+/// for a secret store it refers to, 200 afterward. A liveness-agnostic
 /// readiness gate for the config source only; the admin listener's `/readyz`
 /// keeps its shutdown/staleness semantics.
 async fn status_ready_handler(
@@ -391,21 +397,20 @@ async fn status_ready_handler(
     use axum::http::header::CONTENT_TYPE;
     use axum::response::IntoResponse;
 
-    if state.config_status.is_ready() {
-        (
-            StatusCode::OK,
-            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
-            "ok",
-        )
-            .into_response()
-    } else {
+    let (status, body) = if !state.config_status.is_ready() {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            [(CONTENT_TYPE, "text/plain; charset=utf-8")],
             "no configuration available",
         )
-            .into_response()
-    }
+    } else if !(state.secrets_ready)() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "waiting for a referenced secret store",
+        )
+    } else {
+        (StatusCode::OK, "ok")
+    };
+    (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
 
 /// `GET /status/models` — the per-model runtime health view (cooldown /
@@ -615,6 +620,7 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             empty_models_status(),
+            Arc::new(|| true),
         );
 
         // The dedicated listener serves the prometheus scrape.
@@ -685,6 +691,7 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             empty_models_status(),
+            Arc::new(|| true),
         );
 
         let resp = run(
@@ -729,6 +736,7 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             empty_models_status(),
+            Arc::new(|| true),
         );
 
         // Path is normalized to a leading slash and served there.
@@ -769,6 +777,7 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             empty_models_status(),
+            Arc::new(|| true),
         );
 
         // Before any config: 503 "no configuration available".
@@ -857,6 +866,7 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             empty_models_status(),
+            Arc::new(|| true),
         );
         let resp = run(
             app,
@@ -919,6 +929,7 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             empty_models_status(),
+            Arc::new(|| true),
         );
         let resp = run(
             app,
@@ -992,6 +1003,7 @@ mod tests {
                 snapshot,
                 runtime_status_tracker: Some(tracker),
             },
+            Arc::new(|| true),
         );
         let resp = run(
             metrics_app,

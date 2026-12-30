@@ -527,6 +527,16 @@ pub static METRIC_DEFINITIONS: &[MetricDefinition] = &[
         &["trigger", "result"],
         required = &["trigger", "result"]
     ),
+    metric!(
+        M_SECRET_FETCHES_TOTAL,
+        &["store", "result"],
+        required = &["store", "result"]
+    ),
+    metric!(
+        M_SECRET_REFERENCES_FAILING,
+        &["store"],
+        required = &["store"]
+    ),
 ];
 
 #[derive(Debug)]

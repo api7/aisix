@@ -49,6 +49,7 @@ mod semantic;
 #[cfg(feature = "azure-content-safety")]
 mod text_moderation;
 mod too_large;
+mod unresolved;
 
 use aisix_core::models::GuardrailMonitorHit;
 use aisix_gateway::chat::TextJoin;

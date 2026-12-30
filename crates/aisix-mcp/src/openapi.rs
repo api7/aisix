@@ -213,6 +213,16 @@ impl OpenApiBridge {
         let request = match server.auth_type {
             McpAuthType::None => request,
             McpAuthType::Bearer | McpAuthType::ApiKey | McpAuthType::OAuth2 if replaced => request,
+            McpAuthType::Bearer
+            | McpAuthType::ApiKey
+            | McpAuthType::OAuth2
+            | McpAuthType::OAuth2TokenExchange
+                if server.unresolved_secret.is_some() =>
+            {
+                return Err(McpError::credential_failure(
+                    crate::bridge::unresolved_secret(server),
+                ));
+            }
             McpAuthType::Bearer => request.bearer_auth(server.secret.as_deref().unwrap_or("")),
             McpAuthType::ApiKey if claims(api_key_header.to_ascii_lowercase().as_str()) => request,
             McpAuthType::ApiKey => {

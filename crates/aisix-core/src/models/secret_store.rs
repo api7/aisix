@@ -496,7 +496,10 @@ mod tests {
             doc
         };
         let mut missing_config = base.clone();
-        missing_config.as_object_mut().unwrap().remove("vault");
+        missing_config
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("vault");
         for bad in [
             with("/name", json!("file")),
             with("/name", json!("Upper")),
@@ -524,7 +527,7 @@ mod tests {
         external_id["aws"]["auth"]
             .as_object_mut()
             .unwrap()
-            .remove("role_arn");
+            .shift_remove("role_arn");
         let mut address = vault(json!({"type": "token", "token": "t"}));
         address["vault"]["address"] = json!("vault:8200");
         for document in [other_config, unknown, external_id, address] {
