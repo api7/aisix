@@ -108,8 +108,11 @@ pub struct PassthroughRoute {
     /// ProviderKey whose secret is injected upstream when `credential_mode`
     /// is `inject` (per-provider auth shape: `x-api-key` +
     /// `anthropic-version` for Anthropic, `Authorization: Bearer` otherwise;
-    /// its `strip_headers` and TLS settings apply). Required for `inject`;
-    /// forbidden for `forward_client`.
+    /// its `strip_headers` and TLS settings apply). Its credential must be a
+    /// single secret: a request to a route whose ProviderKey holds a JSON
+    /// credential (AWS keys, a Google service account, a Microsoft Entra
+    /// application) is refused with a `400`. Required for `inject`; forbidden
+    /// for `forward_client`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub provider_key_id: Option<String>,

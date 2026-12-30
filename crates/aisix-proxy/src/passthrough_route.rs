@@ -718,6 +718,24 @@ async fn dispatch(
                     &auth,
                 ));
             }
+            // Credentials of several parts are exchanged or signed with, never
+            // sent: as a header value they would hand the long-lived secret to
+            // the route's target.
+            if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &entry.value.api_key,
+            )
+            .is_ok()
+            {
+                return Err(RouteError::of(
+                    ProxyError::InvalidRequest(format!(
+                        "passthrough route {:?} provider_key holds a structured credential \
+                         (such as AWS keys, a Google service account or a Microsoft Entra \
+                         application), which cannot be injected as an API key",
+                        route.name
+                    )),
+                    &auth,
+                ));
+            }
             Some(entry)
         }
         PassthroughCredentialMode::ForwardClient => None,
