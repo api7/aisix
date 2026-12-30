@@ -21,6 +21,7 @@ members = [
     "crates/aisix-hooks",
     "crates/aisix-pii-core",
     "crates/aisix-pii-wasm",
+    "crates/aisix-secrets",
     "crates/aisix-server",
 ]
 # Build-time tool for the PGO release pipeline (#967): own manifest + lockfile,
