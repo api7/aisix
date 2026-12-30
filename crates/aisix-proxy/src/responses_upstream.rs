@@ -663,9 +663,15 @@ fn input_items(messages: &[ChatMessage], provider_key: &str) -> Vec<Value> {
     for m in messages {
         match m.role {
             Role::Assistant => {
-                items.extend(restored_reasoning(m, provider_key));
+                let (phases, reasoning): (Vec<_>, Vec<_>) =
+                    restored_state(m, provider_key).partition(|item| item["type"] == "message");
+                items.extend(reasoning);
                 if let Some(text) = m.text().filter(|t| !t.is_empty()) {
-                    items.push(json!({"type": "message", "role": "assistant", "content": text}));
+                    let mut item = json!({"type": "message", "role": "assistant", "content": text});
+                    if let Some(carried) = phases.last() {
+                        item["phase"] = carried["phase"].clone();
+                    }
+                    items.push(item);
                 }
                 if let Some(refusal) = refusal(m) {
                     items.push(json!({
@@ -754,8 +760,9 @@ fn call_id(id: &str) -> Cow<'_, str> {
     Cow::Owned(hex::encode(sha2::Sha256::digest(id.as_bytes())))
 }
 
-/// The `reasoning` items `provider_key`'s upstream returned on this turn.
-fn restored_reasoning<'a>(
+/// The `reasoning` items `provider_key`'s upstream returned on this turn, and
+/// the [`message_phase`] carried beside them.
+fn restored_state<'a>(
     m: &'a ChatMessage,
     provider_key: &'a str,
 ) -> impl Iterator<Item = Value> + 'a {
@@ -999,6 +1006,20 @@ fn replayable(item: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
+/// The `phase` (`commentary`, `final_answer`) of an output `message` item, to
+/// be carried beside the turn's reasoning state: the API asks for it back on
+/// the replayed message, and no other protocol has a place for it.
+fn message_phase(item: &Value, provider_key: &str) -> Option<ReasoningItem> {
+    let phase = item.get("phase").and_then(Value::as_str)?;
+    (item.get("type").and_then(Value::as_str) == Some("message")).then(|| {
+        ReasoningItem::raw(
+            origin(provider_key),
+            RawWire::Responses,
+            json!({"type": "message", "phase": phase}),
+        )
+    })
+}
+
 fn origin(provider_key: &str) -> ReasoningOrigin {
     ReasoningOrigin::new(Publisher::Other, provider_key)
 }
@@ -1196,6 +1217,7 @@ fn response_into_chat(
     let mut calls = Vec::new();
     let mut items = Vec::new();
     let mut images = Vec::new();
+    let mut phase = None;
     for item in raw
         .get("output")
         .and_then(Value::as_array)
@@ -1204,6 +1226,7 @@ fn response_into_chat(
     {
         match item.get("type").and_then(Value::as_str) {
             Some("message") => {
+                phase = message_phase(item, provider_key);
                 for part in item
                     .get("content")
                     .and_then(Value::as_array)
@@ -1275,6 +1298,9 @@ fn response_into_chat(
     if !calls.is_empty() {
         message.extra.insert("tool_calls".into(), calls.into());
     }
+    if !items.is_empty() {
+        items.extend(phase);
+    }
     message.reasoning_blocks = items;
     let usage = usage(&raw)?.unwrap_or_default();
     Ok(ChatResponse {
@@ -1309,6 +1335,9 @@ struct StreamState {
     /// Output item id → (tool call index, whether arguments streamed).
     calls: Vec<(String, u32, bool)>,
     reasoning_items: u32,
+    /// The latest reasoning item, until the next output item tells whether a
+    /// message's `phase` goes with it.
+    held_reasoning: Option<ReasoningItem>,
     reasoning_streamed: bool,
     pending_separator: bool,
     /// Characters of answer text streamed so far.
@@ -1372,7 +1401,24 @@ impl StreamState {
     ) -> Result<Vec<ChatChunk>, BridgeError> {
         let str_of = |key: &str| event.get(key).and_then(Value::as_str).unwrap_or_default();
         let mut out = Vec::new();
-        match str_of("type") {
+        let kind = str_of("type");
+        if kind.starts_with("response.") {
+            if let Some(reasoning) = self.held_reasoning.take() {
+                let item = event.get("item").unwrap_or(&Value::Null);
+                let phase = message_phase(item, &self.image_tool.provider_key_id);
+                let mut reasoning_blocks = Vec::new();
+                for item in std::iter::once(reasoning).chain(phase) {
+                    let index = self.reasoning_items;
+                    self.reasoning_items += 1;
+                    reasoning_blocks.push(ReasoningDelta { index, item });
+                }
+                out.push(self.chunk(ChatDelta {
+                    reasoning_blocks,
+                    ..Default::default()
+                }));
+            }
+        }
+        match kind {
             "response.created" => {
                 let response = event.get("response").unwrap_or(&Value::Null);
                 self.id = response
@@ -1434,19 +1480,13 @@ impl StreamState {
                 let item = event.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
                     Some("reasoning") => {
-                        if let Some(item) = replayable(item) {
-                            let index = self.reasoning_items;
-                            self.reasoning_items += 1;
-                            let item = ReasoningItem::raw(
+                        self.held_reasoning = replayable(item).map(|item| {
+                            ReasoningItem::raw(
                                 origin(&self.image_tool.provider_key_id),
                                 RawWire::Responses,
                                 item,
-                            );
-                            out.push(self.chunk(ChatDelta {
-                                reasoning_blocks: vec![ReasoningDelta { index, item }],
-                                ..Default::default()
-                            }));
-                        }
+                            )
+                        });
                     }
                     Some("image_generation_call") => {
                         if let Some(image) = chat_image(item, self.images) {
@@ -1738,6 +1778,7 @@ pub(crate) fn seal_message(message: &mut ChatMessage, key: Option<&EnvelopeKey>)
 /// envelope, with the item's readable reasoning streamed so far.
 pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> ChatChunkStream {
     let mut reasoning = String::new();
+    let mut sealed: u32 = 0;
     Box::pin(stream.map(move |chunk| {
         let mut chunk = chunk?;
         if let Some(text) = &chunk.delta.reasoning_content {
@@ -1759,16 +1800,10 @@ pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> 
         let Some(key) = &key else {
             return Ok(chunk);
         };
-        let blocks: Vec<Value> = items
-            .into_iter()
-            .filter_map(|d| {
-                let envelope = seal(vec![d.item], key)?;
-                let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
-                block["index"] = d.index.into();
-                Some(block)
-            })
-            .collect();
-        if !blocks.is_empty() {
+        if let Some(envelope) = seal(items.into_iter().map(|d| d.item).collect(), key) {
+            let mut block = carrier_block(envelope, Some(&std::mem::take(&mut reasoning)));
+            block["index"] = sealed.into();
+            sealed += 1;
             chunk
                 .delta
                 .extra
