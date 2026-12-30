@@ -395,9 +395,8 @@ pub enum ProxyError {
         unavailable: Option<String>,
     },
     // Carries the budget document's structured reason. Display forwards
-    // its message verbatim (it's already a complete customer sentence —
-    // "<scope> budget '<name>' exceeded ($X/period). Resets …"); the
-    // structured fields ride along in the 429 error block via
+    // its message verbatim (it's already a complete customer sentence);
+    // the structured fields ride along in the 429 error block via
     // `with_budget` (prd-09b §5.8).
     // Boxed: BudgetReason is ~184 bytes; inlining it would make this the
     // largest ProxyError variant and trip clippy::result_large_err across
