@@ -200,17 +200,21 @@ async fn the_environments_identity_assumes_the_role_and_renews_it() {
     assert_eq!(gateway.failing(), Some("unreachable"));
 
     // A container's endpoint that refuses, one that is set up wrong, and no
-    // identity at all: only the last says nothing about what is wrong.
+    // identity at all: only the last may still arrive, so start-up waits.
     let refusing = MockServer::builder().start().await;
     Mock::given(path("/"))
         .respond_with(ResponseTemplate::new(403))
         .mount(&refusing)
         .await;
     std::env::set_var("AWS_EC2_METADATA_DISABLED", "true");
-    for (value, expected) in [
-        (Some(refusing.uri()), "auth_failed"),
-        (Some("http://192.0.2.1/".to_owned()), "not_configured"),
-        (None, "unreachable"),
+    for (value, expected, waits) in [
+        (Some(refusing.uri()), "auth_failed", false),
+        (
+            Some("http://192.0.2.1/".to_owned()),
+            "not_configured",
+            false,
+        ),
+        (None, "auth_failed", true),
     ] {
         let name = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
         match value {
@@ -220,6 +224,7 @@ async fn the_environments_identity_assumes_the_role_and_renews_it() {
         let gateway = Gateway::new(&manager.uri(), json!({"type": "default_chain"}));
         gateway.until(expected, |g| g.failing().is_some()).await;
         assert_eq!(gateway.failing(), Some(expected));
+        assert_eq!(gateway.0.has_started(), !waits, "{expected}");
     }
 
     // A pod with a role of its own, whose token is good and then is not.
