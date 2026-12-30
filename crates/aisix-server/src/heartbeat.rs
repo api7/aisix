@@ -25,14 +25,15 @@
 //!   - cancelled via the shared `watch::Receiver<bool>` so graceful
 //!     shutdown doesn't leave an in-flight request dangling
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use aisix_core::ConfigRejectionSnapshot;
 use aisix_etcd::loader::PartialCompatEntry;
 use aisix_obs::SinkStatsSnapshot;
+use aisix_secrets::{FailingReference, SecretStatus};
 use anyhow::{anyhow, Context};
 use serde::Serialize;
 use tokio::sync::watch;
@@ -85,6 +86,10 @@ pub type ConfigHashFetcher = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// "these DPs load your documents but do not enforce field X" — the
 /// signal that a fleet is mid-rollout behind a newer control plane.
 pub type PartialCompatFetcher = Arc<dyn Fn() -> Vec<PartialCompatEntry> + Send + Sync>;
+
+/// Per-tick source of what the gateway reads from secret stores
+/// (`SecretResolver::status`). Reported as `secret_stores`.
+pub type SecretStatusFetcher = Arc<dyn Fn() -> SecretStatus + Send + Sync>;
 
 /// File paths to the on-disk mTLS bundle the heartbeat client presents
 /// to cp-api. Same three files written by cert-bundle provisioning and
@@ -163,6 +168,9 @@ pub struct HeartbeatConfig {
     /// aggregate. `None` (tests / no supervisor) omits the field, same
     /// tolerance contract as the other optional fields. See #871.
     pub partial_compat_fetcher: Option<PartialCompatFetcher>,
+    /// Optional source of the state of the secret stores. `None` omits
+    /// `secret_stores`.
+    pub secret_status_fetcher: Option<SecretStatusFetcher>,
 }
 
 impl std::fmt::Debug for HeartbeatConfig {
@@ -198,6 +206,10 @@ impl std::fmt::Debug for HeartbeatConfig {
                 "partial_compat_fetcher",
                 &self.partial_compat_fetcher.as_ref().map(|_| "<fn>"),
             )
+            .field(
+                "secret_status_fetcher",
+                &self.secret_status_fetcher.as_ref().map(|_| "<fn>"),
+            )
             .finish()
     }
 }
@@ -227,6 +239,7 @@ impl HeartbeatConfig {
             exporter_health_fetcher: None,
             config_hash_fetcher: None,
             partial_compat_fetcher: None,
+            secret_status_fetcher: None,
         }
     }
 
@@ -264,6 +277,12 @@ impl HeartbeatConfig {
     /// Wire the supervisor's partially-compatible aggregate source (#871).
     pub fn with_partial_compat_fetcher(mut self, fetcher: PartialCompatFetcher) -> Self {
         self.partial_compat_fetcher = Some(fetcher);
+        self
+    }
+
+    /// Wire the source of the state of the secret stores.
+    pub fn with_secret_status_fetcher(mut self, fetcher: SecretStatusFetcher) -> Self {
+        self.secret_status_fetcher = Some(fetcher);
         self
     }
 }
@@ -386,6 +405,12 @@ struct HeartbeatBody<'a> {
     /// ignores this until AISIX-Cloud#1227 surfaces it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     partially_compatible_resources: Vec<PartialCompatWire>,
+    /// The whole current state of the secret stores, on every beat: it
+    /// replaces what the beat before said. Always present (there is always
+    /// the `file` store), so its absence means a gateway that does not
+    /// report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret_stores: Option<Vec<SecretStoreWire>>,
 }
 
 /// Cap on the `last_error` excerpt forwarded per exporter. The pipeline
@@ -489,6 +514,143 @@ impl From<PartialCompatEntry> for PartialCompatWire {
     }
 }
 
+/// Caps on `secret_stores`. The control plane drops a beat over 1 MiB as a
+/// whole, rejections included. References over a cap still count in
+/// `failing_count`; stores with a failure come first, so the cap on stores
+/// cuts the others.
+const MAX_SECRET_STORES: usize = 256;
+const MAX_FAILING_REFERENCES_PER_STORE: usize = 50;
+const MAX_FAILING_REFERENCES: usize = 512;
+const SECRET_TEXT_MAX_CHARS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SecretStoreState {
+    /// At least one live reference is failing.
+    Error,
+    /// It has live references and none is failing. Until the first read has
+    /// finished there is no `last_success_unix_secs`.
+    Ok,
+    /// Nothing refers to it, so nothing is read from it.
+    Unused,
+}
+
+/// On-the-wire state of one secret store.
+#[derive(Debug, Serialize)]
+struct SecretStoreWire {
+    /// Empty for the references too malformed to name a store.
+    name: String,
+    /// Id of the `secret_stores` row. `null` for `file`, and where there is
+    /// no such row.
+    id: Option<String>,
+    state: SecretStoreState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_success_unix_secs: Option<u64>,
+    /// The last failed read. It stays after a recovery: `state` says whether
+    /// something fails now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error_unix_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error_class: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+    failing_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    failing_references: Vec<FailingReferenceWire>,
+}
+
+/// On-the-wire shape of one reference without a current value.
+#[derive(Debug, Serialize)]
+struct FailingReferenceWire {
+    /// Plural resource kind.
+    kind: &'static str,
+    resource_id: String,
+    field: String,
+    error_class: &'static str,
+    error: String,
+    /// When the value still in use was read. Omitted when there is none: the
+    /// resource cannot be used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_value_unix_secs: Option<u64>,
+}
+
+fn unix_secs(at: SystemTime) -> u64 {
+    at.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn secret_text(text: &str) -> String {
+    text.chars().take(SECRET_TEXT_MAX_CHARS).collect()
+}
+
+fn secret_stores_wire(status: SecretStatus) -> Vec<SecretStoreWire> {
+    let mut failing: BTreeMap<String, Vec<FailingReference>> = BTreeMap::new();
+    for reference in status.failing {
+        failing
+            .entry(reference.store.clone())
+            .or_default()
+            .push(reference);
+    }
+    let mut stores: Vec<(SecretStoreWire, Vec<FailingReference>)> = Vec::new();
+    for store in status.stores {
+        let references = failing.remove(&store.name).unwrap_or_default();
+        let last_error = store.last_error.as_ref();
+        let wire = SecretStoreWire {
+            state: match (references.is_empty(), store.referenced) {
+                (false, _) => SecretStoreState::Error,
+                (true, true) => SecretStoreState::Ok,
+                (true, false) => SecretStoreState::Unused,
+            },
+            name: store.name,
+            id: store.id,
+            last_success_unix_secs: store.last_success.map(unix_secs),
+            last_error_unix_secs: last_error.map(|error| unix_secs(error.at)),
+            last_error_class: last_error.map(|error| error.class.as_str()),
+            last_error: last_error.map(|error| secret_text(&error.message)),
+            failing_count: references.len(),
+            failing_references: Vec::new(),
+        };
+        stores.push((wire, references));
+    }
+    // What names a store there is not, or none at all.
+    for (name, references) in failing {
+        let wire = SecretStoreWire {
+            name,
+            id: None,
+            state: SecretStoreState::Error,
+            last_success_unix_secs: None,
+            last_error_unix_secs: None,
+            last_error_class: None,
+            last_error: None,
+            failing_count: references.len(),
+            failing_references: Vec::new(),
+        };
+        stores.push((wire, references));
+    }
+    stores.sort_by(|(a, _), (b, _)| (a.state, &a.name).cmp(&(b.state, &b.name)));
+    stores.truncate(MAX_SECRET_STORES);
+    let mut left = MAX_FAILING_REFERENCES;
+    stores
+        .into_iter()
+        .map(|(mut store, references)| {
+            store.failing_references = references
+                .into_iter()
+                .take(MAX_FAILING_REFERENCES_PER_STORE.min(left))
+                .map(|reference| FailingReferenceWire {
+                    kind: reference.kind,
+                    resource_id: reference.id,
+                    field: secret_text(&reference.field),
+                    error_class: reference.class.as_str(),
+                    error: secret_text(&reference.message),
+                    last_value_unix_secs: reference.in_use_since.map(unix_secs),
+                })
+                .collect();
+            left -= store.failing_references.len();
+            store
+        })
+        .collect()
+}
+
 async fn send(client: &reqwest::Client, cfg: &HeartbeatConfig, uptime: i64) -> anyhow::Result<()> {
     let rejections: Vec<RejectedResourceWire> = cfg
         .rejection_fetcher
@@ -542,6 +704,15 @@ async fn send(client: &reqwest::Client, cfg: &HeartbeatConfig, uptime: i64) -> a
         .as_ref()
         .map(|fetcher| fetcher().into_iter().map(PartialCompatWire::from).collect())
         .unwrap_or_default();
+    // On a blocking thread: the resolver holds its lock while it applies a
+    // configuration.
+    let secret_stores = match cfg.secret_status_fetcher.clone() {
+        Some(fetcher) => tokio::task::spawn_blocking(move || secret_stores_wire(fetcher()))
+            .await
+            .inspect_err(|error| tracing::error!(%error, "reading the secret stores' state failed"))
+            .ok(),
+        None => None,
+    };
 
     let resp = client
         .post(&cfg.url)
@@ -560,6 +731,7 @@ async fn send(client: &reqwest::Client, cfg: &HeartbeatConfig, uptime: i64) -> a
             exporter_health,
             rejected_resources: rejections,
             partially_compatible_resources,
+            secret_stores,
         })
         .send()
         .await
@@ -1232,6 +1404,48 @@ managed:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         handle.abort();
+    }
+
+    #[test]
+    fn secret_stores_are_capped_with_the_failing_ones_first() {
+        let store = |name: String, referenced| aisix_secrets::StoreStatus {
+            id: Some(format!("id-{name}")),
+            name,
+            referenced,
+            last_success: None,
+            last_error: None,
+        };
+        let mut stores: Vec<_> = (0..300).map(|n| store(format!("a{n:03}"), true)).collect();
+        stores.extend((0..20).map(|n| store(format!("z{n:02}"), true)));
+        let failing = |store: &str, n: usize| FailingReference {
+            store: store.into(),
+            kind: "provider_keys",
+            id: format!("{n:03}"),
+            field: "f".repeat(300),
+            class: aisix_core::models::SecretErrorClass::Timeout,
+            message: "é".repeat(300),
+            in_use_since: None,
+        };
+        let failing = (0..20)
+            .flat_map(|s| (0..60).map(move |n| (format!("z{s:02}"), n)))
+            .map(|(store, n)| failing(&store, n))
+            .collect();
+        let wire = secret_stores_wire(SecretStatus { stores, failing });
+        assert_eq!(wire.len(), MAX_SECRET_STORES);
+        assert!(wire[..20]
+            .iter()
+            .all(|s| s.state == SecretStoreState::Error && s.failing_count == 60));
+        let listed: Vec<_> = wire.iter().map(|s| s.failing_references.len()).collect();
+        assert_eq!(
+            listed[..12],
+            [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 12, 0]
+        );
+        let first = &wire[0].failing_references[0];
+        assert_eq!(
+            (first.field.chars().count(), first.error.chars().count()),
+            (256, 256)
+        );
+        assert!(serde_json::to_vec(&wire).unwrap().len() < 512 * 1024);
     }
 
     #[test]

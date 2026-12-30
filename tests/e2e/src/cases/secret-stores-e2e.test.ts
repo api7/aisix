@@ -15,6 +15,7 @@ import {
   startA2aUpstream,
   startEtcdRelay,
   startMcpUpstream,
+  startMockControlPlane,
   startOpenAiUpstream,
   sumMetric,
   VaultClient,
@@ -23,6 +24,7 @@ import {
   type A2aUpstream,
   type EtcdRelay,
   type McpUpstream,
+  type MockControlPlane,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -500,6 +502,149 @@ describe("a store that is down", () => {
   }, REFRESHED_MS + 60_000);
 });
 
+describe("what the control plane is told about the stores", () => {
+  let cp: MockControlPlane | undefined;
+  let relay: EtcdRelay | undefined;
+  let elsewhere: Server | undefined;
+  const apps: SpawnedApp[] = [];
+
+  afterAll(async () => {
+    for (const app of apps) await app.exit();
+    await relay?.stop();
+    await cp?.close();
+    elsewhere?.close();
+  });
+
+  interface Reported {
+    name: string;
+    id: string | null;
+    state: string;
+    last_success_unix_secs?: number;
+    last_error_unix_secs?: number;
+    last_error_class?: string;
+    last_error?: string;
+    failing_count: number;
+    failing_references?: Array<{
+      kind: string;
+      resource_id: string;
+      field: string;
+      error_class: string;
+      error: string;
+      last_value_unix_secs?: number;
+    }>;
+  }
+  interface Beat {
+    instance_id: string;
+    secret_stores?: Reported[];
+  }
+
+  test("each store's state, what fails and why, and that it works again", async (ctx) => {
+    if (!reachable) return ctx.skip();
+    const base = `e2e-${randomUUID()}`;
+    const value = `sk-${randomUUID()}`;
+    await vault.write(`${base}/there`, { k: value });
+    relay = await startEtcdRelay(vault.address);
+    await relay.release();
+    let asked = 0;
+    elsewhere = createServer((_, res) => {
+      asked += 1;
+      res.writeHead(200).end("{}");
+    });
+    await new Promise<void>((done) => elsewhere!.listen(0, "127.0.0.1", done));
+    const elsewhereUrl = `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}`;
+
+    cp = await startMockControlPlane();
+    const prefix = `/aisix-e2e-${randomUUID()}`;
+    const seed = new SeedClient(etcd, `${prefix}/${cp.envId}`);
+    const ids = { main: randomUUID(), idle: randomUUID(), identity: randomUUID() };
+    await seed.update("secret_stores", ids.main, store("main", relay.endpoint));
+    await seed.update("secret_stores", ids.idle, store("idle"));
+    await seed.update("secret_stores", ids.identity, {
+      name: "identity",
+      type: "azure",
+      azure: { vault_url: elsewhereUrl, auth: { type: "default_chain" } },
+    });
+    const key = async (name: string, api_key: string) =>
+      (await seed.createProviderKey({ display_name: name, api_key })).id;
+    const there = await key("there", `$secret://main/${base}/there#k`);
+    const later = await key("later", `$secret://main/${base}/later#k`);
+    const identity = await key("identity", "$secret://identity/openai");
+    const nowhere = await key("nowhere", "$secret://nowhere/openai#k");
+    const malformed = await key("malformed", "Bearer $secret://main/openai#k");
+    const file = await key("file", "$secret://file/openai");
+
+    const start = async () => {
+      const app = await spawnApp({
+        etcdPrefix: prefix,
+        awaitProxyListener: false,
+        logLevel: "info",
+        extraEnv: {
+          AZURE_TENANT_ID: "tenant",
+          AZURE_CLIENT_ID: "app",
+          AZURE_CLIENT_SECRET: "s",
+          AZURE_AUTHORITY_HOST: elsewhereUrl,
+        },
+        extra: { managed: { ...cp!.managed, heartbeat_interval_secs: 5 } },
+      });
+      apps.push(app);
+      return app;
+    };
+    const latest = () => JSON.parse(cp!.heartbeatBodies.at(-1) ?? "{}") as Beat;
+    const reported = (name: string) => latest().secret_stores?.find((s) => s.name === name);
+    const until = (pred: () => boolean) => waitConfigPropagation(async () => pred(), REFRESHED_MS);
+    const failing = (id: string, error_class: string) =>
+      expect.objectContaining({ kind: "provider_keys", resource_id: id, field: "api_key", error_class });
+
+    const first = await start();
+    await until(() => reported("main")?.last_success_unix_secs !== undefined && reported("main")!.failing_count > 0);
+    const main = reported("main")!;
+    expect(main).toMatchObject({ id: ids.main, state: "error", last_error_class: "not_found", failing_count: 1 });
+    expect(Math.abs(main.last_error_unix_secs! - Date.now() / 1000)).toBeLessThan(120);
+    expect(main.last_error).toBeTruthy();
+    expect(main.failing_references).toEqual([failing(later, "not_found")]);
+    expect(main.failing_references![0]).not.toHaveProperty("last_value_unix_secs");
+    expect(reported("idle")).toEqual({ name: "idle", id: ids.idle, state: "unused", failing_count: 0 });
+    expect(reported("identity")).toMatchObject({
+      id: ids.identity,
+      state: "error",
+      failing_references: [failing(identity, "not_configured")],
+    });
+    expect(reported("identity")!.failing_references![0].error).toContain("Azure Key Vault domain");
+    expect(reported("nowhere")).toMatchObject({ id: null, state: "error", failing_references: [failing(nowhere, "not_configured")] });
+    expect(reported("")).toMatchObject({ id: null, state: "error", failing_references: [failing(malformed, "invalid_reference")] });
+    expect(reported("file")).toMatchObject({ id: null, state: "error", failing_references: [failing(file, "not_configured")] });
+
+    // It works again: said by the state, with the last error still there.
+    await vault.write(`${base}/later`, { k: value });
+    await until(() => reported("main")?.state === "ok");
+    expect(reported("main")).toMatchObject({ last_error_class: "not_found", failing_count: 0 });
+    expect(reported("main")).not.toHaveProperty("failing_references");
+
+    // Down: what was read stays in use.
+    await relay.refuse();
+    await until(() => reported("main")?.failing_count === 2);
+    expect(reported("main")!.state).toBe("error");
+    const kept = reported("main")!.failing_references!;
+    expect(kept).toHaveLength(2);
+    for (const id of [there, later]) expect(kept).toContainEqual(failing(id, "unreachable"));
+    for (const reference of kept) expect(Date.now() / 1000 - reference.last_value_unix_secs!).toBeLessThan(120);
+
+    // A restarted gateway is another instance and carries no old failure over.
+    const before = latest().instance_id;
+    // Not `exit()`, which takes the configuration along.
+    first.signal("SIGKILL");
+    await relay.release();
+    await start();
+    await until(() => latest().instance_id !== before && reported("main")?.last_success_unix_secs !== undefined);
+    expect(reported("main")).toMatchObject({ state: "ok", failing_count: 0 });
+    expect(reported("main")).not.toHaveProperty("last_error");
+
+    expect(asked).toBe(0);
+    expect(cp.heartbeatBodies.join("\n")).not.toContain(value);
+    expect(cp.heartbeatBodies.join("\n")).not.toContain(vault.token);
+  }, 3 * REFRESHED_MS + 60_000);
+});
+
 describe("AWS Secrets Manager and Azure Key Vault", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
@@ -558,8 +703,10 @@ describe("AWS Secrets Manager and Azure Key Vault", () => {
       if (!asked || form.get("scope") !== "https://vault.azure.net/.default") return [401, "{}"];
       return [200, JSON.stringify({ access_token: "entra", expires_in: 3600 })];
     });
+    // The gateway's own identity goes to Azure Key Vault's domains only, so
+    // this stands in as the HTTP proxy the vault is reached through.
     const keyVault = await listen(({ path, headers }) =>
-      headers.authorization === "Bearer entra" && path.startsWith("/secrets/openai?api-version=")
+      headers.authorization === "Bearer entra" && path.startsWith("http://e2e.vault.azure.net/secrets/openai?api-version=")
         ? [200, JSON.stringify({ value: `sk-azure-${version}` })]
         : [403, JSON.stringify({ error: { code: "Forbidden", message: "leaked detail" } })],
     );
@@ -581,6 +728,8 @@ describe("AWS Secrets Manager and Azure Key Vault", () => {
         AZURE_CLIENT_ID: "app",
         AZURE_FEDERATED_TOKEN_FILE: join(dir, "token"),
         AZURE_AUTHORITY_HOST: entra.url,
+        HTTP_PROXY: keyVault.url,
+        http_proxy: keyVault.url,
       },
       resourcesFile: JSON.stringify({
         _format_version: "2",
@@ -607,7 +756,7 @@ describe("AWS Secrets Manager and Azure Key Vault", () => {
             name: "azure",
             type: "azure",
             refresh_interval_seconds: 30,
-            azure: { vault_url: keyVault.url, auth: { type: "default_chain" } },
+            azure: { vault_url: "http://e2e.vault.azure.net", auth: { type: "default_chain" } },
           },
         ],
         provider_keys: Object.entries(models).map(([name, api_key]) => ({

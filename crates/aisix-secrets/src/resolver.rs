@@ -54,6 +54,8 @@ pub struct StoreStatus {
     /// Id of the `secret_stores` row; `None` for `file`.
     pub id: Option<String>,
     pub name: String,
+    /// Whether the live configuration refers to a secret in it.
+    pub referenced: bool,
     pub last_success: Option<SystemTime>,
     /// The last failure, which may be over; [`SecretStatus::failing`] is
     /// what fails now.
@@ -465,6 +467,7 @@ impl SecretResolver {
             .map(|(name, store)| StoreStatus {
                 id: store.id.clone(),
                 name: name.clone(),
+                referenced: state.secrets.0.keys().any(|(store, _)| store == name),
                 last_success: store.last_success,
                 last_error: store.last_error.clone(),
             })

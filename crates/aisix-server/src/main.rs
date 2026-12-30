@@ -1389,6 +1389,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     //     cp-api can diff the hash a node reports against the hash it
     //     expects that node to be serving (#774)
     //   - supported_guardrail_kinds + exporter_health (#519 B.6 / D.2)
+    //   - secret_stores: what is read from each store and what fails
     let heartbeat_task = heartbeat_cfg.map(|mut h| {
         // Heartbeat only exists in managed mode, which config
         // validation pins to the etcd source — the supervisor is
@@ -1412,6 +1413,8 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         h = h.with_partial_compat_fetcher(Arc::new(move || {
             supervisor_for_partial.recent_partial_compat()
         }));
+        let secrets_for_heartbeat = Arc::clone(&secrets);
+        h = h.with_secret_status_fetcher(Arc::new(move || secrets_for_heartbeat.status()));
         let fan_out = proxy_state.otlp_fan_out.clone();
         h = h.with_exporter_health_fetcher(Arc::new(move || fan_out.exporter_stats()));
         heartbeat::spawn(h, cancel_rx.clone())
