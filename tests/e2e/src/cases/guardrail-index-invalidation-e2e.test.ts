@@ -12,6 +12,7 @@ import {
   waitForLogLine,
   type OpenAiUpstream,
   type SpawnedApp,
+  waitStatusConfigSynced,
 } from "../harness/index.js";
 
 // E2E for what invalidates the runtime guardrail index (AISIX-Cloud#1542).
@@ -110,6 +111,7 @@ describe("guardrail index invalidation", () => {
   let etcdReachable = false;
   let guardrailID = "";
   let lateModelID = "";
+  let pkID = "";
 
   function rebuilds(): number {
     return app!
@@ -173,6 +175,7 @@ describe("guardrail index invalidation", () => {
       api_key: "sk-mock",
       api_base: `${upstream.baseUrl}/v1`,
     });
+    pkID = pk.id;
     const model = (display_name: string) => ({
       display_name,
       provider: "openai",
@@ -285,5 +288,72 @@ describe("guardrail index invalidation", () => {
     expect(rebuilds()).toBe(afterWarm + 2);
     // The scope that was configured all along is untouched by either.
     expect(await chat(SCREENED_MODEL, BLOCK_MARKER)).toBe(422);
+  });
+
+  test("a rule whose new version cannot be built stays in force as it was", async (ctx) => {
+    if (!etcdReachable) ctx.skip();
+
+    const rule = (value: string, extra = {}) => ({
+      name: "gi-regex",
+      kind: "keyword",
+      hook_point: "input",
+      patterns: [{ kind: "regex", value }],
+      ...extra,
+    });
+    const rejected = async () => {
+      await waitStatusConfigSynced(app!.metricsUrl, seed!);
+      const res = await fetch(`${app!.metricsUrl}/status/config`);
+      return ((await res.json()) as {
+        rejected: Array<{ resource_id: string; last_error: string; serving_stale_since?: string }>;
+      }).rejected;
+    };
+    const { id } = await seed!.createGuardrail(rule("^first-[0-9]+$"), { attach: false });
+    const target = await seed!.createModel({
+      display_name: "gi-regex-model",
+      provider: "openai",
+      model_name: "gpt-4o-mini",
+      provider_key_id: pkID,
+    });
+    await seed!.attachGuardrailToModel(id, target.id);
+    await seed!.createApiKey({ key_hash: hash("sk-gi-regex"), allowed_models: ["gi-regex-model"] });
+    const caller = new ProxyClient(app!.proxyUrl, "sk-gi-regex");
+    const send = async (content: string) =>
+      (await caller.chat({ model: "gi-regex-model", messages: [{ role: "user", content }] })).status;
+    await waitConfigPropagation(async () => (await caller.listModels()).status === 200);
+    expect(await send("first-1")).toBe(422);
+    expect(await rejected()).toEqual([]);
+
+    await seed!.update("guardrails", id, rule("first-[("));
+    await propagated("broken-once");
+    expect(await send("first-1")).toBe(422);
+    expect(await send("hello")).toBe(200);
+    const [once] = await rejected();
+    expect(once).toMatchObject({
+      resource_id: id,
+      last_error: expect.stringContaining("invalid_regex"),
+      serving_stale_since: expect.any(String),
+    });
+
+    // A second broken version is no newer good one.
+    await seed!.update("guardrails", id, rule("second-[("));
+    await propagated("broken-twice");
+    expect(await send("first-1")).toBe(422);
+    expect((await rejected())[0].serving_stale_since).toBe(once.serving_stale_since);
+    const metrics = await (await fetch(`${app!.metricsUrl}/metrics`)).text();
+    expect(metrics).toMatch(/aisix_config_stale_served_resources\{kind="guardrails"\} 1\b/);
+
+    await seed!.update("guardrails", id, rule("^second-[0-9]+$"));
+    await propagated("repaired");
+    expect(await send("first-1")).toBe(200);
+    expect(await send("second-1")).toBe(422);
+    expect(await rejected()).toEqual([]);
+
+    // Switched off, then broken: the version before the switch is not back.
+    await seed!.update("guardrails", id, rule("^second-[0-9]+$", { enabled: false }));
+    await propagated("disabled");
+    await seed!.update("guardrails", id, rule("second-[("));
+    await propagated("broken-from-disabled");
+    expect(await send("second-1")).toBe(200);
+    expect((await rejected())[0].serving_stale_since).toBeUndefined();
   });
 });

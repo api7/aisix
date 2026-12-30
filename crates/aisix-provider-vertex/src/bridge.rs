@@ -71,6 +71,7 @@ use aisix_provider_anthropic::wire::{
 // response/stream decoders verbatim — the wire matches direct OpenAI.
 use aisix_provider_openai::wire::{
     build_request as build_openai_request, drop_replayed_reasoning, messages_with_system_policy,
+    mistral_tool_call_ids,
     response_into_chat_response_from as openai_response_into_chat_response_from,
     stream_chunk_into_chat_chunks as openai_stream_chunk_into_chat_chunks,
     translated_chat_has_mid_instruction, with_system_placement_hint, DeveloperRoleMode,
@@ -87,8 +88,9 @@ use aisix_provider_openai::wire::{
 use aisix_gateway::{apply_request_headers, UpstreamHeaderContext};
 use aisix_provider_openai::overrides::{
     apply_content_list_to_string, apply_default_body_fields, apply_drop_params,
-    apply_param_constraints, apply_param_renames_tracking,
+    apply_gemini_param_constraints, apply_param_constraints, apply_param_renames_tracking,
 };
+use aisix_provider_openai::unrewritten_chat_body;
 
 /// `anthropic_version` value Vertex's Claude `:rawPredict` endpoint
 /// requires in the request body. Distinct from the Bedrock value
@@ -622,7 +624,7 @@ impl VertexSecret {
 /// and `.`, `..` and their encoded spellings resolve as dot segments.
 fn validate_url_token(name: &str, value: &str) -> Result<(), BridgeError> {
     if value.is_empty() {
-        return Err(BridgeError::Config(format!(
+        return Err(BridgeError::InvalidUpstreamConfig(format!(
             "vertex {name} is empty (expected an identifier)"
         )));
     }
@@ -631,13 +633,13 @@ fn validate_url_token(name: &str, value: &str) -> Result<(), BridgeError> {
         .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b' ') || b.is_ascii_control())
         || value.contains("..")
     {
-        return Err(BridgeError::Config(format!(
+        return Err(BridgeError::InvalidUpstreamConfig(format!(
             "vertex {name} contains URL-control characters — \
              reject `/`, `\\`, `?`, `#`, `%`, space, control characters, and `..`"
         )));
     }
     if value.bytes().all(|b| b == b'.') {
-        return Err(BridgeError::Config(format!(
+        return Err(BridgeError::InvalidUpstreamConfig(format!(
             "vertex {name} {value:?} is made only of dots, which is not a valid identifier"
         )));
     }
@@ -666,6 +668,7 @@ async fn map_http_error(status: StatusCode, resp: reqwest::Response) -> BridgeEr
     } = aisix_gateway::read_body_capped(resp, aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES).await;
     // Only a body labelled JSON is read for `error.status`; this is Vertex's own
     // check, and `capture_upstream_error_http` parses whatever the label says.
+    let body = aisix_gateway::error_document(&body);
     let kind = is_json.then(|| parse_vertex_error_status(&body)).flatten();
     let message = aisix_gateway::upstream_error_message(&body);
     let parsed = kind.as_ref().map(|_| {
@@ -783,7 +786,7 @@ impl Bridge for VertexBridge {
     ) -> Result<ChatResponse, BridgeError> {
         let upstream_id = upstream_model(ctx)?;
         let publisher = VertexPublisher::from_upstream_id(upstream_id).ok_or_else(|| {
-            BridgeError::Config(format!(
+            BridgeError::InvalidUpstreamConfig(format!(
                 "vertex publisher unknown for upstream model id {upstream_id:?}; \
                  expected one of gemini-* / claude-* / meta/llama-* or llama* / \
                  mistral-* / jamba-*"
@@ -793,7 +796,7 @@ impl Bridge for VertexBridge {
         // The thought signature in a tool call id is for Gemini alone.
         let req = match publisher {
             VertexPublisher::Google => req,
-            _ => aisix_gateway::tool_calls::chat_without_thought_signatures(req),
+            _ => aisix_gateway::tool_calls::chat_without_google_fields(req),
         };
 
         match publisher {
@@ -831,7 +834,7 @@ impl Bridge for VertexBridge {
     ) -> Result<ChatChunkStream, BridgeError> {
         let upstream_id = upstream_model(ctx)?;
         let publisher = VertexPublisher::from_upstream_id(upstream_id).ok_or_else(|| {
-            BridgeError::Config(format!(
+            BridgeError::InvalidUpstreamConfig(format!(
                 "vertex publisher unknown for upstream model id {upstream_id:?}; \
                  expected one of gemini-* / claude-* / meta/llama-* or llama* / \
                  mistral-* / jamba-*"
@@ -840,7 +843,7 @@ impl Bridge for VertexBridge {
         // The thought signature in a tool call id is for Gemini alone.
         let req = match publisher {
             VertexPublisher::Google => req,
-            _ => aisix_gateway::tool_calls::chat_without_thought_signatures(req),
+            _ => aisix_gateway::tool_calls::chat_without_google_fields(req),
         };
         // Gemini and Claude take tools, not the legacy fields.
         let (req, legacy) = match publisher {
@@ -910,21 +913,6 @@ impl Bridge for VertexBridge {
                 .get("task_type")
                 .cloned()
                 .or_else(|| req.input_type.clone().map(Into::into));
-            let instances: Vec<serde_json::Value> = req
-                .input
-                .iter()
-                .map(|text| {
-                    let mut instance = serde_json::json!({"content": text});
-                    if let Some(task_type) = &task_type {
-                        instance["task_type"] = task_type.clone();
-                    }
-                    if let Some(title) = req.extra.get("title") {
-                        instance["title"] = title.clone();
-                    }
-                    instance
-                })
-                .collect();
-            let mut body = serde_json::json!({"instances": instances});
             let mut parameters = serde_json::Map::new();
             if let Some(dims) = req.dimensions {
                 parameters.insert("outputDimensionality".into(), dims.into());
@@ -932,6 +920,9 @@ impl Bridge for VertexBridge {
             let auto_truncate = req.extra.get("auto_truncate");
             if let Some(v) = auto_truncate.or_else(|| req.extra.get("autoTruncate")) {
                 parameters.insert("autoTruncate".into(), v.clone());
+            }
+            if req.reject_truncation {
+                parameters.insert("autoTruncate".into(), false.into());
             }
             if !parameters.is_empty() {
                 // The key's defaults fill whole top-level fields only, so its
@@ -946,10 +937,35 @@ impl Bridge for VertexBridge {
                         .entry(key.clone())
                         .or_insert_with(|| value.clone());
                 }
-                body["parameters"] = parameters.into();
             }
-            apply_body_overrides(&mut body, ctx);
-            outbound_bytes(&body)?
+            // Written straight from the caller's inputs: a JSON object per
+            // input costs hundreds of times a short one's text.
+            let body = PredictEmbeddingsRequest {
+                instances: req
+                    .input
+                    .iter()
+                    .map(|content| PredictEmbeddingsInstance {
+                        content,
+                        task_type: task_type.as_ref(),
+                        title: req.extra.get("title"),
+                    })
+                    .collect(),
+                parameters,
+            };
+            let key = &ctx.provider_key;
+            let rewritten = key.request.as_ref().is_some_and(|r| r.rewrites_body())
+                || key
+                    .response
+                    .as_ref()
+                    .is_some_and(|r| r.content_list_to_string);
+            if rewritten {
+                let mut body = serde_json::to_value(&body)
+                    .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))?;
+                apply_body_overrides(&mut body, ctx);
+                outbound_bytes(&body)?
+            } else {
+                outbound_bytes(&body)?
+            }
         };
 
         let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
@@ -965,7 +981,7 @@ impl Bridge for VertexBridge {
                 .body(body)
                 .send()
                 .await
-                .map_err(aisix_gateway::send_error)?;
+                .map_err(aisix_gateway::send_error(started))?;
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
@@ -1097,7 +1113,8 @@ impl VertexBridge {
         let body = {
             let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
             gemini_chat::add_vertex_labels(&mut body, &req);
-            apply_body_overrides(&mut body, ctx);
+            apply_gemini_body_overrides(&mut body, ctx);
+            gemini_chat::without_partial_arguments(&mut body);
             outbound_bytes(&body)?
         };
         // The owned request is not needed past its wire bytes.
@@ -1203,6 +1220,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let positional_system;
+        let mut body_betas = Vec::new();
         let body_value = {
             let (system, messages) =
                 split_system_with(&req, true, keeps_mid_system(&ctx.model), urls, &fetched)
@@ -1214,18 +1232,31 @@ impl VertexBridge {
             let mut body_value = serde_json::to_value(&anthropic_req).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body: {e}"))
             })?;
+            if let (Some(obj), Some(overrides)) =
+                (body_value.as_object_mut(), &ctx.provider_key.request)
+            {
+                if anthropic_req.yields_max_tokens_to(overrides) {
+                    obj.shift_remove("max_tokens");
+                }
+            }
             drop(anthropic_req);
             // Vertex AI refuses the `scope` a marker may carry on the
             // Anthropic API.
             retain_cache_control_fields(&mut body_value, |k| k != "scope");
+            // The tier is the Anthropic API's own; the operator may still
+            // set one below.
+            if let Some(obj) = body_value.as_object_mut() {
+                obj.shift_remove("service_tier");
+            }
             // Apply the per-ProviderKey override pipeline (#339) before the
             // Vertex-specific shaping below, so the `model`/`stream` strip keeps
             // the final say and an override can never reintroduce a URL-borne
             // `model` into the `:rawPredict` body.
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("model");
-                obj.remove("stream");
+                obj.shift_remove("model");
+                body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
+                obj.shift_remove("stream");
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(VERTEX_ANTHROPIC_VERSION.to_string()),
@@ -1238,7 +1269,7 @@ impl VertexBridge {
 
         let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
-        retain_vertex_betas(&mut headers)?;
+        retain_vertex_betas(&mut headers, body_betas)?;
         let client = self.client_for(ctx);
         let mut outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body_value),
@@ -1330,6 +1361,7 @@ impl VertexBridge {
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
         let positional_system;
+        let mut body_betas = Vec::new();
         let body_value = {
             let (system, messages) =
                 split_system_with(&req, true, keeps_mid_system(&ctx.model), urls, &fetched)
@@ -1341,16 +1373,29 @@ impl VertexBridge {
             let mut body_value = serde_json::to_value(&anthropic_req).map_err(|e| {
                 BridgeError::Config(format!("serialize Anthropic request body: {e}"))
             })?;
+            if let (Some(obj), Some(overrides)) =
+                (body_value.as_object_mut(), &ctx.provider_key.request)
+            {
+                if anthropic_req.yields_max_tokens_to(overrides) {
+                    obj.shift_remove("max_tokens");
+                }
+            }
             drop(anthropic_req);
             // Vertex AI refuses the `scope` a marker may carry on the
             // Anthropic API.
             retain_cache_control_fields(&mut body_value, |k| k != "scope");
+            // The tier is the Anthropic API's own; the operator may still
+            // set one below.
+            if let Some(obj) = body_value.as_object_mut() {
+                obj.shift_remove("service_tier");
+            }
             // Apply the per-ProviderKey override pipeline (#339) before the
             // Vertex-specific shaping below (see the non-stream path). Here
             // `stream` is intentionally KEPT in the body.
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("model");
+                obj.shift_remove("model");
+                body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(VERTEX_ANTHROPIC_VERSION.to_string()),
@@ -1365,7 +1410,7 @@ impl VertexBridge {
         // token-mint error surfaces as a direct Err, not mid-stream.
         let (access_token, token_wait) = self.access_token(&creds, ctx).await?;
         let mut headers = build_request_headers(&access_token, &ctx.request_id, &ctx.header_ctx())?;
-        retain_vertex_betas(&mut headers)?;
+        retain_vertex_betas(&mut headers, body_betas)?;
         let client = self.client_for(ctx);
         let outbound = aisix_gateway::headroom::prepare(
             url.post_on(&client).headers(headers).body(body_value),
@@ -1431,6 +1476,7 @@ impl VertexBridge {
                         yield chunk;
                     }
                     if StreamState::is_terminal(&parsed) {
+                        aisix_gateway::read_out(byte_stream);
                         return;
                     }
                 }
@@ -1622,7 +1668,10 @@ impl VertexBridge {
                         }
                         // OpenAI shim terminates with `data: [DONE]`;
                         // stop emitting on the sentinel.
-                        SseEvent::Done => break 'outer,
+                        SseEvent::Done => {
+                            aisix_gateway::read_out(byte_stream);
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -1693,8 +1742,7 @@ impl VertexBridge {
         let creds = VertexSecret::parse(&ctx.provider_key.api_key)?;
         validate_url_token("project", &creds.project)?;
         validate_url_token("region", &creds.region)?;
-        // The model id is a URL path segment here (Mistral / AI21 ids are
-        // clean — no `/`, no `@` — so this never rejects a valid id).
+        // The model id is a URL path segment here.
         validate_url_token("upstream_id", upstream_id)?;
 
         let segment = publisher.url_segment().ok_or_else(|| {
@@ -1870,7 +1918,10 @@ impl VertexBridge {
                         }
                         // OpenAI-compatible upstreams (Mistral / AI21)
                         // terminate with `data: [DONE]`; stop on the sentinel.
-                        SseEvent::Done => break 'outer,
+                        SseEvent::Done => {
+                            aisix_gateway::read_out(byte_stream);
+                            break 'outer;
+                        }
                     }
                 }
             }
@@ -1954,7 +2005,8 @@ impl VertexBridge {
         let shared_request_type = gemini_shared_request_type(&req)?;
         let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
         gemini_chat::add_vertex_labels(&mut body, &req);
-        apply_body_overrides(&mut body, ctx);
+        apply_gemini_body_overrides(&mut body, ctx);
+        gemini_chat::without_partial_arguments(&mut body);
         // The owned request is not needed past its wire bytes.
         drop(req);
         // Resolve bearer (pre-minted OR minted-from-SA) BEFORE
@@ -2011,10 +2063,16 @@ impl VertexBridge {
 /// Keep only the `anthropic-beta` values Vertex AI takes in a Claude chat
 /// request's headers — the provider key's `default_headers` or a forwarded
 /// client header — under Vertex AI's names; an unknown one is a 400 there.
-fn retain_vertex_betas(headers: &mut http::HeaderMap) -> Result<(), BridgeError> {
+/// `body_betas` are the ones the caller wrote in the body, which Vertex AI
+/// does not read there.
+fn retain_vertex_betas(
+    headers: &mut http::HeaderMap,
+    body_betas: Vec<String>,
+) -> Result<(), BridgeError> {
     use aisix_provider_anthropic::platform::{header_betas, platform_beta, Platform};
     let beta_header = HeaderName::from_static("anthropic-beta");
-    let wanted = header_betas(Some(headers));
+    let mut wanted = header_betas(Some(headers));
+    wanted.extend(body_betas);
     if wanted.is_empty() {
         return Ok(());
     }
@@ -2061,7 +2119,9 @@ fn build_request_headers(
     }
     let mut headers = HeaderMap::new();
     let auth = HeaderValue::from_str(&format!("Bearer {access_token}")).map_err(|_| {
-        BridgeError::Config("access_token contains invalid header characters".into())
+        BridgeError::InvalidUpstreamCredentials(
+            "access_token contains invalid header characters".into(),
+        )
     })?;
     headers.insert(header::AUTHORIZATION, auth);
     headers.insert(
@@ -2095,6 +2155,23 @@ fn gemini_shared_request_type(req: &ChatFormat) -> Result<Option<&'static str>, 
     }
 }
 
+/// The `:predict` body of an embedding request.
+#[derive(serde::Serialize)]
+struct PredictEmbeddingsRequest<'a> {
+    instances: Vec<PredictEmbeddingsInstance<'a>>,
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    parameters: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct PredictEmbeddingsInstance<'a> {
+    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_type: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a serde_json::Value>,
+}
+
 /// Set the tier header, unless the provider key's `default_headers` or a
 /// forwarded client header already names one.
 fn with_shared_request_type(headers: &mut HeaderMap, tier: Option<&'static str>) {
@@ -2119,8 +2196,19 @@ fn openai_chat_body(
     // The partner endpoint takes Mistral's own message schema.
     if publisher == Some(VertexPublisher::Mistral) {
         drop_replayed_reasoning(&mut messages);
+        mistral_tool_call_ids(&mut messages);
     }
-    let typed = build_openai_request(req, upstream_id, &messages, stream);
+    // A publisher endpoint has the versioned id (`mistral-large@2407`) in its
+    // URL and the body names the model without it. The shared OpenAI endpoint
+    // learns the model from the body alone.
+    let model = match publisher {
+        Some(_) => upstream_id.split('@').next().unwrap_or(upstream_id),
+        None => upstream_id,
+    };
+    let typed = build_openai_request(req, model, &messages, stream);
+    if let Some(body) = unrewritten_chat_body(req, typed.clone(), false, &ctx.provider_key) {
+        return body;
+    }
     let mut body = serde_json::to_value(&typed)
         .map_err(|e| BridgeError::Config(format!("serialize OpenAI request body: {e}")))?;
     let messages_field = apply_body_overrides(&mut body, ctx);
@@ -2133,7 +2221,7 @@ fn openai_chat_body(
 /// The wire bytes of an outbound body. Called where the `Value` is a
 /// temporary, so it is gone before the upstream is awaited — see
 /// [`aisix_gateway::json_body`].
-fn outbound_bytes(body: &serde_json::Value) -> Result<bytes::Bytes, BridgeError> {
+fn outbound_bytes<T: serde::Serialize>(body: &T) -> Result<bytes::Bytes, BridgeError> {
     aisix_gateway::json_body(body)
         .map_err(|e| BridgeError::Config(format!("serialize request body: {e}")))
 }
@@ -2154,11 +2242,24 @@ fn apply_body_overrides<'a>(
     body: &mut serde_json::Value,
     ctx: &'a BridgeContext,
 ) -> Option<&'a str> {
+    apply_body_overrides_with(body, ctx, apply_param_constraints)
+}
+
+/// [`apply_body_overrides`] for a Gemini `generateContent` body.
+fn apply_gemini_body_overrides(body: &mut serde_json::Value, ctx: &BridgeContext) {
+    apply_body_overrides_with(body, ctx, apply_gemini_param_constraints);
+}
+
+fn apply_body_overrides_with<'a>(
+    body: &mut serde_json::Value,
+    ctx: &'a BridgeContext,
+    constrain: fn(&mut serde_json::Value, &aisix_core::ParamConstraints),
+) -> Option<&'a str> {
     let mut messages_field = Some("messages");
     if let Some(r) = ctx.provider_key.request.as_ref() {
         messages_field = apply_param_renames_tracking(body, &r.param_renames, messages_field);
         if let Some(constraints) = &r.param_constraints {
-            apply_param_constraints(body, constraints);
+            constrain(body, constraints);
         }
         apply_default_body_fields(body, &r.default_body_fields);
     }
@@ -2743,7 +2844,10 @@ mod tests {
             ("upstream_id", "gemini\u{0}"),
         ] {
             assert!(
-                matches!(validate_url_token(name, value), Err(BridgeError::Config(_))),
+                matches!(
+                    validate_url_token(name, value),
+                    Err(BridgeError::InvalidUpstreamConfig(_))
+                ),
                 "{name}={value:?} must be refused"
             );
         }
@@ -2754,23 +2858,23 @@ mod tests {
         // Each of these would allow path/query injection if not blocked.
         assert!(matches!(
             validate_url_token("project", "/etc/passwd"),
-            Err(BridgeError::Config(_))
+            Err(BridgeError::InvalidUpstreamConfig(_))
         ));
         assert!(matches!(
             validate_url_token("region", "us-central1?alt=evil"),
-            Err(BridgeError::Config(_))
+            Err(BridgeError::InvalidUpstreamConfig(_))
         ));
         assert!(matches!(
             validate_url_token("upstream_id", "gemini-1.5-pro#evil"),
-            Err(BridgeError::Config(_))
+            Err(BridgeError::InvalidUpstreamConfig(_))
         ));
         assert!(matches!(
             validate_url_token("upstream_id", "gemini-1.5-pro\nfoo"),
-            Err(BridgeError::Config(_))
+            Err(BridgeError::InvalidUpstreamConfig(_))
         ));
         assert!(matches!(
             validate_url_token("upstream_id", "gemini/../admin"),
-            Err(BridgeError::Config(_))
+            Err(BridgeError::InvalidUpstreamConfig(_))
         ));
     }
 
@@ -2778,7 +2882,7 @@ mod tests {
     fn validate_url_token_rejects_empty() {
         assert!(matches!(
             validate_url_token("project", ""),
-            Err(BridgeError::Config(_))
+            Err(BridgeError::InvalidUpstreamConfig(_))
         ));
     }
 
@@ -2891,7 +2995,7 @@ mod tests {
         let req = ChatFormat::new("customer-facing", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         match err {
-            BridgeError::Config(msg) => {
+            BridgeError::InvalidUpstreamConfig(msg) => {
                 assert!(msg.contains("vertex publisher unknown"));
                 assert!(msg.contains("totally-bogus"));
             }
@@ -2961,7 +3065,7 @@ mod tests {
         let req = ChatFormat::new("different-bogus-req-model", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         match err {
-            BridgeError::Config(msg) => {
+            BridgeError::InvalidUpstreamConfig(msg) => {
                 assert!(
                     msg.contains("publisher unknown"),
                     "must hit the publisher-unknown path; got {msg}"
@@ -3575,6 +3679,91 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_versioned_mistral_model_and_foreign_call_ids_fit_mistrals_body() {
+        let server = MockServer::builder().start().await;
+        let responder = CapturingOpenAiResponder::default();
+        Mock::given(method("POST"))
+            .and(path(
+                "/v1/projects/my-proj/locations/us-central1/publishers/mistralai/models/mistral-large@2407:rawPredict",
+            ))
+            .respond_with(responder.clone())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let bridge = VertexBridge::new().with_api_base_override(server.uri());
+        let ctx = BridgeContext::new(
+            "req-1",
+            sample_model_with("mistral-large@2407"),
+            sample_pk_with_secret(valid_secret_json()),
+        );
+        let req: ChatFormat = serde_json::from_value(serde_json::json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_ABCDEFGHIJKL", "type": "function",
+                        "function": {"name": "f", "arguments": "{}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "call_ABCDEFGHIJKL", "content": "done"},
+            ],
+        }))
+        .unwrap();
+        bridge.chat(&req, &ctx).await.unwrap();
+        let body = responder.captured_body.lock().unwrap().clone().unwrap();
+        assert_eq!(body["model"], "mistral-large");
+        let id = body["messages"][1]["tool_calls"][0]["id"].as_str().unwrap();
+        assert_eq!(id.len(), 9, "{body}");
+        assert_eq!(body["messages"][2]["tool_call_id"], id);
+    }
+
+    #[tokio::test]
+    async fn betas_in_a_claude_body_go_to_the_header_under_vertex_names() {
+        let server = MockServer::builder().start().await;
+        let responder = CapturingAnthropicResponder::default();
+        Mock::given(method("POST"))
+            .respond_with(responder.clone())
+            .mount(&server)
+            .await;
+        let bridge = VertexBridge::new().with_api_base_override(server.uri());
+        let ctx = BridgeContext::new(
+            "req-1",
+            sample_model_with("claude-sonnet-4-5"),
+            sample_pk_with_secret(valid_secret_json()),
+        );
+        for streaming in [false, true] {
+            let req: ChatFormat = serde_json::from_value(serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "anthropic_beta": ["not-a-beta-vertex-has", "context-1m-2025-08-07"],
+            }))
+            .unwrap();
+            if streaming {
+                let _ = bridge.chat_stream(&req, &ctx).await;
+            } else {
+                let _ = bridge.chat(&req, &ctx).await;
+            }
+            let requests = server.received_requests().await.unwrap();
+            let sent = requests.last().unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+            assert!(body.get("anthropic_beta").is_none(), "{body}");
+            assert_eq!(sent.headers["anthropic-beta"], "context-1m-2025-08-07");
+        }
+    }
+
+    #[test]
+    fn the_shared_openai_endpoint_is_told_the_model_version() {
+        let ctx = BridgeContext::new(
+            "req-1",
+            sample_model_with("meta/llama-4@001"),
+            sample_pk_with_secret(valid_secret_json()),
+        );
+        let req = ChatFormat::new("m", vec![ChatMessage::user("hi")]);
+        let (body, _) = openai_chat_body(&req, &ctx, "meta/llama-4@001", None, false).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["model"], "meta/llama-4@001");
+    }
+
     /// D5.4 — AI21 Jamba on Vertex dispatches through
     /// `publishers/ai21/models/<model>:rawPredict` (a DISTINCT publisher
     /// segment from Mistral) with the same OpenAI-shape body.
@@ -3785,7 +3974,7 @@ mod tests {
         let req = ChatFormat::new("x", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         assert!(
-            matches!(err, BridgeError::Config(_)),
+            matches!(err, BridgeError::InvalidUpstreamConfig(_)),
             "path-injection model id must be rejected before dispatch; got {err:?}"
         );
     }
@@ -4231,7 +4420,7 @@ mod tests {
         let req = ChatFormat::new("my-gemini", vec![ChatMessage::user("hi")]);
         let err = bridge.chat(&req, &ctx).await.unwrap_err();
         match err {
-            BridgeError::Config(msg) => {
+            BridgeError::InvalidUpstreamConfig(msg) => {
                 assert!(
                     msg.contains("URL-control characters"),
                     "must reject path injection in project; got {msg}"
@@ -4241,7 +4430,7 @@ mod tests {
         }
     }
 
-    /// Audit MEDIUM-1: `BridgeError::Config` must NOT echo any byte
+    /// Audit MEDIUM-1: The credential error must NOT echo any byte
     /// of the underlying `InvalidHeaderValue` Display output, because
     /// the bytes being validated ARE the customer's bearer token. A
     /// future change to the `http` crate's Display impl could surface
@@ -4258,7 +4447,7 @@ mod tests {
         )
         .unwrap_err();
         match err {
-            BridgeError::Config(msg) => {
+            BridgeError::InvalidUpstreamCredentials(msg) => {
                 assert!(
                     !msg.contains("DISTINCTIVE")
                         && !msg.contains("LEAK")
@@ -5214,10 +5403,12 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             "req-1",
             sample_model_with("claude-sonnet-4-5"),
             sample_pk_with_request_overrides(serde_json::json!({
-                "default_body_fields": { "model": "should-be-stripped", "top_k": 5 }
+                "default_body_fields":
+                    { "model": "should-be-stripped", "top_k": 5, "max_tokens": 32000 }
             })),
         );
-        let req = ChatFormat::new("my-claude", vec![ChatMessage::user("hi")]);
+        let mut req = ChatFormat::new("my-claude", vec![ChatMessage::user("hi")]);
+        req.extra.insert("service_tier".into(), "auto".into());
         bridge.chat(&req, &ctx).await.unwrap();
 
         let body = responder
@@ -5235,6 +5426,14 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             obj.get("top_k").and_then(|v| v.as_u64()),
             Some(5),
             "a genuine extra default body field still lands on the Anthropic body; got {body}",
+        );
+        assert_eq!(
+            body["max_tokens"], 32000,
+            "the operator's default wins over the gateway's own fallback; got {body}",
+        );
+        assert!(
+            !obj.contains_key("service_tier"),
+            "Vertex has no such field; got {body}",
         );
         assert_eq!(
             obj.get("anthropic_version").and_then(|v| v.as_str()),
@@ -5435,6 +5634,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
         assert_eq!(resp.object, "list");
@@ -5505,6 +5705,7 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: None,
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
 
         let resp = bridge.embed(&req, &ctx).await.expect("embed dispatch");
@@ -5545,10 +5746,26 @@ data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usa
             dimensions: Some(256),
             input_type: None,
             embedding_types: None,
+            reject_truncation: false,
         };
         bridge.embed(&req, &ctx).await.expect("embed dispatch");
         let received = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
-        assert_eq!(body["parameters"]["outputDimensionality"], 256);
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256})
+        );
+
+        let whole = EmbeddingRequest {
+            reject_truncation: true,
+            ..req
+        };
+        bridge.embed(&whole, &ctx).await.expect("embed dispatch");
+        let received = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&received[1].body).unwrap();
+        assert_eq!(
+            body["parameters"],
+            serde_json::json!({"outputDimensionality": 256, "autoTruncate": false})
+        );
     }
 }

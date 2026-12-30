@@ -97,26 +97,16 @@ pub fn fips_module() -> Option<String> {
     FIPS_BUILD.then(|| format!("AWS-LC FIPS {}", aws_lc_rs::awslc_version()))
 }
 
-/// The FIPS build's own checks: the module is in FIPS mode, and the
-/// configurations that are not built from a provider of ours — the process
-/// default, and the AWS SDK's own connector — report themselves approved.
+/// The FIPS build's own checks: the module is in FIPS mode, and the process
+/// default, the one configuration not built from a provider of ours, reports
+/// itself approved.
 #[cfg(feature = "fips")]
 fn verify_fips_module() -> Result<(), String> {
     aws_lc_rs::try_fips_mode()
         .map_err(|e| format!("the AWS-LC FIPS module is not in FIPS mode: {e}"))?;
     let default = CryptoProvider::get_default()
         .ok_or("no process-default TLS crypto provider is installed")?;
-    require_fips("the process-default TLS crypto provider", default.fips())?;
-    // The AWS SDK's connector is built by the SDK, from the crypto mode we
-    // hand it; in `AwsLcFips` mode the SDK itself refuses a provider that
-    // is not FIPS-approved.
-    #[cfg(feature = "aws")]
-    require_fips(
-        "the AWS SDK's TLS connector",
-        crate::upstream_tls::AWS_CRYPTO_MODE
-            == aws_smithy_http_client::tls::rustls_provider::CryptoMode::AwsLcFips,
-    )?;
-    Ok(())
+    require_fips("the process-default TLS crypto provider", default.fips())
 }
 
 /// The IANA name of a group, as the configuration spells it.

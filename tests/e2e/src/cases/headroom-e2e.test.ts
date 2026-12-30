@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import {
-  ASSISTANT_HISTORY, DEFERRED_APPLICATION_CALL, DIAGNOSTIC, DUPLICATE_CALL, DUPLICATE_RESULT,
-  EMAIL, FAILED_RELAY, FINAL, FINAL_APPLICATION_CALL, FINAL_MISSING_USAGE, HASH, HEADROOM_TOKEN, INVALID, LARGE_BODY,
+  ASSISTANT_HISTORY, CLAUDE_ON_CHAT, CLIENT_MARKER, DEFERRED_APPLICATION_CALL, DIAGNOSTIC, DUPLICATE_CALL, DUPLICATE_RESULT,
+  EMAIL, EXPIRED_TURN, FAILED_RELAY, FINAL, FINAL_APPLICATION_CALL, FINAL_MISSING_USAGE, HASH, HEADROOM_TOKEN, INVALID, LARGE_BODY,
   LOGS, MASKED_PROMPT, MISSING_USAGE, MIXED_TOOLS, MODEL_TOKEN, NO_MARKERS, PARTIAL_USAGE, PREFIX,
   RATE_LIMITED, REASONING, RESPONSES_BRIDGED_MODEL, RESPONSES_REASONING, RETRIEVE, RETRIEVED_EXCERPT,
   SLOW_PROVIDER, SLOW_PROVIDER_BODY, SLOW_RELAY, STREAM_FIRST, STREAM_LAST, STREAM_USAGE, SUMMARY, SURFACES, SYSTEM,
@@ -128,7 +128,7 @@ describe("Headroom compression and remote CCR", () => {
     const wildcard = await direct(WILDCARD, "*");
     await seed.attachGuardrailToModel(active.id, wildcard.id);
     for (const name of [
-      NO_MARKERS, PARTIAL_USAGE, MISSING_USAGE, FAILED_RELAY, DUPLICATE_CALL, DUPLICATE_RESULT,
+      NO_MARKERS, PARTIAL_USAGE, MISSING_USAGE, FAILED_RELAY, EXPIRED_TURN, CLAUDE_ON_CHAT, DUPLICATE_CALL, DUPLICATE_RESULT,
       RATE_LIMITED, TRUNCATED_BODY, TRUNCATED_TOOL, LARGE_BODY,
     ]) {
       const model = await direct(name, name);
@@ -760,6 +760,76 @@ describe("Headroom compression and remote CCR", () => {
     expect(Number(terminal?.get("prompt_tokens") ?? "0")).toBe(0);
     expect(terminal?.get("response") ?? "").not.toContain(RETRIEVE);
     expect(terminal?.get("response") ?? "").not.toContain(HASH);
+  });
+
+  test("a finished answer survives a relay Headroom refuses", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, EXPIRED_TURN);
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    expect(headroom.calls.map((c) => c.path)).toEqual(["/v1/compress", "/v1/compress/response"]);
+    expect(upstream.calls).toHaveLength(1);
+    const rows = await billedRows(response.headers.get("x-aisix-request-id"));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].get("status_code")).toBe("200");
+  });
+
+  test("a Messages tool result of several text blocks is compressed as one", async (ctx) => {
+    if (!app) return ctx.skip();
+    const lines = LOGS.split("\n");
+    const blocks = [lines.slice(0, 90), lines.slice(90)].map((part) => ({ type: "text", text: part.join("\n") }));
+    const response = await generate(SURFACES[1], SURFACES[1].entry, {
+      history: (rows) => JSON.parse(JSON.stringify(rows).replace(JSON.stringify(LOGS), JSON.stringify(blocks))),
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    expect(toolResult("messages", upstream.calls[0].body, "read_logs"))
+      .toEqual([{ type: "text", text: expect.stringContaining(SUMMARY) }]);
+  });
+
+  test("a mid-conversation instruction sent as a user message leaves the user turn protected", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, SURFACES[1].entry, {
+      history: (rows) => [
+        ...rows, { role: "assistant", content: "Looking." }, { role: "system", content: "Answer in one sentence." },
+      ],
+    });
+    expect(response.status, await response.text()).toBe(200);
+    expectPromptWithheld(headroom.calls[0].body);
+    expect(JSON.stringify(headroom.calls[0].body)).not.toContain("Answer in one sentence.");
+    expectMasked(upstream.calls[0].body);
+    expect(JSON.stringify(upstream.calls[0].body)).toContain("Answer in one sentence.");
+  });
+
+  test.for([true, false])("a history that already holds a Headroom marker is accepted (stream: %s)", async (stream, ctx) => {
+    if (!app) return ctx.skip();
+    finishStream();
+    const response = await generate(CHAT, NO_MARKERS, {
+      stream, history: (rows) => [{ role: "user", content: CLIENT_MARKER }, ...rows],
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    const sent = JSON.stringify(upstream.calls[0].body);
+    expect(sent).toContain(CLIENT_MARKER);
+    expect(sent).toContain(SUMMARY);
+  });
+
+  test("a Claude model on Chat Completions retrieves from a plain-text history", async (ctx) => {
+    if (!app) return ctx.skip();
+    const response = await generate(CHAT, CLAUDE_ON_CHAT, {
+      history: () => [
+        { role: "user", content: LOGS }, { role: "assistant", content: "Noted." },
+        { role: "user", content: "Check the unusual record." },
+      ],
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(text).toContain(FINAL);
+    expect(upstream.calls).toHaveLength(2);
+    const names = (upstream.calls[1].body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+    expect(names).toEqual(["read_logs", RETRIEVE]);
   });
 
   test.for([

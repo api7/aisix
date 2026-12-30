@@ -18,7 +18,7 @@ memchr = "2"
 reqwest.workspace = true
 bytes.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 uuid.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -48,7 +48,6 @@ rustls-webpki.workspace = true
 webpki-roots.workspace = true
 # Only for the Bedrock HTTP stack, behind the `aws` feature so a build
 # that excludes Bedrock does not pull the AWS crates in through here.
-aws-smithy-http-client = { workspace = true, optional = true }
 aws-smithy-runtime-api = { workspace = true, optional = true }
 # Bedrock authentication (`aws_auth`): the default credential chain and STS.
 aws-config = { workspace = true, optional = true }
@@ -60,12 +59,11 @@ aws-sigv4 = { workspace = true, optional = true }
 
 [features]
 default = []
-# The FIPS 140-3 build: rustls, the AWS SDK's connector and the gateway's
-# own cryptography all run on the AWS-LC FIPS module.
+# The FIPS 140-3 build: rustls and the gateway's own cryptography run on the
+# AWS-LC FIPS module.
 fips = [
     "rustls/fips",
     "aws-lc-rs/fips",
-    "aws-smithy-http-client?/rustls-aws-lc-fips",
     "aws-sigv4?/aws-lc-rs-fips",
 ]
 # Enables `sigv4`: signing a request the gateway sends itself
@@ -76,7 +74,6 @@ sigv4 = ["dep:aws-sigv4", "dep:aws-credential-types"]
 # deployment's outbound trust roots. Turned on by the crates that build
 # AWS SDK clients (aisix-provider-bedrock, aisix-guardrails/bedrock).
 aws = [
-    "dep:aws-smithy-http-client",
     "dep:aws-smithy-runtime-api",
     "dep:aws-config",
     "dep:aws-credential-types",
@@ -92,6 +89,14 @@ tempfile.workspace = true
 
 [[test]]
 name = "aws_credential_endpoints_direct"
+required-features = ["aws"]
+
+[[test]]
+name = "aws_credential_fetch_outlives_caller"
+required-features = ["aws"]
+
+[[test]]
+name = "aws_client_connections"
 required-features = ["aws"]
 
 [[test]]

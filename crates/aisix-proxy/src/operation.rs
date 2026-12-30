@@ -200,6 +200,7 @@ mod tests {
         // The Gemini rows name their generation methods' operation; the
         // `:countTokens` one is `gemini_methods_report_their_own_operation`'s.
         ("/v1beta/models/*model_action", Emits::Usage(CHAT)),
+        ("/v1/models/*model_action", Emits::Usage(CHAT)),
         (
             "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action",
             Emits::Usage(CHAT),
@@ -561,6 +562,7 @@ mod tests {
     fn gemini_methods_report_their_own_operation() {
         for prefix in [
             "/v1beta/models",
+            "/v1/models",
             "/v1beta1/projects/p/locations/l/publishers/google/models",
         ] {
             for (method, surface) in [

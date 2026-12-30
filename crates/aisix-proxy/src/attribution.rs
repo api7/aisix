@@ -101,6 +101,9 @@ pub(crate) struct Resolved {
     /// which holds a `ProxyError` and no cache verdict at all
     /// (AISIX-Cloud#1571).
     pub cache_hit_layer: Option<&'static str>,
+    /// The caller asked for a streamed response, on a surface that reads the
+    /// request only inside its dispatch.
+    pub stream_requested: bool,
 }
 
 /// One upstream attempt that has begun and not yet settled.
@@ -142,6 +145,14 @@ pub(crate) struct SettledWinner {
     pub latency_ms: u32,
 }
 
+/// See [`RouteIdentity::answered_call`].
+#[derive(Debug, Clone)]
+pub(crate) struct AnsweredCall {
+    pub started: Instant,
+    /// How long the call took, once its body has been read.
+    pub took: Option<Duration>,
+}
+
 /// What a route that never names a model reports in place of one.
 ///
 /// `/mcp`, `/a2a/:agent` and the passthrough namespace tunnel to an upstream
@@ -153,6 +164,10 @@ pub(crate) struct SettledWinner {
 #[derive(Clone, Default)]
 pub(crate) struct RouteIdentity {
     pub passthrough_route: String,
+    /// What the route's `identity_header` carried.
+    pub client_identity: String,
+    /// The call a passthrough route's upstream answered.
+    pub answered_call: Option<AnsweredCall>,
     pub mcp_server: String,
     /// The tool the JSON-RPC body named, once it has been parsed — a cancel
     /// landing before that leaves it empty rather than guessing.
@@ -517,6 +532,10 @@ struct Cell {
     /// or a buffered body ([`note_responses_result`]).
     responses_finish: Option<aisix_obs::ResponsesFinishObserver>,
     responses_finish_value: Option<Option<&'static str>>,
+    /// See [`note_image_tool_request`].
+    requested_image_model: Option<String>,
+    /// See [`note_image_tool_usage`].
+    image_tool_usage: Vec<crate::hosted_tools::ToolUsage>,
     /// Upstreams were called outside attempt windows (an ensemble's
     /// concurrent members), so neither the wait nor the "latest response"
     /// can be attributed: no overhead is reported, and an attempt without
@@ -547,12 +566,15 @@ struct UpstreamClock {
     /// The winner's dispatch instant and what its settle added, until the
     /// first streamed frame replaces it.
     winner: Option<(Instant, Duration)>,
+    /// When the streamed answer's upstream was read to its end.
+    stream_ended: Option<Instant>,
 }
 
 impl UpstreamClock {
     fn begin(&mut self, now: Instant) {
         self.settle(now, false);
         self.open = Some(now);
+        self.stream_ended = None;
     }
 
     fn settle(&mut self, now: Instant, success: bool) {
@@ -638,6 +660,14 @@ struct ReadyLine {
     duration_from: Option<Instant>,
 }
 
+/// What is left of a request body nobody read to its end.
+pub(crate) struct UnreadRequestBody {
+    pub(crate) body: axum::body::Body,
+    /// Reading had begun, which is also what invites a client that sent
+    /// `Expect: 100-continue` to start sending.
+    pub(crate) begun: bool,
+}
+
 /// Body sizes, counted where the bytes cross the gateway's outermost
 /// layer. Atomics rather than the cell's lock because the request body is
 /// read on whatever task consumes it, possibly a client's connection task.
@@ -649,8 +679,10 @@ struct BodyCounters {
     /// The request body was read only to be thrown away, by a refusal that
     /// decided before the body was read.
     request_discarded: AtomicBool,
-    /// See [`drain_unread_request_body`].
-    drain_unread_request: AtomicBool,
+    /// The handler has returned.
+    handled: AtomicBool,
+    /// The request body the handler let go of before its end.
+    unread_request: Mutex<Option<UnreadRequestBody>>,
     response_bytes: AtomicU64,
     /// A streamed output capture is armed, so body frames are worth the
     /// cell's lock ([`RequestAttribution::observe_response_output`]).
@@ -684,6 +716,7 @@ pub(crate) struct InternalCall {
     pub(crate) completion_tokens: u32,
     /// The upstream's own total, `0` when it reported none.
     pub(crate) total_tokens: u32,
+    pub(crate) modality: aisix_gateway::ModalityTokens,
     /// The token counts were estimated locally: the upstream reported none.
     pub(crate) usage_estimated: bool,
     /// When the call returned (or was abandoned), for its trace span.
@@ -714,6 +747,8 @@ pub(crate) struct HeadroomCallUsage {
 #[derive(Default)]
 struct InternalCallLedger {
     calls: Mutex<Vec<InternalCall>>,
+    /// See [`semantic_decision_called`].
+    decision_called: AtomicBool,
 }
 
 impl InternalCallLedger {
@@ -816,9 +851,16 @@ pub(crate) struct RequestAttribution {
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
     pub(crate) sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
+    /// When the gateway received the request.
+    started: Option<Instant>,
 }
 
 impl RequestAttribution {
+    pub(crate) fn started_at(mut self, started: Instant) -> Self {
+        self.started = Some(started);
+        self
+    }
+
     pub(crate) fn record_headroom_call(&self, mut call: InternalCall, detail: HeadroomCallUsage) {
         let mut cell = self.lock();
         cell.headroom_usage = Some(match cell.headroom_usage.take() {
@@ -858,6 +900,7 @@ impl RequestAttribution {
             downstream_tls: self.downstream_tls,
             response_tap: Arc::default(),
             sse: None,
+            started: self.started,
         }
     }
 
@@ -983,8 +1026,26 @@ impl RequestAttribution {
         self.bodies.request_bytes.fetch_add(n, Ordering::Relaxed);
     }
 
-    pub(crate) fn drains_unread_request_body(&self) -> bool {
-        self.bodies.drain_unread_request.load(Ordering::Relaxed)
+    /// Keep a request body that was let go of before its end, for
+    /// [`Self::handler_returned`] to deal with. One dropped later than that
+    /// is just dropped.
+    pub(crate) fn leave_unread(&self, unread: UnreadRequestBody) {
+        if self.bodies.request_complete.load(Ordering::Relaxed)
+            || self.bodies.handled.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        *self.bodies.unread_request.lock().unwrap() = Some(unread);
+    }
+
+    /// The request body the handler left unread, if any.
+    pub(crate) fn handler_returned(&self) -> Option<UnreadRequestBody> {
+        self.bodies.handled.store(true, Ordering::Relaxed);
+        self.bodies.unread_request.lock().unwrap().take()
+    }
+
+    pub(crate) fn request_body_discarded(&self) -> bool {
+        self.bodies.request_discarded.load(Ordering::Relaxed)
     }
 
     pub(crate) fn note_request_complete(&self) {
@@ -1085,7 +1146,11 @@ impl RequestAttribution {
     /// this, once, from `Drop` — taking rather than cloning keeps the
     /// `Vec<AttemptRecord>` off every other read of this cell.
     pub(crate) fn take_cancel_context(&self) -> CancelContext {
-        std::mem::take(&mut self.lock().cancel)
+        let mut cell = self.lock();
+        let cancel = std::mem::take(&mut cell.cancel);
+        // The row the guard writes reads that attempt's response by its index.
+        cell.cancel.in_flight.clone_from(&cancel.in_flight);
+        cancel
     }
 
     /// Whether this request still has a parked line — i.e. whether a
@@ -1398,6 +1463,19 @@ pub(crate) fn headroom_compression_started() -> bool {
 /// the cancel emitter takes the ledger. Outside a request scope nothing is
 /// recorded.
 pub(crate) fn begin_internal_call(call: InternalCall) -> InternalCallGuard {
+    if matches!(
+        call.purpose,
+        Some(
+            aisix_obs::InternalCallPurpose::SemanticRouteEmbedding
+                | aisix_obs::InternalCallPurpose::SemanticRouteDecision
+        )
+    ) {
+        let _ = CURRENT.try_with(|a| {
+            a.internal_calls
+                .decision_called
+                .store(true, Ordering::Relaxed)
+        });
+    }
     InternalCallGuard {
         ledger: CURRENT
             .try_with(|attribution| Arc::clone(&attribution.internal_calls))
@@ -1591,6 +1669,11 @@ pub(crate) fn note_authenticated(auth: &crate::auth::AuthenticatedKey) {
     });
 }
 
+/// See [`Resolved::stream_requested`].
+pub(crate) fn note_stream_requested() {
+    with(|r| r.stream_requested = true);
+}
+
 /// Note that this route files no usage row whatever the outcome. See
 /// [`CancelContext::unmetered`]; the census in [`crate::operation`] is where
 /// the routes that need it are named.
@@ -1607,6 +1690,38 @@ pub(crate) fn note_passthrough_route(route: &str) {
         // [`CancelContext::surface`] for the two route shapes whose path
         // says something else entirely.
         c.surface = Some(crate::operation::PASSTHROUGH);
+    });
+}
+
+/// Note that a passthrough route's upstream answered the call begun `started`.
+pub(crate) fn note_passthrough_answered(started: Instant) {
+    with_cancel(|c| {
+        c.route.answered_call = Some(AnsweredCall {
+            started,
+            took: None,
+        })
+    });
+}
+
+/// Note that the answered call's body ended, `took` after the call began.
+pub(crate) fn note_passthrough_read(took: Duration) {
+    with_cancel(|c| {
+        if let Some(call) = &mut c.route.answered_call {
+            call.took = Some(took);
+        }
+    });
+}
+
+/// Note who a passthrough route's `identity_header` names.
+pub(crate) fn note_client_identity(identity: &str) {
+    with_cancel(|c| c.route.client_identity = identity.to_string());
+}
+
+/// [`note_target`] for a passthrough route, which names no model.
+pub(crate) fn note_passthrough_target(provider: &str, provider_key_id: &str) {
+    with(|r| {
+        r.provider = provider.to_string();
+        r.provider_key_id = provider_key_id.to_string();
     });
 }
 
@@ -1787,17 +1902,17 @@ pub(crate) fn note_semantic_decision(decision: aisix_obs::SemanticAccessLog) {
     let _ = CURRENT.try_with(|a| a.lock().semantic = Some(decision));
 }
 
+/// Whether a semantic router called the model that decides for this request.
+pub(crate) fn semantic_decision_called() -> bool {
+    CURRENT
+        .try_with(|a| a.internal_calls.decision_called.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
 /// Note that the request body was read only to be discarded by a refusal
 /// decided before it was read, so the line reports no request size.
 pub(crate) fn note_request_body_discarded() {
     let _ = CURRENT.try_with(|a| a.bodies.request_discarded.store(true, Ordering::Relaxed));
-}
-
-/// Have a request body that a refusal leaves unread drained behind the
-/// answer (`crate::RequestBodyCounter`), so the connection does not close
-/// under a client that is still sending.
-pub(crate) fn drain_unread_request_body() {
-    let _ = CURRENT.try_with(|a| a.bodies.drain_unread_request.store(true, Ordering::Relaxed));
 }
 
 /// Note the labels of the request's `downstream` end-to-end latency
@@ -2021,6 +2136,51 @@ pub(crate) fn note_upstream_first_frame() {
     let _ = CURRENT.try_with(|a| a.lock().upstream_clock.first_frame(Instant::now()));
 }
 
+/// The duration of the attempt that began at `started` and has just been
+/// answered: up to [`note_upstream_wait_end`], or [`note_upstream_stream_ended`]
+/// for a stream held whole, when its handler marked it, so
+/// the output guardrails it ran after the answer stay out.
+pub(crate) fn answered_attempt_ms(started: Instant) -> u32 {
+    let waited = CURRENT
+        .try_with(|a| {
+            let clock = &a.lock().upstream_clock;
+            let read = clock.stream_ended;
+            read.map(|ended| ended.saturating_duration_since(started))
+                .or_else(|| {
+                    let (_, waited) = clock.winner.filter(|_| clock.open.is_none())?;
+                    Some(waited)
+                })
+        })
+        .ok()
+        .flatten();
+    crate::attempt::measured_ms(waited.unwrap_or_else(|| started.elapsed()))
+}
+
+/// The winning attempt's stream was read to its end; what the gateway still
+/// does with it (an output guardrail, a held release) is not the upstream's
+/// time.
+pub(crate) fn note_upstream_stream_ended() {
+    let _ = CURRENT.try_with(|a| a.lock().upstream_clock.stream_ended = Some(Instant::now()));
+}
+
+/// The duration of the streaming attempt that began at `started`: up to
+/// [`note_upstream_stream_ended`], or until now for a stream cut before it.
+pub(crate) fn stream_elapsed(started: Instant) -> Duration {
+    CURRENT
+        .try_with(|a| a.lock().upstream_clock.stream_ended)
+        .ok()
+        .flatten()
+        .map_or_else(
+            || started.elapsed(),
+            |ended| ended.saturating_duration_since(started),
+        )
+}
+
+/// How long the request in scope has been with the gateway.
+pub(crate) fn request_elapsed() -> Option<Duration> {
+    CURRENT.try_with(|a| a.started).ok()?.map(|s| s.elapsed())
+}
+
 /// The time this request has spent waiting on upstreams so far, or `None`
 /// outside a request.
 pub(crate) fn upstream_wait() -> Option<Duration> {
@@ -2074,7 +2234,11 @@ pub(crate) fn take_attempt_upstream_response(
             let mut cell = a.lock();
             let mut response = match cell.attempt_responses.remove(&attempt_index) {
                 Some(stored) => stored,
-                None if cell.attempts_settled || cell.upstream_unmeasured => {
+                None if cell.upstream_unmeasured
+                    || (cell.attempts_settled
+                        && cell.cancel.in_flight.as_ref().map(|a| a.index)
+                            != Some(attempt_index)) =>
+                {
                     return Default::default()
                 }
                 None => {
@@ -2137,6 +2301,60 @@ pub(crate) fn take_stream_output() -> Option<aisix_obs::OutputCapture> {
         })
         .ok()
         .flatten()
+}
+
+/// Note the model a Responses request asks its image tool for.
+pub(crate) fn note_image_tool_request(body: &serde_json::Value) {
+    let model = crate::hosted_tools::image_tool_model(body).map(str::to_owned);
+    let _ = CURRENT.try_with(|a| a.lock().requested_image_model = model);
+}
+
+/// Note what the image tool spent on `answer`, a Response object, for the
+/// request's terminal usage event to record beside itself.
+pub(crate) fn note_image_tool_usage(answer: &serde_json::Value) {
+    let _ = CURRENT.try_with(|a| {
+        let mut cell = a.lock();
+        cell.image_tool_usage =
+            crate::hosted_tools::image_tool_usage(answer, cell.requested_image_model.as_deref());
+    });
+}
+
+/// Record what the image tool spent on `answer` as child events now, on the
+/// key that made this one upstream call: an ensemble makes several.
+pub(crate) fn record_call_image_tool_usage(
+    answer: &serde_json::Value,
+    requested: Option<&str>,
+    provider_key_id: &str,
+    caller_credential: bool,
+    provider_key_tags: &aisix_core::Tags,
+) {
+    let _ = CURRENT.try_with(|a| {
+        for usage in crate::hosted_tools::image_tool_usage(answer, requested) {
+            a.internal_calls.record(usage.into_call(
+                provider_key_id,
+                caller_credential,
+                provider_key_tags.clone(),
+            ));
+        }
+    });
+}
+
+/// Turn what [`note_image_tool_usage`] noted into child events of the
+/// request, on the provider key that answered it.
+pub(crate) fn record_image_tool_usage(
+    provider_key_id: &str,
+    caller_credential: bool,
+    provider_key_tags: &aisix_core::Tags,
+) {
+    let _ = CURRENT.try_with(|a| {
+        for usage in std::mem::take(&mut a.lock().image_tool_usage) {
+            a.internal_calls.record(usage.into_call(
+                provider_key_id,
+                caller_credential,
+                provider_key_tags.clone(),
+            ));
+        }
+    });
 }
 
 /// Note a buffered `/v1/responses` result as the caller receives it, for
@@ -2521,6 +2739,7 @@ mod tests {
                 error_message: String::new(),
                 latency_ms: 5,
                 dispatched: true,
+                request_error: false,
             });
             // A failure after the winner settled names the winner.
             assert_eq!(unattempted_model_id("my-group"), "m-target");

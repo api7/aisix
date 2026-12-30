@@ -300,6 +300,14 @@ async fn resolve_caller(
     })
 }
 
+/// Give a tool call's reservation back when the call is refused before it
+/// reaches its server.
+async fn refund_call(reservation: Option<std::sync::Arc<aisix_ratelimit::MultiReservation>>) {
+    if let Some(reservation) = reservation.and_then(std::sync::Arc::into_inner) {
+        reservation.refund().await;
+    }
+}
+
 async fn serve(state: ProxyState, request: Request, scope: Option<String>) -> Response {
     // Authentication runs here rather than as an extractor because the
     // decision depends on which entry was addressed: a no-credential
@@ -521,6 +529,10 @@ async fn dispatch(
     }
 
     let is_tool_call = peek.as_ref().and_then(|p| p.method.as_deref()) == Some("tools/call");
+    // Only a tool call files usage, so one abandoned midway files none either.
+    if !is_tool_call {
+        crate::attribution::note_unmetered_route();
+    }
     // Recorded from the SAME parse the gates below use, and BEFORE the first
     // of them: one `/mcp` POST carries every operation, so a request the
     // protocol-version gate rejects needs the method on its line just as much
@@ -791,6 +803,7 @@ async fn dispatch(
                 trace,
                 /* dispatched */ false,
             );
+            refund_call(reservation).await;
             return jsonrpc_guardrail_block(
                 rpc_id.as_deref(),
                 "tool call",
@@ -877,6 +890,7 @@ async fn dispatch(
                         trace,
                         /* dispatched */ false,
                     );
+                    refund_call(reservation).await;
                     return jsonrpc_guardrail_block(
                         rpc_id.as_deref(),
                         "tool call",
@@ -951,6 +965,7 @@ async fn dispatch(
                         trace,
                         /* dispatched */ false,
                     );
+                    refund_call(reservation).await;
                     return jsonrpc_guardrail_block(
                         rpc_id.as_deref(),
                         "tool call",
@@ -1297,6 +1312,13 @@ async fn dispatch(
             trace,
             dispatched,
         );
+        // The gateway let go of its share when the call ended.
+        if matches!(
+            tool_call.failure(),
+            Some(aisix_mcp::ToolCallFailure::PermissionDenied)
+        ) {
+            refund_call(reservation).await;
+        }
         return response;
     }
     response
@@ -1632,7 +1654,7 @@ fn check_local_json(
 /// The post-mask content-capture pair for a tool call: `prompt` is the
 /// (rewritten) `params.arguments`, `response` the (rewritten) `result`.
 /// Both re-serialise through `Value` — capture is telemetry, not wire
-/// bytes, so canonical key order is fine here. The result's base64 media
+/// bytes. The result's base64 media
 /// is omitted here because `CapturedContent::new` only does so for a prompt.
 fn tool_call_capture(
     cap: u32,

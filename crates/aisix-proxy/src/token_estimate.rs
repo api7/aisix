@@ -134,6 +134,29 @@ pub enum PromptInput {
     CompletionsWire(bytes::Bytes),
 }
 
+/// A stream keeps its estimator until it ends, and almost never needs it:
+/// these hold the request as its JSON text, parsed only if estimation runs,
+/// where a second parsed copy costs many times the text for a request made
+/// of small values.
+impl PromptInput {
+    pub(crate) fn chat_text(req: &aisix_gateway::chat::ChatFormat) -> Self {
+        Self::ChatWire(json_text(&ChatPrompt(req)))
+    }
+
+    pub(crate) fn anthropic_text(body: &Value) -> Self {
+        Self::AnthropicWire(json_text(body))
+    }
+
+    pub(crate) fn responses_text(body: &Value) -> Self {
+        Self::ResponsesWire(json_text(body))
+    }
+}
+
+fn json_text(value: &impl serde::Serialize) -> bytes::Bytes {
+    // JSON values and string-keyed maps always serialize.
+    aisix_gateway::json_body(value).unwrap_or_default()
+}
+
 /// Prompt shape + the model name that selects the tokenizer encoding.
 /// Cloning shares the captured request: a stream's terminal fill hands a
 /// clone to the estimation pool while its guard keeps the original, so a
@@ -207,7 +230,7 @@ impl Estimator {
     fn prompt_bytes_bound(&self) -> usize {
         use crate::estimate_pool::serialized_bytes_bound;
         match &*self.input {
-            PromptInput::Chat(req) => serialized_bytes_bound(&ChatPromptProbe(req)),
+            PromptInput::Chat(req) => serialized_bytes_bound(&ChatPrompt(req)),
             PromptInput::Anthropic(body) | PromptInput::Responses(body) => {
                 serialized_bytes_bound(body)
             }
@@ -235,44 +258,53 @@ pub fn count_texts<'a>(model: &str, texts: impl IntoIterator<Item = &'a str>) ->
         .fold(0u32, |n, text| n.saturating_add(enc(bpe, text)))
 }
 
-/// What [`count_chat_prompt`] reads of a chat request, for the size probe:
-/// the messages as stored and the request's extra fields (`tools`,
-/// `tool_choice`). `ChatMessage`'s own `Serialize` writes a block-array
-/// message's joined text out as `content`, which would build that text
-/// before the probe could stop.
-struct ChatPromptProbe<'a>(&'a aisix_gateway::chat::ChatFormat);
+/// What [`count_chat_prompt`] reads of a chat request, in the wire form
+/// [`PromptInput::ChatWire`] is parsed from. `ChatFormat`'s own `Serialize`
+/// is not that form: it writes a block-array message's joined text as
+/// `content` and the blocks beside it, and reading it back keeps the text
+/// alone.
+struct ChatPrompt<'a>(&'a aisix_gateway::chat::ChatFormat);
 
-struct ChatMessageProbe<'a>(&'a aisix_gateway::chat::ChatMessage);
+struct ChatPromptMessage<'a>(&'a aisix_gateway::chat::ChatMessage);
 
-impl serde::Serialize for ChatPromptProbe<'_> {
+impl serde::Serialize for ChatPrompt<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut s = serializer.serialize_struct("ChatPromptProbe", 2)?;
-        s.serialize_field(
+        use serde::ser::SerializeMap;
+        let mut s = serializer.serialize_map(None)?;
+        s.serialize_entry("model", &self.0.model)?;
+        s.serialize_entry(
             "messages",
             &self
                 .0
                 .messages
                 .iter()
-                .map(ChatMessageProbe)
+                .map(ChatPromptMessage)
                 .collect::<Vec<_>>(),
         )?;
-        s.serialize_field("extra", &self.0.extra)?;
+        for key in ["tools", "tool_choice"] {
+            if let Some(value) = self.0.extra.get(key) {
+                s.serialize_entry(key, value)?;
+            }
+        }
         s.end()
     }
 }
 
-impl serde::Serialize for ChatMessageProbe<'_> {
+impl serde::Serialize for ChatPromptMessage<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
+        use serde::ser::SerializeMap;
         let m = self.0;
-        let mut s = serializer.serialize_struct("ChatMessageProbe", 6)?;
-        s.serialize_field("role", role_label(&m.role))?;
-        s.serialize_field("content", &m.content)?;
-        s.serialize_field("content_blocks", &m.content_blocks)?;
-        s.serialize_field("name", &m.name)?;
-        s.serialize_field("tool_call_id", &m.tool_call_id)?;
-        s.serialize_field("extra", &m.extra)?;
+        let mut s = serializer.serialize_map(None)?;
+        s.serialize_entry("role", role_label(&m.role))?;
+        match &m.content_blocks {
+            Some(blocks) => s.serialize_entry("content", blocks)?,
+            None => s.serialize_entry("content", &m.content)?,
+        }
+        s.serialize_entry("name", &m.name)?;
+        s.serialize_entry("tool_call_id", &m.tool_call_id)?;
+        for (key, value) in &m.extra {
+            s.serialize_entry(key, value)?;
+        }
         s.end()
     }
 }
@@ -1572,7 +1604,7 @@ fn format_object_parameters(parameters: &Value, indent: usize) -> String {
     let Some(properties) = parameters.get("properties").and_then(|p| p.as_object()) else {
         return String::new();
     };
-    let required: Vec<&str> = parameters
+    let required: std::collections::HashSet<&str> = parameters
         .get("required")
         .and_then(|r| r.as_array())
         .map(|r| r.iter().filter_map(|v| v.as_str()).collect())
@@ -1582,7 +1614,7 @@ fn format_object_parameters(parameters: &Value, indent: usize) -> String {
         if let Some(desc) = props.get("description").and_then(|d| d.as_str()) {
             lines.push(format!("// {desc}"));
         }
-        let question = if required.contains(&key.as_str()) {
+        let question = if required.contains(key.as_str()) {
             ""
         } else {
             "?"
@@ -1643,6 +1675,46 @@ mod tests {
             name: None,
             tool_call_id: None,
             extra: serde_json::Map::new(),
+        }
+    }
+
+    /// The text a stream's estimator keeps counts as the request itself.
+    #[test]
+    fn a_chat_request_kept_as_text_counts_the_same() {
+        let requests = [
+            json!([{"role": "user", "content": "plain text", "name": "ann"}]),
+            json!([
+                {"role": "developer", "content": [{"type": "text", "text": "be brief"}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url", "image_url": {
+                        "url": "https://example.com/a.png", "detail": "high",
+                    }},
+                ]},
+            ]),
+            json!([
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "c1", "type": "function",
+                    "function": {"name": "lookup", "arguments": "{\"city\":\"Paris\"}"},
+                }]},
+                {"role": "tool", "tool_call_id": "c1", "content": "sunny"},
+            ]),
+        ];
+        for messages in requests {
+            let req: ChatFormat = serde_json::from_value(json!({
+                "model": "alias",
+                "messages": messages,
+                "tools": [{"type": "function", "function": {
+                    "name": "lookup", "description": "look a city up",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+                }}],
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            }))
+            .unwrap();
+            let kept = Estimator::new("gpt-4o", PromptInput::chat_text(&req)).count_prompt();
+            assert_eq!(kept, chat_est("gpt-4o", req).count_prompt(), "{messages}");
+            assert_ne!(kept, 0);
         }
     }
 

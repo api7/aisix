@@ -4,6 +4,7 @@ import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startMockSls,
@@ -174,14 +175,7 @@ describe("native-provider embeddings e2e (#723)", () => {
     // Gate on the DP snapshot via /v1/models — authenticates only once the
     // caller key has propagated, lists the model only once the snapshot has
     // it, and touches no upstream.
-    await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
-        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
-      });
-      if (res.status !== 200) return false;
-      const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      return (body.data ?? []).some((m) => m.id === "vertex-embed-model");
-    });
+    await waitConfigPropagation(modelListed("vertex-embed-model"));
 
     const resp = await client.embeddings.create({
       model: "vertex-embed-model",
@@ -199,6 +193,79 @@ describe("native-provider embeddings e2e (#723)", () => {
     expect(seen.headers.authorization).toBe("Bearer ya29.e2e-test");
     const sent = JSON.parse(seen.body) as { instances: { content: string }[] };
     expect(sent.instances).toEqual([{ content: "hello" }, { content: "world" }]);
+  });
+
+  test("the semantic cache has Vertex refuse a text it would cut short", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+
+    const vertex = await startJsonUpstream(() => ({
+      predictions: [{ embeddings: { values: [0.6, 0.8], statistics: { token_count: 3 } } }],
+    }));
+    const chat = await startJsonUpstream(() => ({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1_700_000_000,
+      model: "gpt-4o",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    upstreams.push(vertex, chat);
+
+    const vertexKey = await seed.createProviderKey({
+      display_name: "vertex-cache-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.e2e-test", project: "proj-e2e", region: "us-central1" }),
+      api_base: vertex.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "vertex-cache-embed",
+      provider: "google",
+      model_name: "text-embedding-005",
+      provider_key_id: vertexKey.id,
+      embedding: { dimensions: 2 },
+    });
+    const chatKey = await seed.createProviderKey({
+      display_name: "vertex-cache-chat-pk",
+      api_key: "sk-mock",
+      api_base: `${chat.baseUrl}/v1`,
+    });
+    await seed.createCachePolicy({
+      name: "vertex-semantic",
+      backend: "memory",
+      applies_to: "model:vertex-cache-chat",
+      ttl_seconds: 600,
+      semantic: { embedding_model: "vertex-cache-embed", threshold: 0.85 },
+    });
+    await seed.createModel({
+      display_name: "vertex-cache-chat",
+      provider: "openai",
+      model_name: "gpt-4o",
+      provider_key_id: chatKey.id,
+    });
+    const caller = "sk-vertex-cache-caller";
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(caller).digest("hex"),
+      allowed_models: ["*"],
+    });
+    const proxy = new ProxyClient(app.proxyUrl, caller);
+    await waitConfigPropagation(async () => {
+      const { status } = await proxy.listModels();
+      if (status === 401) return false;
+      expect(status).toBe(200);
+      return true;
+    });
+
+    await client.chat.completions.create({
+      model: "vertex-cache-chat",
+      messages: [{ role: "user", content: "a question" }],
+    });
+    await client.embeddings.create({ model: "vertex-cache-embed", input: "a caller's text" });
+    const parameters = vertex.received.map((call) => JSON.parse(call.body).parameters?.autoTruncate);
+    expect(parameters).toEqual([false, undefined]);
   });
 
   test("bedrock titan model embeds via one SigV4 InvokeModel per input", async (ctx) => {
@@ -233,14 +300,7 @@ describe("native-provider embeddings e2e (#723)", () => {
     });
 
     // Same DP-snapshot gate as the vertex case above.
-    await waitConfigPropagation(async () => {
-      const res = await fetch(`${app!.proxyUrl}/v1/models`, {
-        headers: { authorization: `Bearer ${CALLER_PLAINTEXT}` },
-      });
-      if (res.status !== 200) return false;
-      const body = (await res.json()) as { data?: Array<{ id?: string }> };
-      return (body.data ?? []).some((m) => m.id === "bedrock-embed-model");
-    });
+    await waitConfigPropagation(modelListed("bedrock-embed-model"));
 
     const resp = await client.embeddings.create({
       model: "bedrock-embed-model",
@@ -305,6 +365,36 @@ describe("native-provider embeddings e2e (#723)", () => {
       { inputText: "a", normalize: false, embeddingTypes: ["binary"] },
       { inputText: "a" },
     ]);
+  });
+
+  test("a caller that asks for base64 gets it from an upstream that answers with floats", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const vector = [0.25, -0.5];
+    const upstream = await startJsonUpstream((path) => {
+      if (path.includes(":predict")) return { predictions: [{ embeddings: { values: vector, statistics: { token_count: 3 } } }] };
+      if (path.includes("/invoke")) return { embedding: vector, inputTextTokenCount: 3 };
+      return { object: "list", model: "m", data: [{ object: "embedding", index: 0, embedding: vector }], usage: { prompt_tokens: 3, total_tokens: 3 } };
+    });
+    upstreams.push(upstream);
+    const vertex = await seed.createProviderKey({
+      display_name: "b64-vertex-pk", provider: "google", adapter: "vertex", api_base: upstream.baseUrl,
+      api_key: JSON.stringify({ access_token: "ya29.e2e", project: "proj-e2e", region: "us-central1" }),
+    });
+    const compatible = await seed.createProviderKey({ display_name: "b64-pk", provider: "openai", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
+    for (const [display_name, provider, model_name, pk] of [
+      ["b64-vertex", "google", "text-embedding-005", vertex],
+      ["b64-titan", "bedrock", "amazon.titan-embed-text-v1", await bedrockKey("b64-titan-pk", upstream.baseUrl)],
+      ["b64-compatible", "openai", "bge-m3", compatible],
+    ] as const) {
+      await seed.createModel({ display_name, provider, model_name, provider_key_id: pk.id });
+    }
+    await waitConfigPropagation(modelListed("b64-compatible"));
+    for (const model of ["b64-vertex", "b64-titan", "b64-compatible"]) {
+      for (const [encoding_format, expected] of [["base64", "AACAPgAAAL8="], ["float", vector]] as const) {
+        const { data } = await client.embeddings.create({ model, input: "a", encoding_format });
+        expect(data[0]!.embedding, model).toEqual(expected);
+      }
+    }
   });
 
   test.concurrent("a titan batch that fails part-way records and limits the tokens already spent", async (ctx) => {

@@ -56,6 +56,7 @@ const BODY_ENDPOINTS = [
   "/v1/responses/input_tokens",
   "/v1beta/models/auth-baseline:generateContent",
   "/v1beta/models/auth-baseline:countTokens",
+  "/v1/models/auth-baseline:generateContent",
   "/v1/embeddings",
   "/v1/rerank",
   "/v1/systemone",

@@ -20,7 +20,8 @@ use aisix_gateway::{
     UpstreamErrorView, UpstreamHeaderContext, UpstreamWire, UsageStats,
 };
 use aisix_provider_openai::overrides::{
-    apply_default_body_fields, apply_drop_params, apply_param_renames, apply_temperature_constraint,
+    apply_default_body_fields, apply_drop_params, apply_gemini_param_constraints,
+    apply_param_renames,
 };
 use async_trait::async_trait;
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -151,6 +152,35 @@ fn forward_client_headers(headers: &mut HeaderMap, ctx: &UpstreamHeaderContext<'
     }
 }
 
+/// Every spelling `body` writes the field at the dot-separated `path` in,
+/// whichever of its camelCase and snake_case names `path` uses.
+fn written_paths(body: &Value, path: &str) -> Vec<String> {
+    fn camel(name: &str) -> String {
+        let mut words = name.split('_');
+        let mut out = words.next().unwrap_or_default().to_owned();
+        for word in words {
+            let mut chars = word.chars();
+            out.extend(chars.next().map(|c| c.to_ascii_uppercase()));
+            out.push_str(chars.as_str());
+        }
+        out
+    }
+    let mut found = vec![(body, String::new())];
+    for segment in path.split('.').map(camel) {
+        let mut next = Vec::new();
+        for (node, prefix) in found {
+            for (key, value) in node.as_object().into_iter().flatten() {
+                if camel(key) == segment {
+                    let dot = if prefix.is_empty() { "" } else { "." };
+                    next.push((value, format!("{prefix}{dot}{key}")));
+                }
+            }
+        }
+        found = next;
+    }
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
 /// `platform` is the bridge that serves the model on its own Gemini routes
 /// (Gemini on Vertex AI); `None` sends to the provider key's Gemini API base.
 async fn send(
@@ -170,6 +200,11 @@ async fn send(
             (url, headers)
         }
         None => {
+            crate::attribution::note_egress_protocol(
+                &ctx.model_id,
+                &ctx.provider_key_id,
+                WIRE_PROTOCOL,
+            );
             let key = crate::dispatch::require_api_key(pk, &ctx.model)
                 .map_err(|e| BridgeError::InvalidUpstreamConfig(e.to_string()))?;
             (
@@ -184,21 +219,30 @@ async fn send(
         .map(|d| d.saturating_sub(token_started.elapsed()));
     if let Some(overrides) = pk.request.as_ref().filter(|r| r.rewrites_body()) {
         let body = body.to_mut();
-        apply_param_renames(body, &overrides.param_renames);
+        // Google takes a field under its camelCase and its snake_case name,
+        // so an override names both.
+        let renames = overrides
+            .param_renames
+            .iter()
+            .flat_map(|(from, to)| {
+                written_paths(body, from)
+                    .into_iter()
+                    .map(move |from| (from, to.clone()))
+            })
+            .collect();
+        apply_param_renames(body, &renames);
         if let Some(constraints) = &overrides.param_constraints {
-            for name in ["generationConfig", "generation_config"] {
-                if let Some(temp) = body
-                    .get_mut(name)
-                    .and_then(|cfg| cfg.get_mut("temperature"))
-                {
-                    if let Some(current) = super::request::number(temp) {
-                        apply_temperature_constraint(temp, current, constraints);
-                    }
-                }
-            }
+            apply_gemini_param_constraints(body, constraints);
         }
-        apply_default_body_fields(body, &overrides.default_body_fields);
-        apply_drop_params(body, &overrides.drop_params);
+        let mut defaults = overrides.default_body_fields.clone();
+        defaults.retain(|name, _| written_paths(body, name).is_empty());
+        apply_default_body_fields(body, &defaults);
+        let drops: Vec<String> = overrides
+            .drop_params
+            .iter()
+            .flat_map(|path| written_paths(body, path))
+            .collect();
+        apply_drop_params(body, &drops);
     }
     // After the overrides, which name generateContent's own fields.
     if action == GeminiAction::CountTokens {
@@ -303,6 +347,24 @@ impl Bridge for ChatBridge {
     }
 }
 
+/// OpenAI's `service_tier` as the Gemini API's `serviceTier`, which has no
+/// value for `auto` and `scale`.
+/// <https://ai.google.dev/gemini-api/docs/flex-inference>
+fn service_tier(req: &ChatFormat) -> Result<Option<&'static str>, BridgeError> {
+    match req.extra.get("service_tier") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(tier)) => Ok(match tier.as_str() {
+            "flex" => Some("flex"),
+            "priority" => Some("priority"),
+            "default" | "standard" => Some("standard"),
+            _ => None,
+        }),
+        Some(_) => Err(BridgeError::InvalidRequest(
+            "service_tier must be a string".into(),
+        )),
+    }
+}
+
 async fn send_chat(
     req: Cow<'_, ChatFormat>,
     ctx: &BridgeContext,
@@ -335,18 +397,34 @@ async fn send_chat(
     )
     .await?;
     let charged = fetched.charge(ctx);
-    let body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
+    let mut body = gemini_chat::build_request(&req, &fetched, &ctx.provider_key_id)?;
+    // The Gemini API's own field; a platform names the tier elsewhere.
+    if platform.is_none() && action != GeminiAction::CountTokens {
+        if let Some(tier) = service_tier(&req)? {
+            body["serviceTier"] = tier.into();
+        }
+    }
     drop(fetched);
     drop(req);
-    if platform.is_none() {
-        crate::attribution::note_egress_protocol(
-            &ctx.model_id,
-            &ctx.provider_key_id,
-            WIRE_PROTOCOL,
-        );
-    }
-    let response = send(&charged, Cow::Owned(body), action, platform).await?;
+    let response = send(&charged, Cow::Owned(body), action, platform)
+        .await
+        .map_err(without_native_body)?;
     Ok((response, legacy))
+}
+
+/// `err` for a caller of another API: Google's own error body is relayed to
+/// a Gemini caller only, and with it an upstream `5xx` as sent.
+fn without_native_body(mut err: BridgeError) -> BridgeError {
+    if let BridgeError::UpstreamStatus {
+        parsed: Some(view), ..
+    }
+    | BridgeError::UpstreamInBand {
+        parsed: Some(view), ..
+    } = &mut err
+    {
+        view.native_body = None;
+    }
+    err
 }
 
 /// The countTokens body asking about the generateContent request `request`.
@@ -385,13 +463,6 @@ pub(crate) async fn count(
     request: &Value,
     platform: Option<&dyn Bridge>,
 ) -> Result<Value, BridgeError> {
-    if platform.is_none() {
-        crate::attribution::note_egress_protocol(
-            &ctx.model_id,
-            &ctx.provider_key_id,
-            WIRE_PROTOCOL,
-        );
-    }
     let request = with_signatures_for(request, &ctx.provider_key_id);
     counted(send(ctx, request, GeminiAction::CountTokens, platform).await?)
         .await
@@ -405,7 +476,10 @@ pub(crate) async fn count_chat(
     platform: Option<&dyn Bridge>,
 ) -> Result<u64, BridgeError> {
     let (response, _) = send_chat(req, ctx, GeminiAction::CountTokens, platform).await?;
-    counted(response).await.map(|(tokens, _)| tokens)
+    counted(response)
+        .await
+        .map(|(tokens, _)| tokens)
+        .map_err(without_native_body)
 }
 
 async fn counted(response: reqwest::Response) -> Result<(u64, Value), BridgeError> {
@@ -626,7 +700,7 @@ fn resolve_parts(parts: &mut [Value], provider_key: &str) -> bool {
                     );
                 }
                 ReplayedSignature::Foreign => {
-                    part.remove(key);
+                    part.shift_remove(key);
                 }
             }
             changed = true;
@@ -701,6 +775,7 @@ fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
         .flatten()
         .enumerate()
         .map(|(position, candidate)| ChatChoice {
+            provider_fields: Default::default(),
             index: candidate["index"].as_u64().unwrap_or(position as u64) as u32,
             finish_reason: finish(candidate, has_client_calls(candidate)),
             message: project(candidate),
@@ -736,6 +811,49 @@ fn response(mut raw: Value) -> Result<ChatResponse, BridgeError> {
 
 /// What describes a candidate's tokens, gone once a mask rewrote its text.
 pub(crate) const LOGPROBS_KEYS: &[&str] = &["logprobsResult", "avgLogprobs"];
+
+/// Whether `path` is the text a candidate's search grounding quotes from its
+/// answer. A candidate a mask rewrote loses it: it repeats the answer as it
+/// was. Its offsets and sources stay.
+fn is_grounding_text(path: &[PathSeg]) -> Option<usize> {
+    match path {
+        [c, PathSeg::Index(i), meta, supports, PathSeg::Index(_), segment, text]
+            if c.is_key("candidates")
+                && meta.is_key("groundingMetadata")
+                && supports.is_key("groundingSupports")
+                && segment.is_key("segment")
+                && text.is_key("text") =>
+        {
+            Some(*i)
+        }
+        _ => None,
+    }
+}
+
+/// The frames of `raw` without the grounding text ([`is_grounding_text`]) of
+/// each candidate `rewritten` names by its index.
+pub(crate) fn drop_grounding_text(raw: Vec<u8>, rewritten: impl Fn(&str) -> bool) -> Vec<u8> {
+    let mentions = b"\"groundingSupports\"";
+    if !raw.windows(mentions.len()).any(|w| w == mentions) {
+        return raw;
+    }
+    crate::model_echo::splice_sse_buffer(&raw, |payload| {
+        let frame: Value = serde_json::from_slice(payload).ok()?;
+        crate::json_splice::remove_members(payload, |p| {
+            is_grounding_text(p).is_some_and(|c| rewritten(&candidate_key(&frame, c)))
+        })
+        .ok()
+        .flatten()
+    })
+}
+
+/// The text channel of the candidate at position `c` of a frame.
+fn candidate_key(frame: &Value, c: usize) -> String {
+    frame["candidates"][c]["index"]
+        .as_u64()
+        .unwrap_or(c as u64)
+        .to_string()
+}
 
 fn part_path(candidate: usize, part: usize, rest: &[&str]) -> Vec<PathSeg> {
     let mut path = vec![
@@ -774,7 +892,8 @@ fn argument_value(encoded: &str) -> Value {
 /// The body a client receives for a non-streamed response: `raw` as
 /// [`chat`] returned it, with what the output policy rewrote in `resp`
 /// spliced into it. A candidate's answer text is spread back over the
-/// parts that carried it, and that candidate loses its log probabilities;
+/// parts that carried it, and that candidate loses its log probabilities and
+/// the answer text its grounding quotes;
 /// a rewritten tool argument replaces the value it came from. Every other
 /// byte is the upstream's.
 pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
@@ -861,7 +980,18 @@ pub(crate) fn render_body(raw: Vec<u8>, resp: &ChatResponse) -> Vec<u8> {
             for c in rewritten {
                 if let Some(candidate) = frame["candidates"][c].as_object_mut() {
                     for key in LOGPROBS_KEYS {
-                        candidate.remove(*key);
+                        candidate.shift_remove(*key);
+                    }
+                    let supports = candidate
+                        .get_mut("groundingMetadata")
+                        .and_then(|m| m.get_mut("groundingSupports"))
+                        .and_then(Value::as_array_mut);
+                    for segment in supports
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| s.get_mut("segment")?.as_object_mut())
+                    {
+                        segment.shift_remove("text");
                     }
                 }
             }
@@ -909,6 +1039,7 @@ fn splice_body(
             matches!(p, [c, PathSeg::Index(i), key]
                 if c.is_key("candidates") && rewritten.contains(i)
                     && LOGPROBS_KEYS.iter().any(|k| key.is_key(k)))
+                || is_grounding_text(p).is_some_and(|c| rewritten.contains(&c))
         })? {
             out = b;
         }
@@ -1012,10 +1143,14 @@ fn read_frame(
     tier: &Option<ServiceTier>,
 ) -> Result<Frame, BridgeError> {
     let Some(SseEvent::Data(data)) = aisix_gateway::sse::decode_event(&raw) else {
+        // Google reports a failure inside a stream it already answered 200
+        // as a plain JSON body, without `data:`.
+        let error = aisix_gateway::bridge::in_band_error_body(&raw)
+            .and_then(|mut body| in_band_error(&mut body));
         return Ok(Frame {
             raw,
             chunks: Vec::new(),
-            error: None,
+            error,
         });
     };
     let mut value: Value = serde_json::from_str(&data)
@@ -1067,7 +1202,7 @@ fn chunks(
         let mut chunk = base.clone();
         chunk.choice_index = candidate["index"].as_u64().unwrap_or(position as u64) as u32;
         let mut msg = project(candidate);
-        let calls = msg.extra.remove("tool_calls").and_then(|v| match v {
+        let calls = msg.extra.shift_remove("tool_calls").and_then(|v| match v {
             Value::Array(calls) => Some(calls),
             _ => None,
         });
@@ -1088,10 +1223,12 @@ fn chunks(
         });
         chunk.delta.content = msg.content;
         chunk.delta.reasoning_content =
-            msg.extra.remove("reasoning_content").and_then(|v| match v {
-                Value::String(s) => Some(s),
-                _ => None,
-            });
+            msg.extra
+                .shift_remove("reasoning_content")
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s),
+                    _ => None,
+                });
         chunk.delta.tool_calls = calls.map(|mut calls| {
             let (index, _) = next_tool.entry(chunk.choice_index).or_default();
             for call in &mut calls {
@@ -1103,7 +1240,15 @@ fn chunks(
         out.push(chunk);
     }
     if out.is_empty() {
-        out.push(base);
+        // A blocked prompt is answered with no candidate at all.
+        let mut chunk = base;
+        if frame
+            .pointer("/promptFeedback/blockReason")
+            .is_some_and(|reason| !reason.is_null())
+        {
+            chunk.finish_reason = Some(FinishReason::ContentFilter);
+        }
+        out.push(chunk);
     }
     out.last_mut()
         .expect("at least one chunk per Gemini frame")
@@ -1126,7 +1271,7 @@ pub(crate) fn frame_class(v: &Value) -> crate::sse_window::FrameClass {
     let mut reasoning = 0;
     let candidates = v.get("candidates").and_then(Value::as_array);
     for (c, candidate) in candidates.into_iter().flatten().enumerate() {
-        let key = candidate["index"].as_u64().unwrap_or(c as u64).to_string();
+        let key = candidate_key(v, c);
         for (j, part) in parts(candidate).iter().enumerate() {
             if part["thought"] == true {
                 thought = true;
@@ -1352,6 +1497,22 @@ pub(crate) fn frames_text(raw: &[u8]) -> String {
         .collect()
 }
 
+/// Each candidate's answer text over the frames of `raw`, by its index.
+fn candidate_texts(raw: &[u8]) -> HashMap<String, String> {
+    let mut texts: HashMap<String, String> = HashMap::new();
+    for frame in crate::redact::sse_frame_payloads(raw) {
+        let Ok(v) = serde_json::from_str::<Value>(frame.trim()) else {
+            continue;
+        };
+        if let crate::sse_window::FrameClass::Text { slots, .. } = frame_class(&v) {
+            for slot in slots {
+                texts.entry(slot.key).or_default().push_str(&slot.text);
+            }
+        }
+    }
+    texts
+}
+
 /// Mask the held frames of a native stream whole with `chain`'s output
 /// rules: each candidate's answer text across the frames that carried it,
 /// and each tool call's arguments or code as the chat relay masks them.
@@ -1363,8 +1524,14 @@ pub(crate) fn redact_frames(
     if !chain.redacts_output() {
         return None;
     }
-    let (out, mut counts) = crate::sse_window::redact_frames(raw, frame_class, chain)
-        .unwrap_or_else(|| (raw.to_vec(), crate::redact::RedactionCounts::new()));
+    let (out, mut counts) = match crate::sse_window::redact_frames(raw, frame_class, chain) {
+        Some((out, counts)) => {
+            let (was, now) = (candidate_texts(raw), candidate_texts(&out));
+            let out = drop_grounding_text(out, |key| was.get(key) != now.get(key));
+            (out, counts)
+        }
+        None => (raw.to_vec(), crate::redact::RedactionCounts::new()),
+    };
     let mut partial = redact_partial_args(chain, &out, &mut counts).into_iter();
     let out = crate::model_echo::splice_sse_buffer(&out, |payload| {
         let frame: Value = serde_json::from_slice(payload).ok()?;
@@ -1482,12 +1649,17 @@ fn redact_partial_args(
         None
     });
     let mut out: Vec<Option<String>> = vec![None; pieces.len()];
-    let mut done: std::collections::HashSet<&(u64, usize, String)> = Default::default();
-    for (key, _) in &pieces {
-        if !done.insert(key) {
-            continue;
-        }
-        let sites: Vec<usize> = (0..pieces.len()).filter(|&i| &pieces[i].0 == key).collect();
+    // The pieces of each value, values in the order they started.
+    let mut values: Vec<Vec<usize>> = Vec::new();
+    let mut started: HashMap<&(u64, usize, String), usize> = HashMap::new();
+    for (i, (key, _)) in pieces.iter().enumerate() {
+        let value = *started.entry(key).or_insert_with(|| {
+            values.push(Vec::new());
+            values.len() - 1
+        });
+        values[value].push(i);
+    }
+    for sites in values {
         let whole: String = sites.iter().map(|&i| pieces[i].1.as_str()).collect();
         if whole.is_empty() {
             continue;
@@ -1539,6 +1711,19 @@ mod tests {
                 "{api_base}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_prompt_ends_the_chat_stream_as_filtered() {
+        let frame = json!({
+            "promptFeedback": {"blockReason": "PROHIBITED_CONTENT"},
+            "usageMetadata": {"promptTokenCount": 7, "totalTokenCount": 7},
+        });
+        let chunks = chunks(&frame, &mut HashMap::new()).unwrap();
+        assert_eq!(
+            chunks.last().unwrap().finish_reason,
+            Some(aisix_gateway::FinishReason::ContentFilter)
+        );
     }
 
     #[test]

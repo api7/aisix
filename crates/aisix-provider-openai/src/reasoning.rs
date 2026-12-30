@@ -16,10 +16,14 @@ pub fn apply_max_completion_tokens(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;
     };
-    let Some(max_tokens) = obj.remove("max_tokens") else {
+    let Some(max_tokens) = obj.shift_remove("max_tokens").filter(|cap| !cap.is_null()) else {
         return;
     };
-    obj.entry("max_completion_tokens").or_insert(max_tokens);
+    // A null is a parameter not sent.
+    let cap = obj.entry("max_completion_tokens").or_insert(Value::Null);
+    if cap.is_null() {
+        *cap = max_tokens;
+    }
 }
 
 /// A default `max_tokens` (a key's `default_body_fields`) filled in after
@@ -38,7 +42,7 @@ pub fn apply_default_token_cap(
         return;
     };
     if let Some(obj) = body.as_object_mut() {
-        if let Some(cap) = obj.remove("max_completion_tokens") {
+        if let Some(cap) = obj.shift_remove("max_completion_tokens") {
             // A caller's cap already renamed there outranks the default.
             obj.entry(to.clone()).or_insert(cap);
         }
@@ -63,6 +67,13 @@ mod tests {
     #[test]
     fn token_cap_keeps_an_explicit_max_completion_tokens() {
         let mut body = json!({"max_tokens": 64, "max_completion_tokens": 128});
+        apply_max_completion_tokens(&mut body);
+        assert_eq!(body, json!({"max_completion_tokens": 128}));
+        // A null cap is one the caller did not send.
+        let mut body = json!({"max_tokens": 64, "max_completion_tokens": null});
+        apply_max_completion_tokens(&mut body);
+        assert_eq!(body, json!({"max_completion_tokens": 64}));
+        let mut body = json!({"max_tokens": null, "max_completion_tokens": 128});
         apply_max_completion_tokens(&mut body);
         assert_eq!(body, json!({"max_completion_tokens": 128}));
     }

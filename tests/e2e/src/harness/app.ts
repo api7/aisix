@@ -108,9 +108,10 @@ export interface AppOverrides {
    * `AISIX_*` strip. Use for non-config secrets the DP reads from its own
    * environment rather than from the kine config — e.g.
    * `SLS_CRED_<REF>_AK_ID` / `_AK_SECRET` for an `aliyun_sls` exporter, whose
-   * AccessKey deliberately never travels on the config path.
+   * AccessKey deliberately never travels on the config path. `undefined`
+   * removes a variable the binary would inherit from this process.
    */
-  extraEnv?: Record<string, string>;
+  extraEnv?: Record<string, string | undefined>;
   /**
    * Start the binary with NO `--config` argument, handing it the generated
    * config's path through `AISIX_CONFIG` instead — the clap env fallback a
@@ -534,7 +535,8 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
   // Non-config secrets the DP reads straight from its environment (e.g.
   // SLS AccessKeys). Applied last so they survive the AISIX_* strip above.
   for (const [k, v] of Object.entries(overrides.extraEnv ?? {})) {
-    childEnv[k] = v;
+    if (v === undefined) delete childEnv[k];
+    else childEnv[k] = v;
   }
   if (overrides.configViaEnv) childEnv.AISIX_CONFIG = cfgPath;
 

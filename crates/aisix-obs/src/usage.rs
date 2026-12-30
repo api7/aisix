@@ -95,6 +95,11 @@ pub enum InternalCallPurpose {
     SemanticCacheEmbedding,
     GuardrailEmbedding,
     HeadroomRedrive,
+    /// The images OpenAI's hosted `image_generation` tool made inside a
+    /// Responses answer. The upstream made this call, not the gateway: the
+    /// event names the image model and its tokens, which the answer's own
+    /// usage leaves out.
+    ImageGenerationTool,
 }
 
 impl InternalCallPurpose {
@@ -105,6 +110,7 @@ impl InternalCallPurpose {
             Self::SemanticCacheEmbedding => "semantic_cache_embedding",
             Self::GuardrailEmbedding => "guardrail_embedding",
             Self::HeadroomRedrive => "headroom_redrive",
+            Self::ImageGenerationTool => "image_generation_tool",
         }
     }
 }
@@ -432,8 +438,8 @@ pub struct UsageEvent {
     /// there — read it together with `attempt_index` before attributing
     /// the difference to anything.
     ///
-    /// Absent (0) on the non-terminal attempts of a request, and on any
-    /// path that never reached response delivery.
+    /// Absent (0) on the non-terminal attempts of a request, and on one the
+    /// client left before anything was delivered.
     ///
     /// `/a2a` is the one exception to the streaming rule above: it records
     /// the WHOLE stream, because an agent's stream of task updates is the
@@ -607,7 +613,8 @@ pub struct UsageEvent {
     pub redacted_entity_counts: std::collections::BTreeMap<String, u32>,
 
     /// What each `enforcement_mode: monitor` guardrail WOULD have done to
-    /// this request (AISIX-Cloud#562): one entry per suppressed Block
+    /// this request (AISIX-Cloud#562), merged to one entry per guardrail,
+    /// hook, action and reason with `counts` summed: a suppressed Block
     /// (`would_block`, with a code-owned kind/outcome summary) or suppressed
     /// mask (`would_mask`, with safe per-detector counts; custom scripts use
     /// the fixed key `custom`), or a mask that would not be applied because
@@ -1364,10 +1371,95 @@ fn log_provider_call(handler: &'static str, event: &UsageEvent) {
         },
         handler,
         status = event.status_code,
-        requested_model = event.requested_model.as_str(),
+        requested_model = clip_model_name(&event.requested_model),
         provider_model_version = event.provider_model_version.as_str(),
         "provider call completed",
     );
+}
+
+/// One entry per guardrail, hook, action and reason, `counts` summed, as for the
+/// enforced hits: a streamed response is checked window by window, and each
+/// window with a hit reports one.
+fn merge_monitor_hits(hits: &mut Vec<GuardrailMonitorHit>) {
+    let mut merged: Vec<GuardrailMonitorHit> = Vec::new();
+    for hit in hits.drain(..) {
+        let same = merged.iter_mut().find(|m| {
+            m.guardrail_name == hit.guardrail_name
+                && m.hook == hit.hook
+                && m.action == hit.action
+                && m.reason == hit.reason
+        });
+        match same {
+            Some(m) => {
+                for (name, n) in hit.counts {
+                    let sum = m.counts.entry(name).or_insert(0);
+                    *sum = sum.saturating_add(n);
+                }
+            }
+            None => merged.push(hit),
+        }
+    }
+    *hits = merged;
+}
+
+/// What the control plane stores of `requested_model`, in characters
+/// (`MaxRequestedModelLen` on its side). Logs and exporters write no more.
+const MODEL_NAME_MAX_CHARS: usize = 256;
+
+/// Ceiling, in UTF-8 bytes, on each string of an event sent to the control
+/// plane. The control plane keeps at most 8 KiB of each string's JSON-escaped
+/// form, so an escape-heavy string may be clipped further there.
+pub const FREE_TEXT_MAX_BYTES: usize = 8 << 10;
+
+/// `name` cut to the length a model name is recorded at. A caller can write
+/// one of any length, and matching, billing and limits use it whole.
+pub fn clip_model_name(name: &str) -> &str {
+    match name.char_indices().nth(MODEL_NAME_MAX_CHARS) {
+        Some((end, _)) => &name[..end],
+        None => name,
+    }
+}
+
+impl UsageEvent {
+    /// Cut the texts a caller or an upstream wrote to what the control plane
+    /// is sent, and free what the event does not send. An event can wait in the
+    /// queue for as long as the control plane is unreachable.
+    fn clip_for_control_plane(&mut self) {
+        self.request_headers.clear();
+        self.upstream_response_headers.clear();
+        let end = clip_model_name(&self.requested_model).len();
+        clip(&mut self.requested_model, end);
+        for text in [
+            &mut self.request_id,
+            &mut self.provider_request_id,
+            &mut self.provider_model_version,
+            &mut self.finish_reason,
+            &mut self.error_message,
+            &mut self.client_user_agent,
+            &mut self.mcp_tool_name,
+            &mut self.a2a_method,
+            &mut self.a2a_protocol_version,
+            &mut self.a2a_task_id,
+            &mut self.a2a_context_id,
+            &mut self.a2a_task_state,
+            &mut self.client_identity,
+            &mut self.jwt_subject,
+        ]
+        .into_iter()
+        .chain(&mut self.service_tier)
+        .chain(self.tags.values_mut())
+        {
+            let end = text.floor_char_boundary(FREE_TEXT_MAX_BYTES);
+            clip(text, end);
+        }
+    }
+}
+
+fn clip(text: &mut String, end: usize) {
+    if end < text.len() {
+        text.truncate(end);
+        text.shrink_to_fit();
+    }
 }
 
 impl UsageSink {
@@ -1452,6 +1544,7 @@ impl UsageSink {
         labels: UsageEventLabels<'_>,
     ) {
         event.cache_creation_ttl = event.settled_cache_creation_ttl();
+        merge_monitor_hits(&mut event.guardrail_monitor_hits);
         log_provider_call(handler, &event);
         // Owned because `event` is moved into the channel below while the
         // drop counter still needs the labels.
@@ -1508,6 +1601,7 @@ impl UsageSink {
             .get_or_insert_with(Default::default)
             .occurred_at
             .get_or_init(|| event.occurred_at.clone());
+        event.clip_for_control_plane();
         if let Err(err) = tx.try_send(event) {
             // `Full` = worker is overloaded; `Closed` = worker shut
             // down cleanly. Either way the event is gone — record the
@@ -1795,6 +1889,25 @@ mod tests {
             )
         });
         assert!(!out.contains("provider call completed"), "{out}");
+    }
+
+    #[test]
+    fn monitor_hits_of_one_kind_are_one_entry() {
+        let hit = |action: &str, n: Option<u32>| GuardrailMonitorHit {
+            guardrail_name: "g".into(),
+            hook: "output".into(),
+            action: action.into(),
+            counts: n.map(|n| ("email".into(), n)).into_iter().collect(),
+            ..Default::default()
+        };
+        let mut hits = vec![
+            hit("would_mask", Some(1)),
+            hit("would_block", None),
+            hit("would_mask", Some(2)),
+            hit("would_block", None),
+        ];
+        merge_monitor_hits(&mut hits);
+        assert_eq!(hits, [hit("would_mask", Some(3)), hit("would_block", None)]);
     }
 
     /// An event that predates `attempt_kind` (or a single-shot endpoint that
@@ -2349,6 +2462,11 @@ mod tests {
                 InternalCallPurpose::GuardrailEmbedding,
                 "guardrail_embedding",
             ),
+            (InternalCallPurpose::HeadroomRedrive, "headroom_redrive"),
+            (
+                InternalCallPurpose::ImageGenerationTool,
+                "image_generation_tool",
+            ),
         ] {
             assert_eq!(purpose.as_str(), wire);
             let ev = UsageEvent {
@@ -2556,17 +2674,15 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            // Alphabetical: the JSON object is read back through a sorted
-            // map, so this pins the field SET, which is the point.
             vec![
-                "direction",
-                "embedding_model",
                 "guardrail_name",
                 "hook",
-                "matched",
+                "direction",
                 "score",
                 "threshold",
+                "matched",
                 "top_example_index",
+                "embedding_model",
             ],
             "the entry has no field that could hold a text",
         );

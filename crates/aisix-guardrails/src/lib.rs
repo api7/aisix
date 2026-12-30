@@ -28,7 +28,6 @@ mod bedrock;
 mod build;
 mod call_error;
 mod chain;
-#[cfg(any(feature = "azure-content-safety", feature = "aliyun-text-moderation"))]
 mod chunk;
 mod custom;
 mod index;
@@ -52,6 +51,7 @@ mod text_moderation;
 mod too_large;
 
 use aisix_core::models::GuardrailMonitorHit;
+use aisix_gateway::chat::TextJoin;
 use aisix_gateway::{ChatFormat, ChatMessage, ChatResponse, Role};
 use async_trait::async_trait;
 
@@ -89,13 +89,13 @@ pub(crate) fn truncate_error_body_for_log(body: &str) -> &str {
     feature = "presidio",
 ))]
 pub(crate) async fn read_error_body_capped(mut resp: reqwest::Response, row: &str) -> String {
-    truncate_error_body_for_log(&read_body_capped(&mut resp, MAX_ERROR_BODY_LOG_BYTES, row).await)
-        .to_owned()
+    let (body, _) = read_body_capped(&mut resp, MAX_ERROR_BODY_LOG_BYTES, row).await;
+    truncate_error_body_for_log(&body).to_owned()
 }
 
 /// Read at most `cap` bytes of a response body, chunk by chunk, giving up on
-/// the first read error. The error is logged rather than returned: callers
-/// carry on with the bytes read so far.
+/// the first read error, which it logs. Returns the bytes read so far, and
+/// whether no error cut them short.
 ///
 /// Split out from [`read_error_body_capped`] because a caller that PARSES the
 /// body needs a different budget from one that logs a snippet of it: a snippet
@@ -105,8 +105,9 @@ pub(crate) async fn read_body_capped(
     resp: &mut reqwest::Response,
     cap: usize,
     row: &str,
-) -> String {
+) -> (String, bool) {
     let mut buf: Vec<u8> = Vec::new();
+    let mut complete = true;
     while buf.len() < cap {
         match resp.chunk().await {
             Ok(Some(chunk)) => buf.extend_from_slice(&chunk),
@@ -120,11 +121,12 @@ pub(crate) async fn read_body_capped(
                     bytes_read = buf.len(),
                     "guardrail response body read failed",
                 );
+                complete = false;
                 break;
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    (String::from_utf8_lossy(&buf).into_owned(), complete)
 }
 
 /// The text a guardrail should scan for one message.
@@ -132,8 +134,12 @@ pub(crate) async fn read_body_capped(
 /// Scans every text surface the provider bridges can forward upstream, so
 /// a caller can't hide a payload in one field while a benign value sits in
 /// another:
-///   * the message text (`ChatMessage::content_str`);
-///   * each `text`-type entry of an array `content`, on its own (#465);
+///   * the message text, a string `content` or the entries of an array one
+///     that hold a `text`, whatever their type
+///     (`aisix_gateway::chat::text_part_slot`; #465), joined as
+///     `ChatMessage::content_str` joins them; a `content` that says something
+///     else than the blocks beside it is read as well as each block, so
+///     neither hides the other;
 ///   * `extra["tool_calls"]` — history-replay tool calls travel upstream
 ///     verbatim through `extra` (the OpenAI bridge flattens them, the
 ///     Anthropic bridge translates them into `tool_use` blocks). The whole
@@ -162,19 +168,37 @@ pub(crate) async fn read_body_capped(
 /// unmasked. The local kinds (`keyword`, `pii`) read that walker instead of
 /// this blob wherever a call site walks the body (#1027).
 pub(crate) fn message_scan_text(m: &ChatMessage) -> String {
+    scan_text(m, false)
+}
+
+/// [`message_scan_text`] for the local rule kinds, which pay nothing for a
+/// second reading: an array `content` of several text blocks is read joined
+/// and block by block, so a rule sees what runs across blocks as well as
+/// what starts or ends where its block does.
+pub(crate) fn message_rule_text(m: &ChatMessage) -> String {
+    scan_text(m, true)
+}
+
+fn scan_text(m: &ChatMessage, each_block: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
-    let content = m.content_str();
+    let blocks: Vec<&str> = m
+        .content_blocks
+        .iter()
+        .flatten()
+        .filter_map(aisix_gateway::chat::text_part_slot)
+        .filter(|text| !text.is_empty())
+        .collect();
+    let mut joined = String::new();
+    for text in &blocks {
+        TextJoin::of(m.role).push(&mut joined, text);
+    }
+    let own_content = m.content.as_deref().filter(|content| *content != joined);
+    let content = own_content.unwrap_or(&joined);
     if !content.is_empty() {
         parts.push(content.to_string());
     }
-    if let Some(blocks) = m.content_blocks.as_ref() {
-        parts.extend(
-            blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("text"))
-                .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
-                .map(str::to_string),
-        );
+    if own_content.is_some() || (each_block && blocks.len() > 1) {
+        parts.extend(blocks.into_iter().map(str::to_string));
     }
     if let Some(tool_calls) = m.extra.get("tool_calls") {
         if !tool_calls.is_null() {
@@ -320,6 +344,8 @@ pub enum EmbedFailure {
     /// The embedding call reached the provider and failed there, or
     /// answered with an unusable vector.
     Upstream,
+    /// The provider refuses this text, sent on its own, for its length.
+    TooLarge,
 }
 
 /// A failed guardrail embedding call: the bounded [`EmbedFailure`] plus,
@@ -360,6 +386,7 @@ impl EmbedFailure {
             EmbedFailure::Unresolved => "semantic_embed_unresolved",
             EmbedFailure::Timeout => "semantic_embed_timeout",
             EmbedFailure::Upstream => "semantic_embed_upstream",
+            EmbedFailure::TooLarge => "semantic_input_too_large",
         }
     }
 }
@@ -377,7 +404,13 @@ impl EmbedFailure {
 #[async_trait]
 pub trait GuardrailEmbedder: Send + Sync + 'static {
     /// Embed `texts` with the `embedding`-kind Model the row names,
-    /// returning one vector per input, in input order.
+    /// returning one answer per input, in input order.
+    ///
+    /// A batch the provider refuses is sent again in smaller ones, so an
+    /// answer is an error only when its own text failed, or a call for
+    /// another reason than size, after which no further call is made. `Err`
+    /// for the whole is a model that does not resolve. `timeout` applies per
+    /// call.
     ///
     /// The model is named by alias, by resource id, or by both. `model_id`
     /// decides whenever it is `Some` and `model_alias` is then ignored, so
@@ -391,6 +424,9 @@ pub trait GuardrailEmbedder: Send + Sync + 'static {
     /// chain rebuild does not re-embed them. Request-derived text passes
     /// `false`: its cardinality is unbounded and caching it would grow
     /// without limit.
+    ///
+    /// `open` is shared by every call of one check: each upstream call holds
+    /// a permit, so together they stay within it.
     async fn embed(
         &self,
         model_alias: &str,
@@ -398,6 +434,7 @@ pub trait GuardrailEmbedder: Send + Sync + 'static {
         texts: &[String],
         cacheable: bool,
         timeout: std::time::Duration,
+        open: &tokio::sync::Semaphore,
     ) -> Result<Embedded, EmbedError>;
 }
 
@@ -413,8 +450,8 @@ pub struct Embedded {
     /// reference it is ignored, may be stale after a rename, and may be
     /// absent entirely.
     pub model: String,
-    /// One vector per input, in input order.
-    pub vectors: Vec<Vec<f32>>,
+    /// One answer per input, in input order.
+    pub vectors: Vec<Result<Vec<f32>, EmbedError>>,
 }
 
 /// The process-wide guardrail embedder, passed to the chain builders.
@@ -481,6 +518,7 @@ pub use rewrite::{align_rewrite, align_tokens, RewriteSpan};
 pub use semantic::SemanticGuardrail;
 #[cfg(feature = "azure-content-safety")]
 pub use text_moderation::TextModerationGuardrail;
+pub use too_large::says_input_too_long;
 
 /// The HTTP client a guardrail calls its service with. Same connection-layer
 /// settings as every provider call: a bound connect phase, TCP keepalive on,
@@ -494,6 +532,13 @@ pub(crate) fn http_client() -> Result<reqwest::Client, reqwest::Error> {
         client.get("").build()?;
     }
     Ok(client)
+}
+
+/// The client to send one request on: on a gateway worker thread that
+/// worker's own, so the connection is read by the runtime that waits for the
+/// answer and not by one that may be busy; `shared` anywhere else.
+pub(crate) fn request_client(shared: &reqwest::Client) -> reqwest::Client {
+    aisix_gateway::upstream_tls::client_for_provider_key(shared, None)
 }
 
 #[cfg(test)]
@@ -1048,10 +1093,31 @@ impl SegmentsOutcome {
     }
 }
 
+/// Take the counts of `other` off `hits`, and what is left of none.
+fn uncount(hits: &mut Vec<GuardrailMonitorHit>, other: &[GuardrailMonitorHit]) {
+    hits.retain_mut(|hit| {
+        if hit.counts.is_empty() {
+            return true;
+        }
+        for o in other
+            .iter()
+            .filter(|o| o.guardrail_name == hit.guardrail_name && o.action == hit.action)
+        {
+            for (name, n) in &o.counts {
+                if let Some(count) = hit.counts.get_mut(name) {
+                    *count = count.saturating_sub(*n);
+                }
+            }
+        }
+        hit.counts.retain(|_, n| *n > 0);
+        !hit.counts.is_empty()
+    });
+}
+
 /// Calls one check has open at a provider at a time, for a kind that calls it
 /// once per text: a tool call can carry hundreds of texts, and a self-hosted
 /// service is typically one container.
-pub(crate) const MAX_CONCURRENT_CALLS: usize = 8;
+pub const MAX_CONCURRENT_CALLS: usize = 8;
 
 /// What enforcement can do with one [`ScanSegment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1344,6 +1410,13 @@ pub trait Guardrail: Send + Sync + 'static {
         self.redact_input_text(text)
     }
 
+    /// Whether an OUTPUT hook that enforces can refuse a response for something
+    /// other than its text. A relay then holds audio and images, which carry
+    /// none, for its verdict; only an operator's script can.
+    fn refuses_output_without_text(&self) -> bool {
+        false
+    }
+
     // --- remote segment moderation (#932 bedrock follow-up) ---------------
     //
     // A remote-API guardrail that can MASK (Bedrock PII anonymize) can't
@@ -1451,6 +1524,21 @@ pub trait Guardrail: Send + Sync + 'static {
         _input: bool,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         (GuardrailVerdict::Allow, Vec::new())
+    }
+
+    /// [`Self::check_local_segments`], with the matches in `counted` left out
+    /// of the hits: parts of `segments` that another check counts.
+    fn check_local_segments_besides(
+        &self,
+        segments: &[ScanSegment],
+        counted: &[ScanSegment],
+        input: bool,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        let (verdict, mut hits) = self.check_local_segments(segments, input);
+        if !counted.is_empty() && !hits.is_empty() {
+            uncount(&mut hits, &self.check_local_segments(counted, input).1);
+        }
+        (verdict, hits)
     }
 
     /// Walker hook: a slot the walker judges but never rewrites — an object
@@ -1658,7 +1746,8 @@ mod tests {
         });
         let logged = crate::call_error::testing::capture_logs(|| async {
             let mut resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
-            assert_eq!(read_body_capped(&mut resp, 1024, "row-x").await, "partial");
+            let (body, complete) = read_body_capped(&mut resp, 1024, "row-x").await;
+            assert_eq!((body.as_str(), complete), ("partial", false));
         })
         .await;
         server.join().unwrap();
@@ -1729,7 +1818,7 @@ mod tests {
         }))
         .unwrap();
         let scanned = message_scan_text(&blocks_only);
-        assert!(scanned.contains("first") && scanned.contains("second"));
+        assert_eq!(scanned, "first\nsecond");
 
         // Only a non-text block → nothing to scan.
         let image_only: ChatMessage = serde_json::from_value(serde_json::json!({
@@ -1743,6 +1832,33 @@ mod tests {
         let empty: ChatMessage =
             serde_json::from_value(serde_json::json!({"role": "user", "content": ""})).unwrap();
         assert_eq!(message_scan_text(&empty), "");
+    }
+
+    #[test]
+    fn array_content_is_scanned_once_and_read_both_ways_by_local_rules() {
+        let message = |content: serde_json::Value| -> ChatMessage {
+            serde_json::from_value(serde_json::json!({"role": "assistant", "content": content}))
+                .unwrap()
+        };
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": "http://x"}});
+        let one = message(serde_json::json!([{"type": "text", "text": "hello"}, image]));
+        assert_eq!(message_scan_text(&one), "hello");
+        assert_eq!(message_rule_text(&one), "hello");
+
+        let two = message(serde_json::json!([
+            {"type": "text", "text": "for"},
+            image,
+            {"type": "text", "text": "bidden"}
+        ]));
+        assert_eq!(message_scan_text(&two), "forbidden");
+        assert_eq!(message_rule_text(&two), "forbidden\nfor\nbidden");
+
+        // Separate passages in every other role, as the model reads them.
+        let user = ChatMessage {
+            role: Role::User,
+            ..two
+        };
+        assert_eq!(message_scan_text(&user), "for\nbidden");
     }
 
     /// Same bypass class again, via `extra["reasoning_content"]`: an

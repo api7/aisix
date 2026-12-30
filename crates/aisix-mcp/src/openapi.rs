@@ -286,7 +286,7 @@ impl OpenApiBridge {
         let body = tool
             .body_type
             .is_some()
-            .then(|| coerce_body(args.remove("body")))
+            .then(|| coerce_body(args.shift_remove("body")))
             .flatten()
             .map(|body| bytes::Bytes::from(body.to_string()));
         drop(args);
@@ -531,10 +531,10 @@ impl McpBridge for OpenApiBridge {
 /// every tool stays callable.
 pub(crate) fn generate_tools(spec: &Value) -> Result<Vec<GeneratedTool>, McpError> {
     let generation = generate(spec).map_err(McpError::Request)?;
-    for skipped in &generation.skipped {
-        tracing::debug!(
-            operation = %skipped,
-            "skipping operation: request body has no application/json content"
+    if !generation.skipped.is_empty() {
+        tracing::warn!(
+            operations = %generation.skipped.join(", "),
+            "openapi operations without an application/json request body are not served as tools"
         );
     }
     Ok(generation.tools)

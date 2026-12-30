@@ -84,7 +84,7 @@ pub fn responses_declared_tools<'a>(
         .flatten()
         .chain(additional);
 
-    let mut out: Vec<Cow<'a, Value>> = Vec::new();
+    let mut folded: Vec<Declared<'a>> = Vec::new();
     let mut position: std::collections::HashMap<(bool, &'a str), usize> = Default::default();
     for tool in declared {
         let is_namespace = tool.get("type").and_then(Value::as_str) == Some("namespace");
@@ -93,25 +93,23 @@ pub fn responses_declared_tools<'a>(
             .and_then(Value::as_str)
             .or_else(|| is_client_tool_search(tool).then_some(CLIENT_TOOL_SEARCH_NAME));
         let Some(name) = name else {
-            out.push(Cow::Borrowed(tool));
+            folded.push(Declared::AsSent(tool));
             continue;
         };
         match position.get(&(is_namespace, name)) {
-            Some(&i) if is_namespace => {
-                let merged = merge_namespace(&out[i], tool);
-                out[i] = Cow::Owned(merged);
-            }
-            Some(&i) => out[i] = Cow::Borrowed(tool),
+            Some(&i) if is_namespace => folded[i].declare_again(tool),
+            Some(&i) => folded[i] = Declared::AsSent(tool),
             None => {
-                position.insert((is_namespace, name), out.len());
-                out.push(if is_namespace && has_repeated_member(tool) {
-                    Cow::Owned(merge_namespace(&json!({}), tool))
+                position.insert((is_namespace, name), folded.len());
+                folded.push(if is_namespace && has_repeated_member(tool) {
+                    Declared::namespace(tool)
                 } else {
-                    Cow::Borrowed(tool)
+                    Declared::AsSent(tool)
                 });
             }
         }
     }
+    let mut out: Vec<Cow<'a, Value>> = folded.into_iter().map(Declared::into_tool).collect();
     if out.iter().any(|t| is_client_tool_search(t)) {
         out = out.into_iter().filter_map(without_deferred).collect();
     }
@@ -205,9 +203,20 @@ pub fn client_tool_search_output_text(item: &Value) -> String {
 }
 
 /// The name a chat model calls a namespace member by: chat tools are one
-/// flat list, so the namespace is folded into the name.
+/// flat list, so the namespace is folded into the name. One past the 64
+/// characters a chat function name may have is cut to fit, ending in a digest
+/// of the whole name that keeps two cut names apart.
+/// <https://platform.openai.com/docs/api-reference/chat/create#chat_create-tools>
 pub fn responses_namespace_tool_name(namespace: &str, tool: &str) -> String {
-    format!("{namespace}__{tool}")
+    use sha2::Digest as _;
+    const MAX_CHARS: usize = 64;
+    let name = format!("{namespace}__{tool}");
+    if name.chars().count() <= MAX_CHARS {
+        return name;
+    }
+    let digest = hex::encode(&sha2::Sha256::digest(name.as_bytes())[..4]);
+    let head: String = name.chars().take(MAX_CHARS - digest.len() - 1).collect();
+    format!("{head}_{digest}")
 }
 
 fn is_deferred(tool: &Value) -> bool {
@@ -290,7 +299,7 @@ fn callable_names(declared: &[Cow<'_, Value>]) -> std::collections::HashSet<Stri
 fn without_deferral(spec: &Value) -> Value {
     let mut spec = spec.clone();
     if let Some(obj) = spec.as_object_mut() {
-        obj.remove("defer_loading");
+        obj.shift_remove("defer_loading");
     }
     spec
 }
@@ -300,9 +309,10 @@ fn without_deferral(spec: &Value) -> Value {
 fn loaded_tools(items: &[Value], declared: &[Cow<'_, Value>]) -> Vec<Value> {
     let mut taken = callable_names(declared);
     let mut top_level: Vec<Value> = Vec::new();
-    // Namespace name → (its first loaded declaration, members), in the order
-    // the namespaces were first loaded.
-    let mut namespaces: Vec<(&str, &Value, Vec<Value>)> = Vec::new();
+    // Each loaded namespace's first declaration and members, in the order the
+    // namespaces were first loaded.
+    let mut namespaces: Vec<(&Value, Vec<Value>)> = Vec::new();
+    let mut namespace_at: std::collections::HashMap<&str, usize> = Default::default();
     for (callable, namespace, spec) in items
         .iter()
         .flat_map(searched_tools)
@@ -314,15 +324,18 @@ fn loaded_tools(items: &[Value], declared: &[Cow<'_, Value>]) -> Vec<Value> {
         let spec = without_deferral(spec);
         match namespace {
             None => top_level.push(spec),
-            Some((name, header)) => match namespaces.iter_mut().find(|(n, _, _)| *n == name) {
-                Some((_, _, members)) => members.push(spec),
-                None => namespaces.push((name, header, vec![spec])),
+            Some((name, header)) => match namespace_at.get(name) {
+                Some(&i) => namespaces[i].1.push(spec),
+                None => {
+                    namespace_at.insert(name, namespaces.len());
+                    namespaces.push((header, vec![spec]));
+                }
             },
         }
     }
     top_level
         .into_iter()
-        .chain(namespaces.into_iter().map(|(_, header, members)| {
+        .chain(namespaces.into_iter().map(|(header, members)| {
             let mut namespace = header.clone();
             namespace["tools"] = Value::Array(members);
             namespace
@@ -350,25 +363,70 @@ fn has_repeated_member(namespace: &Value) -> bool {
         .any(|name| !seen.insert(name))
 }
 
-/// `later` declared over `earlier`: `later`'s header, and `earlier`'s
-/// members with each one `later` declares again replaced in place and the
-/// new ones appended.
-fn merge_namespace(earlier: &Value, later: &Value) -> Value {
-    let mut members: Vec<Value> = Vec::new();
-    for member in namespace_members(earlier)
-        .iter()
-        .chain(namespace_members(later))
-    {
-        let existing = member_name(member)
-            .and_then(|name| members.iter().position(|m| member_name(m) == Some(name)));
-        match existing {
-            Some(i) => members[i] = member.clone(),
-            None => members.push(member.clone()),
+/// One tool while a request's declarations are folded together.
+enum Declared<'a> {
+    AsSent(&'a Value),
+    /// A namespace merged member by member: the latest declaration's header,
+    /// and the members in the order they were first declared.
+    Namespace {
+        header: &'a Value,
+        members: Vec<&'a Value>,
+        by_name: std::collections::HashMap<&'a str, usize>,
+    },
+}
+
+impl<'a> Declared<'a> {
+    fn namespace(tool: &'a Value) -> Self {
+        let mut declared = Self::Namespace {
+            header: tool,
+            members: Vec::new(),
+            by_name: Default::default(),
+        };
+        declared.declare_again(tool);
+        declared
+    }
+
+    /// `later` declared over what is already here: its header, each member it
+    /// declares again replaced in place, and its new members appended.
+    fn declare_again(&mut self, later: &'a Value) {
+        if let Self::AsSent(earlier) = *self {
+            *self = Self::namespace(earlier);
+        }
+        let Self::Namespace {
+            header,
+            members,
+            by_name,
+        } = self
+        else {
+            return;
+        };
+        *header = later;
+        for member in namespace_members(later) {
+            match member_name(member) {
+                Some(name) => match by_name.get(name) {
+                    Some(&i) => members[i] = member,
+                    None => {
+                        by_name.insert(name, members.len());
+                        members.push(member);
+                    }
+                },
+                None => members.push(member),
+            }
         }
     }
-    let mut merged = later.clone();
-    merged["tools"] = Value::Array(members);
-    merged
+
+    fn into_tool(self) -> Cow<'a, Value> {
+        match self {
+            Self::AsSent(tool) => Cow::Borrowed(tool),
+            Self::Namespace {
+                header, members, ..
+            } => {
+                let mut merged = header.clone();
+                merged["tools"] = Value::Array(members.into_iter().cloned().collect());
+                Cow::Owned(merged)
+            }
+        }
+    }
 }
 
 /// A Responses `input` item that declares tools rather than carrying a turn.
@@ -446,6 +504,79 @@ pub fn signed_id(id: &str, signature: &str, provider_key: &str) -> String {
     out.push_str(THOUGHT_SIGNATURE_SEPARATOR);
     out.push_str(&encode_signature(signature));
     out
+}
+
+/// The `tools` and `tool_choice` that say the same as a Chat `allowed_tools`
+/// choice, for an upstream that has no way to offer a subset of its tools:
+/// the allowed ones alone, with the mode as the plain choice. `None` for any
+/// other choice, and for one that allows no declared function.
+pub fn allowed_tools_only(extra: &serde_json::Map<String, Value>) -> Option<(Value, Value)> {
+    let choice = extra.get("tool_choice")?;
+    if choice.get("type").and_then(Value::as_str) != Some("allowed_tools") {
+        return None;
+    }
+    let allowed = choice.get("allowed_tools")?;
+    let mode = allowed
+        .get("mode")
+        .filter(|mode| matches!(mode.as_str(), Some("auto" | "required")))?;
+    let name = |tool: &Value| {
+        tool.pointer("/function/name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let names: std::collections::HashSet<String> = allowed
+        .get("tools")?
+        .as_array()?
+        .iter()
+        .filter_map(name)
+        .collect();
+    let tools: Vec<Value> = extra
+        .get("tools")?
+        .as_array()?
+        .iter()
+        .filter(|tool| name(tool).is_some_and(|name| names.contains(&name)))
+        .cloned()
+        .collect();
+    (!tools.is_empty()).then(|| (Value::Array(tools), mode.clone()))
+}
+
+/// `id` in the characters Claude takes in a tool-call id
+/// (`^[a-zA-Z0-9_-]+$`). Another provider's id may hold others (Moonshot's
+/// `search:0`): each becomes `_`, and a digest of the original keeps two ids
+/// that differ only there apart. A call and its result map alike.
+pub fn claude_tool_call_id(id: &str) -> Cow<'_, str> {
+    use sha2::Digest as _;
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    if id.chars().all(allowed) {
+        return Cow::Borrowed(id);
+    }
+    let mut out: String = id
+        .chars()
+        .map(|c| if allowed(c) { c } else { '_' })
+        .collect();
+    out.push('_');
+    for byte in &sha2::Sha256::digest(id.as_bytes())[..4] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    Cow::Owned(out)
+}
+
+/// `id` as Mistral's own message schema takes a tool-call id: nine letters or
+/// digits. Another provider's id becomes a digest of itself, so a call and
+/// its result still match.
+pub fn mistral_tool_call_id(id: &str) -> Cow<'_, str> {
+    use sha2::Digest as _;
+    const LENGTH: usize = 9;
+    const CHARS: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    if id.len() == LENGTH && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Cow::Borrowed(id);
+    }
+    Cow::Owned(
+        sha2::Sha256::digest(id.as_bytes())[..LENGTH]
+            .iter()
+            .map(|byte| char::from(CHARS[usize::from(*byte) % CHARS.len()]))
+            .collect(),
+    )
 }
 
 /// `id` without a thought-signature suffix.
@@ -652,13 +783,33 @@ pub fn resolve_tagged_thought_signatures_in_calls(
                     slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
                 }
                 ReplayedSignature::Foreign => {
-                    slot.remove(key);
+                    slot.shift_remove(key);
                 }
             }
             changed = true;
         }
     }
     changed
+}
+
+/// Remove the object at `slot` once it holds nothing, and the
+/// `extra_content` it sat in with it.
+fn drop_empty_signature_slot(call: &mut Value, slot: &str) {
+    let mut path = slot;
+    while let Some((parent, key)) = path.rsplit_once('/') {
+        let empty = call
+            .pointer(path)
+            .and_then(Value::as_object)
+            .is_some_and(serde_json::Map::is_empty);
+        // Only the slot itself: `function` around one is not it.
+        if !empty {
+            return;
+        }
+        if let Some(Value::Object(holder)) = call.pointer_mut(parent) {
+            holder.shift_remove(key);
+        }
+        path = parent;
+    }
 }
 
 /// The origin tag ([`thought_signature_origin`]) of the provider key that
@@ -779,7 +930,7 @@ pub fn chat_with_google_thought_signatures<'a>(
                 // Another key issued the signature the client sent along.
                 None => {
                     if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
-                        google.remove("thought_signature");
+                        google.shift_remove("thought_signature");
                     }
                 }
             }
@@ -842,6 +993,34 @@ pub fn chat_without_thought_signatures(req: Cow<'_, ChatFormat>) -> Cow<'_, Chat
         }
     }
     Cow::Owned(req)
+}
+
+/// [`chat_without_thought_signatures`] for a target that serves no Gemini
+/// model and may refuse a field its schema lacks: the calls lose their
+/// `extra_content.google.thought_signature` too. Any other
+/// OpenAI-compatible target may be a relay in front of Gemini, which needs
+/// the field.
+pub fn chat_without_google_fields(req: Cow<'_, ChatFormat>) -> Cow<'_, ChatFormat> {
+    let mut req = chat_without_thought_signatures(req);
+    let signed = |m: &crate::ChatMessage| {
+        m.extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|calls| calls.iter().any(|call| google_signature(call).is_some()))
+    };
+    if !req.messages.iter().any(signed) {
+        return req;
+    }
+    for m in &mut req.to_mut().messages {
+        let calls = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut);
+        for call in calls.into_iter().flatten() {
+            if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
+                google.shift_remove("thought_signature");
+                drop_empty_signature_slot(call, "/extra_content/google");
+            }
+        }
+    }
+    req
 }
 
 /// What a raw-body key holds, for the two walkers below: they must agree, or
@@ -957,12 +1136,12 @@ pub fn legacy_functions_as_tools(
             .get("function_call")
             .is_some_and(Value::is_null)
         {
-            message.extra.remove("function_call");
+            message.extra.shift_remove("function_call");
         }
     }
     let legacy_reply = req.extra.contains_key("functions") && !set(req.extra.get("tools"));
 
-    if let Some(functions) = req.extra.remove("functions") {
+    if let Some(functions) = req.extra.shift_remove("functions") {
         let Value::Array(functions) = functions else {
             return Err(BridgeError::InvalidRequest(
                 "`functions` must be an array of function definitions".into(),
@@ -979,7 +1158,7 @@ pub fn legacy_functions_as_tools(
             }
         }
     }
-    if let Some(function_call) = req.extra.remove("function_call") {
+    if let Some(function_call) = req.extra.shift_remove("function_call") {
         let choice = match &function_call {
             Value::String(mode) if mode == "none" || mode == "auto" => function_call.clone(),
             Value::Object(o) if o.get("name").is_some_and(Value::is_string) => {
@@ -991,12 +1170,14 @@ pub fn legacy_functions_as_tools(
                 ))
             }
         };
-        req.extra.entry("tool_choice").or_insert(choice);
+        if !set(req.extra.get("tool_choice")) {
+            req.extra.insert("tool_choice".into(), choice);
+        }
     }
 
     let mut last_call_id: Option<String> = None;
     for (index, message) in req.messages.iter_mut().enumerate() {
-        if let Some(call) = message.extra.remove("function_call") {
+        if let Some(call) = message.extra.shift_remove("function_call") {
             let Some(name) = call.get("name").and_then(Value::as_str) else {
                 return Err(BridgeError::InvalidRequest(format!(
                     "`messages[{index}].function_call.name` must be a string"
@@ -1066,7 +1247,7 @@ fn legacy_finish(finish: &mut FinishReason) {
 }
 
 fn legacy_message(message: &mut ChatMessage, finish: &mut FinishReason) {
-    if let Some(Value::Array(calls)) = message.extra.remove("tool_calls") {
+    if let Some(Value::Array(calls)) = message.extra.shift_remove("tool_calls") {
         if let Some(function) = calls
             .into_iter()
             .next()
@@ -1152,7 +1333,10 @@ fn push_content_text(value: &Value, top: bool, out: &mut String) {
                     continue;
                 }
                 match v {
-                    Value::String(s) if k == "arguments" => push_line(out, &arguments_scan_text(s)),
+                    Value::String(s) if k == "arguments" => {
+                        push_line(out, &arguments_scan_text(s));
+                        push_line(out, &cut_arguments_scan_text(s));
+                    }
                     Value::Object(_) | Value::Array(_) if k == "input" || k == "arguments" => {
                         push_arguments_value(v, out)
                     }
@@ -1181,6 +1365,32 @@ pub fn arguments_scan_text(raw: &str) -> Cow<'_, str> {
     }
 }
 
+/// What escapes hide from [`arguments_scan_text`] in arguments cut short: a
+/// custom tool's freeform input reaches the caller decoded even then. Empty
+/// for arguments that are whole, or that have no escape.
+pub fn cut_arguments_scan_text(raw: &str) -> String {
+    if !raw.contains('\\') || serde_json::from_str::<Value>(raw).is_ok() {
+        return String::new();
+    }
+    cut_arguments(raw)
+        .map(|v| arguments_value_scan_text(&v))
+        .unwrap_or_default()
+}
+
+/// The object `raw` opens, when it was cut short in or right after one of
+/// the object's own strings.
+pub fn cut_arguments(raw: &str) -> Option<Value> {
+    let parse = |text: String| serde_json::from_str::<Value>(&text).ok();
+    parse(format!("{raw}}}")).or_else(|| {
+        // A cut inside an escape sequence leaves up to eleven characters
+        // (`\ud83d\ude0`) that say nothing yet.
+        (0..12)
+            .filter_map(|cut| raw.split_at_checked(raw.len().checked_sub(cut)?))
+            .filter(|(_, rest)| rest.is_empty() || rest.starts_with('\\'))
+            .find_map(|(whole, _)| parse(format!("{whole}\"}}")))
+    })
+}
+
 /// [`arguments_scan_text`] of arguments already parsed.
 pub fn arguments_value_scan_text(value: &Value) -> String {
     let mut out = String::new();
@@ -1206,6 +1416,19 @@ fn push_arguments_value(value: &Value, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_cut_short_are_also_read_with_their_escapes_decoded() {
+        for (raw, text) in [
+            (r#"{"content":"\u0061b\n\u00"#, "content\nab\n"),
+            (r#"{"a":1,"b":"\u0061""#, "a\n1\nb\na"),
+            (r#"{"b":"\u0061"}"#, ""),
+            (r#"{"b":"plain"#, ""),
+            (r"no \u0061 object", ""),
+        ] {
+            assert_eq!(cut_arguments_scan_text(raw), text, "{raw}");
+        }
+    }
 
     fn declared(body: &Value) -> Vec<Value> {
         responses_declared_tools(body.get("tools"), body.get("input"))
@@ -1250,6 +1473,40 @@ mod tests {
                 ]}),
                 json!({"type": "web_search"}),
                 json!({"type": "web_search"}),
+            ]
+        );
+    }
+
+    /// Folding keeps one member per name, in the order first declared and as
+    /// last declared, and leaves members without a name alone.
+    #[test]
+    fn a_namespace_keeps_one_member_per_name_and_every_unnamed_one() {
+        let body = json!({
+            "tools": [{"type": "namespace", "name": "ns", "tools": [
+                {"type": "function", "name": "a", "description": "1"},
+                {"type": "function"},
+                {"type": "function", "name": "b"},
+                {"type": "function", "name": "a", "description": "2"},
+            ]}],
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "ns"}]},
+                {"type": "additional_tools", "tools": [{"type": "namespace", "name": "ns", "description": "last", "tools": [
+                    {"type": "function"},
+                    {"type": "function", "name": "b", "description": "3"},
+                    {"type": "function", "name": "c"},
+                ]}]},
+            ],
+        });
+        assert_eq!(
+            declared(&body),
+            vec![
+                json!({"type": "namespace", "name": "ns", "description": "last", "tools": [
+                    {"type": "function", "name": "a", "description": "2"},
+                    {"type": "function"},
+                    {"type": "function", "name": "b", "description": "3"},
+                    {"type": "function"},
+                    {"type": "function", "name": "c"},
+                ]})
             ]
         );
     }
@@ -1408,7 +1665,10 @@ mod tests {
         assert_eq!(unsigned["id"], "call_2");
 
         let mut replayed = call.clone();
-        replayed.as_object_mut().unwrap().remove("extra_content");
+        replayed
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("extra_content");
         let req: ChatFormat = serde_json::from_value(json!({
             "model": "m",
             "messages": [
@@ -1461,6 +1721,47 @@ mod tests {
             chat_with_google_thought_signatures(Cow::Borrowed(&out), "pk"),
             Cow::Borrowed(_)
         ));
+    }
+
+    /// A call Gemini signed, moving to an upstream that has no such field:
+    /// the field goes, and what else the client put beside it stays. A
+    /// target that may be a relay in front of Gemini keeps it.
+    #[test]
+    fn a_target_that_serves_no_gemini_never_sees_the_signature_field() {
+        let id = signed_id("call_1", "AAAA", "gemini-key");
+        let req: ChatFormat = serde_json::from_value(json!({"model": "m", "messages": [
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"},
+             "extra_content": {"google": {"thought_signature": "AAAA"}}},
+            {"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"},
+             "extra_content": {"google": {"thought_signature": "AAAA"}, "other": 1}}
+        ]}]}))
+        .unwrap();
+        assert_eq!(
+            chat_without_google_fields(Cow::Borrowed(&req)).messages[0].extra["tool_calls"],
+            json!([
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "call_1", "type": "function", "function": {"name": "f", "arguments": "{}"},
+                 "extra_content": {"other": 1}}
+            ])
+        );
+        let kept = chat_without_thought_signatures(Cow::Borrowed(&req));
+        assert_eq!(
+            kept.messages[0].extra["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "AAAA"
+        );
+    }
+
+    #[test]
+    fn a_claude_tool_call_id_holds_only_the_characters_claude_takes() {
+        assert!(matches!(
+            claude_tool_call_id("toolu_01-A"),
+            Cow::Borrowed("toolu_01-A")
+        ));
+        let colon = claude_tool_call_id("search:0");
+        assert!(colon.starts_with("search_0_"), "{colon}");
+        assert_eq!(colon, claude_tool_call_id("search:0"));
+        assert_ne!(colon, claude_tool_call_id("search.0"));
     }
 
     #[test]
@@ -1546,7 +1847,7 @@ mod tests {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         assert_eq!(split_thought_signature(&id), ("call_1", Some("ab-c_d")));
 
-        call.as_object_mut().unwrap().remove("extra_content");
+        call.as_object_mut().unwrap().shift_remove("extra_content");
         let second = json!({"id": signed_id("call_2", "c2ln", "ai-studio"), "type": "function",
             "function": {"name": "f", "arguments": "{}"}});
         let req: ChatFormat = serde_json::from_value(json!({
@@ -1684,6 +1985,20 @@ mod tests {
             resp.finish_reason,
             FinishReason::Other("function_call".into())
         );
+    }
+
+    #[test]
+    fn a_null_tool_choice_does_not_displace_the_legacy_one() {
+        let req: ChatFormat = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "weather?"}],
+            "functions": [{"name": "w", "parameters": {"type": "object"}}],
+            "function_call": {"name": "w"},
+            "tool_choice": null
+        }))
+        .unwrap();
+        let (mapped, _) = legacy_functions_as_tools(Cow::Borrowed(&req)).unwrap();
+        assert_eq!(mapped.extra["tool_choice"]["function"]["name"], "w");
     }
 
     #[test]

@@ -42,6 +42,9 @@ use std::time::Duration;
 /// Metric names (public so the admin `/metrics` handler and tests can
 /// refer to them without typo risk).
 pub const M_REQUESTS_TOTAL: &str = "aisix_requests_total";
+pub const M_HEADROOM_TOKENS_BEFORE_TOTAL: &str = "aisix_headroom_tokens_before_total";
+pub const M_HEADROOM_TOKENS_AFTER_TOTAL: &str = "aisix_headroom_tokens_after_total";
+pub const M_HEADROOM_TOKENS_SAVED_TOTAL: &str = "aisix_headroom_tokens_saved_total";
 pub const M_REQUEST_DURATION: &str = "aisix_request_duration_seconds";
 pub const M_RATELIMIT_REJECTIONS: &str = "aisix_ratelimit_rejections_total";
 pub const M_TOKENS_CONSUMED: &str = "aisix_tokens_consumed_total";
@@ -374,6 +377,7 @@ pub const M_CACHE_SEMANTIC_EMBED_FAILURES_TOTAL: &str =
 /// The in-process store cannot fail today; shared (redis) stores can.
 pub const M_CACHE_SEMANTIC_STORE_FAILURES_TOTAL: &str = "aisix_cache_semantic_store_failures_total";
 pub const M_OTLP_FANOUT_DROPS_TOTAL: &str = "aisix_otlp_fanout_drops_total";
+pub const M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL: &str = "aisix_otlp_fanout_content_omitted_total";
 pub const M_OTLP_FANOUT_FAILURES_TOTAL: &str = "aisix_otlp_fanout_failures_total";
 /// AISIX-Cloud#1011: SLO-grade latency distributions as REAL bucketed
 /// histograms (`_bucket{le=…}`), aggregatable across DP instances with
@@ -863,20 +867,18 @@ impl RetirableSeries {
 pub enum GaugeLiveness {
     /// It still describes the configuration exactly.
     Live,
-    /// Its resource exists but no longer matches — a rename or a rebind.
-    /// Retired, and kept watching: the same values can come back.
+    /// Its resource is gone or no longer matches: a deletion, a rename, a
+    /// rebind, a limit taken off.
     Stale,
-    /// Its resource is gone. Retired and forgotten.
-    Gone,
 }
 
-/// `true` is [`GaugeLiveness::Live`], `false` is [`GaugeLiveness::Gone`].
+/// `true` is [`GaugeLiveness::Live`], `false` is [`GaugeLiveness::Stale`].
 impl From<bool> for GaugeLiveness {
     fn from(live: bool) -> Self {
         if live {
             Self::Live
         } else {
-            Self::Gone
+            Self::Stale
         }
     }
 }
@@ -906,6 +908,8 @@ pub enum LiveGaugeSeries<'a> {
         /// look it up — see the emit site's note.
         model: &'a str,
         api_key_name: Option<&'a str>,
+        /// The tokens gauge, as opposed to the requests one.
+        tokens: bool,
     },
 }
 
@@ -923,20 +927,6 @@ struct ConfigLabelState {
 /// production never approaches this; it is a safety valve against an
 /// unforeseen unbounded dimension pinning memory in every worker.
 const WORKER_CACHE_CAPACITY: usize = 1024;
-
-/// Cap on the retirable-series registry — the process-wide count of
-/// distinct rendered series across the gauge families that can outlive
-/// what they name. One entry per METRIC, so an api key with a budget
-/// takes five.
-///
-/// The bound that makes one number safe for all of them is that every
-/// dimension is CONFIGURED: api keys, and models collapsed to the
-/// configured set by `usage_attr::metric_model_label`. A caller-shaped
-/// dimension would break it — the registry is shared, so one family able
-/// to mint entries per request would fill the cap and silently stop every
-/// other family from being tracked, which is exactly the failure this
-/// whole mechanism exists to prevent.
-const RETIRABLE_CAPACITY: usize = 65_536;
 
 /// Separator joining label values into a worker-cache key — a control
 /// byte that no bounded label vocabulary contains. A value that DOES
@@ -1380,14 +1370,6 @@ impl Metrics {
         if map.contains_key(key.as_str()) {
             return;
         }
-        // Safety valve, same reasoning as `WORKER_CACHE_CAPACITY`: these
-        // series are bounded by the configured resources, but an unforeseen
-        // unbounded dimension must not pin memory here. Losing a
-        // registration only means that series is not retirable — never a
-        // wrong value.
-        if map.len() >= RETIRABLE_CAPACITY {
-            return;
-        }
         map.insert(
             Box::from(key.as_str()),
             RetirableSeries {
@@ -1435,12 +1417,12 @@ impl Metrics {
     /// presence flag whose documented cleared value is `0`, and that is
     /// what the guard `details_present == 1` is written against.
     ///
-    /// A retired series is counted once. A [`GaugeLiveness::Gone`] one is
-    /// dropped from the registry. A [`GaugeLiveness::Stale`] one stays
-    /// registered and is re-marked on every sweep while it stays stale:
-    /// a request that resolved the old names before the change can still
-    /// write the old series after it was retired, and a name can come back
-    /// — a rename reverted — and go stale a second time.
+    /// A retired series is counted once. It stays registered, and is
+    /// re-marked on every sweep while it stays stale: a request that
+    /// resolved the key before the change can still write the series after
+    /// it was retired, and the same labels can come back — a rename
+    /// reverted, a key restored — and go stale a second time. The recorder
+    /// keeps the series itself for as long.
     pub fn retire_stale_gauges<L: Into<GaugeLiveness>>(
         &self,
         is_live: impl Fn(LiveGaugeSeries<'_>) -> L,
@@ -1478,6 +1460,7 @@ impl Metrics {
                         api_key_id: series.label("api_key_id"),
                         model: series.label("model"),
                         api_key_name: name("api_key_name"),
+                        tokens: series.metric == M_RATELIMIT_REMAINING_TOKENS,
                     },
                 };
                 let liveness = is_live(view).into();
@@ -1504,9 +1487,7 @@ impl Metrics {
                     .collect();
                 metrics::gauge!(series.metric, labels).set(value);
                 series.retired = true;
-                if liveness == GaugeLiveness::Stale {
-                    keep.push((key, series));
-                }
+                keep.push((key, series));
             }
         });
         let mut map = self.inner.retirable.lock().expect("retirable registry");
@@ -1771,9 +1752,9 @@ impl Metrics {
 
     pub fn record_headroom_tokens(&self, before: u64, after: u64, saved: u64) {
         for (name, count) in [
-            ("aisix_headroom_tokens_before_total", before),
-            ("aisix_headroom_tokens_after_total", after),
-            ("aisix_headroom_tokens_saved_total", saved),
+            (M_HEADROOM_TOKENS_BEFORE_TOTAL, before),
+            (M_HEADROOM_TOKENS_AFTER_TOTAL, after),
+            (M_HEADROOM_TOKENS_SAVED_TOTAL, saved),
         ] {
             self.cached_counter(name, count, |_| {}, || metrics::counter!(name));
         }
@@ -2946,6 +2927,22 @@ impl Metrics {
         );
     }
 
+    /// Count one record queued without its captured content, because the
+    /// exporter's undelivered records already held as much as they may.
+    pub fn record_otlp_fanout_content_omitted(&self, exporter: &str) {
+        self.cached_counter(
+            M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL,
+            1,
+            |k| k.label(exporter),
+            || {
+                metrics::counter!(
+                    M_OTLP_FANOUT_CONTENT_OMITTED_TOTAL,
+                    "exporter" => exporter.to_string(),
+                )
+            },
+        );
+    }
+
     /// Count `records` telemetry records the fan-out lost, by exporter
     /// and by `reason` (`queue_full` / `worker_stopped` /
     /// `retries_exhausted` / `permanent_error`).
@@ -3266,6 +3263,11 @@ pub fn client_type_from_user_agent(user_agent: &str) -> &'static str {
         if ua.contains(needle) {
             return label;
         }
+    }
+    // The whole User-Agent of Node's built-in `fetch`; as a needle it would
+    // claim every product that names its Node version.
+    if ua == "node" {
+        return "node";
     }
     "other"
 }
@@ -5821,6 +5823,21 @@ mod tests {
                 ("Platform".to_owned(), "NaN".to_owned()),
                 ("Platform Eng".to_owned(), "45".to_owned()),
             ]
+        );
+    }
+
+    /// A deleted key's last requests write through the handles their workers
+    /// already hold, which never register again.
+    #[test]
+    fn a_deleted_keys_series_is_retired_however_late_it_is_written() {
+        let m = named_budget_metrics();
+        m.set_budget_gauges(named("Platform"), spend(40.0));
+        assert_eq!(m.retire_stale_gauges(|_| false), 2);
+        m.set_budget_gauges(named("Platform"), spend(41.0));
+        m.retire_stale_gauges(|_| false);
+        assert_eq!(
+            spent_by_team(&m),
+            vec![("Platform".to_owned(), "NaN".to_owned())]
         );
     }
 

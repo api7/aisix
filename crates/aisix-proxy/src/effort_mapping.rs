@@ -57,7 +57,7 @@ pub(crate) fn chat_request<'a>(request: &'a ChatFormat, model: &Model) -> Cow<'a
         }
         EffortAction::Remove => {
             let mut outbound = request.clone();
-            outbound.extra.remove("reasoning_effort");
+            outbound.extra.shift_remove("reasoning_effort");
             Cow::Owned(outbound)
         }
     }
@@ -95,10 +95,71 @@ pub(crate) fn anthropic_request<'a>(
     model: &Model,
 ) -> (Cow<'a, Value>, MappedEffort) {
     let carrier = json_carrier(body, "output_config", "effort");
-    if thinking_is_disabled(body) && matches!(resolve(carrier, model), EffortAction::Set(_)) {
-        return (Cow::Borrowed(body), MappedEffort::AsWritten);
+    let disabled = thinking_is_disabled(body);
+    let (mapped, outcome) = if disabled && matches!(resolve(carrier, model), EffortAction::Set(_)) {
+        (Cow::Borrowed(body), MappedEffort::AsWritten)
+    } else {
+        json_request(body, model, "output_config", "effort", carrier)
+    };
+    (message_efforts(mapped, model, disabled), outcome)
+}
+
+/// Apply the mapping to the efforts `system` messages set partway through
+/// the conversation. One that sets none is no request without an effort, so
+/// the `""` entry does not apply to it. A message left with neither content
+/// nor configuration is removed: it only carried the effort.
+fn message_efforts<'a>(body: Cow<'a, Value>, model: &Model, disabled: bool) -> Cow<'a, Value> {
+    let effort = |message: &Value| {
+        (message.get("role").and_then(Value::as_str) == Some("system"))
+            .then(|| message.pointer("/output_config/effort")?.as_str())
+            .flatten()
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_string)
+    };
+    let action = |message: &Value| {
+        let effort = effort(message)?;
+        match resolve(Carrier::Value(&effort), model) {
+            EffortAction::Keep => None,
+            EffortAction::Set(mapped) if disabled || mapped == effort => None,
+            EffortAction::Set(mapped) => Some(Some(Value::from(mapped))),
+            EffortAction::Remove => Some(None),
+        }
+    };
+    let messages = body.get("messages").and_then(Value::as_array);
+    if !messages.into_iter().flatten().any(|m| action(m).is_some()) {
+        return body;
     }
-    json_request(body, model, "output_config", "effort", carrier)
+    let mut body = body.into_owned();
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        messages.retain_mut(|message| {
+            let Some(mapped) = action(message) else {
+                return true;
+            };
+            let Some(config) = message["output_config"].as_object_mut() else {
+                return true;
+            };
+            match mapped {
+                Some(mapped) => {
+                    config.insert("effort".to_string(), mapped);
+                    return true;
+                }
+                None => config.shift_remove("effort"),
+            };
+            if !config.is_empty() {
+                return true;
+            }
+            if let Some(fields) = message.as_object_mut() {
+                fields.shift_remove("output_config");
+            }
+            match message.get("content") {
+                None | Some(Value::Null) => false,
+                Some(Value::String(text)) => !text.is_empty(),
+                Some(Value::Array(blocks)) => !blocks.is_empty(),
+                Some(_) => true,
+            }
+        });
+    }
+    Cow::Owned(body)
 }
 
 /// Whether the request turned reasoning off outright.
@@ -167,9 +228,9 @@ fn json_request<'a>(
                 .as_object_mut()
                 .expect("a non-object body reads as Foreign, which never reaches here");
             if let Some(Value::Object(nested)) = root.get_mut(parent) {
-                nested.remove(leaf);
+                nested.shift_remove(leaf);
                 if nested.is_empty() {
-                    root.remove(parent);
+                    root.shift_remove(parent);
                 }
             }
             (Cow::Owned(outbound), MappedEffort::Removed)
@@ -334,6 +395,33 @@ mod tests {
 
         let body = json!({"output_config": {"effort": "medium"}});
         assert_eq!(*anthropic_request(&body, &model).0, json!({}));
+    }
+
+    /// An effort a `system` message sets partway maps like the request's; a
+    /// message whose only purpose was a removed effort goes with it.
+    #[test]
+    fn maps_the_efforts_system_messages_set() {
+        let model = token_model();
+        let system = |content: serde_json::Value, effort: &str| json!({"role": "system", "content": content, "output_config": {"effort": effort}});
+        let body = json!({
+            "output_config": {"effort": "high"},
+            "messages": [
+                {"role": "user", "content": "hi"},
+                system(json!([]), "xl"),
+                system(json!([]), "medium"),
+                system(json!("be brief"), "medium"),
+                {"role": "system", "content": "no effort"},
+            ],
+        });
+        assert_eq!(
+            anthropic_request(&body, &model).0["messages"],
+            json!([
+                {"role": "user", "content": "hi"},
+                system(json!([]), "low"),
+                {"role": "system", "content": "be brief"},
+                {"role": "system", "content": "no effort"},
+            ])
+        );
     }
 
     /// `*` catches a present value with no entry of its own, loses to one

@@ -530,12 +530,14 @@ local tokens = tonumber(ARGV[3])
 local grace = tonumber(ARGV[4])
 local tpm_step = tonumber(ARGV[5])
 local tpd_step = tonumber(ARGV[6])
+-- First, so the slot is given back even when a token write fails, which
+-- aborts the script.
+redis.call('ZREM', prefix .. ':conc', member)
 local t = redis.call('TIME')
 local now = tonumber(t[1])
 if tokens > 0 then
   add_tokens(prefix, now, tokens, grace, tpm_step, tpd_step)
 end
-redis.call('ZREM', prefix .. ':conc', member)
 return 1
 "#
 );
@@ -773,7 +775,9 @@ impl RedisStore {
         }
     }
 
-    /// Mark Redis healthy again after a successful op (re-arms the warn).
+    /// Mark Redis healthy again after a successful acquire (re-arms the
+    /// warn). Only an acquire says so: a Redis out of memory refuses those
+    /// while the calls that free or read a bucket still go through.
     fn mark_ok(&self) {
         self.degraded_logged.store(false, Ordering::Relaxed);
     }
@@ -1050,13 +1054,19 @@ impl RateStore for RedisStore {
     }
 
     async fn commit(&self, key: &str, tokens: u64, member: &str, window_type: RateLimitWindowType) {
-        self.lease_members
-            .remove(&(key.to_string(), member.to_string()));
+        // Only a member that took a concurrency slot has an ownership entry.
+        let may_hold_remote_slot = self
+            .lease_members
+            .remove(&(key.to_string(), member.to_string()))
+            .is_some_and(|(_, ownership)| ownership != LeaseOwnership::LocalOnly);
         let prefix = self.bucket_prefix(key);
         let mut conn = match self.conn.acquire().await {
             Ok(c) => c,
             Err(e) => {
                 self.note_failure("commit", &e);
+                if may_hold_remote_slot {
+                    self.spawn_shared_release(key, member);
+                }
                 return self.local.commit(key, tokens, member, window_type).await;
             }
         };
@@ -1072,7 +1082,6 @@ impl RateStore for RedisStore {
             .await;
         match res {
             Ok(_) => {
-                self.mark_ok();
                 // Symmetric with `release`, and for the same reason: a
                 // reservation whose `acquire` fell back to the local
                 // store still holds a local concurrency slot, and this
@@ -1099,6 +1108,9 @@ impl RateStore for RedisStore {
             }
             Err(e) => {
                 self.note_failure("commit", &e);
+                if may_hold_remote_slot {
+                    self.spawn_shared_release(key, member);
+                }
                 self.local.commit(key, tokens, member, window_type).await;
             }
         }
@@ -1142,7 +1154,7 @@ impl RateStore for RedisStore {
             }
         };
         match invocation.invoke_async::<i64>(&mut conn).await {
-            Ok(_) => self.mark_ok(),
+            Ok(_) => {}
             Err(e) => {
                 self.note_failure("refund", &e);
                 if may_hold_remote_slot {
@@ -1167,6 +1179,12 @@ impl RateStore for RedisStore {
         if has_concurrency_slot && !matches!(ownership, Some(LeaseOwnership::LocalOnly)) {
             self.spawn_shared_release(key, member);
         }
+    }
+
+    /// The `ZREM` reaches Redis after the acquire it undoes: both travel on
+    /// the same multiplexed connection, and the acquire was queued first.
+    fn release_unanswered(&self, key: &str, member: &str) {
+        self.spawn_shared_release(key, member);
     }
 
     fn add_tokens(&self, key: &str, tokens: u64, window_type: RateLimitWindowType) {
@@ -1254,7 +1272,6 @@ impl RateStore for RedisStore {
             .await;
         match res {
             Ok(1) => {
-                self.mark_ok();
                 if matches!(ownership, LeaseOwnership::Unknown) {
                     self.lease_members.insert(
                         (key.to_string(), member.to_string()),
@@ -1265,9 +1282,8 @@ impl RateStore for RedisStore {
             }
             Ok(0) => {
                 // Redis did answer: the member itself is gone. This is not a
-                // backend outage, so clear any prior degradation marker while
-                // returning the definitive loss to the stream hold.
-                self.mark_ok();
+                // backend outage, so return the definitive loss to the stream
+                // hold.
                 if matches!(ownership, LeaseOwnership::ConfirmedRedis) {
                     StreamLeaseRefresh::Missing
                 } else {
@@ -1305,19 +1321,16 @@ impl RateStore for RedisStore {
             .invoke_async(&mut conn)
             .await;
         match reply {
-            Ok(v) => {
-                self.mark_ok();
-                Some(RateLimitStatus {
-                    rpm_limit: limits.rpm,
-                    rpm_used: v.first().copied().unwrap_or(0).max(0) as u64,
-                    rpm_reset_secs: v.get(3).copied().unwrap_or(0).max(0) as u64,
-                    tpm_limit: limits.tpm,
-                    tpm_used: v.get(1).copied().unwrap_or(0).max(0) as u64,
-                    tpm_reset_secs: v.get(4).copied().unwrap_or(0).max(0) as u64,
-                    concurrency_limit: limits.concurrency,
-                    in_flight: v.get(2).copied().unwrap_or(0).max(0) as u32,
-                })
-            }
+            Ok(v) => Some(RateLimitStatus {
+                rpm_limit: limits.rpm,
+                rpm_used: v.first().copied().unwrap_or(0).max(0) as u64,
+                rpm_reset_secs: v.get(3).copied().unwrap_or(0).max(0) as u64,
+                tpm_limit: limits.tpm,
+                tpm_used: v.get(1).copied().unwrap_or(0).max(0) as u64,
+                tpm_reset_secs: v.get(4).copied().unwrap_or(0).max(0) as u64,
+                concurrency_limit: limits.concurrency,
+                in_flight: v.get(2).copied().unwrap_or(0).max(0) as u32,
+            }),
             Err(e) => {
                 self.note_failure("peek", &e);
                 self.local.peek(key, limits).await

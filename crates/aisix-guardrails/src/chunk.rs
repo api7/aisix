@@ -32,19 +32,16 @@
 /// A whitespace-free run longer than `max_chars` is split mid-run rather
 /// than truncated: the entire token must still be evaluated (#448).
 /// Empty input yields no chunks, never `[""]`.
-pub(crate) fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+///
+/// The chunks borrow from `text` and each is cut when it is asked for: a long
+/// text is waiting on the provider while they are sent one by one.
+pub(crate) fn chunk_text(text: &str, max_chars: usize) -> impl Iterator<Item = &str> + Clone {
     debug_assert!(max_chars > 0, "max_chars must be positive");
-    if text.is_empty() || max_chars == 0 {
-        return Vec::new();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max_chars {
-        return vec![text.to_owned()];
-    }
-    let mut chunks: Vec<String> = Vec::new();
-    let mut start = 0usize;
-    while start < chars.len() {
-        let hard_end = (start + max_chars).min(chars.len());
+    let mut rest = if max_chars == 0 { "" } else { text };
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
         // Break after the last whitespace in the window so the separator
         // stays with the chunk it followed — dropping it would make the
         // concatenation lossy. Text with no whitespace (unspaced CJK prose)
@@ -52,20 +49,23 @@ pub(crate) fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
         // address or phone number, so such a value is not cut across two
         // calls. Neither in range means a long token: split it at the hard
         // limit rather than overshoot.
-        let end = if hard_end == chars.len() {
-            hard_end
-        } else {
-            let window = &chars[start..hard_end];
-            window
-                .iter()
-                .rposition(|c| c.is_whitespace())
-                .or_else(|| window.iter().rposition(|c| is_separator(*c)))
-                .map_or(hard_end, |i| start + i + 1)
+        let end = match rest.char_indices().nth(max_chars) {
+            None => rest.len(),
+            Some((hard_end, _)) => {
+                let window = &rest[..hard_end];
+                let last = |breaks: fn(char) -> bool| {
+                    let (at, c) = window.char_indices().rfind(|(_, c)| breaks(*c))?;
+                    Some(at + c.len_utf8())
+                };
+                last(char::is_whitespace)
+                    .or_else(|| last(is_separator))
+                    .unwrap_or(hard_end)
+            }
         };
-        chunks.push(chars[start..end].iter().collect());
-        start = end;
-    }
-    chunks
+        let (chunk, after) = rest.split_at(end);
+        rest = after;
+        Some(chunk)
+    })
 }
 
 /// A break point for text with no whitespace: CJK sentence and clause
@@ -87,9 +87,22 @@ pub(crate) fn is_blank(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
 }
 
+/// The window a kind scans a streamed response in, `configured` chars, kept
+/// short of the `cap` of one call: a window is due once it is full, so it ends
+/// with the delta that filled it, and at the cap those few chars over it would
+/// cost a call of their own every time.
+pub(crate) fn stream_window(configured: usize, cap: usize) -> usize {
+    const DELTA_CHARS: usize = 128;
+    configured.min(cap - DELTA_CHARS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chunk_text(text: &str, max_chars: usize) -> Vec<&str> {
+        crate::chunk::chunk_text(text, max_chars).collect()
+    }
 
     #[test]
     fn empty_input_yields_no_chunks() {

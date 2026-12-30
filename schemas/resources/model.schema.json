@@ -243,7 +243,7 @@
           "type": "array"
         },
         "timeout_ms": {
-          "description": "Per-call upstream deadline applied to each panel member and the judge. Set `0` or omit it to disable the ensemble-level deadline.",
+          "description": "Per-call upstream deadline applied to each panel member and the judge. When the judge's answer is streamed, it bounds connecting and the wait for each chunk instead of the whole answer. Set `0` or omit it to disable the ensemble-level deadline.",
           "format": "uint64",
           "minimum": 0.0,
           "type": "integer"
@@ -1253,7 +1253,7 @@
       "description": "Behavior when every routing target is unavailable because of runtime health or cooldown state.",
       "oneOf": [
         {
-          "description": "Return `503` with a fixed `Retry-After` hint.",
+          "description": "Return `503`. Its `Retry-After` is the shortest remaining cooldown, or `30` when no target is cooling down. A group with a single target still sends requests to it during its cooldown.",
           "enum": [
             "fail"
           ],

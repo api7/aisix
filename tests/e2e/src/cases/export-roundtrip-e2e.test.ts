@@ -382,16 +382,24 @@ describe("aisix export: etcd → export → file round-trip", () => {
       mcpSecret: "leak-mcp-secret-CCC333",
       guardrailApiKey: "leak-guardrail-apikey-DDD444",
       otlpHeader: "leak-otlp-header-EEE555",
+      nestedBodyField: "leak-nested-body-FFF666",
+      providerQuery: "leak-provider-query-GGG777",
+      mcpQuery: "leak-mcp-query-HHH888",
+      otlpQuery: "leak-otlp-query-III999",
     };
     try {
       await seed.createProviderKey({
         display_name: "noleak-pk",
         api_key: marker.providerApiKey,
-        request: { default_headers: { "x-tenant-token": marker.providerHeader } },
+        api_base: `https://provider.example.com/v1?api_key=${marker.providerQuery}`,
+        request: {
+          default_headers: { "x-tenant-token": marker.providerHeader },
+          default_body_fields: { search: { sources: [{ token: marker.nestedBodyField }] } },
+        },
       });
       await seed.update("mcp_servers", randomUUID(), {
         name: "noleak-mcp",
-        url: "https://mcp.example.com/mcp",
+        url: `https://mcp.example.com/mcp?region=eu&token=${marker.mcpQuery}`,
         auth_type: "bearer",
         secret: marker.mcpSecret,
       });
@@ -412,7 +420,7 @@ describe("aisix export: etcd → export → file round-trip", () => {
       await seed.createObservabilityExporter({
         name: "noleak-otlp",
         kind: "otlp_http",
-        endpoint: "https://otlp.example.com/v1/traces",
+        endpoint: `https://otlp.example.com/v1/traces?key=${marker.otlpQuery}`,
         headers: { "x-honeycomb-team": marker.otlpHeader },
       });
 
@@ -435,6 +443,7 @@ describe("aisix export: etcd → export → file round-trip", () => {
         expect(stderr, `secret leaked to stderr: ${field}`).not.toContain(value);
       }
       expect(yaml).toContain("${AISIXSECRET");
+      expect(yaml).toContain("https://mcp.example.com/mcp?region=eu&token=${AISIXSECRET");
       expect(yaml).not.toContain("$${AISIXSECRET");
       expect(stderr).toContain("secret value(s) were replaced");
 

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use aisix_gateway::content_part::{file_name_for, input_audio_format};
 use aisix_gateway::ChatFormat;
 use serde_json::{json, Map, Value};
 
@@ -69,7 +70,7 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
         ("minProperties", "min_properties"),
         ("maxProperties", "max_properties"),
     ] {
-        if let Some(v) = obj.remove(name).or_else(|| obj.remove(snake)) {
+        if let Some(v) = obj.shift_remove(name).or_else(|| obj.shift_remove(snake)) {
             let count = v
                 .as_u64()
                 .or_else(|| v.as_str()?.parse::<u64>().ok())
@@ -79,9 +80,21 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
             obj.insert(name.into(), count.into());
         }
     }
-    obj.remove("propertyOrdering");
-    obj.remove("property_ordering");
+    let ordering = obj
+        .shift_remove("propertyOrdering")
+        .or_else(|| obj.shift_remove("property_ordering"));
     if let Some(Value::Object(properties)) = obj.get_mut("properties") {
+        // JSON Schema has no ordering of its own: both sides write an
+        // object's members in the order the schema lists them.
+        if let Some(ordering) = ordering.as_ref().and_then(Value::as_array) {
+            let mut rest = std::mem::take(properties);
+            for name in ordering.iter().filter_map(Value::as_str) {
+                if let Some((name, prop)) = rest.shift_remove_entry(name) {
+                    properties.insert(name, prop);
+                }
+            }
+            properties.extend(rest);
+        }
         for prop in properties.values_mut() {
             *prop = json_schema(prop.take())?;
         }
@@ -89,7 +102,27 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
     if let Some(items) = obj.get_mut("items") {
         *items = json_schema(items.take())?;
     }
-    if let Some(mut options) = obj.remove("anyOf").or_else(|| obj.remove("any_of")) {
+    if let Some(others) = obj
+        .shift_remove("additionalProperties")
+        .or_else(|| obj.shift_remove("additional_properties"))
+    {
+        obj.insert("additionalProperties".into(), json_schema(others)?);
+    }
+    // Vertex AI's spelling of shared definitions.
+    if let Some(mut defs) = obj.shift_remove("defs") {
+        for def in defs.as_object_mut().into_iter().flat_map(Map::values_mut) {
+            *def = json_schema(def.take())?;
+        }
+        obj.insert("$defs".into(), defs);
+    }
+    if let Some(Value::String(target)) = obj.shift_remove("ref") {
+        let target = target.replacen("#/defs/", "#/$defs/", 1);
+        obj.insert("$ref".into(), target.into());
+    }
+    if let Some(mut options) = obj
+        .shift_remove("anyOf")
+        .or_else(|| obj.shift_remove("any_of"))
+    {
         if let Some(options) = options.as_array_mut() {
             for option in options {
                 *option = json_schema(option.take())?;
@@ -97,7 +130,7 @@ fn json_schema(mut schema: Value) -> Result<Value, ProxyError> {
         }
         obj.insert("anyOf".into(), options);
     }
-    if obj.remove("nullable") == Some(Value::Bool(true)) {
+    if obj.shift_remove("nullable") == Some(Value::Bool(true)) {
         if let Some(ty) = obj.get_mut("type") {
             *ty = json!([ty, "null"]);
         }
@@ -132,11 +165,16 @@ fn media(part: &Value) -> Result<Option<Value>, ProxyError> {
     let Some(data) = inline.or(file) else {
         return Ok(None);
     };
-    let mime = field(data, "mimeType", "mime_type")
-        .and_then(Value::as_str)
-        .unwrap_or("application/octet-stream");
+    let declared = field(data, "mimeType", "mime_type").and_then(Value::as_str);
+    let mime = declared.unwrap_or("application/octet-stream");
     let url = if inline.is_some() {
-        format!("data:{mime};base64,{}", string(data, "data")?)
+        let bytes = string(data, "data")?;
+        if let Some(format) = input_audio_format(mime) {
+            return Ok(Some(
+                json!({"type":"input_audio","input_audio":{"data":bytes,"format":format}}),
+            ));
+        }
+        format!("data:{mime};base64,{bytes}")
     } else {
         field(data, "fileUri", "file_uri")
             .and_then(Value::as_str)
@@ -146,9 +184,18 @@ fn media(part: &Value) -> Result<Option<Value>, ProxyError> {
     Ok(Some(if mime.starts_with("image/") {
         json!({"type":"image_url","image_url":{"url":url}})
     } else if inline.is_some() {
-        json!({"type":"file","file":{"file_data":url}})
+        let mut file = json!({"file_data":url});
+        if let Some(name) = file_name_for(mime) {
+            file["filename"] = name.into();
+        }
+        json!({"type":"file","file":file})
     } else {
-        json!({"type":"file","file":{"file_id":url}})
+        // The declared type wins over what the URL's server reports.
+        let mut file = json!({"file_id":url});
+        if let Some(mime) = declared {
+            file["format"] = mime.into();
+        }
+        json!({"type":"file","file":file})
     }))
 }
 
@@ -160,6 +207,9 @@ fn content(blocks: Vec<Value>) -> Value {
     }
 }
 
+/// What a server-side tool ran and what it returned: code execution, and the
+/// calls Google's other built-in tools make (`toolCall`) with their results
+/// (`toolResponse`), which a client echoes back.
 pub(super) fn execution_slot(part: &Value) -> Option<(&'static str, &'static str)> {
     execution_slots(part).next()
 }
@@ -170,6 +220,10 @@ fn execution_slots(part: &Value) -> impl Iterator<Item = (&'static str, &'static
         ("executable_code", "code"),
         ("codeExecutionResult", "output"),
         ("code_execution_result", "output"),
+        ("toolCall", "args"),
+        ("tool_call", "args"),
+        ("toolResponse", "response"),
+        ("tool_response", "response"),
     ]
     .into_iter()
     .filter(|&(key, child)| part.get(key).and_then(|v| present(v, child)).is_some())
@@ -181,6 +235,26 @@ pub(super) fn contents(body: &Value) -> &[Value] {
             .map(Vec::as_slice)
             .unwrap_or_else(|| std::slice::from_ref(v))
     })
+}
+
+/// Write a lone part in `parts`, which Google reads as a list of one, as that
+/// list, the shape every reader of a turn expects.
+pub(super) fn list_parts(body: &mut Value) {
+    let list = |turn: &mut Value| {
+        if let Some(parts) = turn.get_mut("parts").filter(|p| p.is_object()) {
+            *parts = Value::Array(vec![parts.take()]);
+        }
+    };
+    for name in ["systemInstruction", "system_instruction"] {
+        if let Some(system) = body.get_mut(name) {
+            list(system);
+        }
+    }
+    match body.get_mut("contents") {
+        Some(Value::Array(turns)) => turns.iter_mut().for_each(list),
+        Some(turn) => list(turn),
+        None => {}
+    }
 }
 
 /// The generateContent request a countTokens body asks about: the body
@@ -198,7 +272,7 @@ pub(super) fn counted_request(mut body: Value) -> Value {
         Some(mut request) => {
             // The path names the model.
             if let Some(fields) = request.as_object_mut() {
-                fields.remove("model");
+                fields.shift_remove("model");
             }
             request
         }
@@ -227,9 +301,48 @@ fn request_parts(body: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|turn| turn["parts"].as_array().into_iter().flatten())
 }
 
+/// The calls of one function that no result has answered yet. A result names
+/// its call by id, or answers the earliest one.
+#[derive(Default)]
+struct PendingCalls {
+    /// Ids in call order, `None` once answered.
+    calls: Vec<Option<String>>,
+    /// Every call before this one is answered.
+    first: usize,
+    /// Where each id is still pending in `calls`, earliest first.
+    by_id: HashMap<String, VecDeque<usize>>,
+}
+
+impl PendingCalls {
+    fn push(&mut self, id: String) {
+        let at = self.calls.len();
+        self.by_id.entry(id.clone()).or_default().push_back(at);
+        self.calls.push(Some(id));
+    }
+
+    /// Answer the earliest pending call named `id`, if there is one.
+    fn answer(&mut self, id: &str) {
+        if let Some(at) = self.by_id.get_mut(id).and_then(VecDeque::pop_front) {
+            self.calls[at] = None;
+        }
+    }
+
+    /// Answer the earliest pending call and return its id.
+    fn answer_first(&mut self) -> Option<String> {
+        while let Some(call) = self.calls.get_mut(self.first) {
+            self.first += 1;
+            if let Some(id) = call.take() {
+                self.by_id.get_mut(&id).and_then(VecDeque::pop_front);
+                return Some(id);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 struct History<'a> {
-    pending: HashMap<String, VecDeque<String>>,
+    pending: HashMap<String, PendingCalls>,
     explicit_ids: HashSet<&'a str>,
     next: usize,
 }
@@ -268,7 +381,7 @@ impl History<'_> {
                 self.pending
                     .entry(name.into())
                     .or_default()
-                    .push_back(id.clone());
+                    .push(id.clone());
                 let mut call = json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
                 if let Some(signature) = field(part, "thoughtSignature", "thought_signature") {
                     call["extra_content"] = json!({"google":{"thought_signature":signature}});
@@ -285,14 +398,12 @@ impl History<'_> {
                 }
             } else if let Some(result) = field(part, "functionResponse", "function_response") {
                 let name = string(result, "name")?;
-                let queue = self.pending.entry(name.into()).or_default();
+                let calls = self.pending.entry(name.into()).or_default();
                 let id = if let Some(id) = result.get("id").and_then(Value::as_str) {
-                    if let Some(i) = queue.iter().position(|v| v == id) {
-                        queue.remove(i);
-                    }
+                    calls.answer(id);
                     id.to_owned()
                 } else {
-                    queue.pop_front().ok_or_else(|| {
+                    calls.answer_first().ok_or_else(|| {
                         invalid(format!(
                             "functionResponse has no matching functionCall for {name}"
                         ))
@@ -330,9 +441,10 @@ impl History<'_> {
                 }
             } else if execution_slot(part).is_some() {
                 for (key, child) in execution_slots(part).filter(|_| policy_view) {
-                    if let Some(text) = part[key][child].as_str() {
-                        execution_text.push('\n');
-                        execution_text.push_str(text);
+                    execution_text.push('\n');
+                    match &part[key][child] {
+                        Value::String(text) => execution_text.push_str(text),
+                        other => execution_text.push_str(&other.to_string()),
                     }
                 }
             } else if let Some(block) = media(part)? {
@@ -346,7 +458,13 @@ impl History<'_> {
             blocks.push(json!({"type":"text","text":execution_text}));
         }
         if !blocks.is_empty() || !calls.is_empty() || !thoughts.is_empty() {
-            let mut msg = json!({"role":role,"content":if blocks.is_empty() {Value::Null} else {content(blocks)}});
+            // Chat Completions requires `content` of a turn without calls.
+            let content = match blocks.is_empty() {
+                false => content(blocks),
+                true if calls.is_empty() => "".into(),
+                true => Value::Null,
+            };
+            let mut msg = json!({"role":role,"content":content});
             if !calls.is_empty() {
                 msg["tool_calls"] = calls.into();
             }
@@ -423,7 +541,10 @@ pub(crate) fn translate(
         ("logprobs", "logprobs", "top_logprobs"),
         ("seed", "seed", "seed"),
     ] {
-        if let Some(v) = field(cfg, camel, snake) {
+        // An empty stop list is none; Chat Completions takes no empty one.
+        let value = field(cfg, camel, snake)
+            .filter(|v| key != "stop" || v.as_array().is_none_or(|stops| !stops.is_empty()));
+        if let Some(v) = value {
             req[key] = match key {
                 "temperature" | "top_p" | "presence_penalty" | "frequency_penalty" => {
                     let n = number(v)
@@ -432,8 +553,14 @@ pub(crate) fn translate(
                     Value::Number(n)
                 }
                 "max_tokens" | "n" | "top_logprobs" | "seed" => {
+                    // ProtoJSON writes an integer as `256.0` or "256" too.
                     let n = v
                         .as_i64()
+                        .or_else(|| {
+                            v.as_f64()
+                                .filter(|n| n.fract() == 0.0 && n.abs() < i64::MAX as f64)
+                                .map(|n| n as i64)
+                        })
                         .or_else(|| v.as_str()?.parse::<i64>().ok())
                         .ok_or_else(|| invalid(format!("expected integer for {camel}")))?;
                     Value::from(n)
@@ -460,7 +587,7 @@ pub(crate) fn translate(
             .map(str::to_ascii_lowercase)
             .collect();
         if req["modalities"] == json!([]) {
-            req.as_object_mut().unwrap().remove("modalities");
+            req.as_object_mut().unwrap().shift_remove("modalities");
         }
     }
     let mime = field(cfg, "responseMimeType", "response_mime_type").and_then(Value::as_str);
@@ -483,6 +610,14 @@ pub(crate) fn translate(
     if let Some(level) = field(thinking, "thinkingLevel", "thinking_level").and_then(Value::as_str)
     {
         req["reasoning_effort"] = level.to_ascii_lowercase().into();
+    }
+    // `unspecified` is no tier, and any other value has no Chat Completions
+    // counterpart.
+    let tier = field(body, "serviceTier", "service_tier").and_then(Value::as_str);
+    match tier.map(str::to_ascii_lowercase).as_deref() {
+        Some(tier @ ("flex" | "priority")) => req["service_tier"] = tier.into(),
+        Some("standard") => req["service_tier"] = "default".into(),
+        _ => {}
     }
     if let Some(tools) = present(body, "tools") {
         let mut declarations = Vec::new();
@@ -515,7 +650,8 @@ pub(crate) fn translate(
         .and_then(|cfg| field(cfg, "functionCallingConfig", "function_calling_config"))
     {
         let names = field(config, "allowedFunctionNames", "allowed_function_names");
-        let choice = match config.get("mode").and_then(Value::as_str).unwrap_or("AUTO") {
+        let mode = config.get("mode").and_then(Value::as_str);
+        let choice = match mode.unwrap_or("AUTO").to_ascii_uppercase().as_str() {
             "ANY" if names.is_some_and(|n| n.as_array().is_some_and(|a| a.len() == 1)) => {
                 json!({"type":"function","function":{"name":names.unwrap()[0]}})
             }
@@ -533,7 +669,11 @@ pub(crate) fn translate(
             "NONE" => json!("none"),
             _ => return Err(invalid("unknown functionCallingConfig.mode")),
         };
-        req["tool_choice"] = choice;
+        // Chat Completions refuses a `tool_choice` without `tools`; Google's
+        // own tools have no place there.
+        if req.get("tools").is_some() {
+            req["tool_choice"] = choice;
+        }
     }
     let mut chat: ChatFormat = serde_json::from_value(req).map_err(|e| invalid(e.to_string()))?;
     chat.translated_from_other_api = true;
@@ -683,7 +823,7 @@ pub(crate) fn with_model_effort<'a>(
             changed[generation][thinking]
                 .as_object_mut()
                 .unwrap()
-                .remove(level);
+                .shift_remove(level);
             Cow::Owned(changed)
         }
         EffortAction::Remove => Cow::Borrowed(body),
@@ -715,5 +855,42 @@ mod tests {
             ]}
         ]}));
         assert!(read.contains("ARGUMENT"), "{read}");
+    }
+
+    /// Any mix of calls, results by id and results without one is matched as
+    /// by a queue that is searched from the front.
+    #[test]
+    fn pending_calls_match_results_in_queue_order() {
+        for seed in 1..200u64 {
+            let mut state = seed;
+            let mut next = |bound: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % bound
+            };
+            let mut calls = PendingCalls::default();
+            let mut queue = VecDeque::new();
+            for _ in 0..200 {
+                let id = format!("call_{}", next(6));
+                match next(3) {
+                    0 => {
+                        calls.push(id.clone());
+                        queue.push_back(id);
+                    }
+                    1 => {
+                        calls.answer(&id);
+                        if let Some(at) = queue.iter().position(|pending| *pending == id) {
+                            queue.remove(at);
+                        }
+                    }
+                    _ => assert_eq!(calls.answer_first(), queue.pop_front(), "seed {seed}"),
+                }
+            }
+            while let Some(id) = queue.pop_front() {
+                assert_eq!(calls.answer_first(), Some(id), "seed {seed}");
+            }
+            assert_eq!(calls.answer_first(), None);
+        }
     }
 }

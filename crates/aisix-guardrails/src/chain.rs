@@ -88,13 +88,13 @@ enum Asked {
     /// All, at a call site with no channel to write a mask back: what a mask
     /// is asked for is recorded as `mask_unsupported`.
     Unmaskable,
-    /// Those that do not moderate by the segment pass.
+    /// Those that do not answer by a segment pass.
     BesideSegments,
 }
 
 impl Asked {
     fn asks(self, m: &ChainMember) -> bool {
-        self != Self::BesideSegments || !m.guardrail.moderates_segments()
+        self != Self::BesideSegments || !m.guardrail.judged_by_segments()
     }
 }
 
@@ -249,6 +249,17 @@ impl GuardrailChain {
             audit: None,
             ..self.clone()
         }
+    }
+
+    /// Whether an enforced member masks response text by asking a script or a
+    /// service, which the chain's local [`Guardrail::redact_output_text`]
+    /// does not reproduce.
+    pub fn masks_output_remotely(&self) -> bool {
+        self.members.iter().any(|m| {
+            m.applies(false)
+                && m.guardrail.moderates_segments()
+                && m.guardrail.stream_output_policy().holds_back()
+        })
     }
 
     /// The similarity scores recorded on this request so far
@@ -417,7 +428,7 @@ impl GuardrailChain {
                 let text = input
                     .messages
                     .iter()
-                    .map(crate::message_scan_text)
+                    .map(crate::message_rule_text)
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -516,8 +527,9 @@ impl GuardrailChain {
     }
 
     /// [`Guardrail::check_input_observed`] over the members that do not
-    /// moderate by the segment pass, for a call site that runs that pass
-    /// beside it ([`Guardrail::moderate_joined_segments`]).
+    /// answer by a segment pass, for a call site that runs both passes
+    /// beside it ([`Guardrail::check_local_segments`],
+    /// [`Guardrail::moderate_joined_segments`]).
     pub async fn check_input_beside_segments(
         &self,
         req: &ChatFormat,
@@ -748,6 +760,10 @@ fn record_execution(
             _ => result,
         };
         audit.record(&member.name, phase, action, error_type, elapsed, counts);
+    }
+    // A member that could not check one text still masks the others.
+    if let (Some(audit), "bypassed", true, Some(counts)) = (to.audit, result, masked, counts) {
+        audit.record(&member.name, phase, "masked", None, elapsed, counts);
     }
 }
 
@@ -1250,6 +1266,12 @@ impl Guardrail for GuardrailChain {
         (verdict, hits)
     }
 
+    fn refuses_output_without_text(&self) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.guardrail.refuses_output_without_text())
+    }
+
     fn moderates_segments(&self) -> bool {
         self.members
             .iter()
@@ -1269,6 +1291,16 @@ impl Guardrail for GuardrailChain {
     fn check_local_segments(
         &self,
         segments: &[ScanSegment],
+        input: bool,
+    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
+        self.check_local_segments_besides(segments, &[], input)
+    }
+
+    /// Each member leaves out its own, so what is recorded is what is returned.
+    fn check_local_segments_besides(
+        &self,
+        segments: &[ScanSegment],
+        counted: &[ScanSegment],
         input: bool,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let phase = if input { "input" } else { "output" };
@@ -1292,7 +1324,8 @@ impl Guardrail for GuardrailChain {
                     segments
                 };
             let started = Instant::now();
-            let (verdict, member_hits) = m.guardrail.check_local_segments(view, input);
+            let (verdict, member_hits) =
+                (m.guardrail).check_local_segments_besides(view, counted, input);
             if !verdict.is_block() {
                 if let Some(counts) = unwritable_mask_counts(m.guardrail.as_ref(), view, input) {
                     record_unplaced(self.recorders(), m, phase, started, &counts);
@@ -1549,6 +1582,16 @@ impl Guardrail for GuardrailChain {
             self.members.iter().filter(|m| m.guardrail.redacts_output()),
             false,
             self.audit.as_deref(),
+        )
+    }
+
+    /// The text was masked, and its hits recorded, where it first appeared.
+    fn redact_output_echo(&self, text: &str) -> Option<Redaction> {
+        fold_redactions(
+            text,
+            self.members.iter().filter(|m| m.guardrail.redacts_output()),
+            false,
+            None,
         )
     }
 }

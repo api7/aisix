@@ -1,5 +1,14 @@
+import { createHash } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { EtcdClient, spawnApp, type SpawnedApp } from "../harness/index.js";
+import {
+  EtcdClient,
+  ProxyClient,
+  SeedClient,
+  spawnApp,
+  startOpenAiUpstream,
+  waitConfigPropagation,
+  type SpawnedApp,
+} from "../harness/index.js";
 import { harnessRequest } from "../harness/http.js";
 
 describe("livez e2e: public liveness route is /livez and /health is gone", () => {
@@ -67,6 +76,133 @@ describe("livez e2e: public liveness route is /livez and /health is gone", () =>
     // down — it must never be "unhealthy".
     expect(body.status).not.toBe("unhealthy");
     expect(Array.isArray(body.models)).toBe(true);
+  });
+
+  test("admin /admin/v1/health counts failures of every endpoint", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+
+    const upstream = await startOpenAiUpstream({
+      status: 503,
+      errorBody: { error: { message: "overloaded", type: "server_error" } },
+    });
+    try {
+      const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+      const pk = await seed.createProviderKey({
+        display_name: "failing-pk",
+        api_key: "sk-mock",
+        api_base: `${upstream.baseUrl}/v1`,
+      });
+      const bodies: Record<string, Record<string, unknown>> = {
+        "chat/completions": { messages: [{ role: "user", content: "hi" }] },
+        messages: { max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+        responses: { input: "hi" },
+        embeddings: { input: "hi" },
+      };
+      const name = (endpoint: string) => `failing-${endpoint.replace("/", "-")}`;
+      for (const endpoint of Object.keys(bodies)) {
+        await seed.createModel({
+          display_name: name(endpoint),
+          provider: "openai",
+          model_name: "m",
+          provider_key_id: pk.id,
+          ...(endpoint === "embeddings" ? { embedding: { dimensions: 2 } } : {}),
+        });
+      }
+      const caller = "sk-health-failures";
+      await seed.createApiKey({
+        key_hash: createHash("sha256").update(caller).digest("hex"),
+        allowed_models: ["*"],
+      });
+      const proxy = new ProxyClient(app.proxyUrl, caller);
+      await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+
+      for (const [endpoint, body] of Object.entries(bodies)) {
+        for (let i = 0; i < 4; i++) {
+          const res = await fetch(`${app.proxyUrl}/v1/${endpoint}`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${caller}`, "content-type": "application/json" },
+            body: JSON.stringify({ model: name(endpoint), ...body }),
+          });
+          expect(res.status, await res.text()).toBeGreaterThanOrEqual(500);
+        }
+      }
+
+      const res = await harnessRequest(`${app.adminUrl}/admin/v1/health`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${app.adminKey}` },
+      });
+      const { models } = (await res.body.json()) as { models: Array<{ name: string; health: number }> };
+      for (const endpoint of Object.keys(bodies)) {
+        expect(models.find((m) => m.name === name(endpoint))?.health, endpoint).toBeGreaterThan(0);
+      }
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  test("admin /admin/v1/health does not count errors about the request itself", async (ctx) => {
+    if (!etcdReachable || !app) {
+      ctx.skip();
+      return;
+    }
+
+    const error = { message: "too long", type: "invalid_request_error", code: "context_length_exceeded" };
+    const upstream = await startOpenAiUpstream({ nonStreamBody: { error } });
+    try {
+      const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+      const pk = await seed.createProviderKey({
+        display_name: "too-long-pk",
+        api_key: "sk-mock",
+        api_base: `${upstream.baseUrl}/v1`,
+        // `/v1/responses` goes out as a chat request.
+        apis: { chat_completions: {} },
+      });
+      const bodies: Record<string, Record<string, unknown>> = {
+        "chat/completions": { messages: [{ role: "user", content: "hi" }] },
+        messages: { max_tokens: 8, messages: [{ role: "user", content: "hi" }] },
+        responses: { input: "hi" },
+      };
+      const name = (endpoint: string) => `too-long-${endpoint.replace("/", "-")}`;
+      for (const endpoint of Object.keys(bodies)) {
+        await seed.createModel({
+          display_name: name(endpoint),
+          provider: "openai",
+          model_name: "m",
+          provider_key_id: pk.id,
+        });
+      }
+      const caller = "sk-health-too-long";
+      await seed.createApiKey({
+        key_hash: createHash("sha256").update(caller).digest("hex"),
+        allowed_models: ["*"],
+      });
+      const proxy = new ProxyClient(app.proxyUrl, caller);
+      await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+
+      for (const [endpoint, body] of Object.entries(bodies)) {
+        for (let i = 0; i < 4; i++) {
+          const res = await fetch(`${app.proxyUrl}/v1/${endpoint}`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${caller}`, "content-type": "application/json" },
+            body: JSON.stringify({ model: name(endpoint), ...body }),
+          });
+          expect(await res.text()).toContain("too long");
+        }
+      }
+
+      const res = await harnessRequest(`${app.adminUrl}/admin/v1/health`, {
+        method: "GET",
+        headers: { authorization: `Bearer ${app.adminKey}` },
+      });
+      const { models } = (await res.body.json()) as { models: Array<{ name: string; health: number }> };
+      const health = Object.keys(bodies).map((e) => models.find((m) => m.name === name(e))?.health);
+      expect(health).toEqual([0, 0, 0]);
+    } finally {
+      await upstream.close();
+    }
   });
 
   test("proxy and admin /readyz report ready once config is applied (#591)", async (ctx) => {

@@ -290,7 +290,9 @@ impl RoutingTarget {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum WhenAllUnavailablePolicy {
-    /// Return `503` with a fixed `Retry-After` hint.
+    /// Return `503`. Its `Retry-After` is the shortest remaining cooldown,
+    /// or `30` when no target is cooling down. A group with a single target
+    /// still sends requests to it during its cooldown.
     #[default]
     Fail,
     /// Try every target in declaration order even when all of them are

@@ -17,7 +17,9 @@ import {
 // probabilities (`null` where the wire's field is nullable, `[]` where it is
 // an array); one it left alone keeps them. Each surface is driven twice: on
 // a model with a masking `pii` row, and on the same upstream answer with no
-// guardrail, where the value is in the log probabilities.
+// guardrail, where the value is in the log probabilities. The fields some
+// upstreams repeat a choice's text in, `raw_output` and `token_ids`, follow
+// the text the same way, and a streamed choice's `message` is left out.
 
 const CALLER = "sk-mask-logprobs-e2e";
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -26,6 +28,7 @@ const EMAIL = "jane.doe@example.com";
 const FILLER = "The quarterly report covers revenue, staffing and the plan for the next year. ";
 const TEXT = `${FILLER}Mail ${EMAIL} now. ${FILLER}${FILLER}${FILLER}`;
 const CLEAN = "Nothing to hide here.";
+const MASKED_TOKEN = 471147;
 // The text in pieces, one of them the whole address, each with its token.
 const PIECES = [FILLER, "Mail ", EMAIL, " now. ", FILLER, FILLER, FILLER];
 
@@ -56,20 +59,52 @@ const chatBody = {
   object: "chat.completion",
   model: "gpt-4o-mini",
   choices: [
-    { index: 0, message: { role: "assistant", content: TEXT }, finish_reason: "stop", logprobs: { content: PIECES.map(chatToken), refusal: null } },
-    { index: 1, message: { role: "assistant", content: CLEAN }, finish_reason: "stop", logprobs: { content: [chatToken(CLEAN)], refusal: null } },
+    { index: 0, message: { role: "assistant", content: TEXT }, finish_reason: "stop", logprobs: { content: PIECES.map(chatToken), refusal: null }, raw_output: TEXT, token_ids: [MASKED_TOKEN] },
+    { index: 1, message: { role: "assistant", content: CLEAN }, finish_reason: "stop", logprobs: { content: [chatToken(CLEAN)], refusal: null }, raw_output: CLEAN, token_ids: [7] },
   ],
   usage: { prompt_tokens: 5, completion_tokens: 40, total_tokens: 45 },
 };
-const chatChunk = (delta: Ev, logprobs: unknown, finish: string | null = null) =>
-  `data: ${JSON.stringify({ id: "chatcmpl-lp", object: "chat.completion.chunk", model: "gpt-4o-mini", choices: [{ index: 0, delta, finish_reason: finish, logprobs }] })}\n\n`;
+// The text the upstream made the answer out of says more than the answer.
+const chatRawBody = {
+  ...chatBody,
+  choices: [{ index: 0, message: { role: "assistant", content: CLEAN }, finish_reason: "stop", raw_output: TEXT, token_ids: [MASKED_TOKEN] }, chatBody.choices[0]],
+};
+const chatChunk = (delta: Ev, logprobs: unknown, finish: string | null = null, extra: Ev = {}) =>
+  `data: ${JSON.stringify({ id: "chatcmpl-lp", object: "chat.completion.chunk", model: "gpt-4o-mini", choices: [{ index: 0, delta, finish_reason: finish, logprobs, ...extra }] })}\n\n`;
 // The address shares its chunk with text the first window releases only in
 // part, so the rest of that chunk is held with the chunk's log probabilities.
-const CHAT_PIECES = [FILLER, "Mail ", `${EMAIL} now. ${FILLER}${FILLER}`, FILLER];
+const CHAT_PIECES = [FILLER, "Mail ", `${EMAIL} now. ${FILLER}${FILLER}`, ...Array<string>(12).fill(FILLER)];
 const chatFrames = [
   chatChunk({ role: "assistant" }, null),
-  ...CHAT_PIECES.map((p) => chatChunk({ content: p }, { content: [chatToken(p)], refusal: null })),
+  // Each chunk's `message` repeats the answer so far.
+  ...CHAT_PIECES.map((p, i) => chatChunk({ content: p }, { content: [chatToken(p)], refusal: null }, null, {
+    message: { role: "assistant", content: CHAT_PIECES.slice(0, i + 1).join("") },
+    ...(p.includes(EMAIL) ? { token_ids: [MASKED_TOKEN] } : {}),
+  })),
   chatChunk({}, null, "stop"),
+  "data: [DONE]\n\n",
+];
+
+// A tool call whose arguments carry the address, with its tokens in the
+// choice's log probabilities.
+const CALL_PIECES = ['{"to":"', EMAIL, '"}'];
+const toolCall = (args: string) => ({ index: 0, id: "call_lp", type: "function", function: { name: "send_mail", arguments: args } });
+const toolBody = {
+  ...chatBody,
+  choices: [
+    {
+      index: 0,
+      message: { role: "assistant", content: null, tool_calls: [{ ...toolCall(CALL_PIECES.join("")), index: undefined }] },
+      finish_reason: "tool_calls",
+      logprobs: { content: CALL_PIECES.map(chatToken), refusal: null },
+    },
+    chatBody.choices[1],
+  ],
+};
+const toolFrames = [
+  chatChunk({ role: "assistant" }, null),
+  ...CALL_PIECES.map((p) => chatChunk({ tool_calls: [toolCall(p)] }, { content: [chatToken(p)], refusal: null })),
+  chatChunk({}, null, "tool_calls"),
   "data: [DONE]\n\n",
 ];
 
@@ -78,10 +113,15 @@ const completionsBody = {
   object: "text_completion",
   model: "gpt-3.5-turbo-instruct",
   choices: [
-    { index: 0, text: TEXT, finish_reason: "stop", logprobs: { tokens: PIECES, token_logprobs: PIECES.map(() => -0.1), top_logprobs: PIECES.map((p) => ({ [p]: -0.1 })), text_offset: [0] } },
-    { index: 1, text: CLEAN, finish_reason: "stop", logprobs: { tokens: [CLEAN], token_logprobs: [-0.1], top_logprobs: [{ [CLEAN]: -0.1 }], text_offset: [0] } },
+    { index: 0, text: TEXT, finish_reason: "stop", logprobs: { tokens: PIECES, token_logprobs: PIECES.map(() => -0.1), top_logprobs: PIECES.map((p) => ({ [p]: -0.1 })), text_offset: [0] }, raw_output: TEXT, token_ids: [MASKED_TOKEN] },
+    { index: 1, text: CLEAN, finish_reason: "stop", logprobs: { tokens: [CLEAN], token_logprobs: [-0.1], top_logprobs: [{ [CLEAN]: -0.1 }], text_offset: [0] }, raw_output: CLEAN, token_ids: [7] },
   ],
   usage: { prompt_tokens: 5, completion_tokens: 40, total_tokens: 45 },
+};
+
+const completionsRawBody = {
+  ...completionsBody,
+  choices: [{ index: 0, text: CLEAN, finish_reason: "stop", raw_output: TEXT, token_ids: [MASKED_TOKEN] }, completionsBody.choices[0]],
 };
 
 const message = (text: string, tokens: string[]) => ({
@@ -183,7 +223,13 @@ const SURFACES: Record<string, Surface> = {
     send: (app, m) => post(app, "/v1/chat/completions", chatReq(m, false)),
     masked: (raw) => [at(json(raw), "choices", 0, "logprobs")],
     empty: null,
-    kept: (raw) => [at(json(raw), "choices", 1, "logprobs")],
+    kept: (raw) => [at(json(raw), "choices", 1)],
+  },
+  "chat-raw-output": {
+    upstream: { nonStreamBody: chatRawBody },
+    send: (app, m) => post(app, "/v1/chat/completions", chatReq(m, false)),
+    masked: (raw) => [at(json(raw), "choices", 0, "raw_output"), at(json(raw), "choices", 0, "token_ids")],
+    empty: undefined,
   },
   "chat-stream": {
     upstream: { rawStreamFrames: chatFrames },
@@ -195,13 +241,33 @@ const SURFACES: Record<string, Surface> = {
         .filter((e) => at(e, "choices", 0, "delta", "content") === FILLER)
         .map((e) => at(e, "choices", 0, "logprobs")),
   },
+  "chat-tool-call": {
+    upstream: { nonStreamBody: toolBody },
+    send: (app, m) => post(app, "/v1/chat/completions", chatReq(m, false)),
+    masked: (raw) => [at(json(raw), "choices", 0, "logprobs")],
+    empty: null,
+    kept: (raw) => [at(json(raw), "choices", 1, "logprobs")],
+  },
+  "chat-tool-call-stream": {
+    upstream: { rawStreamFrames: toolFrames },
+    send: (app, m) => post(app, "/v1/chat/completions", chatReq(m, true)),
+    masked: (raw) => sseEvents(raw).map((e) => at(e, "choices", 0, "logprobs")),
+    empty: null,
+  },
   "completions": {
     upstream: { nonStreamBody: completionsBody },
     modelName: "gpt-3.5-turbo-instruct",
     send: (app, m) => post(app, "/v1/completions", { model: m, prompt: "report", logprobs: 1, n: 2 }),
     masked: (raw) => [at(json(raw), "choices", 0, "logprobs")],
     empty: null,
-    kept: (raw) => [at(json(raw), "choices", 1, "logprobs")],
+    kept: (raw) => [at(json(raw), "choices", 1)],
+  },
+  "completions-raw-output": {
+    upstream: { nonStreamBody: completionsRawBody },
+    modelName: "gpt-3.5-turbo-instruct",
+    send: (app, m) => post(app, "/v1/completions", { model: m, prompt: "report", n: 2 }),
+    masked: (raw) => [at(json(raw), "choices", 0, "raw_output"), at(json(raw), "choices", 0, "token_ids")],
+    empty: undefined,
   },
   "responses": {
     upstream: { nonStreamBody: responsesBody },
@@ -322,6 +388,7 @@ describe("a masked value does not come back through logprobs", () => {
     expect(res.status, raw).toBe(200);
     expect(raw).toContain("[EMAIL_REDACTED]");
     expect(raw).not.toContain(EMAIL);
+    expect(raw).not.toContain(String(MASKED_TOKEN));
     const masked = s.masked(raw);
     expect(masked.length, raw).toBeGreaterThan(0);
     // A nullable field may be left out where nothing was there to drop.
