@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+use crate::idle_series::{self, Callers, Parked, Removable, NEVER_SEEN};
+
 use crossbeam_queue::SegQueue;
 use metrics::{
     atomics::AtomicU64, Counter, CounterFn, Gauge, GaugeFn, Histogram, HistogramFn, Key, KeyName,
@@ -28,6 +30,9 @@ struct Labels {
     name: String,
     key: Key,
     text: OnceLock<String>,
+    /// The samples at the last pass for idle series. Unused while they are
+    /// not removed.
+    seen: std::sync::atomic::AtomicU64,
 }
 
 impl Labels {
@@ -36,6 +41,7 @@ impl Labels {
             name: sanitize_metric_name(key.name()),
             key: key.clone(),
             text: OnceLock::new(),
+            seen: std::sync::atomic::AtomicU64::new(NEVER_SEEN),
         }
     }
 
@@ -102,6 +108,18 @@ impl Scalar {
             labels: Labels::new(key),
             value: AtomicU64::new(0),
         }
+    }
+}
+
+impl Removable for Scalar {
+    fn key(&self) -> &Key {
+        &self.labels.key
+    }
+    fn samples(&self) -> u64 {
+        self.value.load(Ordering::Acquire)
+    }
+    fn seen(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.labels.seen
     }
 }
 
@@ -264,6 +282,24 @@ impl HistogramFn for DistributionSeries {
     }
 }
 
+impl Removable for DistributionSeries {
+    fn key(&self) -> &Key {
+        &self.labels.key
+    }
+    fn samples(&self) -> u64 {
+        // Samples move from the queue to the distribution under this lock.
+        let distribution = self.distribution.lock().expect("metric distribution");
+        let recorded = match &*distribution {
+            Distribution::Histogram(histogram) => histogram.count(),
+            Distribution::Summary(summary, _) => summary.count,
+        };
+        recorded + self.pending.len() as u64
+    }
+    fn seen(&self) -> &std::sync::atomic::AtomicU64 {
+        &self.labels.seen
+    }
+}
+
 impl DistributionSeries {
     /// Move the queued samples into the distribution, and let go of the
     /// windows that have expired.
@@ -401,6 +437,13 @@ struct Storage {
     distributions: DistributionBuilder,
     // Counter, gauge and histogram membership invalidate independently.
     generation: Arc<[AtomicUsize; 3]>,
+    parked: Arc<ParkedSeries>,
+}
+
+#[derive(Default)]
+struct ParkedSeries {
+    counters: Parked<Scalar>,
+    distributions: Parked<DistributionSeries>,
 }
 
 impl metrics_util::registry::Storage<Key> for Storage {
@@ -410,13 +453,20 @@ impl metrics_util::registry::Storage<Key> for Storage {
 
     fn counter(&self, key: &Key) -> Self::Counter {
         self.generation[0].fetch_add(1, Ordering::Release);
-        Arc::new(Scalar::new(key))
+        self.parked
+            .counters
+            .take_back(key)
+            .unwrap_or_else(|| Arc::new(Scalar::new(key)))
     }
     fn gauge(&self, key: &Key) -> Self::Gauge {
         self.generation[1].fetch_add(1, Ordering::Release);
         Arc::new(Scalar::new(key))
     }
     fn histogram(&self, key: &Key) -> Self::Histogram {
+        self.generation[2].fetch_add(1, Ordering::Release);
+        if let Some(series) = self.parked.distributions.take_back(key) {
+            return series;
+        }
         let (distribution, kind) = match self.distributions.get_distribution(key.name()) {
             metrics_exporter_prometheus::Distribution::Histogram(histogram) => {
                 (Distribution::Histogram(histogram), "histogram")
@@ -427,7 +477,6 @@ impl metrics_util::registry::Storage<Key> for Storage {
                 "summary",
             ),
         };
-        self.generation[2].fetch_add(1, Ordering::Release);
         Arc::new(DistributionSeries {
             labels: Labels::new(key),
             kind,
@@ -456,19 +505,34 @@ pub(crate) struct Recorder {
     descriptions: Mutex<HashMap<String, SharedString>>,
     generation: Arc<[AtomicUsize; 3]>,
     series: Mutex<Option<([usize; 3], Arc<Series>)>>,
+    parked: Arc<ParkedSeries>,
+    idle: Mutex<IdleSeries>,
+}
+
+/// What the removal of idle series knows from its earlier passes.
+#[derive(Default)]
+struct IdleSeries {
+    callers: Callers,
+    /// Every series still parked, and some the registry has back.
+    counters: Vec<Arc<Scalar>>,
+    distributions: Vec<Arc<DistributionSeries>>,
 }
 
 impl Recorder {
     pub(crate) fn new(distributions: DistributionBuilder) -> Self {
         let generation = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+        let parked = Arc::new(ParkedSeries::default());
         Self {
             registry: Registry::new(Storage {
                 distributions,
                 generation: generation.clone(),
+                parked: parked.clone(),
             }),
             descriptions: Mutex::new(HashMap::new()),
             generation,
             series: Mutex::new(None),
+            parked,
+            idle: Mutex::default(),
         }
     }
 
@@ -536,6 +600,85 @@ impl Recorder {
     pub(crate) fn run_upkeep(&self) {
         for value in self.series().distributions.iter() {
             value.upkeep();
+        }
+    }
+
+    /// Remove the counters and distributions of callers not in use for
+    /// `idle`, returning how many. The handles of a removed series have to
+    /// be let go before [`Self::settle_removed`] can free it.
+    ///
+    /// They leave one by one, so that a request never waits for more than
+    /// one of them at the registry.
+    pub(crate) fn remove_idle(&self, idle: Duration, now: std::time::Instant) -> usize {
+        let mut state = self.idle.lock().expect("idle series");
+        let series = self.series();
+        for counter in series.counters.iter() {
+            state.callers.observe(&**counter, now);
+        }
+        for distribution in series.distributions.iter() {
+            state.callers.observe(&**distribution, now);
+        }
+        let IdleSeries {
+            callers,
+            counters,
+            distributions,
+        } = &mut *state;
+        let before = (counters.len(), distributions.len());
+        for counter in series.counters.iter() {
+            if callers.has_left(&**counter, idle, now) && !counter.changed() {
+                self.parked.counters.park(counter.clone());
+                self.registry.delete_counter(&counter.labels.key);
+                counters.push(counter.clone());
+            }
+        }
+        for distribution in series.distributions.iter() {
+            if callers.has_left(&**distribution, idle, now) && !distribution.changed() {
+                self.parked.distributions.park(distribution.clone());
+                self.registry.delete_histogram(&distribution.labels.key);
+                distributions.push(distribution.clone());
+            }
+        }
+        callers.forget(idle, now);
+        let removed = (counters.len() - before.0, distributions.len() - before.1);
+        // After the removal: a snapshot taken during it is not reused.
+        if removed.0 > 0 {
+            self.generation[0].fetch_add(1, Ordering::Release);
+        }
+        if removed.1 > 0 {
+            self.generation[2].fetch_add(1, Ordering::Release);
+        }
+        removed.0 + removed.1
+    }
+
+    /// Free the removed series nothing refers to any more, and put back
+    /// those that got a sample after they were removed.
+    pub(crate) fn settle_removed(&self) {
+        let mut state = self.idle.lock().expect("idle series");
+        idle_series::settle(&mut state.counters, &self.parked.counters, |key| {
+            self.registry.get_or_create_counter(key, |_| ());
+        });
+        idle_series::settle(
+            &mut state.distributions,
+            &self.parked.distributions,
+            |key| {
+                self.registry.get_or_create_histogram(key, |_| ());
+            },
+        );
+    }
+
+    /// How many removed series are not freed yet.
+    #[cfg(test)]
+    pub(crate) fn removed_series_held(&self) -> usize {
+        let idle = self.idle.lock().expect("idle series");
+        idle.counters.len() + idle.distributions.len()
+    }
+
+    /// Remove one gauge. Unlike [`Self::remove_idle`] this parks nothing: a
+    /// gauge written through a handle from before is written again, through
+    /// a new one, the next time it changes.
+    pub(crate) fn remove_gauge(&self, key: &Key) {
+        if self.registry.delete_gauge(key) {
+            self.generation[1].fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1272,5 +1415,255 @@ mod tests {
         assert_eq!(sample(&output, "latency_sum "), 20_000.0);
         assert_eq!(sample(&output, "duration_count "), 40_000.0);
         assert_eq!(sample(&output, "duration_sum "), 20_000.0);
+    }
+
+    const IDLE: Duration = Duration::from_secs(60);
+
+    fn key_of(name: &'static str, labels: &[(&'static str, &'static str)]) -> Key {
+        Key::from_parts(
+            name,
+            labels
+                .iter()
+                .map(|(name, value)| metrics::Label::new(*name, *value))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn counter(recorder: &Recorder, key: &Key) -> Counter {
+        recorder.register_counter(key, &Metadata::new("test", metrics::Level::INFO, None))
+    }
+
+    fn histogram(recorder: &Recorder, key: &Key) -> Histogram {
+        recorder.register_histogram(key, &Metadata::new("test", metrics::Level::INFO, None))
+    }
+
+    /// One turn of the server's upkeep.
+    fn upkeep(recorder: &Recorder, now: std::time::Instant) -> usize {
+        recorder.run_upkeep();
+        recorder.settle_removed();
+        recorder.remove_idle(IDLE, now)
+    }
+
+    #[test]
+    fn an_idle_caller_loses_every_series_and_its_memory_without_a_scrape() {
+        let recorder = Recorder::new(distributions());
+        let start = std::time::Instant::now();
+        let requests = key_of("requests", &[("api_key_id", "a"), ("status", "200")]);
+        let latency = key_of("latency", &[("api_key_id", "a")]);
+        let duration = key_of("duration", &[("api_key_id", "a")]);
+        counter(&recorder, &requests).increment(3);
+        histogram(&recorder, &latency).record(0.2);
+        histogram(&recorder, &duration).record(0.2);
+        let series = Arc::downgrade(&recorder.series().counters[0]);
+        assert_eq!(upkeep(&recorder, start), 0);
+
+        assert_eq!(upkeep(&recorder, start + IDLE - Duration::from_secs(1)), 0);
+        assert_eq!(recorder.series_count(), 3);
+        assert_eq!(upkeep(&recorder, start + IDLE), 3);
+        assert_eq!(recorder.series_count(), 0);
+
+        // No scrape and no request comes: the next upkeep frees them.
+        assert_eq!(upkeep(&recorder, start + IDLE), 0);
+        assert_eq!(recorder.removed_series_held(), 0);
+        assert!(series.upgrade().is_none());
+        assert!(recorder.render().is_empty());
+
+        // The caller comes back, and counts from 0.
+        counter(&recorder, &requests).increment(1);
+        assert!(recorder
+            .render()
+            .contains("requests{api_key_id=\"a\",status=\"200\"} 1\n"));
+    }
+
+    /// Judged by itself, an error counter would leave for being rare, and
+    /// come back at 1, which `increase()` does not see.
+    #[test]
+    fn a_caller_in_use_keeps_the_series_that_rarely_change() {
+        let recorder = Recorder::new(distributions());
+        let start = std::time::Instant::now();
+        let errors = key_of("errors", &[("api_key_id", "a"), ("team_id", "t")]);
+        let requests = key_of("requests", &[("api_key_id", "a"), ("team_id", "t")]);
+        let by_team = key_of("latency", &[("team_id", "t")]);
+        let idle = key_of("requests", &[("api_key_id", "b"), ("team_id", "t")]);
+        counter(&recorder, &errors).increment(1);
+        histogram(&recorder, &by_team).record(0.2);
+        counter(&recorder, &idle).increment(1);
+        let mut now = start;
+        for _ in 0..10 {
+            counter(&recorder, &requests).increment(1);
+            upkeep(&recorder, now);
+            now += IDLE / 2;
+        }
+        let output = recorder.render();
+        assert!(output.contains("errors{api_key_id=\"a\",team_id=\"t\"} 1\n"));
+        // Of a team whose key is in use.
+        assert!(output.contains("latency_count{team_id=\"t\"} 1\n"));
+        // Its team is in use, the key is not.
+        assert!(!output.contains("api_key_id=\"b\""));
+    }
+
+    #[test]
+    fn a_series_that_names_no_caller_stays() {
+        let recorder = Recorder::new(distributions());
+        let start = std::time::Instant::now();
+        let kept = [
+            key_of("reloads", &[]),
+            key_of("rejected", &[("reason", "missing_credentials")]),
+            key_of("requests", &[("api_key_id", "unknown"), ("team_id", "")]),
+        ];
+        for key in &kept {
+            counter(&recorder, key).increment(1);
+        }
+        // Without a key it is the team's.
+        let by_team = key_of("requests", &[("api_key_id", "unknown"), ("team_id", "t")]);
+        counter(&recorder, &by_team).increment(1);
+        upkeep(&recorder, start);
+        assert_eq!(upkeep(&recorder, start + IDLE * 100), 1);
+        assert_eq!(recorder.series_count(), kept.len());
+        assert!(!recorder.render().contains("team_id=\"t\""));
+    }
+
+    /// A worker that has not let go of its handle yet records into a series
+    /// that has left the registry.
+    #[test]
+    fn a_sample_after_the_removal_puts_the_series_back() {
+        let recorder = Recorder::new(distributions());
+        let start = std::time::Instant::now();
+        let requests = counter(&recorder, &key_of("requests", &[("api_key_id", "a")]));
+        let latency = histogram(&recorder, &key_of("latency", &[("api_key_id", "a")]));
+        requests.increment(5);
+        latency.record(0.2);
+        upkeep(&recorder, start);
+        assert_eq!(upkeep(&recorder, start + IDLE), 2);
+        assert_eq!(recorder.series_count(), 0);
+
+        requests.increment(1);
+        latency.record(0.4);
+        assert_eq!(upkeep(&recorder, start + IDLE), 0);
+        let output = recorder.render();
+        assert!(output.contains("requests{api_key_id=\"a\"} 6\n"));
+        assert!(output.contains("latency_count{api_key_id=\"a\"} 2\n"));
+        assert_eq!(recorder.removed_series_held(), 0);
+        // That sample was a use.
+        assert_eq!(upkeep(&recorder, start + IDLE * 3 / 2), 0);
+        assert_eq!(upkeep(&recorder, start + IDLE * 2), 2);
+    }
+
+    #[test]
+    fn a_series_registered_again_while_it_is_parked_is_the_same_one() {
+        let recorder = Recorder::new(distributions());
+        let start = std::time::Instant::now();
+        let requests = key_of("requests", &[("api_key_id", "a")]);
+        let latency = key_of("latency", &[("api_key_id", "a")]);
+        let held = (
+            counter(&recorder, &requests),
+            histogram(&recorder, &latency),
+        );
+        held.0.increment(5);
+        held.1.record(0.2);
+        upkeep(&recorder, start);
+        assert_eq!(upkeep(&recorder, start + IDLE), 2);
+
+        let again = (
+            counter(&recorder, &requests),
+            histogram(&recorder, &latency),
+        );
+        // Not removed a second time for having no sample yet.
+        assert_eq!(upkeep(&recorder, start + IDLE), 0);
+        assert_eq!(recorder.removed_series_held(), 0);
+        again.0.increment(1);
+        again.1.record(0.2);
+        held.0.increment(1);
+        held.1.record(0.2);
+        let output = recorder.render();
+        assert!(output.contains("requests{api_key_id=\"a\"} 7\n"));
+        assert!(output.contains("latency_count{api_key_id=\"a\"} 3\n"));
+    }
+
+    /// Writers that keep a handle for a while, as the workers do, against
+    /// scrapes and removals as often as they can be. Every sample has to be
+    /// in the exposition at the end.
+    #[test]
+    fn concurrent_records_removals_and_scrapes_preserve_all_samples() {
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 4_000;
+        let recorder = Arc::new(Recorder::new(distributions()));
+        let requests = key_of("requests", &[("api_key_id", "a")]);
+        let latency = key_of("latency", &[("api_key_id", "a")]);
+        let duration = key_of("duration", &[("api_key_id", "a")]);
+        // One handle stays out all the time, so that no series is ever
+        // freed and the totals have to add up exactly.
+        let held = (
+            counter(&recorder, &requests),
+            histogram(&recorder, &latency),
+            histogram(&recorder, &duration),
+        );
+        let done = Arc::new(AtomicBool::new(false));
+        let removals = {
+            let (recorder, done) = (recorder.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut now = std::time::Instant::now();
+                let mut removed = 0;
+                while !done.load(Ordering::Acquire) {
+                    // Every caller is idle at every pass that finds no new
+                    // sample.
+                    now += IDLE;
+                    removed += upkeep(&recorder, now);
+                }
+                removed
+            })
+        };
+        let writers = (0..WRITERS)
+            .map(|writer| {
+                let recorder = recorder.clone();
+                let keys = (requests.clone(), latency.clone(), duration.clone());
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        let handles = (
+                            counter(&recorder, &keys.0),
+                            histogram(&recorder, &keys.1),
+                            histogram(&recorder, &keys.2),
+                        );
+                        for _ in 0..3 {
+                            handles.0.increment(1);
+                            handles.1.record(0.5);
+                            handles.2.record(0.5);
+                            if (round + writer) % 8 == 0 {
+                                std::thread::sleep(Duration::from_micros(50));
+                            }
+                        }
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..50 {
+            recorder.render();
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        // The test is about removals: without many it proves nothing.
+        assert!(removals.join().unwrap() > 100);
+        recorder.settle_removed();
+        // Whatever the last pass removed comes back with the next use.
+        held.0.increment(0);
+        let handles = (
+            counter(&recorder, &requests),
+            histogram(&recorder, &latency),
+            histogram(&recorder, &duration),
+        );
+        let total = WRITERS * ROUNDS * 3;
+        let output = recorder.render();
+        for line in [
+            format!("requests{{api_key_id=\"a\"}} {total}"),
+            format!("latency_count{{api_key_id=\"a\"}} {total}"),
+            format!("latency_sum{{api_key_id=\"a\"}} {}", total / 2),
+            format!("duration_count{{api_key_id=\"a\"}} {total}"),
+            format!("duration_sum{{api_key_id=\"a\"}} {}", total / 2),
+        ] {
+            assert!(output.lines().any(|l| l == line), "{line}\n{output}");
+        }
+        drop((held, handles));
     }
 }

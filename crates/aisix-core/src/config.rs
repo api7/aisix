@@ -1497,6 +1497,24 @@ pub struct MetricsConfig {
     /// Prometheus scrape surface. Validated at boot (fail-fast), never
     /// hot-reloaded.
     pub buckets: HistogramBucketsConfig,
+    /// Remove the series of an API key (or of a user or a team, on the
+    /// metrics that name no key) that has had no request for this many
+    /// seconds, from `/metrics` and from memory. The gauges of a rate limit
+    /// or a budget go this long after the limit or the budget is gone. `0`,
+    /// the default, keeps every series until the gateway restarts. Read at
+    /// startup.
+    pub series_idle_secs: u64,
+}
+
+impl MetricsConfig {
+    /// The shortest [`Self::series_idle_secs`]. Below a usual scrape
+    /// interval, a series could go before Prometheus has read it.
+    pub const SHORTEST_SERIES_IDLE_SECS: u64 = 60;
+
+    /// [`Self::series_idle_secs`], `None` when it is off.
+    pub fn series_idle(&self) -> Option<Duration> {
+        (self.series_idle_secs > 0).then(|| Duration::from_secs(self.series_idle_secs))
+    }
 }
 
 fn deserialize_metric_labels<'de, D>(
@@ -2923,6 +2941,15 @@ impl Config {
         if metrics_addr.parse::<std::net::SocketAddr>().is_err() {
             return Err(BootstrapError::Config(format!(
                 "observability.metrics.prometheus.addr invalid socket address: {metrics_addr}"
+            )));
+        }
+        let series_idle = self.observability.metrics.series_idle_secs;
+        if (1..MetricsConfig::SHORTEST_SERIES_IDLE_SECS).contains(&series_idle) {
+            return Err(BootstrapError::Config(format!(
+                "observability.metrics.series_idle_secs must be 0 (never remove a series) or \
+                 at least {} (got {series_idle}): a series could otherwise be removed before \
+                 Prometheus has scraped it",
+                MetricsConfig::SHORTEST_SERIES_IDLE_SECS
             )));
         }
         let debug = &self.observability.debug;
@@ -5410,6 +5437,49 @@ observability:
             err.to_string().contains("prometheus.addr"),
             "error should name the bad field: {err}"
         );
+    }
+
+    #[test]
+    fn series_idle_secs_is_off_or_at_least_a_minute() {
+        let load = |line: &str| {
+            let f = write_yaml(&format!(
+                r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+observability:
+  metrics:
+    prometheus: {{}}
+    {line}
+"#
+            ));
+            Config::load_from_path(Some(f.path()))
+        };
+        for (line, idle) in [
+            ("", None),
+            ("series_idle_secs: 0", None),
+            ("series_idle_secs: 60", Some(60)),
+            ("series_idle_secs: 86400", Some(86_400)),
+        ] {
+            let cfg = load(line).unwrap();
+            assert_eq!(
+                cfg.observability.metrics.series_idle(),
+                idle.map(Duration::from_secs),
+                "{line:?}"
+            );
+        }
+        for refused in [1, 59] {
+            let err = load(&format!("series_idle_secs: {refused}")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("observability.metrics.series_idle_secs"),
+                "error should name the bad field: {err}"
+            );
+        }
     }
 
     #[test]

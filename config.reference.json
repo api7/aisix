@@ -76,7 +76,8 @@
           "addr": "0.0.0.0:9090",
           "enabled": true,
           "path": "/metrics"
-        }
+        },
+        "series_idle_secs": 0
       },
       "service_name": "aisix"
     },

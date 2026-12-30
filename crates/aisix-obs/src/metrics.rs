@@ -794,6 +794,8 @@ struct MetricsInner {
     /// Populated on the registration path only (a worker-cache miss), so
     /// the steady-state emit never touches this lock.
     retirable: Mutex<HashMap<Box<str>, RetirableSeries>>,
+    /// Set when the series of callers that have gone quiet are removed.
+    idle_removal: Option<IdleRemoval>,
     /// Runtimes and stores read at scrape time by [`Metrics::sync_memory`].
     memory: crate::memory::MemoryProbes,
     /// Exporter names reported on the previous scrape, so a removed
@@ -802,6 +804,30 @@ struct MetricsInner {
     /// Usage delivery to the control plane, written by the telemetry
     /// sender and read by budget enforcement.
     usage_delivery: crate::usage_delivery::UsageDeliveryHealth,
+}
+
+/// The state of [`Metrics::remove_idle_series`].
+struct IdleRemoval {
+    /// How long a caller is not in use before its series go.
+    idle: Duration,
+    /// When the next pass over all series is due.
+    next_pass: Mutex<std::time::Instant>,
+}
+
+/// Counts the passes of [`Metrics::remove_idle_series`] that removed
+/// something. A worker cache from an earlier count can have handles of series
+/// that are gone. Process-wide, as the caches are.
+static REMOVALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl IdleRemoval {
+    /// The longest time between two passes. A pass costs CPU for every
+    /// series there is, and one that removes something makes every worker
+    /// look up its handles again.
+    const LONGEST_PERIOD: Duration = Duration::from_secs(600);
+
+    fn period(&self) -> Duration {
+        (self.idle / 6).min(Self::LONGEST_PERIOD)
+    }
 }
 
 /// A gauge family whose label set can outlive what it describes.
@@ -853,8 +879,10 @@ struct RetirableSeries {
     /// STALE series stays registered rather than dropped, because a name
     /// can come back: a rename reverted re-enables a label set whose handle
     /// every worker still caches, so it would never re-register, and the
-    /// next rename away from it would leave it frozen.
-    retired: bool,
+    /// next rename away from it would leave it frozen. Only
+    /// [`Metrics::remove_idle_series`] drops one, together with the handles
+    /// the workers cache.
+    retired: Option<std::time::Instant>,
 }
 
 impl RetirableSeries {
@@ -1000,6 +1028,11 @@ type HandleMap<T> = HashMap<Box<[u8]>, T, foldhash::fast::RandomState>;
 /// without a runtime discriminant.
 #[derive(Default)]
 struct WorkerCache {
+    /// Whether [`Metrics::let_go_of_removed`] reaches this thread, see
+    /// [`mark_worker_thread`].
+    on_worker: bool,
+    /// The [`REMOVALS`] the handles below are from.
+    removals: u64,
     counters: HandleMap<metrics::Counter>,
     gauges: HandleMap<metrics::Gauge>,
     histograms: HandleMap<metrics::Histogram>,
@@ -1014,6 +1047,28 @@ struct WorkerCache {
 thread_local! {
     static WORKER_CACHE: std::cell::RefCell<WorkerCache> =
         std::cell::RefCell::new(WorkerCache::default());
+}
+
+impl WorkerCache {
+    /// Let go of the handles from before the removal counted as `removals`.
+    fn follow(&mut self, removals: u64) {
+        if self.removals < removals {
+            *self = Self {
+                on_worker: self.on_worker,
+                removals,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+/// Mark the calling thread as one that runs a proxy worker's own runtime,
+/// registered with [`crate::memory::register_runtime`].
+///
+/// While idle series are removed, only such a thread caches handles: it can
+/// be told to let go of them when it has no request that would.
+pub fn mark_worker_thread() {
+    WORKER_CACHE.with(|cache| cache.borrow_mut().on_worker = true);
 }
 
 /// Selects which [`WorkerCache`] map a handle shape lives in.
@@ -1111,6 +1166,18 @@ impl Metrics {
         buckets: &HistogramBuckets,
         labels: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<Self, String> {
+        Self::new_with_series_idle(env_id, buckets, labels, None)
+    }
+
+    /// Like [`Metrics::new_with_labels`], removing the series of a caller
+    /// that has not been in use for `series_idle`
+    /// (`observability.metrics.series_idle_secs`). `None` keeps them all.
+    pub fn new_with_series_idle(
+        env_id: &str,
+        buckets: &HistogramBuckets,
+        labels: &std::collections::BTreeMap<String, Vec<String>>,
+        series_idle: Option<Duration>,
+    ) -> Result<Self, String> {
         let selection = LabelSelection::compile(labels)?;
         // Buckets ONLY for the SLO histograms and the guardrail latency
         // histogram: with `metrics-exporter-prometheus`, a distribution
@@ -1158,6 +1225,10 @@ impl Metrics {
                 },
                 config_labels: Mutex::new(ConfigLabelState::default()),
                 retirable: Mutex::new(HashMap::new()),
+                idle_removal: series_idle.map(|idle| IdleRemoval {
+                    idle,
+                    next_pass: Mutex::new(std::time::Instant::now()),
+                }),
                 memory: crate::memory::MemoryProbes::new(),
                 last_exporters: Mutex::new(Vec::new()),
                 usage_delivery: crate::usage_delivery::UsageDeliveryHealth::default(),
@@ -1353,7 +1424,7 @@ impl Metrics {
                 family,
                 metric,
                 labels: labels.iter().map(|(n, v)| (*n, Box::from(*v))).collect(),
-                retired: false,
+                retired: None,
             },
         );
     }
@@ -1413,6 +1484,7 @@ impl Metrics {
             let mut map = self.inner.retirable.lock().expect("retirable registry");
             map.drain().collect()
         };
+        let now = std::time::Instant::now();
         let mut retired = 0usize;
         let mut keep = Vec::with_capacity(taken.len());
         metrics::with_local_recorder(&self.inner.recorder, || {
@@ -1442,12 +1514,13 @@ impl Metrics {
                 };
                 let liveness = is_live(view).into();
                 if liveness == GaugeLiveness::Live {
-                    series.retired = false;
+                    series.retired = None;
                     keep.push((key, series));
                     continue;
                 }
-                if !series.retired {
+                if series.retired.is_none() {
                     retired += 1;
+                    series.retired = Some(now);
                 }
                 // The presence flag is boolean and its documented cleared
                 // value is 0; everything else carries a quantity and
@@ -1463,7 +1536,6 @@ impl Metrics {
                     .map(|(n, v)| metrics::Label::new(*n, v.to_string()))
                     .collect();
                 metrics::gauge!(series.metric, labels).set(value);
-                series.retired = true;
                 keep.push((key, series));
             }
         });
@@ -1472,6 +1544,85 @@ impl Metrics {
             map.entry(key).or_insert(series);
         }
         retired
+    }
+
+    /// Remove the series of every caller that has not been in use for
+    /// `observability.metrics.series_idle_secs`, and the gauges
+    /// [`Self::retire_stale_gauges`] retired that long ago. Does nothing
+    /// while the setting is off.
+    ///
+    /// To be called after every [`Self::run_upkeep`], which lets go of the
+    /// list of series the last scrape left behind. Most calls only free what
+    /// an earlier one removed, see [`crate::idle_series`].
+    pub fn remove_idle_series(&self) {
+        self.remove_idle_series_at(std::time::Instant::now());
+    }
+
+    pub(crate) fn remove_idle_series_at(&self, now: std::time::Instant) {
+        let Some(removal) = &self.inner.idle_removal else {
+            return;
+        };
+        self.inner.handle.settle_removed();
+        {
+            let mut next = removal.next_pass.lock().expect("next pass");
+            if now < *next {
+                return;
+            }
+            *next = now + removal.period();
+        }
+        let removed = self.inner.handle.remove_idle(removal.idle, now)
+            + self.remove_retired_gauges(removal.idle, now);
+        if removed > 0 {
+            Self::let_go_of_removed();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn removed_series_held(&self) -> usize {
+        self.inner.handle.removed_series_held()
+    }
+
+    /// Remove the gauges retired `idle` ago, returning how many.
+    fn remove_retired_gauges(&self, idle: Duration, now: std::time::Instant) -> usize {
+        // Out of the registry of retirable series first: a request that
+        // registers one of them again from here on puts it back there too.
+        let gone: Vec<RetirableSeries> = self
+            .inner
+            .retirable
+            .lock()
+            .expect("retirable registry")
+            .extract_if(|_, series| {
+                series
+                    .retired
+                    .is_some_and(|at| now.saturating_duration_since(at) >= idle)
+            })
+            .map(|(_, series)| series)
+            .collect();
+        for series in &gone {
+            let labels: Vec<metrics::Label> = series
+                .labels
+                .iter()
+                .map(|(n, v)| metrics::Label::new(*n, v.to_string()))
+                .collect();
+            self.inner
+                .recorder
+                .remove_gauge(&metrics::Key::from_parts(series.metric, labels));
+        }
+        gone.len()
+    }
+
+    /// Have every worker drop its cached handles: the busy ones at their
+    /// next emit, all of them by a task on their runtime.
+    ///
+    /// After the removal, never before: a cache filled from here on has no
+    /// handle of a removed series.
+    fn let_go_of_removed() {
+        let removals = REMOVALS.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
+        crate::memory::for_each_runtime(|_, runtime| {
+            runtime.spawn(async move {
+                WORKER_CACHE.with(|cache| cache.borrow_mut().follow(removals));
+            });
+        });
     }
 
     /// Render the current metric values in Prometheus text exposition format.
@@ -2143,6 +2294,13 @@ impl Metrics {
     ) {
         WORKER_CACHE.with(|cell| {
             let cache = &mut *cell.borrow_mut();
+            if self.inner.idle_removal.is_some() {
+                if !cache.on_worker {
+                    use_handle(&register());
+                    return;
+                }
+                cache.follow(REMOVALS.load(std::sync::atomic::Ordering::Acquire));
+            }
             cache.key_buf.clear();
             cache
                 .key_buf
