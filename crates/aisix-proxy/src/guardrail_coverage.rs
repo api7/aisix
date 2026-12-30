@@ -244,13 +244,13 @@ const FALLBACK_SURFACE: &str = "<fallback>";
 /// `lib.rs` (tests, doc examples) cannot pad the census.
 fn mounted_surfaces() -> BTreeSet<String> {
     let start = ROUTER_SRC
-        .find("pub fn build_router(")
-        .expect("build_router must exist in lib.rs");
+        .find("pub fn build_service(")
+        .expect("build_service must exist in lib.rs");
     // The function ends at the first line that closes at column 0.
     let body = &ROUTER_SRC[start..];
     let end = body
         .find("\n}\n")
-        .expect("build_router must be brace-balanced at column 0");
+        .expect("build_service must be brace-balanced at column 0");
     let body = &body[..end];
 
     let mut found = BTreeSet::new();

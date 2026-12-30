@@ -71,7 +71,9 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use aisix_core::{AisixSnapshot, ApiKey};
-use aisix_obs::{ErrorSource, LatencySide, LlmUsage, RequestLabels, RequestOutcome, UsageLabels};
+use aisix_obs::{
+    E2eLatency, ErrorSource, LatencySide, LlmUsage, RequestLabels, RequestOutcome, UsageLabels,
+};
 
 use crate::auth::AuthenticatedKey;
 use crate::state::ProxyState;
@@ -448,9 +450,11 @@ pub(crate) fn record_in_tier(
     error_source: ErrorSource,
     elapsed: Duration,
 ) {
-    let e2e = E2eSides::for_request(&state.snapshot.load());
+    let snap = state.snapshot.load();
+    let e2e = E2eSides::for_request(&snap);
     record_bounded(
         state,
+        &snap,
         endpoint,
         llm,
         caller,
@@ -476,6 +480,7 @@ pub(crate) fn record_undispatched(
 ) {
     record_bounded(
         state,
+        &state.snapshot.load(),
         endpoint,
         is_llm_endpoint(endpoint),
         caller,
@@ -502,6 +507,7 @@ pub(crate) fn record_spanning_body(
 ) {
     record_bounded(
         state,
+        &state.snapshot.load(),
         endpoint,
         is_llm_endpoint(endpoint),
         caller,
@@ -516,6 +522,7 @@ pub(crate) fn record_spanning_body(
 #[allow(clippy::too_many_arguments)]
 fn record_bounded(
     state: &ProxyState,
+    snap: &AisixSnapshot,
     endpoint: &'static str,
     llm: bool,
     caller: Caller<'_>,
@@ -529,9 +536,8 @@ fn record_bounded(
     // the caller's requested string, which for a wildcard-served alias
     // is caller-minted — collapse it to the configured row's name here
     // so no handler-family member can mint unbounded series.
-    let snap = state.snapshot.load();
     let (model, upstream_model) =
-        crate::usage_attr::metric_model_label_pair(&snap, upstream.model, upstream.upstream_model);
+        crate::usage_attr::metric_model_label_pair(snap, upstream.model, upstream.upstream_model);
     let upstream = Upstream {
         model: model.as_ref(),
         upstream_model: upstream_model.as_ref(),
@@ -568,7 +574,7 @@ enum E2eSides {
 
 impl E2eSides {
     fn for_request(snap: &AisixSnapshot) -> Self {
-        if crate::attribution::current().is_some_and(|r| is_ensemble(snap, &r.requested_model)) {
+        if crate::attribution::requested_model().is_some_and(|m| is_ensemble(snap, &m)) {
             Self::DownstreamOnly
         } else {
             Self::Both
@@ -599,7 +605,6 @@ fn emit(
     e2e: E2eSides,
 ) {
     let outcome = RequestOutcome::from_status(status);
-    metrics.record_request(upstream.provider, upstream.model, status, outcome, elapsed);
     let labels = RequestLabels {
         endpoint,
         // Derived from the endpoint rather than passed in, so the detailed
@@ -627,25 +632,14 @@ fn emit(
         outcome,
         error_source,
     };
-    if llm {
-        metrics.record_proxy_and_llm_request(labels, elapsed);
-    } else {
-        metrics.record_proxy_request(labels, elapsed);
-    }
+    let latency = metrics.record_finished_request(labels, llm, elapsed);
     if NO_E2E_ENDPOINTS.contains(&endpoint) {
         return;
     }
-    let latency = latency_labels(endpoint, caller, upstream, status);
     match e2e {
-        E2eSides::Both => record_e2e_downstream(metrics, latency, elapsed),
-        E2eSides::DownstreamOnly => {
-            metrics.record_request_e2e_latency(latency, LatencySide::Downstream, elapsed)
-        }
-        E2eSides::AtBodyEnd(started) => crate::attribution::note_e2e_at_body_end(
-            metrics.clone(),
-            OwnedLatencyLabels::from(latency),
-            started,
-        ),
+        E2eSides::Both => record_e2e_downstream(latency, elapsed),
+        E2eSides::DownstreamOnly => latency.record(LatencySide::Downstream, elapsed),
+        E2eSides::AtBodyEnd(started) => crate::attribution::note_e2e_at_body_end(latency, started),
     }
 }
 
@@ -830,87 +824,9 @@ fn latency_labels<'a>(
 /// recorded under the same labels. Recorded only when the request's
 /// terminal attempt was dispatched to an upstream; see
 /// `attribution::note_e2e_downstream`.
-pub(crate) fn record_e2e_downstream(
-    metrics: &std::sync::Arc<aisix_obs::Metrics>,
-    labels: aisix_obs::LatencyLabels<'_>,
-    elapsed: Duration,
-) {
-    metrics.record_request_e2e_latency(labels, LatencySide::Downstream, elapsed);
-    crate::attribution::note_e2e_downstream(
-        metrics.clone(),
-        OwnedLatencyLabels::from(labels),
-        elapsed,
-    );
-}
-
-/// An owned [`aisix_obs::LatencyLabels`], held on the request's cell
-/// between the two sides of its end-to-end observation.
-pub(crate) struct OwnedLatencyLabels {
-    endpoint: String,
-    model: String,
-    provider: String,
-    status: u16,
-    streaming: bool,
-    details: [String; 14],
-}
-
-impl From<aisix_obs::LatencyLabels<'_>> for OwnedLatencyLabels {
-    fn from(l: aisix_obs::LatencyLabels<'_>) -> Self {
-        let d = l.details;
-        Self {
-            endpoint: l.endpoint.to_owned(),
-            model: l.model.to_owned(),
-            provider: l.provider.to_owned(),
-            status: l.status,
-            streaming: l.streaming,
-            details: [
-                d.endpoint,
-                d.inbound_protocol,
-                d.upstream_protocol,
-                d.provider,
-                d.model,
-                d.upstream_model,
-                d.provider_key_id,
-                d.provider_key_name,
-                d.api_key_id,
-                d.api_key_name,
-                d.team_id,
-                d.team_name,
-                d.user_id,
-                d.user_name,
-            ]
-            .map(str::to_owned),
-        }
-    }
-}
-
-impl OwnedLatencyLabels {
-    pub(crate) fn as_labels(&self) -> aisix_obs::LatencyLabels<'_> {
-        let d = &self.details;
-        aisix_obs::LatencyLabels {
-            endpoint: &self.endpoint,
-            model: &self.model,
-            provider: &self.provider,
-            status: self.status,
-            streaming: self.streaming,
-            details: UsageLabels {
-                endpoint: &d[0],
-                inbound_protocol: &d[1],
-                upstream_protocol: &d[2],
-                provider: &d[3],
-                model: &d[4],
-                upstream_model: &d[5],
-                provider_key_id: &d[6],
-                provider_key_name: &d[7],
-                api_key_id: &d[8],
-                api_key_name: &d[9],
-                team_id: &d[10],
-                team_name: &d[11],
-                user_id: &d[12],
-                user_name: &d[13],
-            },
-        }
-    }
+pub(crate) fn record_e2e_downstream(latency: std::sync::Arc<E2eLatency>, elapsed: Duration) {
+    latency.record(LatencySide::Downstream, elapsed);
+    crate::attribution::note_e2e_downstream(latency, elapsed);
 }
 
 /// What one request consumed. Every counter below no-ops on an all-zero
@@ -972,11 +888,10 @@ pub(crate) fn record_usage(
         upstream_model: upstream_label.as_ref(),
         ..upstream
     };
-    // Legacy compatibility series (provider × model).
-    state
-        .metrics
-        .record_tokens(upstream.provider, upstream.model, u64::from(tokens.total));
-    state.metrics.record_llm_usage(
+    // Beside the labels below: the legacy compatibility series is provider ×
+    // model, and the by-client family client_type × model × token_type only,
+    // so the per-key dimensions never multiply it (#890 req-4).
+    state.metrics.record_consumed(
         UsageLabels {
             endpoint,
             inbound_protocol: crate::inbound_protocol_for_endpoint(endpoint),
@@ -1001,16 +916,7 @@ pub(crate) fn record_usage(
             cache_read_input_tokens: tokens.cache_read,
             cache_creation_input_tokens: tokens.cache_creation,
         },
-    );
-    // Deliberately NOT keyed on the labels above: this family is
-    // client_type × model × token_type only, so the per-key dimensions
-    // never multiply it (#890 req-4).
-    state.metrics.record_llm_tokens_by_client(
         tokens.client_type,
-        upstream.model,
-        u64::from(tokens.input),
-        u64::from(tokens.output),
-        u64::from(tokens.total),
     );
 }
 

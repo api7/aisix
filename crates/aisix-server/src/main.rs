@@ -1466,7 +1466,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     // The same parsed list `proxy.real_ip` judges forwarded headers by, so
     // the two trust decisions cannot drift apart.
     let proxy_protocol_trust: ProxyProtocolTrust = proxy_state.real_ip.trusted.clone().into();
-    let proxy_router = aisix_proxy::build_router(proxy_state);
+    let proxy_service = aisix_proxy::build_service(proxy_state);
 
     let deployment_state_task =
         tokio::spawn(run_periodic(cancel_rx.clone(), Duration::from_secs(5), {
@@ -1527,7 +1527,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             .with_runtime_status_tracker(runtime_status_tracker)
             // Share the proxy router so the playground endpoint can forward
             // requests in-process without an extra network hop.
-            .with_proxy_router(proxy_router.clone());
+            .with_proxy_router(axum::Router::new().fallback_service(proxy_service.clone()));
         if let Some(supervisor) = supervisor.as_ref() {
             // Share the supervisor's freshness state so /admin/v1/health
             // exposes etcd watch staleness — without this, a wedged
@@ -1732,7 +1732,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         }
         serve_listeners(
             proxy_binds,
-            proxy_router,
+            proxy_service,
             downstream_timeouts,
             shutdown,
             "proxy",
@@ -2894,9 +2894,9 @@ struct ListenerBind {
 /// 4-tuple. That spreads evenly across many client connections and
 /// unevenly across few.
 #[allow(clippy::too_many_arguments)]
-async fn serve_listeners(
+async fn serve_listeners<S: ListenerService>(
     binds: Vec<ListenerBind>,
-    router: axum::Router,
+    service: S,
     timeouts: DownstreamTimeouts,
     shutdown: ShutdownWatch,
     label: &'static str,
@@ -2954,7 +2954,7 @@ async fn serve_listeners(
     let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(workers);
     let all_served = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
     for (worker, listeners) in per_worker.into_iter().enumerate() {
-        let router = router.clone();
+        let service = service.clone();
         let shutdown = shutdown.clone();
         let exit_tx = exit_tx.clone();
         let all_served = all_served.clone();
@@ -2975,7 +2975,7 @@ async fn serve_listeners(
                 };
                 exit.outcome = Some(run_tpc_worker(
                     listeners,
-                    router,
+                    service,
                     timeouts,
                     shutdown,
                     label,
@@ -3218,6 +3218,63 @@ fn warn_out_of_file_descriptors(label: &'static str, error: &std::io::Error) -> 
     true
 }
 
+/// What a listener serves: a router, or the proxy's own service. Both are
+/// always ready, so nothing here asks for readiness before a call.
+trait ListenerService:
+    tower::Service<
+        axum::extract::Request,
+        Response = axum::response::Response,
+        Error = std::convert::Infallible,
+        Future: Send,
+    > + Clone
+    + Send
+    + 'static
+{
+}
+
+impl<S> ListenerService for S where
+    S: tower::Service<
+            axum::extract::Request,
+            Response = axum::response::Response,
+            Error = std::convert::Infallible,
+            Future: Send,
+        > + Clone
+        + Send
+        + 'static
+{
+}
+
+/// `inner` for the requests of one connection, each told what is known of the
+/// connection.
+struct ConnectionService<S> {
+    inner: S,
+    /// The scheme the listener serves, for the SERVER span's `url.scheme`.
+    scheme: aisix_proxy::DownstreamScheme,
+    /// The TCP peer — or the client a trusted PROXY header names — for the
+    /// proxy's real-ip resolver (#492). The admin listener ignores it.
+    peer: std::net::SocketAddr,
+    tls_info: Option<aisix_proxy::DownstreamTlsInfo>,
+}
+
+impl<S: ListenerService> hyper::service::Service<axum::http::Request<hyper::body::Incoming>>
+    for ConnectionService<S>
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn call(&self, request: axum::http::Request<hyper::body::Incoming>) -> Self::Future {
+        let mut request = request.map(axum::body::Body::new);
+        let extensions = request.extensions_mut();
+        extensions.insert(self.scheme);
+        extensions.insert(axum::extract::ConnectInfo(self.peer));
+        if let Some(info) = self.tls_info {
+            extensions.insert(info);
+        }
+        self.inner.clone().call(request)
+    }
+}
+
 /// Accept and serve on `listener` until the drain ends, then wait for
 /// the connections still open to finish.
 ///
@@ -3225,9 +3282,9 @@ fn warn_out_of_file_descriptors(label: &'static str, error: &std::io::Error) -> 
 /// plaintext, proxy and control surfaces. The per-listener differences are
 /// all parameters, so a rule proved on one listener holds on all of them.
 #[allow(clippy::too_many_arguments)]
-async fn accept_loop(
+async fn accept_loop<S: ListenerService>(
     listener: std::net::TcpListener,
-    router: axum::Router,
+    service: S,
     tls: Option<tokio_rustls::TlsAcceptor>,
     timeouts: DownstreamTimeouts,
     mut shutdown: ShutdownWatch,
@@ -3238,15 +3295,7 @@ async fn accept_loop(
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
 
-    // The scheme this listener serves, for the SERVER span's `url.scheme`.
-    let router = router.layer(axum::Extension(aisix_proxy::DownstreamScheme(
-        if tls.is_some() { "https" } else { "http" },
-    )));
-
-    // ConnectInfo<SocketAddr> exposes the TCP peer — or the client a
-    // trusted PROXY header names — to the proxy's real-ip resolver (#492).
-    // Harmless for the admin listener, which ignores it.
-    let make_service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let scheme = aisix_proxy::DownstreamScheme(if tls.is_some() { "https" } else { "http" });
 
     // Close an accepted HTTP/1.1 connection that sits idle for
     // `idle_timeout`. hyper arms this timer only when it is waiting for a
@@ -3368,7 +3417,7 @@ async fn accept_loop(
         let http1 = http1.clone();
         let http2 = http2.clone();
         let tls = tls.clone();
-        let make_service = make_service.clone();
+        let service = service.clone();
         let proxy_protocol = proxy_protocol.clone();
         tokio::spawn(async move {
             let _alive = alive;
@@ -3394,17 +3443,11 @@ async fn accept_loop(
                     }
                 }
             };
-            // `SocketAddr` is `Connected` both for a bare peer address and
-            // for axum's own `IncomingStream`, so the target type has to be
-            // named or the make-service call is ambiguous.
-            let service = match tower::ServiceExt::<std::net::SocketAddr>::oneshot(
-                make_service,
+            let service = ConnectionService {
+                inner: service,
+                scheme,
                 peer,
-            )
-            .await
-            {
-                Ok(service) => service,
-                Err(never) => match never {},
+                tls_info: None,
             };
             match tls {
                 Some(tls) => {
@@ -3436,7 +3479,10 @@ async fn accept_loop(
                         Some(proto) if proto == b"h2" => Downstream::Http2,
                         _ => Downstream::Http1,
                     };
-                    let tls_info = downstream_tls_info(conn);
+                    let service = ConnectionService {
+                        tls_info: downstream_tls_info(conn),
+                        ..service
+                    };
                     // ALPN has settled the version. A client that completes
                     // the handshake and then says nothing gets a fresh
                     // window for its first request, which hyper's own timer
@@ -3454,8 +3500,7 @@ async fn accept_loop(
                     match first_bytes(stream, first, deadline).await {
                         Ok(stream) => {
                             serve_connection(
-                                stream, version, service, tls_info, &http1, &http2, deadline,
-                                shutdown, label,
+                                stream, version, service, &http1, &http2, deadline, shutdown, label,
                             )
                             .await;
                         }
@@ -3470,8 +3515,7 @@ async fn accept_loop(
                             stream.inner.inner.close_when_http2_peer_is_lost();
                         }
                         serve_connection(
-                            stream, version, service, None, &http1, &http2, deadline, shutdown,
-                            label,
+                            stream, version, service, &http1, &http2, deadline, shutdown, label,
                         )
                         .await;
                     }
@@ -3558,8 +3602,7 @@ async fn accept_loop(
 async fn serve_connection<I, S>(
     io: I,
     version: Downstream,
-    service: S,
-    tls_info: Option<aisix_proxy::DownstreamTlsInfo>,
+    service: ConnectionService<S>,
     http1: &hyper::server::conn::http1::Builder,
     http2: &hyper::server::conn::http2::Builder<StreamExecutor>,
     first_request_by: tokio::time::Instant,
@@ -3567,24 +3610,9 @@ async fn serve_connection<I, S>(
     label: &'static str,
 ) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-    S: tower::Service<
-            axum::http::Request<hyper::body::Incoming>,
-            Response = axum::http::Response<axum::body::Body>,
-            Error = std::convert::Infallible,
-        > + Clone
-        + Send
-        + 'static,
-    S::Future: Send,
+    S: ListenerService,
 {
     let io = hyper_util::rt::TokioIo::new(io);
-    let service = hyper_util::service::TowerToHyperService::new(service);
-    let service =
-        hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-            if let Some(info) = tls_info {
-                req.extensions_mut().insert(info);
-            }
-            hyper::service::Service::call(&service, req)
-        });
 
     let served = match version {
         Downstream::Http1 => {
@@ -3717,9 +3745,9 @@ impl Drop for WorkerExit {
 /// upstream connection this runtime drives may be serving a sibling's
 /// request — which is why the runtime outlives its own drain.
 #[allow(clippy::too_many_arguments)]
-fn run_tpc_worker(
+fn run_tpc_worker<S: ListenerService>(
     listeners: Vec<WorkerListener>,
-    router: axum::Router,
+    service: S,
     timeouts: DownstreamTimeouts,
     shutdown: ShutdownWatch,
     label: &'static str,
@@ -3756,7 +3784,7 @@ fn run_tpc_worker(
             }
             serving.spawn(accept_loop(
                 listener,
-                router.clone(),
+                service.clone(),
                 tls,
                 timeouts,
                 shutdown.clone(),

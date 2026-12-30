@@ -1050,52 +1050,36 @@ impl ModelRuntimeStatusTracker {
         let Some(metrics) = self.metrics.as_ref() else {
             return;
         };
-        let (provider, model, upstream_model, provider_key_id, provider_key_name) = self
-            .snapshot
+        let snap = self.snapshot.as_ref().map(|handle| handle.load());
+        let entry = snap
             .as_ref()
-            .and_then(|handle| {
-                let snap = handle.load();
-                let entry = snap.models.get_by_id(model_id)?;
-                let m = &entry.value;
-                let provider_key_id = m
-                    .provider_key_id
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_string());
-                // The same resolution the request families use, so the
-                // two name one key alike.
-                let provider_key_name = if with_provider_key_name {
-                    crate::usage_attr::ResolvedPk::resolve(&snap, &provider_key_id)
-                        .labels()
-                        .name()
-                        .to_string()
-                } else {
-                    "unknown".to_string()
-                };
-                Some((
-                    m.provider.clone().unwrap_or_else(|| "unknown".to_string()),
-                    m.display_name.clone(),
-                    m.upstream_model().unwrap_or("unknown").to_string(),
-                    provider_key_id,
-                    provider_key_name,
-                ))
-            })
-            .unwrap_or_else(|| {
-                (
-                    "unknown".to_string(),
-                    model_id.to_string(),
-                    "unknown".to_string(),
-                    "unknown".to_string(),
-                    "unknown".to_string(),
-                )
-            });
+            .and_then(|snap| Some((snap, snap.models.get_by_id(model_id)?)));
+        let Some((snap, entry)) = entry else {
+            return f(
+                metrics,
+                DeploymentLabels {
+                    provider: "unknown",
+                    model: model_id,
+                    upstream_model: "unknown",
+                    provider_key_id: "unknown",
+                    provider_key_name: "unknown",
+                },
+            );
+        };
+        let m = &entry.value;
+        let provider_key_id = m.provider_key_id.as_deref().unwrap_or("unknown");
+        // The same resolution the request families use, so the two name one
+        // key alike.
+        let pk = with_provider_key_name
+            .then(|| crate::usage_attr::ResolvedPk::resolve(snap, provider_key_id));
         f(
             metrics,
             DeploymentLabels {
-                provider: &provider,
-                model: &model,
-                upstream_model: &upstream_model,
-                provider_key_id: &provider_key_id,
-                provider_key_name: &provider_key_name,
+                provider: m.provider.as_deref().unwrap_or("unknown"),
+                model: &m.display_name,
+                upstream_model: m.upstream_model().unwrap_or("unknown"),
+                provider_key_id,
+                provider_key_name: pk.as_ref().map_or("unknown", |pk| pk.labels().name()),
             },
         );
     }

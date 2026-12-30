@@ -10,8 +10,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use http_body_util::BodyExt;
-
 static BODIES: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -44,7 +42,7 @@ impl BodyAccount {
 
 /// A request's [`BodyAccount`], published as a request extension so the
 /// dispatch can tell how large the inbound body was once it is read.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct InboundBody(Arc<BodyAccount>);
 
 impl std::fmt::Debug for InboundBody {
@@ -54,6 +52,11 @@ impl std::fmt::Debug for InboundBody {
 }
 
 impl InboundBody {
+    /// Count `n` more bytes read, until the last clone of this is gone.
+    pub(crate) fn add(&self, n: usize) {
+        self.0.add(n);
+    }
+
     /// Body bytes read so far: the whole body once the handler has it.
     pub(crate) fn bytes(&self) -> usize {
         self.0.bytes.load(Ordering::Relaxed)
@@ -68,18 +71,4 @@ impl Drop for BodyAccount {
             BYTES.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
-}
-
-/// Count `body` as it is read, into an account the caller keeps until the
-/// request is done.
-pub(crate) fn counted(body: axum::body::Body) -> (axum::body::Body, InboundBody) {
-    let account = Arc::new(BodyAccount::default());
-    let reader = Arc::clone(&account);
-    let body = body.map_frame(move |frame| {
-        if let Some(data) = frame.data_ref() {
-            reader.add(data.len());
-        }
-        frame
-    });
-    (axum::body::Body::new(body), InboundBody(account))
 }

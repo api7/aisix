@@ -1,6 +1,5 @@
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderName, HeaderValue};
-use axum::middleware::Next;
 use axum::response::Response;
 use tracing::Instrument as _;
 
@@ -194,10 +193,10 @@ fn http_version_label(version: axum::http::Version) -> &'static str {
 /// Response-body streams (SSE) are polled after this middleware returns,
 /// so they fall outside the span. Generators that moderate streamed
 /// output re-attach it explicitly — see `chat::build_sse_stream`.
-pub(crate) async fn ensure_request_id(
-    State(state): State<ProxyState>,
+pub(crate) async fn ensure_request_id<F: std::future::Future<Output = Response>>(
+    state: &ProxyState,
     mut request: Request,
-    next: Next,
+    next: impl FnOnce(Request) -> F,
 ) -> Response {
     let id = request
         .extensions()
@@ -242,12 +241,12 @@ pub(crate) async fn ensure_request_id(
         // is rendered quoted and escaped, so it cannot forge one.
         span.record("downstream_request_id", downstream);
     }
-    let mut response = next.run(request).instrument(span).await;
+    let mut response = next(request).instrument(span).await;
 
     // If the handler already stamped the header (from the same id), keep
     // it; otherwise stamp it here so no response is ever without one.
     if !response.headers().contains_key(&REQUEST_ID_HEADER) {
-        if let Ok(hv) = HeaderValue::from_str(&id) {
+        if let Ok(hv) = HeaderValue::try_from(id) {
             response.headers_mut().insert(REQUEST_ID_HEADER, hv);
         }
     }
@@ -423,9 +422,16 @@ mod tests {
     }
 
     fn app_with(state: ProxyState) -> Router {
-        Router::new().route("/", get(echo_extension_id)).layer(
-            axum::middleware::from_fn_with_state(state, ensure_request_id),
-        )
+        with_request_id(Router::new().route("/", get(echo_extension_id)), state)
+    }
+
+    fn with_request_id(router: Router, state: ProxyState) -> Router {
+        router.layer(axum::middleware::from_fn(
+            move |request: Request, next: axum::middleware::Next| {
+                let state = state.clone();
+                async move { ensure_request_id(&state, request, |r| next.run(r)).await }
+            },
+        ))
     }
 
     /// Drive one request and return (response header, id the handler saw).
@@ -581,8 +587,9 @@ mod tests {
 
     #[tokio::test]
     async fn preserves_a_handler_set_header() {
-        let app = Router::new().route("/", get(sets_own_header)).layer(
-            axum::middleware::from_fn_with_state(default_state(), ensure_request_id),
+        let app = with_request_id(
+            Router::new().route("/", get(sets_own_header)),
+            default_state(),
         );
 
         let resp = app

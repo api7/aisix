@@ -1546,21 +1546,16 @@ impl UsageSink {
         event.cache_creation_ttl = event.settled_cache_creation_ttl();
         merge_monitor_hits(&mut event.guardrail_monitor_hits);
         log_provider_call(handler, &event);
-        // Owned because `event` is moved into the channel below while the
-        // drop counter still needs the labels.
-        let user_id = event.user_id.clone();
-        let user_name = event.user_name.clone();
+        fn known(value: &str) -> &str {
+            if value.is_empty() {
+                "unknown"
+            } else {
+                value
+            }
+        }
         let labels = UsageEventLabels {
-            user_id: if user_id.is_empty() {
-                "unknown"
-            } else {
-                user_id.as_str()
-            },
-            user_name: if user_name.is_empty() {
-                "unknown"
-            } else {
-                user_name.as_str()
-            },
+            user_id: known(&event.user_id),
+            user_name: known(&event.user_name),
             ..labels
         };
         // Normalise inbound_protocol to a fixed `&'static str` set at
@@ -1601,16 +1596,16 @@ impl UsageSink {
             .get_or_insert_with(Default::default)
             .occurred_at
             .get_or_init(|| event.occurred_at.clone());
-        event.clip_for_control_plane();
-        if let Err(err) = tx.try_send(event) {
+        let slot = tx.try_reserve();
+        if let Err(err) = &slot {
             // `Full` = worker is overloaded; `Closed` = worker shut
             // down cleanly. Either way the event is gone — record the
             // distinction so the operator knows *why* the wedge.
             let (reason, drop_log) = match err {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                tokio::sync::mpsc::error::TrySendError::Full(()) => {
                     ("sink_full", &self.drop_log.sink_full)
                 }
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                tokio::sync::mpsc::error::TrySendError::Closed(()) => {
                     ("sink_closed", &self.drop_log.sink_closed)
                 }
             };
@@ -1620,6 +1615,10 @@ impl UsageSink {
             if let Some(dropped) = drop_log.note(self.drop_log.now_ms()) {
                 tracing::warn!(reason = reason, dropped, "usage event dropped");
             }
+        }
+        if let Ok(slot) = slot {
+            event.clip_for_control_plane();
+            slot.send(event);
         }
     }
 }

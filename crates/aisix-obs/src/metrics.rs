@@ -750,6 +750,14 @@ pub struct Metrics {
     inner: Arc<MetricsInner>,
 }
 
+/// One series of [`M_PROXY_IN_FLIGHT`].
+struct InFlightSlot {
+    endpoint: String,
+    inbound_protocol: String,
+    count: i64,
+    gauge: metrics::Gauge,
+}
+
 struct MetricsInner {
     recorder: LabelRecorder,
     handle: Arc<PrometheusRecorder>,
@@ -761,7 +769,7 @@ struct MetricsInner {
     /// keys and ran SipHash on every request edge. Slots for drained
     /// pairs stay at zero rather than being removed — the set is bounded,
     /// and reuse beats churn.
-    proxy_in_flight: Mutex<Vec<(String, String, i64)>>,
+    proxy_in_flight: Mutex<Vec<InFlightSlot>>,
     /// Process-unique id prefixed onto every worker-cache key, so
     /// thread-local entries minted for one instance's recorder can never
     /// serve another instance (parallel tests build many `Metrics`).
@@ -939,6 +947,10 @@ const RETIRABLE_KEY_SEP: char = '\u{1f}';
 /// series-sparsity the plain macro path had.
 #[derive(Default)]
 struct RequestSeriesHandles {
+    /// See [`Metrics::record_request`].
+    requests: OnceLock<metrics::Counter>,
+    duration: OnceLock<metrics::Histogram>,
+    e2e_latency: OnceLock<Arc<E2eLatency>>,
     proxy_requests: OnceLock<metrics::Counter>,
     proxy_failed_requests: OnceLock<metrics::Counter>,
     proxy_duration: OnceLock<metrics::Histogram>,
@@ -950,12 +962,153 @@ struct RequestSeriesHandles {
 /// field does not create an otherwise absent Prometheus series.
 #[derive(Default)]
 struct UsageSeriesHandles {
+    /// See [`Metrics::record_tokens`].
+    consumed: OnceLock<metrics::Counter>,
+    /// `input`, `output` and `total` of [`Metrics::record_llm_tokens_by_client`].
+    by_client: [OnceLock<metrics::Counter>; 3],
     input_tokens: OnceLock<metrics::Counter>,
     output_tokens: OnceLock<metrics::Counter>,
     total_tokens: OnceLock<metrics::Counter>,
     cached_input_tokens: OnceLock<metrics::Counter>,
     cache_read_input_tokens: OnceLock<metrics::Counter>,
     cache_creation_input_tokens: OnceLock<metrics::Counter>,
+}
+
+fn or_unknown(value: &str) -> &str {
+    if value.is_empty() {
+        "unknown"
+    } else {
+        value
+    }
+}
+
+fn requests_counter(
+    provider: &str,
+    model: &str,
+    status: u16,
+    outcome: RequestOutcome,
+) -> metrics::Counter {
+    metrics::counter!(
+        M_REQUESTS_TOTAL,
+        "provider" => provider.to_string(),
+        "model" => model.to_string(),
+        "status" => status.to_string(),
+        "outcome" => outcome.as_str().to_string(),
+    )
+}
+
+fn request_duration_histogram(provider: &str, model: &str, status: u16) -> metrics::Histogram {
+    metrics::histogram!(
+        M_REQUEST_DURATION,
+        "provider" => provider.to_string(),
+        "model" => model.to_string(),
+        "status" => status.to_string(),
+    )
+}
+
+fn tokens_consumed_counter(provider: &str, model: &str) -> metrics::Counter {
+    metrics::counter!(
+        M_TOKENS_CONSUMED,
+        "provider" => provider.to_string(),
+        "model" => model.to_string(),
+    )
+}
+
+fn tokens_by_client_counter(
+    client_type: &str,
+    model: &str,
+    token_type: &'static str,
+) -> metrics::Counter {
+    metrics::counter!(
+        M_LLM_TOKENS_BY_CLIENT_TOTAL,
+        "client_type" => client_type.to_string(),
+        "model" => model.to_string(),
+        "token_type" => token_type,
+    )
+}
+
+/// The end-to-end latency histograms ([`M_REQUEST_E2E_LATENCY_SECONDS`]) of
+/// one set of labels. A request holds it between the two sides of its
+/// observation; each side's series exists once that side is recorded.
+pub struct E2eLatency {
+    metrics: Metrics,
+    /// In the order of [`UsageLabels`].
+    labels: [String; 14],
+    status: u16,
+    streaming: bool,
+    downstream: OnceLock<metrics::Histogram>,
+    upstream: OnceLock<metrics::Histogram>,
+}
+
+impl E2eLatency {
+    fn new(metrics: Metrics, l: LatencyLabels<'_>) -> Self {
+        let d = l.details;
+        Self {
+            metrics,
+            labels: [
+                l.endpoint,
+                d.inbound_protocol,
+                d.upstream_protocol,
+                l.provider,
+                l.model,
+                d.upstream_model,
+                d.provider_key_id,
+                d.provider_key_name,
+                d.api_key_id,
+                d.api_key_name,
+                d.team_id,
+                d.team_name,
+                d.user_id,
+                d.user_name,
+            ]
+            .map(str::to_owned),
+            status: l.status,
+            streaming: l.streaming,
+            downstream: OnceLock::new(),
+            upstream: OnceLock::new(),
+        }
+    }
+
+    fn labels(&self) -> LatencyLabels<'_> {
+        let l = &self.labels;
+        LatencyLabels {
+            endpoint: &l[0],
+            provider: &l[3],
+            model: &l[4],
+            status: self.status,
+            streaming: self.streaming,
+            details: UsageLabels {
+                endpoint: &l[0],
+                inbound_protocol: &l[1],
+                upstream_protocol: &l[2],
+                provider: &l[3],
+                model: &l[4],
+                upstream_model: &l[5],
+                provider_key_id: &l[6],
+                provider_key_name: &l[7],
+                api_key_id: &l[8],
+                api_key_name: &l[9],
+                team_id: &l[10],
+                team_name: &l[11],
+                user_id: &l[12],
+                user_name: &l[13],
+            },
+        }
+    }
+
+    /// [`Metrics::record_request_e2e_latency`] under these labels.
+    pub fn record(&self, side: LatencySide, elapsed: Duration) {
+        let slot = match side {
+            LatencySide::Downstream => &self.downstream,
+            LatencySide::Upstream => &self.upstream,
+        };
+        self.metrics
+            .init_handle(slot, || {
+                self.metrics
+                    .latency_histogram(M_REQUEST_E2E_LATENCY_SECONDS, self.labels(), side)
+            })
+            .record(elapsed.as_secs_f64());
+    }
 }
 
 // ── Per-worker handle cache ────────────────────────────────────────────────
@@ -1624,15 +1777,7 @@ impl Metrics {
                 k.label_u16(status);
                 k.label(outcome.as_str());
             },
-            || {
-                metrics::counter!(
-                    M_REQUESTS_TOTAL,
-                    "provider" => provider.to_string(),
-                    "model" => model.to_string(),
-                    "status" => status.to_string(),
-                    "outcome" => outcome.as_str().to_string(),
-                )
-            },
+            || requests_counter(provider, model, status, outcome),
         );
         self.cached_histogram(
             M_REQUEST_DURATION,
@@ -1642,14 +1787,7 @@ impl Metrics {
                 k.label(model);
                 k.label_u16(status);
             },
-            || {
-                metrics::histogram!(
-                    M_REQUEST_DURATION,
-                    "provider" => provider.to_string(),
-                    "model" => model.to_string(),
-                    "status" => status.to_string(),
-                )
-            },
+            || request_duration_histogram(provider, model, status),
         );
     }
 
@@ -2031,13 +2169,7 @@ impl Metrics {
                 k.label(provider);
                 k.label(model);
             },
-            || {
-                metrics::counter!(
-                    M_TOKENS_CONSUMED,
-                    "provider" => provider.to_string(),
-                    "model" => model.to_string(),
-                )
-            },
+            || tokens_consumed_counter(provider, model),
         );
     }
 
@@ -2064,38 +2196,30 @@ impl Metrics {
     /// vector without bound.
     fn apply_in_flight_delta(&self, endpoint: &str, inbound_protocol: &str, delta: i64) {
         let mut slots = self.inner.proxy_in_flight.lock().expect("lock in-flight");
-        let value = if let Some(slot) = slots
-            .iter_mut()
-            .find(|(e, p, _)| e == endpoint && p == inbound_protocol)
-        {
-            slot.2 = (slot.2 + delta).max(0);
-            slot.2
-        } else {
-            let value = delta.max(0);
-            slots.push((endpoint.to_string(), inbound_protocol.to_string(), value));
-            value
+        let found = slots
+            .iter()
+            .position(|s| s.endpoint == endpoint && s.inbound_protocol == inbound_protocol);
+        let slot = match found {
+            Some(at) => &mut slots[at],
+            None => {
+                let gauge = metrics::with_local_recorder(&self.inner.recorder, || {
+                    metrics::gauge!(
+                        M_PROXY_IN_FLIGHT,
+                        "endpoint" => endpoint.to_string(),
+                        "inbound_protocol" => inbound_protocol.to_string(),
+                    )
+                });
+                slots.push(InFlightSlot {
+                    endpoint: endpoint.to_string(),
+                    inbound_protocol: inbound_protocol.to_string(),
+                    count: 0,
+                    gauge,
+                });
+                slots.last_mut().expect("just pushed")
+            }
         };
-        self.set_proxy_in_flight_gauge(endpoint, inbound_protocol, value);
-    }
-
-    /// Shared gauge emit for the increment/decrement pair — one cache
-    /// entry, since both sides address the same series.
-    fn set_proxy_in_flight_gauge(&self, endpoint: &str, inbound_protocol: &str, value: i64) {
-        self.cached_gauge(
-            M_PROXY_IN_FLIGHT,
-            value as f64,
-            |k| {
-                k.label(endpoint);
-                k.label(inbound_protocol);
-            },
-            || {
-                metrics::gauge!(
-                    M_PROXY_IN_FLIGHT,
-                    "endpoint" => endpoint.to_string(),
-                    "inbound_protocol" => inbound_protocol.to_string(),
-                )
-            },
-        );
+        slot.count = (slot.count + delta).max(0);
+        slot.gauge.set(slot.count as f64);
     }
 
     /// Emit through this worker's cached handle for `(site, label values)`,
@@ -2110,13 +2234,13 @@ impl Metrics {
     /// Invariant: `register` and `use_handle` must not re-enter any
     /// `Metrics` emit (they would hit the `RefCell` re-borrow) — they only
     /// register or write handles, and registration cannot emit.
-    fn with_worker_handle<H: WorkerCached>(
+    fn with_worker_handle<H: WorkerCached, R>(
         &self,
         site: &'static str,
         build_key: impl FnOnce(&mut WorkerKey<'_>),
         register: impl FnOnce() -> H,
-        use_handle: impl FnOnce(&H),
-    ) {
+        use_handle: impl FnOnce(&H) -> R,
+    ) -> R {
         WORKER_CACHE.with(|cell| {
             let cache = &mut *cell.borrow_mut();
             cache.key_buf.clear();
@@ -2130,18 +2254,18 @@ impl Metrics {
             build_key(&mut key);
             let (map, key) = H::slot_with_key(cache);
             if let Some(handle) = map.get(key) {
-                use_handle(handle);
-                return;
+                return use_handle(handle);
             }
             let handle = register();
-            use_handle(&handle);
+            let used = use_handle(&handle);
             if map.len() >= WORKER_CACHE_CAPACITY {
                 if let Some(evicted) = map.keys().next().cloned() {
                     map.remove(&evicted);
                 }
             }
             map.insert(Box::from(key), handle);
-        });
+            used
+        })
     }
 
     /// Test-only view of this thread's cached request-series entry count.
@@ -2157,11 +2281,11 @@ impl Metrics {
         WORKER_CACHE.with(|cell| cell.borrow().usage_series.len())
     }
 
-    fn with_request_series(
+    fn with_request_series<R>(
         &self,
         labels: RequestLabels<'_>,
-        record: impl FnOnce(&RequestSeriesHandles),
-    ) {
+        record: impl FnOnce(&RequestSeriesHandles) -> R,
+    ) -> R {
         self.with_worker_handle(
             "request_series",
             |k| {
@@ -2187,10 +2311,15 @@ impl Metrics {
             },
             RequestSeriesHandles::default,
             record,
-        );
+        )
     }
 
-    fn with_usage_series(&self, labels: UsageLabels<'_>, record: impl FnOnce(&UsageSeriesHandles)) {
+    fn with_usage_series(
+        &self,
+        labels: UsageLabels<'_>,
+        client_type: &str,
+        record: impl FnOnce(&UsageSeriesHandles),
+    ) {
         self.with_worker_handle(
             "usage_series",
             |k| {
@@ -2208,6 +2337,7 @@ impl Metrics {
                 k.label(labels.team_name);
                 k.label(labels.user_id);
                 k.label(labels.user_name);
+                k.label(client_type);
             },
             UsageSeriesHandles::default,
             record,
@@ -2272,66 +2402,97 @@ impl Metrics {
     }
 
     pub fn record_proxy_request(&self, labels: RequestLabels<'_>, duration: Duration) {
-        self.with_request_series(labels, |h| {
-            self.init_handle(&h.proxy_requests, || {
-                labels.request_counter(M_PROXY_REQUESTS_TOTAL)
-            })
-            .increment(1);
-            self.init_handle(&h.proxy_duration, || {
-                labels.request_duration_histogram(M_PROXY_REQUEST_DURATION)
-            })
-            .record(duration.as_secs_f64());
-            if labels.outcome != RequestOutcome::Success {
-                self.init_handle(&h.proxy_failed_requests, || {
-                    labels.request_counter(M_PROXY_FAILED_REQUESTS_TOTAL)
-                })
-                .increment(1);
-            }
-        });
+        self.with_request_series(labels, |h| self.proxy_request(h, labels, duration));
     }
 
     pub fn record_llm_request(&self, labels: RequestLabels<'_>, duration: Duration) {
-        self.with_request_series(labels, |h| {
-            self.init_handle(&h.llm_requests, || {
-                labels.request_counter(M_LLM_REQUESTS_TOTAL)
-            })
-            .increment(1);
-            self.init_handle(&h.llm_duration, || {
-                labels.request_duration_histogram(M_LLM_REQUEST_DURATION)
-            })
-            .record(duration.as_secs_f64());
-        });
+        self.with_request_series(labels, |h| self.llm_request(h, labels, duration));
     }
 
     /// Record the paired proxy and LLM request series with one cache lookup.
     /// All request handlers emit these together with the same end-to-end
     /// duration.
     pub fn record_proxy_and_llm_request(&self, labels: RequestLabels<'_>, duration: Duration) {
-        let secs = duration.as_secs_f64();
         self.with_request_series(labels, |h| {
-            self.init_handle(&h.proxy_requests, || {
-                labels.request_counter(M_PROXY_REQUESTS_TOTAL)
-            })
-            .increment(1);
-            self.init_handle(&h.proxy_duration, || {
-                labels.request_duration_histogram(M_PROXY_REQUEST_DURATION)
-            })
-            .record(secs);
-            self.init_handle(&h.llm_requests, || {
-                labels.request_counter(M_LLM_REQUESTS_TOTAL)
-            })
-            .increment(1);
-            self.init_handle(&h.llm_duration, || {
-                labels.request_duration_histogram(M_LLM_REQUEST_DURATION)
-            })
-            .record(secs);
-            if labels.outcome != RequestOutcome::Success {
-                self.init_handle(&h.proxy_failed_requests, || {
-                    labels.request_counter(M_PROXY_FAILED_REQUESTS_TOTAL)
-                })
-                .increment(1);
-            }
+            self.proxy_request(h, labels, duration);
+            self.llm_request(h, labels, duration);
         });
+    }
+
+    /// Everything a finished request records under its own labels, with one
+    /// cache lookup: [`Self::record_request`], [`Self::record_proxy_request`],
+    /// and for model inference [`Self::record_llm_request`]. Returns the
+    /// request's end-to-end latency histograms, which are its caller's to
+    /// record.
+    pub fn record_finished_request(
+        &self,
+        labels: RequestLabels<'_>,
+        llm: bool,
+        duration: Duration,
+    ) -> Arc<E2eLatency> {
+        let RequestLabels {
+            provider,
+            model,
+            status,
+            outcome,
+            ..
+        } = labels;
+        self.with_request_series(labels, |h| {
+            self.init_handle(&h.requests, || {
+                requests_counter(provider, model, status, outcome)
+            })
+            .increment(1);
+            self.init_handle(&h.duration, || {
+                request_duration_histogram(provider, model, status)
+            })
+            .record(duration.as_secs_f64());
+            self.proxy_request(h, labels, duration);
+            if llm {
+                self.llm_request(h, labels, duration);
+            }
+            let latency = h
+                .e2e_latency
+                .get_or_init(|| self.e2e_latency(labels.latency()));
+            Arc::clone(latency)
+        })
+    }
+
+    /// The end-to-end latency histograms of `labels`, not yet recorded.
+    pub fn e2e_latency(&self, labels: LatencyLabels<'_>) -> Arc<E2eLatency> {
+        Arc::new(E2eLatency::new(self.clone(), labels))
+    }
+
+    fn proxy_request(
+        &self,
+        h: &RequestSeriesHandles,
+        labels: RequestLabels<'_>,
+        duration: Duration,
+    ) {
+        self.init_handle(&h.proxy_requests, || {
+            labels.request_counter(M_PROXY_REQUESTS_TOTAL)
+        })
+        .increment(1);
+        self.init_handle(&h.proxy_duration, || {
+            labels.request_duration_histogram(M_PROXY_REQUEST_DURATION)
+        })
+        .record(duration.as_secs_f64());
+        if labels.outcome != RequestOutcome::Success {
+            self.init_handle(&h.proxy_failed_requests, || {
+                labels.request_counter(M_PROXY_FAILED_REQUESTS_TOTAL)
+            })
+            .increment(1);
+        }
+    }
+
+    fn llm_request(&self, h: &RequestSeriesHandles, labels: RequestLabels<'_>, duration: Duration) {
+        self.init_handle(&h.llm_requests, || {
+            labels.request_counter(M_LLM_REQUESTS_TOTAL)
+        })
+        .increment(1);
+        self.init_handle(&h.llm_duration, || {
+            labels.request_duration_histogram(M_LLM_REQUEST_DURATION)
+        })
+        .record(duration.as_secs_f64());
     }
 
     /// The terminal token emit for one request.
@@ -2352,44 +2513,82 @@ impl Metrics {
         {
             return;
         }
-        self.with_usage_series(labels, |handles| {
-            if usage.input_tokens > 0 {
-                self.init_handle(&handles.input_tokens, || {
-                    labels.counter(M_LLM_INPUT_TOKENS_TOTAL)
-                })
-                .increment(u64::from(usage.input_tokens));
-            }
-            if usage.output_tokens > 0 {
-                self.init_handle(&handles.output_tokens, || {
-                    labels.counter(M_LLM_OUTPUT_TOKENS_TOTAL)
-                })
-                .increment(u64::from(usage.output_tokens));
-            }
+        self.with_usage_series(labels, "", |handles| self.llm_usage(handles, labels, usage));
+    }
+
+    /// Everything one request consumed, with one cache lookup:
+    /// [`Self::record_tokens`], [`Self::record_llm_usage`] and
+    /// [`Self::record_llm_tokens_by_client`], each count of zero left out as
+    /// there.
+    pub fn record_consumed(&self, labels: UsageLabels<'_>, usage: LlmUsage, client_type: &str) {
+        if usage == LlmUsage::default() {
+            return;
+        }
+        let UsageLabels {
+            provider, model, ..
+        } = labels;
+        self.with_usage_series(labels, client_type, |handles| {
             if usage.total_tokens > 0 {
-                self.init_handle(&handles.total_tokens, || {
-                    labels.counter(M_LLM_TOTAL_TOKENS_TOTAL)
+                self.init_handle(&handles.consumed, || {
+                    tokens_consumed_counter(provider, model)
                 })
                 .increment(u64::from(usage.total_tokens));
             }
-            if usage.cached_input_tokens > 0 {
-                self.init_handle(&handles.cached_input_tokens, || {
-                    labels.counter(M_LLM_CACHED_INPUT_TOKENS_TOTAL)
-                })
-                .increment(u64::from(usage.cached_input_tokens));
-            }
-            if usage.cache_read_input_tokens > 0 {
-                self.init_handle(&handles.cache_read_input_tokens, || {
-                    labels.counter(M_LLM_CACHE_READ_INPUT_TOKENS_TOTAL)
-                })
-                .increment(u64::from(usage.cache_read_input_tokens));
-            }
-            if usage.cache_creation_input_tokens > 0 {
-                self.init_handle(&handles.cache_creation_input_tokens, || {
-                    labels.counter(M_LLM_CACHE_CREATION_INPUT_TOKENS_TOTAL)
-                })
-                .increment(u64::from(usage.cache_creation_input_tokens));
+            self.llm_usage(handles, labels, usage);
+            let counts = [usage.input_tokens, usage.output_tokens, usage.total_tokens];
+            for ((slot, token_type), count) in handles
+                .by_client
+                .iter()
+                .zip(["input", "output", "total"])
+                .zip(counts)
+            {
+                if count > 0 {
+                    self.init_handle(slot, || {
+                        tokens_by_client_counter(client_type, model, token_type)
+                    })
+                    .increment(u64::from(count));
+                }
             }
         });
+    }
+
+    fn llm_usage(&self, handles: &UsageSeriesHandles, labels: UsageLabels<'_>, usage: LlmUsage) {
+        if usage.input_tokens > 0 {
+            self.init_handle(&handles.input_tokens, || {
+                labels.counter(M_LLM_INPUT_TOKENS_TOTAL)
+            })
+            .increment(u64::from(usage.input_tokens));
+        }
+        if usage.output_tokens > 0 {
+            self.init_handle(&handles.output_tokens, || {
+                labels.counter(M_LLM_OUTPUT_TOKENS_TOTAL)
+            })
+            .increment(u64::from(usage.output_tokens));
+        }
+        if usage.total_tokens > 0 {
+            self.init_handle(&handles.total_tokens, || {
+                labels.counter(M_LLM_TOTAL_TOKENS_TOTAL)
+            })
+            .increment(u64::from(usage.total_tokens));
+        }
+        if usage.cached_input_tokens > 0 {
+            self.init_handle(&handles.cached_input_tokens, || {
+                labels.counter(M_LLM_CACHED_INPUT_TOKENS_TOTAL)
+            })
+            .increment(u64::from(usage.cached_input_tokens));
+        }
+        if usage.cache_read_input_tokens > 0 {
+            self.init_handle(&handles.cache_read_input_tokens, || {
+                labels.counter(M_LLM_CACHE_READ_INPUT_TOKENS_TOTAL)
+            })
+            .increment(u64::from(usage.cache_read_input_tokens));
+        }
+        if usage.cache_creation_input_tokens > 0 {
+            self.init_handle(&handles.cache_creation_input_tokens, || {
+                labels.counter(M_LLM_CACHE_CREATION_INPUT_TOKENS_TOTAL)
+            })
+            .increment(u64::from(usage.cache_creation_input_tokens));
+        }
     }
 
     /// Record one streaming request's TTFT on both [`M_REQUEST_TTFT_SECONDS`]
@@ -2509,14 +2708,7 @@ impl Metrics {
                     k.label(model);
                     k.label(token_type);
                 },
-                || {
-                    metrics::counter!(
-                        M_LLM_TOKENS_BY_CLIENT_TOTAL,
-                        "client_type" => client_type.to_string(),
-                        "model" => model.to_string(),
-                        "token_type" => token_type,
-                    )
-                },
+                || tokens_by_client_counter(client_type, model, token_type),
             );
         }
     }
@@ -2955,17 +3147,8 @@ impl Metrics {
         side: LatencySide,
         elapsed: Duration,
     ) {
-        let side = side.as_str();
-        let model = if labels.model.is_empty() {
-            "unknown"
-        } else {
-            labels.model
-        };
-        let provider = if labels.provider.is_empty() {
-            "unknown"
-        } else {
-            labels.provider
-        };
+        let model = or_unknown(labels.model);
+        let provider = or_unknown(labels.provider);
         self.cached_histogram(
             metric,
             elapsed.as_secs_f64(),
@@ -2989,36 +3172,43 @@ impl Metrics {
                         "team_name" => labels.details.team_name,
                         "user_id" => labels.details.user_id,
                         "user_name" => labels.details.user_name,
-                        "side" => side,
+                        "side" => side.as_str(),
                         _ => "unknown",
                     };
                     k.label(value);
                 }
             },
-            || {
-                metrics::histogram!(
-                    metric,
-                    "side" => side,
-                    "env_id" => self.inner.env_id.clone(),
-                    "endpoint" => labels.endpoint.to_string(),
-                    "model" => model.to_string(),
-                    "provider" => provider.to_string(),
-                    "status_class" => status_bucket(labels.status),
-                    "streaming" => bool_str(labels.streaming),
-                    "inbound_protocol" => labels.details.inbound_protocol.to_string(),
-                    "upstream_protocol" => labels.details.upstream_protocol.to_string(),
-                    "upstream_model" => labels.details.upstream_model.to_string(),
-                    "provider_key_id" => labels.details.provider_key_id.to_string(),
-                    "provider_key_name" => labels.details.provider_key_name.to_string(),
-                    "api_key_id" => labels.details.api_key_id.to_string(),
-                    "api_key_name" => labels.details.api_key_name.to_string(),
-                    "team_id" => labels.details.team_id.to_string(),
-                    "team_name" => labels.details.team_name.to_string(),
-                    "user_id" => labels.details.user_id.to_string(),
-                    "user_name" => labels.details.user_name.to_string(),
-                )
-            },
+            || self.latency_histogram(metric, labels, side),
         );
+    }
+
+    fn latency_histogram(
+        &self,
+        metric: &'static str,
+        labels: LatencyLabels<'_>,
+        side: LatencySide,
+    ) -> metrics::Histogram {
+        metrics::histogram!(
+            metric,
+            "side" => side.as_str(),
+            "env_id" => self.inner.env_id.clone(),
+            "endpoint" => labels.endpoint.to_string(),
+            "model" => or_unknown(labels.model).to_string(),
+            "provider" => or_unknown(labels.provider).to_string(),
+            "status_class" => status_bucket(labels.status),
+            "streaming" => bool_str(labels.streaming),
+            "inbound_protocol" => labels.details.inbound_protocol.to_string(),
+            "upstream_protocol" => labels.details.upstream_protocol.to_string(),
+            "upstream_model" => labels.details.upstream_model.to_string(),
+            "provider_key_id" => labels.details.provider_key_id.to_string(),
+            "provider_key_name" => labels.details.provider_key_name.to_string(),
+            "api_key_id" => labels.details.api_key_id.to_string(),
+            "api_key_name" => labels.details.api_key_name.to_string(),
+            "team_id" => labels.details.team_id.to_string(),
+            "team_name" => labels.details.team_name.to_string(),
+            "user_id" => labels.details.user_id.to_string(),
+            "user_name" => labels.details.user_name.to_string(),
+        )
     }
 
     /// Observe a streaming request's time-to-first-token on
@@ -3399,7 +3589,34 @@ impl Default for RequestLabels<'_> {
     }
 }
 
-impl RequestLabels<'_> {
+impl<'a> RequestLabels<'a> {
+    /// The same request's labels on the latency families.
+    fn latency(self) -> LatencyLabels<'a> {
+        LatencyLabels {
+            endpoint: self.endpoint,
+            model: self.model,
+            provider: self.provider,
+            status: self.status,
+            streaming: self.stream,
+            details: UsageLabels {
+                endpoint: self.endpoint,
+                inbound_protocol: self.inbound_protocol,
+                upstream_protocol: self.upstream_protocol,
+                provider: self.provider,
+                model: self.model,
+                upstream_model: self.upstream_model,
+                provider_key_id: self.provider_key_id,
+                provider_key_name: self.provider_key_name,
+                api_key_id: self.api_key_id,
+                api_key_name: self.api_key_name,
+                team_id: self.team_id,
+                team_name: self.team_name,
+                user_id: self.user_id,
+                user_name: self.user_name,
+            },
+        }
+    }
+
     fn request_counter(&self, metric: &'static str) -> metrics::Counter {
         metrics::counter!(
             metric,
@@ -3530,7 +3747,7 @@ impl UsageLabels<'_> {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LlmUsage {
     pub input_tokens: u32,
     pub output_tokens: u32,

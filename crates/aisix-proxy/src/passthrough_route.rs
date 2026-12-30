@@ -104,7 +104,6 @@ use aisix_obs::AccessLog;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode;
 use url::Url;
@@ -185,34 +184,26 @@ fn has_host_match(snapshot: &aisix_core::AisixSnapshot, host: Option<&str>) -> b
 #[derive(Clone)]
 pub(crate) struct PassthroughDispatch;
 
-/// Pre-routing middleware: dispatch foreign-host traffic to the entry
-/// stack before the typed router can match on the path. See the module
-/// doc. The dispatch target is a layered router carrying the same shared
+/// Pre-routing dispatch: whether `req` is foreign-host traffic, which goes to
+/// the entry stack before the typed router can match on the path. See the
+/// module doc. The entry stack is a layered router carrying the same shared
 /// per-request layers as the main stack (body limits, in-flight/cancel
-/// telemetry, the Server-header override) — calling the bare handler here
+/// telemetry, the Server-header override) — calling the bare handler instead
 /// would silently exempt foreign-host traffic from all of them.
-pub async fn host_dispatch(
-    State((state, entry_stack)): State<(ProxyState, axum::Router)>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+pub(crate) fn host_dispatch(state: &ProxyState, req: &mut Request) -> bool {
     let snapshot = state.snapshot.load();
+    if snapshot.passthrough_routes.is_empty() {
+        return false;
+    }
     let path = req.uri().path();
-    let matched = has_host_match(&snapshot, inbound_host(&req).as_deref())
+    let matched = has_host_match(&snapshot, inbound_host(req).as_deref())
         || (req.method() == axum::http::Method::POST
             && crate::gemini::path(path).is_some()
             && match_route(&snapshot, None, path).is_some());
-    drop(snapshot);
     if matched {
-        use tower::ServiceExt;
         req.extensions_mut().insert(PassthroughDispatch);
-        return match entry_stack.oneshot(req).await {
-            Ok(resp) => resp,
-            // `Router`'s service error is `Infallible`.
-            Err(never) => match never {},
-        };
     }
-    next.run(req).await
+    matched
 }
 
 /// One matched route plus how it matched (what the target path remainder

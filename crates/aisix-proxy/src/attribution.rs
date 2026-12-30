@@ -494,19 +494,11 @@ struct Cell {
     /// The request's completed access-log line, waiting for the body sizes.
     ready_line: Option<ReadyLine>,
     /// See [`note_e2e_downstream`].
-    e2e_labels: Option<(
-        Arc<aisix_obs::Metrics>,
-        crate::request_metrics::OwnedLatencyLabels,
-        Duration,
-    )>,
+    e2e_downstream: Option<(Arc<aisix_obs::E2eLatency>, Duration)>,
     /// See [`note_terminal_upstream`].
     terminal_upstream: Option<Duration>,
     /// See [`note_e2e_at_body_end`].
-    body_end_e2e: Option<(
-        Arc<aisix_obs::Metrics>,
-        crate::request_metrics::OwnedLatencyLabels,
-        Instant,
-    )>,
+    body_end_e2e: Option<(Arc<aisix_obs::E2eLatency>, Instant)>,
     /// See [`note_semantic_decision`].
     semantic: Option<aisix_obs::SemanticAccessLog>,
     /// See [`note_target_refusal`].
@@ -646,23 +638,17 @@ impl Cell {
 
     /// The `upstream` end-to-end observation, once both of its halves are
     /// known and it has not been recorded yet.
-    fn take_e2e_upstream(
-        &mut self,
-    ) -> Option<(
-        Arc<aisix_obs::Metrics>,
-        crate::request_metrics::OwnedLatencyLabels,
-        Duration,
-    )> {
+    fn take_e2e_upstream(&mut self) -> Option<(Arc<aisix_obs::E2eLatency>, Duration)> {
         if self.e2e_upstream_recorded {
             return None;
         }
         let upstream = self.terminal_upstream?;
-        let (metrics, labels, downstream) = self.e2e_labels.take()?;
+        let (latency, downstream) = self.e2e_downstream.take()?;
         self.e2e_upstream_recorded = true;
         // The attempt ran inside the request, but the two durations are read
         // off the clock a moment apart — the downstream one first on some
         // stream ends — so the later read can come out a millisecond longer.
-        Some((metrics, labels, upstream.min(downstream)))
+        Some((latency, upstream.min(downstream)))
     }
 }
 
@@ -870,11 +856,6 @@ pub(crate) struct RequestAttribution {
 }
 
 impl RequestAttribution {
-    pub(crate) fn started_at(mut self, started: Instant) -> Self {
-        self.arrived = Some(started);
-        self
-    }
-
     pub(crate) fn record_headroom_call(&self, mut call: InternalCall, detail: HeadroomCallUsage) {
         let mut cell = self.lock();
         cell.headroom_usage = Some(match cell.headroom_usage.take() {
@@ -925,17 +906,32 @@ impl RequestAttribution {
         request_id: String,
     ) -> Self {
         Self {
+            cell: Mutex::default(),
+            bodies: BodyCounters::default(),
+            usage_request: std::sync::OnceLock::new(),
+            internal_calls: Arc::default(),
             user_agent: Some(user_agent),
+            downstream_tls: None,
+            arrived: None,
             response_tap: Arc::new(aisix_gateway::ResponseHeaderTap::new(
                 names,
                 content_cap,
                 request_id,
             )),
-            ..Self::default()
+            sse: None,
         }
     }
 
-    pub(crate) fn with_sse(mut self, sse: Option<Arc<crate::sse_diagnostics::SseRequest>>) -> Self {
+    /// What the telemetry middleware knows of the request at its start. Set
+    /// in place: the cell is several KiB, too much to hand from call to call.
+    pub(crate) fn arrive(
+        &mut self,
+        started: Instant,
+        sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
+        downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+    ) {
+        self.arrived = Some(started);
+        self.downstream_tls = downstream_tls;
         if let Some(request) = sse.as_ref() {
             let request = Arc::clone(request);
             let tap =
@@ -956,7 +952,6 @@ impl RequestAttribution {
             );
         }
         self.sse = sse;
-        self
     }
 
     pub(crate) fn with_downstream_tls(
@@ -1165,12 +1160,8 @@ impl RequestAttribution {
         if let Some(line) = line {
             write_line(line, sizes, span);
         }
-        if let Some((metrics, labels, started)) = body_end_e2e {
-            metrics.record_request_e2e_latency(
-                labels.as_labels(),
-                aisix_obs::LatencySide::Downstream,
-                started.elapsed(),
-            );
+        if let Some((latency, started)) = body_end_e2e {
+            latency.record(aisix_obs::LatencySide::Downstream, started.elapsed());
         }
     }
 
@@ -1444,6 +1435,13 @@ pub(crate) fn note_cache_hit_entry(entry: &Model, hit_layer: &'static str) {
 /// What the current request has resolved, or `None` outside a request.
 pub(crate) fn current() -> Option<Resolved> {
     CURRENT.try_with(|a| a.get()).ok()
+}
+
+/// The model name the current request addressed, or `None` outside a request.
+pub(crate) fn requested_model() -> Option<String> {
+    CURRENT
+        .try_with(|a| a.lock().resolved.requested_model.clone())
+        .ok()
 }
 
 pub(crate) fn sse_request() -> Option<Arc<crate::sse_diagnostics::SseRequest>> {
@@ -1973,12 +1971,8 @@ pub(crate) fn note_request_body_discarded() {
 /// The two halves of that sibling — these labels, and the terminal
 /// attempt's duration ([`note_terminal_upstream`]) — arrive in either
 /// order depending on the family, so whichever comes second records it.
-pub(crate) fn note_e2e_downstream(
-    metrics: Arc<aisix_obs::Metrics>,
-    labels: crate::request_metrics::OwnedLatencyLabels,
-    downstream: Duration,
-) {
-    record_e2e_upstream(|cell| cell.e2e_labels = Some((metrics, labels, downstream)));
+pub(crate) fn note_e2e_downstream(latency: Arc<aisix_obs::E2eLatency>, downstream: Duration) {
+    record_e2e_upstream(|cell| cell.e2e_downstream = Some((latency, downstream)));
 }
 
 /// Hold the request's `downstream` end-to-end observation until its response
@@ -1986,26 +1980,16 @@ pub(crate) fn note_e2e_downstream(
 /// For a route that relays an open-ended body after its handler returned
 /// and files no terminal usage event to park on. Recorded at once outside a
 /// request scope, where nothing would ever finish it.
-pub(crate) fn note_e2e_at_body_end(
-    metrics: Arc<aisix_obs::Metrics>,
-    labels: crate::request_metrics::OwnedLatencyLabels,
-    started: Instant,
-) {
-    let mut pending = Some((metrics, labels));
+pub(crate) fn note_e2e_at_body_end(latency: Arc<aisix_obs::E2eLatency>, started: Instant) {
+    let mut pending = Some(latency);
     let _ = CURRENT.try_with(|a| {
         let mut cell = a.lock();
         if !cell.finished && cell.request_span.is_some() {
-            if let Some((metrics, labels)) = pending.take() {
-                cell.body_end_e2e = Some((metrics, labels, started));
-            }
+            cell.body_end_e2e = pending.take().map(|latency| (latency, started));
         }
     });
-    if let Some((metrics, labels)) = pending {
-        metrics.record_request_e2e_latency(
-            labels.as_labels(),
-            aisix_obs::LatencySide::Downstream,
-            started.elapsed(),
-        );
+    if let Some(latency) = pending {
+        latency.record(aisix_obs::LatencySide::Downstream, started.elapsed());
     }
 }
 
@@ -2145,12 +2129,8 @@ fn record_e2e_upstream(note: impl FnOnce(&mut Cell)) {
         })
         .ok()
         .flatten();
-    if let Some((metrics, labels, upstream)) = ready {
-        metrics.record_request_e2e_latency(
-            labels.as_labels(),
-            aisix_obs::LatencySide::Upstream,
-            upstream,
-        );
+    if let Some((latency, upstream)) = ready {
+        latency.record(aisix_obs::LatencySide::Upstream, upstream);
     }
 }
 
@@ -2606,8 +2586,7 @@ mod tests {
         };
         scope(Arc::new(RequestAttribution::default()), async {
             crate::request_metrics::record_e2e_downstream(
-                &metrics,
-                labels,
+                metrics.e2e_latency(labels),
                 Duration::from_millis(306),
             );
             note_terminal_upstream(Duration::from_millis(307));

@@ -306,12 +306,12 @@ mod tests {
     /// Pull every surface `build_router` mounts out of its own source.
     fn mounted_surfaces() -> BTreeSet<String> {
         let start = ROUTER_SRC
-            .find("pub fn build_router(")
-            .expect("build_router must exist in lib.rs");
+            .find("pub fn build_service(")
+            .expect("build_service must exist in lib.rs");
         let body = &ROUTER_SRC[start..];
         let end = body
             .find("\n}\n")
-            .expect("build_router must be brace-balanced at column 0");
+            .expect("build_service must be brace-balanced at column 0");
         let body = &body[..end];
 
         let mut found = BTreeSet::new();

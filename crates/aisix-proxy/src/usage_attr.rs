@@ -1654,16 +1654,6 @@ pub(crate) fn emit_usage(
             event.finish_reason = finish.to_string();
         }
     }
-    let emission = trace.map(|bundle| {
-        event.trace_id = bundle.trace_id_hex();
-        bundle.emission(
-            terminal,
-            event.attempt_index,
-            event.upstream_latency_ms,
-            dispatched,
-            crate::attribution::response_over(),
-        )
-    });
     // Tell the request's own cell that an event has gone out, so a cancel
     // landing in the moments after cannot double it (AISIX-Cloud#1571). A
     // no-op outside a request scope, which is where the detached stream
@@ -1675,11 +1665,24 @@ pub(crate) fn emit_usage(
         event.usage_request = Some(crate::attribution::usage_request());
     }
     let exporters = live_exporters(state, snap);
-    if exporters.is_empty() && !(terminal && crate::attribution::has_internal_calls()) {
-        // The sink is the event's only reader.
+    let sink_only = exporters.is_empty() && !(terminal && crate::attribution::has_internal_calls());
+    if let Some(bundle) = trace.filter(|_| !sink_only || state.usage_sink.is_enabled()) {
+        event.trace_id = bundle.trace_id_hex();
+    }
+    if sink_only {
+        // The sink is the event's only reader, and it reads no spans.
         state.usage_sink.try_emit(surface.handler, event, labels);
         return;
     }
+    let emission = trace.map(|bundle| {
+        bundle.emission(
+            terminal,
+            event.attempt_index,
+            event.upstream_latency_ms,
+            dispatched,
+            crate::attribution::response_over(),
+        )
+    });
     state
         .usage_sink
         .try_emit(surface.handler, event.clone(), labels);
