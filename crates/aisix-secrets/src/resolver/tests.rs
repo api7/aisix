@@ -13,6 +13,7 @@ struct Fake {
     secrets: Mutex<HashMap<String, Result<SecretValue, SecretError>>>,
     reads: Mutex<Vec<String>>,
     delay: Mutex<Duration>,
+    panics: Mutex<bool>,
 }
 
 #[async_trait]
@@ -22,6 +23,8 @@ impl SecretFetcher for Arc<Fake> {
         let held = self.secrets.lock().unwrap().get(name).cloned();
         let delay = *self.delay.lock().unwrap();
         tokio::time::sleep(delay).await;
+        let panics = *self.panics.lock().unwrap();
+        assert!(!panics, "a read that panics, on purpose");
         held.unwrap_or_else(|| {
             Err(SecretError::new(
                 SecretErrorClass::NotFound,
@@ -101,6 +104,12 @@ impl Bench {
     }
 
     fn put(&mut self, kind: &str, id: &str, row: Value) {
+        self.stage(kind, id, row);
+        self.resolver.source_changed();
+    }
+
+    /// Goes into the next publish of the source.
+    fn stage(&mut self, kind: &str, id: &str, row: Value) {
         self.revision += 1;
         let revision = self.revision;
         fn insert<T: Resource + DeserializeOwned>(
@@ -131,7 +140,6 @@ impl Bench {
             }
             next
         });
-        self.resolver.source_changed();
     }
 
     fn delete_key(&mut self, id: &str) {
@@ -377,6 +385,21 @@ async fn a_failed_read_is_retried_with_growing_delays() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_read_that_panics_is_a_failed_one() {
+    let mut bench = Bench::with_store();
+    *bench.store.panics.lock().unwrap() = true;
+    bench.hold("a", json!({"k": "v"}));
+    bench.put(KEY, "k", key("$secret://vault/a#k"));
+    soon().await;
+    assert_eq!(bench.failing(), [("api_key".into(), "unreachable", false)]);
+    assert_eq!(bench.count("vault unreachable"), 1);
+    *bench.store.panics.lock().unwrap() = false;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(bench.api_key("k").unwrap(), "v");
+    assert!(bench.failing().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_new_reference_is_read_even_from_a_secret_already_read() {
     let mut bench = Bench::with_store();
     bench.hold("a", json!({"k": "v"}));
@@ -478,7 +501,7 @@ async fn an_edited_row_waits_with_every_field_it_had() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn switching_a_row_off_waits_for_nothing() {
+async fn a_row_is_switched_off_at_once_and_never_left_off() {
     let mut bench = Bench::with_store();
     bench.hold("a", json!({"k": "v"}));
     let mcp = json!({"name": "n", "url": "http://m", "auth_type": "bearer"});
@@ -526,6 +549,29 @@ async fn switching_a_row_off_waits_for_nothing() {
         assert_eq!(served(&bench), (true, true), "{kind}");
         bench.put(kind, "r", version(false, "$secret://vault/absent#k"));
         assert_eq!(served(&bench), (false, false), "{kind}");
+
+        // On again with a reference that has no value, after a version that
+        // was off with one that has, and without any: as after a restart.
+        let mut restarted = Bench::with_store();
+        restarted.put(kind, "r", version(true, "$secret://vault/absent#k"));
+        soon().await;
+        assert_eq!(served(&restarted), (true, false), "{kind}");
+        for off in ["$secret://vault/a#k", "plain"] {
+            bench.put(kind, "r", version(false, off));
+            soon().await;
+            assert_eq!(served(&bench), (false, true), "{kind}");
+            bench.put(kind, "r", version(true, "$secret://vault/absent#k"));
+            assert_eq!(served(&bench), (true, false), "{kind}");
+            soon().await;
+            assert_eq!(served(&bench), (true, false), "{kind}");
+            assert_eq!(bench.failing(), restarted.failing(), "{kind}");
+        }
+        // One that has its value by then is on with it.
+        bench.put(kind, "r", version(false, "$secret://vault/a#k"));
+        soon().await;
+        bench.put(kind, "r", version(true, "$secret://vault/a#k"));
+        assert_eq!(served(&bench), (true, true), "{kind}");
+        bench.put(kind, "r", version(false, "plain"));
     }
 }
 
@@ -680,18 +726,9 @@ async fn a_store_whose_own_reference_is_refused_says_so_and_holds_nothing_up() {
 
 #[tokio::test(start_paused = true)]
 async fn a_reference_the_store_is_not_asked_for_does_not_hold_start_up() {
-    let bench = Bench::new(None);
-    let mut snapshot = AisixSnapshot::default();
-    let stores = ResourceTable::new();
-    let row = serde_json::from_value(vault("t")).unwrap();
-    stores.insert(ResourceEntry::new("s", row, 1));
-    snapshot.secret_stores = Arc::new(stores);
-    let keys = ResourceTable::new();
-    let row = serde_json::from_value(key("$secret://vault/a/../b#k")).unwrap();
-    keys.insert(ResourceEntry::new("k", row, 1));
-    snapshot.provider_keys = Arc::new(keys);
-    bench.source.store(snapshot);
-    bench.resolver.source_changed();
+    let mut bench = Bench::new(None);
+    bench.stage(STORE, "s", vault("t"));
+    bench.put(KEY, "k", key("$secret://vault/a/../b#k"));
     assert!(bench.resolver.has_started());
     assert_eq!(bench.reads(), 0);
 }
@@ -751,22 +788,14 @@ async fn start_up_waits_for_a_silent_store_and_not_for_a_refusal() {
     for (class, holds) in [
         (SecretErrorClass::Unreachable, true),
         (SecretErrorClass::Timeout, true),
+        (SecretErrorClass::Throttled, true),
         (SecretErrorClass::NotFound, false),
         (SecretErrorClass::PermissionDenied, false),
     ] {
-        let bench = Bench::new(None);
+        let mut bench = Bench::new(None);
         bench.fail("a", class);
-        let mut snapshot = AisixSnapshot::default();
-        let stores = ResourceTable::new();
-        let row = serde_json::from_value(vault("t")).unwrap();
-        stores.insert(ResourceEntry::new("s", row, 1));
-        snapshot.secret_stores = Arc::new(stores);
-        let keys = ResourceTable::new();
-        let row = serde_json::from_value(key("$secret://vault/a#k")).unwrap();
-        keys.insert(ResourceEntry::new("k", row, 1));
-        snapshot.provider_keys = Arc::new(keys);
-        bench.source.store(snapshot);
-        bench.resolver.source_changed();
+        bench.stage(STORE, "s", vault("t"));
+        bench.put(KEY, "k", key("$secret://vault/a#k"));
         assert!(!started(&bench));
         soon().await;
         assert_eq!(started(&bench), !holds, "{class:?}");
@@ -775,6 +804,28 @@ async fn start_up_waits_for_a_silent_store_and_not_for_a_refusal() {
         assert_eq!(since.elapsed() >= Duration::from_secs(60), holds);
         assert!(started(&bench));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_up_waits_for_each_secret_and_not_for_one_of_its_store() {
+    let mut bench = Bench::new(None);
+    bench.hold("a", json!({"k": "v"}));
+    bench.fail("b", SecretErrorClass::Timeout);
+    bench.stage(STORE, "s", vault("t"));
+    bench.stage(KEY, "k", key("$secret://vault/a#k"));
+    bench.put(KEY, "k2", key("$secret://vault/b#k"));
+    soon().await;
+    assert_eq!(bench.api_key("k").unwrap(), "v");
+    assert!(!bench.resolver.has_started());
+    // One that was read has a value, whatever its reads give now.
+    bench.fail("a", SecretErrorClass::Unreachable);
+    refresh().await;
+    assert_eq!(bench.failing().len(), 2);
+    assert!(!bench.resolver.has_started());
+    bench.hold("b", json!({"k": "w"}));
+    refresh().await;
+    assert_eq!(bench.failing().len(), 1);
+    assert!(bench.resolver.has_started());
 }
 
 #[tokio::test(start_paused = true)]

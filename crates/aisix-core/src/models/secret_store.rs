@@ -205,8 +205,8 @@ const AZURE_VAULT_DOMAINS: [&str; 3] = [
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AzureStoreAuth {
     /// Credentials from the gateway's own Azure environment, such as a
-    /// managed identity or workload identity. Requires a `vault_url` in an
-    /// Azure Key Vault domain: `vault.azure.net`, `vault.azure.cn` or
+    /// managed identity or workload identity. Requires an `https` `vault_url`
+    /// in an Azure Key Vault domain: `vault.azure.net`, `vault.azure.cn` or
     /// `vault.usgovcloudapi.net`.
     DefaultChain,
     /// A Microsoft Entra application with a client secret.
@@ -238,24 +238,25 @@ pub struct AzureStoreConfig {
 
 impl AzureStoreConfig {
     /// Refuse to send the token of the gateway's own identity to a host that
-    /// is not Azure Key Vault's.
+    /// is not Azure Key Vault's, or in the clear.
     pub fn check_default_chain(&self) -> Result<(), &'static str> {
         if self.auth != AzureStoreAuth::DefaultChain {
             return Ok(());
         }
         let is_vault = url::Url::parse(self.vault_url.trim()).is_ok_and(|url| {
-            url.host_str().is_some_and(|host| {
-                AZURE_VAULT_DOMAINS
-                    .iter()
-                    .any(|domain| host.ends_with(domain))
-            })
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| {
+                    AZURE_VAULT_DOMAINS
+                        .iter()
+                        .any(|domain| host.ends_with(domain))
+                })
         });
         if is_vault {
             Ok(())
         } else {
             Err(
-                "`auth.type: default_chain` needs an `azure.vault_url` in an Azure Key Vault \
-                 domain (vault.azure.net, vault.azure.cn or vault.usgovcloudapi.net)",
+                "`auth.type: default_chain` needs an `https` `azure.vault_url` in an Azure Key \
+                 Vault domain (vault.azure.net, vault.azure.cn or vault.usgovcloudapi.net)",
             )
         }
     }
@@ -518,6 +519,7 @@ mod tests {
             store(url, &own).unwrap_or_else(|e| panic!("{url}: {e}"));
         }
         for url in [
+            "http://z.vault.azure.net",
             "https://evilvault.azure.net",
             "https://z.vault.azure.net.example.com",
             "https://z.vault.azure.net@example.com",
@@ -527,6 +529,11 @@ mod tests {
         ] {
             assert!(store(url, &own).is_err(), "{url}");
             store(url, &application).unwrap_or_else(|e| panic!("{url}: {e}"));
+            let config = |auth: &Value| -> AzureStoreConfig {
+                serde_json::from_value(json!({"vault_url": url, "auth": auth})).unwrap()
+            };
+            assert!(config(&own).check_default_chain().is_err(), "{url}");
+            config(&application).check_default_chain().unwrap();
         }
     }
 

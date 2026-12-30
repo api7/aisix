@@ -2,8 +2,10 @@
 //!
 //! A row is served as one consistent whole. A new version of it takes over
 //! once every reference in it has a value, and until then the version before
-//! it keeps serving, as it does for a document that was rejected; a version
-//! that switches the row off takes over at once. Within a version, all the
+//! it keeps serving, as it does for a document that was rejected. A version
+//! that switches the row off takes over at once, and is none that a later one
+//! waits behind: a row that is switched on is not left off for a secret, and
+//! is what a gateway started now would make of it. Within a version, all the
 //! keys taken from one secret come from the same read of it, so a pair of
 //! credentials never mixes two versions of the secret.
 
@@ -367,6 +369,7 @@ impl<T: CredentialFields> Table<T> {
             let (serving, next) = match serving {
                 Some(serving)
                     if entry.value.is_enabled()
+                        && serving.entry.value.is_enabled()
                         && serving.is_resolved()
                         && !version.is_resolved() =>
                 {

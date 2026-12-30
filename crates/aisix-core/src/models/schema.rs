@@ -2560,7 +2560,7 @@ pub fn secret_store_root_schema(strict: bool) -> Value {
         });
         schema["definitions"]["AzureStoreConfig"]["then"] = json!({
             "properties": { "vault_url": { "pattern":
-                "^https?://([0-9A-Za-z-]+\\.)+vault\\.(azure\\.net|azure\\.cn|usgovcloudapi\\.net)(:[0-9]+)?/?$"
+                "^https://([0-9A-Za-z-]+\\.)+vault\\.(azure\\.net|azure\\.cn|usgovcloudapi\\.net)(:[0-9]+)?/?$"
             } }
         });
     }

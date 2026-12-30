@@ -1,7 +1,9 @@
 //! Files below the gateway's `secrets.file_dir`.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use aisix_core::models::SecretErrorClass;
 use async_trait::async_trait;
@@ -10,19 +12,51 @@ use super::{SecretError, SecretFetcher, SecretValue, MAX_BYTES};
 
 pub(crate) struct FileFetcher {
     dir: PathBuf,
+    /// The files being read. A read of a mount that hangs cannot be given up:
+    /// it keeps its thread, so there is never a second one of the same file.
+    reading: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Takes a file out of [`FileFetcher::reading`] when its read returns.
+struct Reading(Arc<Mutex<HashSet<String>>>, String);
+
+impl Reading {
+    /// `None` while another read of the file has not returned.
+    fn start(files: &Arc<Mutex<HashSet<String>>>, name: &str) -> Option<Self> {
+        let started = files
+            .lock()
+            .expect("files being read")
+            .insert(name.to_owned());
+        started.then(|| Self(Arc::clone(files), name.to_owned()))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.lock().expect("files being read").remove(&self.1);
+    }
 }
 
 impl FileFetcher {
     pub(crate) fn new(dir: &Path) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            reading: Arc::default(),
+        }
     }
-}
 
-#[async_trait]
-impl SecretFetcher for FileFetcher {
-    async fn fetch(&self, name: &str) -> Result<SecretValue, SecretError> {
-        let (dir, name) = (self.dir.clone(), name.to_owned());
-        tokio::task::spawn_blocking(move || read(&dir, &name))
+    async fn fetch_with(
+        &self,
+        name: &str,
+        read: impl FnOnce(&str) -> Result<SecretValue, SecretError> + Send + 'static,
+    ) -> Result<SecretValue, SecretError> {
+        let reading = Reading::start(&self.reading, name).ok_or_else(|| {
+            SecretError::new(
+                SecretErrorClass::Timeout,
+                "an earlier read of the file has not returned",
+            )
+        })?;
+        tokio::task::spawn_blocking(move || read(&reading.1))
             .await
             .unwrap_or_else(|_| {
                 Err(SecretError::new(
@@ -30,6 +64,14 @@ impl SecretFetcher for FileFetcher {
                     "reading the file did not finish",
                 ))
             })
+    }
+}
+
+#[async_trait]
+impl SecretFetcher for FileFetcher {
+    async fn fetch(&self, name: &str) -> Result<SecretValue, SecretError> {
+        let dir = self.dir.clone();
+        self.fetch_with(name, move |name| read(&dir, name)).await
     }
 }
 
@@ -94,6 +136,39 @@ mod tests {
 
     fn class(dir: &Path, name: &str) -> &'static str {
         read(dir, name).unwrap_err().class.as_str()
+    }
+
+    #[tokio::test]
+    async fn a_read_that_hangs_is_not_joined_by_another_of_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a"), "one").unwrap();
+        std::fs::write(root.path().join("b"), "two").unwrap();
+        let files = FileFetcher::new(root.path());
+        let (answer, mount) = std::sync::mpsc::channel::<()>();
+        let hung = files.fetch_with("a", move |_| {
+            let _ = mount.recv();
+            Ok(SecretValue::Text("late".into()))
+        });
+        let limit = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(limit, hung).await.is_err());
+        for _ in 0..3 {
+            let error = files.fetch("a").await.unwrap_err();
+            assert_eq!(error.class.as_str(), "timeout", "{error:?}");
+        }
+        assert_eq!(files.fetch("b").await.unwrap().select(None).unwrap(), "two");
+        // The mount is back.
+        drop(answer);
+        let value = loop {
+            match files.fetch("a").await {
+                Ok(value) => break value,
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        };
+        assert_eq!(value.select(None).unwrap(), "one");
+        // One that breaks off is over, too.
+        let broken = files.fetch_with("a", |_| panic!("a read that panics, on purpose"));
+        assert_eq!(broken.await.unwrap_err().class.as_str(), "unreachable");
+        assert!(files.fetch("a").await.is_ok());
     }
 
     /// How the kubelet updates a mounted Secret.

@@ -16,7 +16,7 @@ use tracing::level_filters::LevelFilter;
 use tracing::Dispatch;
 use tracing_subscriber::layer::SubscriberExt;
 
-use super::{backoff, SecretError, SecretFetcher, SecretValue};
+use super::{backoff, caught, SecretError, SecretFetcher, SecretValue};
 
 /// A plain refusal is answered with a new login, since what a login may do
 /// can be fixed when it is issued. One that changes nothing is not repeated
@@ -28,6 +28,15 @@ const MAX_RELOGIN_DELAY: Duration = Duration::from_secs(3600);
 
 /// Bound on a login, or on renewing one, unless the service has its own.
 pub(super) const LOGIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// The longest a login is taken to last. A service may name any number of
+/// seconds, and an [`Instant`] cannot be moved by all of them.
+const MAX_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+/// How long something lasts that a service says lasts `seconds`.
+pub(super) fn lifetime(seconds: u64) -> Duration {
+    Duration::from_secs(seconds).min(MAX_LIFETIME)
+}
 
 /// A store that is read as someone. [`SignedIn`] keeps the login.
 #[async_trait]
@@ -64,6 +73,7 @@ impl<S> Login<S> {
     /// One that lasts for `lifetime` and is replaced after two thirds of it.
     pub(super) fn lasting(session: S, lifetime: Duration) -> Self {
         let now = Instant::now();
+        let lifetime = lifetime.min(MAX_LIFETIME);
         Self {
             session,
             expires_at: Some(now + lifetime),
@@ -134,7 +144,9 @@ impl<T: Service> SignedIn<T> {
         if let Some(held) = self.held(refused) {
             return held;
         }
-        self.log_in(turn).await.expect("the login task")
+        self.log_in(turn)
+            .await
+            .unwrap_or_else(|_| Err(SecretError::broke_off()))
     }
 
     /// What there is without waiting: a session, whose replacement is started
@@ -165,7 +177,9 @@ impl<T: Service> SignedIn<T> {
         let service = Arc::clone(&self.service);
         let state = Arc::clone(&self.state);
         tokio::spawn(async move {
-            let login = bounded(service.login_timeout().await, service.sign_in()).await;
+            let login =
+                caught(async { bounded(service.login_timeout().await, service.sign_in()).await })
+                    .await;
             let mut state = state.lock().expect("store login");
             let session = match login {
                 Ok(login) => {
@@ -313,6 +327,7 @@ mod tests {
         failing: Mutex<Option<SecretErrorClass>>,
         refusing: Mutex<Option<SecretErrorClass>>,
         hanging: Mutex<Option<Duration>>,
+        panicking: Mutex<bool>,
     }
 
     #[async_trait]
@@ -329,6 +344,8 @@ mod tests {
             if let Some(hanging) = hanging {
                 tokio::time::sleep(hanging).await;
             }
+            let panicking = *self.panicking.lock().unwrap();
+            assert!(!panicking, "a login that panics, on purpose");
             match *self.failing.lock().unwrap() {
                 Some(class) => Err(SecretError::new(class, "it failed")),
                 None => Ok(Login::lasting(number, Duration::from_secs(600))),
@@ -393,6 +410,39 @@ mod tests {
         assert_eq!(reads, (Err("timeout"), Err("timeout"), Err("timeout")));
         assert_eq!(logins(&store), 1);
         assert_eq!(since.elapsed(), LOGIN_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_login_that_panics_is_a_failed_one() {
+        let store = SignedIn::new(Fake::default());
+        let panicking = |on| *store.service.panicking.lock().unwrap() = on;
+        panicking(true);
+        for _ in 0..3 {
+            assert_eq!(read(&store).await, Err("unreachable"));
+        }
+        assert_eq!(logins(&store), 1, "not tried by every read");
+        panicking(false);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(read(&store).await.unwrap(), "2");
+
+        // The same for one made in the background, while its predecessor is
+        // in use.
+        panicking(true);
+        tokio::time::advance(Duration::from_secs(401)).await;
+        for _ in 0..3 {
+            assert_eq!(read(&store).await.unwrap(), "2");
+            soon().await;
+        }
+        assert_eq!(logins(&store), 3, "not tried by every read");
+    }
+
+    #[test]
+    fn a_login_may_last_any_number_of_seconds() {
+        for seconds in [u64::MAX, u64::MAX / 2, i64::MAX as u64] {
+            let (token, minted) = ("t".to_owned(), "Google");
+            let login = token_login(minted, Ok((token, seconds))).unwrap();
+            assert!(login.is_live() && !login.is_due(), "{seconds}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

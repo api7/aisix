@@ -14,7 +14,9 @@ use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::fetch::{self, backoff, jittered, SecretError, SecretFetcher, SecretValue, Unusable};
+use crate::fetch::{
+    self, backoff, caught, jittered, SecretError, SecretFetcher, SecretValue, Unusable,
+};
 use crate::rows::{Outcome, Outcomes, Problem, SecretKey, Table};
 
 /// Bound on one read, a login included.
@@ -147,8 +149,6 @@ struct Store {
     epoch: u64,
     fetcher: Option<Arc<dyn SecretFetcher>>,
     permits: Arc<Semaphore>,
-    /// Whether it ever answered, if only to refuse.
-    answered: bool,
     last_success: Option<SystemTime>,
     last_error: Option<StoreError>,
 }
@@ -159,6 +159,7 @@ struct Secret {
     /// The clock at the start of the last read.
     started: u64,
     in_flight: bool,
+    was_read: bool,
     /// What the last finished read gave.
     outcome: Option<Outcome>,
     failures: u32,
@@ -190,7 +191,8 @@ struct Finished {
 impl Read {
     async fn run(self) -> Finished {
         let _permit = self.permits.acquire().await;
-        let result = tokio::time::timeout(FETCH_TIMEOUT, self.fetcher.fetch(&self.secret.1))
+        let fetch = caught(self.fetcher.fetch(&self.secret.1));
+        let result = tokio::time::timeout(FETCH_TIMEOUT, fetch)
             .await
             .unwrap_or_else(|_| {
                 Err(SecretError::new(
@@ -214,7 +216,6 @@ impl Store {
             epoch,
             fetcher: None,
             permits: Arc::new(Semaphore::new(FETCHES_PER_STORE)),
-            answered: false,
             last_success: None,
             last_error: None,
         }
@@ -357,7 +358,7 @@ impl SecretResolver {
             changed |= table.render(&state.secrets);
         });
         self.report(state);
-        if state.applied && !*self.started.borrow() && state.every_store_answered() {
+        if state.applied && !*self.started.borrow() && state.every_secret_answered() {
             self.started.send_replace(true);
         }
         changed
@@ -436,9 +437,9 @@ impl SecretResolver {
         }
     }
 
-    /// Wait until every store the configuration refers to has answered, if
-    /// only to refuse, or for `at_most`. For start-up: an outage of a store
-    /// must not let a new gateway replace one that still has the values.
+    /// Wait until every secret the configuration refers to was read or
+    /// refused, or for `at_most`. For start-up: an outage of a store must not
+    /// let a new gateway replace one that still has the values.
     pub async fn started(&self, at_most: Duration) {
         let mut started = self.started.subscribe();
         if tokio::time::timeout(at_most, started.wait_for(|started| *started))
@@ -447,7 +448,7 @@ impl SecretResolver {
         {
             tracing::warn!(
                 waited_seconds = at_most.as_secs(),
-                "starting although a referenced secret store has not answered"
+                "starting although a referenced secret has not been read yet"
             );
             self.started.send_replace(true);
         }
@@ -483,13 +484,19 @@ impl SecretResolver {
     pub async fn run(self: Arc<Self>) {
         let mut reads = JoinSet::new();
         loop {
-            let next = {
-                let mut state = self.state();
-                for read in state.start_due(&self.connect) {
-                    reads.spawn(read.run());
-                }
-                state.next_due()
-            };
+            // Not on this thread: the state is locked while consumers
+            // rebuild what they bake values into, and connecting loads the
+            // trust roots.
+            let resolver = Arc::clone(&self);
+            let (due, next) = tokio::task::spawn_blocking(move || {
+                let mut state = resolver.state();
+                (state.start_due(&resolver.connect), state.next_due())
+            })
+            .await
+            .expect("starting the reads that are due");
+            for read in due {
+                reads.spawn(read.run());
+            }
             let sleep = async {
                 match next {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -558,7 +565,6 @@ impl State {
             self.clock += 1;
             let mut store = Store::new(Some(id), Some(config), self.clock);
             if let Some(before) = self.stores.remove(&name) {
-                store.answered = before.answered;
                 store.last_success = before.last_success;
                 store.last_error = before.last_error;
             }
@@ -628,11 +634,12 @@ impl State {
         }
     }
 
-    fn every_store_answered(&self) -> bool {
-        self.secrets.0.iter().all(|((store, _), secret)| {
-            secret.outcome.as_ref().is_some_and(|outcome| {
-                outcome.read == REFUSED || self.stores.get(store).is_none_or(|store| store.answered)
-            })
+    /// Whether every secret was read once, or its last read was refused.
+    fn every_secret_answered(&self) -> bool {
+        self.secrets.0.values().all(|secret| {
+            secret.was_read
+                || matches!(&secret.outcome, Some(Outcome { result: Err(error), .. })
+                    if error.is_answer())
         })
     }
 
@@ -688,6 +695,7 @@ impl State {
         let now = SystemTime::now();
         let failure = match &read.result {
             Ok(value) => {
+                secret.was_read = true;
                 store.last_success = Some(now);
                 let value = match secret.outcome.as_ref().map(|outcome| &outcome.result) {
                     Some(Ok(before)) if **before == *value => Arc::clone(before),
@@ -715,11 +723,6 @@ impl State {
             }
         };
         let refresh = store.refresh();
-        store.answered |= read
-            .result
-            .as_ref()
-            .err()
-            .is_none_or(SecretError::is_answer);
         let delay = match &failure {
             None => {
                 secret.failures = 0;

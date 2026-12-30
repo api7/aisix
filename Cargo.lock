@@ -591,6 +591,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "futures",
  "rand 0.8.7",
  "rcgen",
  "reqwest 0.12.28",

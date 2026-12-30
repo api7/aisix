@@ -13,12 +13,15 @@ mod gcp;
 mod login;
 mod vault;
 
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aisix_core::models::{SecretErrorClass, SecretStore, SecretStoreType};
 use async_trait::async_trait;
+use futures::FutureExt;
 use reqwest::StatusCode;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
@@ -103,11 +106,20 @@ impl SecretError {
         }
     }
 
-    /// Whether the store said this, rather than saying nothing.
+    /// Whether this is about the secret or the configuration, rather than the
+    /// store having no answer for now.
     pub fn is_answer(&self) -> bool {
         !matches!(
             self.class,
-            SecretErrorClass::Unreachable | SecretErrorClass::Timeout
+            SecretErrorClass::Unreachable | SecretErrorClass::Timeout | SecretErrorClass::Throttled
+        )
+    }
+
+    /// The attempt ended without saying how.
+    fn broke_off() -> Self {
+        Self::new(
+            SecretErrorClass::Unreachable,
+            "an internal error ended the attempt",
         )
     }
 
@@ -127,6 +139,16 @@ impl SecretError {
             ),
         )
     }
+}
+
+/// `attempt`, failed when it panics: whatever waits for its end gets one.
+pub(crate) async fn caught<T>(
+    attempt: impl Future<Output = Result<T, SecretError>>,
+) -> Result<T, SecretError> {
+    AssertUnwindSafe(attempt)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err(SecretError::broke_off()))
 }
 
 /// One version of a secret.

@@ -20,6 +20,7 @@ async-trait.workspace = true
 aws-credential-types.workspace = true
 base64.workspace = true
 bytes.workspace = true
+futures.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

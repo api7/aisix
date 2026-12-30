@@ -515,21 +515,26 @@ impl From<PartialCompatEntry> for PartialCompatWire {
 }
 
 /// Caps on `secret_stores`. The control plane drops a beat over 1 MiB as a
-/// whole, rejections included. References over a cap still count in
+/// whole, rejections included, so they are what the other lists at their own
+/// caps leave room for. References over a cap still count in
 /// `failing_count`; stores with a failure come first, so the cap on stores
 /// cuts the others.
 const MAX_SECRET_STORES: usize = 256;
 const MAX_FAILING_REFERENCES_PER_STORE: usize = 50;
-const MAX_FAILING_REFERENCES: usize = 512;
-const SECRET_TEXT_MAX_CHARS: usize = 256;
+const MAX_FAILING_REFERENCES: usize = 256;
+/// Per text. In bytes: a character can take four.
+const SECRET_TEXT_MAX_BYTES: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum SecretStoreState {
-    /// At least one live reference is failing.
+    /// At least one live reference is failing. `failing_references` says why:
+    /// one that is refused without asking the store (malformed, or to a store
+    /// there is not) leaves no `last_error_*`, or that of an earlier read.
     Error,
-    /// It has live references and none is failing. Until the first read has
-    /// finished there is no `last_success_unix_secs`.
+    /// It has live references and none is failing. Without
+    /// `last_success_unix_secs` nothing was read from it yet: the first read
+    /// is pending.
     Ok,
     /// Nothing refers to it, so nothing is read from it.
     Unused,
@@ -546,7 +551,8 @@ struct SecretStoreWire {
     state: SecretStoreState,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_success_unix_secs: Option<u64>,
-    /// The last failed read. It stays after a recovery: `state` says whether
+    /// The last failed read, all three or none. It stays after a recovery and
+    /// can be missing while `state` is `error`: `state` alone says whether
     /// something fails now.
     #[serde(skip_serializing_if = "Option::is_none")]
     last_error_unix_secs: Option<u64>,
@@ -580,7 +586,9 @@ fn unix_secs(at: SystemTime) -> u64 {
 }
 
 fn secret_text(text: &str) -> String {
-    text.chars().take(SECRET_TEXT_MAX_CHARS).collect()
+    let ends = text.char_indices().map(|(at, c)| at + c.len_utf8());
+    let end = ends.take_while(|end| *end <= SECRET_TEXT_MAX_BYTES).last();
+    text[..end.unwrap_or(0)].to_owned()
 }
 
 fn secret_stores_wire(status: SecretStatus) -> Vec<SecretStoreWire> {
@@ -1436,16 +1444,94 @@ managed:
             .iter()
             .all(|s| s.state == SecretStoreState::Error && s.failing_count == 60));
         let listed: Vec<_> = wire.iter().map(|s| s.failing_references.len()).collect();
-        assert_eq!(
-            listed[..12],
-            [50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 12, 0]
-        );
+        assert_eq!(listed[..12], [50, 50, 50, 50, 50, 6, 0, 0, 0, 0, 0, 0]);
         let first = &wire[0].failing_references[0];
+        assert_eq!(first.field, "f".repeat(200));
+        assert_eq!(first.error, "é".repeat(100));
+    }
+
+    /// Every list at its caps, in text whose characters take four bytes.
+    #[test]
+    fn a_full_beat_is_one_the_control_plane_takes() {
+        let uuid = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
+        let text = |chars| "\u{1f512}".repeat(chars);
+        let rejected_resources = (0..aisix_core::config_status::MAX_CONFIG_REJECTIONS
+            + aisix_core::config_status::MAX_CONFIG_UNKNOWN_KINDS)
+            .map(|n| RejectedResourceWire {
+                key: format!("/aisix/{}/observability_exporters/{}", uuid(0), uuid(n)),
+                kind: "schema_failed".into(),
+                error: text(256),
+                timestamp_unix_secs: 1_800_000_000,
+                stale_serving_since_unix_secs: Some(1_800_000_000),
+            })
+            .collect();
+        let rows: Vec<_> = (0..1024)
+            .map(|n| aisix_etcd::loader::PartialCompatRow {
+                key: String::new(),
+                kind: format!("observability_exporters{}", n % 5),
+                id: uuid(n),
+                fields: (0..20)
+                    .map(|f| format!("config.some_new_setting_{f}"))
+                    .collect(),
+            })
+            .collect();
+        let partial = aisix_etcd::loader::aggregate_partial_compat(&rows);
+        let listed: usize = partial.iter().map(|entry| entry.resource_ids.len()).sum();
+        assert_eq!(listed, 2048);
+
+        let class = aisix_core::models::SecretErrorClass::InvalidReference;
+        let name = |n: usize| format!("{n:063}");
+        let now = SystemTime::now();
+        let status = SecretStatus {
+            stores: (0..MAX_SECRET_STORES)
+                .map(|n| aisix_secrets::StoreStatus {
+                    id: Some(uuid(n)),
+                    name: name(n),
+                    referenced: true,
+                    last_success: Some(now),
+                    last_error: Some(aisix_secrets::StoreError {
+                        at: now,
+                        class,
+                        message: text(256),
+                    }),
+                })
+                .collect(),
+            failing: (0..MAX_FAILING_REFERENCES)
+                .map(|n| FailingReference {
+                    store: name(n / MAX_FAILING_REFERENCES_PER_STORE),
+                    kind: "observability_exporters",
+                    id: uuid(n),
+                    field: text(256),
+                    class,
+                    message: text(256),
+                    in_use_since: Some(now),
+                })
+                .collect(),
+        };
+        let secret_stores = secret_stores_wire(status);
+        let references = |s: &SecretStoreWire| s.failing_references.len();
+        assert_eq!(secret_stores.len(), MAX_SECRET_STORES);
         assert_eq!(
-            (first.field.chars().count(), first.error.chars().count()),
-            (256, 256)
+            secret_stores.iter().map(references).sum::<usize>(),
+            MAX_FAILING_REFERENCES
         );
-        assert!(serde_json::to_vec(&wire).unwrap().len() < 512 * 1024);
+        let body = HeartbeatBody {
+            dp_id: &uuid(1),
+            instance_id: &uuid(2),
+            hostname: &"h".repeat(253),
+            uptime_seconds: i64::MAX,
+            version: &aisix_core::HEARTBEAT_VERSION,
+            supported_guardrail_kinds: aisix_guardrails::supported_kinds(),
+            applied_revision: i64::MAX,
+            applied_revisions: Default::default(),
+            config_hash: Some("a".repeat(CONFIG_HASH_MAX_CHARS)),
+            exporter_health: Vec::new(),
+            rejected_resources,
+            partially_compatible_resources: partial.into_iter().map(Into::into).collect(),
+            secret_stores: Some(secret_stores),
+        };
+        let length = serde_json::to_vec(&body).unwrap().len();
+        assert!(length < 1 << 20, "{length}");
     }
 
     #[test]

@@ -2326,9 +2326,10 @@ pub struct SecretsConfig {
     /// a symlink or otherwise. Unset (or empty), such references cannot be
     /// read.
     pub file_dir: Option<String>,
-    /// How long a starting gateway stays unready for referenced secret stores
-    /// that have not answered, in seconds. An answer such as "not found" ends
-    /// the wait for its store. `0` does not wait.
+    /// How long a starting gateway stays unready for referenced secrets that
+    /// could not be read yet because the store does not answer or limits the
+    /// requests, in seconds. An answer such as "not found" ends the wait for
+    /// its secret. `0` does not wait.
     pub startup_wait_seconds: u64,
 }
 

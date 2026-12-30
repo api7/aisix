@@ -2,8 +2,9 @@
 //!
 //! A reference that cannot work whatever the stores answer — malformed, to a
 //! store the file does not have, or in a field that takes none — or a store
-//! that would send the gateway's own Azure identity elsewhere is a mistake in the file, so it fails the load like an unset `${VAR}` does. A
-//! row that does not parse is left to the loader, which rejects it.
+//! that would send the gateway's own Azure identity elsewhere is a mistake in
+//! the file, so it fails the load like an unset `${VAR}` does. A row that does
+//! not parse is left to the loader, which rejects it.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -288,14 +289,19 @@ id_signing_key:
 
     #[test]
     fn the_gateways_own_azure_identity_is_only_for_azure_key_vault() {
-        let elsewhere = STORES.replace("a.vault.azure.net", "vault.example.com");
-        let result = read_str(
-            &format!("_format_version: \"2\"\n{elsewhere}"),
-            "test.yaml",
-            1,
-            &|_| None,
-        );
-        let error = result.unwrap_err().to_string();
-        assert!(error.contains("Azure Key Vault domain"), "{error}");
+        for (from, to) in [
+            ("a.vault.azure.net", "vault.example.com"),
+            ("https://a.vault", "http://a.vault"),
+        ] {
+            let elsewhere = STORES.replace(from, to);
+            let result = read_str(
+                &format!("_format_version: \"2\"\n{elsewhere}"),
+                "test.yaml",
+                1,
+                &|_| None,
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("Azure Key Vault domain"), "{to}: {error}");
+        }
     }
 }

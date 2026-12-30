@@ -502,6 +502,61 @@ describe("a store that is down", () => {
   }, REFRESHED_MS + 60_000);
 });
 
+describe("a guardrail that is switched on with a credential that cannot be read", () => {
+  let moderation: OpenAiUpstream | undefined;
+  let upstream: OpenAiUpstream | undefined;
+  const apps: SpawnedApp[] = [];
+
+  afterAll(async () => {
+    for (const app of apps) await app.exit();
+    await moderation?.close();
+    await upstream?.close();
+  });
+
+  test("refuses requests under fail_open: false, in the gateway that saw it off as in one started later", async (ctx) => {
+    if (!(await etcd.ping())) return ctx.skip();
+    upstream = await startOpenAiUpstream();
+    moderation = await startOpenAiUpstream();
+    const etcdPrefix = `/aisix-e2e-${randomUUID()}`;
+    const seed = new SeedClient(etcd, etcdPrefix);
+    const key = await seed.createProviderKey({ display_name: "k", api_base: `${upstream.baseUrl}/v1`, api_key: "sk" });
+    const model = await seed.createModel({ display_name: "m", provider: "openai", model_name: "g", provider_key_id: key.id });
+    await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["m"] });
+    const id = randomUUID();
+    const guardrail = (enabled: boolean, api_key: string) =>
+      seed.update("guardrails", id, {
+        name: "moderated",
+        enabled,
+        hook_point: "input",
+        kind: "openai_moderation",
+        endpoint: moderation!.baseUrl,
+        api_key,
+        fail_open: false,
+      });
+    await guardrail(false, "sk-moderation");
+    await seed.attachGuardrailToModel(id, model.id);
+
+    const running = await spawnApp({ etcdPrefix });
+    apps.push(running);
+    await waitConfigPropagation(async () => (await chat(running, "m")).status === 200);
+
+    // No gateway here has a `secrets.file_dir`.
+    await guardrail(true, "$secret://file/moderation");
+    await waitConfigPropagation(async () => (await chat(running, "m")).status !== 200);
+    const started = await spawnApp({ etcdPrefix });
+    apps.push(started);
+    await waitConfigPropagation(async () => (await errorText(await chat(started, "m"))).includes("guardrail"));
+    const answers = [];
+    for (const app of apps) {
+      const res = await chat(app, "m");
+      answers.push({ status: res.status, text: await errorText(res) });
+    }
+    expect(answers[0].text).toContain("guardrail_unavailable");
+    expect(answers[0]).toEqual(answers[1]);
+    expect(moderation.receivedRequests).toEqual([]);
+  }, 60_000);
+});
+
 describe("what the control plane is told about the stores", () => {
   let cp: MockControlPlane | undefined;
   let relay: EtcdRelay | undefined;
@@ -645,27 +700,25 @@ describe("what the control plane is told about the stores", () => {
   }, 3 * REFRESHED_MS + 60_000);
 });
 
-describe("AWS Secrets Manager and Azure Key Vault", () => {
+describe("AWS Secrets Manager", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
   const servers: Server[] = [];
-  let dir: string | undefined;
 
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
     for (const server of servers) await new Promise((done) => server.close(done));
-    if (dir) await rm(dir, { recursive: true });
   });
 
-  type Received = { path: string; headers: IncomingMessage["headers"]; body: string };
+  type Received = { headers: IncomingMessage["headers"]; body: string };
   const listen = async (answer: (r: Received) => [number, string]) => {
     const received: Received[] = [];
     const server = createServer((req, res) => {
       let body = "";
       req.on("data", (chunk: Buffer) => (body += chunk.toString()));
       req.on("end", () => {
-        const request = { path: req.url!, headers: req.headers, body };
+        const request = { headers: req.headers, body };
         received.push(request);
         const [status, text] = answer(request);
         res.writeHead(status).end(text);
@@ -676,7 +729,7 @@ describe("AWS Secrets Manager and Azure Key Vault", () => {
     return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, received };
   };
 
-  test("are read as an assumed role and as the pod's workload identity, and a new value is followed", async () => {
+  test("is read as an assumed role, and a new value is followed", async () => {
     let version = "one";
     const denied = (code: string) => JSON.stringify({ __type: code, Message: "leaked detail" });
     const manager = await listen(({ headers, body }) => {
@@ -697,40 +750,15 @@ describe("AWS Secrets Manager and Azure Key Vault", () => {
           `</Credentials></AssumeRoleResult></AssumeRoleResponse>`,
       ];
     });
-    const entra = await listen(({ path, body }) => {
-      const form = new URLSearchParams(body);
-      const asked = path === "/tenant/oauth2/v2.0/token" && form.get("client_assertion") === "pod-token";
-      if (!asked || form.get("scope") !== "https://vault.azure.net/.default") return [401, "{}"];
-      return [200, JSON.stringify({ access_token: "entra", expires_in: 3600 })];
-    });
-    // The gateway's own identity goes to Azure Key Vault's domains only, so
-    // this stands in as the HTTP proxy the vault is reached through.
-    const keyVault = await listen(({ path, headers }) =>
-      headers.authorization === "Bearer entra" && path.startsWith("http://e2e.vault.azure.net/secrets/openai?api-version=")
-        ? [200, JSON.stringify({ value: `sk-azure-${version}` })]
-        : [403, JSON.stringify({ error: { code: "Forbidden", message: "leaked detail" } })],
-    );
     upstream = await startOpenAiUpstream();
-    dir = await mkdtemp(join(tmpdir(), "aisix-e2e-clouds-"));
-    await writeFile(join(dir, "token"), "pod-token");
 
     const models = {
       aws: "$secret://aws//ai//openai#key",
-      azure: "$secret://azure/openai",
-      "aws-denied": "$secret://aws/other",
-      "azure-denied": "$secret://azure/other",
+      denied: "$secret://aws/other",
     };
     app = await spawnApp({
       logLevel: "info",
-      extraEnv: {
-        AWS_ENDPOINT_URL_STS: sts.url,
-        AZURE_TENANT_ID: "tenant",
-        AZURE_CLIENT_ID: "app",
-        AZURE_FEDERATED_TOKEN_FILE: join(dir, "token"),
-        AZURE_AUTHORITY_HOST: entra.url,
-        HTTP_PROXY: keyVault.url,
-        http_proxy: keyVault.url,
-      },
+      extraEnv: { AWS_ENDPOINT_URL_STS: sts.url },
       resourcesFile: JSON.stringify({
         _format_version: "2",
         secret_stores: [
@@ -750,13 +778,6 @@ describe("AWS Secrets Manager and Azure Key Vault", () => {
                 external_id: "ext",
               },
             },
-          },
-          {
-            id: fileId("azure"),
-            name: "azure",
-            type: "azure",
-            refresh_interval_seconds: 30,
-            azure: { vault_url: "http://e2e.vault.azure.net", auth: { type: "default_chain" } },
           },
         ],
         provider_keys: Object.entries(models).map(([name, api_key]) => ({
@@ -783,21 +804,15 @@ describe("AWS Secrets Manager and Azure Key Vault", () => {
       return upstream!.receivedRequests.at(-1)!.headers.authorization;
     };
     expect(await sent("aws")).toBe("Bearer sk-aws-one");
-    expect(await sent("azure")).toBe("Bearer sk-azure-one");
-    for (const model of ["aws-denied", "azure-denied"]) {
-      expect(await errorText(await chat(app, model))).toContain("permission_denied");
-    }
+    expect(await errorText(await chat(app, "denied"))).toContain("permission_denied");
     // The endpoint of the store is not the login's.
     expect(manager.received.every((r) => r.headers["x-amz-target"] === "secretsmanager.GetSecretValue")).toBe(true);
 
     version = "two";
-    for (const model of ["aws", "azure"]) {
-      await waitConfigPropagation(async () => (await sent(model)) === `Bearer sk-${model}-two`, REFRESHED_MS);
-    }
+    await waitConfigPropagation(async () => (await sent("aws")) === "Bearer sk-aws-two", REFRESHED_MS);
     await waitForLogLine(app, (l) => l.includes("no permission, or the secret does not exist"), "the denied secret");
     expect(app.output()).not.toContain("leaked detail");
     expect(app.output()).not.toContain("sk-aws-");
-    expect(app.output()).not.toContain("sk-azure-");
   }, REFRESHED_MS + 40_000);
 });
 

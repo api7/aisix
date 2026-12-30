@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 use url::Url;
 
-use super::login::{Login, Service, SignedIn, LOGIN_TIMEOUT};
+use super::login::{lifetime, Login, Service, SignedIn, LOGIN_TIMEOUT};
 use super::{denied, read_body, unexpected, SecretError, SecretFetcher, SecretValue};
 
 const SERVICE_ACCOUNT_TOKEN: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -66,7 +66,7 @@ struct AuthAnswer {
 /// The login a lease of `lease_seconds` gives. [`keep_renewed`] renews it, so
 /// it is not replaced before it expires.
 fn leased(value: String, lease_seconds: u64, renewable: bool) -> Login<Token> {
-    let lease = (lease_seconds > 0).then(|| Duration::from_secs(lease_seconds));
+    let lease = (lease_seconds > 0).then(|| lifetime(lease_seconds));
     let now = Instant::now();
     Login {
         session: Token {
@@ -526,6 +526,24 @@ mod tests {
             elapse(wait).await;
             assert_eq!(read(&fetcher).await, Err("permission_denied"));
             assert_eq!(requests(&server, LOGIN).await, logins);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lease_may_last_any_number_of_seconds() {
+        let server = MockServer::builder().start().await;
+        Mock::given(path(LOGIN))
+            .respond_with(login("t", u64::MAX))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(SECRET))
+            .respond_with(secret("a"))
+            .mount(&server)
+            .await;
+        let fetcher = fetcher(&config(&server, approle()));
+        for _ in 0..2 {
+            assert_eq!(read(&fetcher).await.unwrap(), "a");
         }
     }
 
