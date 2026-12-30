@@ -300,6 +300,7 @@ dependencies = [
  "flate2",
  "foldhash 0.2.0",
  "futures",
+ "getrandom 0.4.2",
  "hex",
  "hostname",
  "http 1.4.0",

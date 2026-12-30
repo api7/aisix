@@ -16,6 +16,7 @@
 pub mod access_log;
 pub mod genai;
 pub mod heap_profile;
+mod ids;
 mod log_format;
 mod log_writer;
 pub mod memory;
@@ -45,6 +46,7 @@ pub use access_log::{
 pub use genai::{
     genai_provider_name, GenAiRequestParams, HttpServerFacts, SpanFacts, UpstreamFacts,
 };
+pub use ids::random_uuid;
 pub use metrics::{
     client_type_from_user_agent, A2aCallOutcome, A2aLabels, BudgetGauges, BudgetLabels,
     CancelledLabels, ClientTypeClassifier, DeploymentLabels, DeploymentState, ErrorSource,

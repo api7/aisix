@@ -53,7 +53,7 @@ impl TraceId {
     /// source the request-id mint uses; the 6 version/variant bits are an
     /// acceptable loss for an id whose only job is uniqueness.
     pub fn random() -> Self {
-        Self(*uuid::Uuid::new_v4().as_bytes())
+        Self(*crate::random_uuid().as_bytes())
     }
 
     /// 32 lowercase-hex chars, the OTLP/JSON and W3C wire form.
@@ -63,10 +63,11 @@ impl TraceId {
 }
 
 impl SpanId {
+    /// The first half of a UUIDv4. Its version bits keep it from being zero.
     pub fn random() -> Self {
-        let b = uuid::Uuid::new_v4();
-        let b = b.as_bytes();
-        Self([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        let mut bytes = crate::ids::random_bytes::<8>();
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        Self(bytes)
     }
 
     /// 16 lowercase-hex chars, the OTLP/JSON and W3C wire form.
