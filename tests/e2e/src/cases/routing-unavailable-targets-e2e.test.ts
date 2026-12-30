@@ -353,6 +353,7 @@ describe("model group targets that cannot serve", () => {
 
   test("targets that are all over their limits answer with the wait that ends first", async (ctx) => {
     if (!app) return ctx.skip();
+    await awaitWindowHeadroom();
     for (let i = 0; i < 2; i++) expect((await post("limited")).status).toBe(200);
     for (const endpoint of ["chat", "messages", "responses", "embeddings"]) {
       for (const extra of endpoint === "chat" ? [{}, { stream: true }] : [{}]) {
