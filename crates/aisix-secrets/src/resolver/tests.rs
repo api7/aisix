@@ -855,6 +855,39 @@ async fn start_up_waits_for_a_reference_written_after_its_secret_was_read() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn start_up_waits_for_a_store_that_was_missing_or_refused_before() {
+    for before in [None, Some(SecretErrorClass::AuthFailed)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bench = Bench::new(Some(dir.path()));
+        if let Some(class) = before {
+            bench.fail("a", class);
+            bench.stage(STORE, "s", vault("old"));
+        }
+        // Another secret holds the start-up back.
+        let other = json!({"name": "other", "type": "vault", "vault": {
+            "address": "http://other", "auth": {"type": "token", "token": "t"}}});
+        bench.fail("b", SecretErrorClass::Unreachable);
+        bench.stage(STORE, "o", other);
+        bench.stage(KEY, "k", key("$secret://vault/a#k"));
+        bench.put(KEY, "k2", key("$secret://other/b#k"));
+        soon().await;
+        assert!(!bench.resolver.has_started());
+
+        bench.hold("a", json!({"k": "v"}));
+        *bench.store.delay.lock().unwrap() = Duration::from_secs(5);
+        bench.put(STORE, "s", vault("new"));
+        soon().await;
+        bench.delete_key("k2");
+        soon().await;
+        assert!(bench.api_key("k").is_err());
+        assert!(!bench.resolver.has_started(), "{before:?}");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(bench.api_key("k").unwrap(), "v");
+        assert!(bench.resolver.has_started());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn references_whose_paths_read_alike_are_told_apart() {
     let mut bench = Bench::with_store();
     bench.hold("a", json!({"k": "v"}));

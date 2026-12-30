@@ -165,6 +165,8 @@ struct Secret {
     awaited: Option<u64>,
     /// What the last finished read gave.
     outcome: Option<Outcome>,
+    /// Whether `outcome` is from the store as it is configured now.
+    outcome_is_current: bool,
     failures: u32,
     due: Option<Instant>,
 }
@@ -620,6 +622,7 @@ impl State {
                         read: REFUSED,
                         result: Err(error),
                     }),
+                    outcome_is_current: true,
                     ..Secret::default()
                 };
                 continue;
@@ -627,6 +630,7 @@ impl State {
             let store = store.expect("one that is missing was refused above");
             if secret.epoch != store.epoch {
                 secret.epoch = store.epoch;
+                secret.outcome_is_current = false;
                 secret.in_flight = false;
                 secret.failures = 0;
                 secret.due = (!store.awaits_credential()).then_some(now);
@@ -640,13 +644,14 @@ impl State {
 
     /// Whether every secret was read once, or its last read was refused. What
     /// was read before a row that waits for the secret was written says
-    /// nothing about that row.
+    /// nothing about that row, and a refusal nothing about a store that was
+    /// changed since.
     fn every_secret_answered(&self) -> bool {
         self.secrets.0.values().all(|secret| {
             let counts = |read: u64| secret.awaited.is_none_or(|after| read > after);
             secret.last_read.is_some_and(counts)
                 || matches!(&secret.outcome, Some(Outcome { read, result: Err(error) })
-                    if counts(*read) && error.is_answer())
+                    if secret.outcome_is_current && counts(*read) && error.is_answer())
         })
     }
 
@@ -699,6 +704,7 @@ impl State {
         }
         let store = self.stores.get_mut(&read.secret.0)?;
         secret.in_flight = false;
+        secret.outcome_is_current = true;
         let now = SystemTime::now();
         let failure = match &read.result {
             Ok(value) => {
