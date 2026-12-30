@@ -315,7 +315,9 @@ impl DistributionSeries {
                     // single request could read slower than its slowest.
                     let value = samples
                         .quantile(quantile.value())
-                        .map_or(0.0, |value| value.max(samples.min()).min(samples.max()));
+                        .map_or(f64::NAN, |value| {
+                            value.max(samples.min()).min(samples.max())
+                        });
                     self.labels.write(
                         output,
                         None,
@@ -707,12 +709,20 @@ mod tests {
     /// Those are estimates, and the two sketches are built to a different
     /// accuracy: within 1% of the sample a quantile stands for here, within
     /// 0.01% there. Comparing their text would pin the library's accuracy,
-    /// and the memory it costs. The minimum, the maximum and the 0 of an
-    /// expired window are not estimates and still have to match.
+    /// and the memory it costs. The minimum and the maximum are not estimates
+    /// and still have to match. An expired window, which the library writes
+    /// as 0, is NaN here: 0 is a duration (no test records one).
     fn assert_same_exposition(ours: &str, library: &str) {
         let (ours, library) = (lines(ours), lines(library));
         assert_eq!(ours.len(), library.len(), "{ours:#?}\n{library:#?}");
         for (ours, library) in ours.into_iter().zip(library) {
+            if let Some(series) = library
+                .strip_suffix(" 0")
+                .filter(|series| series.contains("quantile="))
+            {
+                assert_eq!(ours, format!("{series} NaN"));
+                continue;
+            }
             let estimated = ["0.5", "0.9", "0.95", "0.99", "0.999"]
                 .iter()
                 .any(|quantile| library.contains(&format!("quantile=\"{quantile}\"")));
@@ -982,7 +992,6 @@ mod tests {
                     .decrement(0.5);
                 sink.register_gauge(&key("retired"), &metadata)
                     .set(f64::NAN);
-                let _ = sink.register_histogram(&key("empty_summary"), &metadata);
                 let _ = sink.register_histogram(&key("latency"), &metadata);
             }
             assert_eq!(
@@ -1004,13 +1013,11 @@ mod tests {
                 assert_same_exposition(&recorder.render(), &reference.handle().render());
             }
             time.increment(Duration::from_secs(81));
-            assert_eq!(
-                lines(&recorder.render()),
-                lines(&reference.handle().render())
+            let rendered = recorder.render();
+            assert_same_exposition(&rendered, &reference.handle().render());
+            assert!(
+                rendered.contains("duration_count{model=\"a\\\\b\\\"c\\nd\",member=\"成员\"} 20")
             );
-            assert!(recorder
-                .render()
-                .contains("duration_count{model=\"a\\\\b\\\"c\\nd\",member=\"成员\"} 20"));
         });
     }
 

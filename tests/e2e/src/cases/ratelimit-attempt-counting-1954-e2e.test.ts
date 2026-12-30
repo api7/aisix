@@ -29,7 +29,10 @@ import {
 //   3. A request this gateway's own limiter refuses consumes nothing: a
 //      request gate layer that refuses gives back what earlier layers
 //      counted, and a routed request whose every member is over its own
-//      limit gives back the request gate's counts.
+//      limit gives back the request gate's counts. So does a request for an
+//      endpoint its model's provider has no version of.
+//   4. A failed attempt returns its concurrency slot before the next attempt
+//      asks for one.
 //
 // Every scenario runs once on the in-memory store and once on the shared
 // Redis store.
@@ -94,6 +97,8 @@ describe.each(["memory", "redis"] as const)(
       allRefused: `sk-1954-allref-${sfx}`,
       groupNotProvider: `sk-1954-gnp-${sfx}`,
       groupNotModel: `sk-1954-gnm-${sfx}`,
+      unsupported: `sk-1954-unsupported-${sfx}`,
+      oneSlot: `sk-1954-oneslot-${sfx}`,
       burner: `sk-1954-burner-${sfx}`,
     };
     let groupChatPolicyId = "";
@@ -231,6 +236,18 @@ describe.each(["memory", "redis"] as const)(
       await model(name("full-b"), okChat, { rate_limit: { rpm: 1 } });
       await group(name("g-full"), [name("full-a"), name("full-b")], 0);
 
+      await model(name("claude"), okChat, { provider: "anthropic", model_name: "claude" });
+
+      // 4. one slot per attempt on any OpenAI member; the first member fails.
+      await seed.createRateLimitPolicy({
+        name: name("one-slot"),
+        conditions: [
+          { dimension: "team", operator: "in", value: [name("team-oneslot")] },
+          { dimension: "provider", operator: "==", value: "openai" },
+        ],
+        limits: { concurrency: 1 },
+      });
+
       // Caller keys last; the burner key is seeded last of all and is the
       // readiness gate, so its listing implies everything above landed.
       const key = (plaintext: string, extra: Record<string, unknown> = {}) =>
@@ -242,6 +259,8 @@ describe.each(["memory", "redis"] as const)(
       await key(keys.memberEmb);
       await key(keys.gateCapped, { rate_limit: { rpm: 2 } });
       await key(keys.allRefused, { rate_limit: { rpm: 1 } });
+      await key(keys.unsupported, { rate_limit: { rpm: 1 } });
+      await key(keys.oneSlot, { team_id: name("team-oneslot") });
       await key(keys.burner);
       const probe = new ProxyClient(app.proxyUrl, keys.burner);
       await waitConfigPropagation(async () => {
@@ -382,5 +401,41 @@ describe.each(["memory", "redis"] as const)(
       expect((await chat(keys.allRefused, name("free"))).status).toBe(200);
       expect((await chat(keys.allRefused, name("free"))).status).toBe(429);
     }, 60_000);
+
+    test("a request its model's provider has no endpoint for consumes nothing", async (ctx) => {
+      if (!ready || !app) return ctx.skip();
+      await awaitWindowHeadroom(20);
+      const model = name("claude");
+      const calls: Array<[string, Record<string, unknown>]> = [
+        ["/v1/completions", { model, prompt: "hi" }],
+        ["/v1/embeddings", { model, input: "hi" }],
+        ["/v1/images/generations", { model, prompt: "hi" }],
+        ["/v1/rerank", { model, query: "hi", documents: ["a"] }],
+      ];
+      for (const [path, body] of calls) {
+        expect([400, 501], path).toContain((await post(keys.unsupported, path, body)).status);
+      }
+      expect((await chat(keys.unsupported, name("free"))).status).toBe(200);
+      expect((await chat(keys.unsupported, name("free"))).status).toBe(429);
+    }, 60_000);
+
+    const messages = [{ role: "user", content: "hi" }];
+    test.for([
+      ["/v1/chat/completions", "g-chat", { messages }],
+      ["/v1/chat/completions", "g-chat", { messages, stream: true }],
+      ["/v1/messages", "g-chat", { messages, max_tokens: 8 }],
+      ["/v1/responses", "g-chat", { input: "hi" }],
+      ["/v1/embeddings", "g-emb", { input: "hi" }],
+    ] as const)(
+      "%s: a failed attempt's concurrency slot is free for the next one (%s %j)",
+      { timeout: 60_000 },
+      async ([path, group, body], ctx) => {
+        if (!ready || !app) return ctx.skip();
+        for (let i = 0; i < 3; i++) {
+          const res = await post(keys.oneSlot, path, { model: name(group), ...body });
+          expect(res.status, JSON.stringify(res.body)).toBe(200);
+        }
+      },
+    );
   },
 );

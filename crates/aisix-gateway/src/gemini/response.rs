@@ -3,7 +3,7 @@
 use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::chat::{gemini_header_service_tier, ChatChoice};
+use crate::chat::{gemini_header_service_tier, ChatChoice, Logprobs};
 use crate::{
     BridgeError, ChatChunk, ChatChunkStream, ChatDelta, ChatMessage, ChatResponse, FinishReason,
     Role, ServiceTier, SseDecoder, SseEvent, UpstreamWire,
@@ -26,13 +26,14 @@ pub async fn read_response(
     upstream_model: &str,
     source: ResponseSource,
     provider_key: &str,
+    started: std::time::Instant,
 ) -> Result<ChatResponse, BridgeError> {
     let header_tier = gemini_header_service_tier(response.headers());
     let parsed = match source {
         ResponseSource::GeminiApi => {
-            crate::decode_success_body(response, UpstreamWire::Vertex).await?
+            crate::decode_success_body(response, UpstreamWire::Vertex, started).await?
         }
-        ResponseSource::Vertex => crate::upstream_json(response).await?,
+        ResponseSource::Vertex => crate::upstream_json(response, started).await?,
     };
     Ok(
         gemini_response_into_chat_response(parsed, upstream_model, &gemini_origin(provider_key))
@@ -428,7 +429,7 @@ struct GeminiCandidate {
 /// entry per chosen token, carrying that position's top candidates. Each
 /// candidate is released as it is converted: with 20 alternatives per token
 /// the two trees are far larger than the answer.
-fn gemini_logprobs(result: Option<serde_json::Value>) -> Option<serde_json::Value> {
+fn gemini_logprobs(result: Option<serde_json::Value>) -> Option<Logprobs> {
     use serde_json::{Map, Value};
     fn entry(candidate: Value) -> Map<String, Value> {
         let token = candidate
@@ -470,10 +471,11 @@ fn gemini_logprobs(result: Option<serde_json::Value>) -> Option<serde_json::Valu
             Value::Object(out)
         })
         .collect();
-    Some(Value::Object(Map::from_iter([(
+    let logprobs = Value::Object(Map::from_iter([(
         "content".to_owned(),
         Value::Array(content),
-    )])))
+    )]));
+    Logprobs::of(&logprobs).ok()
 }
 
 #[derive(Debug, Deserialize)]
@@ -529,7 +531,7 @@ pub fn without_answer_text(part: &serde_json::Value) -> serde_json::Value {
     let mut part = part.clone();
     if answer_signature(&part).is_some() {
         if let Some(fields) = part.as_object_mut() {
-            fields.remove("text");
+            fields.shift_remove("text");
         }
     }
     part
@@ -642,6 +644,7 @@ fn gemini_response_into_chat_response(
             FinishReason::Stop
         };
         ChatChoice {
+            provider_fields: Default::default(),
             index: 0,
             message,
             finish_reason,
@@ -718,6 +721,7 @@ fn gemini_candidate_into_choice(
         finish_with_tool_calls(c.finish_reason.as_deref())
     };
     ChatChoice {
+        provider_fields: Default::default(),
         index,
         message,
         finish_reason,
@@ -802,6 +806,10 @@ mod tests {
         })
     }
 
+    fn logprobs_json(logprobs: &Option<Logprobs>) -> serde_json::Value {
+        serde_json::to_value(logprobs).unwrap()
+    }
+
     fn openai_logprobs(token: &str) -> serde_json::Value {
         serde_json::json!({"content": [{
             "token": token, "logprob": -0.5, "bytes": token.as_bytes(),
@@ -828,12 +836,15 @@ mod tests {
             gemini_response_into_chat_response(raw, "gemini-2.5-flash", &gemini_origin("pk"));
         assert_eq!(resp.message.content.as_deref(), Some("A"));
         assert_eq!(resp.finish_reason, FinishReason::Stop);
-        assert_eq!(resp.logprobs, Some(openai_logprobs("A")));
+        assert_eq!(logprobs_json(&resp.logprobs), openai_logprobs("A"));
         assert_eq!(resp.more_choices.len(), 1);
         assert_eq!(resp.more_choices[0].index, 1);
         assert_eq!(resp.more_choices[0].message.content.as_deref(), Some("B"));
         assert_eq!(resp.more_choices[0].finish_reason, FinishReason::Length);
-        assert_eq!(resp.more_choices[0].logprobs, Some(openai_logprobs("B")));
+        assert_eq!(
+            logprobs_json(&resp.more_choices[0].logprobs),
+            openai_logprobs("B")
+        );
     }
 
     #[test]
@@ -850,7 +861,7 @@ mod tests {
         assert_eq!(resp.more_choices[0].index, 1);
         // Proto3 JSON omits a zero `logProbability`.
         assert_eq!(
-            resp.more_choices[0].logprobs.as_ref().unwrap()["content"][0]["logprob"],
+            logprobs_json(&resp.more_choices[0].logprobs)["content"][0]["logprob"],
             0.0
         );
     }
@@ -908,7 +919,7 @@ mod tests {
                 (1, None, Some("B".into())),
             ]
         );
-        assert_eq!(first[1].logprobs, Some(openai_logprobs("A")));
+        assert_eq!(logprobs_json(&first[1].logprobs), openai_logprobs("A"));
         let last = gemini_chunk_into_chat_chunks(
             frame(serde_json::json!({
                 "candidates": [

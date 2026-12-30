@@ -1062,7 +1062,9 @@ impl ServerHandler for McpGateway {
             .await
             .map_err(|error| {
                 self.note_auth_failure(&error);
-                if let Some(failure) = error.tool_call_failure() {
+                let failure = error.tool_call_failure();
+                let unknown_tool = failure == Some(ToolCallFailure::ToolNotFound);
+                if let Some(failure) = failure {
                     let _ = self.tool_call.failure.set(failure);
                 }
                 // Generic client-facing message; the upstream's detail (which may
@@ -1075,6 +1077,12 @@ impl ServerHandler for McpGateway {
                 );
                 if let McpError::UserOAuth(error) = &error {
                     return user_oauth_tool_error(server, error.failure);
+                }
+                if unknown_tool {
+                    return ErrorData::invalid_params(
+                        format!("unknown tool '{request_name}'"),
+                        None,
+                    );
                 }
                 ErrorData::internal_error(
                     format!("upstream MCP server '{server}' failed to call tool"),

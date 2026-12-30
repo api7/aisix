@@ -112,13 +112,16 @@ fn exposed(exposition: &str, suffix: &str, quantile: Option<f64>) -> Vec<f64> {
 
 const QUANTILES: [f64; 7] = [0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.0];
 
-/// Every series is idle: its quantiles read 0, and its sum and count still
+/// Every series is idle: its quantiles read NaN, and its sum and count still
 /// cover all it has ever recorded.
 fn assert_only_totals_exposed(metrics: &Metrics, recorded: &[f64]) {
     let exposition = metrics.render();
     for quantile in QUANTILES {
         for value in exposed(&exposition, "", Some(quantile)) {
-            assert_eq!(value, 0.0, "quantile {quantile} of an idle series");
+            assert!(
+                value.is_nan(),
+                "quantile {quantile} of an idle series: {value}"
+            );
         }
     }
     let sum: f64 = recorded.iter().sum();

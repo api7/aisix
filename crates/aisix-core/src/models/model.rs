@@ -143,7 +143,7 @@ pub struct CooldownConfig {
     /// Whether to use the upstream's `Retry-After` header as the cooldown TTL when it contains seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub honor_retry_after: Option<bool>,
-    /// Status codes that trigger cooldown, covering authentication failures, rate limits, and transient server errors. Caller-side validation errors such as `400`, `403`, and `422` are excluded.
+    /// Status codes that trigger cooldown, covering authentication failures, rate limits, transient server errors, and provider overload (`529`). Caller-side validation errors such as `400`, `403`, and `422` are excluded. Default: `401`, `408`, `429`, `500`, `502`, `503`, `504`, `529`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(inner(range(min = 100, max = 599)))]
     pub trigger_statuses: Option<Vec<u16>>,
@@ -157,7 +157,7 @@ pub struct CooldownConfig {
 
 /// Default cooldown trigger statuses applied when the operator does
 /// not override `trigger_statuses` on a direct model.
-pub const DEFAULT_COOLDOWN_TRIGGER_STATUSES: &[u16] = &[401, 408, 429, 500, 502, 503, 504];
+pub const DEFAULT_COOLDOWN_TRIGGER_STATUSES: &[u16] = &[401, 408, 429, 500, 502, 503, 504, 529];
 
 const DEFAULT_COOLDOWN_SECONDS: u64 = 30;
 const DEFAULT_COOLDOWN_MAX_SECONDS: u64 = 600;
@@ -548,9 +548,17 @@ impl Model {
         };
         ranges
             .iter()
-            .filter_map(|cidr| cidr.parse::<ipnet::IpNet>().ok())
+            .filter_map(|range| parse_ip_range(range))
             .any(|net| net.contains(&ip))
     }
+}
+
+/// An entry of an address allow-list: a CIDR, or one address on its own.
+pub fn parse_ip_range(range: &str) -> Option<ipnet::IpNet> {
+    range
+        .parse()
+        .or_else(|_| range.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+        .ok()
 }
 
 /// The one cross-field invariant the runtime schema enforces that
@@ -1042,7 +1050,7 @@ mod tests {
         // both the constant and the test, surfaced as one diff.
         assert_eq!(
             DEFAULT_COOLDOWN_TRIGGER_STATUSES,
-            &[401, 408, 429, 500, 502, 503, 504]
+            &[401, 408, 429, 500, 502, 503, 504, 529]
         );
     }
 

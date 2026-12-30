@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
-  EtcdClient, ProxyClient, SeedClient, spawnApp, startMockSls, waitConfigPropagation, waitForSlsLog,
+  AdminClient, EtcdClient, ProxyClient, SeedClient, spawnApp, startMockSls, waitConfigPropagation, waitForSlsLog,
   type MockSls, type SpawnedApp,
 } from "../harness/index.js";
 
@@ -27,6 +27,8 @@ interface Scenario {
    *  `open-error` leaves without its blank line. */
   then?: "drop" | "stall" | "error" | "open-error";
   guard?: "window" | "held";
+  /** The code of the error event, where the wire has one. */
+  code?: string;
   /** Sent with a `Content-Length` that counts a frame after the answer. */
   sized?: boolean;
 }
@@ -45,11 +47,16 @@ const SCENARIOS: Record<string, Scenario> = {
   "held-block": { usage: true, guard: "held", text: `write to ${EMAIL} now` },
   cut: { finish: "cut" },
   "cut-stall": { finish: "cut", then: "stall" },
+  "window-block-stall": { finish: "cut", guard: "window", then: "stall", text: `write to ${EMAIL} now` },
   "cut-window-stall": { finish: "cut", guard: "window", then: "stall" },
   "cut-sized-stall": { finish: "cut", then: "stall", sized: true },
   sized: { usage: true, sized: true },
   "sized-stall": { usage: true, then: "stall", sized: true },
   "sized-in-band": { usage: true, then: "error", sized: true },
+  "cut-in-band": { finish: "cut", then: "error" },
+  "cut-held-in-band": { finish: "cut", guard: "held", then: "error" },
+  "cut-refused": { finish: "cut", then: "error", code: "context_length_exceeded" },
+  "cut-left": { finish: "cut", then: "stall" },
   "cut-held": { finish: "cut", guard: "held" },
   "cut-held-stall": { finish: "cut", guard: "held", then: "stall" },
 };
@@ -105,7 +112,7 @@ function script(wire: Wire, model: string, s: Scenario): { answer: string; error
           ? sse("content_block_stop", { index: 0 })
             + sse("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, ...(usage ? { usage } : {}) })
           : ""),
-      error: sse("error", { error: { type: "overloaded_error", message: "late trouble" } }),
+      error: sse("error", { error: { type: "api_error", message: "late trouble" } }),
     };
   }
   if (wire === "transcript") {
@@ -152,7 +159,7 @@ function script(wire: Wire, model: string, s: Scenario): { answer: string; error
           }),
         })
         : ""),
-    error: sse("error", { code: "server_error", message: "late trouble", param: null }),
+    error: sse("error", { code: s.code ?? "server_error", message: "late trouble", param: null }),
   };
 }
 
@@ -221,6 +228,7 @@ const entries = Object.keys(ENTRIES) as Entry[];
 
 describe("an upstream failure after the finished answer", () => {
   let app: SpawnedApp | undefined;
+  let admin: AdminClient | undefined;
   let sls: MockSls | undefined;
   let upstream: Awaited<ReturnType<typeof startUpstream>> | undefined;
 
@@ -230,6 +238,7 @@ describe("an upstream failure after the finished answer", () => {
     sls = await startMockSls();
     upstream = await startUpstream();
     app = await spawnApp({ extraEnv: { SLS_CRED_LATE_AK_ID: "mock-akid", SLS_CRED_LATE_AK_SECRET: "mock-secret" } });
+    admin = new AdminClient(app.adminUrl, app.adminKey, app.metricsUrl);
     const seed = new SeedClient(etcd, app.etcdPrefix);
     await seed.createObservabilityExporter({
       name: "stream-late-failure", enabled: true, kind: "aliyun_sls", endpoint: sls.url,
@@ -314,7 +323,7 @@ describe("an upstream failure after the finished answer", () => {
     await sls?.close();
   });
 
-  async function send(entry: Entry, model: string, extra: Record<string, unknown> = {}) {
+  async function send(entry: Entry, model: string, extra: Record<string, unknown> = {}, leave = false) {
     const [path, body] = {
       chat: ["/v1/chat/completions", { model, stream: true, messages: [{ role: "user", content: "hi" }] }],
       messages: ["/v1/messages", { model, stream: true, max_tokens: 64, messages: [{ role: "user", content: "hi" }] }],
@@ -326,16 +335,26 @@ describe("an upstream failure after the finished answer", () => {
       headers: { "content-type": "application/json", "x-aisix-api-key": CALLER, authorization: `Bearer ${CALLER}` },
       body: JSON.stringify({ ...body, ...extra }),
     });
-    return outcome(res);
+    return outcome(res, leave);
+  }
+
+  /** Whether the target is cooling down, once the request's row is out. */
+  async function cooling(model: string) {
+    const row = (await admin!.listModelStatuses()).find((r) => r.display_name === model);
+    expect(row, model).toBeDefined();
+    return row!.status === "cooldown";
   }
 
   /** How the response ended, and the usage row it left. */
-  async function outcome(res: Response) {
+  async function outcome(res: Response, leave = false) {
     let text = "";
     let aborted = false;
     const decoder = new TextDecoder();
     try {
-      for await (const part of res.body!) text += decoder.decode(part, { stream: true });
+      for await (const part of res.body!) {
+        text += decoder.decode(part, { stream: true });
+        if (leave) break;
+      }
     } catch {
       aborted = true;
     }
@@ -404,6 +423,8 @@ describe("an upstream failure after the finished answer", () => {
     if (!app) return ctx.skip();
     const model = `${ENTRIES[entry]}__${name}`;
     const { status, text, aborted, row } = await send(entry, model);
+    // The `usage` targets also serve the cases that ask for two choices.
+    if (name !== "usage") expect(await cooling(model)).toBe(false);
     expect(status).toBe(200);
     expect(aborted).toBe(false);
     expectComplete(entry, name, text);
@@ -456,17 +477,32 @@ describe("an upstream failure after the finished answer", () => {
     // A relayed stream that goes silent just ends, without its last events.
     const silent = sent.row.get("status_code") === "504";
     expect(
-      silent || sent.aborted || sent.status !== 200 || payloads(sent.text).some((f) => f.error), sent.text,
+      silent || sent.aborted || sent.status !== 200 || payloads(sent.text).some((f) => f.error || f.type === "error"), sent.text,
     ).toBe(true);
     expect(sent.text).not.toContain("[DONE]");
     expect(sent.text).not.toContain("message_stop");
     expect(Number(sent.row.get("status_code"))).toBeGreaterThanOrEqual(500);
   }
 
-  const cuts = entries.flatMap((entry) => ["cut", "cut-held", "cut-held-stall"].map((name) => [entry, name] as const));
-  test.concurrent.for(cuts)("%s: a failure before the finish is an error: %s", async ([entry, name], ctx) => {
+  const cuts = entries.flatMap((entry) => ["cut", "cut-stall", "cut-in-band", "cut-held", "cut-held-stall", "cut-held-in-band"].map((name) => [entry, name] as const));
+  test.concurrent.for(cuts)("%s: a failure before the finish is an error and cools the target down: %s", async ([entry, name], ctx) => {
     if (!app) return ctx.skip();
-    await expectFailure(await send(entry, `${ENTRIES[entry]}__${name}`));
+    const model = `${ENTRIES[entry]}__${name}`;
+    await expectFailure(await send(entry, model));
+    expect(await cooling(model)).toBe(true);
+  });
+
+  test("an error about the request itself leaves the target serving", async (ctx) => {
+    if (!app) return ctx.skip();
+    await expectFailure(await send("responses-native", "responses__cut-refused"));
+    expect(await cooling("responses__cut-refused")).toBe(false);
+  });
+
+  test.concurrent.for(entries)("%s: a caller that leaves does not cool the target down", async (entry, ctx) => {
+    if (!app) return ctx.skip();
+    const { row } = await send(entry, `${ENTRIES[entry]}__cut-left`, {}, true);
+    expect(row.get("status_code")).toBe("499");
+    expect(await cooling(`${ENTRIES[entry]}__cut-left`)).toBe(false);
   });
 
   test("one finished choice of two is not the whole answer", async (ctx) => {
@@ -531,6 +567,7 @@ describe("an upstream failure after the finished answer", () => {
     if (!app) return ctx.skip();
     const model = `${wire}__${name}`;
     const { status, text, aborted, row } = await sendAudio(wire, model);
+    expect(await cooling(model)).toBe(false);
     expect(status).toBe(200);
     expect(aborted).toBe(false);
     expect(text).toBe(script(wire, model, SCENARIOS[name]!).answer + (wire === "chunks" ? "data: [DONE]\n\n" : ""));
@@ -540,24 +577,27 @@ describe("an upstream failure after the finished answer", () => {
   });
 
   const audioCuts = audio.flatMap((wire) =>
-    ["cut", "cut-stall", ...(wire === "speech" ? ["cut-sized-stall"] : ["cut-window-stall", "cut-held", "cut-held-stall"])].map((name) => [wire, name] as const));
-  test.concurrent.for(audioCuts)("audio %s: a failure before the finish is an error: %s", async ([wire, name], ctx) => {
+    ["cut", "cut-stall", "cut-in-band", ...(wire === "speech" ? ["cut-sized-stall"] : ["cut-window-stall", "cut-held-in-band", "cut-held", "cut-held-stall"])].map((name) => [wire, name] as const));
+  test.concurrent.for(audioCuts)("audio %s: a failure before the finish is an error and cools the target down: %s", async ([wire, name], ctx) => {
     if (!app) return ctx.skip();
     const sent = await sendAudio(wire, `${wire}__${name}`);
     await expectFailure(sent);
-    // A body cut short of the length its upstream declared is a broken one.
-    if (wire === "speech" && name !== "cut") {
+    expect(await cooling(`${wire}__${name}`)).toBe(true);
+    if (wire === "speech" && name.endsWith("stall")) {
       expect(sent.row.get("status_code")).toBe("504");
-      expect(sent.aborted).toBe(name === "cut-sized-stall");
+      expect(sent.aborted).toBe(true);
     }
   });
 
-  test("audio: a guardrail block still wins", async (ctx) => {
+  test.concurrent.for(["held-block", "window-block-stall"])("audio: a guardrail block still wins: %s", async (name, ctx) => {
     if (!app) return ctx.skip();
-    const { text, row } = await sendAudio("transcript", "transcript__held-block");
+    const { text, row } = await sendAudio("transcript", `transcript__${name}`);
     expect(text).not.toContain(EMAIL);
     expect(text).toContain("blocked by content policy");
     expect(row.get("guardrail_blocked")).toBe("true");
+    expect(row.get("status_code")).toBe("422");
+    expect(row.get("error_class")).toBe("content_filter");
+    expect(row.get("error_message")).toContain("blocked by content policy");
   });
 
   test("a whole held transcript is not retried, and one that stalls before its end is", async (ctx) => {

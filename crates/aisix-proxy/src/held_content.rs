@@ -50,6 +50,12 @@ impl HeldBuffer {
         self.raw = self.raw.saturating_add(raw);
     }
 
+    /// Undo [`Self::hold`] of a frame that is no longer held.
+    pub(crate) fn release(&mut self, content: usize, raw: usize) {
+        self.content = self.content.saturating_sub(content);
+        self.raw = self.raw.saturating_sub(raw);
+    }
+
     /// The generated content held.
     pub(crate) fn content(&self) -> usize {
         self.content
@@ -1001,8 +1007,11 @@ impl TranscriptHeld {
             let text = |key: &str| v.get(key).and_then(Value::as_str).map_or(0, str::len);
             match v.get("type").and_then(Value::as_str) {
                 Some("transcript.text.delta") => self.deltas += text("delta"),
-                Some("transcript.text.segment") => self.segments += text("text"),
-                Some("transcript.text.done") => self.done += text("text"),
+                Some("transcription.text.delta") => self.deltas += text("text"),
+                Some("transcript.text.segment" | "transcription.segment") => {
+                    self.segments += text("text");
+                }
+                Some("transcript.text.done" | "transcription.done") => self.done += text("text"),
                 // A chat-style chunk (`transcription.chunk`): each choice's
                 // `delta.content` is transcript text.
                 _ => {

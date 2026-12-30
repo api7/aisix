@@ -25,8 +25,8 @@ use axum::extract::{Multipart, State};
 use axum::http::{header, HeaderMap};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use reqwest::multipart;
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::answer_finish::AnswerFinish;
@@ -107,7 +107,7 @@ pub async fn transcriptions(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -282,7 +282,11 @@ pub async fn transcriptions(
                 &state,
                 "/v1/audio/transcriptions",
                 crate::request_metrics::Caller::new(&auth),
-                last_target.upstream(metric_model.as_ref(), false, routing.fallback_count() > 0),
+                last_target.upstream(
+                    metric_model.as_ref(),
+                    attributed.stream_requested,
+                    routing.fallback_count() > 0,
+                ),
                 status,
                 crate::attempt::error_source(&err),
                 elapsed,
@@ -345,7 +349,7 @@ pub async fn translations(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -511,7 +515,11 @@ pub async fn translations(
                 &state,
                 "/v1/audio/translations",
                 crate::request_metrics::Caller::new(&auth),
-                last_target.upstream(metric_model.as_ref(), false, routing.fallback_count() > 0),
+                last_target.upstream(
+                    metric_model.as_ref(),
+                    attributed.stream_requested,
+                    routing.fallback_count() > 0,
+                ),
                 status,
                 crate::attempt::error_source(&err),
                 elapsed,
@@ -575,7 +583,7 @@ pub async fn speech(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -680,7 +688,7 @@ pub async fn speech(
             let SpeechDispatchSuccess {
                 mut response,
                 body,
-                length_withheld,
+                is_event_stream,
                 read_timeout,
                 provider,
                 model_id,
@@ -705,12 +713,16 @@ pub async fn speech(
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok());
+            let mid_event = is_event_stream.then(Arc::<std::sync::atomic::AtomicBool>::default);
             let relayed = relay_bytes(
                 body,
                 read_timeout,
                 expected_len,
-                length_withheld,
+                mid_event.clone(),
                 move |outcome| {
+                    if let Some(failure) = &outcome.failure {
+                        failure.count_against(&state_c, &model_id, attempt_started);
+                    }
                     // A stream can outlive several config generations, so the
                     // emit reads a FRESH snapshot (#941).
                     let snap = state_c.snapshot.load();
@@ -747,12 +759,21 @@ pub async fn speech(
                         /* guardrail_blocked */ false,
                         captured_content.as_ref(),
                         &audit,
-                        outcome.failure.as_ref(),
+                        crate::attempt::stream_error_fields(None, outcome.failure.as_ref()),
                         winner.as_ref(),
                     );
                 },
             );
-            *response.body_mut() = axum::body::Body::from_stream(relayed);
+            *response.body_mut() = match mid_event {
+                Some(mid_event) => axum::body::Body::from_stream(
+                    crate::sse_keepalive::with_heartbeat_between_events(
+                        Box::pin(relayed),
+                        crate::sse_keepalive::interval(),
+                        mid_event,
+                    ),
+                ),
+                None => axum::body::Body::from_stream(relayed),
+            };
             response
         }
         Err(err) => {
@@ -861,8 +882,9 @@ enum AudioUpstreamBody {
 type UpstreamBytes = std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>;
 
 /// Reads the finish off an audio event stream: OpenAI's
-/// `transcript.text.done` and `speech.audio.done`, or the `finish_reason` of
-/// the chat-style chunks an OpenAI-compatible server streams instead.
+/// `transcript.text.done` and `speech.audio.done`, Mistral's
+/// `transcription.done`, or the `finish_reason` of the chat-style chunks an
+/// OpenAI-compatible server streams instead.
 struct AudioFinish {
     finish: AnswerFinish,
     /// Chat-style chunks went by, and the `[DONE]` that ends them has not.
@@ -895,7 +917,7 @@ impl AudioFinish {
         {
             return self.finish.completes_despite(&err);
         }
-        if let Some("transcript.text.done" | "speech.audio.done") =
+        if let Some("transcript.text.done" | "transcription.done" | "speech.audio.done") =
             event.get("type").and_then(Value::as_str)
         {
             self.finish.finished_with(0, "stop");
@@ -971,13 +993,13 @@ where
             let late_at = finish.observe(&buf[..end]);
             late_failure = late_at.is_some();
             let whole_frames = finish.finish.is_complete()
-                && buf.len() - end <= crate::messages::MAX_SSE_FRAME_BUF_BYTES;
+                && buf.len() - end <= aisix_gateway::sse::MAX_SSE_FRAME_BYTES;
             let upto = late_at.unwrap_or(if whole_frames { end } else { buf.len() });
             if upto > sent {
                 yield Ok(Bytes::copy_from_slice(&buf[sent..upto]));
                 sent = upto;
             }
-            if buf.len() - end > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+            if buf.len() - end > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                 // No frame to read: what is left of it passes as it came.
                 buf.clear();
                 sent = 0;
@@ -1011,6 +1033,7 @@ async fn read_held_transcript(
     (max_buffer_bytes, fail_open): (usize, bool),
     read_budget: Option<Duration>,
     mut finish: AudioFinish,
+    started: Instant,
 ) -> Result<AudioUpstreamBody, aisix_gateway::BridgeError> {
     use futures::StreamExt as _;
     let mut transcript = crate::held_content::TranscriptHeld::default();
@@ -1034,7 +1057,7 @@ async fn read_held_transcript(
         let next = read.and_then(|chunk| {
             chunk
                 .transpose()
-                .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))
         });
         let chunk = match next {
             Ok(Some(chunk)) => chunk,
@@ -1138,8 +1161,8 @@ pub(crate) struct StreamedTranscript {
     /// End-of-stream monitor observations (AISIX-Cloud#1010), or a window
     /// hold's.
     output_hits: Vec<aisix_core::GuardrailMonitorHit>,
-    /// Under a window hold: the transcript as it went out (the held text
-    /// masked, when a refusal or failure stopped it), bounded by the
+    /// Under a window hold: the transcript as it went out (plus the held text,
+    /// masked, when an upstream failure stopped it), bounded by the
     /// content cap.
     wire: Option<String>,
     /// Set when a window refused the stream.
@@ -1241,9 +1264,9 @@ pub(crate) fn relay_bytes<S, F>(
     // polling a sized body once that many bytes are written, so the relay
     // never sees its own end: reaching the length IS the end.
     expected_len: Option<u64>,
-    // The upstream sent a `Content-Length` that is not relayed: a stall has to
-    // break the body, which no short length does for it.
-    length_withheld: bool,
+    // Set for an event stream, whose error events are read off a copy: says
+    // whether what went out so far ends inside an event.
+    mid_event: Option<Arc<std::sync::atomic::AtomicBool>>,
     on_complete: F,
 ) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
@@ -1260,6 +1283,9 @@ where
         let mut guard = TranscriptGuard {
             slot: Some((on_complete, StreamedTranscript::default())),
         };
+        let mut decoder = mid_event.as_ref().map(|_| {
+            aisix_gateway::SseDecoder::new()
+        });
         futures::pin_mut!(upstream);
         let mut relayed: u64 = 0;
         while let Some(item) = upstream.next().await {
@@ -1269,6 +1295,12 @@ where
                     if expected_len.is_some_and(|len| relayed >= len) {
                         guard.observed().reached_end = true;
                     }
+                    if let (Some(d), Some(mid_event)) = (&mut decoder, &mid_event) {
+                        if let Ok(events) = d.feed(bytes.as_ref()) {
+                            observe_transcript_events(guard.observed(), &events, 0);
+                        }
+                        mid_event.store(!d.at_frame_boundary(), std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 Err(e) => crate::attempt::StreamFailure::record(
                     &mut guard.observed().failure,
@@ -1276,6 +1308,9 @@ where
                 ),
             }
             yield item.map_err(Into::into);
+        }
+        if let Some(Ok(Some(event))) = decoder.map(|mut d| d.finish()) {
+            observe_transcript_events(guard.observed(), &[event], 0);
         }
         let stalled = read_timeout.fired();
         if let Some(e) = &stalled {
@@ -1285,8 +1320,9 @@ where
         if let Some((f, observed)) = guard.slot.take() {
             f(observed);
         }
-        if let Some(e) = stalled.filter(|_| length_withheld) {
-            yield Err(e.into());
+        // Without this a stall ends the body as if it were complete.
+        if let Some(e) = stalled {
+            yield Err(crate::passthrough_route::abort_relay(e.into()).await);
         }
     })
 }
@@ -1312,8 +1348,9 @@ fn transcription_relay<S, F>(
     // Set under a window output policy: frames go out as each window scans
     // clean.
     mut window: Option<TranscriptWindow>,
+    stream_tail: crate::stream_tail::StreamTail,
     on_complete: F,
-) -> impl futures::Stream<Item = reqwest::Result<Bytes>> + Send
+) -> impl futures::Stream<Item = Result<Bytes, axum::BoxError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
     F: FnOnce(StreamedTranscript) + Send + 'static,
@@ -1332,7 +1369,8 @@ where
     // Re-attach the request span: the body is polled after the request-id
     // middleware returns, so anything logged from here would otherwise lose
     // its `request_id` correlation (AISIX-Cloud#1060).
-    crate::request_id::in_request_span(async_stream::stream! {
+    let wrapper = stream_tail.clone();
+    wrapper.wrap(crate::request_id::in_request_span(async_stream::stream! {
         let mut guard = TranscriptGuard { slot: Some((on_complete, StreamedTranscript::default())) };
         // `None` once the side-channel parse has been abandoned; the
         // relay itself carries on either way.
@@ -1341,7 +1379,7 @@ where
         // telemetry for that pathological case) rather than OOM. Same
         // bound and same trade as the `/v1/responses` passthrough.
         let mut decoder = Some(aisix_gateway::SseDecoder::with_max_frame_bytes(
-            crate::messages::MAX_SSE_FRAME_BUF_BYTES,
+            aisix_gateway::sse::MAX_SSE_FRAME_BYTES,
         ));
         futures::pin_mut!(upstream);
         if window.is_some() {
@@ -1385,7 +1423,7 @@ where
                     Ok(bytes) => bytes,
                     Err(_) => {
                         win.capture_held(guard.observed());
-                        yield item;
+                        yield item.map_err(Into::into);
                         return;
                     }
                 };
@@ -1395,7 +1433,7 @@ where
                 if !out.is_empty() {
                     yield Ok(Bytes::from(out));
                 }
-                if refusal.is_none() && !live && partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                if refusal.is_none() && !live && partial.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     // Held text cannot be released past a frame no scan
                     // can read.
                     tracing::warn!(
@@ -1424,7 +1462,7 @@ where
                 if !complete.is_empty() {
                     yield Ok(Bytes::from(win.release(guard.observed(), &complete)));
                 }
-                if partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                if partial.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     // No frame to read: it goes out as it came.
                     yield Ok(Bytes::from(std::mem::take(&mut partial)));
                 }
@@ -1435,10 +1473,19 @@ where
                     yield Ok(Bytes::from(win.release_tail(guard.observed(), std::mem::take(&mut partial))));
                 }
             }
-            yield item;
+            if eos_scan.is_some() && guard.observed().terminal.is_some() {
+                stream_tail.terminal();
+            }
+            yield item.map_err(Into::into);
         }
+        // A transcript the upstream stopped part-way through ends as a
+        // transport failure does, once what it did send has gone out.
+        let mut cut_short: Option<axum::BoxError> = None;
         if let Some(e) = read_timeout.fired() {
             crate::attempt::StreamFailure::record(&mut guard.observed().failure, &e);
+            if guard.observed().terminal.is_none() && guard.observed().usage.is_none() {
+                cut_short = Some(e.into());
+            }
         }
         if let Some(win) = released.as_mut() {
             if !partial.is_empty() {
@@ -1476,6 +1523,9 @@ where
             if let Some((f, observed)) = guard.slot.take() {
                 f(observed);
             }
+            if let Some(err) = cut_short {
+                yield Err(crate::passthrough_route::abort_relay(err).await);
+            }
             return;
         }
         if let Some(mut d) = decoder.take() {
@@ -1486,13 +1536,12 @@ where
             );
         }
         // Upstream EOF — the response was delivered in full. Recorded
-        // before the scan below, which awaits a remote provider and is a
-        // routine drop point for clients that close on the terminal frame.
+        // before the scan below, which may outlive the connection.
         guard.observed().reached_end = true;
         if let Some(scan) = eos_scan {
-            // The guard stays armed across the await: an SDK that closes
-            // on the terminal frame drops this generator here, and the
-            // Drop emit must still carry the usage it already parsed.
+            if cut_short.is_none() {
+                stream_tail.over();
+            }
             let text = guard.observed().text().to_string();
             // A failed stream with no text is not a response to judge.
             if !text.is_empty() || guard.observed().failure.is_none() {
@@ -1503,7 +1552,10 @@ where
         if let Some((f, observed)) = guard.slot.take() {
             f(observed);
         }
-    })
+        if let Some(err) = cut_short {
+            yield Err(crate::passthrough_route::abort_relay(err).await);
+        }
+    }))
 }
 
 /// How a held transcription stream reads a frame. The deltas are the text,
@@ -1517,6 +1569,11 @@ where
 /// An OpenAI-compatible server may stream the transcript as chat-style
 /// chunks instead (`transcription.chunk` / `translation.chunk`, each
 /// choice's text in `delta.content`): each choice is a channel of its own.
+///
+/// Mistral names its events `transcription.*`: a delta's piece is its `text`,
+/// a segment has no id to match it to its deltas, and `transcription.done`
+/// repeats the segments beside the whole text.
+/// <https://docs.mistral.ai/api/endpoint/audio/transcriptions>
 fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
     use crate::json_splice::PathSeg;
     use crate::sse_window::{FrameClass, Logprobs, TextSlot};
@@ -1574,8 +1631,38 @@ fn transcript_frame_class(v: &Value) -> crate::sse_window::FrameClass {
         (Some("transcript.text.done"), _, Some(text)) => {
             FrameClass::summary("done".to_owned(), text.to_owned(), &["text"])
         }
+        (Some("transcription.text.delta"), _, Some(text)) => {
+            FrameClass::text("transcript".to_owned(), text.to_owned(), &["text"])
+        }
+        (Some("transcription.segment"), _, Some(text)) => {
+            FrameClass::summary(mistral_segment_key(v), text.to_owned(), &["text"])
+        }
+        (Some("transcription.done"), _, Some(text)) => {
+            let text_key = || PathSeg::Key("text".into());
+            let mut slots = vec![("done".to_owned(), text.to_owned(), vec![text_key()])];
+            let segments = v.get("segments").and_then(Value::as_array);
+            for (i, segment) in segments.into_iter().flatten().enumerate() {
+                if let Some(text) = segment.get("text").and_then(Value::as_str) {
+                    slots.push((
+                        mistral_segment_key(segment),
+                        text.to_owned(),
+                        vec![
+                            PathSeg::Key("segments".into()),
+                            PathSeg::Index(i),
+                            text_key(),
+                        ],
+                    ));
+                }
+            }
+            FrameClass::summaries(slots)
+        }
         _ => FrameClass::Other,
     }
+}
+
+/// A Mistral segment, told from the others by when it was said.
+fn mistral_segment_key(segment: &Value) -> String {
+    format!("segment/{}/{}", segment["start"], segment["end"])
 }
 
 type Refusal = (Option<String>, Option<String>);
@@ -1778,11 +1865,6 @@ impl TranscriptWindow {
                     reason = %reason,
                     "guardrail blocked streaming audio transcript",
                 );
-                let (_, mut text) = self.hold.finish(&held, &|_| None);
-                if let Some(c) = self.capture_chain.as_ref() {
-                    crate::redact::redact_captured_output(c, &mut text);
-                    obs.push_wire(&text, self.content_cap);
-                }
                 return Some((guardrail_name, unavailable));
             }
             if let Some((rewritten, counts)) = self.hold.redact_frames(&held, self.chain.as_ref()) {
@@ -1802,9 +1884,15 @@ impl TranscriptWindow {
     }
 
     /// The held text, masked by the chain's local rules, into the content
-    /// capture of a stream that stops on a refusal or an upstream error.
+    /// capture of a stream an upstream error stops. Not at all where a
+    /// member masks by script or by a remote call, which did not answer for
+    /// it.
     fn capture_held(&mut self, obs: &mut StreamedTranscript) {
-        let Some(chain) = self.capture_chain.as_ref() else {
+        let Some(chain) = self
+            .capture_chain
+            .as_ref()
+            .filter(|chain| !aisix_guardrails::Guardrail::rewrites_stream_window(*chain))
+        else {
             return;
         };
         let mut text = self.hold.held_text();
@@ -1819,16 +1907,8 @@ impl TranscriptWindow {
         guardrail_name: Option<&str>,
         unavailable: Option<&str>,
     ) -> Bytes {
-        self.capture_held(obs);
-        let refusal = obs
-            .refusal
+        obs.refusal
             .get_or_insert_with(|| crate::attempt::StreamRefusal::new(guardrail_name, unavailable));
-        obs.failure
-            .get_or_insert_with(|| crate::attempt::StreamFailure {
-                status: 422,
-                error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
-                error_message: refusal.error_message.clone(),
-            });
         let frame = format!(
             "event: error\ndata: {}\n\n",
             crate::error::guardrail_block_frame_payload(guardrail_name, unavailable)
@@ -1873,7 +1953,11 @@ fn observe_transcript_events(
             continue;
         }
         observed.observe_cost(&value);
-        if value.get("type").and_then(Value::as_str) == Some("transcript.text.segment") {
+        let kind = value.get("type").and_then(Value::as_str);
+        if matches!(
+            kind,
+            Some("transcript.text.segment" | "transcription.segment")
+        ) {
             if let Some(text) = value.get("text").and_then(Value::as_str) {
                 let room = cap.saturating_sub(observed.segments.len());
                 observed
@@ -1892,7 +1976,9 @@ fn observe_transcript_events(
             }
             continue;
         }
-        if let Some(full) = value.get("text").and_then(Value::as_str) {
+        let mistral_delta = kind == Some("transcription.text.delta");
+        let whole = value.get("text").filter(|_| !mistral_delta);
+        if let Some(full) = whole.and_then(Value::as_str) {
             observed.terminal = Some(truncate_on_char_boundary(full, cap).to_string());
             continue;
         }
@@ -1918,7 +2004,8 @@ fn observe_transcript_events(
                     .push_str(truncate_on_char_boundary(content, room));
             }
         }
-        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+        let delta = value.get(if mistral_delta { "text" } else { "delta" });
+        if let Some(delta) = delta.and_then(Value::as_str) {
             let room = cap - observed.deltas.len();
             let delta = truncate_on_char_boundary(delta, room);
             observed.deltas.push_str(delta);
@@ -1998,9 +2085,8 @@ async fn multipart_dispatch(
 ) -> Result<AudioDispatchSuccess, ProxyError> {
     // The request clock for the streamed relay's end-of-stream emit
     // (#998): the handler has long returned by the time it fires, so it
-    // can't read `started` there. Taken before the upload is drained, so
-    // it measures the same span the handler's own clock does.
-    let dispatch_started = Instant::now();
+    // can't read `started` there.
+    let dispatch_started = crate::attribution::request_started();
 
     // Collect all fields first so we can find `model` before building the
     // outgoing reqwest multipart.
@@ -2040,8 +2126,13 @@ async fn multipart_dispatch(
     // shape — reqwest's request-level timeout bounds the body read too, so
     // it would cut a relayed stream off mid-transcript (#998).
     let stream_requested = fields.iter().any(|(name, _, _, data)| {
-        name == "stream" && std::str::from_utf8(data).map(str::trim) == Ok("true")
+        name == "stream"
+            && std::str::from_utf8(data)
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
     });
+    if stream_requested {
+        crate::attribution::note_stream_requested();
+    }
 
     let snapshot = &**snapshot_out.insert(state.load_dispatch_snapshot());
     crate::usage_attr::note_failure_request(snapshot, || captured_transcription_fields(&fields));
@@ -2107,13 +2198,6 @@ async fn multipart_dispatch(
         // EVERY `prompt` field: multipart allows repeated names and the form
         // is rebuilt with all of them, so all are scanned — an empty first
         // field must not skip a later one.
-        let prompt_messages: Vec<ChatMessage> = fields
-            .iter()
-            .filter(|(name, ..)| name == "prompt")
-            .filter_map(|(.., data)| std::str::from_utf8(data).ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| ChatMessage::user(s.to_string()))
-            .collect();
         // The chain runs whether or not a `prompt` part was supplied.
         // Gating on "we found text" made the check a text matcher's
         // privilege: a guardrail that decides about the CALL — a policy
@@ -2122,13 +2206,14 @@ async fn multipart_dispatch(
         // so an operator's rule silently allowed exactly the requests
         // that carry nothing to match.
         {
-            let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let verdict = crate::redact::screen_body(
+            let verdict = crate::redact::screen_request_body(
                 &resolved_chain,
-                crate::redact::ScreenedText::Request(&chat),
+                &model_name,
+                &mut fields,
                 &mut redactions,
                 &mut monitor_hits,
-                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+                |fields| crate::dispatch::prompt_fields_to_chat(&model_name, fields),
+                |g, fields| crate::dispatch::mask_prompt_fields(g, fields),
             )
             .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
@@ -2176,9 +2261,11 @@ async fn multipart_dispatch(
             .iter()
             .map(|e| &e.value),
     );
-    let captured_prompt = content_cap.map(|_| captured_transcription_fields(&fields));
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        captured_transcription_fields(&fields)
+    });
     if let Some(prompt) = &captured_prompt {
-        crate::usage_attr::note_failure_request(snapshot, || prompt.clone());
+        prompt.note_for_failure();
     }
 
     let model_rl =
@@ -2222,6 +2309,11 @@ async fn multipart_dispatch(
                 let provider = crate::dispatch::require_provider(model)?;
                 let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
                 let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
+                crate::dispatch::refuse_cloud_platform_key(
+                    &pk_entry.value,
+                    model,
+                    &format!("/v1{upstream_path}"),
+                )?;
                 let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
 
                 let azure = crate::dispatch::is_azure_key(&pk_entry.value);
@@ -2282,46 +2374,32 @@ async fn multipart_dispatch(
                 };
                 let provider_label = provider.to_ascii_lowercase();
 
-                // Rebuild the multipart form with `model` rewritten. A `multipart::Form`
-                // is single-use (sending consumes it), so this is a closure rather than a
-                // value: each retry attempt below builds a fresh one. That is only
-                // possible because every part is built over an in-memory `Bytes` — a
-                // streamed part could not be replayed.
-                let build_form = || {
-                    let mut form = multipart::Form::new();
-                    for (name, file_name, content_type, data) in fields {
-                        let field_data = if name == "model" {
-                            Bytes::copy_from_slice(upstream_model.as_bytes())
-                        } else {
-                            data.clone()
-                        };
-
-                        // Over the refcounted `Bytes` itself: `Part::bytes` would
-                        // copy each file into a `Vec` that the form holds for the
-                        // whole upstream wait, next to the request's own copy.
-                        let len = field_data.len() as u64;
-                        let new_part =
-                            || multipart::Part::stream_with_length(field_data.clone(), len);
-                        let mut part = if let Some(ct) = content_type {
-                            new_part().mime_str(ct).unwrap_or_else(|_| new_part())
-                        } else {
-                            new_part()
-                        };
-                        if let Some(fname) = file_name {
-                            part = part.file_name(fname.clone());
-                        }
-                        form = form.part(name.clone(), part);
-                    }
-                    form
-                };
+                // The upload's form with `model` rewritten.
+                let mut form = crate::form_body::FormBody::new();
+                for (name, file_name, content_type, data) in fields {
+                    let data = if name == "model" {
+                        Bytes::copy_from_slice(upstream_model.as_bytes())
+                    } else {
+                        data.clone()
+                    };
+                    form.part(
+                        name,
+                        file_name.as_deref(),
+                        content_type
+                            .as_deref()
+                            .filter(|ct| crate::form_body::check_media_type(ct).is_ok()),
+                        data,
+                    );
+                }
 
                 // Build headers explicitly so the PK's `request.default_headers` and
                 // `request.forward_client_headers` can inject operator/client headers
                 // (AISIX-Cloud#867 follow-up). The body is a multipart form, so the JSON
                 // body-field overrides don't apply here — only headers do. Content-Type
-                // is left to `.multipart()` (it sets the boundary). Reserved auth
+                // is the form's own. Reserved auth
                 // headers are protected by `apply_request_headers`.
                 let mut headers = axum::http::HeaderMap::new();
+                form.insert_headers(&mut headers);
                 headers.insert(auth.0.clone(), auth.1);
                 let rid_hv = header::HeaderValue::from_str(request_id).map_err(|e| {
                     ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
@@ -2341,8 +2419,8 @@ async fn multipart_dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source(auth.0.as_str());
+                    auth.0.as_str(),
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -2362,7 +2440,7 @@ async fn multipart_dispatch(
                         .clone()
                         .post_on(&client)
                         .headers(headers.clone())
-                        .multipart(build_form());
+                        .body(form.into_body());
                     // #554/#911: a buffered audio call takes the per-model E2E
                     // request timeout like the other direct-upstream paths
                     // (count_tokens/rerank/responses), so a slow/blackholed audio
@@ -2441,9 +2519,16 @@ async fn multipart_dispatch(
                                 hold_cap,
                                 stream_budget,
                                 AudioFinish::new(display_name),
+                                send_started,
                             )
                             .await
                             .map_err(|be| {
+                                crate::attempt::count_held_stream_cut(
+                                    &be,
+                                    state,
+                                    model_id,
+                                    send_started,
+                                );
                                 crate::cooldown::note_failure(tracker, model_id, cooldown_cfg, be)
                             })?;
                             return Ok((upstream_headers, body));
@@ -2459,11 +2544,16 @@ async fn multipart_dispatch(
                                             elapsed_ms: d.as_millis() as u64,
                                             cause: String::new(),
                                         })?
-                                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                                        .map_err(|e| {
+                                            aisix_gateway::upstream_body_read_error(
+                                                &e,
+                                                send_started,
+                                            )
+                                        })
                                 }
-                                None => aisix_gateway::upstream_body(resp)
-                                    .await
-                                    .map_err(|e| aisix_gateway::upstream_body_read_error(&e)),
+                                None => aisix_gateway::upstream_body(resp).await.map_err(|e| {
+                                    aisix_gateway::upstream_body_read_error(&e, send_started)
+                                }),
                             }
                         };
                         let body_bytes = read.await.map_err(|be| {
@@ -2551,7 +2641,9 @@ async fn multipart_dispatch(
             let stream_hold = reservation.into_stream_hold();
             let limiter = std::sync::Arc::clone(&state.limiter);
             // least_busy: the target stays busy until the relay ends.
-            let in_flight_hold = in_flight;
+            let stream_tail =
+                crate::stream_tail::StreamTail::new(&state.livez, (stream_hold, in_flight));
+            let tail = stream_tail.clone();
 
             // A window chain holds each window until it scans clean;
             // monitor-only output chains still get their end-of-stream
@@ -2592,7 +2684,6 @@ async fn multipart_dispatch(
             let redactions_c = redactions.clone();
             let input_monitor_hits = monitor_hits.clone();
             let client_c = client_ctx.clone();
-            let captured_prompt_c = captured_prompt.clone();
             // The winner's event measures its own attempt, to the end of the
             // stream — not the attempts that failed before it (#655).
             let winner_c = routing_out.winner().cloned();
@@ -2600,7 +2691,7 @@ async fn multipart_dispatch(
             let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
             let relayed = transcription_relay(
                 complete_audio_events(
-                    crate::stream_timeout::with_read_timeout_bytes_signalled(
+                    crate::stream_timeout::with_read_timeout_bytes(
                         body,
                         stream_budget,
                         read_timeout.clone(),
@@ -2612,6 +2703,7 @@ async fn multipart_dispatch(
                 content_cap,
                 eos_scan,
                 window,
+                stream_tail,
                 move |outcome| {
                     let usage = outcome.usage.clone().unwrap_or_default();
                     let duration_seconds =
@@ -2623,19 +2715,17 @@ async fn multipart_dispatch(
                             aisix_ratelimit::TokenCharge::reported(total),
                         );
                     }
-                    drop(stream_hold);
-                    drop(in_flight_hold);
+                    tail.release();
+                    if let Some(failure) = &outcome.failure {
+                        failure.count_against(&state_c, &model_id_c, attempt_started);
+                    }
                     // A stream can outlive several config generations, so
                     // the end-of-stream emit reads a FRESH snapshot rather
                     // than the one the request started on (#941).
                     let snap = state_c.snapshot.load();
                     let pk = crate::usage_attr::ResolvedPk::resolve(&snap, &pk_id_c);
-                    let captured_content = match (&captured_prompt_c, content_cap) {
-                        (Some(prompt), Some(cap)) => {
-                            Some(CapturedContent::new(prompt, &outcome.text(), cap as usize))
-                        }
-                        _ => None,
-                    };
+                    let captured_content =
+                        captured_prompt.map(|request| request.answered(&outcome.text()));
                     let mut monitor_hits = input_monitor_hits;
                     monitor_hits.extend(outcome.output_hits.iter().cloned());
                     let mut redactions = redactions_c;
@@ -2689,7 +2779,7 @@ async fn multipart_dispatch(
                         // surfaces — the upstream work still happened, so
                         // the event is emitted either way.
                         status,
-                        dispatch_started.elapsed(),
+                        crate::attribution::response_elapsed(dispatch_started),
                         &usage,
                         duration_seconds,
                         &client_c,
@@ -2698,7 +2788,10 @@ async fn multipart_dispatch(
                         guardrail_blocked,
                         captured_content.as_ref(),
                         &audit_c,
-                        outcome.failure.as_ref(),
+                        crate::attempt::stream_error_fields(
+                            outcome.refusal.as_ref(),
+                            outcome.failure.as_ref(),
+                        ),
                         winner.as_ref(),
                     );
                 },
@@ -2745,6 +2838,9 @@ async fn multipart_dispatch(
     // terminal `transcript.text.done` event. Without the second read the
     // whole streaming surface bills zero and never moves TPM/TPD.
     let observed = observe_buffered_transcript(&upstream_headers, &body_bytes).unwrap_or_default();
+    if let Some(failure) = &observed.failure {
+        failure.count_against(state, &target.id, attempt_started);
+    }
     let usage = serde_json::from_slice::<Value>(&body_bytes)
         .ok()
         .as_ref()
@@ -2852,23 +2948,43 @@ async fn multipart_dispatch(
             // A mask rewrites the transcript before it reaches the caller. A
             // held stream is masked by the text the check read, so a value
             // split across deltas is masked, in every frame repeating it.
-            let verdict = crate::redact::screen_body(
-                &resolved_chain,
-                crate::redact::ScreenedText::Response(&synth),
-                &mut redactions,
-                &mut monitor_hits,
-                |g| {
-                    if let Some(held) = &mut held {
+            let verdict = crate::redact::Screening {
+                chain: &resolved_chain,
+                dir: crate::redact::Direction::Output,
+                model: None,
+                signed: Vec::new(),
+                unreleased: Vec::new(),
+                joined: true,
+                redactions: &mut redactions,
+                monitor_hits: &mut monitor_hits,
+            }
+            .run(
+                &mut (&mut held, &mut body_bytes, synth),
+                |(held, body_bytes, synth), rewritten| {
+                    if !rewritten {
+                        return crate::redact::chat_response_whole_text(synth, rewritten);
+                    }
+                    let text = match held.as_ref() {
+                        Some(held) => held.scan_text(),
+                        None => transcription_output_text(body_bytes).text,
+                    };
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        crate::guardrail_stream::synth_chat_response(&synth.model, text),
+                    ))
+                },
+                |g, (held, body_bytes, _)| {
+                    if let Some(held) = held.as_mut() {
                         return held.mask(g);
                     }
-                    let masked = crate::redact::redact_transcription_response(g, &body_bytes);
+                    let masked = crate::redact::redact_transcription_response(g, body_bytes);
                     masked.map_or_else(Default::default, |(rewritten, counts)| {
-                        body_bytes = Bytes::from(rewritten);
+                        **body_bytes = Bytes::from(rewritten);
                         counts
                     })
                 },
             )
-            .await;
+            .await
+            .verdict;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -2896,6 +3012,7 @@ async fn multipart_dispatch(
                 status: block.status().as_u16(),
                 error_class: crate::attempt::GUARDRAIL_BLOCK_CLASS,
                 error_message: crate::attempt::gateway_error_message(&block),
+                cause: None,
             };
             return Ok(AudioDispatchSuccess {
                 usage_handled_by_stream: false,
@@ -2916,12 +3033,9 @@ async fn multipart_dispatch(
                 // content capture, matching the chat surface. A transcript
                 // refused at the buffer cap records the prompt alone, as
                 // every other route's cap refusal does.
-                captured_content: match (over_cap, &captured_prompt, content_cap) {
-                    (true, Some(prompt), Some(cap)) => {
-                        Some(CapturedContent::new(prompt, "", cap as usize))
-                    }
-                    _ => None,
-                },
+                captured_content: captured_prompt
+                    .filter(|_| over_cap)
+                    .map(|request| request.answered("")),
             });
         }
     }
@@ -2936,14 +3050,11 @@ async fn multipart_dispatch(
     // Content capture (#700): the transcript the caller sees — read from
     // the POST-redaction body so masked PII stays masked in the exported
     // content.
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
+    let captured_content = captured_prompt.map(|request| {
+        request.answered(
             &transcript.unwrap_or_else(|| String::from_utf8_lossy(&body_bytes).into_owned()),
-            cap as usize,
-        )),
-        _ => None,
-    };
+        )
+    });
 
     let mut out = axum::response::Response::new(axum::body::Body::from(body_bytes));
     copy_response_header(&upstream_headers, &mut out, header::CONTENT_TYPE);
@@ -2994,7 +3105,9 @@ struct TranscriptScan {
 /// A JSON body is decodable by construction — `serde_json` produced the
 /// strings — so only the plain-text fallback can report otherwise.
 fn transcription_output_text(body: &[u8]) -> TranscriptScan {
-    if let Ok(json) = serde_json::from_slice::<Value>(body) {
+    // A plain-text transcript of digits alone is JSON too, a number.
+    let json = serde_json::from_slice::<Value>(body).ok();
+    if let Some(json) = json.filter(Value::is_object) {
         let mut parts: Vec<&str> = Vec::new();
         if let Some(t) = json.get("text").and_then(|t| t.as_str()) {
             parts.push(t);
@@ -3039,8 +3152,7 @@ fn speech_input_to_chat(model: &str, body: &Value) -> aisix_gateway::ChatFormat 
 }
 
 #[allow(clippy::type_complexity)]
-/// `/v1/audio/speech`'s dispatch result. TTS reports no usage block, so
-/// this carries only what the terminal emit needs — a struct rather than
+/// `/v1/audio/speech`'s dispatch result: what the terminal emit needs — a struct rather than
 /// the tuple it used to be, matching `AudioDispatchSuccess` above.
 struct SpeechDispatchSuccess {
     /// Headers only: the handler attaches the body through
@@ -3049,8 +3161,8 @@ struct SpeechDispatchSuccess {
     /// The upstream audio, bounded by the per-chunk read timeout and
     /// holding the key's concurrency slot until it ends.
     body: std::pin::Pin<Box<dyn futures::Stream<Item = reqwest::Result<Bytes>> + Send>>,
-    /// The upstream's `Content-Length` is not among the headers.
-    length_withheld: bool,
+    /// Whether the upstream response is `text/event-stream` (`stream_format: "sse"`).
+    is_event_stream: bool,
     /// Set when `body` ended on a read timeout rather than its own end.
     read_timeout: crate::stream_timeout::ReadTimeoutSignal,
     provider: String,
@@ -3117,14 +3229,15 @@ async fn speech_dispatch(
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
-        let chat = speech_input_to_chat(&model_name, &body);
         // A mask rewrites the body in place, before it is forwarded (#932).
-        let verdict = crate::redact::screen_body(
+        let verdict = crate::redact::screen_request_body(
             &resolved_chain,
-            crate::redact::ScreenedText::Request(&chat),
+            &model_name,
+            &mut body,
             &mut redactions,
             &mut monitor_hits,
-            |g| crate::redact::redact_speech_request(g, &mut body),
+            |body| speech_input_to_chat(&model_name, body),
+            crate::redact::redact_speech_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
@@ -3156,24 +3269,6 @@ async fn speech_dispatch(
 
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
-    // Content capture (#700, LiteLLM parity): the post-redaction request
-    // body (the `input` text to synthesize) is the prompt; the binary audio
-    // response is NOT captured — LiteLLM logs no TTS response either.
-    let captured_content = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .entries()
-            .iter()
-            .map(|e| &e.value),
-    )
-    .map(|cap| {
-        CapturedContent::new(
-            &serde_json::to_string(&body).unwrap_or_default(),
-            "",
-            cap as usize,
-        )
-    });
-
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
     let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
@@ -3201,6 +3296,7 @@ async fn speech_dispatch(
             let provider = crate::dispatch::require_provider(model)?;
             let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
             let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
+            crate::dispatch::refuse_cloud_platform_key(&pk_entry.value, model, "/v1/audio/speech")?;
             let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
 
             let provider_label = provider.to_ascii_lowercase();
@@ -3294,8 +3390,8 @@ async fn speech_dispatch(
                     &target.id,
                     client_ctx,
                 ),
-            )
-            .note_auth_source(auth.0.as_str());
+                auth.0.as_str(),
+            );
 
             let client =
                 crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -3394,6 +3490,26 @@ async fn speech_dispatch(
         reservation.merge(member);
     }
 
+    // Content capture (#700, LiteLLM parity): the post-redaction request
+    // body (the `input` text to synthesize) is the prompt; the binary audio
+    // response is NOT captured — LiteLLM logs no TTS response either. Built once
+    // the upstream has answered: a copy made before would be held for the whole
+    // wait.
+    let captured_content = content_capture_cap(
+        snapshot
+            .observability_exporters
+            .entries()
+            .iter()
+            .map(|e| &e.value),
+    )
+    .map(|cap| {
+        CapturedContent::new(
+            &serde_json::to_string(&body).unwrap_or_default(),
+            "",
+            cap as usize,
+        )
+    });
+
     state.health.record_success(&target.model.display_name);
     state.runtime_status.mark_healthy(&target.id);
 
@@ -3412,7 +3528,7 @@ async fn speech_dispatch(
         // least_busy: the target stays busy until the relay ends, with
         // the concurrency slot.
         let _hold = (stream_hold, in_flight);
-        let inner = crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let inner = crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream_resp),
             stream_budget,
             signal,
@@ -3447,7 +3563,7 @@ async fn speech_dispatch(
     Ok(SpeechDispatchSuccess {
         response: out,
         body,
-        length_withheld: events && upstream_headers.contains_key(header::CONTENT_LENGTH),
+        is_event_stream: events,
         read_timeout,
         provider: provider_label,
         model_id: target.id.clone(),
@@ -3513,22 +3629,25 @@ fn extract_token_usage(body: &Value) -> Option<UsageStats> {
 
 /// Audio length in seconds as the upstream reported it.
 ///
-/// Two shapes, both from OpenAI's transcription object: the default
-/// `json` format carries `usage: {type: "duration", seconds: N}`, and
-/// `verbose_json` carries a top-level `duration`. Neither is present on
-/// the `text` / `srt` / `vtt` formats — those response bodies are not
-/// JSON at all — which is what `probe_audio_duration_seconds` covers.
+/// OpenAI's transcription object has two shapes: the default `json` format
+/// carries `usage: {type: "duration", seconds: N}`, and `verbose_json`
+/// carries a top-level `duration`. Mistral reports
+/// `usage.prompt_audio_seconds`. None is present on the `text` / `srt` /
+/// `vtt` formats — those response bodies are not JSON at all — which is what
+/// `probe_audio_duration_seconds` covers.
 /// <https://platform.openai.com/docs/api-reference/audio/json-object>
+/// <https://docs.mistral.ai/api/endpoint/audio/transcriptions>
 fn upstream_duration_seconds(body: &[u8]) -> Option<f64> {
     duration_from_response(&serde_json::from_slice::<Value>(body).ok()?)
 }
 
 /// [`upstream_duration_seconds`] over an already-parsed object — a JSON
-/// body or one SSE event of a streamed transcription.
-fn duration_from_response(json: &Value) -> Option<f64> {
+/// body, one SSE event of a streamed transcription, or a Realtime
+/// transcription event.
+pub(crate) fn duration_from_response(json: &Value) -> Option<f64> {
     let from_usage = json
         .get("usage")
-        .and_then(|u| u.get("seconds"))
+        .and_then(|u| u.get("seconds").or_else(|| u.get("prompt_audio_seconds")))
         .and_then(Value::as_f64);
     let seconds = from_usage.or_else(|| json.get("duration").and_then(Value::as_f64))?;
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
@@ -3553,6 +3672,11 @@ fn duration_cost_basis(reported: Option<f64>, probe: impl FnOnce() -> Option<f64
             None => return 0.0,
         },
     };
+    storable_duration(seconds, source)
+}
+
+/// `seconds`, or 0 when it exceeds [`MAX_AUDIO_DURATION_SECONDS`].
+pub(crate) fn storable_duration(seconds: f64, source: &str) -> f64 {
     if seconds <= MAX_AUDIO_DURATION_SECONDS {
         return seconds;
     }
@@ -3577,7 +3701,8 @@ fn duration_cost_basis(reported: Option<f64>, probe: impl FnOnce() -> Option<f64
 /// cannot identify yields `None` → a zero cost basis, never an error:
 /// the transcript already succeeded and the upstream already billed.
 pub(crate) fn probe_audio_duration_seconds(audio: &[u8]) -> Option<f64> {
-    use lofty::file::AudioFile;
+    use lofty::config::ParseOptions;
+    use lofty::file::{AudioFile, FileType};
     use lofty::probe::Probe;
 
     // WebM/Matroska first: `lofty` does not read EBML, and WebM is what
@@ -3587,10 +3712,22 @@ pub(crate) fn probe_audio_duration_seconds(audio: &[u8]) -> Option<f64> {
         return crate::ebml::duration_seconds(audio);
     }
 
-    let probed = Probe::new(std::io::Cursor::new(audio))
+    let options = ParseOptions::new().read_tags(false).read_cover_art(false);
+    let probed = Probe::new(MeteredReader::new(audio))
+        .options(options)
         .guess_file_type()
         .ok()
-        .and_then(|p| p.read().ok())
+        .and_then(|p| match p.file_type() {
+            // With tags off, `lofty` looks for AAC frames inside the ID3v2
+            // tag instead of stepping over it.
+            Some(FileType::Aac) => {
+                Probe::with_file_type(MeteredReader::new(skip_id3v2(audio)), FileType::Aac)
+                    .options(options)
+                    .read()
+                    .ok()
+            }
+            _ => p.read().ok(),
+        })
         .map(|f| f.properties().duration().as_secs_f64())
         .filter(|seconds| *seconds > 0.0);
     // A streamed WAV / FLAC leaves its length unset, which `lofty` reads
@@ -3599,6 +3736,61 @@ pub(crate) fn probe_audio_duration_seconds(audio: &[u8]) -> Option<f64> {
     probed
         .or_else(|| crate::unsized_audio::wav_duration_seconds(audio))
         .or_else(|| crate::unsized_audio::flac_duration_seconds(audio))
+}
+
+/// `audio` after the ID3v2 tags it starts with.
+/// <https://id3.org/id3v2.4.0-structure>
+fn skip_id3v2(mut audio: &[u8]) -> &[u8] {
+    while let Some(header) = audio.get(..10).filter(|h| h.starts_with(b"ID3")) {
+        let size = header[6..]
+            .iter()
+            .fold(0, |size, b| (size << 7) | usize::from(b & 0x7F));
+        let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+        audio = audio.get(10 + size + footer..).unwrap_or_default();
+    }
+    audio
+}
+
+/// The upload as `lofty` reads it, failing once the parser has spent more
+/// reads and seeks than four passes over the file take. `lofty` walks an AAC
+/// file frame by frame and never gets past a frame that declares a length of
+/// 0; a well-formed one, down to the smallest frames silence encodes to,
+/// stays below two passes.
+struct MeteredReader<'a> {
+    inner: std::io::Cursor<&'a [u8]>,
+    budget: usize,
+}
+
+impl<'a> MeteredReader<'a> {
+    fn new(audio: &'a [u8]) -> Self {
+        Self {
+            inner: std::io::Cursor::new(audio),
+            budget: audio.len().saturating_mul(4).saturating_add(64 * 1024),
+        }
+    }
+
+    fn spend(&mut self, cost: usize) -> std::io::Result<()> {
+        self.budget = self
+            .budget
+            .checked_sub(cost)
+            .ok_or_else(|| std::io::Error::other("audio header needs too many reads"))?;
+        Ok(())
+    }
+}
+
+impl std::io::Read for MeteredReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.spend(read.max(1))?;
+        Ok(read)
+    }
+}
+
+impl std::io::Seek for MeteredReader<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.spend(1)?;
+        self.inner.seek(pos)
+    }
 }
 
 /// Terminal request-metric emit for the two transcription-shaped routes,
@@ -3623,10 +3815,7 @@ fn record_audio_metrics(
         model: &success.model_name,
         upstream_model: &success.upstream_model,
         pk: pk.labels(),
-        // True exactly on the live SSE relay (#998) — the flag that
-        // moves the usage emit into the stream is the same condition
-        // that makes this a streamed response.
-        stream: success.usage_handled_by_stream,
+        stream: crate::attribution::current().is_some_and(|r| r.stream_requested),
         is_fallback: routing.fallback_count() > 0,
     };
     match stream_started {
@@ -3695,7 +3884,7 @@ fn emit_audio_usage(
         success.guardrail_blocked,
         success.captured_content.as_ref(),
         audit,
-        success.failure.as_ref(),
+        crate::attempt::stream_error_fields(None, success.failure.as_ref()),
         winner,
     );
 }
@@ -3748,9 +3937,8 @@ fn emit_usage_event(
     // so the held-back relay's end-of-stream emit reports the output-hook
     // mask that ran after the handler frame was already gone.
     audit: &crate::usage_attr::GuardrailAudit,
-    // The upstream failure that ended a streamed transcript after its
-    // `200`; its class and message are the event's error fields.
-    failure: Option<&crate::attempt::StreamFailure>,
+    // The class and message of what ended a streamed answer after its `200`.
+    (error_class, error_message): (String, String),
     // The attempt that answered (#655).
     winner: Option<&crate::attempt::AttemptRecord>,
 ) {
@@ -3782,10 +3970,8 @@ fn emit_usage_event(
         guardrail_enforced_hits: crate::usage_attr::enforced_hits(audit),
         guardrail_scores: crate::usage_attr::guardrail_scores(audit),
         guardrail_bypassed_reason: crate::usage_attr::bypass_reason(audit),
-        error_class: failure
-            .map(|f| f.error_class.to_string())
-            .unwrap_or_default(),
-        error_message: failure.map(|f| f.error_message.clone()).unwrap_or_default(),
+        error_class,
+        error_message,
         ..Default::default()
     };
     // Per-PK telemetry attribution, same lookup as chat / messages /
@@ -3898,6 +4084,17 @@ fn emit_access_log(
 // from there to avoid creating multiple global Clients.
 #[cfg(test)]
 mod tests {
+    /// A `text` transcript of digits alone is a JSON document too.
+    #[test]
+    fn a_transcript_of_digits_alone_is_read() {
+        assert_eq!(
+            super::transcription_output_text(b"13812345678").text,
+            "13812345678"
+        );
+        let json = super::transcription_output_text(br#"{"text":"13812345678"}"#);
+        assert_eq!(json.text, "13812345678");
+    }
+
     #[tokio::test]
     async fn audio_events_survive_every_chunking() {
         use futures::StreamExt as _;
@@ -4072,6 +4269,34 @@ mod tests {
     /// #379 parity: a successful /v1/audio/speech whose input passes an attached
     /// input guardrail records that guardrail's `{kind, hook}` in the emitted
     /// UsageEvent's `applied_guardrails`.
+    #[tokio::test]
+    async fn a_cloud_platform_key_is_refused_before_its_secret_leaves() {
+        let upstream = MockServer::builder().start().await;
+        let snap = AisixSnapshot::new();
+        let key: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "vertex", "api_key": "{\"private_key\":\"secret\"}",
+            "api_base": upstream.uri(), "provider": "google-vertex", "adapter": "vertex"
+        }))
+        .unwrap();
+        snap.provider_keys.insert(ResourceEntry::new(PK_ID, key, 1));
+        snap.models.insert(tts_model("tts"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"tts","input":"hi","voice":"alloy"}"#,
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(build_app(snap), req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn speech_applied_guardrails_recorded_on_usage_event() {
         let upstream = MockServer::builder().start().await;
@@ -4726,6 +4951,51 @@ mod tests {
         assert!(
             (probed - 1.0).abs() < 0.05,
             "1s of 8kHz mono PCM should probe as ~1s, got {probed}"
+        );
+    }
+
+    /// `frames` ADTS frames (AAC-LC, 16 kHz, mono) of `len` bytes each, the
+    /// header included, declaring a length of `declared`.
+    fn adts(frames: usize, len: usize, declared: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; len];
+        frame[..7].copy_from_slice(&[
+            0xFF,
+            0xF1,
+            0x60,
+            0x40 | (declared >> 11) as u8,
+            (declared >> 3) as u8,
+            ((declared & 7) << 5) as u8 | 0x1F,
+            0xFC,
+        ]);
+        frame.repeat(frames)
+    }
+
+    /// The length does not change with the ID3v2 tag in front of the audio,
+    /// whose cover art is full of bytes that look like the start of a frame.
+    #[test]
+    fn an_id3v2_tag_does_not_change_the_length_of_an_aac_file() {
+        let audio = adts(1000, 256, 256);
+        let untagged = super::probe_audio_duration_seconds(&audio).unwrap();
+        assert!((untagged - 64.0).abs() < 3.0, "got {untagged}");
+
+        let cover = [0xFF, 0xF1, 0x50, 0x80].repeat(1000);
+        let size = cover.len();
+        let mut tagged = b"ID3\x04\0\0".to_vec();
+        tagged.extend([0, 0, (size >> 7) as u8, (size & 0x7F) as u8]);
+        tagged.extend_from_slice(&cover);
+        tagged.extend_from_slice(&audio);
+        assert_eq!(super::probe_audio_duration_seconds(&tagged), Some(untagged));
+    }
+
+    /// Reading a file whose frames declare a length of 0 ends, with no
+    /// length to report.
+    #[test]
+    fn an_aac_file_of_zero_length_frames_is_not_measured() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(super::probe_audio_duration_seconds(&adts(100, 7, 0))));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(None),
         );
     }
 

@@ -264,6 +264,7 @@ impl Dialer {
 struct SentinelDialer {
     sentinels: Vec<redis::Client>,
     master_name: String,
+    tls: Option<redis::TlsCertificates>,
     /// `Some(insecure)` when the master is reached over TLS.
     master_tls: Option<bool>,
     master_settings: redis::RedisConnectionInfo,
@@ -319,10 +320,13 @@ impl SentinelDialer {
                 tls_params: None,
             },
         };
-        let mut conn = redis::Client::open(redis::ConnectionInfo {
-            addr,
-            redis: self.master_settings.clone(),
-        })?
+        let mut conn = open_client(
+            redis::ConnectionInfo {
+                addr,
+                redis: self.master_settings.clone(),
+            },
+            &self.tls,
+        )?
         .get_multiplexed_async_connection_with_config(&conn_config(timeout))
         .await?;
         // A sentinel cut off from the others keeps naming the old master.
@@ -1044,21 +1048,6 @@ pub fn warn_on_unapplied_tls_settings(cfg: &RedisConnConfig) {
              so Redis TLS connections keep the default key-exchange groups."
         );
     }
-    let sentinel_tls = cfg.mode == RedisMode::Sentinel
-        && cfg
-            .sentinels
-            .iter()
-            .map(|s| s.trim())
-            .find(|s| !s.is_empty())
-            .is_some_and(|u| u.starts_with("rediss://"));
-    if sentinel_tls && cfg.tls.ca_file.is_some() {
-        tracing::warn!(
-            target: "aisix::redis",
-            "redis.tls.ca_file is not applied in sentinel mode: the client library \
-             accepts no custom trust roots for the sentinel-discovered master. Put \
-             the CA in the system trust store, or point SSL_CERT_FILE at it."
-        );
-    }
 }
 
 /// Say so when a credential is configured in both places, since only one
@@ -1339,11 +1328,9 @@ async fn sentinel_master_address(
     let master_name = cfg.master_name.as_deref()?;
     for sentinel in &cfg.sentinels {
         let sentinel = insecure_url(sentinel.trim(), cfg);
-        let client = match tls {
-            Some(certs) => redis::Client::build_with_tls(sentinel.as_str(), certs.clone()),
-            None => redis::Client::open(sentinel.as_str()),
+        let Ok(client) = open_client(sentinel.as_str(), tls) else {
+            continue;
         };
-        let Ok(client) = client else { continue };
         if let Ok((host, port)) = ask_sentinel(&client, master_name, timeout).await {
             // The master's scheme follows the sentinels', the same
             // uniform-TLS assumption the sentinel connect itself makes.
@@ -1672,15 +1659,14 @@ pub async fn connect_with(cfg: &RedisConnConfig, policy: &FailurePolicy) -> Redi
                 .first()
                 .filter(|u| u.starts_with("rediss://"))
                 .map(|_| !cfg.tls.verify);
-            // `ca_file` is not applied in this mode;
-            // `warn_on_unapplied_tls_settings` says so at boot.
             let (username, password) = explicit_credential(cfg);
             Dialer::Sentinel(SentinelDialer {
                 sentinels: sentinels
                     .iter()
-                    .map(|url| redis::Client::open(url.as_str()))
+                    .map(|url| open_client(url.as_str(), &tls))
                     .collect::<RedisResult<_>>()?,
                 master_name: cfg.master_name.clone().unwrap_or_default(),
+                tls,
                 master_tls,
                 // The discovered master has no URL of its own, so its
                 // credential and DB index are configured here, independently
@@ -1749,9 +1735,24 @@ fn uses_tls(cfg: &RedisConnConfig) -> bool {
     }
 }
 
+/// A client for `info`, with the configured certificates when it is a TLS
+/// address: the driver refuses them on a plaintext one.
+fn open_client(
+    info: impl redis::IntoConnectionInfo,
+    tls: &Option<redis::TlsCertificates>,
+) -> RedisResult<redis::Client> {
+    let info = info.into_connection_info()?;
+    match (&info.addr, tls) {
+        (redis::ConnectionAddr::TcpTls { .. }, Some(certs)) => {
+            redis::Client::build_with_tls(info, certs.clone())
+        }
+        _ => redis::Client::open(info),
+    }
+}
+
 /// Read the `redis.tls` PEM files into the shape redis-rs wants, or
 /// `None` when the operator configured no custom trust material (the
-/// built-in root set, plus `SSL_CERT_FILE`, then applies) or no address
+/// built-in root set then applies) or no address
 /// uses TLS, where handing the driver certificates would fail the connect.
 fn load_tls(cfg: &RedisConnConfig) -> RedisResult<Option<redis::TlsCertificates>> {
     if !uses_tls(cfg) {
@@ -2478,6 +2479,11 @@ mod probe_tests {
 
     impl FakeRedis {
         async fn start() -> Self {
+            Self::start_with(None).await
+        }
+
+        async fn start_with(tls: Option<tokio_rustls::TlsAcceptor>) -> Self {
+            let scheme = if tls.is_some() { "rediss" } else { "redis" };
             let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
             let port = listener.local_addr().expect("addr").port();
             let answering = Arc::new(AtomicBool::new(true));
@@ -2497,17 +2503,25 @@ mod probe_tests {
                 async move {
                     while let Ok((sock, _)) = listener.accept().await {
                         lock(&state).accepted += 1;
-                        tokio::spawn(serve(
-                            sock,
-                            Arc::clone(&answering),
-                            reset.subscribe(),
-                            Arc::clone(&state),
-                        ));
+                        let answering = Arc::clone(&answering);
+                        let reset = reset.subscribe();
+                        let state = Arc::clone(&state);
+                        let tls = tls.clone();
+                        tokio::spawn(async move {
+                            match tls {
+                                None => serve(sock, answering, reset, state).await,
+                                Some(tls) => {
+                                    if let Ok(sock) = tls.accept(sock).await {
+                                        serve(sock, answering, reset, state).await;
+                                    }
+                                }
+                            }
+                        });
                     }
                 }
             });
             Self {
-                url: format!("redis://127.0.0.1:{port}"),
+                url: format!("{scheme}://127.0.0.1:{port}"),
                 port,
                 answering,
                 reset,
@@ -2541,7 +2555,7 @@ mod probe_tests {
     }
 
     async fn serve(
-        mut sock: tokio::net::TcpStream,
+        mut sock: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
         answering: Arc<AtomicBool>,
         mut reset: tokio::sync::broadcast::Receiver<()>,
         state: Arc<std::sync::Mutex<FakeState>>,
@@ -2808,6 +2822,52 @@ mod probe_tests {
             master_name: Some("mymaster".into()),
             ..Default::default()
         }
+    }
+
+    /// The sentinels and the master both present a private CA's certificate
+    /// and ask for the client's.
+    #[tokio::test]
+    async fn a_sentinel_deployment_uses_the_configured_certificates() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                    .build()
+                    .unwrap(),
+            )
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        let fake = FakeRedis::start_with(Some(Arc::new(server).into())).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, pem: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, pem).unwrap();
+            Some(path.to_str().unwrap().to_string())
+        };
+        let mut cfg = sentinel_cfg(&[&fake]);
+        cfg.tls.ca_file = file("ca.pem", ca.pem());
+        cfg.tls.client_cert_file = file("client.pem", cert.pem());
+        cfg.tls.client_key_file = file("client.key", key.serialize_pem());
+
+        let conn = connect_with(&cfg, &policy(BUDGET, WINDOW))
+            .await
+            .expect("connect");
+        get(&conn).await.expect("served");
     }
 
     /// The driver gives up reconnecting for good once an attempt is refused,

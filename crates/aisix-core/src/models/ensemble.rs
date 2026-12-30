@@ -124,7 +124,7 @@ pub struct EnsembleConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub min_responses: Option<u32>,
-    /// Per-call upstream deadline applied to each panel member and the judge. Set `0` or omit it to disable the ensemble-level deadline.
+    /// Per-call upstream deadline applied to each panel member and the judge. When the judge's answer is streamed, it bounds connecting and the wait for each chunk instead of the whole answer. Set `0` or omit it to disable the ensemble-level deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }

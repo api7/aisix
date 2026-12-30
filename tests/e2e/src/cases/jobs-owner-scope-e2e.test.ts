@@ -6,6 +6,8 @@ import {
   EtcdClient,
   legacyIds,
   SeedClient,
+  signedJobId,
+  signedVideoId,
   spawnApp,
   startMockIdp,
   waitConfigPropagation,
@@ -19,7 +21,8 @@ import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 // other keys of its team, and for nobody else; a provider's raw id and the
 // unsigned id shape of earlier releases are not accepted at all. One object
 // keeps one id across create, retrieve and list, and the ids, owner tokens
-// and cursors the previous sealing issued keep working. Lists are
+// and cursors the previous sealing issued keep working. An object follows
+// its Model through a rename. Lists are
 // narrowed the same way, `GET /v1/files` is refused, a completed batch is
 // billed to its creator whoever observes it, and without a signing key the
 // surface is unavailable rather than open.
@@ -38,6 +41,13 @@ const CALLERS = {
   e: { plaintext: "sk-owner-e", team: null },
 } as const;
 type Caller = keyof typeof CALLERS;
+
+const UTF8_MODEL = "账号一模型";
+/** Models the caller's address may not use, and keys that may use one more
+ * besides them and none. */
+const IP_RESTRICTED = Array.from({ length: 12 }, (_, i) => `owner-ip-${i}`);
+const IP_KEY = "sk-owner-ip";
+const IP_REFUSED_KEY = "sk-owner-ip-refused";
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
@@ -124,6 +134,9 @@ async function startJobsUpstream(): Promise<JobsUpstream> {
       if (method === "DELETE" && seg[2] === "files" && seg.length === 4) {
         return json(200, { id: seg[3], object: "file", deleted: true });
       }
+      if (method === "POST" && path === "/v1/fine_tuning/jobs") {
+        return json(200, { ...JSON.parse(body), id: `ftjob-${++seq}`, object: "fine_tuning.job" });
+      }
       if (method === "POST" && path === "/v1/batches") {
         const parsed = JSON.parse(body);
         const n = ++seq;
@@ -198,6 +211,8 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
   const keyIds = {} as Record<Caller, string>;
   let jwtKeyId = "";
   let videoModelId = "";
+  let seed: SeedClient;
+  let pkId = "";
 
   const call = (who: Caller, method: string, path: string, body?: unknown) =>
     fetch(`${app!.proxyUrl}${path}`, {
@@ -250,7 +265,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     upstream = await startJobsUpstream();
     otlp = await startMockOtlp();
     app = await spawnApp({ idSigningKey: null });
-    const seed = new SeedClient(etcd, app.etcdPrefix);
+    seed = new SeedClient(etcd, app.etcdPrefix);
 
     await seed.update("id_signing_key", randomUUID(), { secret: SECRET });
     await seed.createObservabilityExporter({
@@ -264,6 +279,7 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       api_key: "sk-upstream-owner",
       api_base: `${upstream.baseUrl}/v1`,
     });
+    pkId = pk.id;
     for (const name of ["owner-m", "owner-get", "owner-list", "owner-jwt"]) {
       await seed.createModel({
         display_name: name,
@@ -272,6 +288,38 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
         provider_key_id: pk.id,
       });
     }
+    // Every answer and request through this Model is screened for a long
+    // unbroken string, which the gateway's own ids and tokens are.
+    const screened = await seed.createModel({
+      display_name: "owner-screened",
+      provider: "openai",
+      model_name: "gpt-4o",
+      provider_key_id: pk.id,
+    });
+    for (const hook_point of ["input", "output"]) {
+      const rule = await seed.createGuardrail(
+        {
+          name: `long-string-${hook_point}`,
+          enabled: true,
+          hook_point,
+          kind: "keyword",
+          patterns: [{ kind: "regex", value: "[A-Za-z0-9_-]{64,}" }],
+        },
+        { attach: false },
+      );
+      await seed.attachGuardrailToModel(rule.id, screened.id);
+    }
+    for (const name of [UTF8_MODEL, "owner-ip-open", ...IP_RESTRICTED]) {
+      await seed.createModel({
+        display_name: name,
+        provider: "openai",
+        model_name: "gpt-4o",
+        provider_key_id: pk.id,
+        ...(IP_RESTRICTED.includes(name) ? { allowed_cidrs: ["203.0.113.0/24"] } : {}),
+      });
+    }
+    await seed.createApiKey({ key_hash: sha256(IP_KEY), allowed_models: [...IP_RESTRICTED, "owner-ip-open"] });
+    await seed.createApiKey({ key_hash: sha256(IP_REFUSED_KEY), allowed_models: IP_RESTRICTED });
     videoModelId = (await seed.createModel({
       display_name: "owner-video",
       provider: "openai",
@@ -583,6 +631,51 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
     expect((await call("e", "GET", `/v1/batches?model=owner-m&after=${encodeURIComponent(teamA.id)}`)).status).toBe(404);
   });
 
+  test("the gateway's own ids and owner token are not screened as anyone's text", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const file = await upload("c", "owner-screened");
+    const batch = await createBatch("c", file, { note: "kept" });
+    expect((await call("c", "GET", `/v1/batches/${batch.id}`)).status).toBe(200);
+    expect((await call("c", "POST", `/v1/batches/${batch.id}/cancel`)).status).toBe(200);
+    const listed = await call("c", "GET", "/v1/batches?model=owner-screened");
+    expect(listed.status).toBe(200);
+    const page = (await listed.json()) as { data: { id: string }[] };
+    expect(page.data.map((b) => b.id)).toContain(batch.id);
+    expect((await call("c", "POST", "/v1/fine_tuning/jobs", { training_file: file, model: "gpt-4o" })).status).toBe(200);
+
+    // The caller's own text is.
+    const refused = await call("c", "POST", "/v1/batches", {
+      input_file_id: file,
+      endpoint: "/v1/chat/completions",
+      metadata: { note: "n".repeat(64) },
+    });
+    expect(refused.status).toBe(422);
+  });
+
+  test("an upload goes to the model its header names, or to one its address may use", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const send = async (key: string, model?: string) => {
+      const form = new FormData();
+      form.set("purpose", "batch");
+      form.set("file", new Blob(['{"custom_id":"r1"}\n']), "input.jsonl");
+      const res = await fetch(`${app!.proxyUrl}/v1/files`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${key}`,
+          // As curl sends it: the name's UTF-8 bytes.
+          ...(model ? { "x-aisix-model": Buffer.from(model, "utf8").toString("latin1") } : {}),
+        },
+        body: form,
+      });
+      await res.arrayBuffer();
+      return res.status;
+    };
+    expect(await send(CALLERS.a.plaintext, UTF8_MODEL)).toBe(200);
+    expect(await send(CALLERS.a.plaintext, "账号二模型")).toBe(404);
+    expect(await send(IP_KEY)).toBe(200);
+    expect(await send(IP_REFUSED_KEY)).toBe(403);
+  });
+
   test("an object keeps one id across create, retrieve and list", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const file = await upload("a", "owner-m");
@@ -660,6 +753,125 @@ describe("jobs e2e: objects are scoped to the API key that created them", () => 
       await res.arrayBuffer();
     });
     expect(new URLSearchParams(resumed[0]!.query).get("after")).toBe("batch-legacy-owner");
+  });
+
+  test("an object's id, its batches and their billing survive a rename of its model", async (ctx) => {
+    if (!etcdReachable || !app || !upstream || !otlp) return ctx.skip();
+    const RENAMER = "sk-owner-renamer";
+    const as = (method: string, path: string, body?: unknown) =>
+      fetch(`${app!.proxyUrl}${path}`, {
+        method,
+        headers: { authorization: `Bearer ${RENAMER}`, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    const row = { provider: "openai", model_name: "gpt-4o", provider_key_id: pkId };
+    const model = await seed.createModel({ ...row, display_name: "rename-before" });
+    // Its member stays out of the key's reach under its own name.
+    const member = await seed.createModel({ ...row, display_name: "rename-member" });
+    const routing = { strategy: "failover", targets: [{ model: "rename-member" }] };
+    const group = await seed.createModel({ display_name: "rename-group-before", routing });
+    const key = await seed.createApiKey({
+      key_hash: sha256(RENAMER),
+      allowed_models: [],
+      allowed_model_ids: [model.id, group.id],
+    });
+    const modelNames = async () => {
+      const res = await as("GET", "/v1/models");
+      const body = (await res.json()) as { data?: { id: string }[] };
+      return (body.data ?? []).map((m) => m.id).sort();
+    };
+    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-before", "rename-group-before"]);
+
+    const form = new FormData();
+    form.set("model", "rename-before");
+    form.set("file", new Blob(['{"custom_id":"r1"}\n']), "input.jsonl");
+    const uploaded = await fetch(`${app.proxyUrl}/v1/files`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${RENAMER}` },
+      body: form,
+    });
+    expect(uploaded.status).toBe(200);
+    const file = ((await uploaded.json()) as { id: string }).id;
+    const newBatch = async () => {
+      const res = await as("POST", "/v1/batches", {
+        input_file_id: file,
+        endpoint: "/v1/chat/completions",
+        completion_window: "24h",
+      });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const batch = await newBatch();
+    const newVideo = async (name: string) => {
+      const res = await as("POST", "/v1/videos", { model: name, prompt: "a cat" });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { id: string }).id;
+    };
+    const video = await newVideo("rename-before");
+    const groupVideo = await newVideo("rename-group-before");
+
+    // The old name goes to a model of another account.
+    await seed.update("models", model.id, { ...row, display_name: "rename-after" });
+    await seed.update("models", group.id, { display_name: "rename-group-after", routing });
+    const otherPk = await seed.createProviderKey({
+      display_name: "rename-other-pk",
+      api_key: "sk-other",
+      api_base: "http://127.0.0.1:9/v1",
+    });
+    await seed.createModel({ ...row, display_name: "rename-before", provider_key_id: otherPk.id });
+    await expect.poll(modelNames, { timeout: 15_000 }).toEqual(["rename-after", "rename-group-after"]);
+
+    for (const [method, path] of [
+      ["GET", `/v1/files/${file}`],
+      ["GET", `/v1/files/${file}/content`],
+      ["POST", `/v1/batches/${batch}/cancel`],
+      ["GET", `/v1/videos/${video}`],
+      ["GET", `/v1/videos/${groupVideo}`],
+    ] as const) {
+      const res = await as(method, path);
+      expect(res.status, `${method} ${path}`).toBe(200);
+      const text = await res.text();
+      if (!path.endsWith("/content")) {
+        expect(JSON.parse(text).id).toBe(path.split("/")[3]);
+      }
+    }
+    const polled = async (id: string) => (await (await as("GET", `/v1/videos/${id}`)).json()) as { model: string };
+    expect((await polled(video)).model).toBe("rename-after");
+    expect((await polled(groupVideo)).model).toBe("rename-group-after");
+    // The member's id is no way in: the key was never granted it.
+    const direct = signedVideoId(member.id, "rename-member", "video_direct", key.id, null, SECRET);
+    expect((await as("GET", `/v1/videos/${direct}`)).status).toBe(404);
+    // An id that records its model by name alone finds the row's own name.
+    const byName = signedVideoId(model.id, "rename-gone", "video_by_name", key.id, null, SECRET);
+    expect((await as("GET", `/v1/videos/${byName}`)).status).toBe(200);
+    const later = await newBatch();
+
+    // Observed by a list only, both are billed to the model they ran on.
+    const listed = await as("GET", "/v1/batches?model=rename-after");
+    expect(listed.status).toBe(200);
+    const ids = ((await listed.json()) as { data: { id: string }[] }).data.map((b) => b.id);
+    expect(ids).toEqual([later, batch]);
+    const billed = () =>
+      otlp!.spans.filter(
+        (s) =>
+          s.attributes["aisix.operation"] === "batch_completion" &&
+          s.attributes["aisix.api_key_id"] === key.id,
+      );
+    await expect.poll(() => billed().length, { timeout: 15_000 }).toBe(2);
+    for (const span of billed()) {
+      expect(span.attributes["aisix.requested_model"]).toBe("rename-after");
+    }
+  });
+
+  test("an id that records its model by name alone keeps working, unchanged", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const id = signedJobId("file-by-name", "owner-m", keyIds.a, "team-1", SECRET);
+    const reached = await upstreamCallsDuring(async () => {
+      const res = await call("a", "GET", `/v1/files/${id}`);
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as { id: string }).id).toBe(id);
+    });
+    expect(reached.map((r) => r.path)).toEqual(["/v1/files/file-by-name"]);
   });
 
   test("a list that observes a completed batch bills it to its creator", async (ctx) => {

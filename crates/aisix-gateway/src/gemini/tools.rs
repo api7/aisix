@@ -198,10 +198,8 @@ pub(super) fn restrict_allowed_function_calls(
     if choice["type"] != "allowed_tools" {
         return Ok(());
     }
+    crate::tool_calls::check_allowed_tools(choice)?;
     let mode = &choice["allowed_tools"]["mode"];
-    if mode != "auto" && mode != "required" {
-        return Ok(());
-    }
     let names = allowed_function_names(&choice["allowed_tools"])?;
     if names.is_empty() {
         *tools = None;
@@ -352,7 +350,7 @@ pub(super) fn function_response_part(
     let response = match response {
         Value::Object(mut wrapped) if failed => {
             let error = match wrapped.len() {
-                1 => wrapped.remove("content"),
+                1 => wrapped.shift_remove("content"),
                 _ => None,
             };
             json!({ "error": error.unwrap_or(Value::Object(wrapped)) })

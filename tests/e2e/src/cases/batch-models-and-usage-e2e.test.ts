@@ -7,17 +7,19 @@
 // when the batch is created, because a teammate may have uploaded it. A line
 // naming the Model the file was uploaded for is handed to the provider under
 // the upstream name, and the sealed response and file ids a line names are
-// opened for their owner, as in a direct request. A completed batch's usage is read from its output file,
-// in the shape of whichever endpoint the lines ran on, and a file download
+// opened for their owner, as in a direct request. A finished batch's usage is read from its output file,
+// in the shape of whichever endpoint the lines ran on, over the account the
+// batch ran on and however many batches one request observes; a file download
 // is relayed as it arrives.
 import { createHash } from "node:crypto";
-import { createServer, type Server, type ServerResponse } from "node:http";
+import { createServer, type IncomingHttpHeaders, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
   signedJobId,
+  AdminClient,
   spawnApp,
   waitConfigPropagation,
   type SpawnedApp,
@@ -28,6 +30,7 @@ const LIMITED = "sk-batch-limited";
 const LIMITED_MATE = "sk-batch-limited-mate";
 const FREE = "sk-batch-free";
 const OUTSIDER = "sk-batch-outsider";
+const SETTLER = "sk-batch-settler";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 /** An upstream that stores the files it is sent and completes every batch. */
@@ -35,9 +38,11 @@ class BatchUpstream {
   readonly calls: string[] = [];
   readonly files = new Map<string, string>();
   /** Answers a file download in place of the stored bytes. */
-  readonly downloads = new Map<string, (res: ServerResponse) => void>();
+  readonly downloads = new Map<string, (res: ServerResponse, headers: IncomingHttpHeaders) => void>();
   /** The output file of the batches created from now on. */
   outputFile = "";
+  /** Their status. */
+  status = "completed";
   /** The id of the next response. */
   responseId = "";
   private readonly batches = new Map<string, Record<string, unknown>>();
@@ -49,7 +54,7 @@ class BatchUpstream {
     const server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => chunks.push(c));
-      req.on("end", () => self!.answer(req.method ?? "GET", req.url ?? "/", Buffer.concat(chunks), res));
+      req.on("end", () => self!.answer(req.method ?? "GET", req.url ?? "/", Buffer.concat(chunks), res, req.headers));
     });
     server.keepAliveTimeout = 120_000;
     server.headersTimeout = 125_000;
@@ -67,7 +72,13 @@ class BatchUpstream {
     return new Promise((r) => this.server.close(() => r()));
   }
 
-  private answer(method: string, url: string, body: Buffer, res: ServerResponse): void {
+  private answer(
+    method: string,
+    url: string,
+    body: Buffer,
+    res: ServerResponse,
+    headers: IncomingHttpHeaders,
+  ): void {
     const path = url.split("?")[0];
     this.calls.push(`${method} ${path}`);
     const json = (status: number, payload: unknown) => {
@@ -88,7 +99,7 @@ class BatchUpstream {
     }
     if (kind === "files" && sub === "content") {
       const scripted = this.downloads.get(id);
-      if (scripted) return scripted(res);
+      if (scripted) return scripted(res, headers);
       const stored = this.files.get(id);
       if (stored === undefined) {
         return json(404, { error: { message: "No such File object", type: "invalid_request_error" } });
@@ -97,15 +108,20 @@ class BatchUpstream {
       return void res.end(stored);
     }
     if (method === "POST" && path === "/v1/batches") {
+      const { input_file_id, metadata } = JSON.parse(body.toString("utf8"));
       const batch = {
         id: `batch-${++this.seq}`,
         object: "batch",
-        status: "completed",
-        input_file_id: JSON.parse(body.toString("utf8")).input_file_id,
+        status: this.status,
+        input_file_id,
         output_file_id: this.outputFile,
+        metadata,
       };
       this.batches.set(batch.id, batch);
       return json(200, batch);
+    }
+    if (method === "GET" && path === "/v1/batches") {
+      return json(200, { object: "list", data: [...this.batches.values()].reverse(), has_more: false });
     }
     const batch = kind === "batches" ? this.batches.get(id) : undefined;
     return batch ? json(200, batch) : json(404, { error: { message: `no mock for ${method} ${path}` } });
@@ -141,7 +157,7 @@ describe("batch input models, output usage and file downloads", () => {
     const near = await pk("batch-near");
     const far = await pk("batch-far");
     const model = (display_name: string, model_name: string, provider_key_id: string) =>
-      seed.createModel({ display_name, provider: "openai", model_name, provider_key_id });
+      seed.createModel({ display_name, provider: "openai", model_name, provider_key_id, cooldown: { enabled: true } });
     await model("bm-first", "up-first", near);
     await model("bm-second", "up-second", near);
     await model("bm-hidden", "up-hidden", near);
@@ -157,6 +173,17 @@ describe("batch input models, output usage and file downloads", () => {
     });
     // Callable, but on another provider key.
     await model("bm-far", "up-far", far);
+    const org = await seed.createProviderKey({
+      display_name: "batch-org",
+      api_key: "sk-up",
+      api_base: upstream.baseUrl,
+      request: {
+        default_headers: { "OpenAI-Organization": "org-batch" },
+        forward_client_headers: ["x-caller-token"],
+      },
+    });
+    await model("bm-org", "up-org", org.id);
+    await seed.createApiKey({ key_hash: sha256(SETTLER), allowed_models: ["*"] });
 
     const limited = { allowed_models: ["bm-first", "bm-second", "bm-tuned/*", "bm-tenant/prod", "gpt-4o", "bm-same", "bm-far", "bm-gone", "bm-group"], team_id: "team-1" };
     limitedKeyId = (await seed.createApiKey({ key_hash: sha256(LIMITED), ...limited })).id;
@@ -205,6 +232,28 @@ describe("batch input models, output usage and file downloads", () => {
   const line = (model: string, n = 1) =>
     JSON.stringify({ custom_id: `r${n}`, method: "POST", url: "/v1/responses", body: { model, input: "hi" } });
   const uploadFor = (key: string, content: string) => upload(key, content, { purpose: "batch", model: "bm-first" });
+  const observe = async (path: string) => {
+    const res = await fetch(`${app!.proxyUrl}${path}`, {
+      headers: { authorization: `Bearer ${SETTLER}`, "x-caller-token": "observer" },
+    });
+    expect(res.status, path).toBe(200);
+    await res.arrayBuffer();
+  };
+  /** Batches of the settler's, each with an output file that names `ran`. */
+  const createRan = async (model: string, ran: string) => {
+    const file = `file-out-${ran}`;
+    upstream!.files.set(file, JSON.stringify({ response: { body: { model: ran, usage: { prompt_tokens: 1, completion_tokens: 1 } } } }));
+    upstream!.outputFile = file;
+    const created = await createBatch(SETTLER, await upload(SETTLER, line("up-first"), { model }));
+    expect(created.status).toBe(200);
+    return created.json.id as string;
+  };
+  const billedModels = (prefix: string) =>
+    otlp!.spans
+      .filter((s) => s.attributes["aisix.operation"] === "batch_completion")
+      .map((s) => String(s.attributes["gen_ai.response.model"]))
+      .filter((m) => m.startsWith(prefix))
+      .sort();
 
   test("a limited key's batch may name the models the key may call", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
@@ -460,6 +509,61 @@ describe("batch input models, output usage and file downloads", () => {
     ]);
   });
 
+  test("a batch is billed over the headers its provider key configures", async (ctx) => {
+    if (!etcdReachable || !otlp) return ctx.skip();
+    const seen: Record<string, unknown> = {};
+    const strict = (ran: string) =>
+      upstream!.downloads.set(`file-out-${ran}`, (res, headers) => {
+        seen[ran] = headers["x-caller-token"];
+        res.statusCode = headers["openai-organization"] === "org-batch" ? 200 : 401;
+        res.end(upstream!.files.get(`file-out-${ran}`));
+      });
+    strict("org-listed");
+    await createRan("bm-org", "org-listed");
+    await observe("/v1/batches?model=bm-org");
+    await expect.poll(() => billedModels("org-"), { timeout: 15_000 }).toEqual(["org-listed"]);
+
+    strict("org-retrieved");
+    await observe(`/v1/batches/${await createRan("bm-org", "org-retrieved")}`);
+    await expect.poll(() => billedModels("org-"), { timeout: 15_000 }).toEqual(["org-listed", "org-retrieved"]);
+    // Listed batches may be another caller's; a retrieved one is this call's.
+    expect(seen).toEqual({ "org-listed": undefined, "org-retrieved": "observer" });
+  });
+
+  test("every finished batch one list observes is billed, however many there are", async (ctx) => {
+    if (!etcdReachable || !otlp) return ctx.skip();
+    const names = Array.from({ length: 12 }, (_, i) => `many-${String(i).padStart(2, "0")}`);
+    const held: Array<() => void> = [];
+    for (const name of names) {
+      await createRan("bm-first", name);
+      upstream!.downloads.set(`file-out-${name}`, (res) => {
+        held.push(() => res.end(upstream!.files.get(`file-out-${name}`)));
+      });
+    }
+    await observe("/v1/batches?model=bm-first&limit=100");
+    await expect.poll(() => held.length, { timeout: 15_000 }).toBe(8);
+    held.splice(0).forEach((finish) => finish());
+    await expect.poll(() => held.length, { timeout: 15_000 }).toBe(4);
+    held.splice(0).forEach((finish) => finish());
+    await expect.poll(() => billedModels("many-"), { timeout: 15_000 }).toEqual(names);
+  });
+
+  test("a batch that ended early is billed for the lines it ran", async (ctx) => {
+    if (!etcdReachable || !otlp) return ctx.skip();
+    try {
+      for (const status of ["in_progress", "cancelling", "expired", "cancelled", "failed"]) {
+        upstream!.status = status;
+        await observe(`/v1/batches/${await createRan("bm-first", `ended-${status}`)}`);
+      }
+    } finally {
+      upstream!.status = "completed";
+    }
+    await expect
+      .poll(() => billedModels("ended-"), { timeout: 15_000 })
+      .toEqual(["ended-cancelled", "ended-expired", "ended-failed"]);
+    expect(upstream!.calls).not.toContain("GET /v1/files/file-out-ended-cancelling/content");
+  });
+
   test("a file download is relayed as it arrives", async (ctx) => {
     if (!etcdReachable) return ctx.skip();
     let finish = () => {};
@@ -512,12 +616,18 @@ describe("batch input models, output usage and file downloads", () => {
     abort.abort();
     await recorded(left).toEqual([[499, "client_disconnected"]]);
 
+    const status = async () =>
+      (await new AdminClient(app!.adminUrl, app!.adminKey, app!.metricsUrl).listModelStatuses())
+        .find((m) => m.display_name === "bm-first")?.status;
+    expect(await status()).not.toBe("cooldown");
+
     // One that breaks off fails the download: it must not pass for complete.
     upstream!.downloads.set("file-broken", (broken) => {
       broken.writeHead(200, { "content-type": "application/jsonl" });
       broken.write("part", () => broken.destroy());
     });
     await expect(get("file-broken").then((r) => r.text())).rejects.toThrow();
+    await expect.poll(status).toBe("cooldown");
 
     const gone = await get("file-gone");
     expect(gone.status).toBe(404);

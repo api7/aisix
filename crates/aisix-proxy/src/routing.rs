@@ -30,7 +30,8 @@
 //! - **least_cost**: cheapest target first, by combined input+output per-1K
 //!   price; targets without a `cost` rank last.
 //! - **least_latency**: fastest target first, by an EWMA of observed upstream
-//!   latency; targets with no samples yet rank first (probe, then exploit).
+//!   latency; targets with no samples yet rank first (probe, then exploit),
+//!   and a target whose latest attempt failed ranks last between retries.
 //! - **least_busy**: least-loaded target first, by in-flight requests
 //!   divided by target `weight` (the APISIX least_conn score).
 
@@ -43,16 +44,15 @@ use aisix_gateway::BridgeError;
 use axum::http::HeaderMap;
 use dashmap::DashMap;
 use rand::Rng;
+use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::error::ProxyError;
 
 /// Default Retry-After (in seconds) returned to the client when every
-/// candidate is background-unhealthy and no cooldown timer is available
-/// to derive a more precise hint. Operators tune per-model cooldown
-/// TTLs via `cooldown.default_seconds`; this is only the all-unhealthy
-/// fallback for the `when_all_unavailable: fail` path.
+/// candidate is background-unhealthy, so there is no cooldown timer to read
+/// the wait from.
 const FALLBACK_ALL_UNHEALTHY_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Whether a Bridge error is retryable at all, optionally treating 429
@@ -678,7 +678,7 @@ where
         },
     );
     let attempt_models =
-        crate::quota::refund_budget_refusal(attempt_models, request_reservation).await?;
+        crate::quota::refund_unplanned(attempt_models, request_reservation).await?;
     let routing = entry.value.routing.as_ref();
     let retry_on_429 = routing.is_some_and(|r| r.retry_on_429_or_default());
     let fallback_statuses: &[u16] = routing
@@ -728,9 +728,9 @@ where
                 });
                 tokio::time::sleep(retry_backoff(attempt_idx as u32, hint)).await;
             }
-            let (index, kind) = telemetry.begin_attempt(attempt_target);
+            let (index, kind) = telemetry.begin_attempt(&state.runtime_status, attempt_target);
             let mut member_reservation = match target_gate
-                .reserve_attempt(
+                .reserve(
                     state,
                     snapshot,
                     auth,
@@ -751,7 +751,7 @@ where
                         &pk_id,
                         &e,
                     );
-                    last_err = Some(e);
+                    last_err = Some(crate::quota::sooner_refusal(last_err, e));
                     continue 'targets;
                 }
             };
@@ -764,9 +764,10 @@ where
                     // provider, so it is no evidence of upstream health.
                     let dispatched = refusal.is_none();
                     if !dispatched {
-                        if let Some(member) = &mut member_reservation {
-                            member.refund_resource().await;
-                        }
+                        target_gate
+                            .settle_failed(member_reservation.take(), false)
+                            .await;
+                        target_gate.refund_unserved(request_reservation).await;
                     }
                     let latency_ms = crate::attempt::ms_since(attempt_started);
                     // Feed the least_latency EWMA, as chat does: the round
@@ -795,26 +796,18 @@ where
                             error_message: refusal.unwrap_or_default(),
                             latency_ms,
                             dispatched,
+                            request_error: false,
                         },
                     );
                     return Ok(Dispatched {
                         value,
                         target,
                         attempt_started,
-                        member_reservation: member_reservation
-                            .map(crate::quota::QuotaReservations::into_combined),
+                        member_reservation,
                         in_flight,
                     });
                 }
                 Err(e) => {
-                    if matches!(
-                        &e,
-                        ProxyError::Bridge(BridgeError::UnsupportedCapability(_))
-                    ) {
-                        if let Some(member) = &mut member_reservation {
-                            member.refund_resource().await;
-                        }
-                    }
                     // Several upstream calls can make one attempt; what the
                     // ones before the failure cost counts as any usage does.
                     let billed = aisix_gateway::response_tap::billed_prompt_tokens();
@@ -822,14 +815,23 @@ where
                         let charge = aisix_ratelimit::TokenCharge::reported(u64::from(billed));
                         request_reservation.add_tokens(charge);
                         if let Some(member) = member_reservation.take() {
-                            member.into_combined().commit_tokens(charge).await;
+                            member.commit_tokens(charge).await;
                         }
                     }
+                    target_gate
+                        .settle_failed(
+                            member_reservation.take(),
+                            billed > 0 || crate::attempt::spent_a_request_from_proxy(&e),
+                        )
+                        .await;
                     let (retryable, budget_covers) = match &e {
-                        ProxyError::Bridge(be) => (
-                            is_retryable(be, retry_on_429, fallback_statuses) && permit(be),
-                            budget.covers(be),
-                        ),
+                        ProxyError::Bridge(be) => {
+                            let retryable = is_retryable(be, retry_on_429, fallback_statuses);
+                            if retryable && !crate::attempt::names_a_request_error(be) {
+                                state.health.record_failure(&target.model.display_name);
+                            }
+                            (retryable && permit(be), budget.covers(be))
+                        }
                         _ => (false, true),
                     };
                     let moves_on = retryable || target_unusable(snapshot, &target.model, &e);
@@ -858,9 +860,11 @@ where
                             error_message,
                             latency_ms: crate::attempt::ms_since(attempt_started),
                             dispatched: crate::attempt::attempt_reached_upstream(&e),
+                            request_error: crate::attempt::is_request_error(&e),
                         },
                     );
                     if !moves_on {
+                        target_gate.refund_unserved(request_reservation).await;
                         return Err(e);
                     }
                     last_err = Some(e);
@@ -881,12 +885,13 @@ where
 type TierKey = (String, i32);
 
 /// Smooth weighted round-robin state for one (virtual model, tier).
+///
+/// Each target's counter and the weight it was built for, by model name: a
+/// request that may use only some of the targets (tags, client IP, budget)
+/// advances those and leaves the others' turns where they are.
+#[derive(Default)]
 struct WrrState {
-    /// Fingerprint of the (model, weight) list this state was built for. A
-    /// config change — or a different tag/IP-filtered subset — resets the
-    /// rotation rather than letting stale counters index a different list.
-    fingerprint: u64,
-    current: Vec<i64>,
+    current: HashMap<String, (i64, i64)>,
 }
 
 const RING_POINTS_PER_UNIT: usize = 160;
@@ -992,8 +997,8 @@ impl RoutingRegistry {
     /// Targets partition into priority tiers (higher value first); the
     /// strategy orders each tier independently and tiers concatenate, so a
     /// lower tier is reached only after every higher-tier target failed or
-    /// was filtered. Length is bounded by the initial target plus
-    /// `routing.max_fallbacks_or_default()`.
+    /// was filtered. Every target is returned: `max_fallbacks` is applied by
+    /// `resolve_attempt_models`, once unavailable targets are out.
     pub fn pick_targets(
         &self,
         virtual_name: &str,
@@ -1006,8 +1011,7 @@ impl RoutingRegistry {
         // Metric-ordered strategies (least_cost, …) can't be ranked here:
         // the ranking key lives on the resolved target Models / runtime
         // state, which `resolve_attempt_models` has and this does not. Hand
-        // back the full declaration-order list; tier-aware ranking and
-        // `max_fallbacks` truncation happen there instead.
+        // back the declaration-order list; tier-aware ranking happens there.
         if routing.strategy.is_metric_based() {
             return routing.targets.iter().map(|t| t.model.clone()).collect();
         }
@@ -1035,7 +1039,6 @@ impl RoutingRegistry {
                 }
             }
         }
-        order.truncate(routing.max_fallbacks_or_default() + 1);
         order
     }
 
@@ -1049,34 +1052,35 @@ impl RoutingRegistry {
             .map(|t| i64::from(t.weight_or_default().max(1)))
             .collect();
         let total: i64 = weights.iter().sum();
-        let fingerprint = tier_fingerprint(tier);
         let entry = self
             .wrr
             .entry((virtual_name.to_string(), priority))
-            .or_insert_with(|| {
-                Mutex::new(WrrState {
-                    fingerprint,
-                    current: vec![0; weights.len()],
-                })
-            });
+            .or_default();
         let mut state = entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.fingerprint != fingerprint || state.current.len() != weights.len() {
-            *state = WrrState {
-                fingerprint,
-                current: vec![0; weights.len()],
+        let mut best = (0, i64::MIN);
+        for (i, (target, weight)) in tier.iter().zip(&weights).enumerate() {
+            let turn = match state.current.get_mut(&target.model) {
+                Some((turn, built_for)) if built_for == weight => {
+                    *turn += weight;
+                    *turn
+                }
+                _ => {
+                    state
+                        .current
+                        .insert(target.model.clone(), (*weight, *weight));
+                    *weight
+                }
             };
-        }
-        let mut best = 0;
-        for (i, w) in weights.iter().enumerate() {
-            state.current[i] += w;
-            if state.current[i] > state.current[best] {
-                best = i;
+            if turn > best.1 {
+                best = (i, turn);
             }
         }
-        state.current[best] -= total;
-        best
+        if let Some((turn, _)) = state.current.get_mut(&tier[best.0].model) {
+            *turn -= total;
+        }
+        best.0
     }
 
     /// The cached ring for one (virtual model, tier), rebuilt when the
@@ -1242,10 +1246,8 @@ fn resolve_hash_key(routing: &Routing, req: &RoutingRequest<'_>) -> String {
             HashOnType::Header => source.name.as_deref().and_then(|name| {
                 req.headers
                     .and_then(|h| h.get(name))
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
             }),
             HashOnType::Cookie => source
                 .name
@@ -1270,8 +1272,8 @@ fn resolve_hash_key(routing: &Routing, req: &RoutingRequest<'_>) -> String {
 /// verbatim (no unquoting) — the key only needs to be stable, not parsed.
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     for header in headers.get_all(axum::http::header::COOKIE) {
-        let Ok(raw) = header.to_str() else { continue };
-        for pair in raw.split(';') {
+        // Lossy: a neighbouring cookie may hold bytes that are not ASCII.
+        for pair in String::from_utf8_lossy(header.as_bytes()).split(';') {
             let mut it = pair.splitn(2, '=');
             let key = it.next().unwrap_or("").trim();
             if key == name {
@@ -1297,12 +1299,24 @@ fn cost_key(pricing: &PricingIndex, model: &Model) -> f64 {
 }
 
 /// Observed-latency key used to rank `least_latency` targets. A target with
-/// no latency samples yet sorts first (treated as −∞) so it gets probed;
-/// once it has an EWMA it ranks by that.
-fn latency_key(runtime_status: &crate::ModelRuntimeStatusTracker, id: &str) -> f64 {
-    runtime_status
+/// no current latency sample sorts first so it gets probed, by one request at
+/// a time: to the others it ranks behind every sampled target. Once it has an
+/// EWMA it ranks by that. Targets waiting out a failure sort after every
+/// other one, the next due for a retry first, so a group whose targets have
+/// all failed takes turns.
+fn latency_key(
+    runtime_status: &crate::ModelRuntimeStatusTracker,
+    now: std::time::Instant,
+    id: &str,
+) -> (Option<std::time::Instant>, Option<u64>) {
+    // Whole microseconds, so the key is totally ordered.
+    let average = runtime_status
         .latency_ewma_ms(id)
-        .unwrap_or(f64::NEG_INFINITY)
+        .map(|ms| (ms * 1000.0) as u64);
+    let waits = runtime_status
+        .ranks_last_until(id)
+        .or_else(|| (average.is_none() && runtime_status.is_being_sampled(id)).then_some(now));
+    (waits, average)
 }
 
 /// Rank the resolved attempt list by the strategy's runtime metric,
@@ -1327,9 +1341,8 @@ fn order_attempts_by_metric(
             });
         }
         RoutingStrategy::LeastLatency => {
-            attempts.sort_by(|a, b| {
-                latency_key(runtime_status, &a.id).total_cmp(&latency_key(runtime_status, &b.id))
-            });
+            let now = std::time::Instant::now();
+            attempts.sort_by_cached_key(|a| latency_key(runtime_status, now, &a.id));
         }
         RoutingStrategy::LeastBusy => {
             // The APISIX least_conn score: in-flight scaled by 1/weight, so a
@@ -1383,6 +1396,11 @@ pub(crate) const EXCLUDED_COOLING: &str = "cooling";
 /// health check has it marked down.
 pub(crate) const EXCLUDED_UNHEALTHY: &str = "unhealthy";
 
+/// `reason` on a target left out because no Model has its name or id.
+const EXCLUDED_MODEL_MISSING: &str = "model_not_configured";
+/// `reason` on a target left out because its provider key does not exist.
+const EXCLUDED_PROVIDER_KEY_MISSING: &str = "provider_key_not_configured";
+
 /// Outcome of routing-candidate filtering. Lifts the "all candidates
 /// excluded" case out into a typed result so the dispatch loop can
 /// short-circuit to a 503 + Retry-After instead of sending traffic to
@@ -1395,12 +1413,12 @@ pub(crate) enum FilterOutcome {
         attempts: Vec<AttemptModel>,
         excluded: Vec<ExcludedCandidate>,
     },
-    /// Every candidate is currently background-unhealthy and the
+    /// Every candidate is cooling down or background-unhealthy and the
     /// routing model is configured with `when_all_unavailable: fail`. The
     /// caller should surface a 503 with the supplied Retry-After hint
-    /// (in seconds), if any.
-    AllUnhealthy {
-        retry_after_secs: Option<u64>,
+    /// (in seconds).
+    AllUnavailable {
+        retry_after_secs: u64,
         excluded: Vec<ExcludedCandidate>,
     },
 }
@@ -1416,25 +1434,33 @@ fn excluded(attempts: &[AttemptModel], reason: &'static str) -> Vec<ExcludedCand
         .collect()
 }
 
+/// Drop the candidates that are cooling down or background-unhealthy, and
+/// apply `policy` when that leaves none. `sole_target` is whether the group
+/// has a single target: it has nothing to fall back to, so its cooldown does
+/// not stop its traffic.
 pub(crate) fn filter_attempt_models(
     runtime_status: &crate::ModelRuntimeStatusTracker,
     attempts: Vec<AttemptModel>,
     policy: WhenAllUnavailablePolicy,
+    sole_target: bool,
 ) -> FilterOutcome {
     let mut healthy = Vec::new();
     let mut cooldown_only = Vec::new();
     let mut unhealthy = Vec::new();
+    let mut first_recovery: Option<SystemTime> = None;
 
     for attempt in attempts.iter().cloned() {
-        let stale_after = attempt
-            .model
-            .background_model_check
-            .as_ref()
-            .map(|cfg| Duration::from_secs(cfg.stale_after_seconds));
+        let stale_after = crate::health::stale_after(&attempt.model);
         let snapshot = runtime_status.status_with_stale(&attempt.id, stale_after);
         match snapshot.status {
             crate::RuntimeStatus::Unhealthy => unhealthy.push(attempt),
-            crate::RuntimeStatus::Cooldown => cooldown_only.push(attempt),
+            crate::RuntimeStatus::Cooldown => {
+                first_recovery = match (first_recovery, snapshot.cooldown_until) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                cooldown_only.push(attempt)
+            }
             crate::RuntimeStatus::Healthy | crate::RuntimeStatus::NotApplicable => {
                 healthy.push(attempt)
             }
@@ -1449,41 +1475,33 @@ pub(crate) fn filter_attempt_models(
             excluded: dropped,
         };
     }
-    // No healthy candidates — prefer cooldown over unhealthy when
-    // some non-unhealthy candidates exist. Sending to a target whose
-    // cooldown timer hasn't expired is still better than sending to
-    // a target that an active probe just confirmed is broken.
-    //
     // Reuse the single status read from the classification loop above:
-    // with `healthy` empty here, the non-unhealthy candidates are
-    // exactly the `cooldown_only` ones. Re-reading runtime_status to
-    // re-filter would add a redundant per-candidate query and open a
-    // race window — a candidate flipping to unhealthy between the two
-    // reads could yield an empty `Selected`, which streaming callers
-    // turn into a panic by indexing `attempt_models[0]`.
-    if !cooldown_only.is_empty() {
-        return FilterOutcome::Selected {
+    // re-reading runtime_status would add a redundant per-candidate query and
+    // open a race window — a candidate changing state between the two reads
+    // could yield an empty `Selected`, which streaming callers turn into a
+    // panic by indexing `attempt_models[0]`.
+    match policy {
+        WhenAllUnavailablePolicy::Fail if !(sole_target && unhealthy.is_empty()) => {
+            let retry_after = first_recovery.map_or(FALLBACK_ALL_UNHEALTHY_RETRY_AFTER, |until| {
+                until.duration_since(SystemTime::now()).unwrap_or_default()
+            });
+            let mut dropped = excluded(&cooldown_only, EXCLUDED_COOLING);
+            dropped.extend(excluded(&unhealthy, EXCLUDED_UNHEALTHY));
+            FilterOutcome::AllUnavailable {
+                retry_after_secs: (retry_after.as_millis().div_ceil(1000) as u64).max(1),
+                excluded: dropped,
+            }
+        }
+        // Sending to a target whose cooldown timer hasn't expired is still
+        // better than sending to a target that an active probe just
+        // confirmed is broken.
+        _ if !cooldown_only.is_empty() => FilterOutcome::Selected {
             excluded: excluded(&unhealthy, EXCLUDED_UNHEALTHY),
             attempts: cooldown_only,
-        };
-    }
-    // All candidates are excluded. Policy decides.
-    //
-    // Retry-After for the fail path is a coarse fallback (30s by
-    // default — see FALLBACK_ALL_UNHEALTHY_RETRY_AFTER). We could
-    // try to derive it from per-candidate cooldown timers, but the
-    // categorisation above routes cooldown candidates into
-    // `cooldown_only` (returned via the Selected branch above), so
-    // by construction every candidate that reaches here is in the
-    // background-unhealthy state and has no cooldown timer to read.
-    match policy {
-        WhenAllUnavailablePolicy::Fail => FilterOutcome::AllUnhealthy {
-            retry_after_secs: Some(FALLBACK_ALL_UNHEALTHY_RETRY_AFTER.as_secs()),
-            excluded: excluded(&unhealthy, EXCLUDED_UNHEALTHY),
         },
         // `try_anyway` dispatches the unfiltered list, so nothing was
         // dropped and there is no exclusion to report.
-        WhenAllUnavailablePolicy::TryAnyway => FilterOutcome::Selected {
+        _ => FilterOutcome::Selected {
             attempts,
             excluded: Vec::new(),
         },
@@ -1575,6 +1593,44 @@ pub(crate) struct RoutingRequest<'a> {
     pub client: Option<&'a crate::client_ip::ClientContext>,
 }
 
+/// Drop the targets whose Model or provider key is not in the snapshot: a row
+/// the loader rejected, or a dangling reference in a resources file. The
+/// other targets still serve, so a member that cannot is no reason to refuse
+/// the group. Named in the log, throttled as the health exclusions are.
+fn configured_targets(
+    snapshot: &AisixSnapshot,
+    runtime_status: &crate::ModelRuntimeStatusTracker,
+    virtual_name: &str,
+    targets: Vec<RoutingTarget>,
+) -> Vec<RoutingTarget> {
+    targets
+        .into_iter()
+        .filter(|t| {
+            let entry = snapshot.models.get_by_name(&t.model);
+            let provider_key_id = entry
+                .as_ref()
+                .and_then(|e| e.value.provider_key_id.as_deref());
+            let reason = match (&entry, provider_key_id) {
+                (None, _) => EXCLUDED_MODEL_MISSING,
+                (Some(_), Some(id)) if snapshot.provider_keys.get_by_id(id).is_some() => {
+                    return true
+                }
+                (Some(_), _) => EXCLUDED_PROVIDER_KEY_MISSING,
+            };
+            if runtime_status.should_log_exclusion(virtual_name, &t.model, reason) {
+                tracing::warn!(
+                    virtual_model = %virtual_name,
+                    target_model = %t.model,
+                    provider_key_id,
+                    reason,
+                    "routing candidate excluded before dispatch",
+                );
+            }
+            false
+        })
+        .collect()
+}
+
 /// Drop the targets whose own `allowed_cidrs` excludes `source_ip`.
 ///
 /// Deliberately NOT folded into [`filter_attempt_models`]: that filter's
@@ -1589,9 +1645,6 @@ fn targets_allowed_for_ip(
     targets
         .into_iter()
         .filter(|t| {
-            // An unresolvable name is left in place so the resolution loop
-            // below still reports it as a config error, rather than being
-            // silently swallowed here as an IP rejection.
             snapshot
                 .models
                 .get_by_name(&t.model)
@@ -1616,7 +1669,6 @@ fn targets_within_budget(
     let kept: Vec<RoutingTarget> = targets
         .into_iter()
         .filter(|t| {
-            // An unresolvable name stays, for the resolution loop to report.
             let Some(entry) = snapshot.models.get_by_name(&t.model) else {
                 return true;
             };
@@ -1646,8 +1698,9 @@ fn targets_within_budget(
 ///
 /// For a routing model (Model Group), walk `routing.targets` per the
 /// configured strategy, resolve each target name to a Model in the
-/// snapshot, then apply the health/cooldown filter. For a direct
-/// (non-routing) model, the list is just the model itself.
+/// snapshot, apply the health/cooldown filter, then keep the first
+/// `max_fallbacks + 1`. For a direct (non-routing) model, the list is just
+/// the model itself.
 ///
 /// Shared by `/v1/chat/completions` and `/v1/messages` so both endpoints
 /// dispatch Model Groups identically (ai-gateway#471).
@@ -1706,8 +1759,8 @@ pub(crate) fn resolve_attempt_models(
     // resolving once here is what keeps a `model_id` target from having to
     // be handled at each of them. A target written as `model_id` follows a
     // rename of the model it points at; one whose id resolves to nothing
-    // keeps the id as its name and is reported below as the missing target
-    // it is — the same outcome a dangling `model` gets.
+    // keeps the id as its name and is left out below, as a dangling `model`
+    // is.
     //
     // Collapsing to one entry per resolved model is part of the same step,
     // and not an optimisation: the loop below finds a picked name's target
@@ -1737,6 +1790,13 @@ pub(crate) fn resolve_attempt_models(
             })
         })
         .collect();
+    let eligible = configured_targets(snapshot, runtime_status, virtual_name, eligible);
+    if eligible.is_empty() {
+        // The log names the targets; the caller addressed only the group.
+        return Err(ProxyError::Bridge(BridgeError::Config(
+            "no routing target has both its model and its provider key configured".into(),
+        )));
+    }
     // Client-IP pre-filter (AISIX-Cloud#1087 follow-up): a target whose own
     // `allowed_cidrs` excludes this caller is not a candidate. Applied BEFORE
     // the strategy picks, so `max_fallbacks` budgets attempts across the
@@ -1784,9 +1844,12 @@ pub(crate) fn resolve_attempt_models(
         String::new()
     };
     // Clients send counts in bursts beside their real requests. Kept apart,
-    // a count neither advances nor resets the rotation those are balanced by.
+    // a count does not advance the rotation those are balanced by, and nor does
+    // a follow-up turn, which goes back to its own target whatever is picked.
     let balancing_key = if req.counting {
         std::borrow::Cow::Owned(format!("{virtual_name}\0count_tokens"))
+    } else if req.context_origin.is_some() {
+        std::borrow::Cow::Owned(format!("{virtual_name}\0follow_up"))
     } else {
         std::borrow::Cow::Borrowed(virtual_name)
     };
@@ -1798,11 +1861,9 @@ pub(crate) fn resolve_attempt_models(
     }
     let mut resolved = Vec::with_capacity(names.len());
     for name in &names {
-        let target_entry = snapshot.models.get_by_name(name).ok_or_else(|| {
-            ProxyError::InvalidRequest(format!(
-                "routing target {name:?} does not resolve to a Model"
-            ))
-        })?;
+        let Some(target_entry) = snapshot.models.get_by_name(name) else {
+            continue;
+        };
         // One entry per resolved model (see the normalization above), so
         // the first match is the only match.
         let target = routing
@@ -1817,11 +1878,11 @@ pub(crate) fn resolve_attempt_models(
             weight: target.weight_or_default(),
         });
     }
-    // Metric-ordered strategies get the full target set from `pick_targets`;
-    // rank it best-first here (target Models are now resolved) and cap it to
-    // the same attempt budget the positional strategies apply upstream. The
-    // metric sort runs first, then a stable sort on priority — so tiers
-    // concatenate highest-first with the metric order preserved inside each.
+    // Metric-ordered strategies get the targets from `pick_targets` in
+    // declaration order; rank them best-first here (target Models are now
+    // resolved). The metric sort runs first, then a stable sort on priority —
+    // so tiers concatenate highest-first with the metric order preserved
+    // inside each.
     if routing.strategy.is_metric_based() {
         order_attempts_by_metric(
             routing.strategy,
@@ -1833,7 +1894,7 @@ pub(crate) fn resolve_attempt_models(
         resolved.sort_by_key(|a| std::cmp::Reverse(a.priority));
     }
     if let Some(origin) = req.context_origin {
-        resolved = pin_context_origin(snapshot, runtime_status, routing, resolved, origin);
+        resolved = pin_context_origin(snapshot, runtime_status, resolved, origin);
         tracing::debug!(
             virtual_model = %virtual_name,
             origin = ?origin,
@@ -1841,17 +1902,49 @@ pub(crate) fn resolve_attempt_models(
             "context affinity reordered routing candidates",
         );
     }
-    resolved.truncate(routing.max_fallbacks_or_default() + 1);
+    let sole_target = virtual_model
+        .routing
+        .as_ref()
+        .is_some_and(|r| r.targets.len() == 1);
     match filter_attempt_models(
         runtime_status,
         resolved,
         routing.when_all_unavailable_or_default(),
+        sole_target,
     ) {
-        FilterOutcome::Selected { attempts, excluded } => {
+        FilterOutcome::Selected {
+            mut attempts,
+            excluded,
+        } => {
+            if routing.strategy == RoutingStrategy::LeastLatency
+                && !req.counting
+                && req.context_origin.is_none()
+            {
+                let request = std::sync::Arc::new(());
+                // Another request may have taken the probe this one was
+                // ordered for.
+                for _ in 0..attempts.len() {
+                    if runtime_status.claim_latency_probe(&attempts[0].id, &request) {
+                        break;
+                    }
+                    order_attempts_by_metric(
+                        routing.strategy,
+                        &mut attempts,
+                        runtime_status,
+                        snapshot,
+                        pricing,
+                    );
+                    attempts.sort_by_key(|a| std::cmp::Reverse(a.priority));
+                }
+                crate::attribution::hold_latency_probe(request);
+            }
+            // Last, so an unavailable target takes no slot from one that can
+            // serve.
+            attempts.truncate(routing.max_fallbacks_or_default() + 1);
             log_candidate_exclusions(runtime_status, virtual_name, attempts.len(), &excluded);
             Ok(attempts)
         }
-        FilterOutcome::AllUnhealthy {
+        FilterOutcome::AllUnavailable {
             retry_after_secs,
             excluded,
         } => {
@@ -1861,9 +1954,14 @@ pub(crate) fn resolve_attempt_models(
                 retry_after_secs,
                 "all routing candidates are unavailable; failing fast",
             );
+            let cooling_candidates = excluded
+                .iter()
+                .filter(|e| e.reason == EXCLUDED_COOLING)
+                .count();
             Err(ProxyError::AllCandidatesUnavailable {
-                unhealthy_candidates: excluded.len(),
-                retry_after_secs,
+                cooling_candidates,
+                unhealthy_candidates: excluded.len() - cooling_candidates,
+                retry_after_secs: Some(retry_after_secs),
             })
         }
     }
@@ -1872,46 +1970,21 @@ pub(crate) fn resolve_attempt_models(
 /// Put the targets that can read a conversation's context first: the origin
 /// target whenever it is a candidate, then the other targets inside the
 /// [`crate::context_pin::PinBoundary`] in the strategy's order, then the
-/// rest. Targets the strategy left out of `resolved` (its
-/// `max_fallbacks` cut) are brought back behind the ones it ordered, since
-/// the pinned order can push those out and the cut is applied again after
-/// this. Only targets that survived the tag and client-IP filters are
-/// considered — `routing.targets` is already that set. A boundary member
-/// that is cooling or unhealthy goes behind every other target, so it cannot
-/// spend the `max_fallbacks` budget ahead of an available one; whether it is
-/// tried at all is still [`filter_attempt_models`]'s call.
+/// rest. A boundary member that is cooling or unhealthy goes behind every
+/// other target; whether it is tried at all is still
+/// [`filter_attempt_models`]'s call.
 fn pin_context_origin(
     snapshot: &AisixSnapshot,
     runtime_status: &crate::ModelRuntimeStatusTracker,
-    routing: &Routing,
     resolved: Vec<AttemptModel>,
     origin: &crate::context_pin::PinOrigin,
 ) -> Vec<AttemptModel> {
     let boundary = crate::context_pin::PinBoundary::of(snapshot, origin);
-    let mut candidates = resolved;
-    for t in &routing.targets {
-        let Some(entry) = snapshot.models.get_by_name(&t.model) else {
-            continue;
-        };
-        if candidates.iter().any(|a| a.id == entry.id) {
-            continue;
-        }
-        candidates.push(AttemptModel {
-            id: entry.id.clone(),
-            model: entry.value.clone(),
-            priority: t.priority_or_default(),
-            weight: t.weight_or_default(),
-        });
-    }
-    let (mut inside, outside): (Vec<_>, Vec<_>) = candidates
+    let (mut inside, outside): (Vec<_>, Vec<_>) = resolved
         .into_iter()
         .partition(|a| boundary.contains(&a.id, a.model.provider_key_id.as_deref()));
     let unavailable = |a: &AttemptModel| {
-        let stale_after = a
-            .model
-            .background_model_check
-            .as_ref()
-            .map(|cfg| Duration::from_secs(cfg.stale_after_seconds));
+        let stale_after = crate::health::stale_after(&a.model);
         matches!(
             runtime_status.status_with_stale(&a.id, stale_after).status,
             crate::RuntimeStatus::Unhealthy | crate::RuntimeStatus::Cooldown
@@ -1959,6 +2032,7 @@ fn log_candidate_exclusions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_core::models::HashOnSource;
     use aisix_core::{Routing, RoutingStrategy, RoutingTarget};
     use aisix_gateway::BridgeCapability;
 
@@ -2142,16 +2216,28 @@ mod tests {
         snapshot: &AisixSnapshot,
         targets: Vec<RoutingTarget>,
     ) -> Result<Vec<String>, ProxyError> {
+        resolve_routing(
+            snapshot,
+            &crate::ModelRuntimeStatusTracker::new(),
+            r(RoutingStrategy::Failover, targets, None),
+        )
+    }
+
+    fn resolve_routing(
+        snapshot: &AisixSnapshot,
+        status: &crate::ModelRuntimeStatusTracker,
+        routing: Routing,
+    ) -> Result<Vec<String>, ProxyError> {
         let group: Model = serde_json::from_value(serde_json::json!({
             "display_name": "group",
             "routing": {"strategy": "failover", "targets": []},
         }))
         .unwrap();
         let mut group = group;
-        group.routing = Some(r(RoutingStrategy::Failover, targets, None));
+        group.routing = Some(routing);
         resolve_attempt_models(
             &RoutingRegistry::new(),
-            &crate::ModelRuntimeStatusTracker::new(),
+            status,
             &LivePricingIndex::new(),
             snapshot,
             "group",
@@ -2207,10 +2293,30 @@ mod tests {
         let by_id = resolve_group(&snap, vec![RoutingTarget::by_id("m-gone")]).unwrap_err();
         let by_name = resolve_group(&snap, vec![RoutingTarget::new("m-gone")]).unwrap_err();
         assert!(
-            matches!(by_id, ProxyError::InvalidRequest(_)),
+            matches!(by_id, ProxyError::Bridge(BridgeError::Config(_))),
             "expected the same config error a dangling name raises, got {by_id:?}"
         );
         assert_eq!(by_id.to_string(), by_name.to_string());
+    }
+
+    /// Neither a Model nor a provider key that is not configured takes the
+    /// other targets down, or a `max_fallbacks` slot.
+    #[test]
+    fn a_target_that_is_not_configured_leaves_the_others_serving() {
+        let snap = pk_snapshot(&[("keyless", "pk-gone"), ("a", "pk-1"), ("b", "pk-1")]);
+        snap.provider_keys.remove("pk-gone");
+        let targets = ["ghost", "keyless", "a", "b"].map(RoutingTarget::new);
+        assert_eq!(
+            resolve_routing(
+                &snap,
+                &crate::ModelRuntimeStatusTracker::new(),
+                r(RoutingStrategy::Failover, targets.to_vec(), Some(1)),
+            )
+            .unwrap(),
+            ["a", "b"]
+        );
+        let none = resolve_group(&snap, targets[..2].to_vec()).unwrap_err();
+        assert_eq!(none.status().as_u16(), 500, "{none:?}");
     }
 
     /// The per-target IP allowlist keys on the target's Model, so it has to
@@ -2251,6 +2357,23 @@ mod tests {
 
     // ───────────────── per-target client-IP allowlist ─────────────────
 
+    fn provider_keys<'a>(
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> aisix_core::snapshot::ResourceTable<aisix_core::ProviderKey> {
+        let table = aisix_core::snapshot::ResourceTable::default();
+        for id in ids {
+            let key = serde_json::from_value(serde_json::json!({
+                "display_name": id,
+                "provider": "openai",
+                "adapter": "openai",
+                "api_key": "sk",
+            }))
+            .unwrap();
+            table.insert(aisix_core::ResourceEntry::new(id, key, 1));
+        }
+        table
+    }
+
     fn pk_snapshot(models: &[(&str, &str)]) -> AisixSnapshot {
         let table = aisix_core::snapshot::ResourceTable::default();
         for (name, pk) in models {
@@ -2268,9 +2391,20 @@ mod tests {
             ));
         }
         AisixSnapshot {
+            provider_keys: provider_keys(models.iter().map(|(_, pk)| *pk)).into(),
             models: table.into(),
             ..Default::default()
         }
+    }
+
+    fn group_model(routing: Routing) -> Model {
+        let mut group: Model = serde_json::from_value(serde_json::json!({
+            "display_name": "group",
+            "routing": {"strategy": "failover", "targets": []},
+        }))
+        .unwrap();
+        group.routing = Some(routing);
+        group
     }
 
     fn pinned_order(
@@ -2281,12 +2415,7 @@ mod tests {
         max_fallbacks: Option<u32>,
         origin: &crate::context_pin::PinOrigin,
     ) -> Vec<String> {
-        let mut group: Model = serde_json::from_value(serde_json::json!({
-            "display_name": "group",
-            "routing": {"strategy": "failover", "targets": []},
-        }))
-        .unwrap();
-        group.routing = Some(r(
+        let group = group_model(r(
             strategy,
             targets.iter().map(|t| RoutingTarget::new(*t)).collect(),
             max_fallbacks,
@@ -2361,7 +2490,7 @@ mod tests {
             ),
             ["a2", "a", "c", "b"],
         );
-        // A peer the max_fallbacks cut left out is brought back ahead of the rest.
+        // A peer the strategy ranks past the max_fallbacks cut goes ahead of the rest.
         assert_eq!(
             pinned_order(
                 &snap,
@@ -2429,6 +2558,7 @@ mod tests {
             table.insert(aisix_core::ResourceEntry::new(format!("m-{i}"), model, 1));
         }
         AisixSnapshot {
+            provider_keys: provider_keys(["pk-1"]).into(),
             models: table.into(),
             ..Default::default()
         }
@@ -2517,19 +2647,6 @@ mod tests {
         let snap = ip_snapshot(&[("restricted", Some(vec!["10.0.0.0/8"]))]);
         let targets = vec![tagged("restricted", &[])];
         assert!(targets_allowed_for_ip(&snap, targets, "").is_empty());
-    }
-
-    #[test]
-    fn ip_filter_keeps_unresolvable_names_for_the_config_error_path() {
-        // A target naming a Model that isn't in the snapshot must surface as
-        // the existing "does not resolve to a Model" config error, not be
-        // silently swallowed here as an IP rejection.
-        let snap = ip_snapshot(&[("known", None)]);
-        let targets = vec![tagged("ghost", &[])];
-        assert_eq!(
-            model_names(&targets_allowed_for_ip(&snap, targets, "8.8.8.8")),
-            vec!["ghost"]
-        );
     }
 
     #[test]
@@ -2708,13 +2825,95 @@ mod tests {
         );
         assert_eq!(reg.pick_targets("v", &before, "")[0], "a");
         assert_eq!(reg.pick_targets("v", &before, "")[0], "b");
-        // New target list → fingerprint mismatch → rotation restarts.
+        // A new target list starts its own rotation.
         let after = r(
             RoutingStrategy::RoundRobin,
             vec![RoutingTarget::new("x"), RoutingTarget::new("y")],
             Some(0),
         );
         assert_eq!(reg.pick_targets("v", &after, "")[0], "x");
+    }
+
+    #[test]
+    fn wrr_keeps_its_weights_when_requests_alternate_between_subsets() {
+        // Requests that may use every target interleaved with requests that
+        // may use only some of them, as tags or an IP allowlist arrange.
+        let reg = RoutingRegistry::new();
+        let all = [("a", 3), ("b", 1)];
+        let targets = |names: &[(&str, u32)]| {
+            r(
+                RoutingStrategy::RoundRobin,
+                names
+                    .iter()
+                    .map(|(n, w)| RoutingTarget::new(*n).with_weight(*w))
+                    .collect(),
+                Some(0),
+            )
+        };
+        let mut b = 0;
+        for _ in 0..40 {
+            b += usize::from(reg.pick_targets("v", &targets(&all), "")[0] == "b");
+            assert_eq!(reg.pick_targets("v", &targets(&all[..1]), "")[0], "a");
+        }
+        assert_eq!(b, 10, "b keeps its quarter of the unrestricted requests");
+    }
+
+    #[test]
+    fn a_follow_up_turn_does_not_move_the_rotation() {
+        let snap = pk_snapshot(&[("a", "pk-1"), ("b", "pk-2")]);
+        let reg = RoutingRegistry::new();
+        let status = crate::ModelRuntimeStatusTracker::new();
+        let pricing = LivePricingIndex::new();
+        let group = group_model(r(
+            RoutingStrategy::RoundRobin,
+            vec![RoutingTarget::new("a"), RoutingTarget::new("b")],
+            None,
+        ));
+        let first = |origin: Option<&crate::context_pin::PinOrigin>| {
+            let req = RoutingRequest {
+                context_origin: origin,
+                ..Default::default()
+            };
+            resolve_attempt_models(&reg, &status, &pricing, &snap, "group", "g-1", &group, req)
+                .unwrap()
+                .remove(0)
+                .model
+                .display_name
+        };
+        let pinned = crate::context_pin::PinOrigin::ProviderKey("pk-1".into());
+        assert_eq!(first(None), "a");
+        assert_eq!(first(Some(&pinned)), "a");
+        assert_eq!(first(None), "b");
+    }
+
+    #[test]
+    fn a_hash_key_need_not_be_ascii() {
+        let key = |kind: HashOnType, value: &[u8]| {
+            let mut headers = HeaderMap::new();
+            let name = match kind {
+                HashOnType::Cookie => "cookie",
+                _ => "x-user",
+            };
+            headers.insert(name, axum::http::HeaderValue::from_bytes(value).unwrap());
+            let mut routing = r(RoutingStrategy::ConsistentHash, vec![], None);
+            routing.hash_on = Some(vec![HashOnSource {
+                source_type: kind,
+                name: Some("x-user".into()),
+            }]);
+            resolve_hash_key(
+                &routing,
+                &RoutingRequest {
+                    headers: Some(&headers),
+                    ..Default::default()
+                },
+            )
+        };
+        let (zhang, li) = ("张三".as_bytes(), "李四".as_bytes());
+        assert_ne!(key(HashOnType::Header, zhang), key(HashOnType::Header, li));
+        assert_eq!(
+            key(HashOnType::Cookie, "city=北京; x-user=u-1".as_bytes()),
+            key(HashOnType::Cookie, b"x-user=u-1"),
+        );
     }
 
     #[test]
@@ -2798,30 +2997,29 @@ mod tests {
     }
 
     #[test]
-    fn max_fallbacks_caps_across_tiers() {
-        let reg = RoutingRegistry::new();
-        let routing = r(
-            RoutingStrategy::Failover,
-            vec![
+    fn max_fallbacks_caps_the_targets_tried_across_tiers() {
+        let snap = pk_snapshot(&[("a1", "pk-1"), ("a2", "pk-1"), ("b1", "pk-1")]);
+        let status = crate::ModelRuntimeStatusTracker::new();
+        let resolve = |max_fallbacks| {
+            let targets = vec![
                 RoutingTarget::new("a1"),
                 RoutingTarget::new("a2"),
                 RoutingTarget::new("b1").with_priority(-1),
-            ],
-            Some(1),
-        );
-        assert_eq!(reg.pick_targets("v", &routing, ""), vec!["a1", "a2"]);
-    }
-
-    #[test]
-    fn max_fallbacks_zero_disables_failover() {
-        let reg = RoutingRegistry::new();
-        let routing = r(
-            RoutingStrategy::Failover,
-            vec![RoutingTarget::new("a"), RoutingTarget::new("b")],
-            Some(0),
-        );
-        let order = reg.pick_targets("v", &routing, "");
-        assert_eq!(order, vec!["a"]);
+            ];
+            resolve_routing(
+                &snap,
+                &status,
+                r(RoutingStrategy::Failover, targets, max_fallbacks),
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve(None), ["a1", "a2", "b1"]);
+        assert_eq!(resolve(Some(1)), ["a1", "a2"]);
+        assert_eq!(resolve(Some(0)), ["a1"]);
+        // A target that cannot serve takes no slot.
+        status.mark_cooldown("id-a1", Duration::from_secs(60), "test");
+        assert_eq!(resolve(Some(1)), ["a2", "b1"]);
+        assert_eq!(resolve(Some(0)), ["a2"]);
     }
 
     #[test]
@@ -3728,6 +3926,47 @@ mod tests {
         assert_eq!(ids, vec!["unseen-a", "unseen-b", "measured"]);
     }
 
+    fn latency_order(t: &crate::ModelRuntimeStatusTracker, ids: &[&str]) -> Vec<String> {
+        let mut attempts: Vec<_> = ids.iter().map(|id| am(id)).collect();
+        order_attempts_by_metric(
+            RoutingStrategy::LeastLatency,
+            &mut attempts,
+            t,
+            &unpriced(),
+            &LivePricingIndex::new(),
+        );
+        attempts.into_iter().map(|a| a.id).collect()
+    }
+
+    #[test]
+    fn a_latency_sample_an_hour_old_is_taken_again_by_one_request() {
+        let t = crate::ModelRuntimeStatusTracker::new();
+        t.record_latency("fast", 50);
+        t.record_latency("slow", 900);
+        assert_eq!(latency_order(&t, &["fast", "slow"]), ["fast", "slow"]);
+
+        t.expire_latency_sample("slow");
+        assert_eq!(latency_order(&t, &["fast", "slow"]), ["slow", "fast"]);
+        let (one, other) = (Default::default(), Default::default());
+        assert!(t.claim_latency_probe("slow", &one));
+        assert!(!t.claim_latency_probe("slow", &other));
+        assert_eq!(latency_order(&t, &["slow", "fast"]), ["fast", "slow"]);
+
+        // What it measured an hour ago does not weigh on the new sample.
+        t.record_latency("slow", 20);
+        assert_eq!(t.latency_ewma_ms("slow"), Some(20.0));
+        assert_eq!(latency_order(&t, &["fast", "slow"]), ["slow", "fast"]);
+    }
+
+    #[test]
+    fn a_target_a_request_is_already_measuring_is_not_probed_by_another() {
+        let t = crate::ModelRuntimeStatusTracker::new();
+        t.record_latency("known", 100);
+        let _probe = t.begin_in_flight("new");
+        assert!(!t.claim_latency_probe("new", &Default::default()));
+        assert_eq!(latency_order(&t, &["new", "known"]), ["known", "new"]);
+    }
+
     #[test]
     fn record_latency_ewma_tracks_recent_samples() {
         let t = crate::ModelRuntimeStatusTracker::new();
@@ -3799,7 +4038,7 @@ mod tests {
                 RoutingTarget::new("b"),
                 RoutingTarget::new("c"),
             ],
-            Some(1), // truncation is deferred to resolve_attempt_models
+            Some(1),
         );
         // Ranking needs resolved Models, so pick_targets hands back every
         // target untouched regardless of max_fallbacks.
@@ -3810,7 +4049,7 @@ mod tests {
     fn healthy_only_returns_all_healthy() {
         let t = crate::ModelRuntimeStatusTracker::new();
         let attempts = vec![am("a"), am("b")];
-        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail) {
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail, false) {
             FilterOutcome::Selected { attempts, excluded } => {
                 assert_eq!(attempts.len(), 2);
                 assert!(excluded.is_empty());
@@ -3827,7 +4066,7 @@ mod tests {
         let t = crate::ModelRuntimeStatusTracker::new();
         t.mark_cooldown("a", Duration::from_secs(30), "retryable_failure");
         let attempts = vec![am("a"), am("b")];
-        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail) {
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail, false) {
             FilterOutcome::Selected { attempts, excluded } => {
                 assert_eq!(attempts.len(), 1);
                 assert_eq!(attempts[0].id, "b");
@@ -3855,7 +4094,7 @@ mod tests {
         t.mark_cooldown("b", Duration::from_secs(30), "x");
         t.mark_unhealthy("c", Some(503), "background_check_failed");
         let attempts = vec![am("a"), am("b"), am("c")];
-        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail) {
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail, false) {
             FilterOutcome::Selected { attempts, excluded } => {
                 assert_eq!(attempts.len(), 1);
                 assert_eq!(attempts[0].id, "a");
@@ -3880,32 +4119,62 @@ mod tests {
         t.mark_unhealthy("a", Some(503), "background_check_failed");
         t.mark_unhealthy("b", Some(503), "background_check_failed");
         let attempts = vec![am("a"), am("b")];
-        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail) {
-            FilterOutcome::AllUnhealthy {
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail, false) {
+            FilterOutcome::AllUnavailable {
                 retry_after_secs,
                 excluded,
             } => {
-                assert_eq!(retry_after_secs, Some(30));
+                assert_eq!(retry_after_secs, 30);
                 let mut names: Vec<&str> = excluded.iter().map(|e| e.model.as_str()).collect();
                 names.sort_unstable();
                 assert_eq!(names, ["a", "b"]);
                 assert!(excluded.iter().all(|e| e.reason == EXCLUDED_UNHEALTHY));
             }
-            _ => panic!("expected AllUnhealthy"),
+            _ => panic!("expected AllUnavailable"),
+        }
+    }
+
+    /// `fail` refuses once nothing is healthy, and tells the caller when the
+    /// first cooldown ends.
+    #[test]
+    fn nothing_healthy_under_fail_waits_for_the_first_cooldown_to_end() {
+        let t = crate::ModelRuntimeStatusTracker::new();
+        t.mark_unhealthy("a", Some(503), "background_check_failed");
+        t.mark_cooldown("b", Duration::from_secs(90), "x");
+        t.mark_cooldown("c", Duration::from_secs(20), "x");
+        let attempts = vec![am("a"), am("b"), am("c")];
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail, false) {
+            FilterOutcome::AllUnavailable {
+                retry_after_secs,
+                excluded,
+            } => {
+                assert!((19..=20).contains(&retry_after_secs), "{retry_after_secs}");
+                let got: Vec<(&str, &str)> = excluded
+                    .iter()
+                    .map(|e| (e.model.as_str(), e.reason))
+                    .collect();
+                assert_eq!(
+                    got,
+                    [
+                        ("b", EXCLUDED_COOLING),
+                        ("c", EXCLUDED_COOLING),
+                        ("a", EXCLUDED_UNHEALTHY)
+                    ]
+                );
+            }
+            _ => panic!("expected AllUnavailable"),
         }
     }
 
     #[test]
-    fn one_cooldown_with_all_else_unhealthy_keeps_the_cooldown_candidate() {
-        // Mixed scenario: candidates a/b are background-unhealthy, c
-        // is in cooldown. The filter should pick c (cooldown beats
-        // unhealthy), not fail.
+    fn one_cooldown_with_all_else_unhealthy_is_tried_under_try_anyway() {
+        // Cooldown beats unhealthy: only `c` is dispatched.
         let t = crate::ModelRuntimeStatusTracker::new();
         t.mark_unhealthy("a", Some(503), "background_check_failed");
         t.mark_unhealthy("b", Some(503), "background_check_failed");
         t.mark_cooldown("c", Duration::from_secs(30), "x");
         let attempts = vec![am("a"), am("b"), am("c")];
-        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail) {
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::TryAnyway, false) {
             FilterOutcome::Selected { attempts, excluded } => {
                 assert_eq!(attempts.len(), 1);
                 assert_eq!(attempts[0].id, "c");
@@ -3928,7 +4197,7 @@ mod tests {
         t.mark_unhealthy("a", Some(503), "background_check_failed");
         t.mark_unhealthy("b", Some(503), "background_check_failed");
         let attempts = vec![am("a"), am("b")];
-        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::TryAnyway) {
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::TryAnyway, false) {
             FilterOutcome::Selected { attempts, excluded } => {
                 assert_eq!(attempts.len(), 2);
                 // Nothing was dropped: `try_anyway` dispatches the whole
@@ -3939,16 +4208,33 @@ mod tests {
         }
     }
 
+    /// A group of one has nothing else to offer: its cooldown does not stop
+    /// its traffic, a failed background check does.
     #[test]
-    fn cooldown_no_unhealthy_returns_cooldown_candidates() {
-        // No healthy, no unhealthy — all candidates have a cooldown
-        // timer set. Routing should still pick from them (better than
-        // erroring out when we don't have evidence anyone is *broken*).
+    fn a_sole_target_is_still_tried_while_it_cools_down() {
+        let t = crate::ModelRuntimeStatusTracker::new();
+        t.mark_cooldown("a", Duration::from_secs(30), "x");
+        match filter_attempt_models(&t, vec![am("a")], WhenAllUnavailablePolicy::Fail, true) {
+            FilterOutcome::Selected { attempts, excluded } => {
+                assert_eq!(attempts.len(), 1);
+                assert!(excluded.is_empty());
+            }
+            _ => panic!("expected Selected for a sole target"),
+        }
+        t.mark_unhealthy("b", Some(503), "background_check_failed");
+        assert!(matches!(
+            filter_attempt_models(&t, vec![am("b")], WhenAllUnavailablePolicy::Fail, true),
+            FilterOutcome::AllUnavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn every_target_cooling_down_is_tried_under_try_anyway() {
         let t = crate::ModelRuntimeStatusTracker::new();
         t.mark_cooldown("a", Duration::from_secs(30), "x");
         t.mark_cooldown("b", Duration::from_secs(30), "x");
         let attempts = vec![am("a"), am("b")];
-        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::Fail) {
+        match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::TryAnyway, false) {
             FilterOutcome::Selected { attempts, excluded } => {
                 assert_eq!(attempts.len(), 2);
                 assert!(excluded.is_empty());

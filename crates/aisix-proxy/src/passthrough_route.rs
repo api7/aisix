@@ -120,7 +120,7 @@ use crate::state::ProxyState;
 /// Bounded `model` metric label for passthrough-route requests. Route
 /// traffic resolves no Model; per-route attribution lives on the usage
 /// event (`passthrough_route_name`), not in Prometheus label space.
-const PASSTHROUGH_MODEL_LABEL: &str = "passthrough";
+pub(crate) const PASSTHROUGH_MODEL_LABEL: &str = "passthrough";
 
 /// `provider` metric label for `forward_client` routes, which have no
 /// ProviderKey to take a provider name from.
@@ -161,6 +161,10 @@ const ALWAYS_STRIP: &[&str] = &[
     // upstream as a duplicate.
     "x-aisix-request-id",
 ];
+
+/// What describes the body, which a route relays as the caller sent it, so the
+/// key's `default_headers` has no say in them here.
+const DESCRIBES_RELAYED_BODY: &[&str] = &["content-encoding", "content-length", "content-type"];
 
 // ---------------------------------------------------------------------------
 // Routing entry points
@@ -387,7 +391,7 @@ pub async fn entry(
     mut client: crate::client_ip::ClientContext,
     req: Request,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let snapshot = state.load_dispatch_snapshot();
     let host = inbound_host(&req);
     let path = req.uri().path().to_string();
@@ -431,13 +435,25 @@ pub async fn entry(
     // — where an input-guardrail block lands — stamps the enforced hits
     // too (AISIX-Cloud#1330 / #1024).
     let mut audit = crate::usage_attr::GuardrailAudit::default();
+    let mut facts = RequestFacts::default();
     match dispatch(
-        &state, &snapshot, &matched, req, &client, started, &mut audit,
+        &state,
+        &snapshot,
+        &matched,
+        req,
+        &mut client,
+        started,
+        &mut audit,
+        &mut facts,
     )
     .await
     {
         Ok(resp) => resp,
-        Err(RouteError { error, auth }) => {
+        Err(RouteError {
+            error,
+            auth,
+            anonymous,
+        }) => {
             let status = error.status().as_u16();
             let elapsed = started.elapsed();
             let api_key_id = auth.as_deref().unwrap_or("");
@@ -455,13 +471,43 @@ pub async fn entry(
                 None,
                 Some((error_kind, error_message.as_str())),
             );
-            crate::request_metrics::record(
+            let route = &matched.entry.value;
+            let pk = match &route.provider_key_id {
+                Some(id)
+                    if auth.is_some()
+                        && route.credential_mode == PassthroughCredentialMode::Inject =>
+                {
+                    crate::usage_attr::ResolvedPk::resolve(&snapshot, id)
+                }
+                _ => crate::usage_attr::ResolvedPk::unresolved(),
+            };
+            let caller = auth
+                .as_deref()
+                .map(|id| crate::request_metrics::Caller::from_api_key_id(&snapshot, id));
+            let usage_model =
+                crate::usage_attr::usage_event_model_label(&snapshot, &facts.requested_model);
+            let llm_tier = facts.metering.llm_tier();
+            let attributed = crate::attribution::current().unwrap_or_default();
+            crate::request_metrics::record_in_tier(
                 &state,
                 ENDPOINT_LABEL,
-                crate::request_metrics::Caller::unattributed(auth.as_deref()),
+                llm_tier,
+                caller.as_ref().map_or_else(
+                    || crate::request_metrics::Caller::unattributed(None),
+                    |caller| caller.as_caller(),
+                ),
                 crate::request_metrics::Upstream {
-                    provider: BYO_PROVIDER_LABEL,
-                    model: PASSTHROUGH_MODEL_LABEL,
+                    provider: if attributed.provider.is_empty() {
+                        BYO_PROVIDER_LABEL
+                    } else {
+                        &attributed.provider
+                    },
+                    model: if llm_tier {
+                        &usage_model
+                    } else {
+                        PASSTHROUGH_MODEL_LABEL
+                    },
+                    pk: pk.labels(),
                     ..Default::default()
                 },
                 status,
@@ -472,7 +518,7 @@ pub async fn entry(
             let mut event = crate::usage_attr::build_error_usage_event(
                 "passthrough",
                 &request_id,
-                "",
+                &facts.requested_model,
                 api_key_id,
                 status,
                 crate::usage_attr::EventError::of(&error),
@@ -488,17 +534,17 @@ pub async fn entry(
             // request still attributes to it — an operator triaging 401s
             // per route needs the name on the event, not just in the log.
             event.passthrough_route_name = route_name.clone();
-            let usage_model =
-                crate::usage_attr::usage_event_model_label(&snapshot, &event.requested_model);
+            event.client_identity = std::mem::take(&mut facts.client_identity);
+            if anonymous {
+                event.auth_type = "anonymous".to_string();
+            }
+            crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
             crate::usage_attr::emit_prepared_usage_event(
                 &state,
                 &snapshot,
                 crate::operation::PASSTHROUGH,
                 event.clone(),
-                crate::usage_attr::usage_attribution(
-                    &usage_model,
-                    &crate::usage_attr::ResolvedPk::unresolved(),
-                ),
+                crate::usage_attr::usage_attribution(&usage_model, &pk),
                 client.trace.as_ref(),
             );
             error.into_response()
@@ -511,16 +557,30 @@ pub async fn entry(
 struct RouteError {
     error: ProxyError,
     auth: Option<String>,
+    anonymous: bool,
+}
+
+/// What was read off the request before the pipeline failed.
+#[derive(Default)]
+struct RequestFacts {
+    client_identity: String,
+    requested_model: String,
+    metering: Metering,
 }
 
 impl RouteError {
     fn pre_auth(error: ProxyError) -> Self {
-        Self { error, auth: None }
+        Self {
+            error,
+            auth: None,
+            anonymous: false,
+        }
     }
     fn of(error: ProxyError, auth: &AuthenticatedKey) -> Self {
         Self {
             error,
             auth: Some(auth.entry.id.clone()),
+            anonymous: auth.anonymous,
         }
     }
 }
@@ -575,9 +635,10 @@ async fn dispatch(
     snapshot: &aisix_core::AisixSnapshot,
     matched: &MatchedRoute,
     req: Request,
-    client: &crate::client_ip::ClientContext,
+    client: &mut crate::client_ip::ClientContext,
     started: Instant,
     audit_out: &mut crate::usage_attr::GuardrailAudit,
+    facts: &mut RequestFacts,
 ) -> Result<Response, RouteError> {
     let route = &matched.entry.value;
     let route_id: &str = &matched.entry.id;
@@ -621,6 +682,9 @@ async fn dispatch(
     )
     .await
     .map_err(RouteError::pre_auth)?;
+    client.caller = auth.caller();
+    client.jwt = auth.jwt.clone();
+    let client = &*client;
 
     // Route ACL: explicit grant, mirroring allowed_agents.
     if !auth.key().can_access_route(&route.name) {
@@ -649,6 +713,24 @@ async fn dispatch(
                 return Err(RouteError::of(
                     ProxyError::InvalidRequest(format!(
                         "passthrough route {:?} provider_key has empty api_key",
+                        route.name
+                    )),
+                    &auth,
+                ));
+            }
+            // Credentials of several parts are exchanged or signed with, never
+            // sent: as a header value they would hand the long-lived secret to
+            // the route's target.
+            if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                &entry.value.api_key,
+            )
+            .is_ok()
+            {
+                return Err(RouteError::of(
+                    ProxyError::InvalidRequest(format!(
+                        "passthrough route {:?} provider_key holds a structured credential \
+                         (such as AWS keys, a Google service account or a Microsoft Entra \
+                         application), which cannot be injected as an API key",
                         route.name
                     )),
                     &auth,
@@ -704,6 +786,8 @@ async fn dispatch(
                 .collect::<String>()
         })
         .unwrap_or_default();
+    facts.client_identity.clone_from(&client_identity);
+    crate::attribution::note_client_identity(&client_identity);
 
     // Buffer the request body under the configured cap (guardrails and
     // the protocol probe need the whole thing; the tunnel forwards it
@@ -886,6 +970,10 @@ async fn dispatch(
     crate::usage_attr::note_failure_request(snapshot, || capture(&readable_body));
     let raw_shape = detect_raw_usage_shape(protocol, &readable_body);
     let metering = metering_protocol(protocol, raw_shape, &path);
+    // The alias the caller addressed, for the usage event's attribution.
+    let requested_model = body_model_name(&readable_body);
+    facts.metering = metering;
+    facts.requested_model.clone_from(&requested_model);
 
     // INPUT guardrails on the (envelope-extracted) request text.
     if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
@@ -966,9 +1054,6 @@ async fn dispatch(
     // and the capture truncator is JSON-aware, so it reduces the body
     // rather than cutting it mid-token.
     let captured_prompt = content_cap.map(|cap| capture_source(&readable_body, cap));
-
-    // The alias the caller addressed, for the usage event's attribution.
-    let requested_model = body_model_name(&readable_body);
 
     // Rate limits AFTER the input guardrail so a content block doesn't burn
     // an RPM slot (matching the typed endpoints). The body's `model` field
@@ -1060,6 +1145,22 @@ async fn dispatch(
         }
     }
     let needs_plain_response = output_guardrail_active || metering != Metering::Opaque;
+    // The headers the injected key's `default_headers` sets. A name it sets is
+    // the operator's: the caller's copy stays behind, even when the configured
+    // value does not resolve. A credential slot keeps the rules above.
+    let configured = pk_entry
+        .as_ref()
+        .and_then(|pk| pk.value.request.as_ref())
+        .filter(|_| route.credential_mode == PassthroughCredentialMode::Inject);
+    let is_configured = |name: &str| {
+        !DESCRIBES_RELAYED_BODY.contains(&name)
+            && configured.is_some_and(|request| {
+                request
+                    .default_headers
+                    .keys()
+                    .any(|set| set.eq_ignore_ascii_case(name))
+            })
+    };
     let mut builder = http_client.request(method.clone(), &url);
     for (name, value) in &incoming_headers {
         let lower = name.as_str().to_ascii_lowercase();
@@ -1081,6 +1182,9 @@ async fn dispatch(
             continue;
         }
         if strip.contains(&lower) && !forwards(&lower) {
+            continue;
+        }
+        if is_configured(&lower) && !aisix_core::displaces_a_gateway_header(&lower) {
             continue;
         }
         builder = builder.header(name, value);
@@ -1111,11 +1215,45 @@ async fn dispatch(
             // put two revisions on the wire and let the upstream pick.
             // A route relays the body verbatim and decodes nothing, so
             // the caller's revision is the right one to keep.
-            if !incoming_headers.contains_key("anthropic-version") {
+            if !incoming_headers.contains_key("anthropic-version")
+                && !is_configured("anthropic-version")
+            {
                 builder = builder.header("anthropic-version", "2023-06-01");
             }
         } else if !caller_credential {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {api_key}"));
+        }
+        let provider_slot = if provider_lower == "anthropic" {
+            "x-api-key"
+        } else {
+            "authorization"
+        };
+        let header_ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(configured)
+            .with_vars(aisix_core::HeaderVars {
+                request_id: Some(&client.request_id),
+                api_key_id: Some(&client.caller.api_key_id),
+                api_key_name: client.caller.api_key_name.as_deref(),
+                api_key_team_id: client.caller.team_id.as_deref(),
+                api_key_user_id: client.caller.user_id.as_deref(),
+                provider_key_id: Some(&pk.id),
+                provider_key_name: Some(&pk.value.display_name),
+                ..Default::default()
+            });
+        let mut added = aisix_gateway::resolve_default_headers(&header_ctx);
+        added.retain(|(name, _)| {
+            let name = name.as_str();
+            let taken = name == provider_slot
+                || (name == "accept-encoding" && needs_plain_response)
+                || (aisix_core::displaces_a_gateway_header(name)
+                    && incoming_headers.contains_key(name)
+                    && forwards(name));
+            is_configured(name) && !taken
+        });
+        aisix_gateway::response_tap::note_sse_credential_headers(
+            added.iter().map(|(name, value)| (name, value)),
+        );
+        for (name, value) in added {
+            builder = builder.header(name, value);
         }
     }
 
@@ -1129,8 +1267,7 @@ async fn dispatch(
         pk_entry.as_ref().map(|pk| pk.id.as_str()),
     )
     .await
-    .map_err(|e| RouteError::of(e, &auth))?
-    .into_combined();
+    .map_err(|e| RouteError::of(e, &auth))?;
 
     builder = builder.header("x-aisix-request-id", &client.request_id);
 
@@ -1179,6 +1316,15 @@ async fn dispatch(
         .as_ref()
         .map(|pk| pk.id.as_str())
         .unwrap_or_default();
+    let provider_label = pk_entry
+        .as_ref()
+        .map(|pk| pk.value.provider.to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| BYO_PROVIDER_LABEL.to_string());
+    crate::attribution::note_passthrough_target(
+        &provider_label,
+        if caller_credential { "" } else { pk_id },
+    );
     let send_fut = builder.send();
     let sent = match exchange_timeout {
         Some(d) => match tokio::time::timeout(d, send_fut).await {
@@ -1222,15 +1368,12 @@ async fn dispatch(
     let bypass_uninspectable_output = success_response_is_encoded
         && !aisix_guardrails::Guardrail::refuses_unevaluable_output(&resolved_chain);
 
+    crate::attribution::note_passthrough_answered(attempt_started);
     let mut telemetry = RouteTelemetry {
         state: state.clone(),
         route_name: route.name.clone(),
         trace: client.trace.clone(),
-        provider_label: pk_entry
-            .as_ref()
-            .map(|pk| pk.value.provider.to_ascii_lowercase())
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| BYO_PROVIDER_LABEL.to_string()),
+        provider_label,
         pk_id: pk_id.to_owned(),
         method: method.clone(),
         path: path.clone(),
@@ -1361,12 +1504,14 @@ async fn dispatch(
         None => body_fut.await,
     };
     crate::attribution::note_upstream_wait_end(read.is_ok());
-    telemetry.upstream_latency = Some(attempt_started.elapsed());
+    let took = attempt_started.elapsed();
+    crate::attribution::note_passthrough_read(took);
+    telemetry.upstream_latency = Some(took);
     let resp_body = match read {
         Ok(body) => body,
         Err(e) => {
             let err = if status.is_success() {
-                aisix_gateway::upstream_body_read_error(&e)
+                aisix_gateway::upstream_body_read_error(&e, started)
             } else {
                 aisix_gateway::BridgeError::upstream_body_unread(status.as_u16(), &e)
             };
@@ -1573,7 +1718,7 @@ async fn authenticate(
                 .unwrap_or(Err(ProxyError::MissingAuth(
                     crate::auth::AUTHORIZATION_LABEL,
                 )))
-                .inspect_err(|_| denied("none", "missing_credentials"))?;
+                .inspect_err(|_| crate::auth::note_missing_credential(state, &ctx))?;
             crate::auth::authenticate_token(state, &token, ctx).await
         }
         PassthroughAuthMode::HeaderKey => {
@@ -1589,7 +1734,7 @@ async fn authenticate(
                 })
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| {
-                    denied("none", "missing_credentials");
+                    crate::auth::note_missing_credential(state, &ctx);
                     ProxyError::MissingRouteAuthHeader(name.to_string())
                 })?;
             crate::auth::authenticate_token(state, &token, ctx).await
@@ -2227,10 +2372,11 @@ fn detect_raw_usage_shape(protocol: PassthroughProtocol, body: &[u8]) -> Option<
 /// image request the Completions `prompt` key, but their usage is read the
 /// way `/v1/embeddings` and `/v1/images/*` read it. Identified by
 /// [`metering_protocol`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Metering {
     /// Nothing identified: no usage is read, except an agent backend's
     /// server-labelled token frame ([`agent_token_usage`]).
+    #[default]
     Opaque,
     /// Nothing identified, behind a JSON request: as [`Metering::Opaque`],
     /// and a buffered response's [`unidentified_usage`].
@@ -4943,11 +5089,10 @@ fn body_model_rate_limit(
     provider_lower: &str,
     body: &[u8],
 ) -> Option<crate::quota::ModelRateLimit> {
-    #[derive(serde::Deserialize)]
-    struct BodyModelProbe {
-        model: Option<String>,
-    }
-    let name = serde_json::from_slice::<BodyModelProbe>(body).ok()?.model?;
+    // The last of repeated `model` keys, like the recorded model name
+    // ([`body_model_name`]).
+    let [model] = raw_top_level_last(body, ["model"])?;
+    let name = &*serde_json::from_str::<String>(model?.get()).ok()?;
     let matches_provider = |m: &aisix_core::Model| {
         m.provider
             .as_deref()
@@ -4955,7 +5100,7 @@ fn body_model_rate_limit(
     };
     let entry = snapshot
         .models
-        .get_by_name(&name)
+        .get_by_name(name)
         .filter(|e| matches_provider(&e.value))
         .or_else(|| {
             snapshot
@@ -4964,7 +5109,7 @@ fn body_model_rate_limit(
                 .into_iter()
                 .filter(|e| {
                     matches_provider(&e.value)
-                        && e.value.model_name.as_deref() == Some(name.as_str())
+                        && e.value.model_name.as_deref() == Some(name)
                         && !e.value.display_name.contains('*')
                 })
                 .min_by_key(|e| e.id.clone())
@@ -6218,6 +6363,20 @@ fn completions_source_continuations(payload: &[u8]) -> SourceContinuations {
             Ok(Some(index)) if choice_indexes.insert(index) => index.to_string(),
             _ => return SourceContinuations::Unevaluable,
         };
+        // A chat-shaped answer: what it says is not where this envelope has it.
+        for carrier in ["delta", "message"] {
+            let filled = |raw: &RawJson<'_>| {
+                let mut says = false;
+                let read = raw_object_members(raw.get().as_bytes(), |name, value| {
+                    says |=
+                        name != "role" && !matches!(value.get(), "null" | r#""""# | "[]" | "{}");
+                });
+                raw.get() != "null" && (read.is_none() || says)
+            };
+            if raw_top_level_values(choice_body, carrier).is_none_or(|v| v.iter().any(filled)) {
+                return SourceContinuations::Unevaluable;
+            }
+        }
         let text = match raw_top_level_unique_string(choice_body, "text") {
             Ok(Some(text)) => vec![text],
             Ok(None) => Vec::new(),
@@ -6930,9 +7089,9 @@ struct RefusalFrames {
     /// The chat envelope also carries Anthropic Messages streams; the first
     /// frame that says which one decides.
     anthropic: Option<bool>,
-    /// A Responses stream's opening Response object, and the
+    /// The JSON text of a Responses stream's opening Response object, and the
     /// `sequence_number` after the last one read.
-    response: Option<serde_json::Value>,
+    response: Option<String>,
     next_seq: u64,
 }
 
@@ -6955,7 +7114,7 @@ impl RefusalFrames {
                 self.next_seq = self.next_seq.max(seq.saturating_add(1));
             }
             if event.get("type").and_then(|t| t.as_str()) == Some("response.created") {
-                self.response = event.get("response").cloned();
+                self.response = event.get("response").map(ToString::to_string);
             }
         }
     }
@@ -6963,7 +7122,7 @@ impl RefusalFrames {
     fn render(&self, guardrail_name: Option<&str>, unavailable: Option<&str>) -> Bytes {
         if self.protocol == PassthroughProtocol::OpenaiResponses {
             return crate::responses::refusal_frames(
-                self.response.as_ref(),
+                self.response.as_deref(),
                 self.next_seq,
                 guardrail_name,
                 unavailable,
@@ -7026,7 +7185,7 @@ async fn wait_for_stream_lease_loss(receiver: &mut tokio::sync::watch::Receiver<
 /// client does not take a cut answer for a complete one. The frames released
 /// before it are written out first: the connection drops what it still buffers
 /// when the body fails.
-async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
+pub(crate) async fn abort_relay(err: axum::BoxError) -> axum::BoxError {
     tokio::task::yield_now().await;
     err
 }
@@ -7058,7 +7217,7 @@ fn stream_opaque_response(
         let mut relayed = 0;
         let mut aborted: Option<axum::BoxError> = None;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
-        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream_resp),
             stream_read_timeout,
             read_timeout.clone(),
@@ -7193,7 +7352,7 @@ fn stream_response(
         // client cancels it, rather than when the response headers are built.
         let _stream_hold = stream_hold;
         let read_timeout = crate::stream_timeout::ReadTimeoutSignal::default();
-        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes_signalled(
+        let mut upstream = Box::pin(crate::stream_timeout::with_read_timeout_bytes(
             aisix_gateway::upstream_body_stream(upstream_resp),
             stream_read_timeout,
             read_timeout.clone(),
@@ -7307,7 +7466,6 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
-                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7376,7 +7534,6 @@ fn stream_response(
                             blocked = true;
                             telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                             chain.record_output_buffer_exceeded();
-                            capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
@@ -7408,7 +7565,6 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         blocked = true;
@@ -7517,13 +7673,18 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
-                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 pending.clear();
                                 pending_held.clear();
                                 yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
                         } else if let Some(w) = window.as_mut().filter(|w| w.due()) {
+                            w.end(|key| {
+                                key.starts_with(WINDOW_SUPPLEMENTAL)
+                                    || closed_continuation_prefixes
+                                        .iter()
+                                        .any(|prefix| key.starts_with(prefix))
+                            });
                             let (args_text, args_covered) = window_args.window_scan();
                             let scanned = w
                                 .scan_due(&args_text, args_covered, route_synth(&route_name))
@@ -7545,7 +7706,6 @@ fn stream_response(
                                     );
                                     blocked = true;
                                     telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
-                                    capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                     yield Ok(refusal.render(guardrail_name.as_deref(), unavailable.as_deref()));
                                     break 'outer;
                                 }
@@ -7624,7 +7784,6 @@ fn stream_response(
                                 blocked = true;
                                 telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
                                 chain.record_output_buffer_exceeded();
-                                capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                                 yield Ok(refusal.render(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED)));
                                 break 'outer;
                             }
@@ -7714,7 +7873,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -7787,7 +7945,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -7830,7 +7987,6 @@ fn stream_response(
                             route = %route_name,
                             "cannot preserve passthrough stream source continuity for guardrails; blocking",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_UNSCANNABLE_BODY));
@@ -7896,7 +8052,6 @@ fn stream_response(
                             "passthrough-route stream exceeded the guardrail buffer cap (fail-closed)",
                         );
                         chain.record_output_buffer_exceeded();
-                        capture_held(&mut telemetry, held_captures(&pending).chain([&captured]), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(None, Some(crate::error::TAG_OUTPUT_BUFFER_EXCEEDED));
@@ -7962,7 +8117,6 @@ fn stream_response(
                             reason = %reason,
                             "guardrail blocked passthrough-route stream (end)",
                         );
-                        capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                         pending.clear();
                         pending_held.clear();
                         telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
@@ -7998,7 +8152,6 @@ fn stream_response(
                             // Held frames are dropped (fail closed); content already
                             // forwarded under EndOfStreamCheck cannot be unsent —
                             // the error frame is the caller-visible signal either way.
-                            capture_held(&mut telemetry, held_captures(&pending), capture_chain.as_ref());
                             pending.clear();
                             pending_held.clear();
                             telemetry.record_refusal(guardrail_name.as_deref(), unavailable.as_deref());
@@ -8900,6 +9053,11 @@ impl RouteTelemetry {
 impl Drop for RouteTelemetry {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            return;
+        }
+        // The caller left before the response head, with the upstream's answer
+        // unread: the cancel guard records that, as it does for every endpoint.
+        if !self.streaming && self.usage.is_none() && self.failure_status.is_none() {
             return;
         }
         self.emit();
@@ -11317,6 +11475,8 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
                 .as_slice(),
             br#"{"choices":["not-a-choice"]}"#.as_slice(),
             br#"{"choices":[{"index":0,"text":"clean","text":"other"}]}"#.as_slice(),
+            br#"{"choices":[{"index":0,"delta":{"content":"other"}}]}"#.as_slice(),
+            br#"{"choices":[{"index":0,"message":{"content":"other"}}]}"#.as_slice(),
         ] {
             assert!(matches!(
                 stream_source_continuations(PassthroughProtocol::OpenaiCompletions, payload),
@@ -13826,7 +13986,7 @@ data: [DONE]\n\n";
             let cut = charge(metering, &[start.clone(), block.clone()], true);
             assert_eq!((cut.tokens, cut.estimated), (150 + output, true));
             let undelivered = charge(metering, &[start.clone(), block.clone()], false);
-            assert_eq!((undelivered.tokens, undelivered.estimated), (100, false));
+            assert_eq!((undelivered.tokens, undelivered.estimated), (150, false));
             let whole = charge(metering, &[start.clone(), block.clone(), end.clone()], true);
             assert_eq!((whole.tokens, whole.estimated), (157, false));
         }

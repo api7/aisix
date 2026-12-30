@@ -25,6 +25,10 @@ export const NO_MARKERS = "fixture-model-no-markers";
 export const PARTIAL_USAGE = "fixture-model-partial-usage";
 export const MISSING_USAGE = "fixture-model-missing-usage";
 export const FINAL_MISSING_USAGE = "fixture-model-final-missing-usage";
+export const EXPIRED_TURN = "fixture-model-expired-turn";
+export const CLAUDE_ON_CHAT = "claude-on-chat-completions";
+export const CLIENT_HASH = "ABCDEF012345";
+export const CLIENT_MARKER = `Compacted by the client <<ccr:${CLIENT_HASH}>>`;
 export const FAILED_RELAY = "fixture-model-failed-relay";
 export const SLOW_RELAY = "fixture-model-slow-relay";
 export const SLOW_PROVIDER = "fixture-model-slow-provider";
@@ -251,6 +255,29 @@ async function startFixture(handle: (call: Call, res: ServerResponse) => void | 
   };
 }
 
+// Headroom reads the protocol off the body, and off the model name when the
+// body fits both.
+function wireOf(request: JsonObject): Wire {
+  if (Array.isArray(request.input)) return "responses";
+  if ("system" in request) return "messages";
+  const rows = request.messages as JsonObject[];
+  const isChat = JSON.stringify(request.tools ?? []).includes('"function"')
+    || rows.some((row) => row.role === "tool" || row.role === "system" || row.tool_calls);
+  return !isChat && String(request.model).includes("claude") ? "messages" : "chat";
+}
+
+// Headroom writes a compressed Messages tool result back as one text block.
+function joinToolResults(rows: JsonObject[]): JsonObject[] {
+  type Part = { type?: string; text?: string; content?: Part[] };
+  return rows.map((row) => !Array.isArray(row.content) ? row : {
+    ...row, content: (row.content as Part[]).map((part) => {
+      const text = part.type === "tool_result" && Array.isArray(part.content)
+        ? part.content.map((block) => block.text).join("\n") : undefined;
+      return text === LOGS ? { ...part, content: [{ type: "text", text }] } : part;
+    }),
+  });
+}
+
 // Service shapes from the Headroom v0.45.0 gateway turn protocol.
 // https://github.com/headroomlabs-ai/headroom/blob/v0.45.0/docs/content/docs/proxy.mdx#L703-L785
 export function startHeadroomFixture() {
@@ -264,12 +291,12 @@ export function startHeadroomFixture() {
       if (body.model === INVALID) return json(res, 200, { body: "not a provider request" });
 
       const { config, gateway, ...request } = body;
-      const wire = Array.isArray(request.input) ? "responses" : "system" in request ? "messages" : "chat";
+      const wire = wireOf(request);
       const historyKey = wire === "responses" ? "input" : "messages";
       const turnId = randomUUID().replaceAll("-", "");
       // Like the real service, compress every copy of the log it is sent and
       // report savings and retrieval markers only when it compressed one.
-      const sent = JSON.stringify(request[historyKey]);
+      const sent = JSON.stringify(joinToolResults(request[historyKey] as JsonObject[]));
       const compressible = sent.includes(JSON.stringify(LOGS));
       const ccr = compressible
         && (config as JsonObject | undefined)?.mode === "ccr"
@@ -299,18 +326,21 @@ export function startHeadroomFixture() {
         });
       }
       return json(res, 200, {
-        body: compressed, wire_shape: wire === "responses" ? "openai_responses" : "messages",
+        body: compressed,
+        wire_shape: wire === "responses" ? "openai_responses" : sent.includes('"toolUse"') ? "converse" : "messages",
         turn_id: turnId, obligations: ccr ? ["redrive"] : [],
         ...(compressible
           ? { tokens_before: TOKENS.before, tokens_after: TOKENS.after, tokens_saved: TOKENS.saved }
           : { tokens_before: 40, tokens_after: 40, tokens_saved: 0 }),
-        ccr_hashes: ccr ? [HASH] : [],
+        // Markers the caller's own history holds are listed too.
+        ccr_hashes: [...(ccr ? [HASH] : []), ...(sent.includes(CLIENT_HASH) ? [CLIENT_HASH.toLowerCase()] : [])],
       });
     }
 
     if (path === "/v1/compress/response" && typeof body.turn_id === "string") {
       const turn = turns.get(body.turn_id);
       if (!turn) return json(res, 404, { error: "unknown turn" });
+      if (turn.request.model === EXPIRED_TURN) return json(res, 404, { error: "unknown turn" });
       if (turn.request.model === FAILED_RELAY) {
         turns.delete(body.turn_id);
         return json(res, 503, { error: "Headroom relay unavailable" });
@@ -393,6 +423,7 @@ export function startHeadroomModelFixture(streamTail: Promise<void>) {
     const hasRetrieveResult = JSON.stringify(body[surface.wire === "responses" ? "input" : "messages"] ?? [])
       .includes(surface.wire === "messages" ? `toolu_${RETRIEVE}` : `call_${RETRIEVE}`);
     if (body.model === SLOW_PROVIDER && hasRetrieveResult) await delay(750);
-    return json(res, 200, modelReply(surface.wire, body, hasRetrieveTool && !hasRetrieveResult));
+    return json(res, 200, modelReply(surface.wire, body, 
+      hasRetrieveTool && !hasRetrieveResult && body.model !== EXPIRED_TURN));
   });
 }

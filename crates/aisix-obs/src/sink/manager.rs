@@ -29,8 +29,9 @@ use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-use super::pipeline::DRAIN_RETRY_BUDGET;
+use super::pipeline::{SinkStats, DRAIN_RETRY_BUDGET};
 use super::{ObservabilitySink, PipelineConfig, SinkHandle, SinkPipeline, SinkStatsSnapshot};
 use crate::metrics::Metrics;
 
@@ -42,8 +43,28 @@ struct Running {
     /// pipeline (old stops, new starts).
     fingerprint: u64,
     handle: SinkHandle,
-    cancel: watch::Sender<bool>,
+    cancel: watch::Sender<Option<Instant>>,
     /// Detached worker; awaited only by [`ExporterPipelines::shutdown`].
+    worker: JoinHandle<()>,
+}
+
+impl Running {
+    fn stop(self, deadline: Instant) -> Stopped {
+        let _ = self.cancel.send(Some(deadline));
+        Stopped {
+            stats: self.handle.shared_stats(),
+            name: self.name,
+            cancel: self.cancel,
+            worker: self.worker,
+        }
+    }
+}
+
+/// A pipeline told to stop, until its queue is drained.
+struct Stopped {
+    name: String,
+    cancel: watch::Sender<Option<Instant>>,
+    stats: Arc<SinkStats>,
     worker: JoinHandle<()>,
 }
 
@@ -52,7 +73,7 @@ pub struct ExporterPipelines {
     running: Mutex<HashMap<String, Running>>,
     /// Workers of pipelines stopped by [`Self::retain`] or a rebuild, still
     /// draining their queue. Kept so [`Self::shutdown`] waits for them too.
-    retiring: Mutex<Vec<(String, JoinHandle<()>)>>,
+    retiring: Mutex<Vec<Stopped>>,
     cfg: PipelineConfig,
     metrics: Option<Metrics>,
     /// Where pipelines run. Unset, they run on the runtime of the caller
@@ -134,14 +155,13 @@ impl ExporterPipelines {
         }
         // Config changed — stop the stale pipeline, then rebuild below.
         if let Some(old) = running.remove(key) {
-            let _ = old.cancel.send(true);
-            self.retire(&old.name, old.worker);
+            self.retire(old);
             tracing::info!(exporter = %name, "rebuilding reconfigured exporter pipeline");
         }
         let sink = build();
         let (handle, pipeline) =
             SinkPipeline::with_metrics(sink, self.cfg.clone(), self.metrics.clone());
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (cancel_tx, cancel_rx) = watch::channel(None);
         let worker = match self.runtime.get() {
             Some(runtime) => runtime.spawn(pipeline.run(cancel_rx)),
             None => tokio::spawn(pipeline.run(cancel_rx)),
@@ -160,8 +180,8 @@ impl ExporterPipelines {
     }
 
     /// Stop pipelines whose exporter key is not in `live`. Stopped pipelines
-    /// drain their queue and exit on their own (cancel signal); they are not
-    /// aborted.
+    /// drain their queue, for at most [`PipelineConfig::retry_budget`], and
+    /// exit on their own (cancel signal); they are not aborted.
     pub fn retain(&self, live: &HashSet<String>) {
         let mut running = self.running.lock();
         let removed: Vec<String> = running
@@ -171,19 +191,19 @@ impl ExporterPipelines {
             .collect();
         for key in removed {
             if let Some(pipeline) = running.remove(&key) {
-                let _ = pipeline.cancel.send(true);
-                self.retire(&pipeline.name, pipeline.worker);
                 tracing::info!(exporter = %pipeline.name, "stopping removed exporter pipeline");
+                self.retire(pipeline);
             }
         }
     }
 
-    /// Keep a stopped pipeline's worker until it has drained, so a shutdown
-    /// right after a configuration change still waits for it.
-    fn retire(&self, name: &str, worker: JoinHandle<()>) {
+    /// Stop a pipeline and keep its worker until it has drained, so a
+    /// shutdown right after a configuration change still waits for it. The
+    /// process lives on, so the drain has as long as a batch is retried for.
+    fn retire(&self, pipeline: Running) {
         let mut retiring = self.retiring.lock();
-        retiring.retain(|(_, w)| !w.is_finished());
-        retiring.push((name.to_string(), worker));
+        retiring.retain(|stopped| !stopped.worker.is_finished());
+        retiring.push(pipeline.stop(Instant::now() + self.cfg.retry_budget));
     }
 
     /// Per-exporter delivery stats, keyed by exporter name
@@ -218,17 +238,22 @@ impl ExporterPipelines {
     /// [`DRAIN_RETRY_BUDGET`]: a receiver that is down or hangs cannot hold
     /// the caller longer, and what has not been delivered by then is lost.
     /// Returns whether every drain finished within the bound; when one did
-    /// not, the exporters still draining are named in a warning.
+    /// not, each exporter still draining is named in a warning with what it lost.
     pub async fn shutdown(&self) -> bool {
         let pipelines: Vec<(String, Running)> = self.running.lock().drain().collect();
-        let mut workers = std::mem::take(&mut *self.retiring.lock());
-        for (_, pipeline) in pipelines {
-            let _ = pipeline.cancel.send(true);
-            workers.push((pipeline.name, pipeline.worker));
+        let deadline = Instant::now() + DRAIN_RETRY_BUDGET;
+        let mut stopped = std::mem::take(&mut *self.retiring.lock());
+        for pipeline in &stopped {
+            let _ = pipeline.cancel.send(Some(deadline));
         }
+        stopped.extend(
+            pipelines
+                .into_iter()
+                .map(|(_, pipeline)| pipeline.stop(deadline)),
+        );
         let drained = async {
-            for (_, worker) in &mut workers {
-                let _ = worker.await;
+            for pipeline in &mut stopped {
+                let _ = (&mut pipeline.worker).await;
             }
         };
         if tokio::time::timeout(DRAIN_RETRY_BUDGET, drained)
@@ -237,16 +262,20 @@ impl ExporterPipelines {
         {
             return true;
         }
-        let pending: Vec<&str> = workers
-            .iter()
-            .filter(|(_, w)| !w.is_finished())
-            .map(|(name, _)| name.as_str())
-            .collect();
-        tracing::warn!(
-            exporters = ?pending,
-            "exporter pipelines did not finish draining before the shutdown bound; \
-             their undelivered events are dropped"
-        );
+        // A batch the receiver is still answering counts as lost here, since
+        // nobody will read the answer.
+        for pipeline in stopped.iter().filter(|p| !p.worker.is_finished()) {
+            let dropped = pipeline.stats.pending();
+            if let (Some(metrics), true) = (&self.metrics, dropped > 0) {
+                metrics.record_otlp_fanout_drop(&pipeline.name, "worker_stopped", dropped);
+            }
+            tracing::warn!(
+                exporter = %pipeline.name,
+                dropped,
+                "exporter pipeline did not finish draining before the shutdown bound; \
+                 its undelivered events are dropped"
+            );
+        }
         false
     }
 }
@@ -519,15 +548,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn shutdown_gives_up_on_a_receiver_that_never_answers() {
+    async fn a_pipeline_a_config_change_stopped_delivers_its_whole_queue() {
         let mgr = manager();
         let delivered = Arc::new(AtomicUsize::new(0));
-        mgr.get_or_create("silent", 1, slow(None, &delivered))
-            .try_enqueue(rec());
+        let pause = Some(std::time::Duration::from_secs(2));
+        let handle = mgr.get_or_create("rebuilt", 1, slow(pause, &delivered));
+        for _ in 0..500 {
+            handle.try_enqueue(rec());
+        }
+        mgr.get_or_create("rebuilt", 2, slow(pause, &delivered));
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(delivered.load(Ordering::Relaxed), 500);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_gives_up_on_a_receiver_that_never_answers() {
+        let metrics = Metrics::new(false);
+        let mgr = manager().with_metrics(metrics.clone());
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let handle = mgr.get_or_create("silent", 1, slow(None, &delivered));
+        for _ in 0..3 {
+            handle.try_enqueue(rec());
+        }
 
         let started = tokio::time::Instant::now();
         assert!(!mgr.shutdown().await, "the drain did not finish");
         assert_eq!(started.elapsed(), DRAIN_RETRY_BUDGET);
         assert_eq!(delivered.load(Ordering::Relaxed), 0);
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(
+                r#"aisix_otlp_fanout_drops_total{exporter="silent",reason="worker_stopped"} 3"#
+            ),
+            "what was lost is counted: {rendered}"
+        );
     }
 }

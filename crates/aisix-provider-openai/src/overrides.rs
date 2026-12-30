@@ -30,8 +30,9 @@
 use serde_json::Value;
 
 pub use aisix_gateway::body_overrides::{
-    apply_default_body_fields, apply_drop_params, apply_param_constraints, apply_param_renames,
-    apply_param_renames_tracking, apply_request_body_overrides, apply_temperature_constraint,
+    apply_default_body_fields, apply_drop_params, apply_gemini_param_constraints,
+    apply_param_constraints, apply_param_renames, apply_param_renames_tracking,
+    apply_request_body_overrides, apply_temperature_constraint,
 };
 
 /// Apply `response.content_list_to_string` to a chat-completions

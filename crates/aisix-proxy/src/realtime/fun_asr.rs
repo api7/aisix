@@ -3,14 +3,13 @@
 
 use super::{
     connect_failure, connect_upstream, guardrail_block_event, to_ws_scheme, upstream_close_message,
-    upstream_transport_error as upstream_error, HandedBack, REALTIME_HANDSHAKE_SLOTS,
-    UPSTREAM_CONNECTION_ENDED,
+    upstream_transport_error as upstream_error, ClientSocket, SessionKey, Upgrade, UpstreamSocket,
+    REALTIME_HANDSHAKE_SLOTS, UPSTREAM_CONNECTION_ENDED,
 };
 use crate::{
     auth::AuthenticatedKey, client_ip::ClientContext, error::ProxyError, state::ProxyState,
 };
 use aisix_gateway::BridgeError;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
@@ -20,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest, Error as UpError, Message as UpMessage,
+    client::IntoClientRequest, protocol::CloseFrame, Error as UpError, Message,
 };
 use tracing::Instrument;
 
@@ -31,7 +30,7 @@ pub(crate) async fn inference(
     method: axum::http::Method,
     auth: AuthenticatedKey,
     client: ClientContext,
-    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    upgrade: Result<Upgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     let ws = match upgrade {
         Ok(ws) => ws,
@@ -51,15 +50,10 @@ pub(crate) async fn inference(
             );
         }
     };
-    let drain = crate::DrainGuard::new(state.livez.clone());
     let span = tracing::Span::current();
     let downstream_tls = crate::attribution::downstream_tls();
-    ws.on_upgrade(move |mut ws| {
-        async move {
-            serve(&state, auth, client, &mut ws, downstream_tls).await;
-            drop(drain);
-        }
-        .instrument(span)
+    ws.accept(None, move |mut ws| {
+        async move { serve(&state, auth, client, &mut ws, downstream_tls).await }.instrument(span)
     })
 }
 
@@ -73,12 +67,22 @@ fn failure_frame(id: &str, err: &ProxyError) -> String {
         "error_code": error.code.unwrap_or(error.kind), "error_message": error.message}, "payload": {}}).to_string()
 }
 
-async fn fail(ws: &mut WebSocket, id: &str, err: &ProxyError) {
+async fn fail(ws: &mut ClientSocket, id: &str, err: &ProxyError) {
+    fail_with(ws, id, err, None).await
+}
+
+async fn fail_with(
+    ws: &mut ClientSocket,
+    id: &str,
+    err: &ProxyError,
+    close: Option<CloseFrame<'static>>,
+) {
     let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, async {
         ws.send(Message::Text(failure_frame(id, err))).await?;
-        ws.send(Message::Close(None)).await
+        ws.send(Message::Close(close)).await
     })
     .await;
+    super::await_client_close(ws).await;
 }
 
 async fn bounded<F: std::future::Future>(
@@ -106,21 +110,35 @@ async fn serve(
     state: &ProxyState,
     mut auth: AuthenticatedKey,
     mut client: ClientContext,
-    ws: &mut WebSocket,
+    ws: &mut ClientSocket,
     downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
 ) {
     let mut handshake_span = Some(tracing::Span::current());
+    let connected = Instant::now();
+    let idle = state
+        .default_timeouts
+        .stream
+        .or(state.default_timeouts.request);
     loop {
-        let Ok(Some(Ok(frame))) = bounded(state.default_timeouts.stream, None, ws.recv()).await
-        else {
-            return;
+        let frame = match bounded(idle, None, ws.next()).await {
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            Ok(Some(Ok(frame))) if !frame.is_close() => frame,
+            ended => {
+                if ended.is_err() {
+                    let close = Message::Close(Some(super::close_frame(1001, "idle timeout")));
+                    let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, ws.send(close)).await;
+                } else {
+                    answer_close(ws).await;
+                }
+                if handshake_span.is_some() {
+                    record_unused(state, &auth, &client, connected);
+                }
+                return;
+            }
         };
-        if matches!(frame, Message::Ping(_) | Message::Pong(_)) {
-            continue;
-        }
-        if matches!(frame, Message::Close(_)) {
-            return;
-        }
+        // A shutdown waits for a task, not for the reusable connection
+        // between two: that one is idle, like a pooled HTTP/1.1 connection.
+        let _drain = crate::DrainGuard::new(state.livez.clone());
         let span = handshake_span.take().unwrap_or_else(|| {
             client.request_id = crate::request_id::new_request_id();
             client.trace = client
@@ -206,7 +224,7 @@ async fn serve(
                 .map(|cap| cap as usize)
                 .map(|cap| (aisix_obs::CapturedContent::new(&text, "", cap), cap)),
             audit: Default::default(),
-            hits: Vec::new(),
+            key_revoked: false,
         };
         let result = crate::attribution::scope(attribution, async {
             let result = task.run(state, &mut auth, &mut client, ws, &mut run).await;
@@ -217,18 +235,91 @@ async fn serve(
         .await;
         match result {
             Ok(End::Finished) => continue,
-            Ok(End::Disconnected) => return,
+            Ok(End::Disconnected) => {
+                answer_close(ws).await;
+                return;
+            }
             Ok(End::Failed(_)) => {
                 let _ =
                     tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, ws.send(Message::Close(None)))
                         .await;
+                super::await_client_close(ws).await;
                 return;
             }
             Err(err) => {
-                fail(ws, &task.id, &err).await;
+                let close = task.key_revoked.then(|| super::revoked_close(&err));
+                fail_with(ws, &task.id, &err, close).await;
                 return;
             }
         }
+    }
+}
+
+/// Flush the reply the transport queued to the client's Close; without it the
+/// client sees 1006.
+async fn answer_close(ws: &mut ClientSocket) {
+    let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, SinkExt::close(ws)).await;
+}
+
+/// The record of a connection that ended without starting a task: no model ran,
+/// so there is no usage, only the request itself.
+fn record_unused(
+    state: &ProxyState,
+    auth: &AuthenticatedKey,
+    client: &ClientContext,
+    connected: Instant,
+) {
+    crate::reject::emit_unrouted_access_log(
+        "GET",
+        PATH,
+        &client.request_id,
+        Some(&auth.entry.id),
+        200,
+        connected,
+    );
+    crate::reject::record_undispatched(
+        state,
+        PATH,
+        crate::request_metrics::Caller::new(auth),
+        200,
+        aisix_obs::ErrorSource::None,
+        connected,
+    );
+}
+
+/// Whether `path` is one of the values the protocol itself fixes or numbers a
+/// task by, which nobody said.
+fn is_protocol_value(path: &[crate::json_splice::PathSeg]) -> bool {
+    let key = |at: usize, names: &[&str]| names.iter().any(|name| path[at].is_key(name));
+    match path.len() {
+        2 => {
+            key(0, &["header"]) && key(1, &["action", "event", "streaming", "task_id"])
+                || key(0, &["payload"]) && key(1, &["task_group", "task", "function", "model"])
+        }
+        3 | 4 if key(0, &["payload"]) && key(1, &["parameters"]) => {
+            key(2, &["format", "language_hints", "vocabulary_id"])
+        }
+        _ => false,
+    }
+}
+
+/// The status of a `task-failed` code, from the platform's error code table;
+/// `None` for a failure of its own.
+/// <https://help.aliyun.com/zh/model-studio/error-code>
+fn task_failed_status(code: &str) -> Option<u16> {
+    match code.split('.').next().unwrap_or(code) {
+        "BadRequest"
+        | "CLIENT_ERROR"
+        | "InvalidParameter"
+        | "NO_INPUT_AUDIO_ERROR"
+        | "NO_VALID_AUDIO_ERROR"
+        | "DataInspectionFailed"
+        | "Arrearage"
+        // No audio, or only silence, for too long.
+        | "RequestTimeOut" => Some(400),
+        "InvalidApiKey" => Some(401),
+        "Throttling" => Some(429),
+        _ => None,
     }
 }
 
@@ -259,7 +350,7 @@ struct Task {
     transport_detail: Option<String>,
     capture: Option<(aisix_obs::CapturedContent, usize)>,
     audit: crate::usage_attr::GuardrailAudit,
-    hits: Vec<aisix_core::GuardrailMonitorHit>,
+    key_revoked: bool,
 }
 
 impl Task {
@@ -268,7 +359,7 @@ impl Task {
         state: &ProxyState,
         auth: &mut AuthenticatedKey,
         client: &mut ClientContext,
-        ws: &mut WebSocket,
+        ws: &mut ClientSocket,
         run: &mut Value,
     ) -> Result<End, ProxyError> {
         // A reused socket can outlive its caller's key or model grants.
@@ -344,7 +435,8 @@ impl Task {
         }
         let mut forwarded = aisix_gateway::ForwardedClientHeaders::resolve(&header_ctx);
         forwarded.drop_non_ascii_values();
-        forwarded.apply(request.headers_mut());
+        forwarded.apply(request.headers_mut(), "authorization");
+        super::set_request_id(&mut request, &client.request_id);
         let chain = state.resolve_guardrails(&aisix_guardrails::RequestContext {
             passthrough_route_id: "",
             model_id: &entry.id,
@@ -368,23 +460,22 @@ impl Task {
                 model,
             )),
             Some(&model.tags),
-            (!forwarded.claims("authorization")).then_some(pk.as_ref()),
+            (!forwarded.brings_credential()).then_some(pk.as_ref()),
             None,
         )
-        .await?
-        .into_combined();
+        .await?;
         let idle = crate::routing::effective_timeouts(model, None, state.default_timeouts).stream;
         drop(snap);
         let dial_started = Instant::now();
         self.dial_started = Some(dial_started);
         crate::attribution::note_upstream_wait_begin();
-        forwarded.note_auth_source("authorization");
+        forwarded.note_auth_source();
         let dial = connect_upstream(request);
         tokio::pin!(dial);
         let connected = loop {
             tokio::select! {
                 result = &mut dial => break result,
-                frame = ws.recv() => match frame {
+                frame = ws.next() => match frame {
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     None | Some(Err(_) | Ok(Message::Close(_))) => return Ok(End::Disconnected),
                     _ => return Err(invalid("expected task-started before audio or finish-task")),
@@ -394,11 +485,17 @@ impl Task {
         let result = match connected {
             Ok((mut upstream, response)) => {
                 aisix_gateway::note_upstream_response(response.headers());
-                bounded(idle, None, upstream.send(UpMessage::Text(start)))
+                bounded(idle, None, upstream.send(Message::Text(start)))
                     .await?
                     .map_err(|err| self.upstream_io_error("write", err))?;
-                let result = self.relay(ws, &mut upstream, idle, &chain).await;
-                let _ = tokio::time::timeout(super::UPSTREAM_CLOSE_ACK, upstream.close(None)).await;
+                let model = self.model.clone();
+                let key = SessionKey::new(state, auth, &entry, &model);
+                let result = self.relay(ws, &mut upstream, idle, &chain, key).await;
+                let _ = tokio::time::timeout(
+                    super::UPSTREAM_CLOSE_ACK,
+                    upstream.send(Message::Close(None)),
+                )
+                .await;
                 result
             }
             Err(failure) => {
@@ -408,7 +505,7 @@ impl Task {
                     idle,
                     &client.request_id,
                     async {
-                        while let Some(Ok(frame)) = ws.recv().await {
+                        while let Some(Ok(frame)) = ws.next().await {
                             if matches!(frame, Message::Close(_)) {
                                 break;
                             }
@@ -441,14 +538,15 @@ impl Task {
             let text = match transcript {
                 Some(text) => text,
                 None => {
-                    decoded = crate::json_splice::collect_string_values(frame.as_bytes())
+                    decoded =
+                        crate::json_splice::collect_string_values_where(frame.as_bytes(), |path| {
+                            !is_protocol_value(path)
+                        })
                         .map_err(|_| invalid("task frame exceeds guardrail scan limits"))?;
                     &decoded
                 }
             };
-            if let Some((_, err)) =
-                guardrail_block_event(chain, &self.model, text, input, &mut self.hits).await
-            {
+            if let Some((_, err)) = guardrail_block_event(chain, &self.model, text, input).await {
                 return Err(err);
             }
         }
@@ -457,18 +555,20 @@ impl Task {
 
     async fn relay(
         &mut self,
-        ws: &mut WebSocket,
-        upstream: &mut tokio_tungstenite::WebSocketStream<HandedBack>,
+        ws: &mut ClientSocket,
+        upstream: &mut UpstreamSocket,
         idle: Option<Duration>,
         chain: &aisix_guardrails::GuardrailChain,
+        mut key: SessionKey<'_>,
     ) -> Result<End, ProxyError> {
         let mut started = false;
         let mut finish_sent = None;
         loop {
             let next = bounded(idle, finish_sent, async {
                 tokio::select! {
-                    frame = ws.recv() => super::Dir::FromClient(frame),
+                    frame = ws.next() => super::Dir::FromClient(frame),
                     frame = upstream.next() => super::Dir::FromUpstream(frame),
+                    err = key.revoked() => super::Dir::Revoked(err),
                 }
             })
             .await
@@ -480,10 +580,14 @@ impl Task {
                 }
             })?;
             match next {
+                super::Dir::Revoked(err) => {
+                    self.key_revoked = true;
+                    return Err(err);
+                }
                 super::Dir::FromClient(Some(Ok(frame))) => {
                     let outgoing = match frame {
                         Message::Binary(audio) if started && finish_sent.is_none() => {
-                            UpMessage::Binary(audio)
+                            Message::Binary(audio)
                         }
                         Message::Text(text) => {
                             let command: Value = serde_json::from_str(&text)
@@ -497,7 +601,7 @@ impl Task {
                                 return Err(invalid("expected finish-task for the active task"));
                             }
                             self.scan(chain, &text, None, true).await?;
-                            UpMessage::Text(text)
+                            Message::Text(text)
                         }
                         Message::Ping(_) | Message::Pong(_) => continue,
                         Message::Close(_) => return Ok(End::Disconnected),
@@ -507,7 +611,7 @@ impl Task {
                             ))
                         }
                     };
-                    let is_finish = matches!(outgoing, UpMessage::Text(_));
+                    let is_finish = matches!(outgoing, Message::Text(_));
                     bounded(idle, None, upstream.send(outgoing))
                         .await?
                         .map_err(|err| self.upstream_io_error("write", err))?;
@@ -516,7 +620,7 @@ impl Task {
                     }
                 }
                 super::Dir::FromClient(_) => return Ok(End::Disconnected),
-                super::Dir::FromUpstream(Some(Ok(UpMessage::Text(text)))) => {
+                super::Dir::FromUpstream(Some(Ok(Message::Text(text)))) => {
                     let event: Value = serde_json::from_str(&text)
                         .map_err(|_| upstream_error("invalid DashScope event"))?;
                     if event.pointer("/header/task_id").and_then(Value::as_str) != Some(&self.id) {
@@ -559,14 +663,7 @@ impl Task {
                                 .unwrap_or("DashScope task failed");
                             Some(End::Failed(ProxyError::Bridge(
                                 BridgeError::UpstreamInBand {
-                                    status: match code {
-                                        "BadRequest"
-                                        | "CLIENT_ERROR"
-                                        | "InvalidParameter"
-                                        | "NO_INPUT_AUDIO_ERROR"
-                                        | "NO_VALID_AUDIO_ERROR" => Some(400),
-                                        _ => None,
-                                    },
+                                    status: task_failed_status(code),
                                     message: format!("{code}: {message}"),
                                     parsed: None,
                                     wire: aisix_gateway::UpstreamWire::Unknown,
@@ -580,6 +677,10 @@ impl Task {
                             .capture
                             .take()
                             .map(|(content, cap)| (content.with_response(&text, cap), cap));
+                    } else if event.pointer("/payload/output/sentence/sentence_end")
+                        == Some(&json!(false))
+                    {
+                        // A partial result, repeated whole by each later one.
                     } else if let Some((content, cap)) = &mut self.capture {
                         content.append_response_frame(&text, *cap);
                     }
@@ -588,13 +689,11 @@ impl Task {
                         return Ok(end);
                     }
                 }
-                super::Dir::FromUpstream(Some(Ok(UpMessage::Ping(_) | UpMessage::Pong(_)))) => {
-                    continue
-                }
+                super::Dir::FromUpstream(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
                 super::Dir::FromUpstream(frame) => {
                     self.transport_detail = match frame {
                         Some(Err(err)) => return Err(self.upstream_io_error("read", err)),
-                        Some(Ok(UpMessage::Close(frame))) => Some(upstream_close_message(
+                        Some(Ok(Message::Close(frame))) => Some(upstream_close_message(
                             frame.as_ref().map(|f| (f.code.into(), f.reason.as_ref())),
                             /* include_reason */ false,
                         )),
@@ -718,7 +817,7 @@ impl Task {
                 .unwrap_or_default(),
             guardrail_blocked: result.as_ref().is_err_and(|e| e.is_guardrail_block()),
             applied_guardrails: usage::applied_guardrails(&self.audit),
-            guardrail_monitor_hits: self.hits.clone(),
+            guardrail_monitor_hits: usage::monitor_hits(&self.audit),
             guardrail_scores: usage::guardrail_scores(&self.audit),
             guardrail_enforced_hits: usage::enforced_hits(&self.audit),
             guardrail_bypassed_reason: usage::bypass_reason(&self.audit),
@@ -747,6 +846,7 @@ impl Task {
             &client.request_id,
             Some(&auth.entry.id),
             Some((&target.provider, &self.model)),
+            None,
             error,
             None,
             (!upstream_id.is_empty()).then_some(upstream_id.as_str()),
@@ -770,5 +870,57 @@ mod tests {
             End::after_write(Some(End::Finished), false),
             Some(End::Disconnected)
         ));
+    }
+
+    #[test]
+    fn a_control_frame_is_checked_without_the_values_the_protocol_fixes() {
+        let scanned = |frame: Value| {
+            crate::json_splice::collect_string_values_where(frame.to_string().as_bytes(), |path| {
+                !is_protocol_value(path)
+            })
+            .unwrap()
+        };
+        let run = |parameters: Value, input: Value| {
+            json!({
+                "header": {"action": "run-task", "task_id": "t", "streaming": "duplex"},
+                "payload": {
+                    "task_group": "audio", "task": "asr", "function": "recognition",
+                    "model": "fun-asr-realtime", "parameters": parameters, "input": input,
+                },
+            })
+        };
+        let usual = json!({
+            "format": "pcm", "sample_rate": 16000, "language_hints": ["zh", "en"], "vocabulary_id": "vocab-1",
+        });
+        assert_eq!(scanned(run(usual, json!({}))), "");
+        let other = scanned(run(json!({"note": "said"}), json!({"text": "spoken"})));
+        assert!(
+            other.contains("said") && other.contains("spoken"),
+            "{other}"
+        );
+        assert_eq!(
+            scanned(json!({
+                "header": {"event": "task-started", "task_id": "t", "attributes": {"note": "said"}},
+                "payload": {},
+            })),
+            "said"
+        );
+    }
+
+    #[test]
+    fn a_task_failure_is_classified_by_the_first_part_of_its_code() {
+        for (code, status) in [
+            ("Throttling.RateQuota", Some(429)),
+            ("Throttling", Some(429)),
+            ("InvalidApiKey", Some(401)),
+            ("InvalidParameter.DataInspection", Some(400)),
+            ("DataInspectionFailed", Some(400)),
+            ("Arrearage", Some(400)),
+            ("RequestTimeOut", Some(400)),
+            ("InternalError.Algo", None),
+            ("", None),
+        ] {
+            assert_eq!(task_failed_status(code), status, "{code}");
+        }
     }
 }

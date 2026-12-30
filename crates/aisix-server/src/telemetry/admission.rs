@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context};
@@ -8,14 +9,17 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use aisix_obs::UsageAdmission;
+use aisix_obs::{UsageAdmission, UsageRequest};
 
 use super::{
-    drop_batch, is_retryable, Metrics, RetrySchedule, SendFailure, TelemetryConfig, UsageEvent,
-    TELEMETRY_LOG_TARGET,
+    drop_batch, is_retryable, needs_admission, Metrics, RetrySchedule, SendFailure,
+    TelemetryConfig, UsageEvent, TELEMETRY_LOG_TARGET,
 };
 
 const LEGACY_ADMISSION_TTL: Duration = Duration::from_secs(60);
+
+/// Most logical requests the control plane decides in one call.
+const MAX_ADMISSION_REQUESTS: usize = 100;
 
 #[derive(Debug, Default)]
 pub(super) struct ClientState {
@@ -25,6 +29,8 @@ pub(super) struct ClientState {
     // starts to apply, does not leave the sender on the legacy wire.
     legacy_until: Option<Instant>,
     pub(super) failed: bool,
+    /// The last batch of requests ended without any response.
+    pub(super) unanswered: bool,
 }
 
 #[derive(Serialize)]
@@ -46,7 +52,8 @@ struct AdmissionAnswer {
 }
 
 /// Set the first decision for each pending request. Returns whether a new
-/// admission answer reached the sender.
+/// admission answer reached the sender. On `Err` the events still undecided
+/// have been dropped and counted; those decided before the failure stand.
 pub(super) async fn check(
     client: &reqwest::Client,
     cfg: &TelemetryConfig,
@@ -70,6 +77,34 @@ pub(super) async fn check(
         return Ok(false);
     }
 
+    let mut fresh = false;
+    for requests in pending.chunks(MAX_ADMISSION_REQUESTS) {
+        fresh |= decide(
+            client,
+            cfg,
+            metrics,
+            state,
+            events,
+            requests,
+            &mut schedule,
+            cancel,
+        )
+        .await?;
+    }
+    Ok(fresh)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn decide(
+    client: &reqwest::Client,
+    cfg: &TelemetryConfig,
+    metrics: &Metrics,
+    state: &mut ClientState,
+    events: &[&UsageEvent],
+    pending: &[(&Arc<UsageRequest>, &str)],
+    schedule: &mut RetrySchedule,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<bool, ()> {
     let answer = if state
         .legacy_until
         .is_some_and(|until| Instant::now() < until)
@@ -93,6 +128,7 @@ pub(super) async fn check(
             let failure = match post(client, &url, &request).await {
                 Ok(answer) => {
                     state.failed = false;
+                    schedule.note_answered();
                     if answer.as_ref().is_none_or(|answer| !answer.limited) {
                         state.legacy_until = Some(Instant::now() + LEGACY_ADMISSION_TTL);
                     }
@@ -110,12 +146,25 @@ pub(super) async fn check(
                 Ok(wait) => wait,
                 Err(reason) => {
                     state.failed = true;
-                    drop_batch(metrics, reason, events, batch_id, attempts, Some(&failure));
+                    state.unanswered = matches!(failure, SendFailure::NoResponse { .. });
+                    let undecided: Vec<_> = events
+                        .iter()
+                        .copied()
+                        .filter(|event| needs_admission(event))
+                        .collect();
+                    drop_batch(
+                        metrics,
+                        reason,
+                        &undecided,
+                        batch_id,
+                        attempts,
+                        Some(&failure),
+                    );
                     return Err(());
                 }
             };
             if attempts == 1 {
-                tracing::warn!(target: TELEMETRY_LOG_TARGET, %batch_id, count = events.len(), error = %failure, "telemetry batch failed; re-sending admission request");
+                tracing::warn!(target: TELEMETRY_LOG_TARGET, %batch_id, count = pending.len(), error = %failure, "telemetry batch failed; re-sending admission request");
             }
             schedule.wait(wait, cancel).await;
         }
@@ -139,6 +188,8 @@ async fn post(
     url: &str,
     request: &AdmissionRequest<'_>,
 ) -> Result<Option<AdmissionAnswer>, SendFailure> {
+    #[cfg(test)]
+    let _on_the_wire = super::tests::OnTheWire::enter();
     let response = client
         .post(url)
         .json(request)

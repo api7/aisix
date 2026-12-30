@@ -31,7 +31,9 @@
 //! `latency_mode=serial` waits unconditionally — the timeout row
 //! never fires.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aisix_core::models::{
@@ -298,7 +300,7 @@ impl BedrockGuardrail {
     async fn send(
         &self,
         source: GuardrailContentSource,
-        texts: &[String],
+        texts: &[&str],
     ) -> Result<ApplyGuardrailOutput, BedrockFailure> {
         if let Some(detail) = &self.unusable {
             return Err(BedrockFailure::ConfigError {
@@ -315,7 +317,7 @@ impl BedrockGuardrail {
         for text in texts {
             req = req.content(GuardrailContentBlock::Text(
                 GuardrailTextBlock::builder()
-                    .text(text)
+                    .text(*text)
                     .build()
                     .expect("GuardrailTextBlock requires text — set above"),
             ));
@@ -357,15 +359,23 @@ impl BedrockGuardrail {
     /// A real block on any piece returns immediately: callers must not
     /// lose that verdict by continuing with the rest.
     ///
-    /// `open` holds the calls one check has open to [`MAX_CONCURRENT_CALLS`].
-    async fn apply_split(
+    /// A failure on a part of a payload sent in parts is [`Self::apply_part`]'s.
+    async fn apply_split<'t>(
         &self,
         source: GuardrailContentSource,
-        texts: &[String],
-        open: &Semaphore,
-    ) -> Result<SplitOutcome, BedrockFailure> {
+        texts: &[&'t str],
+        check: &Check,
+    ) -> Result<SplitOutcome<'t>, BedrockFailure> {
         let sent = {
-            let _permit = open.acquire().await;
+            let _permit = check.open.acquire().await;
+            // Another part may have failed while this one waited.
+            if check.stopped.load(Ordering::Relaxed) {
+                return Ok(SplitOutcome::Allow {
+                    masked: as_sent(texts),
+                    counts: Default::default(),
+                    unplaced: None,
+                });
+            }
             self.send(source.clone(), texts).await
         };
         match sent {
@@ -374,7 +384,7 @@ impl BedrockGuardrail {
                 {
                     Some(outcome) => Ok(outcome),
                     None => {
-                        self.apply_groups(source, texts, &anonymized_counts(&resp), open)
+                        self.apply_groups(source, texts, &anonymized_counts(&resp), check)
                             .await
                     }
                 }
@@ -397,7 +407,7 @@ impl BedrockGuardrail {
                         unplaced: None,
                     };
                     for batch in batches {
-                        let part = Box::pin(self.apply_split(source.clone(), &batch, open)).await?;
+                        let part = self.apply_part(&source, &texts[batch], check).await?;
                         combined = match combined.merge(part) {
                             Some(c) => c,
                             None => return Ok(SplitOutcome::Block),
@@ -422,8 +432,8 @@ impl BedrockGuardrail {
                         "bedrock refused a payload already inside the batch budget; \
                          halving the content blocks",
                     );
-                    let a = Box::pin(self.apply_split(source.clone(), left, open)).await?;
-                    let b = Box::pin(self.apply_split(source.clone(), right, open)).await?;
+                    let a = self.apply_part(&source, left, check).await?;
+                    let b = self.apply_part(&source, right, check).await?;
                     return Ok(a.merge(b).unwrap_or(SplitOutcome::Block));
                 }
                 // One slot, still too large: divide its own text.
@@ -442,28 +452,33 @@ impl BedrockGuardrail {
                 }
                 let target = BEDROCK_REFUSAL_BATCH_CHARS.min(len.div_ceil(2));
                 let pieces = crate::chunk::chunk_text(only, target);
-                if pieces.len() < 2 {
+                let count = pieces.clone().count();
+                if count < 2 {
                     return Err(BedrockFailure::TooLarge { detail });
                 }
                 tracing::warn!(
                     guardrail_name = %self.row_name,
                     bedrock_guardrail_id = %self.guardrail_id,
-                    pieces = pieces.len(),
+                    pieces = count,
                     budget = BEDROCK_REFUSAL_BATCH_CHARS,
                     detail = %detail,
                     "bedrock refused a single content block as too large; splitting its text",
                 );
-                let mut rebuilt = String::with_capacity(only.len());
+                // The slot with its pieces' replacements, once there is one.
+                let mut rebuilt: Option<String> = None;
+                let mut at = 0;
                 let mut counts: std::collections::BTreeMap<String, u32> = Default::default();
                 let mut unplaced = None;
-                for piece in &pieces {
+                for piece in pieces {
+                    let start = at;
+                    at += piece.len();
                     if crate::chunk::is_blank(piece) {
-                        rebuilt.push_str(piece);
+                        if let Some(rebuilt) = &mut rebuilt {
+                            rebuilt.push_str(piece);
+                        }
                         continue;
                     }
-                    let piece_alone = std::slice::from_ref(piece);
-                    let part =
-                        Box::pin(self.apply_split(source.clone(), piece_alone, open)).await?;
+                    let part = self.apply_part(&source, &[piece], check).await?;
                     match part {
                         SplitOutcome::Block => return Ok(SplitOutcome::Block),
                         SplitOutcome::Allow {
@@ -481,15 +496,21 @@ impl BedrockGuardrail {
                                     for (k, v) in more {
                                         *counts.entry(k).or_insert(0) += v;
                                     }
-                                    rebuilt.push_str(m);
+                                    rebuilt
+                                        .get_or_insert_with(|| only[..start].to_owned())
+                                        .push_str(m);
                                 }
-                                _ => rebuilt.push_str(piece),
+                                _ => {
+                                    if let Some(rebuilt) = &mut rebuilt {
+                                        rebuilt.push_str(piece);
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 Ok(SplitOutcome::Allow {
-                    masked: vec![rebuilt],
+                    masked: vec![rebuilt.map_or(Cow::Borrowed(*only), Cow::Owned)],
                     counts,
                     unplaced,
                 })
@@ -498,16 +519,46 @@ impl BedrockGuardrail {
         }
     }
 
+    /// [`Self::apply_split`] for one part of a payload sent in parts. Failing
+    /// open, a part whose call failed goes out as it was and the outcomes of
+    /// the others stand; no further part is sent then, unless the part was
+    /// refused for its size, which says nothing about the others.
+    async fn apply_part<'t>(
+        &self,
+        source: &GuardrailContentSource,
+        texts: &[&'t str],
+        check: &Check,
+    ) -> Result<SplitOutcome<'t>, BedrockFailure> {
+        let unchecked = || SplitOutcome::Allow {
+            masked: as_sent(texts),
+            counts: Default::default(),
+            unplaced: None,
+        };
+        if check.stopped.load(Ordering::Relaxed) {
+            return Ok(unchecked());
+        }
+        match Box::pin(self.apply_split(source.clone(), texts, check)).await {
+            Err(failure) if self.fail_open_for(source) => {
+                if !matches!(failure, BedrockFailure::TooLarge { .. }) {
+                    check.stopped.store(true, Ordering::Relaxed);
+                }
+                let _ = check.bypass.set(self.handle_failure(failure, true));
+                Ok(unchecked())
+            }
+            answered => answered,
+        }
+    }
+
     /// Send the slots in [`groups`], for a mask whose outputs cannot be told
     /// apart by slot. The first group that blocks or fails decides. What AWS
     /// `found` in the slots together and in no group of them is `unplaced`.
-    async fn apply_groups(
+    async fn apply_groups<'t>(
         &self,
         source: GuardrailContentSource,
-        texts: &[String],
+        texts: &[&'t str],
         found: &std::collections::BTreeMap<String, u32>,
-        open: &Semaphore,
-    ) -> Result<SplitOutcome, BedrockFailure> {
+        check: &Check,
+    ) -> Result<SplitOutcome<'t>, BedrockFailure> {
         let mut combined = SplitOutcome::Allow {
             masked: Vec::new(),
             counts: Default::default(),
@@ -516,13 +567,13 @@ impl BedrockGuardrail {
         // A single slot has nothing to be told apart from.
         if let [only] = texts {
             combined = SplitOutcome::Allow {
-                masked: vec![only.clone()],
+                masked: vec![Cow::Borrowed(*only)],
                 counts: Default::default(),
                 unplaced: None,
             };
         } else {
             let calls: Vec<_> = groups(texts.len())
-                .map(|group| Box::pin(self.apply_split(source.clone(), &texts[group], open)))
+                .map(|group| self.apply_part(&source, &texts[group], check))
                 .collect();
             let mut answers = futures::stream::iter(calls).buffered(MAX_CONCURRENT_CALLS);
             while let Some(part) = answers.next().await {
@@ -579,12 +630,10 @@ impl BedrockGuardrail {
             // and we'd needlessly burn a call.
             return SegmentsOutcome::allow();
         }
-        // Empty texts are not in it.
-        let sent: Vec<String> = texts.iter().filter(|t| !t.is_empty()).cloned().collect();
         let outcome = self
             .apply_segments(source.clone(), std::slice::from_ref(&joined))
             .await;
-        if outcome.verdict != GuardrailVerdict::Allow {
+        if outcome.masked.is_none() && outcome.unplaced.is_none() {
             return outcome;
         }
         // Intervened for nothing it says it anonymized: a disposition that
@@ -593,11 +642,12 @@ impl BedrockGuardrail {
             (None, Some(unplaced)) => unplaced,
             _ => &outcome.counts,
         };
-        if (outcome.masked.is_some() || outcome.unplaced.is_some()) && named.is_empty() {
+        if named.is_empty() {
             return SegmentsOutcome::from_verdict(self.intervened());
         }
+        // Empty texts are not in it.
+        let sent: Vec<String> = texts.iter().filter(|t| !t.is_empty()).cloned().collect();
         let rewrites = match (&outcome.masked, &outcome.unplaced) {
-            (None, None) => return SegmentsOutcome::allow(),
             // A single text has nothing to be told apart from.
             (None, Some(_)) if sent.len() == 1 => return outcome,
             (Some(rewritten), None) => by_lines(&sent, &rewritten[0]),
@@ -629,7 +679,10 @@ impl BedrockGuardrail {
                 false => rewrites.next().unwrap_or_else(|| t.clone()),
             })
             .collect();
-        mask_outcome(texts, masked, outcome.counts, None)
+        SegmentsOutcome {
+            verdict: outcome.verdict,
+            ..mask_outcome(texts, masked, outcome.counts, None)
+        }
     }
 
     /// Segment-mode `ApplyGuardrail`: one content block per text slot,
@@ -646,17 +699,23 @@ impl BedrockGuardrail {
     ) -> SegmentsOutcome {
         let fail_open = self.fail_open_for(&source);
         // Whitespace-only slots are not sent; they keep their place as is.
-        let sent: Vec<String> = texts
+        let sent: Vec<&str> = texts
             .iter()
+            .map(String::as_str)
             .filter(|t| !crate::chunk::is_blank(t))
-            .cloned()
             .collect();
-        let open = Semaphore::new(MAX_CONCURRENT_CALLS);
-        match self.apply_split(source, &sent, &open).await {
+        let check = Check {
+            open: Semaphore::new(MAX_CONCURRENT_CALLS),
+            stopped: AtomicBool::new(false),
+            bypass: OnceLock::new(),
+        };
+        match self.apply_split(source, &sent, &check).await {
             Ok(SplitOutcome::Block) => SegmentsOutcome::from_verdict(self.intervened()),
             Ok(mut outcome) => {
+                let verdict = check.bypass.into_inner().unwrap_or(GuardrailVerdict::Allow);
                 if !outcome.rewrote(&sent) {
                     return SegmentsOutcome {
+                        verdict,
                         unplaced: outcome.take_unplaced(),
                         ..SegmentsOutcome::allow()
                     };
@@ -676,11 +735,14 @@ impl BedrockGuardrail {
                         if crate::chunk::is_blank(t) {
                             t.clone()
                         } else {
-                            masked.next().unwrap_or_else(|| t.clone())
+                            masked.next().map_or_else(|| t.clone(), Cow::into_owned)
                         }
                     })
                     .collect();
-                mask_outcome(texts, masked, counts, unplaced)
+                SegmentsOutcome {
+                    verdict,
+                    ..mask_outcome(texts, masked, counts, unplaced)
+                }
             }
             Err(failure) => SegmentsOutcome::from_verdict(self.handle_failure(failure, fail_open)),
         }
@@ -748,6 +810,16 @@ fn mask_outcome(
     }
 }
 
+/// What the calls one check takes share.
+struct Check {
+    /// Holds the calls open at a time to [`MAX_CONCURRENT_CALLS`].
+    open: Semaphore,
+    /// Whether a part failed in a way that the next would too.
+    stopped: AtomicBool,
+    /// The Bypass of the first part that went out unchecked.
+    bypass: OnceLock<GuardrailVerdict>,
+}
+
 /// The result of one `apply_split` call, carrying enough to rebuild a
 /// mask vector aligned with the slots it covered.
 ///
@@ -758,10 +830,10 @@ fn mask_outcome(
 /// merging two batches is appending their vectors, with no index
 /// arithmetic to get wrong.
 #[derive(Debug, PartialEq, Eq)]
-enum SplitOutcome {
+enum SplitOutcome<'t> {
     Block,
     Allow {
-        masked: Vec<String>,
+        masked: Vec<Cow<'t, str>>,
         /// Entity-type counts AWS reported, summed across every call the
         /// split took. Names only — never matched values (#932).
         counts: std::collections::BTreeMap<String, u32>,
@@ -770,18 +842,23 @@ enum SplitOutcome {
     },
 }
 
-impl SplitOutcome {
+/// `texts` as they were sent, for [`SplitOutcome::Allow`].
+fn as_sent<'t>(texts: &[&'t str]) -> Vec<Cow<'t, str>> {
+    texts.iter().copied().map(Cow::Borrowed).collect()
+}
+
+impl<'t> SplitOutcome<'t> {
     /// `None` when AWS anonymized the content and its outputs do not say how:
     /// not one per slot, or none that differs from what was sent.
     fn from_response(
         resp: &ApplyGuardrailOutput,
-        texts: &[String],
+        texts: &[&'t str],
         guardrail_id: &str,
         row_name: &str,
     ) -> Option<Self> {
         Some(match classify_response(resp, guardrail_id, row_name) {
             BedrockOutcome::Allow => Self::Allow {
-                masked: texts.to_vec(),
+                masked: as_sent(texts),
                 counts: Default::default(),
                 unplaced: None,
             },
@@ -789,7 +866,7 @@ impl SplitOutcome {
             BedrockOutcome::Mask(outputs) => {
                 if outputs.len() == texts.len() && outputs != texts {
                     Self::Allow {
-                        masked: outputs,
+                        masked: outputs.into_iter().map(Cow::Owned).collect(),
                         counts: anonymized_counts(resp),
                         unplaced: None,
                     }
@@ -847,7 +924,7 @@ impl SplitOutcome {
 
     /// Whether any slot came back rewritten, i.e. whether the write-back
     /// is worth doing at all.
-    fn rewrote(&self, texts: &[String]) -> bool {
+    fn rewrote(&self, texts: &[&str]) -> bool {
         match self {
             Self::Block => false,
             Self::Allow { masked, .. } => masked.len() == texts.len() && masked != texts,
@@ -861,21 +938,21 @@ impl SplitOutcome {
 /// A slot longer than the budget on its own becomes its own batch — it
 /// cannot be made smaller by grouping, and `apply_split` divides its
 /// text instead.
-fn batch_by_chars(texts: &[String], budget: usize) -> Vec<Vec<String>> {
-    let mut batches: Vec<Vec<String>> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
+fn batch_by_chars(texts: &[&str], budget: usize) -> Vec<std::ops::Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
     let mut used = 0usize;
-    for text in texts {
+    for (i, text) in texts.iter().enumerate() {
         let len = text.chars().count();
-        if !current.is_empty() && used + len > budget {
-            batches.push(std::mem::take(&mut current));
+        if i > start && used + len > budget {
+            batches.push(start..i);
+            start = i;
             used = 0;
         }
         used += len;
-        current.push(text.clone());
     }
-    if !current.is_empty() {
-        batches.push(current);
+    if start < texts.len() {
+        batches.push(start..texts.len());
     }
     batches
 }
@@ -1112,6 +1189,12 @@ impl BedrockFailure {
             // exception code (AccessDeniedException, ValidationException,
             // …) so the failure log is greppable.
             let detail = format!("{:?}", svc.err());
+            // An exhausted per-second quota names text units as a refusal for
+            // size does ("... policy text units per second limit exceeded"),
+            // but smaller pieces would only spend more of it.
+            if detail.to_ascii_lowercase().contains("per second") {
+                return Self::Throttled;
+            }
             // Size first, and by MESSAGE rather than by exception type:
             // AWS's per-request ceiling is a service quota, so the
             // refusal arrives as a ValidationException in the documented
@@ -1992,16 +2075,94 @@ mod tests {
         }
     }
 
+    /// `fail_open: true`: a part of a divided payload whose call fails goes
+    /// out as it was, beside the masks and blocks of the other parts.
+    #[tokio::test]
+    async fn failing_open_on_one_part_keeps_what_the_others_found() {
+        struct R;
+        impl wiremock::Respond for R {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let blocks = body["content"].as_array().unwrap();
+                let text = blocks[0]["text"]["text"].as_str().unwrap();
+                if blocks.len() > 1 || (text.contains("a@b.c") && text.contains("outage")) {
+                    return ResponseTemplate::new(400)
+                        .append_header("x-amzn-errortype", "ValidationException")
+                        .set_body_json(json!({ "message": "exceeds the maximum input size" }));
+                }
+                if text.contains("outage") {
+                    return ResponseTemplate::new(403)
+                        .append_header("x-amzn-errortype", "AccessDeniedException")
+                        .set_body_json(json!({ "message": "no" }));
+                }
+                let masked = text.replace("a@b.c", "{EMAIL}");
+                ResponseTemplate::new(200).set_body_json(match masked == text {
+                    true => json!({ "action": "NONE", "outputs": [], "assessments": [] }),
+                    false => anonymized_body(vec![&masked]),
+                })
+            }
+        }
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(R)
+            .mount(&server)
+            .await;
+        let texts = ["mail to a@b.c", "outage today"].map(str::to_owned);
+        let masked = Some(vec![
+            "mail to {EMAIL}".to_owned(),
+            "outage today".to_owned(),
+        ]);
+        let source = GuardrailContentSource::Input;
+
+        let open = build_with_endpoint(server.uri(), true);
+        for out in [
+            open.apply_segments(source.clone(), &texts).await,
+            open.apply_joined(source.clone(), &texts).await,
+        ] {
+            assert_eq!(out.verdict.bypass_reason(), Some("bedrock_config_error"));
+            assert_eq!(out.masked, masked);
+        }
+        let closed = build_with_endpoint(server.uri(), false);
+        let out = closed.apply_segments(source, &texts).await;
+        assert!(out.verdict.is_block() && out.masked.is_none(), "{out:?}");
+    }
+
+    /// An exhausted per-second quota is a throttle, though it names text
+    /// units: sending the content again in pieces spends more of it.
+    #[tokio::test]
+    async fn a_text_unit_rate_refusal_is_a_throttle_and_not_split() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/guardrail/.+/apply$"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "__type": "ThrottlingException",
+                "message": "Content filter policy text units per second limit exceeded"
+            })))
+            .mount(&server)
+            .await;
+        let g = build_with_endpoint(server.uri(), true);
+        let texts = ["first text", "second text"].map(str::to_owned);
+        let out = g
+            .apply_segments(GuardrailContentSource::Input, &texts)
+            .await;
+        assert_eq!(out.verdict.bypass_reason(), Some("bedrock_throttled"));
+        for request in server.received_requests().await.unwrap() {
+            let body = String::from_utf8(request.body).unwrap();
+            assert!(
+                body.contains("first text") && body.contains("second text"),
+                "split: {body}"
+            );
+        }
+    }
+
     #[test]
     fn batching_keeps_slots_whole_and_ordered() {
-        let texts: Vec<String> = vec!["a".repeat(60), "b".repeat(60), "c".repeat(10)];
-        let batches = batch_by_chars(&texts, 100);
-        assert_eq!(batches.len(), 2, "60+60 exceeds 100, so it must split");
-        assert_eq!(batches.concat(), texts, "no slot may be lost or reordered");
+        let (a, b, c) = ("a".repeat(60), "b".repeat(60), "c".repeat(10));
+        // 60+60 exceeds 100, so it must split; every slot is in one batch.
+        assert_eq!(batch_by_chars(&[&a, &b, &c], 100), [0..1, 1..3]);
         // A slot bigger than the budget becomes its own batch rather than
         // being dropped — apply_split divides its text instead.
-        let huge = vec!["z".repeat(500)];
-        assert_eq!(batch_by_chars(&huge, 100).len(), 1);
+        assert_eq!(batch_by_chars(&[&"z".repeat(500)], 100).len(), 1);
     }
 
     /// Happy-path: Bedrock returns `action=NONE` → Allow. This is the

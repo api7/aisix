@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use aisix_core::models::guardrail::HeadroomConfig;
 use bytes::{Bytes, BytesMut};
 use reqwest::{Client, Request, RequestBuilder, Response, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{BridgeError, ChatFormat, Role};
@@ -158,6 +158,7 @@ struct Context {
     observer: Arc<dyn Observer>,
     streaming: bool,
     question: OnceLock<String>,
+    auto_cache_markers: OnceLock<()>,
 }
 
 tokio::task_local! {
@@ -181,6 +182,7 @@ pub async fn scope<T>(
                 observer,
                 streaming,
                 question: OnceLock::new(),
+                auto_cache_markers: OnceLock::new(),
             }),
             future,
         )
@@ -211,6 +213,14 @@ pub fn note_question(req: &ChatFormat) {
     if let Some(text) = text.filter(|text| !text.is_empty()) {
         let _ = CURRENT.try_with(|context| context.question.set(text.to_owned()));
     }
+}
+
+/// Say that the cache breakpoints on the outbound messages are the gateway's
+/// own, added because the caller sent none. They mark the end of the whole
+/// history, so reading them as the caller's would leave nothing to compress;
+/// they are to cache the compressed prompt.
+pub fn note_auto_cache_markers() {
+    let _ = CURRENT.try_with(|context| context.auto_cache_markers.set(()));
 }
 
 enum Outbound {
@@ -311,6 +321,7 @@ pub async fn marker_free_body(wire: Wire, model: &str, bytes: Bytes) -> Result<B
         observer: Arc::clone(&context.observer),
         streaming: true,
         question: context.question.clone(),
+        auto_cache_markers: context.auto_cache_markers.clone(),
     });
     if let Some((body, _)) = compress(&context, wire, model, &bytes).await? {
         context.observer.outbound(wire, body.clone());
@@ -352,9 +363,12 @@ async fn compress(
     let original = serde_json::from_slice(bytes).map_err(|_| {
         BridgeError::Config("could not decode outbound JSON for compression".into())
     })?;
-    let Some(transcript) =
-        transcript::Transcript::new(wire, original, context.question.get().map(String::as_str))
-    else {
+    let Some(transcript) = transcript::Transcript::new(
+        wire,
+        original,
+        context.question.get().map(String::as_str),
+        context.auto_cache_markers.get().is_some(),
+    ) else {
         return Ok(None);
     };
     let redrive = wire.allows_redrive()
@@ -369,25 +383,37 @@ async fn compress(
     } else {
         wire
     };
-    let payload = transcript.payload(model, relay_wire, redrive);
     context.observer.compression_started();
     let result = async {
-        let mut answer: CompressAnswer = call(&context.policy, Phase::Compress, &payload).await?;
+        let answer: CompressAnswer = call(
+            &context.policy,
+            Phase::Compress,
+            &transcript.payload(model, relay_wire, redrive),
+        )
+        .await?;
         if answer.compression_skipped {
             return Err(Failure::Skipped);
         }
         let owes_redrive = answer.obligations.as_slice() == ["redrive"];
         let valid_obligations = answer.obligations.is_empty() || (redrive && owes_redrive);
-        let has_markers = !answer.ccr_hashes.is_empty();
+        // Headroom also names the markers the history already held.
+        let valid_markers = if owes_redrive {
+            !answer.ccr_hashes.is_empty()
+        } else {
+            answer
+                .ccr_hashes
+                .iter()
+                .all(|hash| transcript.sent_hash(hash))
+        };
         if answer.wire_shape != relay_wire.shape()
             || answer.turn_id.trim().is_empty()
             || answer.turn_id.len() > 128
             || !valid_obligations
-            || owes_redrive != has_markers
+            || !valid_markers
         {
             return Err(Failure::InvalidAnswer);
         }
-        let body = transcript.compressed(&payload, &answer.body, relay_wire, owes_redrive)?;
+        let body = transcript.compressed(&answer.body, relay_wire, owes_redrive)?;
         let stats = Compression {
             before: answer.tokens_before,
             after: answer.tokens_after,
@@ -395,14 +421,25 @@ async fn compress(
                 .tokens_saved
                 .unwrap_or_else(|| answer.tokens_before.saturating_sub(answer.tokens_after)),
         };
-        let turn = owes_redrive.then(|| Turn {
-            context: Arc::clone(context),
-            id: answer.turn_id,
-            wire,
-            responses_view: (wire != relay_wire)
-                .then(|| responses_view::TurnView::new(answer.body["messages"].take())),
-            provider_deadline: None,
-        });
+        let mut turn = None;
+        if owes_redrive {
+            let responses_view = (wire != relay_wire)
+                .then(|| {
+                    answer.body["messages"]
+                        .as_array()
+                        .ok_or(Failure::InvalidAnswer)
+                })
+                .transpose()?
+                .map(|rows| responses_view::TurnView::new(rows))
+                .transpose()?;
+            turn = Some(Turn {
+                context: Arc::clone(context),
+                id: answer.turn_id,
+                wire,
+                responses_view,
+                provider_deadline: None,
+            });
+        }
         Ok((body, turn, stats))
     }
     .await;
@@ -426,7 +463,7 @@ async fn compress(
 async fn call<T: serde::de::DeserializeOwned>(
     policy: &Policy,
     phase: Phase,
-    payload: &Value,
+    payload: &impl Serialize,
 ) -> Result<T, Failure> {
     static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
     let client = CLIENT
@@ -488,7 +525,6 @@ async fn read_capped(mut response: Response) -> Result<Bytes, BodyReadError> {
 enum RelayAnswer {
     Done {
         turn_id: String,
-        response: Option<Value>,
     },
     Redrive {
         turn_id: String,
@@ -578,7 +614,7 @@ async fn run_turn(
                     {
                         crate::response_tap::note_partial_success_body(&saved.headers, &prefix);
                     }
-                    crate::upstream_body_read_error(&error)
+                    crate::upstream_body_read_error(&error, started)
                 }
                 BodyReadError::TooLarge => {
                     BridgeError::UpstreamDecode(format!("response exceeds {RESPONSE_LIMIT} bytes"))
@@ -610,56 +646,42 @@ async fn run_turn(
             "latency_ms": held.elapsed.as_millis(), "usage": usage, "response": relay_response,
         });
         let error = |failure| bridge_error(Phase::Relay, failure);
-        let answer: RelayAnswer = call(&turn.context.policy, Phase::Relay, &payload)
-            .await
-            .map_err(error)?;
-        match answer {
-            RelayAnswer::Done { turn_id, response } if turn_id == turn.id => {
-                if response.as_ref().is_some_and(|v| !v.is_object()) {
-                    return Err(error(Failure::InvalidAnswer));
-                }
-                if held
-                    .response
-                    .as_ref()
-                    .is_some_and(|v| transcript::calls_retrieve(turn.wire, v))
-                    || response.as_ref().is_some_and(|v| {
-                        let wire = if turn.responses_view.is_some() {
-                            Wire::Chat
-                        } else {
-                            turn.wire
-                        };
-                        transcript::calls_retrieve(wire, v)
-                    })
-                {
-                    return Err(error(Failure::Unfinished));
-                }
-                // The latest provider answer owns its usage and response fields.
-                // Intermediate usage is accounted for independently.
-                let mut bytes = bytes;
-                if turn.wire == Wire::Responses {
-                    if let Some(answer) = held.response.as_mut() {
-                        if transcript::remove_retrieval_declaration(answer) {
-                            saved.headers.remove(http::header::CONTENT_LENGTH);
-                            bytes = crate::json_body(answer)
-                                .map_err(|_| error(Failure::InvalidAnswer))?;
-                        }
+        let answer: Result<RelayAnswer, _> =
+            call(&turn.context.policy, Phase::Relay, &payload).await;
+        let retrieves = held
+            .response
+            .as_ref()
+            .is_some_and(|v| transcript::calls_retrieve(turn.wire, v));
+        if !retrieves {
+            // The model finished without asking for an original, so this
+            // answer is the caller's whatever Headroom made of it.
+            if let Err(failure) = answer {
+                tracing::warn!(guardrail = %turn.context.policy.name, error = %failure, "Headroom response relay failed after a finished answer");
+            }
+            // The latest provider answer owns its usage and response fields.
+            // Intermediate usage is accounted for independently.
+            let mut bytes = bytes;
+            if turn.wire == Wire::Responses {
+                if let Some(answer) = held.response.as_mut() {
+                    if transcript::remove_retrieval_declaration(answer) {
+                        saved.headers.remove(http::header::CONTENT_LENGTH);
+                        bytes =
+                            crate::json_body(answer).map_err(|_| error(Failure::InvalidAnswer))?;
                     }
                 }
-                held.response.take();
-                return Ok(saved.into_response(bytes));
+            }
+            held.response.take();
+            return Ok(saved.into_response(bytes));
+        }
+        match answer.map_err(error)? {
+            RelayAnswer::Done { turn_id } if turn_id == turn.id => {
+                return Err(error(Failure::Unfinished));
             }
             RelayAnswer::Redrive {
                 turn_id,
                 round: next_round,
                 request: next,
-            } if turn_id == turn.id
-                && next_round == round + 1
-                && next_round <= MAX_REDRIVES
-                && held
-                    .response
-                    .as_ref()
-                    .is_some_and(|v| transcript::calls_retrieve(turn.wire, v)) =>
-            {
+            } if turn_id == turn.id && next_round == round + 1 && next_round <= MAX_REDRIVES => {
                 let response = held
                     .response
                     .as_ref()
@@ -668,7 +690,7 @@ async fn run_turn(
                     (&turn.responses_view, projected.as_ref())
                 {
                     let (body, view) = view
-                        .redrive(held.request, response, projected, next)
+                        .redrive(held.request, response, projected, &next)
                         .map_err(error)?;
                     (body, Some(view))
                 } else {

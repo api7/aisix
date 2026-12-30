@@ -161,6 +161,7 @@ pub(crate) const POSTURE: &[(&str, Posture)] = &[
     ),
     // --- content-bearing surfaces --------------------------------------
     ("/v1beta/models/*model_action", Posture::Enforced),
+    ("/v1/models/*model_action", Posture::Enforced),
     (
         "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action",
         Posture::Enforced,
@@ -330,7 +331,10 @@ const CENSUS_SIGNING_SECRET: &str = "census-signing-secret-0123456789abcdef";
 fn census_file_id() -> String {
     crate::job_ids::IdSigner::new(CENSUS_SIGNING_SECRET.as_bytes()).sign_id(
         "file-census",
-        "census-openai",
+        &crate::job_ids::JobModel {
+            name: "census-openai".into(),
+            id: None,
+        },
         &crate::job_ids::Owner {
             key_id: "ak-census".into(),
             team_id: None,
@@ -641,6 +645,7 @@ pub(crate) fn fixture(surface: &str) -> Option<Request<Body>> {
 
     Some(match surface {
         "/v1beta/models/*model_action" => json("/v1beta/models/census-openai:generateContent",serde_json::json!({"contents":[{"parts":[{"text":""}]}]})),
+        "/v1/models/*model_action" => json("/v1/models/census-openai:generateContent",serde_json::json!({"contents":[{"parts":[{"text":""}]}]})),
         "/v1beta1/projects/:project/locations/:location/publishers/google/models/*model_action" => json("/v1beta1/projects/test/locations/us/publishers/google/models/census-openai:streamGenerateContent?alt=sse",serde_json::json!({"contents":[{"parts":[{"text":""}]}]})),
         "/v1/chat/completions" => json(
             surface,

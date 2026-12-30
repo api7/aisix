@@ -87,6 +87,9 @@ pub struct CallError {
     pub source: ProxyError,
     pub rate_limited: bool,
     pub provider_key_id: String,
+    /// What the call cost although it failed: the upstream answered, and
+    /// broke off while generating. Its slot is the caller's to set.
+    pub billed: Option<Box<PanelOutcome>>,
 }
 
 impl From<BridgeError> for CallError {
@@ -95,6 +98,7 @@ impl From<BridgeError> for CallError {
             source: ProxyError::Bridge(source),
             rate_limited: false,
             provider_key_id: String::new(),
+            billed: None,
         }
     }
 }
@@ -223,6 +227,7 @@ impl ModelCaller for ProxyModelCaller<'_> {
                         source,
                         rate_limited: false,
                         provider_key_id: String::new(),
+                        billed: None,
                     });
                 }
             }
@@ -265,6 +270,7 @@ impl ModelCaller for ProxyModelCaller<'_> {
                     source: error,
                     rate_limited: false,
                     provider_key_id: String::new(),
+                    billed: None,
                 };
             }
             tracing::warn!(member = %target, %error, "ensemble sub-call rate limited");
@@ -275,6 +281,7 @@ impl ModelCaller for ProxyModelCaller<'_> {
                 )),
                 rate_limited: true,
                 provider_key_id: String::new(),
+                billed: None,
             }
         };
         let mut reservation = reserve_ensemble(
@@ -356,18 +363,25 @@ impl ModelCaller for ProxyModelCaller<'_> {
                 effective.estimated,
             ))
             .await;
-        Ok(ModelCallOutcome {
+        let outcome = ModelCallOutcome {
             provider_key_id: pk_entry.id.clone(),
             response,
             effective_usage: effective.usage,
             usage_estimated: effective.estimated,
-        })
+        };
+        if let Some(failure) = outcome.response.failure() {
+            let mut error = CallError::from(failure);
+            error.provider_key_id.clone_from(&pk_entry.id);
+            error.billed = Some(Box::new(PanelOutcome::of(0, target, &outcome)));
+            return Err(error);
+        }
+        Ok(outcome)
     }
 }
 
 /// Per successful panel member: which model answered and what it cost.
 /// Consumed by the dispatch layer to emit one usage event per sub-call.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PanelOutcome {
     /// The member's slot in the configured panel — its row's `attempt_index`.
     pub slot: u32,
@@ -397,8 +411,8 @@ impl PanelOutcome {
     }
 }
 
-/// A panel member or judge call that failed. It earns a zero-token usage row
-/// of its own, the same shape a failed routing attempt gets.
+/// A panel member or judge call that failed. It earns a usage row of its own,
+/// the same shape a failed routing attempt gets: zero tokens, unless `billed`.
 #[derive(Debug, Clone)]
 pub struct SubcallFailure {
     /// The member's panel slot, or the panel size for the judge.
@@ -413,6 +427,19 @@ pub struct SubcallFailure {
     pub latency_ms: u32,
     /// Whether the call reached the upstream.
     pub dispatched: bool,
+    /// See [`CallError::billed`].
+    pub billed: Option<Box<PanelOutcome>>,
+}
+
+/// Every sub-call the upstream billed: the members that answered, and the
+/// failed calls it broke off after generating part of the answer.
+pub(crate) fn billed_calls<'a>(
+    panel: &'a [PanelOutcome],
+    failed: impl IntoIterator<Item = &'a SubcallFailure>,
+) -> impl Iterator<Item = &'a PanelOutcome> {
+    panel
+        .iter()
+        .chain(failed.into_iter().filter_map(|f| f.billed.as_deref()))
 }
 
 impl SubcallFailure {
@@ -423,12 +450,18 @@ impl SubcallFailure {
         err: &CallError,
         started: Instant,
     ) -> Self {
-        match &err.source {
+        let mut failure = match &err.source {
             ProxyError::Bridge(source) => {
                 Self::new(index, kind, model, source, err.rate_limited, started)
             }
             error => Self::admission_refusal(index, kind, model, error, started),
+        };
+        failure.provider_key_id.clone_from(&err.provider_key_id);
+        failure.billed.clone_from(&err.billed);
+        if let Some(billed) = &mut failure.billed {
+            billed.slot = index;
         }
+        failure
     }
 
     pub(crate) fn admission_refusal(
@@ -448,6 +481,7 @@ impl SubcallFailure {
             error_message: crate::attempt::gateway_error_message(error),
             latency_ms: crate::attempt::ms_since(started),
             dispatched: false,
+            billed: None,
         }
     }
 
@@ -476,6 +510,7 @@ impl SubcallFailure {
             error_message: crate::attempt::attempt_error_message(err),
             latency_ms: crate::attempt::ms_since(started),
             dispatched: !rate_limited && err.reached_upstream(),
+            billed: None,
         }
     }
 }
@@ -586,7 +621,7 @@ pub enum EnsembleError {
         panel: Vec<PanelOutcome>,
         failed: Vec<SubcallFailure>,
         /// The judge call's own failure row.
-        judge: SubcallFailure,
+        judge: Box<SubcallFailure>,
     },
 }
 
@@ -650,9 +685,7 @@ pub(crate) async fn run_ensemble_panel(
             ).await;
             let result = result.map_err(|err| {
                 tracing::warn!(panel_model = %model, error = %err.source, "ensemble panel member failed");
-                let mut failure = SubcallFailure::from_call(slot, "panel", &model, &err, started);
-                failure.provider_key_id = err.provider_key_id;
-                failure
+                SubcallFailure::from_call(slot, "panel", &model, &err, started)
             });
             progress.record_panel(match &result {
                 Ok(outcome) => Ok(PanelOutcome::of(slot, &model, outcome)),
@@ -743,19 +776,18 @@ pub async fn run_ensemble(
         // Carry the (already-billed) panel survivors out on the judge
         // failure so the dispatch layer commits + emits them too.
         Err(err) => {
-            let mut judge = SubcallFailure::from_call(
+            let judge = SubcallFailure::from_call(
                 judge_index,
                 "judge",
                 &config.judge.model,
                 &err,
                 judge_started,
             );
-            judge.provider_key_id = err.provider_key_id;
             return Err(EnsembleError::Judge {
                 source: err.source,
                 panel,
                 failed,
-                judge,
+                judge: Box::new(judge),
             });
         }
     };
@@ -790,7 +822,7 @@ fn panel_request(req: &ChatFormat, member: &PanelMember) -> ChatFormat {
     out.stream = Some(false);
     // A streaming caller's `stream_options` would reach a non-streaming
     // upstream call, which OpenAI-protocol upstreams refuse.
-    out.extra.remove("stream_options");
+    out.extra.shift_remove("stream_options");
     out
 }
 
@@ -804,12 +836,7 @@ pub(crate) fn judge_request(
         .synthesis_prompt
         .as_deref()
         .unwrap_or(DEFAULT_SYNTHESIS_TEMPLATE);
-    let prompt = template
-        .replace(
-            "{original_request}",
-            &render_original_request(&req.messages),
-        )
-        .replace("{labeled_candidates}", &label_candidates(candidates));
+    let prompt = fill_template(template, &req.messages, candidates);
 
     let mut out = ChatFormat::new(judge.model.clone(), vec![ChatMessage::user(prompt)]);
     if let Some(effort) = req.extra.get("reasoning_effort") {
@@ -819,6 +846,32 @@ pub(crate) fn judge_request(
     out.thoughts_requested = req.thoughts_requested;
     out.temperature = Some(JUDGE_TEMPERATURE);
     out.stream = Some(false);
+    out
+}
+
+/// `template` with its placeholders filled. Read once, left to right: text
+/// filled in is not searched, so a conversation that contains a placeholder
+/// reaches the judge as it was written.
+fn fill_template(template: &str, messages: &[ChatMessage], candidates: &[ChatResponse]) -> String {
+    const REQUEST: &str = "{original_request}";
+    const CANDIDATES: &str = "{labeled_candidates}";
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix(REQUEST) {
+            out.push_str(&render_original_request(messages));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(CANDIDATES) {
+            out.push_str(&label_candidates(candidates));
+            rest = after;
+        } else {
+            out.push('{');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -890,6 +943,7 @@ async fn call_with_optional_timeout(
                 provider_key_id: caller
                     .provider_key_id_after_timeout(target)
                     .unwrap_or_default(),
+                billed: None,
             }),
         },
         None => caller.call(target, req).await,
@@ -1273,5 +1327,41 @@ mod tests {
         assert!(judge_prompt.starts_with("PICK BEST."));
         assert!(judge_prompt.contains("which?"));
         assert!(judge_prompt.contains("alpha"));
+    }
+
+    /// Text filled into the template is not itself read as a template: a
+    /// placeholder a caller or a candidate wrote reaches the judge as text.
+    #[tokio::test]
+    async fn a_placeholder_in_the_conversation_reaches_the_judge_as_written() {
+        let caller = MockCaller::new()
+            .on("a", vec![ok("a", "alpha {original_request}")])
+            .on("judge", vec![ok("judge", "done")]);
+        let cfg = config(
+            r#"{"panel":[{"model":"a"}],"judge":{"model":"judge","synthesis_prompt":"{x} A={labeled_candidates} Q={original_request} {"}}"#,
+        );
+
+        run_ensemble(
+            &user_request("what does {labeled_candidates} mean?"),
+            &cfg,
+            &caller,
+            &EnsembleProgress::default(),
+        )
+        .await
+        .unwrap();
+
+        let judge_prompt = caller.calls_to("judge")[0].messages[0]
+            .content_str()
+            .to_string();
+        assert!(judge_prompt.starts_with("{x} A="), "{judge_prompt}");
+        assert!(judge_prompt.ends_with(" {"), "{judge_prompt}");
+        assert!(
+            judge_prompt.contains("alpha {original_request}"),
+            "{judge_prompt}"
+        );
+        assert!(
+            judge_prompt.contains("what does {labeled_candidates} mean?"),
+            "{judge_prompt}"
+        );
+        assert_eq!(judge_prompt.matches("alpha").count(), 1, "{judge_prompt}");
     }
 }

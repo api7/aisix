@@ -123,7 +123,7 @@ fn connect_error(err: reqwest::Error) -> A2aError {
     } else {
         "failed to send request to upstream A2A agent"
     };
-    A2aError::Connect(transport_detail(&err, phase))
+    A2aError::Connect(transport_detail(&err, phase).never_connected(err.is_connect()))
 }
 
 fn read_error(err: reqwest::Error) -> A2aError {
@@ -432,10 +432,9 @@ impl HttpBridge {
     /// The gateway credential and the forward can name the same slot: an
     /// operator who lists `authorization` in `forward_client_headers` is
     /// choosing the caller's own credential over the gateway's, and the agent
-    /// must receive exactly one of them. `reqwest`'s `header` APPENDS, so
-    /// suppressing the gateway's is the only way to keep a single value on the
-    /// wire — the claimed set is read before anything fills a slot, so the
-    /// suppression and the delivery cannot disagree.
+    /// must receive exactly one of them, whichever slot either is in.
+    /// `reqwest`'s `header` APPENDS, so the gateway's is not added rather than
+    /// replaced.
     fn prepare(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         use aisix_gateway::response_tap::{
             note_sse_credential, note_sse_credential_headers, SseCredential,
@@ -443,15 +442,15 @@ impl HttpBridge {
 
         note_sse_credential(SseCredential::Url(&self.upstream.url));
         let forwarded = &self.forwarded_client_headers;
-        let claims = |name: &str| forwarded.iter().any(|(n, _)| n.as_str() == name);
+        let replaced = aisix_core::brings_api_credential(forwarded);
         let req = req.header(VERSION_HEADER, self.upstream.protocol_version.as_wire_str());
         let req = match &self.upstream.auth {
             A2aAuth::None => req,
-            A2aAuth::Bearer(token) if !claims("authorization") => {
+            A2aAuth::Bearer(token) if !replaced => {
                 note_sse_credential(SseCredential::Secret(token));
                 req.bearer_auth(token)
             }
-            A2aAuth::ApiKey(key) if !claims(API_KEY_HEADER) => {
+            A2aAuth::ApiKey(key) if !replaced => {
                 note_sse_credential(SseCredential::Secret(key));
                 req.header(API_KEY_HEADER, key)
             }

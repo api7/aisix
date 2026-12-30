@@ -762,11 +762,11 @@ describe("a realtime session the upstream never let start", () => {
     });
 
     test.for([
-      { model: "idle-no-frames", frames: 0, outcome: "failure" },
-      { model: "idle-after-open", frames: 1, outcome: "success" },
+      { model: "idle-no-frames", frames: 0, outcome: "failure", source: "upstream" },
+      { model: "idle-after-open", frames: 1, outcome: "success", source: "aisix" },
     ] as const)(
       "a stream idle deadline for $model records request 504 and one deployment $outcome",
-      async ({ model, frames, outcome }) => {
+      async ({ model, frames, outcome, source }) => {
         if (!etcdReachable) return;
         const got = await session(model);
         expect(got.frames).toHaveLength(frames);
@@ -776,6 +776,9 @@ describe("a realtime session the upstream never let start", () => {
         expect(ended.get("status_code")).toBe("504");
         expect(ended.get("error_class")).toBe("timeout");
         expect(await metric("aisix_requests_total", { model, status: "504" })).toBe(1);
+        expect(
+          await metric("aisix_proxy_requests_total", { model, status: "504", error_source: source }),
+        ).toBe(1);
         await expectDeployment(model, outcome);
       },
     );

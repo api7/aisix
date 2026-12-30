@@ -4,15 +4,17 @@
 //! Authenticates on connect, resolves the target Model from `?model=`,
 //! opens the provider WebSocket and relays frames bidirectionally.
 //!
-//! The relay is verbatim with one exception, `session.model` — see
-//! [`restamp_session_model_out`] and its mirror.
+//! The relay is verbatim with one exception, the model a session names — see
+//! [`restamp_session_model_out`] and its mirror, and
+//! [`force_transcription_model`].
 //!
 //! ## Protocol scope
 //!
 //! v1 relays the **OpenAI Realtime wire protocol**: adapter `openai`
 //! (api.openai.com and any OpenAI-compatible `api_base`, which covers
-//! xAI-style vendors) and `azure-openai` (`{base}/openai/realtime
-//! ?api-version=…&deployment=…`, `api-key` header). Gemini Live / AWS
+//! xAI-style vendors) and `azure-openai` (`{base}/openai/v1/realtime
+//! ?model=…`, or `{base}/openai/realtime?api-version=…&deployment=…` for a
+//! dated `api_version` or a beta client; `api-key` header). Gemini Live / AWS
 //! Bedrock speak entirely different session/event models and need a
 //! cross-protocol translation layer (LiteLLM ships those as dedicated
 //! per-provider `transform_realtime_request/response` modules) — that is
@@ -25,6 +27,14 @@
 //! events: a client that sends the beta opt-in — as the `openai-beta`
 //! header, or as the `openai-beta.realtime-v1` subprotocol item that the
 //! browser flow uses — has it forwarded upstream, and nothing else does.
+//!
+//! ## Transcription sessions
+//!
+//! `intent` is forwarded. OpenAI and Azure's v1 route open a transcription
+//! session for `intent=transcription` only when the URL names no model, so it
+//! is left out there and the session's transcription configuration names it
+//! instead ([`force_transcription_model`]). `model` stays required on the
+//! gateway: it is what the caller is authorized for and billed by.
 //!
 //! ## Auth
 //!
@@ -53,8 +63,9 @@
 //!
 //! ## Usage
 //!
-//! The relay harvests `response.done` usage frames (and
-//! `conversation.item.input_audio_transcription.completed` token usage)
+//! The relay harvests `response.done` usage frames (and, on a transcription
+//! session, `conversation.item.input_audio_transcription.completed` usage, in
+//! tokens or in seconds of audio)
 //! from the upstream stream and emits ONE aggregated UsageEvent per
 //! session (`inbound_protocol = "realtime"`).
 //!
@@ -69,31 +80,33 @@
 //! charged as they are reported, and the limit applies to the next session.
 
 pub(crate) mod fun_asr;
+mod socket;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use aisix_core::models::model::Adapter;
 use aisix_obs::{AccessLog, ErrorSource, UsageEvent};
-use axum::extract::ws::{CloseFrame, Message as AxMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame as TgCloseFrame;
-use tokio_tungstenite::tungstenite::Message as TgMessage;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
 use crate::state::ProxyState;
+use aisix_gateway::upstream_dial::UpstreamStream;
 use aisix_gateway::BridgeError;
+use socket::{ClientSocket, FrameAligned, Socket, Upgrade};
 
-/// Azure Realtime api-version when the Provider Key sets no `api_version`
-/// (see the jobs surface twin constant).
-const AZURE_REALTIME_API_VERSION: &str = "2024-10-01-preview";
+/// Azure Realtime api-version for a client that asks for the beta event
+/// shape through a Provider Key with no `api_version`.
+const AZURE_REALTIME_BETA_API_VERSION: &str = "2024-10-01-preview";
 
 /// Subprotocol item carrying the caller's API key in the browser flow.
 const SUBPROTOCOL_KEY_PREFIX: &str = "openai-insecure-api-key.";
@@ -162,9 +175,11 @@ fn client_requested_beta_realtime(headers: &HeaderMap) -> bool {
         || header_list_has(headers, "sec-websocket-protocol", SUBPROTOCOL_BETA_ITEM)
 }
 
+type UpstreamSocket = Socket<UpstreamStream>;
+
 type UpstreamDial = Result<
     (
-        tokio_tungstenite::WebSocketStream<HandedBack>,
+        UpstreamSocket,
         tokio_tungstenite::tungstenite::handshake::client::Response,
     ),
     DialFailure,
@@ -174,7 +189,7 @@ type UpstreamDial = Result<
 /// enough to have one to give back.
 struct DialFailure {
     error: tokio_tungstenite::tungstenite::Error,
-    stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
+    stream: Option<FrameAligned<UpstreamStream>>,
     endpoint: String,
 }
 
@@ -182,14 +197,12 @@ struct DialFailure {
 /// only the bytes that came with a refused upgrade's response head and drops the
 /// stream, so the rest of the body can only be read from here.
 struct HandedBack {
-    stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
-    back: Option<tokio::sync::oneshot::Sender<aisix_gateway::upstream_dial::UpstreamStream>>,
+    stream: Option<FrameAligned<UpstreamStream>>,
+    back: Option<tokio::sync::oneshot::Sender<FrameAligned<UpstreamStream>>>,
 }
 
 impl HandedBack {
-    fn io(
-        self: std::pin::Pin<&mut Self>,
-    ) -> std::pin::Pin<&mut aisix_gateway::upstream_dial::UpstreamStream> {
+    fn io(self: std::pin::Pin<&mut Self>) -> std::pin::Pin<&mut FrameAligned<UpstreamStream>> {
         std::pin::Pin::new(
             self.get_mut()
                 .stream
@@ -347,7 +360,7 @@ fn connect_failure_frame(err: &ProxyError) -> String {
 /// asks for no encoding and nothing here decodes one.
 async fn read_refused_body(
     response: &tokio_tungstenite::tungstenite::handshake::client::Response,
-    stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
+    stream: Option<FrameAligned<UpstreamStream>>,
     budget: Option<Duration>,
     client_gone: impl std::future::Future<Output = ()>,
 ) -> aisix_gateway::UpstreamErrorBody {
@@ -406,7 +419,7 @@ async fn read_body_framing(
     raw: &mut Vec<u8>,
     chunked: bool,
     declared: Option<usize>,
-    mut stream: Option<aisix_gateway::upstream_dial::UpstreamStream>,
+    mut stream: Option<FrameAligned<UpstreamStream>>,
 ) -> Result<(), String> {
     use tokio::io::AsyncReadExt as _;
     const LIMIT: usize = aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES;
@@ -524,10 +537,16 @@ async fn connect_upstream_within(
             stream = aisix_gateway::upstream_dial::connect_tls(stream, host).await?;
         }
         let stream = HandedBack {
-            stream: Some(stream),
+            stream: Some(FrameAligned::before_response(stream)),
             back: Some(back),
         };
-        tokio_tungstenite::client_async_with_config(request, stream, None).await
+        let (mut ws, response) = tokio_tungstenite::client_async(request, stream).await?;
+        let stream = ws
+            .get_mut()
+            .stream
+            .take()
+            .expect("the stream leaves only on drop");
+        Ok((Socket::new(stream, Role::Client), response))
     };
     // The error type is the WebSocket library's own.
     #[allow(clippy::result_large_err)]
@@ -557,7 +576,7 @@ pub(crate) async fn realtime(
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
     mut client: ClientContext,
-    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+    ws: Result<Upgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     let request_id = client.request_id.clone();
     let started = Instant::now();
@@ -588,6 +607,7 @@ pub(crate) async fn realtime(
                 // auth extractor; do the same here so the session clone
                 // and the error emits below attribute the JWT identity.
                 client.jwt = auth.jwt.clone();
+                client.caller = auth.caller();
                 prepare(&state, &snapshot, &params, &headers, &client, auth.clone())
                     .await
                     .map(|prep| (ws, prep))
@@ -621,7 +641,7 @@ pub(crate) async fn realtime(
             let in_flight = crate::DrainGuard::new(state.livez.clone());
             let resource_tags = state.resource_tags.for_snapshot(&snapshot);
             let downstream_tls = crate::attribution::downstream_tls();
-            ws.protocols(["realtime"]).on_upgrade(move |socket| {
+            ws.accept(Some("realtime"), move |socket| {
                 use tracing::Instrument as _;
                 async move {
                     crate::usage_attr::with_detached_resource_tags(
@@ -662,6 +682,7 @@ pub(crate) async fn realtime(
                     let known = provider != crate::request_metrics::UNKNOWN;
                     (if known { provider } else { "" }, model)
                 }),
+                None,
                 Some(&err),
                 None,
                 None,
@@ -692,6 +713,11 @@ pub(crate) async fn realtime(
                 crate::attempt::error_source(&err),
                 started.elapsed(),
             );
+            // As on every other route, a refused credential is no usage: the
+            // row would name no key, and a model its sender made up.
+            if auth.is_none() && !matches!(err, ProxyError::WebSocketUpgradeRequired { .. }) {
+                return err.into_response();
+            }
             crate::usage_attr::note_client_error(&snapshot, &err);
             crate::usage_attr::emit_error_usage_event(
                 &state,
@@ -731,6 +757,8 @@ struct Prepared {
     /// Provider-side model id the upstream session was opened with. Only
     /// [`restamp_session_model_in`] reads it — see there for why.
     upstream_model: String,
+    /// Opened with `intent=transcription`.
+    transcription: bool,
     provider_label: String,
 }
 
@@ -754,6 +782,12 @@ async fn prepare(
             "`model` query parameter is required on /v1/realtime".into(),
         ));
     }
+
+    let intent = params
+        .get("intent")
+        .map(|intent| intent.trim())
+        .filter(|intent| !intent.is_empty());
+    let transcription = intent == Some("transcription");
 
     let model_entry = crate::model_resolve::resolve_model(snapshot, &requested_model)
         .ok_or_else(|| ProxyError::ModelNotFound(requested_model.to_string()))?;
@@ -796,96 +830,84 @@ async fn prepare(
         );
     }
 
-    let (mut upstream_request, auth_name) = match pk_entry.value.adapter {
-        Some(Adapter::Openai) => {
-            let base = crate::dispatch::resolve_base_url(&pk_entry.value)?;
-            let url = crate::dispatch::build_openai_url(&base, "/realtime");
-            let url = format!(
-                "{}?model={}",
-                to_ws_scheme(&url)?,
-                urlencode(&upstream_model)
-            );
-            let mut req = url.as_str().into_client_request().map_err(|e| {
-                realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
-            })?;
-            req.headers_mut().insert(
-                "authorization",
-                format!("Bearer {secret}").parse().map_err(|_| {
-                    ProxyError::InvalidRequest("provider secret is not header-safe".into())
-                })?,
-            );
-            // Only when the CALLER opted into the legacy beta shape.
-            // OpenAI's GA `/v1/realtime` rejects the header outright
-            // (`beta_api_shape_disabled`) and closes the session, so
-            // sending it unconditionally broke every GA connection.
-            // LiteLLM parity (OpenAIRealtime._get_additional_headers):
-            // forward it iff the client asked for it.
-            if beta_realtime {
-                req.headers_mut()
-                    .insert("openai-beta", "realtime=v1".parse().unwrap());
+    let (mut upstream_request, auth_name) =
+        match crate::dispatch::openai_relay_adapter(&pk_entry.value) {
+            Some(Adapter::Openai) => {
+                let base = crate::dispatch::resolve_base_url(&pk_entry.value)?;
+                let url = crate::dispatch::build_openai_url(&base, "/realtime");
+                let url = openai_url(&to_ws_scheme(&url)?, &upstream_model, intent);
+                let mut req = url.as_str().into_client_request().map_err(|e| {
+                    realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
+                })?;
+                req.headers_mut().insert(
+                    "authorization",
+                    format!("Bearer {secret}").parse().map_err(|_| {
+                        ProxyError::InvalidRequest("provider secret is not header-safe".into())
+                    })?,
+                );
+                // Only when the CALLER opted into the legacy beta shape.
+                // OpenAI's GA `/v1/realtime` rejects the header outright
+                // (`beta_api_shape_disabled`) and closes the session, so
+                // sending it unconditionally broke every GA connection.
+                // LiteLLM parity (OpenAIRealtime._get_additional_headers):
+                // forward it iff the client asked for it.
+                if beta_realtime {
+                    req.headers_mut()
+                        .insert("openai-beta", "realtime=v1".parse().unwrap());
+                }
+                (req, axum::http::header::AUTHORIZATION)
             }
-            (req, axum::http::header::AUTHORIZATION)
-        }
-        Some(Adapter::AzureOpenai) => {
-            let base = aisix_provider_azure_openai::AzureUpstreamRef::api_base_url(
-                pk_entry.value.api_base.as_deref(),
-            )
-            .map_err(ProxyError::Bridge)?;
-            // The v1 route names the deployment as `model` and takes no
-            // api-version; the dated route names it as `deployment`.
-            let url = match aisix_provider_azure_openai::dated_api_version(
-                pk_entry.value.api_version.as_deref(),
-                AZURE_REALTIME_API_VERSION,
-            ) {
-                Some(version) => format!(
-                    "{}/openai/realtime?api-version={version}&deployment={}",
-                    to_ws_scheme(&base)?,
-                    urlencode(&upstream_model)
-                ),
-                None => format!(
-                    "{}/openai/v1/realtime?model={}",
-                    to_ws_scheme(&base)?,
-                    urlencode(&upstream_model)
-                ),
-            };
-            let mut req = url.as_str().into_client_request().map_err(|e| {
-                realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
-            })?;
-            // A resource key goes out as `api-key`; an Entra ID
-            // client-credentials secret is exchanged for a bearer token.
-            let deadline =
-                crate::routing::effective_timeouts(model, None, state.default_timeouts).request;
-            let credential = aisix_provider_azure_openai::resolve_credential(&secret, deadline)
-                .await
+            Some(Adapter::AzureOpenai) => {
+                let base = aisix_provider_azure_openai::AzureUpstreamRef::api_base_url(
+                    pk_entry.value.api_base.as_deref(),
+                )
                 .map_err(ProxyError::Bridge)?;
-            let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
-                .map_err(ProxyError::Bridge)?;
-            req.headers_mut().insert(name.clone(), value);
-            (req, name)
-        }
-        _ => {
-            return Err(ProxyError::InvalidRequest(format!(
-                "model {requested_model:?} uses provider {:?} which does not speak the OpenAI \
+                let url = azure_url(
+                    &to_ws_scheme(&base)?,
+                    pk_entry.value.api_version.as_deref(),
+                    &upstream_model,
+                    intent,
+                    beta_realtime,
+                );
+                let mut req = url.as_str().into_client_request().map_err(|e| {
+                    realtime_url_error("invalid upstream realtime URL", &url, Some(&e.to_string()))
+                })?;
+                // A resource key goes out as `api-key`; an Entra ID
+                // client-credentials secret is exchanged for a bearer token.
+                let deadline =
+                    crate::routing::effective_timeouts(model, None, state.default_timeouts).request;
+                let credential = aisix_provider_azure_openai::resolve_credential(&secret, deadline)
+                    .await
+                    .map_err(ProxyError::Bridge)?;
+                let (name, value) = aisix_provider_azure_openai::auth_header(&credential)
+                    .map_err(ProxyError::Bridge)?;
+                req.headers_mut().insert(name.clone(), value);
+                (req, name)
+            }
+            _ => {
+                return Err(ProxyError::InvalidRequest(format!(
+                    "model {requested_model:?} uses provider {:?} which does not speak the OpenAI \
                  Realtime protocol; /v1/realtime supports OpenAI-compatible and Azure OpenAI \
                  providers",
-                pk_entry.value.provider
-            )));
-        }
-    };
+                    pk_entry.value.provider
+                )));
+            }
+        };
     // AFTER the per-adapter build, which is what lets a credential slot
     // the operator named displace the ProviderKey's own — the ordering
     // `apply` documents and every other face follows. It leaves any other
     // header the arms above set alone: those select how the exchange
     // works, not who it is from.
-    forwarded.apply(upstream_request.headers_mut());
+    forwarded.apply(upstream_request.headers_mut(), auth_name.as_str());
+    set_request_id(&mut upstream_request, &client.request_id);
 
-    let caller_credential = forwarded.claims(auth_name.as_str());
+    let caller_credential = forwarded.brings_credential();
     let reservation = crate::quota::enforce_single_attempt(
         state,
         snapshot,
         &auth,
         Some(&crate::quota::ModelRateLimit::from_model(
-            &model_entry.value.display_name,
+            &requested_model,
             &model_entry.id,
             &model_entry.value,
         )),
@@ -893,8 +915,7 @@ async fn prepare(
         (!caller_credential).then_some(pk_entry.as_ref()),
         Some(&pk_entry.id),
     )
-    .await?
-    .into_combined();
+    .await?;
 
     let provider_label = model.provider.clone().unwrap_or_default();
     Ok(Prepared {
@@ -906,8 +927,79 @@ async fn prepare(
         reservation,
         requested_model,
         upstream_model,
+        transcription,
         provider_label,
     })
+}
+
+/// Carry the caller's request id upstream, as every HTTP route does.
+fn set_request_id(
+    request: &mut tokio_tungstenite::tungstenite::handshake::client::Request,
+    request_id: &str,
+) {
+    if let Ok(value) = request_id.parse() {
+        request.headers_mut().insert("x-aisix-request-id", value);
+    }
+}
+
+/// `endpoint` with the query an OpenAI-compatible upstream reads. OpenAI's own
+/// API takes no `model` with `intent=transcription`; another server behind the
+/// same protocol may route on it.
+fn openai_url(endpoint: &str, upstream_model: &str, intent: Option<&str>) -> String {
+    let own_api = url::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(crate::responses_upstream::is_openai_host)
+        })
+        .unwrap_or(false);
+    let model = (intent != Some("transcription") || !own_api).then_some(upstream_model);
+    with_query(endpoint, &[("model", model), ("intent", intent)])
+}
+
+/// The v1 route names the deployment as `model`, except for a transcription
+/// session, and takes no api-version; the dated route names it as
+/// `deployment`. Azure serves the GA events on the first and the beta ones on
+/// the second, so without a configured version the client's own choice of
+/// events picks the route. A transcription session takes the v1 route either
+/// way: the beta default serves conversations.
+fn azure_url(
+    base: &str,
+    api_version: Option<&str>,
+    deployment: &str,
+    intent: Option<&str>,
+    beta_realtime: bool,
+) -> String {
+    let transcription = intent == Some("transcription");
+    let default = if beta_realtime && !transcription {
+        AZURE_REALTIME_BETA_API_VERSION
+    } else {
+        "v1"
+    };
+    let dated = aisix_provider_azure_openai::dated_api_version(api_version.or(Some(default)), "");
+    match dated {
+        Some(version) => with_query(
+            &format!("{base}/openai/realtime?api-version={version}"),
+            &[("deployment", Some(deployment)), ("intent", intent)],
+        ),
+        None => with_query(
+            &format!("{base}/openai/v1/realtime"),
+            &[
+                ("model", (!transcription).then_some(deployment)),
+                ("intent", intent),
+            ],
+        ),
+    }
+}
+
+fn with_query(url: &str, params: &[(&str, Option<&str>)]) -> String {
+    let mut out = url.to_owned();
+    for (name, value) in params {
+        let Some(value) = value else { continue };
+        out.push(if out.contains('?') { '&' } else { '?' });
+        out.push_str(&format!("{name}={}", urlencode(value)));
+    }
+    out
 }
 
 /// Header credential (`x-aisix-api-key` / `Authorization` / `x-api-key`,
@@ -928,7 +1020,8 @@ async fn authenticate(
         source_ip: crate::auth::LazySourceIp::Ready(&client.source_ip),
     };
     if let Some(token) = crate::auth::header_credential(headers) {
-        return crate::auth::authenticate_token(state, &token?, ctx).await;
+        let token = token.inspect_err(|_| crate::auth::note_missing_credential(state, &ctx))?;
+        return crate::auth::authenticate_token(state, &token, ctx).await;
     }
     // List-valued and splittable across repeated fields, like the beta
     // opt-in above: reading only the first field 401s a caller whose
@@ -943,22 +1036,21 @@ async fn authenticate(
             }
         }
     }
+    crate::auth::note_missing_credential(state, &ctx);
     Err(ProxyError::MissingAuth(crate::auth::AUTHORIZATION_LABEL))
 }
 
 fn to_ws_scheme(url: &str) -> Result<String, ProxyError> {
-    if let Some(rest) = url.strip_prefix("https://") {
-        Ok(format!("wss://{rest}"))
-    } else if let Some(rest) = url.strip_prefix("http://") {
-        Ok(format!("ws://{rest}"))
-    } else if url.starts_with("ws://") || url.starts_with("wss://") {
-        Ok(url.to_string())
-    } else {
-        Err(realtime_url_error(
+    // The scheme is case-insensitive (RFC 3986 §3.1).
+    let (scheme, rest) = url.split_once("://").unwrap_or_default();
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => Ok(format!("wss://{rest}")),
+        "http" | "ws" => Ok(format!("ws://{rest}")),
+        _ => Err(realtime_url_error(
             "api_base must use an HTTP or WebSocket scheme",
             url,
             None,
-        ))
+        )),
     }
 }
 
@@ -1038,6 +1130,39 @@ fn restamp_session_model_in(
     })
 }
 
+/// Name the session's own model in the transcription configuration a client
+/// sends on a transcription session: it is the only model of such a session, so
+/// it is the one the caller was authorized for, whatever name the client puts
+/// there or leaves out. `transcription` says the session is one already; the
+/// client's own event can also make it one.
+fn force_transcription_model(text: String, upstream_model: &str, transcription: bool) -> String {
+    if !text.contains("transcription") && !text.contains('\\') {
+        return text;
+    }
+    let Ok(event) = serde_json::from_str::<Value>(&text) else {
+        return text;
+    };
+    if !transcription
+        && event["session"]["type"] != "transcription"
+        && event["type"] != "transcription_session.update"
+    {
+        return text;
+    }
+    let mut edited = event.clone();
+    for path in [
+        "/session/audio/input/transcription",
+        "/session/input_audio_transcription",
+    ] {
+        if let Some(Value::Object(transcription)) = edited.pointer_mut(path) {
+            transcription.insert("model".into(), upstream_model.into());
+        }
+    }
+    if edited == event {
+        return text;
+    }
+    String::from_utf8(crate::json_splice::apply_edits(text.as_bytes(), &edited)).unwrap_or(text)
+}
+
 /// Run a splice over one WebSocket text frame, keeping the original string
 /// whenever there is nothing to rewrite.
 ///
@@ -1075,6 +1200,12 @@ struct SessionUsage {
     modality: aisix_gateway::ModalityTokens,
     /// The upstream's own `total_tokens` across the usage frames.
     upstream_total: crate::usage_attr::ReportedTotalSum,
+    /// Audio length of the transcriptions reported by length, not tokens.
+    transcribed_seconds: f64,
+    /// A transcription session: opened as one, or reported as one by the
+    /// upstream. In any other a second model transcribes, whose usage is not
+    /// this model's.
+    transcription: bool,
 }
 
 impl SessionUsage {
@@ -1083,9 +1214,12 @@ impl SessionUsage {
     }
 
     fn absorb(&mut self, text: &str) {
-        // Fast path: only parse frames that can carry usage.
+        // Fast path: only parse frames that can carry usage or the session's
+        // type.
         if !text.contains("\"response.done\"")
             && !text.contains("\"conversation.item.input_audio_transcription.completed\"")
+            && !text.contains("session.created\"")
+            && !text.contains("session.updated\"")
         {
             return;
         }
@@ -1111,9 +1245,13 @@ impl SessionUsage {
                 );
                 self.responses += 1;
             }
-            Some("conversation.item.input_audio_transcription.completed") => {
-                // Transcription-intent sessions bill via this frame
-                // (LiteLLM `_capture_transcription_usage`).
+            Some("transcription_session.created" | "transcription_session.updated") => {
+                self.transcription = true;
+            }
+            Some("session.created" | "session.updated") => {
+                self.transcription |= v["session"]["type"] == "transcription";
+            }
+            Some("conversation.item.input_audio_transcription.completed") if self.transcription => {
                 let usage = &v["usage"];
                 if usage.get("type").and_then(Value::as_str) == Some("tokens") {
                     let input = usage["input_tokens"].as_u64().unwrap_or(0);
@@ -1128,6 +1266,8 @@ impl SessionUsage {
                         ),
                     );
                     self.responses += 1;
+                } else if let Some(seconds) = crate::audio::duration_from_response(&v) {
+                    self.transcribed_seconds += seconds;
                 }
             }
             _ => {}
@@ -1138,7 +1278,7 @@ impl SessionUsage {
 async fn run_session(
     state: ProxyState,
     prep: Prepared,
-    client_ws: WebSocket,
+    client_ws: ClientSocket,
     client: ClientContext,
     request_id: String,
     started: Instant,
@@ -1153,6 +1293,7 @@ async fn run_session(
         reservation,
         requested_model,
         upstream_model,
+        transcription,
         provider_label,
     } = prep;
 
@@ -1201,7 +1342,7 @@ async fn run_session(
         Err(failure) => {
             let client_gone = async {
                 while let Some(Ok(message)) = client_rx.next().await {
-                    if matches!(message, AxMessage::Close(_)) {
+                    if matches!(message, Message::Close(_)) {
                         break;
                     }
                 }
@@ -1233,14 +1374,12 @@ async fn run_session(
                 model_entry.value.cooldown.as_ref(),
                 connect_err,
             ));
-            let client_error_frame =
-                send_client_error_frame(&mut client_tx, connect_failure_frame(&connect_err)).await;
-            let _ = client_tx
-                .send(AxMessage::Close(Some(CloseFrame {
-                    code: 1011,
-                    reason: "upstream connect failed".into(),
-                })))
-                .await;
+            let client_error_frame = end_client(
+                &mut client_tx,
+                Some(connect_failure_frame(&connect_err)),
+                close_frame(1011, "upstream connect failed"),
+            )
+            .await;
             emit_access_log(
                 "/v1/realtime",
                 &Method::GET,
@@ -1249,6 +1388,10 @@ async fn run_session(
                 &request_id,
                 Some(&auth.entry.id),
                 Some((&provider_label, &requested_model)),
+                Some((
+                    &upstream_model,
+                    (!caller_credential).then_some(pk_id.as_str()),
+                )),
                 Some(&connect_err),
                 None,
                 Some(&provider_request_id)
@@ -1345,13 +1488,16 @@ async fn run_session(
                 /* terminal */ true,
                 /* dispatched */ refused.is_some(),
             );
+            await_client_close(&mut client_rx).await;
             return;
         }
     };
     let (mut up_tx, mut up_rx) = upstream.split();
 
-    let mut usage = SessionUsage::default();
-    let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
+    let mut usage = SessionUsage {
+        transcription,
+        ..Default::default()
+    };
     let mut close_status: u16 = 200;
     // Paired with `close_status`: every branch that sets a FAILING status
     // also names the failure, so the access log can say why a session
@@ -1367,10 +1513,14 @@ async fn run_session(
     // separately, which needs its own status decision.
     let mut session_error: Option<ProxyError> = None;
     let mut client_error_frame = None;
+    // What a session that ran into the idle deadline was waiting for.
+    let mut stalled: Option<&'static str> = None;
     let mut opening = SessionOpening::default();
     let token_limited = reservation.limits_tokens();
     let mut charged_tokens = 0;
     let mut cancelled = CancelledResponses::default();
+    let mut open = OpenResponses::default();
+    let mut key = SessionKey::new(&state, &auth, &model_entry, &requested_model);
     let mut captured = crate::usage_attr::content_cap(&state.snapshot.load())
         .filter(|_| {
             use aisix_guardrails::Guardrail;
@@ -1383,29 +1533,22 @@ async fn run_session(
             )
         });
 
-    loop {
+    // `Some` when the upstream's half is still to be closed, with the client's
+    // own close frame where it sent one.
+    let close = loop {
         let next = async {
             tokio::select! {
                 m = client_rx.next() => Dir::FromClient(m),
                 m = up_rx.next() => Dir::FromUpstream(m),
+                err = key.revoked() => Dir::Revoked(err),
             }
         };
         let event = match idle_cap {
             Some(cap) => match tokio::time::timeout(cap, next).await {
                 Ok(r) => r,
                 Err(_) => {
-                    let _ = client_tx
-                        .send(AxMessage::Close(Some(CloseFrame {
-                            code: 1001,
-                            reason: "idle timeout".into(),
-                        })))
-                        .await;
-                    close_status = 504;
-                    session_error = Some(ProxyError::Bridge(BridgeError::Timeout {
-                        elapsed_ms: cap.as_millis() as u64,
-                        cause: "no realtime frame within the stream idle budget".into(),
-                    }));
-                    break;
+                    stalled = Some("no realtime frame within the stream idle budget");
+                    break Some(None);
                 }
             },
             None => next.await,
@@ -1413,29 +1556,26 @@ async fn run_session(
 
         let outbound = match event {
             Dir::FromClient(m) => match m {
-                Some(Ok(AxMessage::Text(text))) => {
+                Some(Ok(Message::Text(text))) => {
                     if !chain.is_empty() {
                         if let Some(resp) = guardrail_block_event(
                             &chain,
-                            &model_entry.value.display_name,
+                            &requested_model,
                             &realtime_frame_text(&text),
                             true,
-                            &mut monitor_hits,
                         )
                         .await
                         {
                             let (resp, refusal) = resp;
-                            client_error_frame =
-                                send_client_error_frame(&mut client_tx, resp).await;
-                            let _ = client_tx
-                                .send(AxMessage::Close(Some(CloseFrame {
-                                    code: 1011,
-                                    reason: "content policy".into(),
-                                })))
-                                .await;
+                            client_error_frame = end_client(
+                                &mut client_tx,
+                                Some(resp),
+                                close_frame(1011, "content policy"),
+                            )
+                            .await;
                             close_status = 400;
                             session_error = Some(refusal);
-                            break;
+                            break Some(None);
                         }
                     }
                     if token_limited && starts_response(&text) {
@@ -1446,59 +1586,59 @@ async fn run_session(
                                 .ok()
                                 .and_then(|v| v.get("event_id")?.as_str().map(str::to_owned));
                             let frame = token_limit_frame(&err, event_id.as_deref());
-                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
-                                break;
+                            match send_within(idle_cap, &mut client_tx, Message::Text(frame)).await
+                            {
+                                Ok(()) => continue,
+                                Err(end) => {
+                                    stalled = end.stalled(CLIENT_STALLED);
+                                    break Some(None);
+                                }
                             }
-                            continue;
                         }
                     }
-                    let text = restamp_session_model_in(text, &requested_model, &upstream_model);
-                    TgMessage::Text(text)
+                    let mut text =
+                        restamp_session_model_in(text, &requested_model, &upstream_model);
+                    text = force_transcription_model(text, &upstream_model, usage.transcription);
+                    Message::Text(text)
                 }
-                Some(Ok(AxMessage::Binary(b))) => TgMessage::Binary(b),
-                Some(Ok(AxMessage::Close(frame))) => {
+                Some(Ok(Message::Binary(b))) => Message::Binary(b),
+                Some(Ok(Message::Close(frame))) => {
                     // The transport has already queued its reply (the
                     // client's code, or the library's 1002 for one that may
                     // not be sent); it goes out on the flush, and without
                     // one the client sees 1006.
-                    let _ = client_tx.close().await;
+                    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, client_tx.close()).await;
                     // A client code that may not be sent arrives as the
                     // library's substitute; the upstream gets 1011, not a
                     // 1002 the client never sent.
                     let frame = frame.map(|f| {
-                        if (f.code, f.reason.as_ref()) == LIBRARY_REJECTED_CLOSE {
-                            TgCloseFrame {
+                        if (u16::from(f.code), f.reason.as_ref()) == LIBRARY_REJECTED_CLOSE {
+                            CloseFrame {
                                 code: 1011.into(),
                                 reason: "".into(),
                             }
                         } else {
-                            TgCloseFrame {
-                                code: f.code.into(),
-                                reason: f.reason.to_string().into(),
-                            }
+                            f
                         }
                     });
-                    close_upstream(&mut up_tx, &mut up_rx, frame, |text| {
-                        usage.absorb(text);
-                        opening.observe(Some(text));
-                    })
-                    .await;
-                    break;
+                    break Some(frame);
                 }
                 Some(Ok(_)) => continue, // ping/pong handled by the transports
-                Some(Err(_)) | None => {
-                    close_upstream(&mut up_tx, &mut up_rx, None, |text| {
-                        usage.absorb(text);
-                        opening.observe(Some(text));
-                    })
-                    .await;
-                    break;
-                }
+                Some(Err(_)) | None => break Some(None),
             },
+            Dir::Revoked(err) => {
+                let event = serde_json::json!({ "type": "error", "error": err.envelope().error });
+                client_error_frame =
+                    end_client(&mut client_tx, Some(event.to_string()), revoked_close(&err)).await;
+                close_status = err.status().as_u16();
+                session_error = Some(err);
+                break Some(None);
+            }
             Dir::FromUpstream(m) => match m {
-                Some(Ok(TgMessage::Text(text))) => {
+                Some(Ok(Message::Text(text))) => {
                     usage.absorb(&text);
                     opening.observe(Some(&text));
+                    let created = open.observe(&text);
                     let uncharged = usage.total_tokens() - charged_tokens;
                     if uncharged > 0 {
                         reservation.add_tokens(aisix_ratelimit::TokenCharge::reported(uncharged));
@@ -1507,17 +1647,28 @@ async fn run_session(
                     if cancelled.withholds(&text) {
                         continue;
                     }
-                    if let Some(id) = created_response_id(&text).filter(|_| token_limited) {
+                    if let Some(id) = created.filter(|_| token_limited) {
                         if let Err(err) =
                             crate::quota::check_session_tokens(&state, &reservation).await
                         {
-                            // A write failure here also ends the next read.
-                            let _ = up_tx.send(TgMessage::Text(cancelled.cancel(id))).await;
-                            let frame = token_limit_frame(&err, None);
-                            if client_tx.send(AxMessage::Text(frame)).await.is_err() {
-                                break;
+                            open.cancelled(&id);
+                            let cancel = Message::Text(cancelled.cancel(id));
+                            if let Err(SendEnd::Stalled) =
+                                send_within(idle_cap, &mut up_tx, cancel).await
+                            {
+                                stalled = Some(UPSTREAM_STALLED);
+                                break Some(None);
                             }
-                            continue;
+                            // Any other write failure also ends the next read.
+                            let frame = token_limit_frame(&err, None);
+                            match send_within(idle_cap, &mut client_tx, Message::Text(frame)).await
+                            {
+                                Ok(()) => continue,
+                                Err(end) => {
+                                    stalled = end.stalled(CLIENT_STALLED);
+                                    break Some(None);
+                                }
+                            }
                         }
                     }
                     if let Some((content, cap)) = captured
@@ -1530,47 +1681,59 @@ async fn run_session(
                     if !chain.is_empty() {
                         if let Some(resp) = guardrail_block_event(
                             &chain,
-                            &model_entry.value.display_name,
+                            &requested_model,
                             &realtime_frame_text(&text),
                             false,
-                            &mut monitor_hits,
                         )
                         .await
                         {
                             let (resp, refusal) = resp;
-                            client_error_frame =
-                                send_client_error_frame(&mut client_tx, resp).await;
-                            let _ = client_tx
-                                .send(AxMessage::Close(Some(CloseFrame {
-                                    code: 1011,
-                                    reason: "content policy".into(),
-                                })))
-                                .await;
+                            client_error_frame = end_client(
+                                &mut client_tx,
+                                Some(resp),
+                                close_frame(1011, "content policy"),
+                            )
+                            .await;
                             close_status = 400;
                             session_error = Some(refusal);
-                            break;
+                            break Some(None);
                         }
                     }
-                    let text = restamp_session_model_out(text, &requested_model);
-                    if client_tx.send(AxMessage::Text(text)).await.is_err() {
-                        break;
+                    let mut text = restamp_session_model_out(text, &requested_model);
+                    if usage.transcription {
+                        text = splice_or_keep(text, |bytes| {
+                            crate::model_echo::restamp_json_bytes(
+                                bytes,
+                                &requested_model,
+                                crate::model_echo::realtime_transcription_model,
+                            )
+                        });
                     }
-                    continue;
+                    match send_within(idle_cap, &mut client_tx, Message::Text(text)).await {
+                        Ok(()) => continue,
+                        Err(end) => {
+                            stalled = end.stalled(CLIENT_STALLED);
+                            break Some(None);
+                        }
+                    }
                 }
-                Some(Ok(TgMessage::Binary(b))) => {
+                Some(Ok(Message::Binary(b))) => {
                     opening.observe(None);
-                    if client_tx.send(AxMessage::Binary(b)).await.is_err() {
-                        break;
+                    match send_within(idle_cap, &mut client_tx, Message::Binary(b)).await {
+                        Ok(()) => continue,
+                        Err(end) => {
+                            stalled = end.stalled(CLIENT_STALLED);
+                            break Some(None);
+                        }
                     }
-                    continue;
                 }
                 result => {
                     let transport_error;
                     let end = match &result {
-                        Some(Ok(TgMessage::Close(Some(frame)))) => {
+                        Some(Ok(Message::Close(Some(frame)))) => {
                             UpstreamEnd::Close(frame.code.into(), &frame.reason)
                         }
-                        Some(Ok(TgMessage::Close(None))) => UpstreamEnd::NoStatus,
+                        Some(Ok(Message::Close(None))) => UpstreamEnd::NoStatus,
                         Some(Ok(_)) => continue, // ping/pong/raw frames
                         Some(Err(err)) => {
                             transport_error = aisix_gateway::bridge::upstream_endpoint_diagnostic(
@@ -1590,27 +1753,52 @@ async fn run_session(
                         session_error = Some(error);
                         client_error_frame = frame;
                     }
-                    break;
+                    break None;
                 }
             },
         };
-        if let Err(err) = up_tx.send(outbound).await {
-            if !opening.refused() {
-                close_status = 502;
-                session_error = Some(upstream_transport_error(
-                    aisix_gateway::bridge::upstream_endpoint_diagnostic(
-                        "upstream websocket write failed",
-                        &upstream_endpoint,
-                        Some(&aisix_gateway::error_with_causes(&err)),
-                    ),
-                ));
+        match send_within(idle_cap, &mut up_tx, outbound).await {
+            Ok(()) => {}
+            Err(SendEnd::Stalled) => {
+                stalled = Some(UPSTREAM_STALLED);
+                break Some(None);
             }
-            break;
+            Err(SendEnd::Failed(err)) => {
+                let detail = aisix_gateway::bridge::upstream_endpoint_diagnostic(
+                    "upstream websocket write failed",
+                    &upstream_endpoint,
+                    Some(&aisix_gateway::error_with_causes(&err)),
+                );
+                let end = UpstreamEnd::Failed(&detail);
+                if let Some((error, frame)) =
+                    close_client_after_upstream(&mut client_tx, end, opening.refused()).await
+                {
+                    close_status = 502;
+                    session_error = Some(error);
+                    client_error_frame = frame;
+                }
+                break None;
+            }
         }
+    };
+
+    if let (Some(cause), Some(cap)) = (stalled, idle_cap) {
+        end_client(&mut client_tx, None, close_frame(1001, "idle timeout")).await;
+        close_status = 504;
+        session_error = Some(ProxyError::Bridge(BridgeError::Timeout {
+            elapsed_ms: cap.as_millis() as u64,
+            cause: cause.into(),
+        }));
     }
 
-    // Every other way out of the loop leaves the upstream half open: send
-    // its Close, or flush the reply to the one it sent.
+    if let Some(frame) = close {
+        close_upstream(&mut up_tx, &mut up_rx, frame, &mut open, |text| {
+            usage.absorb(text);
+            opening.observe(Some(text));
+        })
+        .await;
+    }
+    // Flush the reply to the upstream's own Close.
     let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, up_tx.close()).await;
 
     // Whoever hung up first, a session that only ever reported an error failed.
@@ -1669,6 +1857,10 @@ async fn run_session(
         &request_id,
         Some(&auth.entry.id),
         Some((&provider_label, &requested_model)),
+        Some((
+            &upstream_model,
+            (!caller_credential).then_some(pk_id.as_str()),
+        )),
         session_error.as_ref(),
         Some((usage.input_tokens, usage.output_tokens)),
         Some(provider_request_id.as_str()).filter(|id| !id.is_empty()),
@@ -1699,7 +1891,11 @@ async fn run_session(
             ..Default::default()
         },
         close_status,
-        error_source,
+        if idle_after_open {
+            ErrorSource::Aisix
+        } else {
+            error_source
+        },
         elapsed,
     );
     let mut event = UsageEvent {
@@ -1716,6 +1912,10 @@ async fn run_session(
         prompt_tokens: usage.input_tokens.min(u32::MAX as u64) as u32,
         completion_tokens: usage.output_tokens.min(u32::MAX as u64) as u32,
         total_tokens: usage.upstream_total.recorded(),
+        audio_duration_seconds: crate::audio::storable_duration(
+            usage.transcribed_seconds,
+            "upstream",
+        ),
         cached_prompt_tokens: usage.cached_tokens.min(u32::MAX as u64) as u32,
         modality_tokens: usage.modality,
         status_code: close_status,
@@ -1753,7 +1953,7 @@ async fn run_session(
             .as_ref()
             .map(crate::attempt::gateway_error_message)
             .unwrap_or_default(),
-        guardrail_monitor_hits: monitor_hits,
+        guardrail_monitor_hits: crate::usage_attr::monitor_hits(&audit),
         applied_guardrails: crate::usage_attr::applied_guardrails(&audit),
         guardrail_enforced_hits: crate::usage_attr::enforced_hits(&audit),
         guardrail_scores: crate::usage_attr::guardrail_scores(&audit),
@@ -1825,6 +2025,84 @@ async fn run_session(
             client_type: client.client_type(),
         },
     );
+    drop((up_tx, up_rx));
+    await_client_close(&mut client_rx).await;
+}
+
+const UPSTREAM_STALLED: &str = "the upstream read nothing within the stream idle budget";
+const CLIENT_STALLED: &str = "the client read nothing within the stream idle budget";
+
+/// Why a frame did not go out.
+enum SendEnd {
+    Failed(tokio_tungstenite::tungstenite::Error),
+    /// The peer read nothing for the whole idle deadline.
+    Stalled,
+}
+
+impl SendEnd {
+    fn stalled(&self, cause: &'static str) -> Option<&'static str> {
+        matches!(self, Self::Stalled).then_some(cause)
+    }
+}
+
+/// Write one frame under the session's idle deadline, which a peer that stops
+/// reading runs into like one that sends nothing.
+#[allow(clippy::result_large_err)] // The error type is the library's own.
+async fn send_within<S>(
+    idle_cap: Option<Duration>,
+    sink: &mut S,
+    message: Message,
+) -> Result<(), SendEnd>
+where
+    S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let send = sink.send(message);
+    match idle_cap {
+        Some(cap) => tokio::time::timeout(cap, send)
+            .await
+            .map_err(|_| SendEnd::Stalled)?,
+        None => send.await,
+    }
+    .map_err(SendEnd::Failed)
+}
+
+/// End the client's half of a session with an `error` event, if any, and a
+/// Close, without waiting long for a client that stopped reading. Returns the
+/// event where it was delivered.
+async fn end_client<S>(
+    client_tx: &mut S,
+    event: Option<String>,
+    close: CloseFrame<'static>,
+) -> Option<String>
+where
+    S: futures::Sink<Message> + Unpin,
+{
+    let mut delivered = None;
+    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
+        if let Some(event) = event {
+            delivered = send_client_error_frame(client_tx, event).await;
+        }
+        client_tx.send(Message::Close(Some(close))).await
+    })
+    .await;
+    delivered
+}
+
+/// Read what the client still sends until its own Close. Closing the
+/// connection over unread frames resets it, and the client then loses what it
+/// had not read yet: the reason its session ended.
+async fn await_client_close<R>(client_rx: &mut R)
+where
+    R: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
+        while let Some(Ok(message)) = client_rx.next().await {
+            if message.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 /// The response column of a failure row, under a full-content export only.
@@ -1845,10 +2123,10 @@ fn failure_response_content(
 
 async fn send_client_error_frame<S>(client_tx: &mut S, frame: String) -> Option<String>
 where
-    S: futures::Sink<AxMessage> + Unpin,
+    S: futures::Sink<Message> + Unpin,
 {
     client_tx
-        .send(AxMessage::Text(frame.clone()))
+        .send(Message::Text(frame.clone()))
         .await
         .is_ok()
         .then_some(frame)
@@ -1922,30 +2200,58 @@ fn session_refusal_error(text: &str) -> Option<BridgeError> {
     Some(error)
 }
 
-/// How long a session that the client closed waits for the upstream to
-/// acknowledge its own close before dropping the connection.
+/// How long the end of a session waits for the upstream: for the usage of the
+/// responses it cuts short, and then for the reply to the Close.
 const UPSTREAM_CLOSE_ACK: Duration = Duration::from_secs(2);
 
 /// Close the upstream socket and wait, briefly, for its acknowledgement,
 /// so the upstream sees a completed handshake rather than a reset. A text frame
 /// that arrives meanwhile (a response finishing) still goes to `on_text`.
+///
+/// An unfinished response reports its usage only on `response.done`, which a
+/// cancellation brings forward, so those are cancelled first and their
+/// `response.done` awaited.
 async fn close_upstream<T, R>(
     up_tx: &mut T,
     up_rx: &mut R,
-    frame: Option<TgCloseFrame<'static>>,
+    frame: Option<CloseFrame<'static>>,
+    open: &mut OpenResponses,
     mut on_text: impl FnMut(&str),
 ) where
-    T: futures::Sink<TgMessage> + Unpin,
-    R: futures::Stream<Item = Result<TgMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    T: futures::Sink<Message> + Unpin,
+    R: futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    if up_tx.send(TgMessage::Close(frame)).await.is_err() {
+    let deadline = tokio::time::Instant::now() + UPSTREAM_CLOSE_ACK;
+    let cancel = async {
+        while !open.is_empty() {
+            for event in open.cancel_all() {
+                if up_tx.send(Message::Text(event)).await.is_err() {
+                    return;
+                }
+            }
+            match up_rx.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    on_text(&text);
+                    open.observe(&text);
+                }
+                Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    let _ = tokio::time::timeout_at(deadline, cancel).await;
+    let sent = up_tx.send(Message::Close(frame));
+    if !matches!(
+        tokio::time::timeout(UPSTREAM_CLOSE_ACK, sent).await,
+        Ok(Ok(()))
+    ) {
         return;
     }
-    let _ = tokio::time::timeout(UPSTREAM_CLOSE_ACK, async {
+    let _ = tokio::time::timeout_at(deadline, async {
         while let Some(Ok(m)) = up_rx.next().await {
             match m {
-                TgMessage::Text(text) => on_text(&text),
-                TgMessage::Close(_) => break,
+                Message::Text(text) => on_text(&text),
+                Message::Close(_) => break,
                 _ => {}
             }
         }
@@ -1962,6 +2268,85 @@ fn sendable_close_code(code: u16) -> bool {
 /// The longest reason a Close frame carries: 125 payload bytes minus the
 /// two-byte code.
 const CLOSE_REASON_MAX_BYTES: usize = 123;
+
+/// A Close frame, its reason cut to what one carries.
+fn close_frame(code: u16, reason: &str) -> CloseFrame<'static> {
+    let mut cut = reason.len().min(CLOSE_REASON_MAX_BYTES);
+    while !reason.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    CloseFrame {
+        code: code.into(),
+        reason: reason[..cut].to_string().into(),
+    }
+}
+
+/// The Close of a session whose key was revoked: 1008, a policy violation.
+fn revoked_close(err: &ProxyError) -> CloseFrame<'static> {
+    close_frame(1008, &err.to_string())
+}
+
+/// The key a session runs under. A session outlives the request that
+/// authenticated it, so the key is looked at again on every configuration
+/// change, and on nothing else: a key that only reaches its expiry keeps the
+/// session it opened.
+struct SessionKey<'a> {
+    state: &'a ProxyState,
+    key_id: &'a str,
+    model: &'a aisix_core::ResourceEntry<aisix_core::Model>,
+    requested_model: &'a str,
+    config: tokio::sync::watch::Receiver<u64>,
+}
+
+impl<'a> SessionKey<'a> {
+    fn new(
+        state: &'a ProxyState,
+        auth: &'a AuthenticatedKey,
+        model: &'a aisix_core::ResourceEntry<aisix_core::Model>,
+        requested_model: &'a str,
+    ) -> Self {
+        let mut config = state.snapshot.subscribe();
+        // A change since the key was authenticated is one to look at too.
+        config.mark_changed();
+        Self {
+            state,
+            key_id: &auth.entry.id,
+            model,
+            requested_model,
+            config,
+        }
+    }
+
+    /// Wait until the key no longer allows the session. Cancel-safe.
+    async fn revoked(&mut self) -> ProxyError {
+        loop {
+            if self.config.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            if let Some(err) = self.refusal() {
+                return err;
+            }
+        }
+    }
+
+    fn refusal(&self) -> Option<ProxyError> {
+        let snap = self.state.snapshot.load();
+        let Some(key) = snap.apikeys.get_by_id(self.key_id) else {
+            return Some(ProxyError::InvalidApiKey);
+        };
+        if key.value.disabled {
+            return Some(ProxyError::ApiKeyDisabled);
+        }
+        // A key granted the model by id still has it after a rename.
+        let renamed = snap
+            .models
+            .get_by_id(&self.model.id)
+            .filter(|now| now.value.display_name != self.model.value.display_name);
+        let allowed = key.value.can_access(&snap, self.requested_model)
+            || renamed.is_some_and(|now| key.value.can_access(&snap, &now.value.display_name));
+        (!allowed).then(|| ProxyError::ModelForbidden(self.requested_model.to_owned()))
+    }
+}
 
 /// How the upstream's half of a session ended.
 enum UpstreamEnd<'a> {
@@ -2012,7 +2397,7 @@ async fn close_client_after_upstream<S>(
     refused: bool,
 ) -> Option<(ProxyError, Option<String>)>
 where
-    S: futures::Sink<AxMessage> + Unpin,
+    S: futures::Sink<Message> + Unpin,
 {
     let (code, reason, message) = match end {
         UpstreamEnd::Close(1000, reason) => (1000, reason, None),
@@ -2040,25 +2425,14 @@ where
         UpstreamEnd::Dropped => (1011, "", Some(UPSTREAM_CONNECTION_ENDED.to_owned())),
     };
     let message = message.filter(|_| !refused);
-    let frame = if let Some(message) = &message {
-        let event = serde_json::json!({
+    let event = message.as_ref().map(|message| {
+        serde_json::json!({
             "type": "error",
             "error": { "type": "server_error", "message": message }
-        });
-        send_client_error_frame(client_tx, event.to_string()).await
-    } else {
-        None
-    };
-    let mut cut = reason.len().min(CLOSE_REASON_MAX_BYTES);
-    while !reason.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let _ = client_tx
-        .send(AxMessage::Close(Some(CloseFrame {
-            code,
-            reason: reason[..cut].to_string().into(),
-        })))
-        .await;
+        })
+        .to_string()
+    });
+    let frame = end_client(client_tx, event, close_frame(code, reason)).await;
     message.map(|message| {
         let error = match end {
             UpstreamEnd::Failed(error) => upstream_transport_error(error),
@@ -2080,15 +2454,53 @@ fn starts_response(frame: &str) -> bool {
         .is_ok_and(|types| types.lines().any(|t| t == "response.create"))
 }
 
-/// The id of the response an upstream `response.created` event announces.
-fn created_response_id(frame: &str) -> Option<String> {
-    if !frame.contains("\"response.created\"") {
-        return None;
+/// The responses the upstream has started and not reported done, and whether
+/// each was cancelled.
+#[derive(Default)]
+struct OpenResponses(HashMap<String, bool>);
+
+impl OpenResponses {
+    /// Follow one upstream frame; returns the id of a response it starts.
+    fn observe(&mut self, frame: &str) -> Option<String> {
+        if !frame.contains("\"response.created\"") && !frame.contains("\"response.done\"") {
+            return None;
+        }
+        let event = serde_json::from_str::<Value>(frame).ok()?;
+        let id = event.pointer("/response/id")?.as_str()?;
+        match event.get("type")?.as_str()? {
+            "response.created" => {
+                self.0.insert(id.to_owned(), false);
+                Some(id.to_owned())
+            }
+            "response.done" => {
+                self.0.remove(id);
+                None
+            }
+            _ => None,
+        }
     }
-    let event = serde_json::from_str::<Value>(frame).ok()?;
-    (event.get("type")?.as_str()? == "response.created")
-        .then(|| event.pointer("/response/id")?.as_str().map(str::to_owned))
-        .flatten()
+
+    fn cancelled(&mut self, id: &str) {
+        if let Some(cancelled) = self.0.get_mut(id) {
+            *cancelled = true;
+        }
+    }
+
+    /// The events cancelling the responses not cancelled yet.
+    fn cancel_all(&mut self) -> Vec<String> {
+        self.0
+            .iter_mut()
+            .filter(|(_, cancelled)| !**cancelled)
+            .map(|(id, cancelled)| {
+                *cancelled = true;
+                cancel_event(id)
+            })
+            .collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// The `error` event for a response refused by a spent token limit: the
@@ -2107,6 +2519,15 @@ fn token_limit_frame(err: &ProxyError, client_event_id: Option<&str>) -> String 
 
 const CANCEL_EVENT_PREFIX: &str = "aisix_cancel_";
 
+fn cancel_event(response_id: &str) -> String {
+    serde_json::json!({
+        "type": "response.cancel",
+        "event_id": format!("{CANCEL_EVENT_PREFIX}{response_id}"),
+        "response_id": response_id,
+    })
+    .to_string()
+}
+
 /// Responses the gateway cancelled at `response.created`, whose events the
 /// client does not see.
 #[derive(Default)]
@@ -2121,12 +2542,7 @@ struct CancelledResponses {
 impl CancelledResponses {
     /// Withhold response `id` from now on; returns the event cancelling it.
     fn cancel(&mut self, id: String) -> String {
-        let event = serde_json::json!({
-            "type": "response.cancel",
-            "event_id": format!("{CANCEL_EVENT_PREFIX}{id}"),
-            "response_id": id,
-        })
-        .to_string();
+        let event = cancel_event(&id);
         self.running.insert(id);
         event
     }
@@ -2168,15 +2584,45 @@ impl CancelledResponses {
 }
 
 enum Dir {
-    FromClient(Option<Result<AxMessage, axum::Error>>),
-    FromUpstream(Option<Result<TgMessage, tokio_tungstenite::tungstenite::Error>>),
+    FromClient(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    FromUpstream(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
+    Revoked(ProxyError),
+}
+
+/// Whether `path` is an id the Realtime protocol names an event, response, item
+/// or call by, at the place it defines for one: on the event itself, or on the
+/// session, response or item it carries.
+fn is_protocol_id(path: &[crate::json_splice::PathSeg]) -> bool {
+    use crate::json_splice::PathSeg;
+    let key = |seg: &PathSeg, names: &[&str]| names.iter().any(|name| seg.is_key(name));
+    match path {
+        [id] => key(
+            id,
+            &[
+                "event_id",
+                "response_id",
+                "item_id",
+                "previous_item_id",
+                "call_id",
+            ],
+        ),
+        [object, id] => {
+            key(object, &["session", "response", "item"]) && key(id, &["id", "call_id"])
+        }
+        [response, items, PathSeg::Index(_), id] => {
+            response.is_key("response")
+                && key(items, &["input", "output"])
+                && key(id, &["id", "call_id"])
+        }
+        _ => false,
+    }
 }
 
 /// The text a guardrail reads on one Realtime event: its string values in
 /// order, one per line, never its JSON keys, syntax or escape sequences.
-/// Left out: a `type` discriminator (outside caller `metadata`), and base64
-/// audio — a string `audio` field, and the `delta` of an audio `.delta`
-/// event. A delta's text split across frames is read whole on the event that
+/// Left out, outside caller `metadata`: a `type` discriminator, the protocol's
+/// own ids ([`is_protocol_id`]), and base64 audio — a string `audio` field, and
+/// the `delta` of an audio `.delta` event. A delta's text split across frames is read whole on the event that
 /// closes it (`response.output_text.done`,
 /// `response.output_audio_transcript.done`,
 /// `response.function_call_arguments.done`, `response.done`), which every
@@ -2202,6 +2648,7 @@ fn realtime_frame_text(frame: &str) -> std::borrow::Cow<'_, str> {
         let include = match p.split_last() {
             _ if metadata => true,
             Some((last, _)) if key(last, "type") => false,
+            Some(_) if is_protocol_id(p) => false,
             Some((last, [])) if key(last, "delta") => !audio_delta,
             Some((last, _)) => !key(last, "audio"),
             None => true,
@@ -2234,9 +2681,9 @@ async fn guardrail_block_event(
     model_name: &str,
     text: &str,
     input_side: bool,
-    monitor_hits: &mut Vec<aisix_core::GuardrailMonitorHit>,
 ) -> Option<(String, ProxyError)> {
-    let (verdict, hits) = if input_side {
+    // The monitor hits are on the chain's audit log.
+    let (verdict, _) = if input_side {
         let chat = aisix_gateway::ChatFormat::new(
             model_name,
             vec![aisix_gateway::ChatMessage::user(text.to_string())],
@@ -2256,7 +2703,6 @@ async fn guardrail_block_event(
         };
         aisix_guardrails::Guardrail::check_output_unmaskable_observed(chain, &synth).await
     };
-    monitor_hits.extend(hits);
     if let aisix_guardrails::GuardrailVerdict::Block {
         reason,
         guardrail_name,
@@ -2279,7 +2725,8 @@ async fn guardrail_block_event(
             "type": "error",
             "error": {
                 "type": "invalid_request_error",
-                "code": "content_filtered",
+                // A check that could not run is told apart from a verdict.
+                "code": refusal.envelope().error.code.unwrap_or_else(|| "content_filtered".into()),
                 "message": refusal.to_string(),
             }
         })
@@ -2298,6 +2745,10 @@ fn emit_access_log(
     request_id: &str,
     api_key_id: Option<&str>,
     target: Option<(&str, &str)>,
+    // The upstream model and the provider key spent on it. A `/v1/realtime`
+    // session runs outside the request's attribution scope, where they are
+    // otherwise read.
+    upstream: Option<(&str, Option<&str>)>,
     error: Option<&ProxyError>,
     // The session's `(input, output)` totals, the same figures its usage
     // event records. `None` before a session ran.
@@ -2325,8 +2776,14 @@ fn emit_access_log(
             duration: elapsed,
             provider: target.map(|(p, _)| p).filter(|p| !p.is_empty()),
             model: target.map(|(_, m)| m),
-            upstream_model: log_target.upstream_model(),
-            provider_key_id: log_target.provider_key_id(),
+            upstream_model: match upstream {
+                Some((model, _)) => Some(model),
+                None => log_target.upstream_model(),
+            },
+            provider_key_id: match upstream {
+                Some((_, key)) => key,
+                None => log_target.provider_key_id(),
+            },
             api_key_id,
             prompt_tokens: tokens.map(|(input, _)| input),
             completion_tokens: tokens.map(|(_, output)| output),
@@ -2351,9 +2808,71 @@ fn emit_access_log(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_api_base_scheme_is_read_in_any_case() {
+        for (base, dialed) in [
+            ("HTTPS://up.example/v1", "wss://up.example/v1"),
+            ("Http://up.example/v1", "ws://up.example/v1"),
+            ("WSS://up.example/v1", "wss://up.example/v1"),
+        ] {
+            assert_eq!(to_ws_scheme(base).unwrap(), dialed);
+        }
+        for base in ["ftp://up.example", "up.example/v1", ""] {
+            assert!(to_ws_scheme(base).is_err());
+        }
+    }
+
+    #[test]
+    fn a_transcription_counts_only_in_a_transcription_session() {
+        let done = r#"{"type":"conversation.item.input_audio_transcription.completed","usage":{"type":"tokens","input_tokens":7,"output_tokens":3,"total_tokens":10}}"#;
+        for (session, tokens) in [
+            (
+                r#"{"type":"session.created","session":{"type":"realtime"}}"#,
+                0,
+            ),
+            (
+                r#"{"type":"session.updated","session":{"type":"transcription"}}"#,
+                10,
+            ),
+            (
+                r#"{"type":"transcription_session.created","session":{}}"#,
+                10,
+            ),
+        ] {
+            let mut usage = SessionUsage::default();
+            usage.absorb(session);
+            usage.absorb(done);
+            assert_eq!(usage.total_tokens(), tokens, "{session}");
+        }
+    }
+
     /// Every value of a duplicated key is read; a nested `audio` object's
     /// text is read while a base64 `audio` string is not; `type` is read only
     /// inside caller metadata.
+    #[test]
+    fn a_transcription_session_names_no_model_on_openais_own_api() {
+        let url =
+            |base: &str, intent| openai_url(&format!("wss://{base}/v1/realtime"), "gpt a", intent);
+        for host in ["api.openai.com", "eu.api.openai.com"] {
+            assert_eq!(
+                url(host, Some("transcription")),
+                format!("wss://{host}/v1/realtime?intent=transcription")
+            );
+            assert_eq!(
+                url(host, Some("other")),
+                format!("wss://{host}/v1/realtime?model=gpt%20a&intent=other")
+            );
+            assert_eq!(
+                url(host, None),
+                format!("wss://{host}/v1/realtime?model=gpt%20a")
+            );
+        }
+        assert_eq!(
+            url("api.openai.com.example", Some("transcription")),
+            "wss://api.openai.com.example/v1/realtime?model=gpt%20a&intent=transcription"
+        );
+    }
+
     #[test]
     fn frame_text_reads_values_not_framing() {
         let frame = r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"prompt":"PROMPTMARK"}}}},"item":{"content":[{"type":"input_audio","audio":"QUJD"}]},"item":{"text":"FIRSTDUP"},"response":{"metadata":{"type":"METAMARK"}}}"#;
@@ -2409,11 +2928,11 @@ mod tests {
             frame["error"]["message"],
             "upstream websocket communication failed"
         );
-        assert!(matches!(rx.next().await, Some(AxMessage::Text(_))));
-        let Some(AxMessage::Close(Some(close))) = rx.next().await else {
+        assert!(matches!(rx.next().await, Some(Message::Text(_))));
+        let Some(Message::Close(Some(close))) = rx.next().await else {
             panic!("expected close after the generated error");
         };
-        assert_eq!(close.code, 1011);
+        assert_eq!(u16::from(close.code), 1011);
         assert_eq!(close.reason, "upstream error");
         assert_eq!(
             crate::attempt::gateway_error_message(&error),
@@ -2583,7 +3102,7 @@ mod tests {
             let mut ws =
                 tokio_tungstenite::WebSocketStream::from_raw_socket(local, role, None).await;
             remote.write_all(frame).await.unwrap();
-            let Some(Ok(TgMessage::Close(Some(close)))) = ws.next().await else {
+            let Some(Ok(Message::Close(Some(close)))) = ws.next().await else {
                 panic!("expected a Close frame ({role:?})");
             };
             assert_eq!(
@@ -2845,9 +3364,9 @@ mod tests {
             .unwrap();
             let (mut tx, mut rx) = ws.split();
             while let Some(Ok(msg)) = rx.next().await {
-                if let TgMessage::Text(t) = msg {
+                if let Message::Text(t) = msg {
                     frames.lock().unwrap().push(t.clone());
-                    tx.send(TgMessage::Text(
+                    tx.send(Message::Text(
                         serde_json::json!({
                             "type": "response.done",
                             "response": {"usage": {
@@ -2860,7 +3379,7 @@ mod tests {
                     ))
                     .await
                     .unwrap();
-                    tx.send(TgMessage::Close(None)).await.ok();
+                    tx.send(Message::Close(None)).await.ok();
                     break;
                 }
             }
@@ -2908,7 +3427,7 @@ mod tests {
         req.headers_mut()
             .insert("authorization", "Bearer sk-caller".parse().unwrap());
         let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws.send(TgMessage::Text(
+        ws.send(Message::Text(
             serde_json::json!({
                 "header": { "action": "run-task", "task_id": uuid::Uuid::new_v4() },
                 "payload": {
@@ -2919,7 +3438,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        ws.send(TgMessage::Binary(vec![0; 4])).await.unwrap();
+        ws.send(Message::Binary(vec![0; 4])).await.unwrap();
 
         let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv())
             .await
@@ -2943,14 +3462,14 @@ mod tests {
             let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let (mut tx, mut rx) = ws.split();
             while let Some(Ok(msg)) = rx.next().await {
-                if let TgMessage::Text(_) = msg {
+                if let Message::Text(_) = msg {
                     // Finish the response after the client has hung up.
                     tokio::time::sleep(Duration::from_millis(300)).await;
                     let done = serde_json::json!({
                         "type": "response.done",
                         "response": {"usage": {"input_tokens": 5, "output_tokens": 2}}
                     });
-                    let _ = tx.send(TgMessage::Text(done.to_string())).await;
+                    let _ = tx.send(Message::Text(done.to_string())).await;
                 }
             }
         });
@@ -2965,12 +3484,12 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text(r#"{"type":"response.create"}"#.into()))
+        tx.send(Message::Text(r#"{"type":"response.create"}"#.into()))
             .await
             .unwrap();
-        tx.send(TgMessage::Close(None)).await.unwrap();
+        tx.send(Message::Close(None)).await.unwrap();
         while let Some(Ok(msg)) = client_rx.next().await {
-            if matches!(msg, TgMessage::Close(_)) {
+            if matches!(msg, Message::Close(_)) {
                 break;
             }
         }
@@ -2997,7 +3516,7 @@ mod tests {
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
 
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update", "session": {"instructions": "hi"}})
                 .to_string(),
         ))
@@ -3008,10 +3527,10 @@ mod tests {
         let mut got_done = false;
         while let Some(Ok(msg)) = client_rx.next().await {
             match msg {
-                TgMessage::Text(t) if t.contains("response.done") => {
+                Message::Text(t) if t.contains("response.done") => {
                     got_done = true;
                 }
-                TgMessage::Close(_) => break,
+                Message::Close(_) => break,
                 _ => {}
             }
         }
@@ -3085,7 +3604,7 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text("{\"type\":\"session.update\"}".into()))
+        tx.send(Message::Text("{\"type\":\"session.update\"}".into()))
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), client_rx.next()).await;
@@ -3190,7 +3709,7 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text("{\"type\":\"session.update\"}".into()))
+        tx.send(Message::Text("{\"type\":\"session.update\"}".into()))
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), client_rx.next()).await;
@@ -3231,7 +3750,7 @@ mod tests {
             .await
             .expect("subprotocol auth must be accepted");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text("{\"type\":\"session.update\"}".into()))
+        tx.send(Message::Text("{\"type\":\"session.update\"}".into()))
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(3), client_rx.next()).await;
@@ -3300,7 +3819,7 @@ mod tests {
             .await
             .expect("a credential in a later subprotocol field must authenticate");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update"}).to_string(),
         ))
         .await
@@ -3394,7 +3913,7 @@ mod tests {
             .await
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update"}).to_string(),
         ))
         .await
@@ -3416,7 +3935,7 @@ mod tests {
     #[tokio::test]
     async fn missing_auth_rejects_the_handshake() {
         let snap = snapshot("http://127.0.0.1:9/v1", "openai", "openai");
-        let (addr, _state, _rx) = serve(snap).await;
+        let (addr, state, mut rx) = serve(snap).await;
 
         let req = format!("ws://{addr}/v1/realtime?model=rt-model")
             .into_client_request()
@@ -3426,6 +3945,16 @@ mod tests {
             .expect_err("handshake must fail without credentials");
         let msg = err.to_string();
         assert!(msg.contains("401"), "expected 401 rejection, got: {msg}");
+        assert!(rx.try_recv().is_err(), "a refused credential is no usage");
+        let scrape = state.metrics.render();
+        assert!(
+            scrape.lines().any(|line| {
+                line.starts_with("aisix_auth_decisions_total")
+                    && line.contains(r#"reason="missing_credentials""#)
+                    && line.ends_with(" 1")
+            }),
+            "{scrape}"
+        );
     }
 
     #[tokio::test]
@@ -3675,16 +4204,22 @@ mod tests {
             .expect("handshake");
         let (mut tx, mut client_rx) = ws.split();
 
-        tx.send(TgMessage::Text(
+        tx.send(Message::Text(
             serde_json::json!({"type": "session.update", "session": {"instructions": "please BLOCKME"}})
                 .to_string(),
         ))
         .await
         .unwrap();
+        // What is still on its way when the session ends is read off, rather
+        // than left to reset the connection under the reason it ended for.
+        let audio = Message::Text("A".repeat(1 << 20));
+        for _ in 0..16 {
+            tx.send(audio.clone()).await.unwrap();
+        }
         // Drain until the gateway closes the socket, so the session's
         // terminal emit has run.
         while let Some(Ok(msg)) = client_rx.next().await {
-            if matches!(msg, TgMessage::Close(_)) {
+            if matches!(msg, Message::Close(_)) {
                 break;
             }
         }
@@ -3699,5 +4234,49 @@ mod tests {
         assert_eq!(ev.guardrail_enforced_hits[0].action, "blocked");
         let wire = serde_json::to_string(&ev).unwrap();
         assert!(!wire.contains("BLOCKME"), "{wire}");
+    }
+
+    /// A check that could not run is not a verdict on the content, and the
+    /// client's `error` event says which it was.
+    #[tokio::test]
+    async fn an_unavailable_check_is_named_as_one() {
+        for (guardrail, code) in [
+            (
+                r#"{"name":"g","enabled":true,"hook_point":"input","fail_open":false,"kind":"keyword","patterns":[{"kind":"literal","value":"hi"}]}"#,
+                "content_filtered",
+            ),
+            (
+                r#"{"name":"g","enabled":true,"hook_point":"input","fail_open":false,"kind":"azure_content_safety_text_moderation","endpoint":"http://127.0.0.1:9","api_key":"k"}"#,
+                "guardrail_unavailable",
+            ),
+        ] {
+            let (up_addr, _handshake, _frames) = spawn_upstream().await;
+            let snap = snapshot(&format!("http://{up_addr}/v1"), "openai", "openai");
+            crate::seed_env_scoped_guardrail(
+                &snap,
+                aisix_core::resource::ResourceEntry::new(
+                    "g-1",
+                    serde_json::from_str::<aisix_core::Guardrail>(guardrail).unwrap(),
+                    1,
+                ),
+            );
+            let (addr, _state, _rx) = serve(snap).await;
+            let mut req = format!("ws://{addr}/v1/realtime?model=rt-model")
+                .into_client_request()
+                .unwrap();
+            req.headers_mut()
+                .insert("authorization", "Bearer sk-caller".parse().unwrap());
+            let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"session.update","session":{"instructions":"hi"}}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let Some(Ok(Message::Text(event))) = ws.next().await else {
+                panic!("an error event")
+            };
+            let event: Value = serde_json::from_str(&event).unwrap();
+            assert_eq!(event["error"]["code"], code, "{event}");
+        }
     }
 }

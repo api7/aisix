@@ -49,7 +49,7 @@ impl Hasher for Sha256Hasher {
 /// release wrote under the old form is then never looked up — a miss on
 /// every backend — instead of failing to decode or decoding with a field
 /// defaulted.
-const ENTRY_FORMAT: u32 = 3;
+const ENTRY_FORMAT: u32 = 4;
 
 /// Stable fingerprint of a chat request — the inputs to the upstream call.
 /// We hash this struct (not the whole `ChatFormat`) so caching policy is
@@ -86,6 +86,9 @@ pub struct CacheKey {
     /// `None` under `scope: env`. Part of BOTH fingerprints, so scoped
     /// entries are invisible across callers.
     pub scope_api_key: Option<String>,
+    /// Whether the request asked for the model's thoughts, which a stored
+    /// answer to one that did not has none of.
+    thoughts_requested: bool,
     context_compression: Option<String>,
 }
 
@@ -108,6 +111,7 @@ impl CacheKey {
             policy_id: String::new(),
             purge_generation: 0,
             scope_api_key: None,
+            thoughts_requested: req.thoughts_requested,
             context_compression: None,
         }
     }
@@ -168,6 +172,9 @@ impl CacheKey {
         self.policy_id.hash(state);
         self.purge_generation.hash(state);
         self.scope_api_key.hash(state);
+        if self.thoughts_requested {
+            "thoughts_requested".hash(state);
+        }
         if let Some(policy) = &self.context_compression {
             "context_compression".hash(state);
             policy.hash(state);
@@ -424,6 +431,19 @@ mod tests {
     }
 
     #[test]
+    fn asking_for_thoughts_changes_both_fingerprints() {
+        let plain = req("m", vec![ChatMessage::user("hi")], None);
+        let mut asking = plain.clone();
+        asking.thoughts_requested = true;
+        let (plain, asking) = (
+            CacheKey::from_request(&plain),
+            CacheKey::from_request(&asking),
+        );
+        assert_ne!(plain.fingerprint(), asking.fingerprint());
+        assert_ne!(plain.scope_fingerprint(), asking.scope_fingerprint());
+    }
+
+    #[test]
     fn changing_message_content_changes_the_fingerprint() {
         let a = req("m", vec![ChatMessage::user("hi")], None);
         let b = req("m", vec![ChatMessage::user("yo")], None);
@@ -525,7 +545,7 @@ mod tests {
         // Touch `extra` (no-op insert + remove leaves it empty but
         // exercises the map machinery).
         b.extra.insert("k".into(), serde_json::json!(1));
-        b.extra.remove("k");
+        b.extra.shift_remove("k");
         assert_eq!(
             CacheKey::from_request(&a).fingerprint(),
             CacheKey::from_request(&b).fingerprint(),
@@ -555,7 +575,7 @@ mod tests {
             serde_json::json!([{"type": "function", "function": {"name": "get_weather"}}]),
         );
         // b has no tools at all — distinct fingerprint required.
-        b.extra.remove("tools");
+        b.extra.shift_remove("tools");
         assert_ne!(
             CacheKey::from_request(&a).fingerprint(),
             CacheKey::from_request(&b).fingerprint(),

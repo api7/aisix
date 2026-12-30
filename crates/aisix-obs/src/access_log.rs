@@ -96,6 +96,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::usage::clip_model_name;
+
 /// `observability.access_log`, installed once by [`crate::init_tracing`].
 /// Checked where every access-log line is written rather than expressed
 /// as a filter directive, so no `RUST_LOG` spelling can bring the lines
@@ -136,7 +138,8 @@ pub struct AccessLog<'a> {
     pub provider: Option<&'a str>,
     /// The model name the CALLER addressed — for a routing group, the group
     /// itself, never the target it dispatched to. See `upstream_model`
-    /// below for the other half.
+    /// below for the other half. Every model name is written cut to
+    /// [`clip_model_name`]'s bound: a wildcard entry lets the caller choose it.
     pub model: Option<&'a str>,
     /// The upstream model id of the target this request last selected, and
     /// the ProviderKey it dispatched through. `requested_model` alone cannot answer
@@ -370,8 +373,8 @@ impl AccessLog<'_> {
             downstream_latency_ms = self.latency.as_millis() as u64,
             duration_ms = self.duration.as_millis() as u64,
             provider = self.provider,
-            requested_model = self.model,
-            upstream_model = self.upstream_model,
+            requested_model = self.model.map(clip_model_name),
+            upstream_model = self.upstream_model.map(clip_model_name),
             provider_key_id = self.provider_key_id,
             api_key_id = self.api_key_id,
             prompt_tokens = self.prompt_tokens,
@@ -379,7 +382,7 @@ impl AccessLog<'_> {
             total_tokens = self.total_tokens,
             request_id = self.request_id,
             provider_request_id = self.provider_request_id,
-            served_by_model = self.served_by_model,
+            served_by_model = self.served_by_model.map(clip_model_name),
             routing_attempt_count = self.routing_attempt_count,
             routing_fallback_count = self.routing_fallback_count,
             error_class = self.error_kind,
@@ -413,8 +416,8 @@ impl AccessLog<'_> {
             latency: self.latency,
             duration: self.duration,
             provider: owned(self.provider),
-            model: owned(self.model),
-            upstream_model: owned(self.upstream_model),
+            model: owned(self.model.map(clip_model_name)),
+            upstream_model: owned(self.upstream_model.map(clip_model_name)),
             provider_key_id: owned(self.provider_key_id),
             api_key_id: owned(self.api_key_id),
             prompt_tokens: self.prompt_tokens,
@@ -422,7 +425,7 @@ impl AccessLog<'_> {
             total_tokens: self.total_tokens,
             request_id: self.request_id.to_owned(),
             provider_request_id: owned(self.provider_request_id),
-            served_by_model: owned(self.served_by_model),
+            served_by_model: owned(self.served_by_model.map(clip_model_name)),
             routing_attempt_count: self.routing_attempt_count,
             routing_fallback_count: self.routing_fallback_count,
             error_kind: owned(self.error_kind),

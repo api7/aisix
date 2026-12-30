@@ -129,6 +129,27 @@ pub(crate) struct QueueWriter {
     pending: Vec<u8>,
 }
 
+/// The event as a single line: a line break inside a value or a message is
+/// written as `\n` / `\r`, so text a caller chose cannot read as a log line of
+/// its own.
+fn one_line(mut event: Vec<u8>) -> Vec<u8> {
+    let end = event.len() - usize::from(event.ends_with(b"\n"));
+    if !event[..end].iter().any(|b| matches!(b, b'\n' | b'\r')) {
+        return event;
+    }
+    let tail = event.split_off(end);
+    let mut line = Vec::with_capacity(event.len() + 16);
+    for byte in event {
+        match byte {
+            b'\n' => line.extend_from_slice(b"\\n"),
+            b'\r' => line.extend_from_slice(b"\\r"),
+            byte => line.push(byte),
+        }
+    }
+    line.extend(tail);
+    line
+}
+
 impl Write for QueueWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.pending.extend_from_slice(bytes);
@@ -137,7 +158,8 @@ impl Write for QueueWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.pending.is_empty() {
-            self.shared.push(std::mem::take(&mut self.pending));
+            self.shared
+                .push(one_line(std::mem::take(&mut self.pending)));
         }
         Ok(())
     }
@@ -205,6 +227,8 @@ impl LogWriter {
                 // queued line reaches the log, and anything waiting on it
                 // is holding memory.
                 let mut unreported = 0_u64;
+                // Lines the sink refused since it last accepted one.
+                let mut failed = 0_u64;
                 loop {
                     // Raised before the pop, so the flag is never false
                     // with a line already taken off the queue.
@@ -212,7 +236,15 @@ impl LogWriter {
                     let mut wrote = false;
                     while let Some(line) = worker.queue.pop() {
                         worker.queued_bytes.fetch_sub(line.len(), Ordering::Relaxed);
-                        let _ = sink.write_all(&line);
+                        match sink.write_all(&line) {
+                            // Reported only once lines get through again:
+                            // before that the report would be lost too.
+                            Ok(()) => unreported += std::mem::take(&mut failed),
+                            Err(_) => {
+                                failed += 1;
+                                DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         wrote = true;
                     }
                     if wrote {
@@ -439,6 +471,57 @@ mod tests {
         );
     }
 
+    /// A disk that is full for a while, then is not.
+    #[test]
+    fn lines_the_sink_refuses_are_counted_and_reported_once_it_accepts_again() {
+        struct FullDisk {
+            full: Arc<AtomicBool>,
+            written: Arc<Mutex<Vec<u8>>>,
+        }
+        impl Write for FullDisk {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.full.load(Ordering::SeqCst) {
+                    return Err(std::io::ErrorKind::StorageFull.into());
+                }
+                self.written.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let _counter = owning_the_drop_counter();
+        let (full, written) = (Arc::new(AtomicBool::new(true)), Arc::default());
+        let sink = FullDisk {
+            full: Arc::clone(&full),
+            written: Arc::clone(&written),
+        };
+        let (queue, writer) = LogWriter::start(sink, 64);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(queue.clone())
+            .finish();
+        let before = dropped_total();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for n in 0..5 {
+            queue.make_writer().write_all(&line(n)).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dropped_total() - before < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "the refused lines were not counted"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        full.store(false, Ordering::SeqCst);
+        queue.make_writer().write_all(&line(5)).unwrap();
+        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert_eq!(dropped_total() - before, 5);
+        assert_eq!(*written.lock().unwrap(), line(5));
+    }
+
     #[test]
     fn shutdown_flushes_what_is_queued() {
         let sink = BlockedSink::new();
@@ -532,5 +615,32 @@ mod tests {
         drop(w);
         writer.shutdown(Duration::from_secs(5));
         assert_eq!(sink.text(), "half an event\n");
+    }
+
+    /// A value logged through its `Display` form is written unquoted, so a line
+    /// break in it would otherwise start a second, caller-written line.
+    #[test]
+    fn a_line_break_inside_an_event_does_not_start_another_line() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let sink = BlockedSink::new();
+        sink.release();
+        let (queue, writer) = LogWriter::start(sink.clone(), 4);
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_writer(queue),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(model = %"gpt-4o\r\n INFO forged", "refused");
+            tracing::info!(model = %"gpt-4o", "served");
+        });
+        writer.shutdown(Duration::from_secs(5));
+        assert_eq!(
+            sink.text(),
+            " INFO refused model=gpt-4o\\r\\n INFO forged\n INFO served model=gpt-4o\n"
+        );
     }
 }

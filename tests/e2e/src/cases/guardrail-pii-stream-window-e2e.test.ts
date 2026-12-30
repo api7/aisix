@@ -114,6 +114,46 @@ const geminiWrites = (text: string, n: number, head: number) => {
   return [events.slice(0, head).join(""), ...events.slice(head)];
 };
 
+const INTRO = "Let me look that up.";
+/** An answer of two text blocks: a short one, then `text` in the first write too. */
+const anthropicWrites = (text: string) => {
+  const event = (type: string, body: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const block = (index: number, text: string) =>
+    event("content_block_start", { index, content_block: { type: "text", text: "" } }) +
+    pieces(text, 30)
+      .map((t) => event("content_block_delta", { index, delta: { type: "text_delta", text: t } }))
+      .join("");
+  return [
+    event("message_start", {
+      message: { id: "msg_1", type: "message", role: "assistant", model: "claude", content: [], usage: { input_tokens: 1, output_tokens: 1 } },
+    }) +
+      block(0, INTRO) +
+      event("content_block_stop", { index: 0 }) +
+      block(1, text),
+    event("content_block_stop", { index: 1 }) +
+      event("message_delta", { delta: { stop_reason: "end_turn" }, usage: { output_tokens: 9 } }) +
+      event("message_stop", {}),
+  ];
+};
+/** The same as two message items of a Responses stream. */
+const responsesWrites = (text: string) => {
+  const event = (type: string, body: Record<string, unknown>) => `event: ${type}\ndata: ${JSON.stringify({ type, ...body })}\n\n`;
+  const at = (n: number) => ({ item_id: `msg_${n}`, output_index: n, content_index: 0 });
+  const deltas = (n: number, text: string) =>
+    pieces(text, 30)
+      .map((delta) => event("response.output_text.delta", { ...at(n), delta }))
+      .join("");
+  const response = { id: "resp_1", object: "response", model: "gpt-4o-mini", output: [] };
+  return [
+    event("response.created", { response }) +
+      deltas(0, INTRO) +
+      event("response.output_text.done", { ...at(0), text: INTRO }) +
+      deltas(1, text),
+    event("response.output_text.done", { ...at(1), text }) +
+      event("response.completed", { response: { ...response, status: "completed", usage: { input_tokens: 1, output_tokens: 9, total_tokens: 10 } } }),
+  ];
+};
+
 /** A gate an upstream waits on after its first write. */
 function gate(): { wait: Promise<void>; open: () => void } {
   let open!: () => void;
@@ -196,7 +236,7 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
   const MASKERS = {
     detectors: ["email", "api_key", "jwt", "private_key", "bank_card"].map((type) => ({ type, action: "mask" })),
   };
-  const cases: Record<string, { writes: string[]; guard: Record<string, unknown>; gemini?: boolean; gated?: boolean }> = {
+  const cases: Record<string, { writes: string[]; guard: Record<string, unknown>; gemini?: boolean; anthropic?: boolean; gated?: boolean }> = {
     // (a) default window, clean prose: content before the upstream ends.
     "pw-first": { writes: chatWrites(CLEAN_TEXT, 30, 20), guard: MASKERS, gated: true },
     // (b) default window and a small one: every value masked whole.
@@ -255,6 +295,40 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
       ],
       guard: { ...MASKERS, window_size: 24, window_overlap_size: 4 },
     },
+    // Text that ended is not held for what could follow it.
+    "pw-ended-choice": {
+      writes: [
+        pieces(INTRO, 30).map((content) => chatEvent({ content })).join("") +
+          chatEvent({}, "stop") +
+          pieces(CLEAN_TEXT, 30).map((content) => chatEvent({ content }, null, 1)).join(""),
+        chatEvent({}, "stop", 1),
+        "data: [DONE]\n\n",
+      ],
+      guard: MASKERS,
+      gated: true,
+    },
+    "pw-ended-block": { writes: anthropicWrites(CLEAN_TEXT), guard: MASKERS, anthropic: true, gated: true },
+    "pw-ended-item": { writes: responsesWrites(CLEAN_TEXT), guard: MASKERS, gated: true },
+    // Some upstreams put an empty list of calls on every delta.
+    "pw-no-calls": {
+      writes: [
+        pieces(CLEAN_TEXT, 30).map((content) => chatEvent({ content, tool_calls: [] })).join(""),
+        chatEvent({}, "stop"),
+        "data: [DONE]\n\n",
+      ],
+      guard: MASKERS,
+      gated: true,
+    },
+    // An order number whose first digits read as a phone number, cut there by
+    // a chunk that fills a window.
+    "pw-long-number": {
+      writes: [
+        chatEvent({ content: `${FILLER}Order 13812345678` }) + chatEvent({ content: `90123 is on its way. ${FILLER}` }),
+        chatEvent({}, "stop"),
+        "data: [DONE]\n\n",
+      ],
+      guard: { detectors: [{ type: "china_mobile", action: "block" }], window_size: 64, window_overlap_size: 8 },
+    },
     // (e) native Gemini: early release, and masked whole in the native frames.
     "pw-gemini": { writes: geminiWrites(SECRET_TEXT, 11, 60), guard: MASKERS, gemini: true, gated: true },
   };
@@ -274,12 +348,12 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
       const pk = await seed.createProviderKey({
         display_name: `${alias}-pk`,
         api_key: "sk-mock",
-        api_base: c.gemini ? `${up.baseUrl}/v1beta` : `${up.baseUrl}/v1`,
+        api_base: c.gemini ? `${up.baseUrl}/v1beta` : c.anthropic ? up.baseUrl : `${up.baseUrl}/v1`,
         ...(c.gemini ? { apis: { gemini: {} } } : {}),
       });
       const model = await seed.createModel({
         display_name: alias,
-        provider: "openai",
+        provider: c.anthropic ? "anthropic" : "openai",
         model_name: c.gemini ? "gemini-upstream" : "gpt-4o-mini",
         provider_key_id: pk.id,
       });
@@ -363,6 +437,45 @@ describe("pii guardrail window mode releases a streamed response as it scans cle
     expect(wire).not.toContain("today");
     expect(events.slice(errorAt + 1)).toEqual([]);
     expect(wire).not.toContain("[DONE]");
+  });
+
+  const post = (path: string, body: Record<string, unknown>) =>
+    fetch(`${app!.proxyUrl}${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ stream: true, ...body }),
+    });
+  const messages = [{ role: "user", content: "report" }];
+  const allText = (events: string[]) =>
+    events
+      .filter((e) => e !== "[DONE]")
+      .map((e) => JSON.parse(e) as { type?: string; delta?: string | { text?: string }; choices?: { delta?: { content?: string } }[] })
+      .map((e) => e.choices?.[0]?.delta?.content ?? (typeof e.delta === "string" ? e.delta : e.delta?.text) ?? "")
+      .join("");
+  const LAST = (events: string[]) => events.some((e) => e === "[DONE]" || /"type":"(message_stop|response\.completed)"/.test(e));
+
+  test.for([
+    ["the first of two choices", "pw-ended-choice", "/v1/chat/completions", { messages, n: 2 }, INTRO + CLEAN_TEXT],
+    ["the first of two content blocks", "pw-ended-block", "/v1/messages", { messages, max_tokens: 99 }, INTRO + CLEAN_TEXT],
+    ["the first of two output items", "pw-ended-item", "/v1/responses", { input: "report" }, INTRO + CLEAN_TEXT],
+    ["a delta with no tool call in its list", "pw-no-calls", "/v1/chat/completions", { messages }, CLEAN_TEXT],
+  ] as const)("%s does not hold back what follows it", async ([_what, model, path, body, text], ctx) => {
+    if (!app) return ctx.skip();
+    const res = await post(path, { model, ...body });
+    expect(res.status).toBe(200);
+    const sse = new SseReader(res.body!.getReader());
+    const early = await sse.until((ev) => allText(ev).length >= 200, 10_000);
+    gates[model]!.open();
+    expect(early, `text before the upstream ended: ${JSON.stringify(allText(sse.events))}`).toBe(true);
+    expect(await sse.until(LAST, 10_000)).toBe(true);
+    expect(allText(sse.events)).toBe(text);
+  });
+
+  test("a number a window cuts is judged once it is whole", async (ctx) => {
+    if (!app) return ctx.skip();
+    const body = await (await chat("pw-long-number")).text();
+    expect(body).not.toContain("blocked by content policy");
+    expect(body).toContain("on its way");
   });
 
   test("(d) buffer_full holds the whole response until the upstream ends", async (ctx) => {
@@ -557,10 +670,16 @@ describe("pii guardrail window mode: the content capture matches what the client
     if (!model.startsWith("pc-buffer")) expect(wire).toContain("[EMAIL_REDACTED]");
     await waitForToken(sls, LOGSTORE, prompt, 20_000, from);
     const captured = decodedTextFor(sls, LOGSTORE, from);
-    // What went out as the client saw it, then the text still held, masked.
-    expect(captured).toContain("[EMAIL_REDACTED]");
+    // What went out as the client saw it, then, on an upstream error, the
+    // text still held, masked. A refused answer that never went out is not
+    // captured.
+    if (model === "pc-buffer-block") {
+      expect(captured).not.toContain("_REDACTED]");
+    } else {
+      expect(captured).toContain("[EMAIL_REDACTED]");
+      expect(captured).toContain("[API_KEY_REDACTED] done.");
+    }
     expect(captured).not.toContain(EMAIL);
-    expect(captured).toContain("[API_KEY_REDACTED] done.");
     expect(captured).not.toContain(KEY.slice(24));
     if (model.endsWith("-error")) expect(captured).toContain("Reach [EMAIL_REDACTED]");
     // Nothing reached the client masked, so the request records no mask:

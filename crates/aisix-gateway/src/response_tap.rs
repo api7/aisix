@@ -295,9 +295,13 @@ pub struct ResponseHeaderTap {
     protects_output: AtomicBool,
     request_id: String,
     latest: Mutex<UpstreamResponseCapture>,
+    /// The `request-id` header of the latest attempt's response.
+    request_id_header: Mutex<Option<http::HeaderValue>>,
     sse: Option<SseObserver>,
     sse_credential: Option<SseCredentialObserver>,
     sse_model: Mutex<SseModelScope>,
+    /// See [`note_started_usage`].
+    started_usage: Mutex<Option<crate::UsageStats>>,
 }
 
 impl ResponseHeaderTap {
@@ -370,7 +374,15 @@ impl ResponseHeaderTap {
         }))
     }
 
+    fn started_usage(&self) -> std::sync::MutexGuard<'_, Option<crate::UsageStats>> {
+        self.started_usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn record(&self, headers: &http::HeaderMap, body: Option<Arc<UpstreamBodyTap>>) {
+        *self.started_usage() = None;
+        *self.request_id_header() = headers.get("request-id").cloned();
         let mut current = self.lock();
         *current = UpstreamResponseCapture {
             received: true,
@@ -391,6 +403,20 @@ impl ResponseHeaderTap {
 
     pub fn has_caller_credential(&self) -> bool {
         self.lock().caller_credential
+    }
+
+    /// Forget the previous attempt's response.
+    pub fn begin_attempt(&self) {
+        self.take();
+        *self.request_id_header() = None;
+    }
+
+    /// The `request-id` header, Anthropic's own name for it, that the latest
+    /// attempt's response carried.
+    pub fn request_id_header(&self) -> std::sync::MutexGuard<'_, Option<http::HeaderValue>> {
+        self.request_id_header
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Move the latest capture out, leaving nothing behind.
@@ -439,6 +465,21 @@ pub fn note_billed_prompt_tokens(tokens: u32) {
 pub fn billed_prompt_tokens() -> u32 {
     TAP.try_with(|tap| tap.lock().billed_prompt_tokens)
         .unwrap_or(0)
+}
+
+/// Record the usage a streaming upstream reported before anything a chunk
+/// could carry (Claude's `message_start`, ahead of thinking it streams none
+/// of), and `None` once a chunk carries it. A caller that leaves in between
+/// is accounted from here.
+pub fn note_started_usage(usage: Option<crate::UsageStats>) {
+    let _ = TAP.try_with(|tap| *tap.started_usage() = usage);
+}
+
+/// Take what [`note_started_usage`] last recorded.
+pub fn take_started_usage() -> Option<crate::UsageStats> {
+    TAP.try_with(|tap| tap.started_usage().take())
+        .ok()
+        .flatten()
 }
 
 /// Record the source of the credential in the upstream's own auth slot.
@@ -627,6 +668,7 @@ pub type SseObserver =
 pub enum SseCredential<'a> {
     Header(&'a str),
     Secret(&'a str),
+    Cookie(&'a str),
     Url(&'a str),
 }
 
@@ -655,7 +697,7 @@ pub fn note_sse_credential_headers<'a>(
                     observe(SseCredential::Header(value));
                     if name == header::COOKIE {
                         for (_, token) in value.split(';').filter_map(|pair| pair.split_once('=')) {
-                            observe(SseCredential::Secret(token.trim()));
+                            observe(SseCredential::Cookie(token.trim()));
                         }
                     }
                 }
@@ -890,7 +932,7 @@ impl SseRead {
 
 impl Drop for SseRead {
     fn drop(&mut self) {
-        self.observe(|recorder| recorder.finish(SseEnd::Dropped));
+        self.observe(SseRecorder::stop_reading);
     }
 }
 
@@ -930,6 +972,21 @@ pub fn read_out(mut stream: impl Stream + Unpin + Send + 'static) {
     });
 }
 
+tokio::task_local! {
+    static READS: Arc<AtomicBool>;
+}
+
+/// Poll a stream built on an upstream response and set `read` if that took in
+/// anything from the upstream, whether or not the stream had an item to give.
+pub fn noting_reads<T>(read: &Arc<AtomicBool>, poll: impl FnOnce() -> T) -> T {
+    READS.sync_scope(Arc::clone(read), poll)
+}
+
+/// Something of the upstream's answer arrived; see [`noting_reads`].
+pub fn note_upstream_read() {
+    let _ = READS.try_with(|read| read.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// Read the response stream and keep the prefix actually consumed by this
 /// attempt, or the latest complete SSE frames. Responses that were never
 /// registered have no capture to update.
@@ -944,6 +1001,7 @@ pub fn upstream_body_stream(
         let polled = stream.poll_next_unpin(cx);
         match &polled {
             Poll::Ready(Some(Ok(bytes))) => {
+                note_upstream_read();
                 if let Some(capture) = &capture {
                     capture.push(bytes);
                 }
@@ -989,10 +1047,11 @@ pub async fn upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes
 /// causes of real read errors.
 pub async fn upstream_json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
+    started: std::time::Instant,
 ) -> Result<T, crate::BridgeError> {
     let body = upstream_body(response)
         .await
-        .map_err(|e| crate::upstream_body_read_error(&e))?;
+        .map_err(|e| crate::upstream_body_read_error(&e, started))?;
     serde_json::from_slice(&body)
         .map_err(|_| crate::BridgeError::UpstreamDecode("error decoding response body".to_string()))
 }

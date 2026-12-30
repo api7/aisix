@@ -356,13 +356,13 @@ describe("chat response_format → Gemini and Bedrock", () => {
         const definition = sent.body.outputConfig.textFormat.structure.jsonSchema;
         expect(definition.name).toBe("person");
         // Claude's sealed schema subset is Claude's; another publisher
-        // gets the schema as the caller sent it.
+        // gets the caller's schema with its object closed.
         const schema = JSON.parse(definition.schema);
         if (claude) {
           expect(schema.additionalProperties).toBe(false);
           expect(schema.required).toEqual(["name"]);
         } else {
-          expect(schema).toEqual(PERSON_SCHEMA);
+          expect(schema).toEqual({ ...PERSON_SCHEMA, additionalProperties: false });
         }
       }
     },

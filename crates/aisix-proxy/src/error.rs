@@ -167,6 +167,19 @@ impl ErrorEnvelope {
     }
 }
 
+/// The longest model name an error message quotes whole, in characters.
+const MAX_QUOTED_NAME_CHARS: usize = 256;
+
+/// A model name the way an error message quotes it: whole when it is short,
+/// else its start. The name is whatever the caller sent, so the length of the
+/// configured names does not bound it.
+fn quoted_name(name: &str) -> String {
+    match name.char_indices().nth(MAX_QUOTED_NAME_CHARS) {
+        Some((end, _)) => format!("{:?}…", &name[..end]),
+        None => format!("{name:?}"),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
     /// No usable gateway credential. Carries the credential header that
@@ -250,7 +263,7 @@ pub enum ProxyError {
         failure: aisix_mcp::UserOAuthFailure,
         server: String,
     },
-    #[error("model {0:?} not found")]
+    #[error("model {} not found", quoted_name(.0))]
     ModelNotFound(String),
     /// A `/v1/videos/{video_id}` id that this gateway could not have
     /// minted — undecodable, or referencing a Model entry that no longer
@@ -301,7 +314,7 @@ pub enum ProxyError {
          configured for this gateway"
     )]
     IdSigningKeyUnavailable,
-    #[error("API key is not allowed to use model {0:?}")]
+    #[error("API key is not allowed to use model {}", quoted_name(.0))]
     ModelForbidden(String),
     /// The resolved client IP is outside the model's `allowed_cidrs`
     /// allowlist (#557). Caller-visible message is intentionally generic and
@@ -342,11 +355,12 @@ pub enum ProxyError {
         router: String,
         reason: crate::semantic::DecisionFailure,
     },
-    /// Background health checks marked every eligible routing candidate
-    /// unhealthy and the routing model's `when_all_unavailable` policy is
-    /// `fail`. The caller receives 503 with a coarse Retry-After hint.
+    /// Every eligible routing candidate is cooling down or marked unhealthy
+    /// by background health checks, and the routing model's `when_all_unavailable` policy is
+    /// `fail`. The caller receives 503 with a Retry-After hint.
     #[error("all routing candidates are unavailable")]
     AllCandidatesUnavailable {
+        cooling_candidates: usize,
         unhealthy_candidates: usize,
         retry_after_secs: Option<u64>,
     },
@@ -405,6 +419,10 @@ pub enum ProxyError {
     /// when the inbound `Content-Length` exceeds the configured cap.
     #[error("request body exceeds {limit_bytes}-byte limit")]
     RequestTooLarge { limit_bytes: usize },
+    /// The client stopped sending the request body part-way for longer than
+    /// `downstream.request_body_stall_timeout_secs` (RFC 9110 §15.5.9).
+    #[error("no request body data arrived for {timeout_secs} seconds")]
+    RequestBodyStalled { timeout_secs: u64 },
     #[error(transparent)]
     RateLimit(#[from] RateLimitError),
     /// A policy-layer rate-limit rejection carrying the offending
@@ -566,6 +584,7 @@ impl ProxyError {
             ProxyError::BudgetExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::BudgetUnverified => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            ProxyError::RequestBodyStalled { .. } => StatusCode::REQUEST_TIMEOUT,
             ProxyError::RateLimit(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::PolicyRateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::Bridge(b) => {
@@ -621,6 +640,7 @@ impl ProxyError {
             ProxyError::InvalidRequest(_) => "invalid_request_error",
             ProxyError::WebSocketUpgradeRequired { .. } => "websocket_upgrade_required",
             ProxyError::RequestTooLarge { .. } => "invalid_request_error",
+            ProxyError::RequestBodyStalled { .. } => "invalid_request_error",
             ProxyError::ProviderUnavailable => "provider_unavailable",
             // A gateway-side dependency failed, like `JwksUnavailable`;
             // `error.code` carries the distinction.
@@ -1204,6 +1224,12 @@ impl ProxyError {
     /// and upstream-message logic so the two envelope
     /// renderers can't drift on those rules.
     pub fn into_anthropic_response(self) -> Response {
+        self.anthropic_response()
+    }
+
+    /// [`Self::into_anthropic_response`] for a caller that still records the
+    /// error.
+    pub(crate) fn anthropic_response(&self) -> Response {
         let status = self.status();
         let retry_after = self.retry_after_secs();
         let rate_limit_detail = self.rate_limit_detail();
@@ -1601,6 +1627,7 @@ mod tests {
     #[test]
     fn all_candidates_unavailable_is_503_with_optional_retry_after() {
         let with_hint = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };
@@ -1609,10 +1636,36 @@ mod tests {
         assert_eq!(with_hint.retry_after_secs(), Some(42));
 
         let no_hint = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: None,
         };
         assert_eq!(no_hint.retry_after_secs(), None);
+    }
+
+    /// A model name is quoted whole when it is short and by its start when it
+    /// is not, on both errors that name the model the caller asked for.
+    #[test]
+    fn model_names_are_quoted_up_to_a_limit() {
+        assert_eq!(
+            ProxyError::ModelNotFound("gpt-4o".into()).to_string(),
+            "model \"gpt-4o\" not found"
+        );
+        assert_eq!(
+            ProxyError::ModelForbidden("gpt-4o".into()).to_string(),
+            "API key is not allowed to use model \"gpt-4o\""
+        );
+
+        let long = "é".repeat(MAX_QUOTED_NAME_CHARS * 10);
+        let start = "é".repeat(MAX_QUOTED_NAME_CHARS);
+        for err in [
+            ProxyError::ModelNotFound(long.clone()),
+            ProxyError::ModelForbidden(long.clone()),
+        ] {
+            let message = err.envelope().error.message;
+            assert!(message.contains(&format!("\"{start}\"…")), "{message}");
+            assert!(!message.contains(&long));
+        }
     }
 
     #[test]
@@ -1898,6 +1951,7 @@ mod tests {
     #[tokio::test]
     async fn anthropic_envelope_503_all_candidates_unavailable_maps_to_overloaded_error() {
         let err = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(7),
         };
@@ -1912,6 +1966,7 @@ mod tests {
         // The Anthropic envelope renderer must propagate it the same
         // way the OpenAI envelope renderer does.
         let err = ProxyError::AllCandidatesUnavailable {
+            cooling_candidates: 0,
             unhealthy_candidates: 1,
             retry_after_secs: Some(42),
         };

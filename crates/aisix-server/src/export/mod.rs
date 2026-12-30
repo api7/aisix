@@ -30,6 +30,7 @@ use aisix_etcd::{
     build_snapshot, ConfigProvider, ConnectPolicy, EtcdConfigProvider, PrefixSet, WatchedPrefix,
 };
 
+pub(crate) use document::attachments_matching_nothing;
 use document::build_export_document;
 use yaml_emit::emit_yaml;
 
@@ -179,7 +180,9 @@ pub async fn run(args: ExportArgs) -> anyhow::Result<()> {
 /// operator populates with secrets, so a group/world-readable default
 /// (the process umask) is the wrong posture. The mode is applied on
 /// creation and re-asserted so re-exporting over a looser pre-existing
-/// file also tightens it.
+/// file also tightens it, before anything in the file changes: a file whose
+/// mode cannot be set keeps its contents. A path that is not a regular file
+/// (`/dev/null`, a pipe) is only written to.
 fn write_owner_only(path: &Path, contents: &str) -> anyhow::Result<()> {
     let ctx = |e| anyhow::anyhow!("writing {}: {e}", path.display());
     #[cfg(unix)]
@@ -189,14 +192,16 @@ fn write_owner_only(path: &Path, contents: &str) -> anyhow::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .mode(0o600)
             .open(path)
             .map_err(ctx)?;
-        // Re-assert for the case where `path` already existed with looser
-        // permissions (mode() above only applies to freshly-created files).
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(ctx)?;
+        if file.metadata().map_err(ctx)?.is_file() {
+            // mode() above only applies to freshly-created files.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(ctx)?;
+            file.set_len(0).map_err(ctx)?;
+        }
         file.write_all(contents.as_bytes()).map_err(ctx)?;
         Ok(())
     }
@@ -272,4 +277,29 @@ fn document_has_any_entry(document: &document::ExportDocument) -> bool {
         .iter()
         .chain(&document.global_collections)
         .any(|(_, e)| !e.is_empty())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn an_export_replaces_a_file_and_only_writes_to_a_device() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("resources.yaml");
+        std::fs::write(&path, "a longer file than the export").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_owner_only(&path, "export").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "export");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let device = Path::new("/dev/null");
+        let before = std::fs::metadata(device).unwrap().permissions();
+        write_owner_only(device, "export").unwrap();
+        assert_eq!(std::fs::metadata(device).unwrap().permissions(), before);
+    }
 }

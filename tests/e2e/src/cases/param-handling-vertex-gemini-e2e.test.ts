@@ -437,6 +437,20 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       api_key: JSON.stringify({ access_token: "ya29.param", project: "proj-param", region: "us-central1" }),
       api_base: `http://127.0.0.1:${addr.port}`,
     });
+    const constrained = await seed.createProviderKey({
+      display_name: "param-vertex-gemini-constrained-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.param", project: "proj-param", region: "us-central1" }),
+      api_base: `http://127.0.0.1:${addr.port}`,
+      request: { param_constraints: { temperature_max: 1 } },
+    });
+    await seed.createModel({
+      display_name: "pg-constrained",
+      provider: "google",
+      model_name: "gemini-2.5-flash",
+      provider_key_id: constrained.id,
+    });
     const models: Array<[string, string]> = [
       ["pg-25-flash", "gemini-2.5-flash"],
       ["pg-25-pro", "gemini-2.5-pro"],
@@ -501,6 +515,40 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
       presencePenalty: 0.5,
       frequencyPenalty: -0.25,
     });
+  });
+
+  test("audio output is refused before anything is sent, whatever the protocol", async (ctx) => {
+    if (skip(ctx)) return;
+    for (const [path, body] of [
+      ["/v1/chat/completions", { messages: HI }],
+      ["/v1/responses", { input: "hi" }],
+    ] as const) {
+      for (const stream of [false, true]) {
+        const { result, sent } = await capture(() =>
+          post(path, { model: "pg-25-flash", ...body, stream, modalities: ["text", "audio"] }),
+        );
+        expect(result.status, `${path} stream=${stream}`).toBe(501);
+        expect(sent).toEqual([]);
+      }
+    }
+    // The Messages API has no such field, so a request never asks for audio.
+    const { sent } = await capture(() =>
+      post("/v1/messages", { model: "pg-25-flash", messages: HI, max_tokens: 10, modalities: ["audio"] }),
+    );
+    expect(sent[0].body.generationConfig).toEqual({ maxOutputTokens: 10 });
+  });
+
+  test("the provider key's temperature range applies to generationConfig", async (ctx) => {
+    if (skip(ctx)) return;
+    for (const stream of [false, true]) {
+      for (const [asked, delivered] of [[1.9, 1], [0.5, 0.5]]) {
+        const { result, sent } = await capture(() =>
+          chat({ model: "pg-constrained", messages: HI, temperature: asked, stream }),
+        );
+        expect(result.status, result.text).toBe(200);
+        expect(sent[0].body.generationConfig).toEqual({ temperature: delivered });
+      }
+    }
   });
 
   test("Gemini's own safetySettings, cachedContent and labels go upstream as sent", async (ctx) => {
@@ -1114,6 +1162,16 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     ["tools that are not an array", { tools: { type: "function" } }, "tools must be an array"],
     ["a numeric tool_choice", { tools: [NOW], tool_choice: 1 }, "tool_choice must be"],
     ["a boolean tool_choice without tools", { tool_choice: true }, "tool_choice must be"],
+    [
+      "an allowed_tools choice without a mode",
+      { tools: [NOW], tool_choice: { type: "allowed_tools", allowed_tools: { tools: [NOW] } } },
+      "tool_choice.allowed_tools.mode",
+    ],
+    [
+      "an allowed_tools choice in an unknown mode",
+      { tools: [NOW], tool_choice: { type: "allowed_tools", allowed_tools: { mode: "any", tools: [NOW] } } },
+      "tool_choice.allowed_tools.mode",
+    ],
     ["a string response_format", { response_format: "json" }, "response_format must be an object"],
     ["an unknown response_format type", { response_format: { type: "yaml" } }, "response_format.type must be"],
   ])("%s is refused naming the field", async ([, extra, message], ctx) => {

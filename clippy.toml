@@ -4,4 +4,8 @@ disallowed-methods = [
     # server this test is counting. `MockServer::builder().start()` gives
     # each test a server no other test has ever seen.
     { path = "wiremock::MockServer::start", reason = "pooled servers are shared across tests; use `MockServer::builder().start()`" },
+    # JSON objects keep the order they were read in, which a model sees in a
+    # tool schema or a structured-output format. `remove` moves the last key
+    # into the gap.
+    { path = "serde_json::Map::remove", reason = "moves the last key into the gap; use `shift_remove`" },
 ]

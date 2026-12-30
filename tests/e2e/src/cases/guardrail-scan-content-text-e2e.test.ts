@@ -23,8 +23,10 @@ import {
 const CALLER = "sk-guardrail-scan-content-text";
 const CALLER_HASH = createHash("sha256").update(CALLER).digest("hex");
 
-/** Keys and discriminators each surface frames its content with. */
-const REALTIME_FRAMING = ["response.output_text", "conversation.item.create", "input_text", '"', "{"];
+/** Ids the caller and the upstream name a session's events, items and calls by. */
+const REALTIME_IDS = ["evt_4111", "item_4222", "call_4333", "resp_1", "item_1"];
+/** Keys, discriminators and ids each surface frames its content with. */
+const REALTIME_FRAMING = ["response.output_text", "conversation.item.create", "input_text", '"', "{", ...REALTIME_IDS];
 const JOBS_FRAMING = ["completion_window", "input_file_id", "endpoint", "object", '"', "{"];
 const MCP_FRAMING = ["mimeType", "content", "isError", '"', "{"];
 
@@ -69,6 +71,14 @@ describe("guardrails scan content text, not wire framing", () => {
             results: [{ flagged: false, categories: {}, category_scores: {} }],
           });
         }
+        if (path === "/v1/chat/completions") {
+          return json({
+            id: "chatcmpl-1",
+            object: "chat.completion",
+            model: "gpt-4o",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          });
+        }
         if (req.method === "POST" && path === "/v1/files") {
           return json({ id: "file-in", object: "file", purpose: "batch", filename: "input.jsonl" });
         }
@@ -103,7 +113,22 @@ describe("guardrails scan content text, not wire framing", () => {
           { type: "response.output_text.delta", response_id: "resp_1", item_id: "item_1", delta: "VALUEMARK there" },
           { type: "response.output_audio.delta", response_id: "resp_1", item_id: "item_1", delta: AUDIO_B64 },
           { type: "response.output_text.done", response_id: "resp_1", item_id: "item_1", text: "Hello SPLITVALUEMARK there" },
-          { type: "response.done", response: { id: "resp_1", usage: { input_tokens: 1, output_tokens: 1 } } },
+          {
+            type: "response.function_call_arguments.done",
+            event_id: "evt_4111",
+            response_id: "resp_1",
+            item_id: "item_4222",
+            call_id: "call_4333",
+            arguments: "{}",
+          },
+          {
+            type: "response.done",
+            response: {
+              id: "resp_1",
+              output: [{ id: "item_4222", type: "function_call", call_id: "call_4333", name: "lookup", arguments: "{}" }],
+              usage: { input_tokens: 1, output_tokens: 1 },
+            },
+          },
         ]) {
           socket.send(JSON.stringify(event));
         }
@@ -190,6 +215,21 @@ describe("guardrails scan content text, not wire framing", () => {
     }
   }
 
+  test("chat: text written as content blocks is sent to the guardrail once", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const image = { type: "image_url" as const, image_url: { url: `data:image/png;base64,${IMAGE_B64}` } };
+    const ask = async (content: OpenAI.ChatCompletionContentPart[]) => {
+      moderated.length = 0;
+      await client.chat.completions.create({ model: "scan-text-jobs", messages: [{ role: "user", content }] });
+      return [...moderated];
+    };
+    expect(await ask([{ type: "text", text: "What is in this picture?" }, image])).toEqual(["What is in this picture?", "ok"]);
+    expect(await ask([{ type: "text", text: "Compare these:" }, image, { type: "text", text: "and explain." }])).toEqual([
+      "Compare these:\nand explain.",
+      "ok",
+    ]);
+  });
+
   test("Realtime: each frame is read by its text, and a value split across deltas is read whole", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     moderated.length = 0;
@@ -202,7 +242,10 @@ describe("guardrails scan content text, not wire framing", () => {
         ws.send(
           JSON.stringify({
             type: "conversation.item.create",
+            event_id: "evt_4111",
+            previous_item_id: "item_4222",
             item: {
+              id: "item_1",
               type: "message",
               role: "user",
               content: [
@@ -226,8 +269,59 @@ describe("guardrails scan content text, not wire framing", () => {
     const texts = [...moderated];
     expectContentOnly(texts, REALTIME_FRAMING);
     for (const text of texts) expect(text, "base64 audio reached the guardrail").not.toContain(AUDIO_B64);
+    expect(texts, "a frame with nothing to read is not sent out").not.toContain("");
     expect(texts.some((t) => t.includes("CALLERTEXTMARK")), "caller text scanned").toBe(true);
     expect(texts.some((t) => t.includes("SPLITVALUEMARK")), "split value read whole").toBe(true);
+  });
+
+  /** Send one frame and collect what the guardrail read until the answer ends. */
+  async function realtimeScan(frame: string): Promise<string[]> {
+    moderated.length = 0;
+    const ws = new WsClient(`${app!.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=scan-text-realtime`, {
+      headers: { authorization: `Bearer ${CALLER}` },
+    });
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => ws.send(frame));
+      ws.on("message", (d) => {
+        if (JSON.parse(d.toString()).type === "response.done") resolve();
+      });
+      ws.on("error", reject);
+    });
+    ws.terminate();
+    return [...moderated];
+  }
+
+  test("Realtime: caller metadata is read under any key, an id's included", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const texts = await realtimeScan(
+      JSON.stringify({
+        type: "response.create",
+        event_id: "evt_4111",
+        response: { metadata: { item_id: "METADATAMARK", id: "METADATAIDMARK" } },
+      }),
+    );
+    expectContentOnly(texts, REALTIME_FRAMING);
+    expect(texts.some((t) => t.includes("METADATAMARK") && t.includes("METADATAIDMARK"))).toBe(true);
+  });
+
+  test("Realtime: the text beside a large inline image is read decoded, the image is not", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const image = IMAGE_B64.repeat(12_000);
+    const frame = JSON.stringify({
+      type: "conversation.item.create",
+      item: {
+        type: "message",
+        role: "user",
+        content: [
+          { type: "input_image", image_url: `data:image/png;base64,${image}` },
+          { type: "input_text", text: "ESCAPED" },
+        ],
+      },
+    }).replace("ESCAPED", "\\u7981\\u6b62\\u8bcd");
+    expect(frame.length).toBeGreaterThan(256 * 1024);
+    const texts = await realtimeScan(frame);
+    expect(texts.some((t) => t.includes("禁止词"))).toBe(true);
+    for (const text of texts) expect(text).not.toContain(IMAGE_B64);
   });
 
   test("batch jobs: request and response are read by their string values", async (ctx) => {

@@ -10,6 +10,7 @@ import {
   waitConfigPropagation,
   type OpenAiUpstream,
   type SpawnedApp,
+  waitStatusConfigSynced,
 } from "../harness/index.js";
 import { pickFreePort } from "../harness/ports.js";
 
@@ -58,9 +59,14 @@ interface EmbeddingMock {
 /**
  * A minimal local OpenAI-compatible `/v1/embeddings` upstream that returns a
  * deterministic keyword vector per input. When `fail` is set, every
- * embeddings call returns 500 (to exercise `on_embedding_failure`).
+ * embeddings call returns 500 (to exercise `on_embedding_failure`). More than
+ * `maxInputs` inputs in one call, or an input over `maxChars`, are refused with
+ * 400. `rotate` shifts every
+ * vector, as another embedding model's vectors for the same texts would differ.
  */
-async function startEmbeddingMock(opts: { fail?: boolean } = {}): Promise<EmbeddingMock> {
+async function startEmbeddingMock(
+  opts: { fail?: boolean; maxInputs?: number; maxChars?: number; rotate?: number } = {},
+): Promise<EmbeddingMock> {
   const receivedInputs: string[][] = [];
   const server: Server = createServer((req, res) => {
     res.on("error", () => {});
@@ -91,10 +97,30 @@ async function startEmbeddingMock(opts: { fail?: boolean } = {}): Promise<Embedd
         ? body.input
         : [body.input ?? ""];
       receivedInputs.push([...inputs]);
+      if (inputs.length > (opts.maxInputs ?? Infinity)) {
+        res.statusCode = 400;
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            error: {
+              message: `Value error, batch size is invalid, it should not be larger than ${opts.maxInputs}.`,
+            },
+          }),
+        );
+        return;
+      }
+      if (inputs.some((text) => text.length > (opts.maxChars ?? Infinity))) {
+        res.statusCode = 400;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "This model's maximum context length is 512 tokens." } }));
+        return;
+      }
+      const rotated = (vector: number[]) =>
+        vector.map((_, i) => vector[(i + (opts.rotate ?? 0)) % vector.length]);
       const data = inputs.map((text, index) => ({
         object: "embedding",
         index,
-        embedding: keywordVector(text),
+        embedding: rotated(keywordVector(text)),
       }));
       res.statusCode = 200;
       res.setHeader("content-type", "application/json");
@@ -358,6 +384,111 @@ describe("semantic routing e2e", () => {
       [COLD_FIRST_PROMPT, COLD_LEGAL_EXAMPLE, COLD_CODE_EXAMPLE, COLD_TRANSLATE_EXAMPLE],
       [COLD_LATER_PROMPT],
     ]);
+  });
+
+  test("embeds in smaller batches when the upstream refuses the whole one", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const mock = await startEmbeddingMock({ maxInputs: 3 });
+    embedMocks.push(mock);
+    await createEmbeddingModel("small-batch-embed", mock);
+    const examples = [...Array(9).keys()].map((i) => `translate document ${i}`);
+    await seed.createModel({
+      display_name: "small-batch-router",
+      semantic: {
+        embedding_model: "small-batch-embed",
+        routes: [
+          { name: "legal", target: "legal-model", examples: [...examples, COLD_LEGAL_EXAMPLE] },
+        ],
+        default: "default-model",
+        match: { threshold: 0.5 },
+      },
+    });
+    await waitForModel("small-batch-router");
+
+    const prompt = "please review this contract in small batches";
+    const res = await chat("small-batch-router", prompt);
+    expect(res.status).toBe(200);
+    expect(res.route).toBe("legal");
+    const accepted = mock.receivedInputs().filter((inputs) => inputs.length <= 3);
+    expect(accepted.flat().sort()).toEqual([prompt, ...examples, COLD_LEGAL_EXAMPLE].sort());
+  });
+
+  test("decides on the start and the end of a prompt the embedding model finds too long", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const mock = await startEmbeddingMock({ maxChars: 3000 });
+    embedMocks.push(mock);
+    await createEmbeddingModel("short-input-embed", mock);
+    await seed.createModel({
+      display_name: "short-input-router",
+      semantic: {
+        embedding_model: "short-input-embed",
+        routes: [{ name: "legal", target: "legal-model", examples: [COLD_LEGAL_EXAMPLE] }],
+        default: "default-model",
+        match: { threshold: 0.5 },
+        on_embedding_failure: "fail",
+      },
+    });
+    await waitForModel("short-input-router");
+
+    const prompt = `Here it is. ${"\u6587 ".repeat(4000)}Is this contract sound?`;
+    const res = await chat("short-input-router", prompt);
+    expect(res.status).toBe(200);
+    expect(res.route).toBe("legal");
+    const asked = mock.receivedInputs().flat().filter((text) => text !== COLD_LEGAL_EXAMPLE);
+    expect(asked.at(-1)).toMatch(/^Here it is\. .*Is this contract sound\?$/s);
+    expect(asked.filter((text) => text !== prompt)).toHaveLength(1);
+
+    // One that fits is asked about whole.
+    const fits = `${"x ".repeat(1400)}contract`;
+    expect((await chat("short-input-router", fits)).route).toBe("legal");
+    expect(mock.receivedInputs().at(-1)).toEqual([fits]);
+  });
+
+  test("embeds the examples again once the provider key points elsewhere", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+    const before = await startEmbeddingMock();
+    const after = await startEmbeddingMock({ rotate: 1 });
+    embedMocks.push(before, after);
+    const { id, value } = await seed.createProviderKey({
+      display_name: "moved-embed-pk",
+      api_key: "sk-mock",
+      api_base: `${before.baseUrl}/v1`,
+    });
+    await seed.createModel({
+      display_name: "moved-embed",
+      provider: "openai",
+      model_name: "embed-mock",
+      provider_key_id: id,
+      embedding: { dimensions: 4, normalize: true },
+    });
+    await seed.createModel({
+      display_name: "moved-router",
+      semantic: {
+        embedding_model: "moved-embed",
+        routes: [{ name: "legal", target: "legal-model", examples: [COLD_LEGAL_EXAMPLE] }],
+        default: "default-model",
+        match: { threshold: 0.5 },
+      },
+    });
+    await waitForModel("moved-router");
+    expect((await chat("moved-router", "a contract, first")).route).toBe("legal");
+
+    await seed.update("provider_keys", id, {
+      ...value,
+      api_base: `${after.baseUrl}/v1`,
+    });
+    await waitStatusConfigSynced(app.metricsUrl, seed);
+    expect((await chat("moved-router", "a contract, again")).route).toBe("legal");
+    expect(after.receivedInputs()[0]).toEqual(["a contract, again", COLD_LEGAL_EXAMPLE]);
   });
 
   test("routes a matching prompt to its route target and sets x-aisix-route", async (ctx) => {

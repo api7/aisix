@@ -33,6 +33,15 @@ const WEATHER_TOOL = {
 const ANTHROPIC_TOOL = { name: "list_files", description: "Lists files.", input_schema: { type: "object", properties: {} } };
 const LOGPROBS = [{ token: "Hello", logprob: -0.1, bytes: [72, 101, 108, 108, 111],
   top_logprobs: [{ token: "Hello", logprob: -0.1, bytes: [72, 101, 108, 108, 111] }, { token: "Hi", logprob: -2.4, bytes: [72, 105] }] }];
+// A message ahead of the one that cites a page, and a generated image.
+const CITED = [
+  { type: "message", id: "msg_a", role: "assistant", status: "completed", phase: "commentary",
+    content: [{ type: "output_text", text: "Voici\u00a0: ", annotations: [] }] },
+  { type: "image_generation_call", id: "ig_1", status: "completed", output_format: "webp", result: "UklGRg==" },
+  { type: "message", id: "msg_b", role: "assistant", status: "completed", phase: "final_answer",
+    content: [{ type: "output_text", text: "see example.com today", annotations: [
+      { type: "url_citation", start_index: 4, end_index: 15, url: "https://example.com", title: "Example" }] }] },
+];
 const USAGE = {
   input_tokens: 20,
   input_tokens_details: { cached_tokens: 8 },
@@ -109,6 +118,20 @@ class ResponsesUpstream {
     if (text.includes("rate limit me")) {
       return { status: 429, body: { error: { message: "Slow down.", type: "rate_limit_error", code: "rate_limit" } } };
     }
+    if (typeof body.max_output_tokens === "number" && body.max_output_tokens < 16) {
+      return {
+        status: 400,
+        body: { error: { message: "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16.",
+          type: "invalid_request_error", param: "max_output_tokens", code: "integer_below_min_value" } },
+      };
+    }
+    if ((body.input ?? []).some((item: any) => item?.call_id?.length > 64)) {
+      return {
+        status: 400,
+        body: { error: { message: "Invalid 'call_id': string too long. Expected a string with maximum length 64.",
+          type: "invalid_request_error", param: "input", code: "string_above_max_length" } },
+      };
+    }
     if (typeof body.user === "string" && body.user.length > 64) {
       return {
         status: 400,
@@ -148,12 +171,21 @@ class ResponsesUpstream {
       status: "completed",
     };
     const withLogprobs = (body.include ?? []).includes("message.output_text.logprobs");
+    const commentary = text.includes("think aloud");
     const message = {
       type: "message", id: `msg_${n}`, role: "assistant", status: "completed",
+      ...(commentary ? { phase: "commentary" } : {}),
       content: [{ type: "output_text", text: answered ? "Two files." : "Hello there.", annotations: [],
         ...(withLogprobs ? { logprobs: LOGPROBS } : {}) }],
     };
-    const output = answered || !body.tools ? [reasoning, message] : [reasoning, call];
+    const output: any[] = text.includes("cite a page") ? CITED
+      : text.includes("without reasoning") ? [message]
+      : text.includes("think aloud and answer") ? [reasoning, message, ...(text.includes("around a call") ? [call] : []), {
+        ...message, id: `msg_final_${n}`, phase: "final_answer",
+        content: [{ type: "output_text", text: "All done.", annotations: [] }],
+      }]
+      : commentary ? [reasoning, message, call]
+      : answered || !body.tools ? [reasoning, message] : [reasoning, call];
     const response = {
       id: `resp_${resource}_${n}`, object: "response", created_at: 0, status: "completed", model: body.model,
       output, usage: USAGE,
@@ -181,17 +213,28 @@ class ResponsesUpstream {
           { type: "response.function_call_arguments.delta", output_index, item_id: item.id, delta: "{}" },
           { type: "response.output_item.done", output_index, item },
         );
+      } else if (item.type === "image_generation_call") {
+        frames.push(
+          { type: "response.output_item.added", output_index, item: { ...item, status: "in_progress", result: null } },
+          { type: "response.output_item.done", output_index, item },
+        );
       } else {
         frames.push(
           { type: "response.output_item.added", output_index, item: { ...item, content: [] } },
           { type: "response.output_text.delta", output_index, item_id: item.id, content_index: 0,
             delta: (item as typeof message).content[0].text, ...(withLogprobs ? { logprobs: LOGPROBS } : {}) },
+          ...(item.content[0].annotations as any[]).map((annotation, annotation_index) => ({
+            type: "response.output_text.annotation.added", output_index, item_id: item.id, content_index: 0,
+            annotation_index, annotation,
+          })),
           { type: "response.output_item.done", output_index, item },
         );
       }
     });
     if (text.includes("cut off mid-stream")) {
       // The body ends with no terminal event.
+    } else if (text.includes("error event")) {
+      frames.push({ type: "error", error: { type: "server_error", code: "overloaded", message: "The engine is overloaded." } });
     } else if (text.includes("fail mid-stream")) {
       frames.push({ type: "response.failed", response: { ...response, status: "failed", output: [],
         error: { code: "server_error", message: "The model failed." } } });
@@ -352,6 +395,8 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       metadata: { team: "a" }, parallel_tool_calls: false,
       response_format: { type: "json_schema", json_schema: { name: "greeting", schema: { type: "object" } } },
       stop: ["END"], n: 1, seed: 7, presence_penalty: 0.5, frequency_penalty: 0.5, logprobs: false,
+      // Prompt fields of the Responses API, which a Chat request has none of.
+      instructions: "Answer in French.", prompt: { id: "pmpt_1" }, input: "Say goodbye.",
     }));
     expect(response.status, text).toBe(200);
     expect(rest).toEqual([]);
@@ -542,6 +587,179 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
 
   // The Responses API refuses a `user` longer than 64 characters, which
   // Chat Completions accepts and Claude Code's `metadata.user_id` exceeds.
+  for (const path of ["/v1/chat/completions", "/v1/messages"]) {
+    for (const stream of [false, true]) {
+      test(`${path} with stream=${stream} hands an answer's phase back with its reasoning`, async (ctx) => {
+        if (!app) return ctx.skip();
+        const chat = path === "/v1/chat/completions";
+        const turn = async (content: string, rewrite?: (text: string) => string) => {
+          const ask = { role: "user", content };
+          const first = await sent(() => post(path, {
+            model: "oa-responses", messages: [ask], tools: [chat ? WEATHER_TOOL : ANTHROPIC_TOOL], stream, max_tokens: 64,
+          }));
+          expect(first.response.status, first.text).toBe(200);
+          let state: any[];
+          let assistant: any;
+          if (chat) {
+            const folded = stream ? foldChat(sseData(first.text)) : undefined;
+            const message = folded
+              ? { content: folded.content, tool_calls: folded.calls, thinking_blocks: folded.thinking }
+              : JSON.parse(first.text).choices[0].message;
+            state = message.thinking_blocks ?? [];
+            const { content, tool_calls, thinking_blocks } = message;
+            assistant = { role: "assistant", content, thinking_blocks, ...(tool_calls?.length ? { tool_calls } : {}) };
+          } else {
+            const blocks = stream ? foldMessages(first.text).content : JSON.parse(first.text).content;
+            state = blocks.filter((b: any) => ["thinking", "redacted_thinking"].includes(b.type));
+            assistant = { role: "assistant", content: blocks };
+          }
+          const blocks = chat ? [] : [...assistant.content];
+          if (rewrite && chat) assistant.content = rewrite(assistant.content);
+          if (rewrite && !chat) {
+            assistant.content = blocks.map((b: any) => (b.type === "text" ? { ...b, text: rewrite(b.text) } : b));
+          }
+          const call = chat ? assistant.tool_calls?.[0] : assistant.content.find((b: any) => b.type === "tool_use");
+          const answer = !call ? { role: "user", content: "Go on." }
+            : chat ? { role: "tool", tool_call_id: call.id, content: "a.txt" }
+            : { role: "user", content: [{ type: "tool_result", tool_use_id: call.id, content: "a.txt" }] };
+          const second = await sent(() => post(path, {
+            model: "oa-responses", messages: [ask, assistant, answer], tools: [chat ? WEATHER_TOOL : ANTHROPIC_TOOL],
+            max_tokens: 64,
+          }));
+          expect(second.response.status, second.text).toBe(200);
+          return { state, blocks, input: second.sent[0].body.input };
+        };
+
+        const kept = await turn("think aloud");
+        expect(kept.state).toHaveLength(1);
+        expect(kept.input.map((i: any) => i.type).slice(0, 4)).toEqual(["message", "reasoning", "message", "function_call"]);
+        expect(kept.input[2]).toEqual({ type: "message", role: "assistant", content: "Hello there.", phase: "commentary" });
+
+        // Each message of one answer gets its own phase, and a streamed
+        // answer stays the last block a Messages client reads.
+        for (const ask of ["think aloud and answer", "think aloud and answer around a call"]) {
+          const both = await turn(ask);
+          expect(both.input.slice(2, 4), ask).toEqual([
+            { type: "message", role: "assistant", content: "Hello there.", phase: "commentary" },
+            { type: "message", role: "assistant", content: "All done.", phase: "final_answer" },
+          ]);
+          if (!chat && stream) expect(both.blocks.at(-1).type, ask).toBe("text");
+        }
+
+        // Text rewritten since no longer divides where the messages did.
+        const rewritten = await turn("think aloud and answer", (text) => text.replace("Hello there.", "Hi."));
+        expect(rewritten.input.slice(2, -1)).toEqual([
+          { type: "message", role: "assistant", content: "Hi.All done.", phase: "final_answer" },
+        ]);
+
+        // With no reasoning to carry, the phase alone adds no block.
+        const bare = await turn("think aloud without reasoning");
+        expect(bare.state).toEqual([]);
+        expect(bare.input[1]).toEqual({ type: "message", role: "assistant", content: "Hello there." });
+      });
+    }
+  }
+
+  test("refuses tools and a response_format of the wrong shape naming the field", async (ctx) => {
+    if (!app) return ctx.skip();
+    const base = { model: "oa-responses", messages: [{ role: "user", content: "Say hello." }] };
+    for (const [bad, named] of [
+      [{ tools: { type: "function" } }, "tools must be an array"],
+      [{ tools: ["list_files"] }, "tools[0] must be an object"],
+      [{ tools: [WEATHER_TOOL, { type: "function" }] }, "tools[1].function is required"],
+      [{ tools: [{ type: "function", function: { description: "x" } }] }, "tools[0].function.name is required"],
+      [{ tools: [{ type: "function", function: { name: "f", parameters: "{}" } }] }, "tools[0].function.parameters must be an object"],
+      [{ response_format: "json_object" }, "response_format must be an object"],
+    ] as const) {
+      const { response, text, sent: requests } = await sent(() => post("/v1/chat/completions", { ...base, ...bad }));
+      expect(response.status, text).toBe(400);
+      expect(JSON.parse(text).error.message).toContain(named);
+      expect(requests).toEqual([]);
+    }
+    const nulls = await sent(() => post("/v1/chat/completions", { ...base, tools: null, response_format: null }));
+    expect(nulls.response.status, nulls.text).toBe(200);
+  });
+
+  test("sends an output cap below the least the Responses API takes as that least", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const path of ["/v1/chat/completions", "/v1/messages"]) {
+      for (const [asked, reached] of [[1, 16], [15, 16], [16, 16], [40, 40]]) {
+        const { response, sent: [request] } = await sent(() => post(path, {
+          model: "oa-responses", max_tokens: asked, messages: [{ role: "user", content: "hi" }],
+        }));
+        expect(response.status).toBe(200);
+        expect(request.body.max_output_tokens).toBe(reached);
+      }
+    }
+  });
+
+  test("carries a past refusal, a cache breakpoint and long tool-call ids into the Responses input", async (ctx) => {
+    if (!app) return ctx.skip();
+    const longId = `functions.${"list_files_of_the_project_".repeat(4)}:0`;
+    const { response, sent: [request] } = await sent(() => post("/v1/chat/completions", {
+      model: "oa-responses",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "a long prefix", prompt_cache_breakpoint: { mode: "explicit" } }] },
+        { role: "assistant", content: null, refusal: "I cannot help with that." },
+        { role: "user", content: "again" },
+        { role: "assistant", content: [{ type: "refusal", refusal: "Still no." }] },
+        { role: "user", content: "list the files" },
+        { role: "assistant", content: null,
+          tool_calls: [{ id: longId, type: "function", function: { name: "list_files", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: longId, content: "a.txt" },
+      ],
+      tools: [WEATHER_TOOL],
+    }));
+    expect(response.status).toBe(200);
+    const input = request.body.input;
+    expect(input[0].content).toEqual([
+      { type: "input_text", text: "a long prefix", prompt_cache_breakpoint: { mode: "explicit" } },
+    ]);
+    expect(input[1]).toEqual({ type: "message", role: "assistant",
+      content: [{ type: "refusal", refusal: "I cannot help with that." }] });
+    expect(input[3].content).toEqual([{ type: "refusal", refusal: "Still no." }]);
+    const [call, result] = input.slice(-2);
+    expect(call.type).toBe("function_call");
+    expect(call.call_id.length).toBeLessThanOrEqual(64);
+    expect(result.call_id).toBe(call.call_id);
+  });
+
+  for (const stream of [false, true]) {
+    test(`returns generated images and citations placed in the whole message with stream=${stream}`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const res = await post("/v1/chat/completions", {
+        model: "oa-responses", stream, messages: [{ role: "user", content: "cite a page" }],
+      });
+      expect(res.status).toBe(200);
+      let content = "";
+      const images: any[] = [];
+      const annotations: any[] = [];
+      const parts = stream
+        ? sseData(await res.text()).flatMap((f) => (f.choices ?? []).map((c: any) => c.delta))
+        : [((await res.json()) as any).choices[0].message];
+      for (const part of parts) {
+        content += part.content ?? "";
+        images.push(...(part.images ?? []));
+        annotations.push(...(part.annotations ?? []));
+      }
+      expect(images.map((i) => i.image_url.url)).toEqual(["data:image/webp;base64,UklGRg=="]);
+      expect(annotations).toHaveLength(1);
+      const { start_index, end_index, url } = annotations[0].url_citation;
+      expect([...content].slice(start_index, end_index).join("")).toBe("example.com");
+      expect(url).toBe("https://example.com");
+    });
+  }
+
+  test("reports the reason an upstream error event nests", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const model of ["oa-responses", "az-responses"]) {
+      const res = await post("/v1/chat/completions", {
+        model, stream: true, messages: [{ role: "user", content: "error event" }],
+      });
+      expect(await res.text()).toContain("The engine is overloaded.");
+    }
+  });
+
   test("cuts a user identifier longer than the Responses API takes to its first 64 characters", async (ctx) => {
     if (!app) return ctx.skip();
     const long = `{"device_id":"${"d".repeat(64)}","session_id":"${"s".repeat(36)}"}`;
@@ -682,6 +900,25 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       expect(text).not.toContain("event: message_stop");
     });
   }
+
+  test("an allowed_tools choice without a legal mode or a tools list is refused naming the field", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const [allowed_tools, field] of [
+      [{ tools: [WEATHER_TOOL] }, "tool_choice.allowed_tools.mode"],
+      [{ mode: "any", tools: [WEATHER_TOOL] }, "tool_choice.allowed_tools.mode"],
+      [{ mode: "auto" }, "tool_choice.allowed_tools.tools"],
+    ] as const) {
+      const refused = await sent(() => post("/v1/chat/completions", {
+        model: "oa-responses",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [WEATHER_TOOL],
+        tool_choice: { type: "allowed_tools", allowed_tools },
+      }));
+      expect(refused.response.status, field).toBe(400);
+      expect(JSON.parse(refused.text).error.message).toContain(field);
+      expect(refused.sent).toEqual([]);
+    }
+  });
 
   test("keeps Chat Completions for a key that declares no APIs, and refuses a chat-off key without Responses", async (ctx) => {
     if (!app) return ctx.skip();

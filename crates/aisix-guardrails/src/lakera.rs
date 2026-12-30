@@ -51,18 +51,20 @@
 //! | 4xx (non-429, e.g. 401/400)     | true        | Bypass { "lakera_config_error" } |
 //! | any failure                     | false       | Block { "lakera unavailable …" } |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aisix_core::models::{GuardrailHookPoint, LakeraConfig};
-use aisix_gateway::{ChatFormat, ChatResponse};
+use aisix_gateway::{ChatFormat, ChatResponse, Role};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::call_error::{CallClock, CallFailure};
 use crate::joined::Joined;
-use crate::{Guardrail, GuardrailVerdict, SegmentMark, SegmentsOutcome, StreamOutputPolicy};
+use crate::{
+    Guardrail, GuardrailVerdict, MessageRef, SegmentMark, SegmentsOutcome, StreamOutputPolicy,
+};
 
 /// Default Lakera Guard endpoint (the config's `endpoint` overrides it).
 const DEFAULT_ENDPOINT: &str = "https://api.lakera.ai";
@@ -148,8 +150,7 @@ impl LakeraGuardrail {
         };
 
         let mut clock = CallClock::start(self.timeout);
-        let future = self
-            .client
+        let future = crate::request_client(&self.client)
             .post(&url)
             .bearer_auth(&self.api_key)
             .json(&body)
@@ -266,25 +267,30 @@ impl LakeraGuardrail {
 
     /// Segment-mode guard: one message per non-empty text slot, verdict +
     /// positional mask write-back for PII-only detections.
+    ///
+    /// `from[i]` is the message `texts[i]` is from. The service trusts the
+    /// instructions, reads the last exchange and takes the rest as context,
+    /// so each text goes with its own role and in the conversation's order.
     async fn guard_segments(
         &self,
-        role: &'static str,
         texts: &[String],
+        from: impl Fn(usize) -> MessageRef,
         fail_open: bool,
     ) -> SegmentsOutcome {
         // Lakera rejects empty message content; send only non-blank slots
         // and keep a map from message position back to slot index so the
         // response's `message_id` lands on the right slot.
-        let slot_of_message: Vec<usize> = texts
+        let mut slot_of_message: Vec<usize> = texts
             .iter()
             .enumerate()
             .filter(|(_, t)| !crate::chunk::is_blank(t))
             .map(|(i, _)| i)
             .collect();
+        slot_of_message.sort_by_key(|&i| from(i).at);
         let messages: Vec<GuardMessage<'_>> = slot_of_message
             .iter()
             .map(|&i| GuardMessage {
-                role,
+                role: wire_role(from(i).role),
                 content: &texts[i],
             })
             .collect();
@@ -472,13 +478,16 @@ fn count_unplaced(unplaced: &mut SlotCounts, detector_type: Option<&str>) {
 
 /// What the breakdown detected and no payload item places.
 fn unlocated(resp: &GuardResponse) -> SlotCounts {
+    // Per detector, in one message and in any (`None`).
+    let mut located: HashSet<(Option<&str>, Option<usize>)> = HashSet::new();
+    for p in &resp.payload {
+        let detector = p.detector_type.as_deref();
+        located.insert((detector, p.message_id));
+        located.insert((detector, None));
+    }
     let mut unplaced = SlotCounts::new();
     for b in resp.detected() {
-        let located = resp.payload.iter().any(|p| {
-            p.detector_type == b.detector_type
-                && (b.message_id.is_none() || p.message_id == b.message_id)
-        });
-        if !located {
+        if !located.contains(&(b.detector_type.as_deref(), b.message_id)) {
             count_unplaced(&mut unplaced, b.detector_type.as_deref());
         }
     }
@@ -499,7 +508,7 @@ fn mask_slots(
     payload: &[PayloadItem],
     unplaced: &mut SlotCounts,
 ) -> Option<(Vec<String>, Vec<SlotCounts>)> {
-    let mut chars: Vec<Vec<char>> = texts.iter().map(|t| t.chars().collect()).collect();
+    let lengths: Vec<usize> = texts.iter().map(|t| t.chars().count()).collect();
     let mut counts = vec![SlotCounts::new(); texts.len()];
     let mut spans: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(payload.len());
     for item in payload {
@@ -507,7 +516,7 @@ fn mask_slots(
         let span = || {
             let slot = *slot_of_message.get(item.message_id?)?;
             let (start, end) = (item.start?, item.end?);
-            (start < end && end <= chars[slot].len()).then_some((slot, start, end, detector?))
+            (start < end && end <= lengths[slot]).then_some((slot, start, end, detector?))
         };
         match span() {
             Some(span) => spans.push(span),
@@ -527,11 +536,24 @@ fn mask_slots(
             _ => merged.push((slot, start, end, token)),
         }
     }
-    // Back to front, so earlier offsets stay valid.
-    for (slot, start, end, token) in merged.into_iter().rev() {
-        chars[slot].splice(start..end, token.chars());
-    }
-    let masked = chars.into_iter().map(|c| c.into_iter().collect()).collect();
+    let mut merged = merged.into_iter().peekable();
+    let masked = texts
+        .iter()
+        .enumerate()
+        .map(|(slot, text)| {
+            let mut out = String::with_capacity(text.len());
+            let mut rest = text.chars();
+            let mut at = 0;
+            while let Some((_, start, end, token)) = merged.next_if(|(s, ..)| *s == slot) {
+                out.extend(rest.by_ref().take(start - at));
+                out.push_str(&token);
+                rest.nth(end - start - 1);
+                at = end;
+            }
+            out.push_str(rest.as_str());
+            out
+        })
+        .collect();
     Some((masked, counts))
 }
 
@@ -639,7 +661,11 @@ impl Guardrail for LakeraGuardrail {
     }
 
     async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {
-        self.moderate_joined(&[collect_input_text(req)], true)
+        if !self.hook_enabled(GuardrailHookPoint::Input) {
+            return SegmentsOutcome::allow();
+        }
+        let (texts, from) = turns(req);
+        self.guard_segments(&texts, |i| from[i], self.fail_open)
             .await
             .release_mask()
     }
@@ -661,14 +687,37 @@ impl Guardrail for LakeraGuardrail {
         if !self.hook_enabled(GuardrailHookPoint::Input) {
             return SegmentsOutcome::allow();
         }
-        self.guard_segments("user", texts, self.fail_open).await
+        self.guard_segments(texts, |_| MessageRef::default(), self.fail_open)
+            .await
+    }
+
+    async fn moderate_marked_segments(
+        &self,
+        texts: &[String],
+        marks: &[SegmentMark],
+        input: bool,
+        _model: Option<&str>,
+    ) -> SegmentsOutcome {
+        let outcome = if !input {
+            self.moderate_output_segments(texts).await
+        } else if self.hook_enabled(GuardrailHookPoint::Input) {
+            let from = |i: usize| marks.get(i).map(|m| m.message).unwrap_or_default();
+            self.guard_segments(texts, from, self.fail_open).await
+        } else {
+            SegmentsOutcome::allow()
+        };
+        outcome.settle_unwritable(texts, marks)
     }
 
     async fn moderate_output_segments(&self, texts: &[String]) -> SegmentsOutcome {
         if !self.hook_enabled(GuardrailHookPoint::Output) {
             return SegmentsOutcome::allow();
         }
-        self.guard_segments("assistant", texts, self.output_fail_open)
+        let answer = MessageRef {
+            role: Role::Assistant,
+            at: 0,
+        };
+        self.guard_segments(texts, |_| answer, self.output_fail_open)
             .await
     }
 
@@ -685,15 +734,41 @@ impl Guardrail for LakeraGuardrail {
     }
 }
 
-/// Concatenate all message contents into one blob for the blob-path input
-/// scan. Mirrors `bedrock::collect_input_text` — same semantic coverage.
-fn collect_input_text(req: &ChatFormat) -> String {
-    req.messages
-        .iter()
-        .map(crate::message_scan_text)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+fn wire_role(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::Developer => "developer",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool | Role::Function => "tool",
+    }
+}
+
+/// The texts of a request whose masks cannot be written back, one per run of
+/// messages with the same role: it may be a list of thousands of inputs.
+fn turns(req: &ChatFormat) -> (Vec<String>, Vec<MessageRef>) {
+    let mut texts: Vec<String> = Vec::new();
+    let mut from: Vec<MessageRef> = Vec::new();
+    for message in &req.messages {
+        let text = crate::message_scan_text(message);
+        if text.is_empty() {
+            continue;
+        }
+        match (texts.last_mut(), from.last()) {
+            (Some(run), Some(last)) if last.role == message.role => {
+                run.push('\n');
+                run.push_str(&text);
+            }
+            _ => {
+                from.push(MessageRef {
+                    role: message.role,
+                    at: texts.len(),
+                });
+                texts.push(text);
+            }
+        }
+    }
+    (texts, from)
 }
 
 // ---------------------------------------------------------------------------
@@ -912,6 +987,72 @@ mod tests {
         let want = [("EMAIL".to_owned(), 1), ("PHONE".to_owned(), 1)];
         assert_eq!(left, want.into());
         assert!(mask_slots(&texts, &[0], &some[1..], &mut left).is_none());
+    }
+
+    /// Each text goes with the role of its message, in the conversation's
+    /// order whatever order the slots came in, and a mask lands on its slot.
+    #[tokio::test]
+    async fn texts_keep_the_role_and_the_order_of_their_messages() {
+        let server = MockServer::builder().start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "flagged": true,
+                "payload": [
+                    { "message_id": 3, "start": 0, "end": 5, "detector_type": "pii/email" }
+                ],
+                "breakdown": [{ "detector_type": "pii/email", "detected": true }]
+            })))
+            .mount(&server)
+            .await;
+        let g = build(&server.uri(), false);
+        let slots = [
+            ("be kind", Role::System, 0),
+            ("a@b.c", Role::User, 3),
+            ("lookup", Role::Assistant, 1),
+            ("found", Role::Tool, 2),
+        ];
+        let texts = slots.map(|(text, ..)| text.to_owned());
+        let marks = slots.map(|(_, role, at)| SegmentMark {
+            role: crate::SegmentRole::Rewritable,
+            in_latest_turn: true,
+            signed: false,
+            message: MessageRef { role, at },
+        });
+        let out = g.moderate_marked_segments(&texts, &marks, true, None).await;
+        assert_eq!(out.masked.unwrap()[1], "[MASKED EMAIL]");
+        let message = |(role, text): (Role, &str)| match role {
+            Role::System => ChatMessage::system(text),
+            Role::Assistant => ChatMessage::assistant(text),
+            Role::Tool => ChatMessage::tool(text),
+            _ => ChatMessage::user(text),
+        };
+        let chat = [
+            (Role::System, "be"),
+            (Role::System, "kind"),
+            (Role::User, "a@b.c"),
+        ];
+        let chat = ChatFormat::new("m", chat.map(message).to_vec());
+        g.check_input(&chat).await;
+        let sent = server.received_requests().await.unwrap();
+        let sent = |i: usize| -> serde_json::Value {
+            serde_json::from_slice::<serde_json::Value>(&sent[i].body).unwrap()["messages"].take()
+        };
+        assert_eq!(
+            sent(0),
+            json!([
+                { "role": "system", "content": "be kind" },
+                { "role": "assistant", "content": "lookup" },
+                { "role": "tool", "content": "found" },
+                { "role": "user", "content": "a@b.c" },
+            ])
+        );
+        assert_eq!(
+            sent(1),
+            json!([
+                { "role": "system", "content": "be\nkind" },
+                { "role": "user", "content": "a@b.c" },
+            ])
+        );
     }
 
     #[tokio::test]

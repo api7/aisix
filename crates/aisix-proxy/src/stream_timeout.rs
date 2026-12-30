@@ -2,7 +2,9 @@
 //!
 //! Per-chunk streaming read-timeout: the deadline bounds the
 //! wait for EACH chunk — the first one and every inter-chunk gap — and
-//! resets after each successful read. A *first-chunk* timeout lets the
+//! resets after each successful read. Once a converted stream has given its
+//! first chunk, anything the upstream sends is such a read, a heartbeat that
+//! converts to no chunk included, as it is on a stream relayed as bytes. A *first-chunk* timeout lets the
 //! caller fail over before any bytes reach the client (issue AC2); a
 //! *mid-stream* timeout terminates the stream like any other upstream
 //! error, because once the `200` is committed a clean fallback is no
@@ -22,8 +24,10 @@
 //! [`send_with_deadline`] bounds the connect phase of a raw passthrough so
 //! a slow upstream that never returns response headers also fails over.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use aisix_gateway::BridgeError;
@@ -34,7 +38,8 @@ use futures::{Stream, StreamExt};
 pub(crate) type TypedStream<T> =
     std::pin::Pin<Box<dyn Stream<Item = Result<T, BridgeError>> + Send>>;
 
-/// Wrap a [`TypedStream`] so each `next()` is bounded by `per_chunk`.
+/// Wrap a [`TypedStream`] so each `next()` is bounded by `per_chunk`,
+/// counted after the first item from the last thing the upstream sent.
 /// On elapse, yield a single [`BridgeError::Timeout`] and end the stream.
 /// `None` returns the stream unchanged (zero overhead on the hot path).
 pub(crate) fn with_read_timeout<T: Send + 'static>(
@@ -48,11 +53,29 @@ pub(crate) fn with_read_timeout<T: Send + 'static>(
         // `ChatChunkStream` is a `Pin<Box<..>>`, hence `Unpin`; a plain
         // `mut` binding is enough to poll it via `StreamExt::next`.
         let mut upstream = upstream;
+        let read = Arc::new(AtomicBool::new(false));
+        let mut answering = false;
         loop {
-            match tokio::time::timeout(d, upstream.next()).await {
-                Ok(Some(item)) => yield item,
+            let mut idle = std::pin::pin!(tokio::time::sleep(d));
+            let next = std::future::poll_fn(|cx| {
+                let polled = aisix_gateway::response_tap::noting_reads(&read, || {
+                    upstream.poll_next_unpin(cx)
+                });
+                if let Poll::Ready(item) = polled {
+                    return Poll::Ready(Ok(item));
+                }
+                if read.swap(false, Ordering::Relaxed) && answering {
+                    idle.as_mut().reset(tokio::time::Instant::now() + d);
+                }
+                idle.as_mut().poll(cx).map(Err)
+            });
+            match next.await {
+                Ok(Some(item)) => {
+                    answering = true;
+                    yield item;
+                }
                 Ok(None) => break,
-                Err(_) => {
+                Err(()) => {
                     yield Err(BridgeError::Timeout {
                         elapsed_ms: d.as_millis() as u64,
                         cause: String::new(),
@@ -64,20 +87,33 @@ pub(crate) fn with_read_timeout<T: Send + 'static>(
     })
 }
 
-/// Wrap a raw byte stream (`reqwest::Response::bytes_stream()`) so each
-/// `next()` is bounded by `per_chunk`. On elapse, end the stream (the
-/// forwarded client response is truncated). `None` returns a pass-through.
-pub(crate) fn with_read_timeout_bytes<S>(
-    upstream: S,
-    per_chunk: Option<Duration>,
-) -> impl Stream<Item = reqwest::Result<Bytes>> + Send
-where
-    S: Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
-{
-    with_read_timeout_bytes_signalled(upstream, per_chunk, ReadTimeoutSignal::default())
+/// Sample `least_latency` with the time to the stream's first chunk, for a
+/// stream committed to the caller before that chunk was awaited. `is_first`
+/// tells the first chunk from a frame that precedes the answer. A stream that
+/// fails earlier is counted by the failure it reports.
+pub(crate) fn feed_first_chunk_latency<T: Send + 'static, E: Send + 'static>(
+    upstream: std::pin::Pin<Box<dyn Stream<Item = Result<T, E>> + Send>>,
+    runtime_status: &Arc<crate::health::ModelRuntimeStatusTracker>,
+    model_id: &str,
+    attempt_started: Instant,
+    is_first: fn(&T) -> bool,
+) -> std::pin::Pin<Box<dyn Stream<Item = Result<T, E>> + Send>> {
+    if !runtime_status.bookkeeping_active() {
+        return upstream;
+    }
+    let runtime_status = Arc::clone(runtime_status);
+    let model_id = model_id.to_string();
+    let mut waiting = true;
+    Box::pin(upstream.inspect(move |item| {
+        if waiting && item.as_ref().is_ok_and(is_first) {
+            waiting = false;
+            let latency_ms = crate::attempt::measured_ms(attempt_started.elapsed());
+            runtime_status.record_latency(&model_id, latency_ms);
+        }
+    }))
 }
 
-/// Whether [`with_read_timeout_bytes_signalled`] ended its stream on a read
+/// Whether [`with_read_timeout_bytes`] ended its stream on a read
 /// timeout. The truncated byte stream looks like a clean end to whoever
 /// relays it, so this is how the relay's usage record learns the upstream
 /// stalled.
@@ -103,9 +139,11 @@ impl ReadTimeoutSignal {
     }
 }
 
-/// [`with_read_timeout_bytes`], recording an elapsed read timeout on
-/// `signal`.
-pub(crate) fn with_read_timeout_bytes_signalled<S>(
+/// Wrap a raw byte stream (`reqwest::Response::bytes_stream()`) so each
+/// `next()` is bounded by `per_chunk`. On elapse, end the stream and record
+/// it on `signal`, from which the relay breaks the client's body off. `None`
+/// is a pass-through.
+pub(crate) fn with_read_timeout_bytes<S>(
     upstream: S,
     per_chunk: Option<Duration>,
     signal: ReadTimeoutSignal,
@@ -200,13 +238,10 @@ mod tests {
         let signal = ReadTimeoutSignal::default();
         let stalled = futures::stream::once(async { Ok::<_, reqwest::Error>(Bytes::from("a")) })
             .chain(futures::stream::pending());
-        let out: Vec<_> = with_read_timeout_bytes_signalled(
-            stalled,
-            Some(Duration::from_millis(20)),
-            signal.clone(),
-        )
-        .collect()
-        .await;
+        let out: Vec<_> =
+            with_read_timeout_bytes(stalled, Some(Duration::from_millis(20)), signal.clone())
+                .collect()
+                .await;
         assert_eq!(out.len(), 1);
         match signal.fired() {
             Some(BridgeError::Timeout { elapsed_ms, .. }) => assert_eq!(elapsed_ms, 20),
@@ -219,10 +254,9 @@ mod tests {
     async fn a_clean_end_is_not_a_read_timeout() {
         let signal = ReadTimeoutSignal::default();
         let done = futures::stream::iter([Ok::<_, reqwest::Error>(Bytes::from("a"))]);
-        let _: Vec<_> =
-            with_read_timeout_bytes_signalled(done, Some(Duration::from_secs(5)), signal.clone())
-                .collect()
-                .await;
+        let _: Vec<_> = with_read_timeout_bytes(done, Some(Duration::from_secs(5)), signal.clone())
+            .collect()
+            .await;
         assert!(signal.fired().is_none());
     }
 }

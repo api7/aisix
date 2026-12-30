@@ -674,17 +674,67 @@ pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
     )
 }
 
+/// The request side of a content capture, held while the upstream answers.
+/// Cut to the cap at once: a request body can be far larger than what is
+/// exported of it.
+#[derive(Clone)]
+pub(crate) struct CapturedRequest {
+    content: aisix_obs::CapturedContent,
+    pub(crate) cap: usize,
+}
+
+impl CapturedRequest {
+    /// `prompt` runs only under a full-content export.
+    pub(crate) fn new(content_cap: Option<u32>, prompt: impl FnOnce() -> String) -> Option<Self> {
+        let cap = content_cap? as usize;
+        Some(Self {
+            content: aisix_obs::CapturedContent::new(&prompt(), "", cap),
+            cap,
+        })
+    }
+
+    /// The capture once `response` is known.
+    pub(crate) fn answered(self, response: &str) -> aisix_obs::CapturedContent {
+        self.content.with_response(response, self.cap)
+    }
+
+    /// Hold this request for the failure rows, as [`note_failure_request`]
+    /// does.
+    pub(crate) fn note_for_failure(&self) {
+        crate::attribution::note_failure_request(self.content.clone());
+    }
+}
+
 /// Hold the request body every failure row of this request reports, in the
 /// representation the endpoint's success path captures. `prompt` runs only
 /// under a full-content export. Call again once a guardrail has masked the
 /// request: the latest note is the one reported.
 pub(crate) fn note_failure_request(snap: &AisixSnapshot, prompt: impl FnOnce() -> String) {
-    if let Some(cap) = content_cap(snap) {
-        crate::attribution::note_failure_request(aisix_obs::CapturedContent::new(
-            &prompt(),
-            "",
-            cap as usize,
-        ));
+    if let Some(request) = CapturedRequest::new(content_cap(snap), prompt) {
+        request.note_for_failure();
+    }
+}
+
+/// Mask a request refused because no guardrail could parse it, before its
+/// failure rows report it: every string of the body, since where its text
+/// sits is what could not be told.
+pub(crate) fn mask_unparsed_request(
+    chain: &aisix_guardrails::GuardrailChain,
+    body: &mut serde_json::Value,
+) {
+    let chain = chain.without_audit();
+    for (_, value) in body
+        .as_object_mut()
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| *name != "model")
+    {
+        crate::redact::redact_value_strings(
+            &chain,
+            crate::redact::Direction::Input,
+            value,
+            &mut crate::redact::RedactionCounts::new(),
+        );
     }
 }
 
@@ -791,7 +841,7 @@ fn failure_row_content(
         // A failed stream may have delivered parts without a finish reason.
         let delivered = row
             .output
-            .as_ref()
+            .as_deref()
             .and_then(aisix_obs::OutputCapture::parts_json)
             .map(|parts| serde_json::Value::Array(parts).to_string());
         let response = delivered
@@ -901,7 +951,18 @@ pub(crate) fn emit_error_usage_event(
     // the field answerable only for the requests that succeeded.
     bypass: String,
 ) {
-    let event = build_error_usage_event(
+    // The failed request's own attribution, off the same cell
+    // `request_metrics::LastTarget` reads — so the usage-event counters and
+    // the request counters agree on which key a failure belongs to
+    // (AISIX-Cloud#1317 / #1325).
+    let attributed = crate::attribution::current().unwrap_or_default();
+    // Some surfaces read the caller's `model` only inside dispatch.
+    let requested_model = if requested_model.is_empty() && error.model.is_none() {
+        attributed.requested_model.as_str()
+    } else {
+        requested_model
+    };
+    let mut event = build_error_usage_event(
         inbound_protocol,
         request_id,
         requested_model,
@@ -916,13 +977,9 @@ pub(crate) fn emit_error_usage_event(
         scores,
         bypass,
     );
-    // The failed request's own attribution, off the same cell
-    // `request_metrics::LastTarget` reads — so the usage-event counters and
-    // the request counters agree on which key a failure belongs to
-    // (AISIX-Cloud#1317 / #1325).
-    let attributed = crate::attribution::current().unwrap_or_default();
     let pk = ResolvedPk::resolve(snap, &attributed.provider_key_id)
         .with_egress_protocol(attributed.upstream_protocol);
+    apply_pk_telemetry(&mut event, &pk);
     let model = usage_event_model_label(snap, requested_model);
     emit_prepared_usage_event(
         state,
@@ -1534,6 +1591,17 @@ pub(crate) fn emit_usage(
         event.upstream_ttft_ms = 0;
     }
     stamp_resource_tags(state, snap, &mut event);
+    // A failure's caller waited until now, for whatever refused or ended the
+    // request. One that left (`499`) was answered nothing.
+    if terminal
+        && event.downstream_latency_ms == 0
+        && event.status_code != 499
+        && is_failure_row(&event)
+    {
+        event.downstream_latency_ms = crate::attribution::request_elapsed()
+            .map(crate::attempt::measured_ms)
+            .unwrap_or_default();
+    }
     // The request's access-log line, for the families that deferred it to
     // their stream (AISIX-Cloud#1571). Here, and after the stamping above,
     // so the line and the event cannot disagree about the outcome: one
@@ -1558,6 +1626,11 @@ pub(crate) fn emit_usage(
     // and the row cannot disagree — and only when that attempt reached an
     // upstream at all.
     if terminal && dispatched {
+        crate::attribution::record_image_tool_usage(
+            attribution.provider_key_id,
+            response.caller_credential,
+            &event.resource_tags.provider_key,
+        );
         crate::attribution::note_terminal_upstream(std::time::Duration::from_millis(u64::from(
             event.upstream_latency_ms,
         )));
@@ -1909,6 +1982,7 @@ fn internal_call_event(
         prompt_tokens: call.prompt_tokens,
         completion_tokens: call.completion_tokens,
         total_tokens: call.total_tokens,
+        modality_tokens: call.modality,
         usage_estimated: call.usage_estimated,
         upstream_latency_ms: call.latency_ms,
         status_code: call.status_code,

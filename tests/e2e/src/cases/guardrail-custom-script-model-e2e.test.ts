@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
+import { createServer, type Server } from "node:http";
+import { WebSocket as WsClient, WebSocketServer } from "ws";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
+  signedJobId,
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
@@ -35,7 +38,11 @@ const CT_ALLOWED = "csm-ct-open";
 const ROUTER_BLOCKED = "csm-router-restricted";
 const ROUTER_ALLOWED = "csm-router-open";
 
-const RESTRICTED = [BLOCKED, CT_BLOCKED, ROUTER_BLOCKED];
+// Two names one wildcard row serves.
+const WILD_BLOCKED = "csm-wild/restricted";
+const WILD_ALLOWED = "csm-wild/open";
+
+const RESTRICTED = [BLOCKED, CT_BLOCKED, ROUTER_BLOCKED, WILD_BLOCKED];
 
 const SCRIPT = `
 export async function checkInput(ctx) {
@@ -49,7 +56,11 @@ export async function checkInput(ctx) {
 describe("custom guardrail script: ctx.model on the segment pass", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
+  let realtime: WebSocketServer | undefined;
+  let jobs: Server | undefined;
+  const batchesCreated: { input_file_id: string }[] = [];
   let etcdReachable = false;
+  let callerId = "";
 
   beforeAll(async () => {
     const etcd = new EtcdClient();
@@ -115,9 +126,35 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
       await seed.attachGuardrailToModel(gr.id, model.id);
     }
 
+    // Serves the wildcard's names: batch creation over HTTP, realtime over WebSocket.
+    jobs = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (req.method === "POST" && req.url === "/v1/batches") batchesCreated.push(JSON.parse(body));
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ id: "batch_1", object: "batch", status: "validating", input_file_id: "file-1" }));
+    });
+    realtime = new WebSocketServer({ server: jobs });
+    realtime.on("connection", (socket) =>
+      socket.on("message", () => socket.send(JSON.stringify({ type: "session.updated" }))),
+    );
+    await new Promise<void>((resolve) => jobs!.listen(0, "127.0.0.1", resolve));
+    const realtimePk = await seed.createProviderKey({
+      display_name: "csm-realtime-pk",
+      api_key: "sk-mock",
+      api_base: `http://127.0.0.1:${(jobs.address() as { port: number }).port}/v1`,
+    });
+    const wild = await seed.createModel({
+      display_name: "csm-wild/*",
+      provider: "openai",
+      model_name: "*",
+      provider_key_id: realtimePk.id,
+    });
+    await seed.attachGuardrailToModel(gr.id, wild.id);
+
     // Seeded last: this key authenticating implies everything above it is
     // in the gateway's snapshot.
-    await seed.createApiKey({
+    const caller = await seed.createApiKey({
       key_hash: HASH,
       allowed_models: [
         BLOCKED,
@@ -126,13 +163,17 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
         CT_ALLOWED,
         ROUTER_BLOCKED,
         ROUTER_ALLOWED,
+        "csm-wild/*",
       ],
     });
+    callerId = caller.id;
   });
 
   afterAll(async () => {
     await app?.exit();
     await upstream?.close();
+    realtime?.close();
+    await new Promise<void>((resolve) => (jobs ? jobs.close(() => resolve()) : resolve()));
   });
 
   const post = (path: string, body: unknown): Promise<Response> =>
@@ -203,6 +244,44 @@ describe("custom guardrail script: ctx.model on the segment pass", () => {
       ).not.toBe(422);
     });
   }
+
+  test("realtime: a script branching on ctx.model sees the name the session asked for", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    await waitForPolicy();
+    const firstReply = async (model: string) => {
+      const ws = new WsClient(`${app!.proxyUrl.replace("http", "ws")}/v1/realtime?model=${encodeURIComponent(model)}`, {
+        headers: { authorization: `Bearer ${CALLER}` },
+      });
+      const reply = await new Promise<string>((resolve, reject) => {
+        ws.on("open", () => ws.send(JSON.stringify({ type: "session.update", session: {} })));
+        ws.on("message", (d) => resolve(d.toString()));
+        ws.on("error", reject);
+      });
+      ws.terminate();
+      return JSON.parse(reply);
+    };
+    expect(await firstReply(WILD_ALLOWED)).toEqual({ type: "session.updated" });
+    expect(await firstReply(WILD_BLOCKED)).toMatchObject({ type: "error", error: { code: "content_filtered" } });
+  });
+
+  test("batches: a script branching on ctx.model sees the name the input file was uploaded under", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    await waitForPolicy();
+    const create = async (model: string) => {
+      const res = await post("/v1/batches", {
+        input_file_id: signedJobId("file-1", model, callerId),
+        endpoint: "/v1/chat/completions",
+        completion_window: "24h",
+      });
+      return { status: res.status, body: await res.text() };
+    };
+    const blocked = await create(WILD_BLOCKED);
+    expect(blocked.status, blocked.body).toBe(422);
+    expect(batchesCreated).toEqual([]);
+    const allowed = await create(WILD_ALLOWED);
+    expect(allowed.status, allowed.body).toBe(200);
+    expect(batchesCreated).toMatchObject([{ input_file_id: "file-1" }]);
+  });
 
   test("count_tokens: a script branching on ctx.model blocks only the addressed model", async (ctx) => {
     if (!etcdReachable || !app || !upstream) {

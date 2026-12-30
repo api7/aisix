@@ -9,6 +9,7 @@ const providerKey = "sk-chat-upstream";
 const model = "agent-model";
 const remoteModel = "upstream-model";
 const short = `/v1beta/models/${model}`;
+const stable = `/v1/models/${model}`;
 const full = `/v1beta1/projects/local/locations/us-central1/publishers/google/models/${model}`;
 const agent = {
   systemInstruction: { role: "system", parts: [{ text: "Use tools." }] },
@@ -144,14 +145,17 @@ describe("Gemini generation through a Chat Completions provider", () => {
 
   test("unary tool calls and Google error envelopes", async ctx => {
     if (!etcdReady) return ctx.skip();
-    const ok = await post(short + ":generateContent", agent, { "x-goog-api-key": key });
-    expect(await ok.json()).toMatchObject({ candidates: [{ content: { parts: [
-      { functionCall: { name: "read_file", args: { path: "README" }, id: "up-1" },
-        thoughtSignature: taggedThoughtSignature("YWJj", providerKeyId) },
-    ] } }] });
+    for (const path of [short, stable]) {
+      const ok = await post(path + ":generateContent", agent, { "x-goog-api-key": key });
+      expect(await ok.json()).toMatchObject({ candidates: [{ content: { parts: [
+        { functionCall: { name: "read_file", args: { path: "README" }, id: "up-1" },
+          thoughtSignature: taggedThoughtSignature("YWJj", providerKeyId) },
+      ] } }] });
+    }
     const before = received.length;
     for (const [path, auth, status] of [
       [short, {}, 401], ["/v1beta/models/forbidden-model", { authorization: `Bearer ${key}` }, 403],
+      [stable, {}, 401], ["/v1/models/forbidden-model", { authorization: `Bearer ${key}` }, 403],
     ] as const) {
       const denied = await post(path + ":generateContent", agent, auth as Record<string, string>);
       expect(denied.status).toBe(status);

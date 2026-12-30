@@ -359,8 +359,11 @@ async fn verify_against_jwks(
     if candidates.is_empty() {
         // Unknown (or absent-yet-unmatched) kid: the identity provider may
         // have just rotated its keys — refetch once, rate-limited.
-        if let Some(fresh) = refresh_jwks_rate_limited(&jwks_url).await {
-            candidates = candidate_keys(&fresh, kid, header.alg);
+        match refresh_jwks(&jwks_url, true).await {
+            Ok(fresh) => candidates = candidate_keys(&fresh, kid, header.alg),
+            // Whether the key exists cannot be told, so the token is not
+            // called invalid.
+            Err(_) => return Err(("jwks_unavailable", ProxyError::JwksUnavailable)),
         }
     }
     if candidates.is_empty() {
@@ -535,16 +538,16 @@ pub(crate) fn resolve_identity(
 
     // Same lifecycle enforcement as the API-key path (#933).
     if entry.value.disabled {
-        return Err(IdentityDenial::new(
-            "key_disabled",
-            ProxyError::ApiKeyDisabled,
-        ));
+        return Err(
+            IdentityDenial::new("key_disabled", ProxyError::ApiKeyDisabled)
+                .of(subject, claim_mapping.as_deref()),
+        );
     }
     if entry.value.is_expired_at(chrono::Utc::now()) {
-        return Err(IdentityDenial::new(
-            "key_expired",
-            ProxyError::ApiKeyExpired,
-        ));
+        return Err(
+            IdentityDenial::new("key_expired", ProxyError::ApiKeyExpired)
+                .of(subject, claim_mapping.as_deref()),
+        );
     }
     Ok(VerifiedIdentity {
         subject: subject.to_owned(),
@@ -934,7 +937,10 @@ fn validate_with_keys(
                 use jsonwebtoken::errors::ErrorKind;
                 let retryable = matches!(
                     e.kind(),
-                    ErrorKind::InvalidSignature | ErrorKind::InvalidAlgorithm
+                    // A key of another type than the token's algorithm takes.
+                    ErrorKind::InvalidSignature
+                        | ErrorKind::InvalidAlgorithm
+                        | ErrorKind::InvalidKeyFormat
                 );
                 last = Some(e);
                 if !retryable {
@@ -1019,9 +1025,10 @@ pub(crate) fn bound_claims_hold(claims: &serde_json::Value, prov: &OidcProvider)
 }
 
 /// The token's granted scopes: a `scope` claim as the OAuth
-/// space-delimited string, or as an array of strings.
+/// space-delimited string, or as an array of strings. A token without one
+/// is read by its `scp` claim, where Entra ID and Okta put them.
 fn token_scopes(claims: &serde_json::Value) -> Vec<String> {
-    match claims.get("scope") {
+    match claims.get("scope").or_else(|| claims.get("scp")) {
         Some(serde_json::Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
         Some(serde_json::Value::Array(items)) => items
             .iter()
@@ -1112,22 +1119,15 @@ fn bound_claim_matches(actual: &serde_json::Value, expect: &BoundClaimExpect) ->
 /// publishes one to three keys. That exposure is accepted; do not
 /// reintroduce a cap without reopening the decision.
 fn candidate_keys(jwks: &JwkSet, kid: Option<&str>, alg: Algorithm) -> Vec<DecodingKey> {
-    match kid {
-        Some(kid) => jwks
-            .find(kid)
-            .filter(|jwk| usable_for_verification(jwk, alg))
-            .and_then(|jwk| DecodingKey::from_jwk(jwk).ok())
-            .into_iter()
-            .collect(),
-        // Deliberately unbounded — see the accepted-exposure paragraph
-        // above before adding a `.take()` here.
-        None => jwks
-            .keys
-            .iter()
-            .filter(|jwk| usable_for_verification(jwk, alg))
-            .filter_map(|jwk| DecodingKey::from_jwk(jwk).ok())
-            .collect(),
-    }
+    // Several entries may share a `kid`, one per algorithm. Deliberately
+    // unbounded — see the accepted-exposure paragraph above before adding a
+    // `.take()` here.
+    jwks.keys
+        .iter()
+        .filter(|jwk| kid.is_none() || jwk.common.key_id.as_deref() == kid)
+        .filter(|jwk| usable_for_verification(jwk, alg))
+        .filter_map(|jwk| DecodingKey::from_jwk(jwk).ok())
+        .collect()
 }
 
 /// True when a JWK may verify a signature at `alg`: not an
@@ -1391,12 +1391,10 @@ async fn get_jwks(url: &str) -> Result<Arc<JwkSet>, String> {
     refresh_jwks(url, false).await
 }
 
-/// One fetch for an unknown `kid`, suppressed inside
-/// [`JWKS_REFRESH_MIN_INTERVAL`] of the previous attempt.
-async fn refresh_jwks_rate_limited(url: &str) -> Option<Arc<JwkSet>> {
-    refresh_jwks(url, true).await.ok()
-}
-
+/// One fetch of the key set, suppressed inside [`JWKS_REFRESH_MIN_INTERVAL`]
+/// of the previous attempt. When that fails, a caller looking for a `kid` the
+/// cached set does not have (`unknown_kid`) gets the error, any other one the
+/// cached set.
 async fn refresh_jwks(url: &str, unknown_kid: bool) -> Result<Arc<JwkSet>, String> {
     let fetch_lock = write_recover(jwks_cache())
         .entry(url.to_string())
@@ -1434,14 +1432,13 @@ async fn refresh_jwks(url: &str, unknown_kid: bool) -> Result<Arc<JwkSet>, Strin
                 return entry
                     .jwks
                     .as_ref()
+                    .filter(|(_, at)| !unknown_kid || entry.last_attempt <= Some(*at))
                     .map(|(j, _)| j.clone())
                     .ok_or_else(|| "JWKS fetch suppressed by the refresh interval".to_string());
             }
         }
     }
-    let result = fetch_json(url).await.and_then(|v| {
-        serde_json::from_value::<JwkSet>(v).map_err(|e| format!("not a JWKS document: {e}"))
-    });
+    let result = fetch_json(url).await.and_then(parse_jwks);
     // The lock covers in-flight requests; the interval covers completed
     // attempts, including failures slower than the interval itself.
     write_recover(jwks_cache())
@@ -1465,12 +1462,47 @@ async fn refresh_jwks(url: &str, unknown_kid: bool) -> Result<Arc<JwkSet>, Strin
                         error = %e,
                         "JWKS re-fetch failed; keeping the previously fetched key set",
                     );
-                    return Ok(stale.clone());
+                    if !unknown_kid {
+                        return Ok(stale.clone());
+                    }
                 }
             }
             Err(e)
         }
     }
+}
+
+/// Parse a key set, leaving out the keys of a type or curve this gateway does
+/// not know, as RFC 7517 section 5 asks. A set with none left is an error.
+/// Runs once per fetch, which is what bounds the warning.
+fn parse_jwks(document: serde_json::Value) -> Result<JwkSet, String> {
+    #[derive(serde::Deserialize)]
+    struct Document {
+        keys: Vec<serde_json::Value>,
+    }
+    let Document { keys } =
+        serde_json::from_value(document).map_err(|e| format!("not a JWKS document: {e}"))?;
+    let total = keys.len();
+    let mut set = JwkSet { keys: Vec::new() };
+    let mut unknown = None;
+    for key in keys {
+        match serde_json::from_value(key) {
+            Ok(key) => set.keys.push(key),
+            Err(e) => unknown = Some(e),
+        }
+    }
+    if let Some(error) = unknown {
+        if set.keys.is_empty() {
+            return Err(format!("not a JWKS document: {error}"));
+        }
+        tracing::warn!(
+            target: "aisix::auth",
+            skipped = total - set.keys.len(),
+            %error,
+            "skipped JWKS keys this gateway cannot read",
+        );
+    }
+    Ok(set)
 }
 
 async fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
@@ -1824,7 +1856,7 @@ jyxumGxNpoIV8LlzsMsaWQ==
     #[test]
     fn validate_requires_exp() {
         let mut c = valid_claims();
-        c.as_object_mut().unwrap().remove("exp");
+        c.as_object_mut().unwrap().shift_remove("exp");
         let (reason, _) = validate_with_keys(
             &sign(&c),
             Algorithm::RS256,
@@ -1838,7 +1870,7 @@ jyxumGxNpoIV8LlzsMsaWQ==
     #[test]
     fn validate_requires_audience_presence_and_match() {
         let mut missing = valid_claims();
-        missing.as_object_mut().unwrap().remove("aud");
+        missing.as_object_mut().unwrap().shift_remove("aud");
         let (reason, _) = validate_with_keys(
             &sign(&missing),
             Algorithm::RS256,
@@ -1994,6 +2026,20 @@ jyxumGxNpoIV8LlzsMsaWQ==
         let mut array_scope = good.clone();
         array_scope["scope"] = serde_json::json!(["ai.access"]);
         assert!(check_provider_claims(&array_scope, &prov).is_ok());
+        for scp in [
+            serde_json::json!("openid ai.access"),
+            serde_json::json!(["ai.access"]),
+        ] {
+            let mut with_scp = good.clone();
+            with_scp.as_object_mut().unwrap().shift_remove("scope");
+            with_scp["scp"] = scp;
+            assert!(check_provider_claims(&with_scp, &prov).is_ok());
+            with_scp["scope"] = serde_json::json!("openid");
+            assert!(
+                check_provider_claims(&with_scp, &prov).is_err(),
+                "a token that states its scope is judged by it"
+            );
+        }
 
         let mut no_scope = good.clone();
         no_scope["scope"] = serde_json::json!("openid");
@@ -2011,7 +2057,7 @@ jyxumGxNpoIV8LlzsMsaWQ==
 
         // A missing bound claim denies — never a silent pass.
         let mut missing = good.clone();
-        missing.as_object_mut().unwrap().remove("department");
+        missing.as_object_mut().unwrap().shift_remove("department");
         assert_eq!(
             check_provider_claims(&missing, &prov),
             Err(ClaimsRejection::BoundClaim)
@@ -2040,6 +2086,53 @@ jyxumGxNpoIV8LlzsMsaWQ==
         // finds no usable key (RFC 7517 §4.4).
         assert!(candidate_keys(&jwks, Some("test-kid-1"), Algorithm::PS256).is_empty());
         assert!(candidate_keys(&jwks, None, Algorithm::ES256).is_empty());
+    }
+
+    #[test]
+    fn keys_sharing_a_kid_or_a_set_of_mixed_types_do_not_hide_the_right_one() {
+        let rsa = serde_json::from_str::<serde_json::Value>(TEST_JWKS).unwrap()["keys"][0].clone();
+        // RFC 7517 appendix A.1's EC key, without an `alg` of its own.
+        let ec = |kid: &str| {
+            serde_json::json!({
+                "kty": "EC", "crv": "P-256", "kid": kid,
+                "x": "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
+                "y": "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
+            })
+        };
+        for (kid_in_set, kid_on_token) in
+            [("test-kid-1", Some("test-kid-1")), ("another-kid", None)]
+        {
+            let jwks = parse_jwks(serde_json::json!({"keys": [ec(kid_in_set), rsa]})).unwrap();
+            let mut header = Header::new(Algorithm::RS256);
+            header.kid = kid_on_token.map(str::to_owned);
+            let token = encode(&header, &valid_claims(), &encoding_key()).unwrap();
+            let candidates = candidate_keys(&jwks, kid_on_token, Algorithm::RS256);
+            let claims =
+                validate_with_keys(&token, Algorithm::RS256, &base_provider(), &candidates)
+                    .unwrap();
+            assert_eq!(claims["sub"], "agent-1");
+        }
+    }
+
+    /// A key the cached set does not have may be one the identity provider
+    /// just rotated in, so a failed look for it is not an invalid token.
+    #[tokio::test]
+    async fn an_unknown_kid_during_an_outage_is_retryable() {
+        use std::sync::atomic::Ordering;
+        let server = fetch_server(false).await;
+        assert_eq!(cached_fetch(&server.url, false).await, Ok(()));
+        assert!(refresh_jwks(&server.url, true).await.is_ok());
+        write_recover(jwks_cache())
+            .get_mut(&server.url)
+            .unwrap()
+            .last_attempt = Some(Instant::now() - JWKS_REFRESH_MIN_INTERVAL);
+        server.fail.store(true, Ordering::SeqCst);
+        // The attempt that fails, and the ones its interval suppresses.
+        for _ in 0..2 {
+            assert!(refresh_jwks(&server.url, true).await.is_err());
+        }
+        assert_eq!(cached_fetch(&server.url, false).await, Ok(()));
+        assert_eq!(server.calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

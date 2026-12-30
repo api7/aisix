@@ -85,7 +85,7 @@ pub async fn rerank(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(mut body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -384,15 +384,16 @@ async fn dispatch(
     *audit_out = resolved_chain.audit_log();
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
-    if !resolved_chain.is_empty() {
-        let chat = rerank_input_to_chat(&model_name, &*body);
+    if aisix_guardrails::Guardrail::runs_on_input(&resolved_chain) {
         // A mask rewrites the body in place, before it is forwarded (#932).
-        let verdict = crate::redact::screen_body(
+        let verdict = crate::redact::screen_request_body(
             &resolved_chain,
-            crate::redact::ScreenedText::Request(&chat),
+            &model_name,
+            body,
             &mut redactions,
             &mut monitor_hits,
-            |g| crate::redact::redact_rerank_request(g, body),
+            |body| rerank_input_to_chat(&model_name, body),
+            crate::redact::redact_rerank_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
@@ -648,8 +649,8 @@ async fn dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source("authorization");
+                    "authorization",
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -705,7 +706,7 @@ async fn dispatch(
                                     tracker,
                                     model_id,
                                     cooldown_cfg,
-                                    aisix_gateway::upstream_body_read_error(&e),
+                                    aisix_gateway::upstream_body_read_error(&e, send_started),
                                 )
                             })?;
                         Ok((upstream_headers, body_bytes))
@@ -746,7 +747,9 @@ async fn dispatch(
     .await;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(&*body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(&*body).unwrap_or_default()
+    });
     let crate::routing::Dispatched {
         value: (upstream_headers, body_bytes, provider_label, pk_id, upstream_model),
         target,
@@ -814,14 +817,8 @@ async fn dispatch(
 
     // Content capture (#700): the relayed response bytes are the JSON the
     // caller sees; non-UTF-8 (unexpected) degrades to lossy text.
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &String::from_utf8_lossy(&body_bytes),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content =
+        captured_prompt.map(|request| request.answered(&String::from_utf8_lossy(&body_bytes)));
 
     let mut resp = axum::response::Response::new(axum::body::Body::from(body_bytes));
 

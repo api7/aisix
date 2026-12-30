@@ -41,6 +41,36 @@ pub fn seal_object_schemas(schema: &mut serde_json::Value) {
     walk_object_schemas(schema, false);
 }
 
+/// Recursively add `additionalProperties: false` to every object schema that
+/// says nothing about `additionalProperties`, changing nothing else: for an
+/// upstream that requires a closed object and whose schema subset is not
+/// known, so what the caller wrote goes out as written.
+pub fn close_unstated_object_schemas(schema: &mut serde_json::Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    let composed =
+        !obj.contains_key("properties") && COMPOSED.iter().any(|key| obj.contains_key(*key));
+    if is_object_schema(obj) && !composed {
+        obj.entry("additionalProperties")
+            .or_insert(serde_json::Value::Bool(false));
+    }
+    for_each_subschema(obj, &mut close_unstated_object_schemas);
+}
+
+/// The request's OpenAI `response_format`, refused unless it is an object.
+pub fn response_format(
+    req: &crate::ChatFormat,
+) -> Result<Option<&serde_json::Value>, crate::BridgeError> {
+    match req.extra.get("response_format") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(format @ serde_json::Value::Object(_)) => Ok(Some(format)),
+        Some(_) => Err(crate::BridgeError::InvalidRequest(
+            "response_format must be an object".into(),
+        )),
+    }
+}
+
 /// Recursively make every object schema satisfy OpenAI **strict** mode:
 /// `additionalProperties: false`, and every declared property listed in
 /// `required`. Strict mode defines optionality through a nullable type
@@ -247,7 +277,7 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
     // declared on the limits, so the note reads the same every time.
     let mut notes: Vec<String> = Vec::new();
     for key in limits.noted_constraints {
-        if let Some(value) = obj.remove(*key) {
+        if let Some(value) = obj.shift_remove(*key) {
             notes.push(format!("{key}: {}", render_constraint(&value)));
         }
     }
@@ -257,7 +287,7 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
             .and_then(serde_json::Value::as_u64)
             .is_some_and(|v| !allowed.contains(&v));
         if out_of_range {
-            if let Some(value) = obj.remove("minItems") {
+            if let Some(value) = obj.shift_remove("minItems") {
                 notes.push(format!("minItems: {}", render_constraint(&value)));
             }
         }
@@ -267,10 +297,10 @@ fn narrow_schema_node(schema: &mut serde_json::Value, limits: &SchemaLimits) {
     }
 
     for key in limits.dropped_keywords {
-        obj.remove(*key);
+        obj.shift_remove(*key);
     }
     if limits.relax_one_of {
-        if let Some(branches) = obj.remove("oneOf") {
+        if let Some(branches) = obj.shift_remove("oneOf") {
             obj.entry("anyOf").or_insert(branches);
         }
     }

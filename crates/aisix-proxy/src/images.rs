@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::auth::AuthenticatedKey;
 use crate::client_ip::ClientContext;
@@ -71,7 +71,7 @@ pub async fn image_generations(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -374,14 +374,15 @@ async fn dispatch(
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
-        let chat = images_input_to_chat(model_name, &body);
         // A mask rewrites the body in place, before it is forwarded (#932).
-        let verdict = crate::redact::screen_body(
+        let verdict = crate::redact::screen_request_body(
             &resolved_chain,
-            crate::redact::ScreenedText::Request(&chat),
+            model_name,
+            &mut body,
             &mut redactions,
             &mut monitor_hits,
-            |g| crate::redact::redact_images_request(g, &mut body),
+            |body| images_input_to_chat(model_name, body),
+            crate::redact::redact_images_request,
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {
@@ -449,19 +450,13 @@ async fn dispatch(
         |target, timeouts| {
             let body = &body;
             async move {
-                // Per #168: only OpenAI's API and Azure OpenAI serve the
-                // documented `/v1/images/generations` route + body shape.
-                // Anthropic has no image-generation API at all; Gemini's image
-                // generation lives at a different URL with a different body
-                // shape; DeepSeek doesn't expose image generation. Routing any
-                // other Model here would dispatch to an upstream that 404s, so
-                // reject explicitly with 400 at the gateway boundary.
-                if target.model.provider.as_deref() != Some("openai")
-                    && !crate::dispatch::references_azure_key(snapshot, &target.model)
-                {
+                // Per #168: a target whose key does not speak OpenAI's
+                // protocol has no `/v1/images/generations` to send this to,
+                // so it is refused here rather than by an upstream 404.
+                if !crate::dispatch::speaks_openai_images(snapshot, &target.model) {
                     return Err(ProxyError::InvalidRequest(format!(
                         "{} is not an OpenAI provider; \
-                         /v1/images/generations requires OpenAI or Azure OpenAI",
+                         /v1/images/generations requires OpenAI, Azure OpenAI or a provider key with the OpenAI adapter",
                         crate::routing::refused_model_label(model_name, &target.model)
                     )));
                 }
@@ -504,7 +499,9 @@ async fn dispatch(
     .await;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(&body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(&body).unwrap_or_default()
+    });
     let crate::routing::Dispatched {
         value: (answered, provider_label, pk_id),
         target,
@@ -547,14 +544,8 @@ async fn dispatch(
                 .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
                 .await;
             // Content capture (#700): CapturedContent::new truncates to the cap.
-            let captured_content = match (&captured_prompt, content_cap) {
-                (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                    prompt,
-                    &captured_image_response(&resp_json),
-                    cap as usize,
-                )),
-                _ => None,
-            };
+            let captured_content = captured_prompt
+                .map(|request| request.answered(&captured_image_response(&resp_json)));
             Ok(ImageDispatchSuccess {
                 response: Json(resp_json).into_response(),
                 provider: provider_label,

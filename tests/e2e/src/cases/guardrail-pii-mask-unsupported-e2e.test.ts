@@ -398,6 +398,34 @@ describe("a mask rule where content cannot be rewritten is reported, not silent"
     expectReported(log, "/v1/realtime", BOTH);
   });
 
+  test("/v1/realtime: a session reports one entry per finding, however many frames carry it", async (ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+    const ws = new WsClient(`${app.proxyUrl.replace("http://", "ws://")}/v1/realtime?model=pmu-realtime`, {
+      headers: { authorization: `Bearer ${KEY}` },
+    });
+    let requestId = "";
+    ws.on("upgrade", (res) => (requestId = String(res.headers["x-aisix-request-id"])));
+    let replies = 0;
+    ws.on("message", () => replies++);
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+    for (let i = 1; i <= 3; i++) {
+      ws.send(JSON.stringify({ type: "session.update", session: { instructions: PROMPT } }));
+      await expect.poll(() => replies).toBe(i);
+    }
+    ws.close();
+    const log = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("request_id") === requestId, "realtime session");
+    const hits = (
+      JSON.parse(log.get("guardrail_monitor_hits")!) as { guardrail_name: string; hook: string; counts: object }[]
+    ).filter((h) => h.guardrail_name === MONITOR);
+    expect(hits.map(({ hook, counts }) => ({ hook, counts }))).toEqual([
+      { hook: "input", counts: { email: 6 } },
+      { hook: "output", counts: { email: 3 } },
+    ]);
+  });
+
   test("a block still refuses on every surface", async (ctx) => {
     if (!etcdReachable || !app) return ctx.skip();
     const text = `${PROMPT} ${BLOCK_WORD}`;

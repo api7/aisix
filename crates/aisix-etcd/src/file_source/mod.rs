@@ -288,7 +288,7 @@ fn read_kind(
         };
         // Only the canonical spelling: references match ids as strings, so
         // `ABC…` or `{abc…}` would name a different resource than `abc…`.
-        let id = match doc.remove("id") {
+        let id = match doc.shift_remove("id") {
             Some(Value::String(id))
                 if uuid::Uuid::try_parse(&id).is_ok_and(|u| u.hyphenated().to_string() == id) =>
             {

@@ -436,7 +436,7 @@ async fn mantle_count_tokens(
     }
     // A display cannot change the count, and Bedrock refuses some values.
     if let Some(thinking) = count.get_mut("thinking").and_then(Value::as_object_mut) {
-        thinking.remove("display");
+        thinking.shift_remove("display");
     }
     if let Some(format) = body.get("output_format") {
         count.insert("output_format".to_string(), format.clone());
@@ -514,7 +514,7 @@ async fn mantle_count_tokens(
         )
         .with_body_read_error(body.read_error));
     }
-    let json: Value = aisix_gateway::upstream_json(resp).await?;
+    let json: Value = aisix_gateway::upstream_json(resp, started).await?;
     let tokens = json
         .get("input_tokens")
         .and_then(Value::as_u64)

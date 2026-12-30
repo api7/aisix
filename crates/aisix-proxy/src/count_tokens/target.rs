@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aisix_core::{Adapter, AisixSnapshot, ApiSurface, Model, ProviderKey, RequestOverrides};
+use aisix_gateway::media_fetch::{fetch_urls, Encoding};
 use aisix_gateway::{Bridge, BridgeContext, BridgeError, ChatFormat};
+use aisix_provider_anthropic::platform::{self, Platform};
 use aisix_provider_anthropic::wire::CacheMarkers;
 use axum::http::{HeaderName, HeaderValue};
 use bytes::Bytes;
@@ -104,7 +106,12 @@ fn vendor<'k>(model: &Model, key: &'k ProviderKey) -> Option<Vendor<'k>> {
     let mut url = base(serves_gemini.then_some(ApiSurface::Gemini))?;
     match url.host_str()? {
         gemini::native::AI_STUDIO_HOST => {
-            let mut key = without_body_overrides(key);
+            // The overrides of a key whose chat goes to the Gemini API are
+            // written for it.
+            let mut key = match crate::dispatch::chat_upstream(key) {
+                crate::dispatch::ChatUpstream::Gemini => key.clone(),
+                _ => without_body_overrides(key),
+            };
             if crate::dispatch::surface_base(&key, ApiSurface::Gemini).is_none() {
                 gemini::native::address_ai_studio(&mut key, &url);
             }
@@ -316,21 +323,27 @@ impl Attempt<'_> {
             }
             Counter::Vendor(Vendor::Responses(api)) => {
                 let ctx = self.ctx(pk_id, key.clone());
-                let tokens = if let Payload::Responses(affinity) = &self.request.payload {
-                    let readable = affinity.body_for_target(
-                        self.snapshot,
-                        &self.request.body,
-                        self.model_id,
-                        Some(pk_id),
-                    );
-                    let body = readable.as_ref().unwrap_or(&self.request.body);
-                    let stripped = crate::responses_affinity::strip_state_envelopes(body);
-                    let body = stripped.as_ref().unwrap_or(body);
-                    let body = crate::effort_mapping::responses_request(body, self.model);
-                    api.count_native(&body, &ctx).await
-                } else {
-                    api.count_chat(Cow::Owned(self.chat(&ctx)?), &ctx).await
-                };
+                let native = crate::dispatch::responses_served_natively_with(
+                    self.model,
+                    Some(key),
+                    self.request.additional_tools(),
+                );
+                let tokens =
+                    if let (Payload::Responses(affinity), true) = (&self.request.payload, native) {
+                        let readable = affinity.body_for_target(
+                            self.snapshot,
+                            &self.request.body,
+                            self.model_id,
+                            Some(pk_id),
+                        );
+                        let body = readable.as_ref().unwrap_or(&self.request.body);
+                        let stripped = crate::responses_affinity::strip_state_envelopes(body);
+                        let body = stripped.as_ref().unwrap_or(body);
+                        let body = crate::effort_mapping::responses_request(body, self.model);
+                        api.count_native(&body, &ctx).await
+                    } else {
+                        api.count_chat(Cow::Owned(self.chat(&ctx)?), &ctx).await
+                    };
                 Ok(Answer::Tokens(tokens.map_err(ProxyError::Bridge)?))
             }
             Counter::Vendor(Vendor::Gemini(mut counted)) => {
@@ -406,13 +419,13 @@ impl Attempt<'_> {
                     self.model_id,
                     Some(pk_id),
                 );
-                Ok(crate::responses::inbound_chat(
+                crate::responses::inbound_chat(
                     self.model_name,
                     readable.as_ref().unwrap_or(&self.request.body),
                     self.model,
                     pk_id,
                     envelope_key.as_ref(),
-                ))
+                )
             }
             Payload::Gemini(chat) if chat.messages.is_empty() => {
                 Err(ProxyError::Bridge(BridgeError::InvalidRequest(
@@ -464,19 +477,18 @@ impl Attempt<'_> {
             return None;
         }
         let request = counted.request.get_or_insert_default();
-        // In generation the credential shadows a static header of its name,
-        // and a forwarded header named `slot` is not the credential.
+        // In generation the credential shadows a static header of its name.
         request
             .default_headers
             .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-        request
-            .forward_client_headers
-            .retain(|name| !name.eq_ignore_ascii_case(slot));
         let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.request.as_ref())
             .with_client_headers(&self.client.headers);
         if !aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims("authorization") {
             return None;
         }
+        request
+            .forward_client_headers
+            .retain(|name| !name.eq_ignore_ascii_case(slot));
         let mut client = self.client.clone();
         let headers = Arc::make_mut(&mut client.headers);
         let sent = headers.remove(axum::http::header::AUTHORIZATION)?;
@@ -524,6 +536,7 @@ impl Attempt<'_> {
     ) -> Result<Answer, ProxyError> {
         let ctx = self.ctx(pk_id, key.clone());
         let messages = matches!(self.request.payload, Payload::Messages);
+        let mut charged = Cow::Borrowed(&ctx);
         let mut outbound = if messages {
             let body = crate::dispatch::replay_native_envelopes(
                 self.state,
@@ -545,15 +558,29 @@ impl Attempt<'_> {
                 Some(Adapter::Vertex) => "Claude on Vertex AI",
                 _ => "Claude on Amazon Bedrock",
             };
-            self.converted_messages_body(&ctx, Some(name)).await?
+            let (body, left) = self.converted_messages_body(&ctx, Some(name)).await?;
+            charged = left;
+            body
         };
         // The platform bridge applies `drop_params` again after its own
         // shaping.
         if let (true, Some(r)) = (messages, key.request.as_ref()) {
             aisix_provider_openai::overrides::apply_request_body_overrides(&mut outbound, r);
         }
+        if messages {
+            let fetched = fetch_urls(platform::media_urls(&outbound), &ctx, Encoding::Base64)
+                .await
+                .map_err(ProxyError::Bridge)?;
+            let platform = match key.adapter {
+                Some(Adapter::Vertex) => Platform::Vertex,
+                _ => Platform::Bedrock,
+            };
+            platform::inline_media(&mut outbound, platform, &fetched)
+                .map_err(|e| ProxyError::Bridge(BridgeError::InvalidRequest(e)))?;
+            charged = fetched.charge(&ctx);
+        }
         let counted = bridge
-            .anthropic_count_tokens(outbound, &ctx)
+            .anthropic_count_tokens(outbound, &charged)
             .await
             .map_err(ProxyError::Bridge)?;
         if messages {
@@ -564,15 +591,15 @@ impl Attempt<'_> {
     }
 
     /// The Messages body this request converts to, with the provider key's
-    /// overrides. They are written for generation too, so the fields a count
+    /// overrides, and `ctx` less the time spent downloading its media. They are written for generation too, so the fields a count
     /// does not take go last.
-    async fn converted_messages_body(
+    async fn converted_messages_body<'c>(
         &self,
-        ctx: &BridgeContext,
+        ctx: &'c BridgeContext,
         platform: Option<&'static str>,
-    ) -> Result<Value, ProxyError> {
+    ) -> Result<(Value, Cow<'c, BridgeContext>), ProxyError> {
         let chat = Cow::Owned(self.chat(ctx)?);
-        let mut body = aisix_provider_anthropic::count_tokens_body(chat, ctx, platform)
+        let (mut body, charged) = aisix_provider_anthropic::count_tokens_body(chat, ctx, platform)
             .await
             .map_err(ProxyError::Bridge)?;
         if let Some(r) = ctx.provider_key.request.as_ref() {
@@ -585,13 +612,13 @@ impl Attempt<'_> {
             .filter(|_| ctx.provider_key.adapter == Some(Adapter::Bedrock))
             .and_then(|fields| {
                 aisix_provider_anthropic::platform::retain_bedrock_betas(fields);
-                fields.remove("anthropic_beta")
+                fields.shift_remove("anthropic_beta")
             });
         aisix_provider_anthropic::retain_counted_fields(&mut body);
         if let Some(betas) = betas {
             body["anthropic_beta"] = betas;
         }
-        Ok(body)
+        Ok((body, charged))
     }
 
     /// An Anthropic-protocol upstream's own count_tokens route. It is a
@@ -599,8 +626,15 @@ impl Attempt<'_> {
     /// resolves against that surface's own base when the Provider Key names
     /// one and against `api_base` otherwise.
     async fn count_anthropic(&self, pk_id: &str, key: &ProviderKey) -> Result<Answer, ProxyError> {
+        crate::attribution::note_egress_protocol(
+            self.model_id,
+            pk_id,
+            Adapter::Anthropic.wire_protocol(),
+        );
         let api_key = crate::dispatch::require_api_key(key, self.model)?;
         let messages = matches!(self.request.payload, Payload::Messages);
+        let mut beta = None;
+        let mut timeout = self.timeout;
         let body = if messages {
             self.native_messages_body(key)?
         } else {
@@ -611,7 +645,12 @@ impl Attempt<'_> {
                 ApiSurface::Messages,
             )?);
             let ctx = self.ctx(pk_id, addressed);
-            crate::util::outbound_json(&self.converted_messages_body(&ctx, None).await?)?
+            let (converted, charged) = self.converted_messages_body(&ctx, None).await?;
+            timeout = charged.deadline;
+            beta = converted
+                .as_object()
+                .and_then(aisix_provider_anthropic::platform::thinking_binding_beta);
+            crate::util::outbound_json(&converted)?
         };
 
         // `build_anthropic_url` tolerates an api_base with or without `/v1`
@@ -665,16 +704,19 @@ impl Attempt<'_> {
                 self.model_id,
                 self.client,
             ),
-        )
-        .note_auth_source("x-api-key");
+            "x-api-key",
+        );
         if messages {
             crate::messages::forward_client_anthropic_beta(&mut headers, self.client);
+        }
+        if let Some(beta) = beta {
+            aisix_provider_anthropic::platform::add_header_beta(&mut headers, beta);
         }
 
         let client = crate::http_client::client_for(key.upstream_connection().as_ref());
         let mut req = url.post_on(&client).headers(headers).body(body);
         // #554: a count is non-streaming; apply the E2E request timeout.
-        if let Some(d) = self.timeout {
+        if let Some(d) = timeout {
             req = req.timeout(d);
         }
         let send_started = Instant::now();
@@ -693,9 +735,9 @@ impl Attempt<'_> {
             .get(axum::http::header::CONTENT_TYPE)
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-        let bytes = aisix_gateway::upstream_body(resp)
-            .await
-            .map_err(|e| ProxyError::Bridge(aisix_gateway::upstream_body_read_error(&e)))?;
+        let bytes = aisix_gateway::upstream_body(resp).await.map_err(|e| {
+            ProxyError::Bridge(aisix_gateway::upstream_body_read_error(&e, send_started))
+        })?;
         if let Some(err) = aisix_gateway::in_band_error_body(&bytes)
             .as_ref()
             .and_then(aisix_provider_anthropic::wire::body_in_band_error)

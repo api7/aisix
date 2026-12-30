@@ -11,7 +11,9 @@ pub fn bundle_exists(mtls_dir: impl AsRef<Path>) -> bool {
         .all(|name| dir.join(name).is_file())
 }
 
-/// Read a PEM-encoded CA bundle from disk if `path` is `Some`.
+/// Read a PEM-encoded CA bundle from disk if `path` is `Some`. The etcd
+/// connection needs it for a public CA too, as it does not read the system
+/// trust store.
 pub fn read_optional_ca_pem(path: Option<&str>) -> anyhow::Result<Option<Vec<u8>>> {
     let Some(p) = path.filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -85,12 +87,8 @@ async fn persist_env_id(mtls_dir: &str, env_id: &str) -> anyhow::Result<()> {
 
 #[cfg(unix)]
 async fn write_atomic(path: &Path, data: &[u8], mode: u32) -> anyhow::Result<()> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .map(|e| e.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
+    // Unique, because gateways that start together can share the directory.
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let written = write_and_rename(&tmp, path, data, mode).await;
     if written.is_err() {
         // A write that ran out of space would otherwise keep holding it.

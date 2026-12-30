@@ -39,6 +39,7 @@ pub mod gemini;
 pub mod headroom;
 pub mod hub;
 pub mod instructions;
+pub mod json_keep;
 pub mod media_fetch;
 pub mod reasoning_envelope;
 pub mod reasoning_state;
@@ -61,18 +62,19 @@ pub mod url_cache;
 
 pub use bridge::{
     capture_in_band_error, capture_in_band_error_value, capture_upstream_error_http,
-    content_type_is_json, decode_success_body, in_band_error_body, in_band_error_in_body,
-    in_band_error_reported, parse_retry_after, read_body_capped, response_is_json, truncate_lossy,
-    upstream_error_message, upstream_error_within, upstream_status_of_body,
-    upstream_status_parsed_from_response, Bridge, BridgeCapability, BridgeContext, BridgeError,
-    ChatChunkStream, GeminiAction, NativeMessages, UpstreamErrorBody, UpstreamErrorView,
-    UpstreamWire, MAX_UPSTREAM_ERROR_BODY_BYTES, MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
+    content_type_is_json, decode_success_body, error_document, in_band_error_body,
+    in_band_error_in_body, in_band_error_reported, parse_retry_after, read_body_capped,
+    response_is_json, truncate_lossy, upstream_error_message, upstream_error_within,
+    upstream_status_of_body, upstream_status_parsed_from_response, Bridge, BridgeCapability,
+    BridgeContext, BridgeError, ChatChunkStream, GeminiAction, NativeMessages, UpstreamErrorBody,
+    UpstreamErrorView, UpstreamWire, MAX_UPSTREAM_ERROR_BODY_BYTES,
+    MAX_UPSTREAM_ERROR_MESSAGE_BYTES,
 };
 pub use chat::{
-    CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat, ChatMessage, ChatResponse, EmbeddingObject,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector,
-    FinishReason, ModalityTokens, OpenAiUsageDetails, ReportedCounts, Role, ServiceTier,
-    UsageStats,
+    broken_off_error, choice_failure, CacheCreationTtl, ChatChunk, ChatDelta, ChatFormat,
+    ChatMessage, ChatResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingUsage, EmbeddingUsageSource, EmbeddingVector, FinishReason, Logprobs, ModalityTokens,
+    OpenAiUsageDetails, ReportedCounts, Role, ServiceTier, TokenInput, UsageStats,
 };
 pub use credential::credential_fingerprint;
 pub use hub::{upstream_protocol, Hub, UPSTREAM_PROTOCOL_UNKNOWN};
@@ -95,6 +97,7 @@ pub use upstream_headers::{
 };
 pub use upstream_http::{
     classify_send_error, client_builder, error_with_causes, json_body, log_body_read_causes,
-    redact_url, send_error, transport_error_message, upstream_body_read_error, UpstreamHttpConfig,
+    redact_url, send_error, transport_error_message, upstream_body_lost, upstream_body_read_error,
+    UpstreamHttpConfig,
 };
 pub use upstream_tls::TlsSettings;

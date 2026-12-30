@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer, type Server } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,8 +118,20 @@ describe("native Bedrock upstream certificate rejection", () => {
       },
     });
 
+    // A certificate the gateway cannot parse sits beside the trusted one. The
+    // AWS client builds from the rest, so what fails below is still the
+    // upstream's own certificate.
+    const bundlePath = join(dir, "bundle.crt");
+    writeFileSync(
+      bundlePath,
+      "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n" +
+        readFileSync(certPath, "utf8"),
+    );
     app = await spawnApp({
-      extra: { upstream: { tls: { ca_file: certPath } }, bedrock_endpoint_url: bedrockUrl },
+      extra: {
+        upstream: { tls: { ca_file: bundlePath, post_quantum_key_exchange: false } },
+        bedrock_endpoint_url: bedrockUrl,
+      },
     });
     const seed = new SeedClient(etcd, app.etcdPrefix);
     const pk = await seed.createProviderKey({

@@ -65,8 +65,8 @@ pub use trace::{
     SpanRole, TraceEmission, TRACEPARENT_HEADER, TRACESTATE_HEADER,
 };
 pub use usage::{
-    EstimatedCounts, InternalCallPurpose, ResourceTags, UsageAdmission, UsageEvent, UsageRequest,
-    UsageSink,
+    clip_model_name, EstimatedCounts, InternalCallPurpose, ResourceTags, UsageAdmission,
+    UsageEvent, UsageRequest, UsageSink,
 };
 pub use usage_delivery::UsageDeliveryHealth;
 
@@ -132,8 +132,14 @@ fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
     } else {
         cfg.log_level.clone()
     };
-    let filter = EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(&level))
+    // Compose and Kubernetes manifests commonly leave it set and empty, which
+    // the filter syntax reads as "log nothing".
+    let from_env = std::env::var(EnvFilter::DEFAULT_ENV)
+        .ok()
+        .filter(|directives| !directives.trim().is_empty())
+        .and_then(|directives| EnvFilter::try_new(directives).ok());
+    let filter = from_env
+        .map_or_else(|| EnvFilter::try_new(&level), Ok)
         .map_err(|source| ObsError::Filter {
             directive: cfg.log_level.clone(),
             source,
@@ -148,6 +154,16 @@ fn apply_fixed_directives(mut filter: EnvFilter, cfg: &ObservabilityConfig) -> E
         filter = filter.add_directive(directive.parse().expect("the fixed directives are valid"));
     }
     filter
+}
+
+/// Drops the TRACE lines of `tungstenite::handshake::client`: one of them is
+/// the whole upgrade request, the upstream credential in its headers included.
+/// A layer of its own, since any directive in [`EnvFilter`] can be outranked by
+/// one the operator sets.
+fn no_upgrade_request<S: tracing::Subscriber>() -> impl tracing_subscriber::Layer<S> {
+    tracing_subscriber::filter::filter_fn(|meta| {
+        *meta.level() != tracing::Level::TRACE || meta.target() != "tungstenite::handshake::client"
+    })
 }
 
 /// Install a process-wide tracing subscriber.
@@ -173,6 +189,7 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
 
     if tracing_subscriber::registry()
         .with(filter)
+        .with(no_upgrade_request())
         .with(fmt_layer)
         .try_init()
         .is_err()

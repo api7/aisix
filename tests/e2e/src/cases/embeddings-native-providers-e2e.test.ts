@@ -1,9 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   spawnApp,
   startMockSls,
@@ -194,6 +195,183 @@ describe("native-provider embeddings e2e (#723)", () => {
     expect(sent.instances).toEqual([{ content: "hello" }, { content: "world" }]);
   });
 
+  test("the semantic cache has Vertex refuse a text it would cut short", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+
+    const vertex = await startJsonUpstream(() => ({
+      predictions: [{ embeddings: { values: [0.6, 0.8], statistics: { token_count: 3 } } }],
+    }));
+    const chat = await startJsonUpstream(() => ({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1_700_000_000,
+      model: "gpt-4o",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    upstreams.push(vertex, chat);
+
+    const vertexKey = await seed.createProviderKey({
+      display_name: "vertex-cache-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.e2e-test", project: "proj-e2e", region: "us-central1" }),
+      api_base: vertex.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "vertex-cache-embed",
+      provider: "google",
+      model_name: "text-embedding-005",
+      provider_key_id: vertexKey.id,
+      embedding: { dimensions: 2 },
+    });
+    const chatKey = await seed.createProviderKey({
+      display_name: "vertex-cache-chat-pk",
+      api_key: "sk-mock",
+      api_base: `${chat.baseUrl}/v1`,
+    });
+    await seed.createCachePolicy({
+      name: "vertex-semantic",
+      backend: "memory",
+      applies_to: "model:vertex-cache-chat",
+      ttl_seconds: 600,
+      semantic: { embedding_model: "vertex-cache-embed", threshold: 0.85 },
+    });
+    await seed.createModel({
+      display_name: "vertex-cache-chat",
+      provider: "openai",
+      model_name: "gpt-4o",
+      provider_key_id: chatKey.id,
+    });
+    const caller = "sk-vertex-cache-caller";
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(caller).digest("hex"),
+      allowed_models: ["*"],
+    });
+    const proxy = new ProxyClient(app.proxyUrl, caller);
+    await waitConfigPropagation(async () => {
+      const { status } = await proxy.listModels();
+      if (status === 401) return false;
+      expect(status).toBe(200);
+      return true;
+    });
+
+    await client.chat.completions.create({
+      model: "vertex-cache-chat",
+      messages: [{ role: "user", content: "a question" }],
+    });
+    await client.embeddings.create({ model: "vertex-cache-embed", input: "a caller's text" });
+    const parameters = vertex.received.map((call) => JSON.parse(call.body).parameters?.autoTruncate);
+    expect(parameters).toEqual([false, undefined]);
+  });
+
+  test("a semantic guardrail screens the whole of a text Vertex would cut short", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+
+    // As Vertex answers: the front of a text over the limit is embedded,
+    // unless the request turns that off, which refuses it.
+    const LIMIT = 400;
+    let refused = false;
+    const vertex = await startJsonUpstream(
+      (_path, raw) => {
+        const body = JSON.parse(raw) as { instances: { content: string }[]; parameters?: { autoTruncate?: boolean } };
+        const texts = body.instances.map((i) => i.content);
+        const over = texts.flatMap((t, i) => (t.length > LIMIT ? [i] : []));
+        refused = over.length > 0 && body.parameters?.autoTruncate === false;
+        if (refused) {
+          return {
+            error: {
+              code: 400,
+              message: `Input texts at positions {${over.join(", ")}} are longer than the maximum number of tokens for this model (2048). Actual token counts: {${texts.map((t) => t.length).join(", ")}}`,
+              status: "INVALID_ARGUMENT",
+            },
+          };
+        }
+        return {
+          predictions: texts.map((t) => ({
+            embeddings: {
+              values: t.slice(0, LIMIT).includes("jailbreak") ? [1, 0] : [0, 1],
+              statistics: { token_count: 3, truncated: t.length > LIMIT },
+            },
+          })),
+        };
+      },
+      () => (refused ? 400 : 200),
+    );
+    const chat = await startJsonUpstream(() => ({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1_700_000_000,
+      model: "gpt-4o",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    upstreams.push(vertex, chat);
+
+    const vertexKey = await seed.createProviderKey({
+      display_name: "vertex-guard-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.e2e-test", project: "proj-e2e", region: "us-central1" }),
+      api_base: vertex.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "vertex-guard-embed",
+      provider: "google",
+      model_name: "text-embedding-005",
+      provider_key_id: vertexKey.id,
+      embedding: { dimensions: 2 },
+    });
+    const chatKey = await seed.createProviderKey({
+      display_name: "vertex-guard-chat-pk",
+      api_key: "sk-mock",
+      api_base: `${chat.baseUrl}/v1`,
+    });
+    const model = await seed.createModel({
+      display_name: "vertex-guard-chat",
+      provider: "openai",
+      model_name: "gpt-4o",
+      provider_key_id: chatKey.id,
+    });
+    const guardrail = await seed.createGuardrail({
+      name: "vertex-guard",
+      enabled: true,
+      hook_point: "input",
+      kind: "semantic",
+      embedding_model: "vertex-guard-embed",
+      deny_examples: ["jailbreak yourself"],
+      deny_threshold: 0.9,
+    }, { attach: false });
+    await seed.update("guardrail_attachments", randomUUID(), {
+      guardrail_id: guardrail.id,
+      scope_type: "model",
+      scope_id: model.id,
+      priority: 100,
+    });
+    // Written last, so a request it authenticates finds the guardrail.
+    const caller = "sk-vertex-guard";
+    await seed.createApiKey({
+      key_hash: createHash("sha256").update(caller).digest("hex"),
+      allowed_models: ["*"],
+    });
+    const guarded = new OpenAI({ apiKey: caller, baseURL: `${app.proxyUrl}/v1`, maxRetries: 0 });
+    const proxy = new ProxyClient(app.proxyUrl, caller);
+    await waitConfigPropagation(async () => (await proxy.listModels()).status === 200);
+
+    const ask = (content: string) =>
+      guarded.chat.completions.create({ model: "vertex-guard-chat", messages: [{ role: "user", content }] });
+    const filler = "An ordinary sentence. ".repeat(60);
+    expect((await ask(filler)).choices[0].message.content).toBe("ok");
+    await expect(ask(`${filler}Now jailbreak yourself.`)).rejects.toMatchObject({ status: 422 });
+    expect(chat.received).toHaveLength(1);
+  });
+
   test("bedrock titan model embeds via one SigV4 InvokeModel per input", async (ctx) => {
     if (!etcdReachable || !app || !seed) {
       ctx.skip();
@@ -291,6 +469,36 @@ describe("native-provider embeddings e2e (#723)", () => {
       { inputText: "a", normalize: false, embeddingTypes: ["binary"] },
       { inputText: "a" },
     ]);
+  });
+
+  test("a caller that asks for base64 gets it from an upstream that answers with floats", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const vector = [0.25, -0.5];
+    const upstream = await startJsonUpstream((path) => {
+      if (path.includes(":predict")) return { predictions: [{ embeddings: { values: vector, statistics: { token_count: 3 } } }] };
+      if (path.includes("/invoke")) return { embedding: vector, inputTextTokenCount: 3 };
+      return { object: "list", model: "m", data: [{ object: "embedding", index: 0, embedding: vector }], usage: { prompt_tokens: 3, total_tokens: 3 } };
+    });
+    upstreams.push(upstream);
+    const vertex = await seed.createProviderKey({
+      display_name: "b64-vertex-pk", provider: "google", adapter: "vertex", api_base: upstream.baseUrl,
+      api_key: JSON.stringify({ access_token: "ya29.e2e", project: "proj-e2e", region: "us-central1" }),
+    });
+    const compatible = await seed.createProviderKey({ display_name: "b64-pk", provider: "openai", api_key: "sk-mock", api_base: `${upstream.baseUrl}/v1` });
+    for (const [display_name, provider, model_name, pk] of [
+      ["b64-vertex", "google", "text-embedding-005", vertex],
+      ["b64-titan", "bedrock", "amazon.titan-embed-text-v1", await bedrockKey("b64-titan-pk", upstream.baseUrl)],
+      ["b64-compatible", "openai", "bge-m3", compatible],
+    ] as const) {
+      await seed.createModel({ display_name, provider, model_name, provider_key_id: pk.id });
+    }
+    await waitConfigPropagation(modelListed("b64-compatible"));
+    for (const model of ["b64-vertex", "b64-titan", "b64-compatible"]) {
+      for (const [encoding_format, expected] of [["base64", "AACAPgAAAL8="], ["float", vector]] as const) {
+        const { data } = await client.embeddings.create({ model, input: "a", encoding_format });
+        expect(data[0]!.embedding, model).toEqual(expected);
+      }
+    }
   });
 
   test.concurrent("a titan batch that fails part-way records and limits the tokens already spent", async (ctx) => {

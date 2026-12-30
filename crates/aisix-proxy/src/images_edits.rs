@@ -35,14 +35,12 @@
 //! the live-relay plumbing (#998) is a follow-up, not a Phase 1 rider.
 
 use aisix_core::AppliedGuardrail;
-use aisix_gateway::ChatMessage;
 use aisix_obs::{content_capture_cap, CapturedContent};
 use axum::body::Bytes;
 use axum::extract::{Multipart, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use reqwest::multipart;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -78,7 +76,7 @@ pub async fn image_edits(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -425,13 +423,6 @@ async fn dispatch(
         // EVERY `prompt` field: multipart allows repeated names and the form
         // is rebuilt with all of them, so all are scanned — an empty first
         // field must not skip a later one.
-        let prompt_messages: Vec<ChatMessage> = fields
-            .iter()
-            .filter(|(name, ..)| name == "prompt")
-            .filter_map(|(.., data)| std::str::from_utf8(data).ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| ChatMessage::user(s.to_string()))
-            .collect();
         // The chain runs whether or not a `prompt` part was supplied.
         // Gating on "we found text" made the check a text matcher's
         // privilege: a guardrail that decides about the CALL — a policy
@@ -440,13 +431,14 @@ async fn dispatch(
         // so an operator's rule silently allowed exactly the requests
         // that carry nothing to match.
         {
-            let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let verdict = crate::redact::screen_body(
+            let verdict = crate::redact::screen_request_body(
                 &resolved_chain,
-                crate::redact::ScreenedText::Request(&chat),
+                &model_name,
+                &mut fields,
                 &mut redactions,
                 &mut monitor_hits,
-                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+                |fields| crate::dispatch::prompt_fields_to_chat(&model_name, fields),
+                |g, fields| crate::dispatch::mask_prompt_fields(g, fields),
             )
             .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
@@ -493,9 +485,10 @@ async fn dispatch(
             .iter()
             .map(|e| &e.value),
     );
-    let captured_prompt = content_cap.map(|_| captured_edit_fields(&fields));
+    let captured_prompt =
+        crate::usage_attr::CapturedRequest::new(content_cap, || captured_edit_fields(&fields));
     if let Some(prompt) = &captured_prompt {
-        crate::usage_attr::note_failure_request(snapshot, || prompt.clone());
+        prompt.note_for_failure();
     }
 
     let model_rl =
@@ -524,17 +517,14 @@ async fn dispatch(
             async move {
                 let model = &target.model;
 
-                // Per #168's reasoning on generations: only OpenAI's API and Azure
-                // OpenAI serve the `/v1/images/edits` route + form shape. Routing
-                // another provider here would dispatch to an upstream that 404s —
-                // reject explicitly at the gateway boundary instead. Cross-provider
-                // editing wires (Gemini / Vertex / BFL) are the AISIX-Cloud#1360
-                // Phase 2 follow-up.
+                // The same restriction as `/v1/images/generations`.
+                // Cross-provider editing wires (Gemini / Vertex / BFL) are the
+                // AISIX-Cloud#1360 Phase 2 follow-up.
                 let azure = crate::dispatch::references_azure_key(snapshot, model);
-                if model.provider.as_deref() != Some("openai") && !azure {
+                if !crate::dispatch::speaks_openai_images(snapshot, model) {
                     return Err(ProxyError::InvalidRequest(format!(
                         "{} is not an OpenAI provider; \
-                         /v1/images/edits requires OpenAI or Azure OpenAI",
+                         /v1/images/edits requires OpenAI, Azure OpenAI or a provider key with the OpenAI adapter",
                         crate::routing::refused_model_label(model_name, model)
                     )));
                 }
@@ -594,48 +584,34 @@ async fn dispatch(
                         .sends_body_model(&pk_entry.value);
                 let provider_label = provider.to_ascii_lowercase();
 
-                // Rebuild the multipart form with `model` rewritten. A `multipart::Form`
-                // is single-use (sending consumes it), so this is a closure: each retry
-                // attempt below builds a fresh one. That is only possible because every
-                // part is built over an in-memory `Bytes`.
-                let build_form = || {
-                    let mut form = multipart::Form::new();
-                    for (name, file_name, content_type, data) in fields {
-                        if name == "model" && !send_model {
-                            continue;
-                        }
-                        let field_data = if name == "model" {
-                            Bytes::copy_from_slice(upstream_model.as_bytes())
-                        } else {
-                            data.clone()
-                        };
-
-                        // Over the refcounted `Bytes` itself: `Part::bytes` would
-                        // copy each file into a `Vec` that the form holds for the
-                        // whole upstream wait, next to the request's own copy.
-                        let len = field_data.len() as u64;
-                        let new_part =
-                            || multipart::Part::stream_with_length(field_data.clone(), len);
-                        let mut part = if let Some(ct) = content_type {
-                            new_part().mime_str(ct).unwrap_or_else(|_| new_part())
-                        } else {
-                            new_part()
-                        };
-                        if let Some(fname) = file_name {
-                            part = part.file_name(fname.clone());
-                        }
-                        form = form.part(name.clone(), part);
+                // The upload's form with `model` rewritten.
+                let mut form = crate::form_body::FormBody::new();
+                for (name, file_name, content_type, data) in fields {
+                    if name == "model" && !send_model {
+                        continue;
                     }
-                    form
-                };
+                    let data = if name == "model" {
+                        Bytes::copy_from_slice(upstream_model.as_bytes())
+                    } else {
+                        data.clone()
+                    };
+                    form.part(
+                        name,
+                        file_name.as_deref(),
+                        content_type
+                            .as_deref()
+                            .filter(|ct| crate::form_body::check_media_type(ct).is_ok()),
+                        data,
+                    );
+                }
 
                 // Headers built explicitly so the PK's `request.default_headers` and
                 // `request.forward_client_headers` apply (AISIX-Cloud#867). The body is
                 // a multipart form, so JSON body-field overrides don't apply — only
-                // headers do. Content-Type is left to `.multipart()` (it sets the
-                // boundary). Reserved auth headers are protected by
+                // headers do. Content-Type is the form's own. Reserved auth headers are protected by
                 // `apply_request_headers`.
                 let mut headers = axum::http::HeaderMap::new();
+                form.insert_headers(&mut headers);
                 headers.insert(auth.0.clone(), auth.1);
                 let rid_hv = header::HeaderValue::from_str(request_id).map_err(|e| {
                     ProxyError::Bridge(aisix_gateway::BridgeError::Config(format!(
@@ -655,8 +631,8 @@ async fn dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source(auth.0.as_str());
+                    auth.0.as_str(),
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -671,7 +647,7 @@ async fn dispatch(
                         .clone()
                         .post_on(&client)
                         .headers(headers.clone())
-                        .multipart(build_form());
+                        .body(form.into_body());
                     if let Some(d) = request_budget {
                         req = req.timeout(d.saturating_sub(token_wait));
                     }
@@ -703,7 +679,7 @@ async fn dispatch(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
-                                aisix_gateway::upstream_body_read_error(&e),
+                                aisix_gateway::upstream_body_read_error(&e, send_started),
                             )
                         })?;
                         // The edits response is a JSON object (`{created,
@@ -782,14 +758,8 @@ async fn dispatch(
         .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
         .await;
 
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-            prompt,
-            &crate::images::captured_image_response(&resp_json),
-            cap as usize,
-        )),
-        _ => None,
-    };
+    let captured_content = captured_prompt
+        .map(|request| request.answered(&crate::images::captured_image_response(&resp_json)));
 
     Ok(EditsDispatchSuccess {
         response: Json(resp_json).into_response(),
@@ -1293,7 +1263,8 @@ mod tests {
         assert_eq!(
             v["error"]["message"],
             "request payload is invalid: model `mixed-group` (target `claude-img`) \
-             is not an OpenAI provider; /v1/images/edits requires OpenAI or Azure OpenAI"
+             is not an OpenAI provider; /v1/images/edits requires OpenAI, Azure OpenAI or a \
+             provider key with the OpenAI adapter"
         );
     }
 
