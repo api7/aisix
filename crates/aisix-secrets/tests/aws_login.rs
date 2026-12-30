@@ -65,7 +65,7 @@ impl Gateway {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("{what}: {:?}", self.0.status());
+        panic!("{what}: {} {:?}", self.value(), self.0.status());
     }
 }
 
@@ -78,14 +78,14 @@ fn expiry(seconds: i64) -> String {
 
 /// A role's credentials for six seconds, so renewed after four. `key` tells
 /// which.
-fn assumed(key: usize) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_string(format!(
+fn assumed(key: usize) -> String {
+    format!(
         "<AssumeRoleResponse><AssumeRoleResult><Credentials>\
          <AccessKeyId>ROLE{key}</AccessKeyId><SecretAccessKey>s</SecretAccessKey>\
          <SessionToken>t</SessionToken><Expiration>{}</Expiration>\
          </Credentials></AssumeRoleResult></AssumeRoleResponse>",
         expiry(6)
-    ))
+    )
 }
 
 #[tokio::test]
@@ -134,7 +134,7 @@ async fn the_environments_identity_assumes_the_role_and_renews_it() {
         .and(header_regex("authorization", "Credential=CONTAINER/"))
         .respond_with(
             move |_: &Request| match counted.fetch_add(1, Ordering::SeqCst) + 1 {
-                number @ 1..=2 => assumed(number),
+                number @ 1..=2 => ResponseTemplate::new(200).set_body_string(assumed(number)),
                 _ => ResponseTemplate::new(403).set_body_string(
                     "<ErrorResponse><Error><Code>AccessDenied</Code>\
                      <Message>canary</Message></Error></ErrorResponse>",
@@ -179,4 +179,32 @@ async fn the_environments_identity_assumes_the_role_and_renews_it() {
     assert_eq!(gateway.value(), "ROLE2");
     let shown = format!("{:?}", gateway.0.status());
     assert!(!shown.contains("canary"), "{shown}");
+
+    // A pod with a role of its own, whose token is good and then is not.
+    let token = tempfile::NamedTempFile::new().unwrap();
+    std::env::set_var("AWS_ROLE_ARN", ROLE);
+    std::env::set_var("AWS_WEB_IDENTITY_TOKEN_FILE", token.path());
+    std::fs::write(token.path(), "good").unwrap();
+    Mock::given(body_string_contains("Action=AssumeRoleWithWebIdentity"))
+        .respond_with(|request: &Request| {
+            if String::from_utf8_lossy(&request.body).contains("WebIdentityToken=good") {
+                let body = assumed(1).replace("AssumeRole", "AssumeRoleWithWebIdentity");
+                return ResponseTemplate::new(200).set_body_string(body);
+            }
+            ResponseTemplate::new(400).set_body_string(
+                "<ErrorResponse><Error><Code>InvalidIdentityToken</Code>\
+                 <Message>canary</Message></Error></ErrorResponse>",
+            )
+        })
+        .with_priority(1)
+        .mount(&sts)
+        .await;
+    let pod = Gateway::new(&manager.uri(), json!({"type": "default_chain"}));
+    pod.until("read as the pod's role", |g| g.value() == "ROLE1")
+        .await;
+    std::fs::write(token.path(), "bad").unwrap();
+    pod.until("the pod's role is refused", |g| {
+        g.failing() == Some("auth_failed")
+    })
+    .await;
 }
