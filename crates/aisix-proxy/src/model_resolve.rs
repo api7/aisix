@@ -27,27 +27,60 @@ pub(crate) fn resolve_model(
     snapshot: &AisixSnapshot,
     requested: &str,
 ) -> Option<Arc<ResourceEntry<Model>>> {
-    // Every client-facing handler resolves the caller's `model` here, which
-    // makes this the one place that knows what a request ASKED for — the
-    // terminal emitters that run after the handler is gone read it back off
-    // the request's attribution cell (see `attribution`).
+    let entry = find_model(snapshot, requested)?;
+    note_addressed_model(requested, &entry);
+    Some(entry)
+}
+
+/// Record the model a request addressed. Every client-facing handler
+/// resolves the caller's `model` through [`resolve_model`] (or, for an
+/// object it created earlier, [`find_recorded_model`]), which makes this the
+/// one place that knows what a request ASKED for — the terminal emitters that
+/// run after the handler is gone read it back off the request's attribution
+/// cell (see `attribution`).
+pub(crate) fn note_addressed_model(requested: &str, entry: &ResourceEntry<Model>) {
+    crate::attribution::note_requested_model(requested, &entry.id);
+    note_dispatchable_entry(entry);
+}
+
+fn find_model(snapshot: &AisixSnapshot, requested: &str) -> Option<Arc<ResourceEntry<Model>>> {
     if let Some(exact) = snapshot.models.get_by_name(requested) {
-        crate::attribution::note_requested_model(requested, &exact.id);
-        note_dispatchable_entry(&exact);
         return Some(exact);
     }
-    let (entry, upstream) = best_wildcard_row(snapshot, requested)?;
-    crate::attribution::note_requested_model(requested, &entry.id);
-    // A wildcard row is a direct model, and attribution stays on the ROW
-    // (see the module docs), so the synthetic clone below inherits its id.
-    note_dispatchable_entry(&entry);
-    let mut model = entry.value.clone();
+    let (row, upstream) = best_wildcard_row(snapshot, requested)?;
+    Some(as_upstream_model(&row, upstream))
+}
+
+/// A wildcard `row` serving one alias as `upstream`. Attribution stays on the
+/// ROW (see the module docs), so the synthetic clone keeps its id.
+fn as_upstream_model(row: &ResourceEntry<Model>, upstream: String) -> Arc<ResourceEntry<Model>> {
+    let mut model = row.value.clone();
     model.model_name = Some(upstream);
-    Some(Arc::new(ResourceEntry::new(
-        entry.id.clone(),
-        model,
-        entry.revision,
-    )))
+    Arc::new(ResourceEntry::new(row.id.clone(), model, row.revision))
+}
+
+/// The Model an object was created through, recorded with it as the name the
+/// caller addressed and, since ids carry it, the Model's `id`; and the name
+/// that Model answers to now, which is the recorded one unless it was renamed
+/// since. Without an id, or once that Model is gone, the name decides. Notes
+/// nothing: the object may not be what the request addressed.
+pub(crate) fn find_recorded_model(
+    snapshot: &AisixSnapshot,
+    id: Option<&str>,
+    name: &str,
+) -> Option<(Arc<ResourceEntry<Model>>, String)> {
+    let Some(row) = id.and_then(|id| snapshot.models.get_by_id(id)) else {
+        return find_model(snapshot, name).map(|entry| (entry, name.to_owned()));
+    };
+    if !row_serves_name(&row.value, name) {
+        let renamed = row.value.display_name.clone();
+        return Some((row, renamed));
+    }
+    let entry = match wildcard_upstream_model(&row.value, name) {
+        Some(upstream) if row.value.display_name != name => as_upstream_model(&row, upstream),
+        _ => row,
+    };
+    Some((entry, name.to_owned()))
 }
 
 /// The `model_id` an event that selected no target reports for `entry`:

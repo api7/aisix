@@ -514,6 +514,8 @@ dependencies = [
  "hex",
  "http-body 1.0.1",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "jsonwebtoken",
  "lofty",

@@ -58,6 +58,11 @@ export function etcdEndpointForPool(poolId: number): string {
   return list[poolId % list.length];
 }
 
+/** Whether this run has to reach etcd: on CI, or once it was told which one to use. */
+export function etcdRequired(): boolean {
+  return onCI() || configuredEtcdEndpoints().length > 0 || Boolean(process.env.AISIX_E2E_ETCD);
+}
+
 /**
  * Minimal etcd v3 helper that talks to the JSON gRPC-gateway
  * (`/v3/kv/*` endpoints). Avoids pulling a heavy etcd npm dependency.
@@ -67,7 +72,7 @@ export class EtcdClient {
 
   /**
    * Connectivity probe. Returns false when etcd isn't reachable — but
-   * THROWS instead when running on CI.
+   * THROWS instead on CI, or when the endpoint was named in the environment.
    *
    * ~246 call sites read this as `if (!(await etcd.ping())) return;` or
    * `ctx.skip()`, which is right for a developer without etcd running
@@ -79,10 +84,10 @@ export class EtcdClient {
    * already carried this rule for itself; it belongs here, once, for
    * everyone.
    *
-   * Retries before concluding "down", and only on CI: a 1s one-shot
+   * Retries before concluding "down", and only then: a 1s one-shot
    * against a contended container is a coin flip under fork
-   * concurrency, and a false negative now reds the build rather than
-   * quietly dropping a file. Locally the single probe keeps the skip
+   * concurrency, and a false negative reds the run rather than
+   * quietly dropping a file. Otherwise the single probe keeps the skip
    * fast — retrying 226 files' worth of beforeAll hooks would not be.
    *
    * The SLEEP between attempts is the part that does the work. A
@@ -92,16 +97,17 @@ export class EtcdClient {
    * complete in ~8ms and prove only that it was closed 8ms ago.
    */
   async ping(timeoutMs = 1000): Promise<boolean> {
-    const attempts = onCI() ? 3 : 1;
+    const required = etcdRequired();
+    const attempts = required ? 3 : 1;
     for (let attempt = 1; attempt <= attempts; attempt++) {
       if (await this.reachable(timeoutMs * attempt)) return true;
       if (attempt < attempts) await new Promise((r) => setTimeout(r, 500 * attempt));
     }
-    if (onCI()) {
+    if (required) {
       throw new Error(
         `etcd not reachable at ${this.endpoint} after ${attempts} attempts. ` +
-          "On CI this fails the run instead of skipping the test, because a " +
-          "skipped file contributes no assertions and the leg still reports green.",
+          "This fails the run instead of skipping the test, because a " +
+          "skipped file contributes no assertions and still reports green.",
       );
     }
     return false;

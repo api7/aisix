@@ -143,7 +143,25 @@ const CHUNKS = [
   "data: [DONE]\n\n",
 ];
 
+// Mistral's events: a delta carries its text in `text`, and the deltas are
+// repeated by the segments (which have no id) and by `transcription.done`.
+const MISTRAL = [
+  frame({ type: "transcription.language", audio_language: "en" }),
+  frame({ type: "transcription.text.delta", text: "Please write to diarize-probe@exa" }),
+  frame({ type: "transcription.text.delta", text: "mple.com today." }),
+  frame({ type: "transcription.segment", text: `Please write to ${EMAIL} today.`, start: 0, end: 2, speaker_id: null }),
+  frame({
+    type: "transcription.done",
+    model: "voxtral-mini-latest",
+    text: `Please write to ${EMAIL} today.`,
+    language: "en",
+    segments: [{ type: "transcription_segment", text: `Please write to ${EMAIL} today.`, start: 0, end: 2 }],
+    usage: { prompt_tokens: 12, completion_tokens: 34, total_tokens: 46, prompt_audio_seconds: 2 },
+  }),
+];
+
 const STREAMS: Record<string, string[]> = {
+  "voxtral-mini-latest": MISTRAL,
   "chunk-transcriber": CHUNKS,
   "split-email-transcriber": SPLIT,
   "done-differs-transcriber": DONE_DIFFERS,
@@ -161,13 +179,18 @@ async function startAudioUpstream(): Promise<{ url: string; close(): Promise<voi
     req.on("end", () => {
       const form = Buffer.concat(chunks).toString("latin1");
       const model = /name="model"\r\n\r\n([^\r]*)\r\n/.exec(form)?.[1] ?? "";
-      const stream = STREAMS[model];
+      const stream = STREAMS[model.replace("cut:", "")];
       if (req.url?.startsWith("/v1/audio/transcriptions") && stream) {
         res.writeHead(200, { "content-type": "text/event-stream" });
         void (async () => {
-          for (const f of stream) {
+          // `cut:` drops the connection before the last event.
+          for (const f of model.startsWith("cut:") ? stream.slice(0, -1) : stream) {
             res.write(f);
             await new Promise((r) => setTimeout(r, 5));
+          }
+          if (model.startsWith("cut:")) {
+            setTimeout(() => res.destroy(), 200);
+            return;
           }
           res.end();
         })();
@@ -195,6 +218,11 @@ const events = (body: string): Event[] =>
     .filter((p): p is string => !!p && p !== "[DONE]")
     .map((p) => JSON.parse(p) as Event);
 
+// What this script masks, only running it tells.
+const SCRIPT_MASK = `export function checkOutput(ctx) {
+  return { action: "mask", segments: ctx.segments.map((t) => t.replaceAll("${EMAIL}", "[CUSTOM]")) };
+}`;
+
 const MODES = {
   window: { window_size: 24, window_overlap_size: 4 },
   buffer_full: { stream_processing_mode: "buffer_full" },
@@ -209,6 +237,7 @@ const BASES = {
   "audio-done-differs": "done-differs-transcriber",
   "audio-done-trimmed": "done-trimmed-transcriber",
   "audio-chunks": "chunk-transcriber",
+  "audio-mistral": "voxtral-mini-latest",
 } as const;
 type Base = keyof typeof BASES;
 const MODE_NAMES = Object.keys(MODES) as Mode[];
@@ -273,6 +302,29 @@ describe("a streamed transcription under an output PII mask row", () => {
         });
         await seed.attachGuardrailToModel(guard.id, model.id);
       }
+    }
+
+    const scripted = await seed.createGuardrail(
+      {
+        name: "audio-transcript-mask-script",
+        enabled: true,
+        hook_point: "output",
+        kind: "custom",
+        output_fail_open: false,
+        timeout_ms: 5000,
+        window_size: 4000,
+        script: SCRIPT_MASK,
+      },
+      { attach: false },
+    );
+    for (const [name, upstreamModel] of [
+      ["audio-script", "split-email-transcriber"],
+      ["audio-script-cut", "cut:split-email-transcriber"],
+    ]) {
+      const model = await seed.createModel({
+        display_name: name, provider: "openai", model_name: upstreamModel, provider_key_id: pk.id,
+      });
+      await seed.attachGuardrailToModel(scripted.id, model.id);
     }
 
     // Seeded last: this key authenticating implies the whole seed set landed.
@@ -422,6 +474,49 @@ describe("a streamed transcription under an output PII mask row", () => {
 
       const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
       expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+    },
+  );
+
+  test.concurrent.for([
+    { model: "audio-script", cut: false, status: "200", captured: "Please write to [CUSTOM] today." },
+    { model: "audio-script-cut", cut: true, status: "502", captured: "" },
+  ])("$model: a transcript is captured only once a script masked it", async ({ model, cut, status, captured }, ctx) => {
+    if (!etcdReachable || !app || !sls) return ctx.skip();
+    const res = await transcribe(model);
+    let body = "";
+    const aborted = await (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of res.body!) body += decoder.decode(chunk, { stream: true });
+    })().then(() => false, () => true);
+    expect(aborted, body).toBe(cut);
+    expect(body).not.toContain(EMAIL);
+    if (!cut) expect(events(body).find((e) => e.type === "transcript.text.done")?.text).toBe(captured);
+    const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+    expect(row.get("status_code")).toBe(status);
+    expect(row.get("response") ?? "").toBe(captured);
+  });
+
+  test.for(each("audio-mistral"))(
+    "%s: the email is masked in every one of Mistral's events",
+    async ([model], ctx) => {
+      if (!etcdReachable || !app || !sls) return ctx.skip();
+      const from = sls.requests.length;
+      const res = await transcribe(model);
+      const body = await res.text();
+      expect(res.status, body).toBe(200);
+      const masked = `Please write to ${MASKED} today.`;
+      const ev = events(body);
+      expect(ev.filter((e) => e.type === "transcription.text.delta").map((e) => e.text).join("")).toBe(masked);
+      expect(ev.filter((e) => e.type === "transcription.segment").map((e) => e.text)).toEqual([masked]);
+      const done = ev.find((e) => e.type === "transcription.done") as { text: string; segments: { text: string }[] };
+      expect(done.text).toBe(masked);
+      expect(done.segments.map((s) => s.text)).toEqual([masked]);
+
+      const row = await waitForSlsLog(sls, LOGSTORE, (l) => l.get("requested_model") === model, model);
+      expect(JSON.parse(row.get("redacted_entity_counts") ?? "{}")).toEqual({ email: 1 });
+      const captured = decodedTextFor(sls, LOGSTORE, from);
+      expect(captured).toContain(MASKED);
+      expect(captured).not.toContain(EMAIL);
     },
   );
 
