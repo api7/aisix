@@ -195,6 +195,10 @@ sha1 = "0.10"
 hmac = "0.12"
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 hex = "0.4"
+# Hashes the keys of in-process look-up tables, never anything that is stored,
+# sent or compared outside of the process.
+foldhash = "0.2"
+itoa = "1"
 
 # Caching / storage backends
 moka = { version = "0.12", features = ["future"] }

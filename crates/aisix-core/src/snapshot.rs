@@ -40,6 +40,11 @@ pub fn pending_reclaim() -> usize {
 /// coincide with the value a cache is holding.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// An index of a [`ResourceTable`]. A request looks up a dozen or more rows,
+/// and the standard library's hasher took most of each look-up. Only
+/// configuration is ever inserted, so a caller cannot choose colliding keys.
+type Index<V> = DashMap<Arc<str>, V, foldhash::fast::RandomState>;
+
 /// The ids of every row carrying one name. A set rather than a list for the
 /// kinds whose rows all share a name (`budgets`), where adding a row must
 /// not cost the number of rows already there.
@@ -86,8 +91,8 @@ impl NameOwners {
 #[derive(Debug)]
 pub struct ResourceTable<T: Resource> {
     // Index strings are immutable and shared across copy-on-write snapshots.
-    by_id: DashMap<Arc<str>, Arc<ResourceEntry<T>>>,
-    by_name: DashMap<Arc<str>, NameOwners>,
+    by_id: Index<Arc<ResourceEntry<T>>>,
+    by_name: Index<NameOwners>,
     /// Cached entry count, maintained by [`ResourceTable::insert`] /
     /// [`ResourceTable::remove`]. DashMap's own `len()` / `is_empty()`
     /// visit every shard (a CAS pair per shard), so per-request
@@ -149,8 +154,8 @@ impl<T: Resource> Clone for ResourceTable<T> {
 impl<T: Resource> Default for ResourceTable<T> {
     fn default() -> Self {
         Self {
-            by_id: DashMap::new(),
-            by_name: DashMap::new(),
+            by_id: Index::default(),
+            by_name: Index::default(),
             count: AtomicUsize::new(0),
             // Empty and never mutated: an unconfigured kind keeps
             // generation 0 forever, so two empty tables compare equal

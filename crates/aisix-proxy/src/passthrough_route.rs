@@ -543,7 +543,7 @@ pub async fn entry(
                 &state,
                 &snapshot,
                 crate::operation::PASSTHROUGH,
-                event.clone(),
+                event,
                 crate::usage_attr::usage_attribution(&usage_model, &pk),
                 client.trace.as_ref(),
             );

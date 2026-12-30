@@ -5857,12 +5857,12 @@ fn emit_usage_event(
         .saturating_sub(event.completion_tokens);
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
     crate::usage_attr::report_findings(&mut event, terminal, audit);
-    let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
+    let usage_model = crate::usage_attr::usage_event_model_label(snap, requested_model);
     crate::usage_attr::emit_usage(
         state,
         snap,
         crate::operation::RESPONSES,
-        event.clone(),
+        event,
         crate::usage_attr::usage_attribution(&usage_model, pk),
         content,
         client.trace.as_ref(),
@@ -6017,12 +6017,12 @@ fn emit_zero_token_event(
     };
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
     crate::usage_attr::report_findings(&mut event, terminal, audit);
-    let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
+    let usage_model = crate::usage_attr::usage_event_model_label(snap, requested_model);
     crate::usage_attr::emit_usage(
         state,
         snap,
         crate::operation::RESPONSES,
-        event.clone(),
+        event,
         crate::usage_attr::usage_attribution(&usage_model, &pk),
         content.as_ref(),
         client.trace.as_ref(),

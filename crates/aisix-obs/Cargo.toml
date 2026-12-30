@@ -39,6 +39,9 @@ chrono.workspace = true
 flate2.workspace = true
 sha2.workspace = true
 hex.workspace = true
+aho-corasick.workspace = true
+foldhash.workspace = true
+itoa.workspace = true
 # Aliyun SLS sink — the official protobuf sub-crate (pure-Rust), lz4 block
 # compression, and what its request signature needs. Transport is reqwest
 # (rustls), so no native-tls / OpenSSL is pulled in.
@@ -69,6 +72,8 @@ backtrace = "0.3"
 [dev-dependencies]
 tempfile.workspace = true
 wiremock.workspace = true
+log = "0.4"
+tracing-log = "0.2"
 # `test-util` plays the delivery retry ladder out on a paused clock: the
 # budget is minutes of wall time and the cases assert where each attempt
 # lands in it.

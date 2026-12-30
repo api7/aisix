@@ -58,7 +58,7 @@ impl TraceId {
 
     /// 32 lowercase-hex chars, the OTLP/JSON and W3C wire form.
     pub fn to_hex(self) -> String {
-        hex_lower(&self.0)
+        aisix_core::hex_lower(&self.0)
     }
 }
 
@@ -71,18 +71,8 @@ impl SpanId {
 
     /// 16 lowercase-hex chars, the OTLP/JSON and W3C wire form.
     pub fn to_hex(self) -> String {
-        hex_lower(&self.0)
+        aisix_core::hex_lower(&self.0)
     }
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        // Infallible for String.
-        let _ = write!(s, "{b:02x}");
-    }
-    s
 }
 
 /// A validated inbound W3C trace context — the caller's own tracing,

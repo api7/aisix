@@ -1674,10 +1674,15 @@ pub(crate) fn emit_usage(
     if state.usage_sink.is_enabled() {
         event.usage_request = Some(crate::attribution::usage_request());
     }
+    let exporters = live_exporters(state, snap);
+    if exporters.is_empty() && !(terminal && crate::attribution::has_internal_calls()) {
+        // The sink is the event's only reader.
+        state.usage_sink.try_emit(surface.handler, event, labels);
+        return;
+    }
     state
         .usage_sink
         .try_emit(surface.handler, event.clone(), labels);
-    let exporters = live_exporters(state, snap);
     if exporters.is_empty() {
         if terminal {
             emit_internal_calls(state, snap, surface, &event, trace, false);

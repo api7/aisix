@@ -4212,14 +4212,12 @@ fn emit_anthropic_usage_event(
     // path. Bucketed prometheus counter (#408).
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
     crate::usage_attr::report_findings(&mut event, terminal, audit);
-    let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
-    // The metric code below still reads `event`, so the chokepoint gets
-    // its own copy (it stamps `trace_id` on the emitted one).
+    let usage_model = crate::usage_attr::usage_event_model_label(snap, model);
     crate::usage_attr::emit_usage(
         state,
         snap,
         crate::operation::MESSAGES,
-        event.clone(),
+        event,
         crate::usage_attr::usage_attribution(&usage_model, pk),
         content.as_ref(),
         client.trace.as_ref(),

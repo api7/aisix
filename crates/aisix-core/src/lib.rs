@@ -24,6 +24,7 @@ pub mod error_redaction;
 pub mod fd_limit;
 pub mod forwarded_headers;
 pub mod header_template;
+mod hex_lower;
 pub mod host;
 pub mod json;
 pub mod mcp_openapi;
@@ -58,6 +59,7 @@ pub use forwarded_headers::{
     NON_FORWARDABLE_HEADERS,
 };
 pub use header_template::{render_header_template, HeaderVars, HEADER_TEMPLATE_VARS};
+pub use hex_lower::hex_lower;
 pub use models::{
     validate_a2a_agent, validate_apikey, validate_cache_policy, validate_guardrail,
     validate_mcp_server, validate_model, validate_observability_exporter, validate_provider_key,

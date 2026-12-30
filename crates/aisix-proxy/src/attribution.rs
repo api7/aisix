@@ -1523,6 +1523,18 @@ pub(crate) fn begin_internal_call(call: InternalCall) -> InternalCallGuard {
     }
 }
 
+/// Whether [`take_internal_calls`] has anything to move.
+pub(crate) fn has_internal_calls() -> bool {
+    CURRENT
+        .try_with(|a| {
+            let calls = a.internal_calls.calls.lock();
+            !calls
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        })
+        .unwrap_or_default()
+}
+
 /// Move this request's internal calls out, for its terminal usage event to
 /// emit. Empty outside a request scope; cancellation installs the original
 /// cell with [`sync_scope`] before it emits, so it follows the same path as

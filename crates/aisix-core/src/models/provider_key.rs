@@ -464,10 +464,11 @@ impl ProviderKey {
             .resolve_addresses
             .as_deref()
             .filter(|addrs| !addrs.is_empty());
-        let resolve: Vec<(String, Vec<IpAddr>)> = match (addresses, self.base_hostname()) {
-            (Some(addrs), Some(host)) => vec![(host, addrs.to_vec())],
-            _ => Vec::new(),
-        };
+        // `api_base` is parsed only for a key that has addresses for it.
+        let resolve: Vec<(String, Vec<IpAddr>)> = addresses
+            .and_then(|addrs| Some((self.base_hostname()?, addrs.to_vec())))
+            .into_iter()
+            .collect();
         if tls.is_none() && resolve.is_empty() {
             return None;
         }
