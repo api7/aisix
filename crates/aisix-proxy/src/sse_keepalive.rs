@@ -23,6 +23,10 @@ use futures::{Stream, StreamExt};
 /// so a bridged and a passthrough stream heartbeat identically.
 const HEARTBEAT: &[u8] = b":\n\n";
 
+/// The heartbeat of a Gemini stream: a response with no candidates. Google's
+/// Python and Go SDKs fail the stream on a comment line.
+pub(crate) const GEMINI_HEARTBEAT_DATA: &str = r#"{"candidates":[]}"#;
+
 static INTERVAL: OnceLock<Option<Duration>> = OnceLock::new();
 
 /// Install the process-wide heartbeat interval. `None` disables it.
@@ -57,7 +61,20 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: Send + 'static,
 {
-    with_heartbeat_between_events(upstream, interval, Arc::default())
+    heartbeat(upstream, interval, Arc::default(), HEARTBEAT.into())
+}
+
+/// [`with_heartbeat`] for a Gemini stream ([`GEMINI_HEARTBEAT_DATA`]).
+pub(crate) fn with_gemini_heartbeat<S, E>(
+    upstream: S,
+    interval: Option<Duration>,
+) -> impl Stream<Item = Result<Bytes, E>> + Send
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    let frame = format!("data: {GEMINI_HEARTBEAT_DATA}\n\n");
+    heartbeat(upstream, interval, Arc::default(), frame.into())
 }
 
 /// [`with_heartbeat`] for a relay that strips bytes off the stream, and so
@@ -68,6 +85,19 @@ pub(crate) fn with_heartbeat_between_events<S, E>(
     upstream: S,
     interval: Option<Duration>,
     mid_event: Arc<AtomicBool>,
+) -> impl Stream<Item = Result<Bytes, E>> + Send
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: Send + 'static,
+{
+    heartbeat(upstream, interval, mid_event, HEARTBEAT.into())
+}
+
+fn heartbeat<S, E>(
+    upstream: S,
+    interval: Option<Duration>,
+    mid_event: Arc<AtomicBool>,
+    frame: Bytes,
 ) -> impl Stream<Item = Result<Bytes, E>> + Send
 where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
@@ -91,7 +121,7 @@ where
                     }
                     Ok(None) => break,
                     Err(_) if tail.is_mid_event() || mid_event.load(Ordering::Relaxed) => {}
-                    Err(_) => yield Ok(Bytes::from_static(HEARTBEAT)),
+                    Err(_) => yield Ok(frame.clone()),
                 },
             }
         }

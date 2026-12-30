@@ -33,6 +33,15 @@ const WEATHER_TOOL = {
 const ANTHROPIC_TOOL = { name: "list_files", description: "Lists files.", input_schema: { type: "object", properties: {} } };
 const LOGPROBS = [{ token: "Hello", logprob: -0.1, bytes: [72, 101, 108, 108, 111],
   top_logprobs: [{ token: "Hello", logprob: -0.1, bytes: [72, 101, 108, 108, 111] }, { token: "Hi", logprob: -2.4, bytes: [72, 105] }] }];
+// A message ahead of the one that cites a page, and a generated image.
+const CITED = [
+  { type: "message", id: "msg_a", role: "assistant", status: "completed", phase: "commentary",
+    content: [{ type: "output_text", text: "Voici\u00a0: ", annotations: [] }] },
+  { type: "image_generation_call", id: "ig_1", status: "completed", output_format: "webp", result: "UklGRg==" },
+  { type: "message", id: "msg_b", role: "assistant", status: "completed", phase: "final_answer",
+    content: [{ type: "output_text", text: "see example.com today", annotations: [
+      { type: "url_citation", start_index: 4, end_index: 15, url: "https://example.com", title: "Example" }] }] },
+];
 const USAGE = {
   input_tokens: 20,
   input_tokens_details: { cached_tokens: 8 },
@@ -109,6 +118,20 @@ class ResponsesUpstream {
     if (text.includes("rate limit me")) {
       return { status: 429, body: { error: { message: "Slow down.", type: "rate_limit_error", code: "rate_limit" } } };
     }
+    if (typeof body.max_output_tokens === "number" && body.max_output_tokens < 16) {
+      return {
+        status: 400,
+        body: { error: { message: "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16.",
+          type: "invalid_request_error", param: "max_output_tokens", code: "integer_below_min_value" } },
+      };
+    }
+    if ((body.input ?? []).some((item: any) => item?.call_id?.length > 64)) {
+      return {
+        status: 400,
+        body: { error: { message: "Invalid 'call_id': string too long. Expected a string with maximum length 64.",
+          type: "invalid_request_error", param: "input", code: "string_above_max_length" } },
+      };
+    }
     if (typeof body.user === "string" && body.user.length > 64) {
       return {
         status: 400,
@@ -153,7 +176,8 @@ class ResponsesUpstream {
       content: [{ type: "output_text", text: answered ? "Two files." : "Hello there.", annotations: [],
         ...(withLogprobs ? { logprobs: LOGPROBS } : {}) }],
     };
-    const output = answered || !body.tools ? [reasoning, message] : [reasoning, call];
+    const output: any[] = text.includes("cite a page") ? CITED
+      : answered || !body.tools ? [reasoning, message] : [reasoning, call];
     const response = {
       id: `resp_${resource}_${n}`, object: "response", created_at: 0, status: "completed", model: body.model,
       output, usage: USAGE,
@@ -181,17 +205,28 @@ class ResponsesUpstream {
           { type: "response.function_call_arguments.delta", output_index, item_id: item.id, delta: "{}" },
           { type: "response.output_item.done", output_index, item },
         );
+      } else if (item.type === "image_generation_call") {
+        frames.push(
+          { type: "response.output_item.added", output_index, item: { ...item, status: "in_progress", result: null } },
+          { type: "response.output_item.done", output_index, item },
+        );
       } else {
         frames.push(
           { type: "response.output_item.added", output_index, item: { ...item, content: [] } },
           { type: "response.output_text.delta", output_index, item_id: item.id, content_index: 0,
             delta: (item as typeof message).content[0].text, ...(withLogprobs ? { logprobs: LOGPROBS } : {}) },
+          ...(item.content[0].annotations as any[]).map((annotation, annotation_index) => ({
+            type: "response.output_text.annotation.added", output_index, item_id: item.id, content_index: 0,
+            annotation_index, annotation,
+          })),
           { type: "response.output_item.done", output_index, item },
         );
       }
     });
     if (text.includes("cut off mid-stream")) {
       // The body ends with no terminal event.
+    } else if (text.includes("error event")) {
+      frames.push({ type: "error", error: { type: "server_error", code: "overloaded", message: "The engine is overloaded." } });
     } else if (text.includes("fail mid-stream")) {
       frames.push({ type: "response.failed", response: { ...response, status: "failed", output: [],
         error: { code: "server_error", message: "The model failed." } } });
@@ -352,6 +387,8 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
       metadata: { team: "a" }, parallel_tool_calls: false,
       response_format: { type: "json_schema", json_schema: { name: "greeting", schema: { type: "object" } } },
       stop: ["END"], n: 1, seed: 7, presence_penalty: 0.5, frequency_penalty: 0.5, logprobs: false,
+      // Prompt fields of the Responses API, which a Chat request has none of.
+      instructions: "Answer in French.", prompt: { id: "pmpt_1" }, input: "Say goodbye.",
     }));
     expect(response.status, text).toBe(200);
     expect(rest).toEqual([]);
@@ -542,6 +579,86 @@ describe("chat on a key whose chat upstream is the Responses API", () => {
 
   // The Responses API refuses a `user` longer than 64 characters, which
   // Chat Completions accepts and Claude Code's `metadata.user_id` exceeds.
+  test("sends an output cap below the least the Responses API takes as that least", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const path of ["/v1/chat/completions", "/v1/messages"]) {
+      for (const [asked, reached] of [[1, 16], [15, 16], [16, 16], [40, 40]]) {
+        const { response, sent: [request] } = await sent(() => post(path, {
+          model: "oa-responses", max_tokens: asked, messages: [{ role: "user", content: "hi" }],
+        }));
+        expect(response.status).toBe(200);
+        expect(request.body.max_output_tokens).toBe(reached);
+      }
+    }
+  });
+
+  test("carries a past refusal, a cache breakpoint and long tool-call ids into the Responses input", async (ctx) => {
+    if (!app) return ctx.skip();
+    const longId = `functions.${"list_files_of_the_project_".repeat(4)}:0`;
+    const { response, sent: [request] } = await sent(() => post("/v1/chat/completions", {
+      model: "oa-responses",
+      messages: [
+        { role: "user", content: [{ type: "text", text: "a long prefix", prompt_cache_breakpoint: { mode: "explicit" } }] },
+        { role: "assistant", content: null, refusal: "I cannot help with that." },
+        { role: "user", content: "again" },
+        { role: "assistant", content: [{ type: "refusal", refusal: "Still no." }] },
+        { role: "user", content: "list the files" },
+        { role: "assistant", content: null,
+          tool_calls: [{ id: longId, type: "function", function: { name: "list_files", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: longId, content: "a.txt" },
+      ],
+      tools: [WEATHER_TOOL],
+    }));
+    expect(response.status).toBe(200);
+    const input = request.body.input;
+    expect(input[0].content).toEqual([
+      { type: "input_text", text: "a long prefix", prompt_cache_breakpoint: { mode: "explicit" } },
+    ]);
+    expect(input[1]).toEqual({ type: "message", role: "assistant",
+      content: [{ type: "refusal", refusal: "I cannot help with that." }] });
+    expect(input[3].content).toEqual([{ type: "refusal", refusal: "Still no." }]);
+    const [call, result] = input.slice(-2);
+    expect(call.type).toBe("function_call");
+    expect(call.call_id.length).toBeLessThanOrEqual(64);
+    expect(result.call_id).toBe(call.call_id);
+  });
+
+  for (const stream of [false, true]) {
+    test(`returns generated images and citations placed in the whole message with stream=${stream}`, async (ctx) => {
+      if (!app) return ctx.skip();
+      const res = await post("/v1/chat/completions", {
+        model: "oa-responses", stream, messages: [{ role: "user", content: "cite a page" }],
+      });
+      expect(res.status).toBe(200);
+      let content = "";
+      const images: any[] = [];
+      const annotations: any[] = [];
+      const parts = stream
+        ? sseData(await res.text()).flatMap((f) => (f.choices ?? []).map((c: any) => c.delta))
+        : [((await res.json()) as any).choices[0].message];
+      for (const part of parts) {
+        content += part.content ?? "";
+        images.push(...(part.images ?? []));
+        annotations.push(...(part.annotations ?? []));
+      }
+      expect(images.map((i) => i.image_url.url)).toEqual(["data:image/webp;base64,UklGRg=="]);
+      expect(annotations).toHaveLength(1);
+      const { start_index, end_index, url } = annotations[0].url_citation;
+      expect([...content].slice(start_index, end_index).join("")).toBe("example.com");
+      expect(url).toBe("https://example.com");
+    });
+  }
+
+  test("reports the reason an upstream error event nests", async (ctx) => {
+    if (!app) return ctx.skip();
+    for (const model of ["oa-responses", "az-responses"]) {
+      const res = await post("/v1/chat/completions", {
+        model, stream: true, messages: [{ role: "user", content: "error event" }],
+      });
+      expect(await res.text()).toContain("The engine is overloaded.");
+    }
+  });
+
   test("cuts a user identifier longer than the Responses API takes to its first 64 characters", async (ctx) => {
     if (!app) return ctx.skip();
     const long = `{"device_id":"${"d".repeat(64)}","session_id":"${"s".repeat(36)}"}`;

@@ -55,7 +55,7 @@ impl ResponseFields {
         };
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         for name in self.names.iter() {
-            if let Some(value) = body.remove(*name).filter(|v| !v.is_null()) {
+            if let Some(value) = body.shift_remove(*name).filter(|v| !v.is_null()) {
                 found.insert((*name).to_string(), value);
             }
         }

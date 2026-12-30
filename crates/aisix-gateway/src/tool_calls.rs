@@ -203,9 +203,20 @@ pub fn client_tool_search_output_text(item: &Value) -> String {
 }
 
 /// The name a chat model calls a namespace member by: chat tools are one
-/// flat list, so the namespace is folded into the name.
+/// flat list, so the namespace is folded into the name. One past the 64
+/// characters a chat function name may have is cut to fit, ending in a digest
+/// of the whole name that keeps two cut names apart.
+/// <https://platform.openai.com/docs/api-reference/chat/create#chat_create-tools>
 pub fn responses_namespace_tool_name(namespace: &str, tool: &str) -> String {
-    format!("{namespace}__{tool}")
+    use sha2::Digest as _;
+    const MAX_CHARS: usize = 64;
+    let name = format!("{namespace}__{tool}");
+    if name.chars().count() <= MAX_CHARS {
+        return name;
+    }
+    let digest = hex::encode(&sha2::Sha256::digest(name.as_bytes())[..4]);
+    let head: String = name.chars().take(MAX_CHARS - digest.len() - 1).collect();
+    format!("{head}_{digest}")
 }
 
 fn is_deferred(tool: &Value) -> bool {
@@ -288,7 +299,7 @@ fn callable_names(declared: &[Cow<'_, Value>]) -> std::collections::HashSet<Stri
 fn without_deferral(spec: &Value) -> Value {
     let mut spec = spec.clone();
     if let Some(obj) = spec.as_object_mut() {
-        obj.remove("defer_loading");
+        obj.shift_remove("defer_loading");
     }
     spec
 }
@@ -804,7 +815,7 @@ pub fn resolve_tagged_thought_signatures_in_calls(
                     slot.insert(key.into(), PLACEHOLDER_THOUGHT_SIGNATURE.into());
                 }
                 ReplayedSignature::Foreign => {
-                    slot.remove(key);
+                    slot.shift_remove(key);
                 }
             }
             changed = true;
@@ -827,7 +838,7 @@ fn drop_empty_signature_slot(call: &mut Value, slot: &str) {
             return;
         }
         if let Some(Value::Object(holder)) = call.pointer_mut(parent) {
-            holder.remove(key);
+            holder.shift_remove(key);
         }
         path = parent;
     }
@@ -951,7 +962,7 @@ pub fn chat_with_google_thought_signatures<'a>(
                 // Another key issued the signature the client sent along.
                 None => {
                     if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
-                        google.remove("thought_signature");
+                        google.shift_remove("thought_signature");
                     }
                 }
             }
@@ -1036,7 +1047,7 @@ pub fn chat_without_google_fields(req: Cow<'_, ChatFormat>) -> Cow<'_, ChatForma
         let calls = m.extra.get_mut("tool_calls").and_then(Value::as_array_mut);
         for call in calls.into_iter().flatten() {
             if let Some(Value::Object(google)) = call.pointer_mut("/extra_content/google") {
-                google.remove("thought_signature");
+                google.shift_remove("thought_signature");
                 drop_empty_signature_slot(call, "/extra_content/google");
             }
         }
@@ -1157,12 +1168,12 @@ pub fn legacy_functions_as_tools(
             .get("function_call")
             .is_some_and(Value::is_null)
         {
-            message.extra.remove("function_call");
+            message.extra.shift_remove("function_call");
         }
     }
     let legacy_reply = req.extra.contains_key("functions") && !set(req.extra.get("tools"));
 
-    if let Some(functions) = req.extra.remove("functions") {
+    if let Some(functions) = req.extra.shift_remove("functions") {
         let Value::Array(functions) = functions else {
             return Err(BridgeError::InvalidRequest(
                 "`functions` must be an array of function definitions".into(),
@@ -1179,7 +1190,7 @@ pub fn legacy_functions_as_tools(
             }
         }
     }
-    if let Some(function_call) = req.extra.remove("function_call") {
+    if let Some(function_call) = req.extra.shift_remove("function_call") {
         let choice = match &function_call {
             Value::String(mode) if mode == "none" || mode == "auto" => function_call.clone(),
             Value::Object(o) if o.get("name").is_some_and(Value::is_string) => {
@@ -1198,7 +1209,7 @@ pub fn legacy_functions_as_tools(
 
     let mut last_call_id: Option<String> = None;
     for (index, message) in req.messages.iter_mut().enumerate() {
-        if let Some(call) = message.extra.remove("function_call") {
+        if let Some(call) = message.extra.shift_remove("function_call") {
             let Some(name) = call.get("name").and_then(Value::as_str) else {
                 return Err(BridgeError::InvalidRequest(format!(
                     "`messages[{index}].function_call.name` must be a string"
@@ -1268,7 +1279,7 @@ fn legacy_finish(finish: &mut FinishReason) {
 }
 
 fn legacy_message(message: &mut ChatMessage, finish: &mut FinishReason) {
-    if let Some(Value::Array(calls)) = message.extra.remove("tool_calls") {
+    if let Some(Value::Array(calls)) = message.extra.shift_remove("tool_calls") {
         if let Some(function) = calls
             .into_iter()
             .next()
@@ -1354,7 +1365,10 @@ fn push_content_text(value: &Value, top: bool, out: &mut String) {
                     continue;
                 }
                 match v {
-                    Value::String(s) if k == "arguments" => push_line(out, &arguments_scan_text(s)),
+                    Value::String(s) if k == "arguments" => {
+                        push_line(out, &arguments_scan_text(s));
+                        push_line(out, &cut_arguments_scan_text(s));
+                    }
                     Value::Object(_) | Value::Array(_) if k == "input" || k == "arguments" => {
                         push_arguments_value(v, out)
                     }
@@ -1383,6 +1397,32 @@ pub fn arguments_scan_text(raw: &str) -> Cow<'_, str> {
     }
 }
 
+/// What escapes hide from [`arguments_scan_text`] in arguments cut short: a
+/// custom tool's freeform input reaches the caller decoded even then. Empty
+/// for arguments that are whole, or that have no escape.
+pub fn cut_arguments_scan_text(raw: &str) -> String {
+    if !raw.contains('\\') || serde_json::from_str::<Value>(raw).is_ok() {
+        return String::new();
+    }
+    cut_arguments(raw)
+        .map(|v| arguments_value_scan_text(&v))
+        .unwrap_or_default()
+}
+
+/// The object `raw` opens, when it was cut short in or right after one of
+/// the object's own strings.
+pub fn cut_arguments(raw: &str) -> Option<Value> {
+    let parse = |text: String| serde_json::from_str::<Value>(&text).ok();
+    parse(format!("{raw}}}")).or_else(|| {
+        // A cut inside an escape sequence leaves up to eleven characters
+        // (`\ud83d\ude0`) that say nothing yet.
+        (0..12)
+            .filter_map(|cut| raw.split_at_checked(raw.len().checked_sub(cut)?))
+            .filter(|(_, rest)| rest.is_empty() || rest.starts_with('\\'))
+            .find_map(|(whole, _)| parse(format!("{whole}\"}}")))
+    })
+}
+
 /// [`arguments_scan_text`] of arguments already parsed.
 pub fn arguments_value_scan_text(value: &Value) -> String {
     let mut out = String::new();
@@ -1408,6 +1448,19 @@ fn push_arguments_value(value: &Value, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_cut_short_are_also_read_with_their_escapes_decoded() {
+        for (raw, text) in [
+            (r#"{"content":"\u0061b\n\u00"#, "content\nab\n"),
+            (r#"{"a":1,"b":"\u0061""#, "a\n1\nb\na"),
+            (r#"{"b":"\u0061"}"#, ""),
+            (r#"{"b":"plain"#, ""),
+            (r"no \u0061 object", ""),
+        ] {
+            assert_eq!(cut_arguments_scan_text(raw), text, "{raw}");
+        }
+    }
 
     fn declared(body: &Value) -> Vec<Value> {
         responses_declared_tools(body.get("tools"), body.get("input"))
@@ -1644,7 +1697,10 @@ mod tests {
         assert_eq!(unsigned["id"], "call_2");
 
         let mut replayed = call.clone();
-        replayed.as_object_mut().unwrap().remove("extra_content");
+        replayed
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("extra_content");
         let req: ChatFormat = serde_json::from_value(json!({
             "model": "m",
             "messages": [
@@ -1823,7 +1879,7 @@ mod tests {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'));
         assert_eq!(split_thought_signature(&id), ("call_1", Some("ab-c_d")));
 
-        call.as_object_mut().unwrap().remove("extra_content");
+        call.as_object_mut().unwrap().shift_remove("extra_content");
         let second = json!({"id": signed_id("call_2", "c2ln", "ai-studio"), "type": "function",
             "function": {"name": "f", "arguments": "{}"}});
         let req: ChatFormat = serde_json::from_value(json!({

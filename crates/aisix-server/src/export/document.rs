@@ -139,7 +139,7 @@ fn remove_path(value: &mut Value, path: &[&str]) {
         }
         [field] => {
             if let Some(map) = value.as_object_mut() {
-                map.remove(*field);
+                map.shift_remove(*field);
             }
         }
         [field, rest @ ..] => {
@@ -247,7 +247,7 @@ pub fn build_export_document(
             // A `kind: custom` script's credentials, keyed by the names it
             // reads, are redacted as a map — kept out of the by-name pass,
             // which would give a `secrets.api_key` a second placeholder.
-            let secrets = doc.as_object_mut().and_then(|d| d.remove("secrets"));
+            let secrets = doc.as_object_mut().and_then(|d| d.shift_remove("secrets"));
             redact_by_key(doc, GUARDRAIL_SECRET_KEYS, ctx);
             redact_url_queries(
                 doc,

@@ -12,6 +12,8 @@ const execution = (label: string) => [
   { code_execution_result: { outcome: "OUTCOME_OK", output: `Result: ${label}` } },
   { executable_code: { language: "PYTHON", code: `# ${label}` } },
   { codeExecutionResult: { outcome: "OUTCOME_OK", output: label } },
+  { toolCall: { toolType: "GOOGLE_SEARCH_WEB", args: { queries: [`query ${label}`] }, id: "s1" }, thoughtSignature: "c2ln" },
+  { toolResponse: { toolType: "GOOGLE_SEARCH_WEB", response: { snippet: `found ${label}` }, id: "s1" } },
 ];
 const native = { candidates: [{ content: { role: "model", parts: execution("June report") }, finishReason: "STOP" }] };
 const images = [
@@ -93,10 +95,8 @@ describe("Gemini generation content", () => {
 
   test.for(["native", "nativesse"])("masks ordered code and results in %s responses", async (alias, ctx) => {
     if (!app) return ctx.skip();
-    const [code, ...rest] = execution("[REPORT_REDACTED]");
-    expect(await parts(await post(alias))).toEqual([
-      { ...code, thoughtSignature: taggedThoughtSignature(code.thoughtSignature!, keyIds[alias]) }, ...rest,
-    ]);
+    expect(await parts(await post(alias))).toEqual(execution("[REPORT_REDACTED]").map((part) =>
+      part.thoughtSignature ? { ...part, thoughtSignature: taggedThoughtSignature(part.thoughtSignature, keyIds[alias]) } : part));
   });
 
   test("projects and rewrites native code and results on input", async ctx => {
@@ -107,6 +107,8 @@ describe("Gemini generation content", () => {
     const input = JSON.parse(moderation!.receivedRequests.at(-1)!.body).input;
     expect(input).toContain('print("June report")');
     expect(input).toContain("Result: June report");
+    expect(input).toContain("query June report");
+    expect(input).toContain("found June report");
   });
 
   test.for(["native", "chat"])("masks joined text in the %s outbound request", async (alias, ctx) => {
@@ -120,6 +122,21 @@ describe("Gemini generation content", () => {
       expect(sent.contents[0].parts[0].thoughtSignature).toBe("c2ln");
       expect(sent.contents[0].parts.map((p: {text: string}) => p.text).join("")).toBe("[REPORT_REDACTED]");
     }
+  });
+
+  test("sends inline audio and files to a Chat upstream in the parts Chat defines", async ctx => {
+    if (!app) return ctx.skip();
+    const inline = (mimeType: string) => ({ inlineData: { mimeType, data: "UklG" } });
+    const req = { contents: [{ parts: [{ text: "Listen." }, inline("audio/wav"), { inline_data: { mime_type: "audio/mpeg", data: "UklG" } },
+      inline("audio/ogg"), inline("application/pdf")] }] };
+    expect((await post("chat", req)).status).toBe(200);
+    expect(JSON.parse(ups.chat.receivedRequests.at(-1)!.body).messages[0].content).toEqual([
+      { type: "text", text: "Listen." },
+      { type: "input_audio", input_audio: { data: "UklG", format: "wav" } },
+      { type: "input_audio", input_audio: { data: "UklG", format: "mp3" } },
+      { type: "file", file: { file_data: "data:audio/ogg;base64,UklG", filename: "document.ogg" } },
+      { type: "file", file: { file_data: "data:application/pdf;base64,UklG", filename: "document.pdf" } },
+    ]);
   });
 
   test("constrains quoted temperatures without changing in-range values", async ctx => {
@@ -140,6 +157,13 @@ describe("Gemini generation content", () => {
       expect((await post("chat", { ...ask, [system]: null })).status).toBe(200);
       expect((await post("chat", { ...ask, [system]: 3 })).status).toBe(400);
     }
+  });
+
+  test("refuses a whole number no 64-bit integer holds", async ctx => {
+    if (!app) return ctx.skip();
+    expect((await post("chat", { ...ask, generationConfig: { seed: 7.0 } })).status).toBe(200);
+    expect((await post("chat", { ...ask, generationConfig: { seed: 2 ** 64 } })).status).toBe(400);
+    expect((await post("chat", { ...ask, generationConfig: { seed: 1e19 } })).status).toBe(400);
   });
 
   test.for(["functionCall", "function_response"])("applies the input name policy to a replayed %s", async (field, ctx) => {

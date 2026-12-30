@@ -439,16 +439,6 @@ impl UpstreamConnection {
 }
 
 impl ProviderKey {
-    /// The protocol this key's upstream speaks: `adapter`, or the one the
-    /// vendor's own `provider` id implies when `adapter` is not set.
-    pub fn effective_adapter(&self) -> Option<Adapter> {
-        self.adapter.or(match self.provider.as_str() {
-            "openai" => Some(Adapter::Openai),
-            "anthropic" => Some(Adapter::Anthropic),
-            _ => None,
-        })
-    }
-
     /// The OpenAI Chat configuration follows the Hub's provider and adapter precedence.
     pub fn openai_chat_endpoint(&self) -> Option<&ChatCompletionsEndpoint> {
         match (self.provider.as_str(), self.adapter) {
@@ -631,8 +621,10 @@ pub struct RequestOverrides {
     /// [`crate::header_template`] for the closed variable vocabulary.
     ///
     /// They do not replace a header the gateway itself sets: an entry naming
-    /// the slot this ProviderKey's credential occupies is not applied. Use `forward_client_headers` to put the caller's
-    /// own credential there instead.
+    /// the slot this ProviderKey's credential occupies is not applied. Use
+    /// `forward_client_headers` to put the caller's own credential there
+    /// instead. `content-type` and `content-length` are not applied: the
+    /// gateway sets them from the body it sends.
     ///
     /// A passthrough route applies them when its `credential_mode` is
     /// `inject`, except to the headers describing the body it relays

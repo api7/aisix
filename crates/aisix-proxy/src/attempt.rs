@@ -164,10 +164,10 @@ impl RoutingTelemetry {
         // An output guardrail's refusal of the answer (`content_filter`, or a
         // success with no class of its own) says nothing against the upstream
         // that gave it.
-        let upstream_ok = if rec.success {
-            rec.error_class.is_empty()
+        let upstream_ok = if rec.error_class == GUARDRAIL_BLOCK_CLASS {
+            rec.dispatched
         } else {
-            rec.dispatched && rec.error_class == GUARDRAIL_BLOCK_CLASS
+            rec.success && rec.error_class.is_empty()
         };
         if rec.dispatched {
             let status = if upstream_ok { 200 } else { rec.status };
@@ -816,6 +816,21 @@ pub(crate) const MAX_RELAYED_ERROR_DETAIL_BYTES: usize = MAX_ATTEMPT_ERROR_MESSA
 pub(crate) fn relayed_failure(status: u16, body: &[u8]) -> (&'static str, String) {
     let err = BridgeError::upstream_status(status, aisix_gateway::upstream_error_message(body));
     (routing_error_class(&err), attempt_error_message(&err))
+}
+
+/// Whether a failed attempt used up a request of the limits it was admitted
+/// under: it reached the upstream. A redrive refused by a limit did so in an
+/// earlier turn.
+pub(crate) fn spent_a_request(err: &BridgeError) -> bool {
+    err.reached_upstream() || matches!(err, BridgeError::RedriveRateLimited { .. })
+}
+
+/// [`spent_a_request`] for a failure the handler already wrapped.
+pub(crate) fn spent_a_request_from_proxy(err: &ProxyError) -> bool {
+    match err {
+        ProxyError::Bridge(err) => spent_a_request(err),
+        other => attempt_reached_upstream(other),
+    }
 }
 
 /// Whether a failed attempt actually reached its upstream — the

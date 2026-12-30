@@ -286,7 +286,7 @@ impl OpenApiBridge {
         let body = tool
             .body_type
             .is_some()
-            .then(|| coerce_body(args.remove("body")))
+            .then(|| coerce_body(args.shift_remove("body")))
             .flatten()
             .map(|body| bytes::Bytes::from(body.to_string()));
         drop(args);

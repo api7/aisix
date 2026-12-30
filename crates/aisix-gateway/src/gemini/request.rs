@@ -446,7 +446,7 @@ pub fn without_partial_arguments(body: &mut serde_json::Value) {
         .pointer_mut("/toolConfig/functionCallingConfig")
         .and_then(serde_json::Value::as_object_mut)
     {
-        config.remove("streamFunctionCallArguments");
+        config.shift_remove("streamFunctionCallArguments");
     }
 }
 

@@ -154,17 +154,22 @@ impl ScanText {
         }
     }
 
-    /// Each key's text, joined; a text pushed with no key on its own.
-    fn channel_texts(&self) -> Vec<String> {
-        let mut texts: Vec<(Option<&str>, String)> = Vec::new();
-        for (i, (key, start)) in self.runs.iter().enumerate() {
+    /// Each run of `text` with its key, in order.
+    fn runs(&self) -> impl Iterator<Item = (Option<&str>, &str)> {
+        self.runs.iter().enumerate().map(|(i, (key, start))| {
             // Less the line break before the next run.
             let end = self
                 .runs
                 .get(i + 1)
                 .map_or(self.text.len(), |(_, next)| next - 1);
-            let run = &self.text[*start..end];
-            let key = key.as_deref();
+            (key.as_deref(), &self.text[*start..end])
+        })
+    }
+
+    /// Each key's text, joined; a text pushed with no key on its own.
+    fn channel_texts(&self) -> Vec<String> {
+        let mut texts: Vec<(Option<&str>, String)> = Vec::new();
+        for (key, run) in self.runs() {
             match texts.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
                 Some((_, text)) => text.push_str(run),
                 None => texts.push((key, run.to_owned())),
@@ -209,6 +214,7 @@ impl ScanText {
             let text = aisix_gateway::tool_calls::arguments_scan_text(raw);
             // The same arguments read twice (a carrier's two branches)
             // add nothing to the scan.
+            let cut = aisix_gateway::tool_calls::cut_arguments_scan_text(raw);
             if text.is_empty()
                 || self.arguments[..i]
                     .iter()
@@ -220,6 +226,10 @@ impl ScanText {
                 out.push('\n');
             }
             out.push_str(&text);
+            if !cut.is_empty() {
+                out.push('\n');
+                out.push_str(&cut);
+            }
         }
         (out, covered)
     }
@@ -249,6 +259,28 @@ impl ScanText {
         self.arguments.iter().enumerate().any(|(j, (k, other))| {
             j != i && other.raw() == raw && k.as_deref().is_some_and(|k| k.starts_with(call))
         })
+    }
+
+    /// Whether a piece pushed so far, or a call's or channel's pieces
+    /// joined, is exactly the text of `piece`.
+    pub(crate) fn carries(&self, piece: &ToolPiece) -> bool {
+        if piece.arguments {
+            return self.arguments.iter().any(|(_, a)| a.raw() == piece.text);
+        }
+        // What of the text each channel's runs have matched so far; `None`
+        // once one did not.
+        let mut left: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        for (key, run) in self.runs() {
+            match key {
+                Some(key) => {
+                    let left = left.entry(key).or_insert(Some(&piece.text));
+                    *left = left.and_then(|text| text.strip_prefix(run));
+                }
+                None if run == piece.text => return true,
+                None => {}
+            }
+        }
+        left.values().any(|left| *left == Some(""))
     }
 
     /// Bytes pushed, as received: what a cap counts, and grows with every
@@ -505,6 +537,8 @@ pub(crate) enum FrameClass {
     /// transcript's segment repeats the deltas tagged with its id), or, with
     /// no `of`, the whole text of a channel per slot (`transcript.text.done`,
     /// a Responses `response.output_text.done` or `response.completed`).
+    /// `tool` is the whole text of tool calls the frame carries, each read
+    /// the same way against the tool-call text the stream carried.
     /// A slot whose text was that text (exactly, or with surrounding
     /// whitespace the repeat trims) is a repeat: it goes out in order,
     /// rewritten to what the client received. Any other slot is text of its
@@ -513,6 +547,7 @@ pub(crate) enum FrameClass {
     Repeat {
         of: Option<(String, String)>,
         slots: Vec<TextSlot>,
+        tool: Vec<ToolPiece>,
     },
     /// Anything else: no text, goes out in order.
     Other,
@@ -561,6 +596,7 @@ impl FrameClass {
                 logprobs: Logprobs::Beside,
                 part: None,
             }],
+            tool: Vec::new(),
         }
     }
 
@@ -573,8 +609,18 @@ impl FrameClass {
     /// A frame repeating whole texts of channels: each `(key, text, path)`
     /// is scanned on channel `key` when it is not such a repeat.
     pub(crate) fn summaries(slots: Vec<(String, String, Vec<PathSeg>)>) -> Self {
+        Self::summaries_and_calls(slots, Vec::new())
+    }
+
+    /// [`Self::summaries`] of a frame that also carries `tool`, the whole
+    /// text of tool calls, each scanned when the stream has not carried it.
+    pub(crate) fn summaries_and_calls(
+        slots: Vec<(String, String, Vec<PathSeg>)>,
+        tool: Vec<ToolPiece>,
+    ) -> Self {
         Self::Repeat {
             of: None,
+            tool,
             slots: slots
                 .into_iter()
                 .map(|(key, text, path)| TextSlot {
@@ -602,9 +648,9 @@ impl FrameClass {
     /// text is scanned as its own.
     fn unresolved(self) -> Self {
         match self {
-            Self::Repeat { slots, .. } => Self::Text {
+            Self::Repeat { slots, tool, .. } => Self::Text {
                 slots,
-                tool: Vec::new(),
+                tool,
                 reasoning: 0,
                 echo: false,
             },
@@ -715,20 +761,21 @@ impl Held {
 }
 
 /// Spread `masked`, the rewrite of channel `key`'s text over `frames`, back
-/// over the slots that carried it.
-fn place(frames: &mut [Held], key: &str, masked: &str) {
+/// over the slots that carried it. Whether that changed any.
+fn place(frames: &mut [Held], key: &str, masked: &str) -> bool {
     let at = Held::sites(frames, key);
     let texts: Vec<&str> = at
         .iter()
         .map(|&(i, j)| frames[i].slots()[j].text.as_str())
         .collect();
     if texts.concat() == masked {
-        return;
+        return false;
     }
     let parts = distribute(&texts, masked);
     for ((i, j), part) in at.into_iter().zip(parts) {
         set_text(&mut frames[i], j, part);
     }
+    true
 }
 
 /// A channel's text as the upstream sent it and as the client received it.
@@ -759,6 +806,8 @@ struct Seen {
 #[derive(Clone, Default)]
 struct Read {
     repeats: Vec<bool>,
+    /// The same of each tool-call text.
+    calls: Vec<bool>,
     apart: bool,
 }
 
@@ -779,18 +828,19 @@ impl Seen {
     /// of its own keyed by the part: a diarized segment its deltas did not
     /// carry is read on its own, not run into the next such segment. With no
     /// text on that channel (segments streamed alone) they are the text.
-    fn resolve(&self, raw: &[u8], class: FrameClass) -> FrameClass {
-        self.read_repeat(raw, class).0
+    /// `calls` is the tool-call text the stream carried.
+    fn resolve(&self, raw: &[u8], class: FrameClass, calls: &ScanText) -> FrameClass {
+        self.read_repeat(raw, class, calls).0
     }
 
-    fn read_repeat(&self, raw: &[u8], class: FrameClass) -> (FrameClass, Read) {
-        let FrameClass::Repeat { of, slots } = class else {
+    fn read_repeat(&self, raw: &[u8], class: FrameClass, calls: &ScanText) -> (FrameClass, Read) {
+        let FrameClass::Repeat { of, slots, tool } = class else {
             return (class, Read::default());
         };
         let read = self
             .repeats
             .get(&frame_key(raw))
-            .filter(|r| r.repeats.len() == slots.len())
+            .filter(|r| r.repeats.len() == slots.len() && r.calls.len() == tool.len())
             .cloned()
             .unwrap_or_else(|| Read {
                 repeats: slots
@@ -805,6 +855,7 @@ impl Seen {
                             }
                     })
                     .collect(),
+                calls: tool.iter().map(|piece| calls.carries(piece)).collect(),
                 apart: of
                     .as_ref()
                     .and_then(|(channel, _)| self.sent.get(channel))
@@ -821,12 +872,18 @@ impl Seen {
                 slot
             })
             .collect();
-        let class = if own.is_empty() {
+        let tool: Vec<ToolPiece> = tool
+            .into_iter()
+            .zip(&read.calls)
+            .filter(|(_, repeats)| !**repeats)
+            .map(|(piece, _)| piece)
+            .collect();
+        let class = if own.is_empty() && tool.is_empty() {
             FrameClass::Other
         } else {
             FrameClass::Text {
                 slots: own,
-                tool: Vec::new(),
+                tool,
                 reasoning: 0,
                 echo: true,
             }
@@ -848,10 +905,11 @@ impl Seen {
         classify: Classify,
         raw: &[u8],
         parsed: Option<&serde_json::Value>,
+        calls: &ScanText,
     ) -> FrameClass {
         let class = parsed.map_or(FrameClass::Other, classify);
         if matches!(class, FrameClass::Repeat { .. }) {
-            let (class, read) = self.read_repeat(raw, class);
+            let (class, read) = self.read_repeat(raw, class, calls);
             self.repeats.entry(frame_key(raw)).or_insert(read);
             return class;
         }
@@ -980,6 +1038,8 @@ pub(crate) struct FrameWindow {
     /// `cut_read`: those of the cut. Later ones go out unread.
     cut_pending: usize,
     seen: Seen,
+    /// The channels a mask rewrote text of.
+    rewritten: std::collections::BTreeSet<String>,
     /// Masks applied by releases, not yet taken by the relay.
     counts: RedactionCounts,
     /// Text of the frames that went out, not yet taken by the relay.
@@ -1009,6 +1069,7 @@ impl FrameWindow {
             cut_read: false,
             cut_pending: 0,
             seen: Seen::default(),
+            rewritten: Default::default(),
             counts: RedactionCounts::new(),
             wire_text: String::new(),
         })
@@ -1017,6 +1078,12 @@ impl FrameWindow {
     /// Masks applied to what went out since the last call.
     pub(crate) fn take_counts(&mut self) -> RedactionCounts {
         std::mem::take(&mut self.counts)
+    }
+
+    /// Whether a mask rewrote text of channel `key` in a frame that went out
+    /// or in one still held.
+    pub(crate) fn rewrote(&self, key: &str) -> bool {
+        self.rewritten.contains(key)
     }
 
     /// The text of the frames that went out since the last call, for the
@@ -1028,13 +1095,14 @@ impl FrameWindow {
     /// Classify one complete frame (`raw`, with its terminator).
     pub(crate) fn classify(&self, raw: &[u8]) -> FrameClass {
         parse_frame(raw).map_or(FrameClass::Other, |v| {
-            self.seen.resolve(raw, (self.classify)(&v))
+            self.seen.resolve(raw, (self.classify)(&v), &self.tool_text)
         })
     }
 
     /// [`Seen::classify_new`] of a frame the relay is handed.
     fn classify_new(&mut self, raw: &[u8], parsed: Option<&serde_json::Value>) -> FrameClass {
-        self.seen.classify_new(self.classify, raw, parsed)
+        self.seen
+            .classify_new(self.classify, raw, parsed, &self.tool_text)
     }
 
     fn note_upstream(&mut self, slot: &TextSlot) {
@@ -1346,7 +1414,9 @@ impl FrameWindow {
             .collect();
         for (key, r) in released {
             if let Some(masked) = r.masked.as_deref() {
-                place(&mut frames, key, masked);
+                if place(&mut frames, key, masked) {
+                    self.rewritten.insert(key.clone());
+                }
             }
         }
         let mut out = Vec::new();
@@ -1403,7 +1473,9 @@ impl FrameWindow {
         let (views, counts) = self.hold.held_rewrites();
         crate::redact::merge_counts(&mut self.counts, counts);
         for (key, view) in views {
-            place(&mut self.pending, &key, &view);
+            if place(&mut self.pending, &key, &view) {
+                self.rewritten.insert(key);
+            }
         }
         self.sync_gauge();
     }
@@ -1809,7 +1881,7 @@ pub(crate) fn read_held(raw: &[u8], classify: Classify) -> HeldFrames {
             recognised |= parsed
                 .as_ref()
                 .is_some_and(|v| classify(v) != FrameClass::Other);
-            let class = seen.classify_new(classify, &f, parsed.as_ref());
+            let class = seen.classify_new(classify, &f, parsed.as_ref(), &ScanText::default());
             for slot in class.slots() {
                 seen.note_upstream(slot);
             }

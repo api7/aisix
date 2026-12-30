@@ -1249,8 +1249,7 @@ async fn dispatch(
         pk_entry.as_ref().map(|pk| pk.id.as_str()),
     )
     .await
-    .map_err(|e| RouteError::of(e, &auth))?
-    .into_combined();
+    .map_err(|e| RouteError::of(e, &auth))?;
 
     builder = builder.header("x-aisix-request-id", &client.request_id);
 
@@ -7058,9 +7057,9 @@ struct RefusalFrames {
     /// The chat envelope also carries Anthropic Messages streams; the first
     /// frame that says which one decides.
     anthropic: Option<bool>,
-    /// A Responses stream's opening Response object, and the
+    /// The JSON text of a Responses stream's opening Response object, and the
     /// `sequence_number` after the last one read.
-    response: Option<serde_json::Value>,
+    response: Option<String>,
     next_seq: u64,
 }
 
@@ -7083,7 +7082,7 @@ impl RefusalFrames {
                 self.next_seq = self.next_seq.max(seq.saturating_add(1));
             }
             if event.get("type").and_then(|t| t.as_str()) == Some("response.created") {
-                self.response = event.get("response").cloned();
+                self.response = event.get("response").map(ToString::to_string);
             }
         }
     }
@@ -7091,7 +7090,7 @@ impl RefusalFrames {
     fn render(&self, guardrail_name: Option<&str>, unavailable: Option<&str>) -> Bytes {
         if self.protocol == PassthroughProtocol::OpenaiResponses {
             return crate::responses::refusal_frames(
-                self.response.as_ref(),
+                self.response.as_deref(),
                 self.next_seq,
                 guardrail_name,
                 unavailable,

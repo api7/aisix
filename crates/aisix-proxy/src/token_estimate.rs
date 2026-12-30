@@ -1632,7 +1632,7 @@ fn format_object_parameters(parameters: &Value, indent: usize) -> String {
     let Some(properties) = parameters.get("properties").and_then(|p| p.as_object()) else {
         return String::new();
     };
-    let required: Vec<&str> = parameters
+    let required: std::collections::HashSet<&str> = parameters
         .get("required")
         .and_then(|r| r.as_array())
         .map(|r| r.iter().filter_map(|v| v.as_str()).collect())
@@ -1642,7 +1642,7 @@ fn format_object_parameters(parameters: &Value, indent: usize) -> String {
         if let Some(desc) = props.get("description").and_then(|d| d.as_str()) {
             lines.push(format!("// {desc}"));
         }
-        let question = if required.contains(&key.as_str()) {
+        let question = if required.contains(key.as_str()) {
             ""
         } else {
             "?"

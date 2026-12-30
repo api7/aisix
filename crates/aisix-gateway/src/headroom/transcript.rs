@@ -548,8 +548,8 @@ fn has_breakpoint(value: &Value) -> bool {
 fn remove_breakpoints(value: &mut Value) {
     match value {
         Value::Object(object) => {
-            object.remove("cache_control");
-            object.remove("cachePoint");
+            object.shift_remove("cache_control");
+            object.shift_remove("cachePoint");
             if let Some(content) = object.get_mut("content") {
                 remove_breakpoints(content);
             }

@@ -625,7 +625,7 @@ mod tests {
                 "name": "erp", "url": "https://x/mcp", "auth_type": "oauth2",
                 "secret": "cs", "client_id": "cid", "token_url": "https://auth/token"
             });
-            v.as_object_mut().unwrap().remove(omit);
+            v.as_object_mut().unwrap().shift_remove(omit);
             crate::models::schema::validate_mcp_server(&v)
                 .expect_err(&format!("oauth2 missing only {omit} must be rejected"));
         }
@@ -655,7 +655,7 @@ mod tests {
         // api_key_header requires api_key auth specifically — `none` is not enough.
         let mut v = base.clone();
         v["auth_type"] = json!("none");
-        v.as_object_mut().unwrap().remove("secret");
+        v.as_object_mut().unwrap().shift_remove("secret");
         crate::models::schema::validate_mcp_server(&v)
             .expect_err("a header with auth_type none must be rejected");
 
@@ -663,7 +663,7 @@ mod tests {
         let mut v = base.clone();
         v["api_key_header"] = json!(null);
         v["auth_type"] = json!("none");
-        v.as_object_mut().unwrap().remove("secret");
+        v.as_object_mut().unwrap().shift_remove("secret");
         crate::models::schema::validate_mcp_server(&v).expect("api_key_header: null means absent");
     }
 
@@ -797,7 +797,7 @@ mod tests {
             "token_exchange_profile",
         ] {
             let mut doc = complete.clone();
-            doc.as_object_mut().unwrap().remove(field);
+            doc.as_object_mut().unwrap().shift_remove(field);
             validate_mcp_server(&doc).expect_err(&format!("{field} is required"));
         }
         let mut empty_scopes = complete.clone();

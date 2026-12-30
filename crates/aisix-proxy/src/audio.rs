@@ -972,13 +972,13 @@ where
             let late_at = finish.observe(&buf[..end]);
             late_failure = late_at.is_some();
             let whole_frames = finish.finish.is_complete()
-                && buf.len() - end <= crate::messages::MAX_SSE_FRAME_BUF_BYTES;
+                && buf.len() - end <= aisix_gateway::sse::MAX_SSE_FRAME_BYTES;
             let upto = late_at.unwrap_or(if whole_frames { end } else { buf.len() });
             if upto > sent {
                 yield Ok(Bytes::copy_from_slice(&buf[sent..upto]));
                 sent = upto;
             }
-            if buf.len() - end > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+            if buf.len() - end > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                 // No frame to read: what is left of it passes as it came.
                 buf.clear();
                 sent = 0;
@@ -1340,7 +1340,7 @@ where
         // telemetry for that pathological case) rather than OOM. Same
         // bound and same trade as the `/v1/responses` passthrough.
         let mut decoder = Some(aisix_gateway::SseDecoder::with_max_frame_bytes(
-            crate::messages::MAX_SSE_FRAME_BUF_BYTES,
+            aisix_gateway::sse::MAX_SSE_FRAME_BYTES,
         ));
         futures::pin_mut!(upstream);
         if window.is_some() {
@@ -1394,7 +1394,7 @@ where
                 if !out.is_empty() {
                     yield Ok(Bytes::from(out));
                 }
-                if refusal.is_none() && !live && partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                if refusal.is_none() && !live && partial.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     // Held text cannot be released past a frame no scan
                     // can read.
                     tracing::warn!(
@@ -1423,7 +1423,7 @@ where
                 if !complete.is_empty() {
                     yield Ok(Bytes::from(win.release(guard.observed(), &complete)));
                 }
-                if partial.len() > crate::messages::MAX_SSE_FRAME_BUF_BYTES {
+                if partial.len() > aisix_gateway::sse::MAX_SSE_FRAME_BYTES {
                     // No frame to read: it goes out as it came.
                     yield Ok(Bytes::from(std::mem::take(&mut partial)));
                 }
@@ -2236,6 +2236,11 @@ async fn multipart_dispatch(
                 let provider = crate::dispatch::require_provider(model)?;
                 let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
                 let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
+                crate::dispatch::refuse_cloud_platform_key(
+                    &pk_entry.value,
+                    model,
+                    &format!("/v1{upstream_path}"),
+                )?;
                 let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
 
                 let azure = crate::dispatch::is_azure_key(&pk_entry.value);
@@ -3228,6 +3233,7 @@ async fn speech_dispatch(
             let provider = crate::dispatch::require_provider(model)?;
             let upstream_model = crate::dispatch::require_upstream_model(model)?.to_string();
             let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
+            crate::dispatch::refuse_cloud_platform_key(&pk_entry.value, model, "/v1/audio/speech")?;
             let api_key = crate::dispatch::require_api_key(&pk_entry.value, model)?;
 
             let provider_label = provider.to_ascii_lowercase();
@@ -4106,6 +4112,34 @@ mod tests {
     /// #379 parity: a successful /v1/audio/speech whose input passes an attached
     /// input guardrail records that guardrail's `{kind, hook}` in the emitted
     /// UsageEvent's `applied_guardrails`.
+    #[tokio::test]
+    async fn a_cloud_platform_key_is_refused_before_its_secret_leaves() {
+        let upstream = MockServer::builder().start().await;
+        let snap = AisixSnapshot::new();
+        let key: aisix_core::ProviderKey = serde_json::from_value(serde_json::json!({
+            "display_name": "vertex", "api_key": "{\"private_key\":\"secret\"}",
+            "api_base": upstream.uri(), "provider": "google-vertex", "adapter": "vertex"
+        }))
+        .unwrap();
+        snap.provider_keys.insert(ResourceEntry::new(PK_ID, key, 1));
+        snap.models.insert(tts_model("tts"));
+        snap.apikeys.insert(apikey_entry(&["*"]));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("authorization", "Bearer sk-caller")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"tts","input":"hi","voice":"alloy"}"#,
+            ))
+            .unwrap();
+        let resp = tower::ServiceExt::oneshot(build_app(snap), req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn speech_applied_guardrails_recorded_on_usage_event() {
         let upstream = MockServer::builder().start().await;

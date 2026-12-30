@@ -74,6 +74,8 @@ const CHAT_COMPLETION = {
 
 /** The application inference profile this account may resolve, and the model it routes to. */
 const CLAUDE_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/claudeprofile1";
+/** The same for a Cohere Rerank model. */
+const RERANK_PROFILE_ARN = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/rerankprofile1";
 
 /** The default answer for each Bedrock operation the gateway calls. */
 const defaultReply: Responder = (r): Reply => {
@@ -90,6 +92,15 @@ const defaultReply: Responder = (r): Reply => {
         ],
       },
     };
+  }
+  if (r.path === "/inference-profiles/rerankprofile1") {
+    return { body: {
+      inferenceProfileArn: RERANK_PROFILE_ARN,
+      models: [{ modelArn: "arn:aws:bedrock:us-east-1::foundation-model/cohere.rerank-v3-5:0" }],
+    } };
+  }
+  if (r.path === `/model/${RERANK_PROFILE_ARN}/invoke`) {
+    return { body: { results: [{ index: 1, relevance_score: 0.9 }] } };
   }
   if (r.path.startsWith("/inference-profiles/")) {
     return {
@@ -228,6 +239,7 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
       ["cc-claude", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"],
       ["cc-arn-app", "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123xyz"],
       ["cc-arn-app-claude", CLAUDE_PROFILE_ARN],
+      ["cc-arn-app-rerank", RERANK_PROFILE_ARN],
       [
         "cc-arn-claude",
         "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -1004,6 +1016,18 @@ describe("Amazon Bedrock: Converse, Chat Completions and errors", () => {
     expect(claude.result.status, claude.result.text).toBe(200);
     expect(claude.sent[0].path).toMatch(/inference-profile\/us\.anthropic\.claude-sonnet-4-5-20250929-v1:0\/invoke$/);
     expect(claude.result.text).toContain("invoke answer");
+  });
+
+  test("an application inference profile resolved to Cohere Rerank reranks", async (ctx) => {
+    if (skip(ctx)) return;
+    const res = await fetch(`${app!.proxyUrl}/v1/rerank`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${CALLER}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "cc-arn-app-rerank", query: "q", documents: ["a", "b"] }),
+    });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(JSON.parse(text).results).toMatchObject([{ index: 1, relevance_score: 0.9 }]);
   });
 
   test("an application inference profile resolved to Claude is served as Claude, looked up once", async (ctx) => {

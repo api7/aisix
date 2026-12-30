@@ -2523,11 +2523,11 @@ mod tests {
         let span = build_otlp_span(&record(4096), "x");
         assert_eq!(
             attr(&span, "gen_ai.input.messages").unwrap()["stringValue"],
-            r#"[{"parts":[{"content":"hi","type":"text"}],"role":"user"}]"#
+            r#"[{"role":"user","parts":[{"type":"text","content":"hi"}]}]"#
         );
         assert_eq!(
             attr(&span, "gen_ai.output.messages").unwrap()["stringValue"],
-            r#"[{"finish_reason":"stop","parts":[{"content":"hello there","type":"text"}],"role":"assistant"}]"#
+            r#"[{"role":"assistant","parts":[{"type":"text","content":"hello there"}],"finish_reason":"stop"}]"#
         );
         assert!(attr(&span, "aisix.content.prompt").is_none());
 
@@ -2618,7 +2618,7 @@ mod tests {
         let cut = span(content(6));
         assert_eq!(
             attr(&cut, "gen_ai.output.messages").unwrap()["stringValue"],
-            r#"[{"finish_reason":"stop","parts":[{"content":"hello","type":"text"}],"role":"assistant"}]"#
+            r#"[{"role":"assistant","parts":[{"type":"text","content":"hello"}],"finish_reason":"stop"}]"#
         );
     }
 

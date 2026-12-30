@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 
 use aisix_gateway::content_part::{
-    display_uri, parse_part, ContentPart, Media, MediaKind, MediaSource,
+    display_uri, input_audio_format, parse_part, ContentPart, Media, MediaKind, MediaSource,
 };
 use aisix_gateway::media_fetch::{fetch_media_urls, Encoding};
 use aisix_gateway::{BridgeContext, BridgeError, ChatFormat, Role};
@@ -23,7 +23,8 @@ const PDF: &str = "application/pdf";
 /// Download the request's URL-referenced media this upstream cannot read
 /// and write each into its part: a `file` part — and, with `images`, a
 /// downloaded PDF that arrived as an `image_url` — becomes a `file` part
-/// with `file_data`; with `images`, any other image becomes a `data:` URL.
+/// with `file_data`, or an `input_audio` part when it is audio Chat takes
+/// there; with `images`, any other image becomes a `data:` URL.
 /// Returns the context with the download time charged to its end-to-end
 /// budget.
 pub async fn inline_remote_media<'a, 'c>(
@@ -91,12 +92,21 @@ pub async fn inline_remote_media<'a, 'c>(
         else {
             continue;
         };
+        let is_file = block.get("type").and_then(Value::as_str) == Some("file");
+        if let Some(format) = input_audio_format(&download.mime_type).filter(|_| is_file) {
+            block.shift_remove("file");
+            block.insert("type".into(), "input_audio".into());
+            block.insert(
+                "input_audio".into(),
+                json!({"data": download.data.into_base64(), "format": format}),
+            );
+            continue;
+        }
         let data_url = format!(
             "data:{};base64,{}",
             download.mime_type,
             download.data.into_base64()
         );
-        let is_file = block.get("type").and_then(Value::as_str) == Some("file");
         if is_file || download.mime_type == PDF {
             let filename = block
                 .get("file")
@@ -104,7 +114,7 @@ pub async fn inline_remote_media<'a, 'c>(
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| file_name(&uri));
-            block.remove("image_url");
+            block.shift_remove("image_url");
             block.insert("type".into(), "file".into());
             block.insert(
                 "file".into(),

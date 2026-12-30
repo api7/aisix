@@ -19,9 +19,8 @@ import {
 // 1. Every tool parameter a Responses caller sets reaches the upstream in a
 //    shape a plain OpenAI-compatible endpoint accepts: a `custom` (freeform)
 //    tool as a function tool, `parallel_tool_calls` verbatim, and an
-//    `allowed_tools` choice narrowed to its bare mode. All three used to be
-//    dropped, so a caller that asked for a forced call to one of two tools
-//    got an unconstrained answer instead.
+//    `allowed_tools` choice as its mode over the allowed tools alone, so the
+//    model cannot call one the caller left out.
 //
 // 2. A tool result that is a JSON object reaches the upstream as that JSON
 //    serialised. The chat `tool` role carries a string, and the bridge used
@@ -180,6 +179,7 @@ describe("bridged tool parameters: custom tools, tool_choice forms, parallel_too
               required: ["city"],
             },
           },
+          { type: "function", name: "delete_file", parameters: { type: "object", properties: {} } },
           {
             type: "custom",
             name: "apply_patch",
@@ -191,7 +191,10 @@ describe("bridged tool parameters: custom tools, tool_choice forms, parallel_too
         tool_choice: {
           type: "allowed_tools",
           mode: "required",
-          tools: [{ type: "function", name: "get_weather" }],
+          tools: [
+            { type: "function", name: "get_weather" },
+            { type: "custom", name: "apply_patch" },
+          ],
         },
       }),
     });
@@ -199,9 +202,9 @@ describe("bridged tool parameters: custom tools, tool_choice forms, parallel_too
 
     const sent = lastBodyOn(chatUpstream, baseline, "/v1/chat/completions");
 
-    // Both tools arrive as function tools — the custom one taking the
-    // single string that stands in for its freeform input. Pre-fix the
-    // list held only `get_weather`.
+    // Both allowed tools arrive as function tools — the custom one taking
+    // the single string that stands in for its freeform input — and the
+    // third does not.
     expect(sent.tools).toHaveLength(2);
     expect(sent.tools[0].function.name).toBe("get_weather");
     expect(sent.tools[1]).toEqual({

@@ -668,6 +668,7 @@ async fn map_http_error(status: StatusCode, resp: reqwest::Response) -> BridgeEr
     } = aisix_gateway::read_body_capped(resp, aisix_gateway::MAX_UPSTREAM_ERROR_BODY_BYTES).await;
     // Only a body labelled JSON is read for `error.status`; this is Vertex's own
     // check, and `capture_upstream_error_http` parses whatever the label says.
+    let body = aisix_gateway::error_document(&body);
     let kind = is_json.then(|| parse_vertex_error_status(&body)).flatten();
     let message = aisix_gateway::upstream_error_message(&body);
     let parsed = kind.as_ref().map(|_| {
@@ -1235,7 +1236,7 @@ impl VertexBridge {
                 (body_value.as_object_mut(), &ctx.provider_key.request)
             {
                 if anthropic_req.yields_max_tokens_to(overrides) {
-                    obj.remove("max_tokens");
+                    obj.shift_remove("max_tokens");
                 }
             }
             drop(anthropic_req);
@@ -1245,7 +1246,7 @@ impl VertexBridge {
             // The tier is the Anthropic API's own; the operator may still
             // set one below.
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("service_tier");
+                obj.shift_remove("service_tier");
             }
             // Apply the per-ProviderKey override pipeline (#339) before the
             // Vertex-specific shaping below, so the `model`/`stream` strip keeps
@@ -1253,13 +1254,13 @@ impl VertexBridge {
             // `model` into the `:rawPredict` body.
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("model");
+                obj.shift_remove("model");
                 body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
                 body_betas.extend(
                     aisix_provider_anthropic::platform::thinking_binding_beta(obj)
                         .map(str::to_string),
                 );
-                obj.remove("stream");
+                obj.shift_remove("stream");
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(VERTEX_ANTHROPIC_VERSION.to_string()),
@@ -1380,7 +1381,7 @@ impl VertexBridge {
                 (body_value.as_object_mut(), &ctx.provider_key.request)
             {
                 if anthropic_req.yields_max_tokens_to(overrides) {
-                    obj.remove("max_tokens");
+                    obj.shift_remove("max_tokens");
                 }
             }
             drop(anthropic_req);
@@ -1390,14 +1391,14 @@ impl VertexBridge {
             // The tier is the Anthropic API's own; the operator may still
             // set one below.
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("service_tier");
+                obj.shift_remove("service_tier");
             }
             // Apply the per-ProviderKey override pipeline (#339) before the
             // Vertex-specific shaping below (see the non-stream path). Here
             // `stream` is intentionally KEPT in the body.
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
-                obj.remove("model");
+                obj.shift_remove("model");
                 body_betas = aisix_provider_anthropic::platform::take_body_betas(obj);
                 body_betas.extend(
                     aisix_provider_anthropic::platform::thinking_binding_beta(obj)

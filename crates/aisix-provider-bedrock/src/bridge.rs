@@ -807,7 +807,7 @@ fn fold_betas(obj: &mut serde_json::Map<String, serde_json::Value>, betas: Vec<S
     if betas.is_empty() {
         return;
     }
-    let mut list = match obj.remove("anthropic_beta") {
+    let mut list = match obj.shift_remove("anthropic_beta") {
         Some(serde_json::Value::Array(list)) => list,
         Some(serde_json::Value::String(one)) => vec![serde_json::Value::String(one)],
         _ => Vec::new(),
@@ -1429,21 +1429,24 @@ impl Bridge for BedrockBridge {
     ) -> Result<bytes::Bytes, BridgeError> {
         let model_id = upstream_model(ctx)?;
         validate_model_id_chars(model_id)?;
+        crate::profile::resolve(&self.http, &ctx.provider_key, model_id).await;
         if !strip_region_prefix(&capability_id(model_id)).starts_with("cohere.rerank-") {
             return Err(BridgeError::InvalidRequest(
                 "Amazon Bedrock reranking requires a Cohere Rerank model".into(),
             ));
         }
-        let mut body = aisix_provider_openai::cohere::native_rerank_body(
-            request,
-            ctx.provider_key.request.as_ref(),
-        );
-        // InvokeModel selects the model in the URL and takes the Cohere
-        // version as a number in the JSON body.
-        // https://docs.opensearch.org/latest/tutorials/reranking/reranking-cohere-bedrock/
-        body["api_version"] = 2.into();
-        let body = serde_json::to_vec(&body)
-            .map_err(|e| BridgeError::Config(format!("serialize Bedrock rerank body: {e}")))?;
+        let body = {
+            let mut body = aisix_provider_openai::cohere::native_rerank_body(
+                request,
+                ctx.provider_key.request.as_ref(),
+            );
+            // InvokeModel selects the model in the URL and takes the Cohere
+            // version as a number in the JSON body.
+            // https://docs.opensearch.org/latest/tutorials/reranking/reranking-cohere-bedrock/
+            body["api_version"] = 2.into();
+            serde_json::to_vec(&body)
+                .map_err(|e| BridgeError::Config(format!("serialize Bedrock rerank body: {e}")))?
+        };
         let (client, auth_wait) = self.build_client_from_ctx(ctx).await?;
         let started = Instant::now() - auth_wait;
         let response = client
@@ -1571,15 +1574,9 @@ impl Bridge for BedrockBridge {
                 #[serde(skip_serializing_if = "Option::is_none")]
                 max_tokens: Option<&'a serde_json::Value>,
             }
-            // Encode float32 vectors for the standard API and preserve
-            // requests for other native vector representations.
+            // Bedrock has no base64 vectors, so a caller that wants them is
+            // answered from the floats (the embeddings handler encodes them).
             // https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
-            let encode_base64 = req.encoding_format.as_deref() == Some("base64")
-                && req.embedding_types.as_ref().is_none_or(|types| {
-                    types
-                        .as_array()
-                        .is_some_and(|types| types.as_slice() == ["float"])
-                });
             let embed_v4 = base_id.contains("embed-v4");
             let embedding_types = req.embedding_types.clone().or_else(|| {
                 req.encoding_format.as_deref().map(|f| {
@@ -1614,19 +1611,10 @@ impl Bridge for BedrockBridge {
                     BridgeError::upstream_json_decode("Bedrock Cohere embedding response", &e)
                 })?;
             for (i, values) in parsed.embeddings.into_vectors().into_iter().enumerate() {
-                let embedding = if encode_base64 {
-                    let bytes: Vec<_> = values
-                        .iter()
-                        .flat_map(|value| value.to_le_bytes())
-                        .collect();
-                    EmbeddingVector::Base64(base64::engine::general_purpose::STANDARD.encode(bytes))
-                } else {
-                    EmbeddingVector::Float(values)
-                };
                 data.push(EmbeddingObject {
                     index: i as u32,
                     object: "embedding".to_string(),
-                    embedding,
+                    embedding: EmbeddingVector::Float(values),
                 });
             }
             // Cohere reports billed tokens under `meta.billed_units` when it
@@ -1764,7 +1752,7 @@ fn shape_invoke_body(
         "outputConfig",
         "additionalModelRequestFields",
     ] {
-        obj.remove(key);
+        obj.shift_remove(key);
     }
     if let Some(serde_json::Value::Object(fields)) = req.extra.get("additionalModelRequestFields") {
         let mut fields = fields.clone();
@@ -1830,7 +1818,7 @@ impl BedrockBridge {
                 (body_value.as_object_mut(), &ctx.provider_key.request)
             {
                 if anthropic_req.yields_max_tokens_to(overrides) {
-                    obj.remove("max_tokens");
+                    obj.shift_remove("max_tokens");
                 }
             }
             drop(anthropic_req);
@@ -1843,8 +1831,8 @@ impl BedrockBridge {
             apply_body_overrides(&mut body_value, ctx);
             if let Some(obj) = body_value.as_object_mut() {
                 shape_invoke_body(obj, &req, header_betas(ctx));
-                obj.remove("model");
-                obj.remove("stream");
+                obj.shift_remove("model");
+                obj.shift_remove("stream");
                 obj.insert(
                     "anthropic_version".to_string(),
                     serde_json::Value::String(BEDROCK_ANTHROPIC_VERSION.to_string()),
@@ -1930,7 +1918,9 @@ impl BedrockBridge {
                 .ok()
                 .and_then(|mut b| b.get_mut(TRACE).map(|t| t.take()))
             {
-                chat.provider_fields.insert(TRACE.to_string(), trace);
+                chat.provider_fields
+                    .response
+                    .insert(TRACE.to_string(), trace);
             }
         }
         Ok(chat)
@@ -2136,7 +2126,7 @@ impl BedrockBridge {
             converse_output_into_chat_response(resp, upstream_id, reasoning_origin(publisher, ctx));
         chat.id = request_id;
         if let Some(fields) = fields {
-            chat.provider_fields = fields.take();
+            chat.provider_fields.response = fields.take();
         }
         if answers_through_tool {
             unwrap_json_tool_call(&mut chat);
@@ -2255,7 +2245,7 @@ impl BedrockBridge {
             let mut finish: Option<ChatChunk> = None;
             let release = |finish: &mut Option<ChatChunk>| {
                 let mut chunk = finish.take()?;
-                chunk.provider_fields = fields.as_ref().map(ResponseFields::take).unwrap_or_default();
+                chunk.provider_fields.response = fields.as_ref().map(ResponseFields::take).unwrap_or_default();
                 Some(chunk)
             };
             loop {
@@ -3915,7 +3905,7 @@ fn build_converse_additional_model_request_fields(
         thinking_max_tokens = write_thinking_budget(req, &mut extras);
         translate_reasoning_effort_to_anthropic(&mut extras)?;
         for name in ["thinking", "output_config", "anthropic_beta"] {
-            let Some(value) = extras.remove(name) else {
+            let Some(value) = extras.shift_remove(name) else {
                 continue;
             };
             // A caller's native `output_config` is the more specific
