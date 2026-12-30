@@ -517,6 +517,27 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     });
   });
 
+  test("audio output is refused before anything is sent, whatever the protocol", async (ctx) => {
+    if (skip(ctx)) return;
+    for (const [path, body] of [
+      ["/v1/chat/completions", { messages: HI }],
+      ["/v1/responses", { input: "hi" }],
+    ] as const) {
+      for (const stream of [false, true]) {
+        const { result, sent } = await capture(() =>
+          post(path, { model: "pg-25-flash", ...body, stream, modalities: ["text", "audio"] }),
+        );
+        expect(result.status, `${path} stream=${stream}`).toBe(501);
+        expect(sent).toEqual([]);
+      }
+    }
+    // The Messages API has no such field, so a request never asks for audio.
+    const { sent } = await capture(() =>
+      post("/v1/messages", { model: "pg-25-flash", messages: HI, max_tokens: 10, modalities: ["audio"] }),
+    );
+    expect(sent[0].body.generationConfig).toEqual({ maxOutputTokens: 10 });
+  });
+
   test("the provider key's temperature range applies to generationConfig", async (ctx) => {
     if (skip(ctx)) return;
     for (const stream of [false, true]) {
@@ -1141,6 +1162,16 @@ describe("Vertex Gemini: request fields by the target's contract", () => {
     ["tools that are not an array", { tools: { type: "function" } }, "tools must be an array"],
     ["a numeric tool_choice", { tools: [NOW], tool_choice: 1 }, "tool_choice must be"],
     ["a boolean tool_choice without tools", { tool_choice: true }, "tool_choice must be"],
+    [
+      "an allowed_tools choice without a mode",
+      { tools: [NOW], tool_choice: { type: "allowed_tools", allowed_tools: { tools: [NOW] } } },
+      "tool_choice.allowed_tools.mode",
+    ],
+    [
+      "an allowed_tools choice in an unknown mode",
+      { tools: [NOW], tool_choice: { type: "allowed_tools", allowed_tools: { mode: "any", tools: [NOW] } } },
+      "tool_choice.allowed_tools.mode",
+    ],
     ["a string response_format", { response_format: "json" }, "response_format must be an object"],
     ["an unknown response_format type", { response_format: { type: "yaml" } }, "response_format.type must be"],
   ])("%s is refused naming the field", async ([, extra, message], ctx) => {

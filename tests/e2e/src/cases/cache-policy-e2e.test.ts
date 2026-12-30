@@ -8,6 +8,8 @@ import {
   spawnApp,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
+  waitStatusConfigSynced,
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -149,4 +151,58 @@ describe("cache policy e2e: identical request hits cache", () => {
     expect(hitResp.headers.get("x-aisix-cache")).toBe("hit");
     await hitResp.text();
   });
+
+  test("a policy that names the model or key is used before one for all, and one of no known scope is not used", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const etcd = new EtcdClient();
+    const other = await spawnApp({ exposeDebugHeaders: true });
+    try {
+      const own = new SeedClient(etcd, other.etcdPrefix);
+      const pk = await own.createProviderKey({
+        display_name: "cache-scope-pk",
+        api_key: "sk-mock",
+        api_base: `${upstream!.baseUrl}/v1`,
+      });
+      const model = async (display_name: string) =>
+        own.createModel({ display_name, provider: "openai", model_name: "gpt-4o-mini", provider_key_id: pk.id });
+      await model("cache-scope-plain");
+      await model("cache-scope-named");
+      await own.createCachePolicy({ name: "unknown", enabled: true, applies_to: "team:42" });
+      const key = await own.createApiKey({ key_hash: CALLER_KEY_HASH, allowed_models: ["*"] });
+      const auth = { authorization: `Bearer ${CALLER_PLAINTEXT}`, "content-type": "application/json" };
+      const ask = async (name: string, prompt: string) => {
+        const res = await fetch(`${other.proxyUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: auth,
+          body: JSON.stringify({ model: name, messages: [{ role: "user", content: prompt }] }),
+        });
+        await res.text();
+        expect(res.status).toBe(200);
+        return res.headers.get("x-aisix-cache");
+      };
+      await waitStatusConfigSynced(other.metricsUrl, own);
+      expect(await ask("cache-scope-plain", "a")).toBeNull();
+      expect(await ask("cache-scope-plain", "a")).toBeNull();
+      const line = await waitForLogLine(other, (l) => l.includes("cache policy matches no request"), "the unknown scope");
+      expect(line).toContain("team:42");
+
+      // `all` keeps an answer for an hour and the named ones for a second, so
+      // how long one is kept tells which policy was used.
+      await own.createCachePolicy({ name: "for-all", enabled: true, applies_to: "all", ttl_seconds: 3600 });
+      await own.createCachePolicy({ name: "for-one", enabled: true, applies_to: "model:cache-scope-named", ttl_seconds: 1 });
+      await waitStatusConfigSynced(other.metricsUrl, own);
+      for (const [name, later] of [["cache-scope-plain", "hit"], ["cache-scope-named", "miss"]] as const) {
+        expect(await ask(name, "b")).toBe("miss");
+        await new Promise((r) => setTimeout(r, 1_500));
+        expect(await ask(name, "b")).toBe(later);
+      }
+      await own.createCachePolicy({ name: "for-key", enabled: true, applies_to: `api_key:${key.id}`, ttl_seconds: 1 });
+      await waitStatusConfigSynced(other.metricsUrl, own);
+      expect(await ask("cache-scope-plain", "c")).toBe("miss");
+      await new Promise((r) => setTimeout(r, 1_500));
+      expect(await ask("cache-scope-plain", "c")).toBe("miss");
+    } finally {
+      await other.exit();
+    }
+  }, 60_000);
 });

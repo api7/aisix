@@ -419,13 +419,13 @@ impl Attempt<'_> {
                     self.model_id,
                     Some(pk_id),
                 );
-                Ok(crate::responses::inbound_chat(
+                crate::responses::inbound_chat(
                     self.model_name,
                     readable.as_ref().unwrap_or(&self.request.body),
                     self.model,
                     pk_id,
                     envelope_key.as_ref(),
-                ))
+                )
             }
             Payload::Gemini(chat) if chat.messages.is_empty() => {
                 Err(ProxyError::Bridge(BridgeError::InvalidRequest(
@@ -477,19 +477,18 @@ impl Attempt<'_> {
             return None;
         }
         let request = counted.request.get_or_insert_default();
-        // In generation the credential shadows a static header of its name,
-        // and a forwarded header named `slot` is not the credential.
+        // In generation the credential shadows a static header of its name.
         request
             .default_headers
             .retain(|name, _| !name.eq_ignore_ascii_case("authorization"));
-        request
-            .forward_client_headers
-            .retain(|name| !name.eq_ignore_ascii_case(slot));
         let ctx = aisix_gateway::UpstreamHeaderContext::from_overrides(key.request.as_ref())
             .with_client_headers(&self.client.headers);
         if !aisix_gateway::ForwardedClientHeaders::resolve(&ctx).claims("authorization") {
             return None;
         }
+        request
+            .forward_client_headers
+            .retain(|name| !name.eq_ignore_ascii_case(slot));
         let mut client = self.client.clone();
         let headers = Arc::make_mut(&mut client.headers);
         let sent = headers.remove(axum::http::header::AUTHORIZATION)?;
@@ -634,6 +633,7 @@ impl Attempt<'_> {
         );
         let api_key = crate::dispatch::require_api_key(key, self.model)?;
         let messages = matches!(self.request.payload, Payload::Messages);
+        let mut beta = None;
         let mut timeout = self.timeout;
         let body = if messages {
             self.native_messages_body(key)?
@@ -645,9 +645,12 @@ impl Attempt<'_> {
                 ApiSurface::Messages,
             )?);
             let ctx = self.ctx(pk_id, addressed);
-            let (body, charged) = self.converted_messages_body(&ctx, None).await?;
+            let (converted, charged) = self.converted_messages_body(&ctx, None).await?;
             timeout = charged.deadline;
-            crate::util::outbound_json(&body)?
+            beta = converted
+                .as_object()
+                .and_then(aisix_provider_anthropic::platform::thinking_binding_beta);
+            crate::util::outbound_json(&converted)?
         };
 
         // `build_anthropic_url` tolerates an api_base with or without `/v1`
@@ -701,10 +704,13 @@ impl Attempt<'_> {
                 self.model_id,
                 self.client,
             ),
-        )
-        .note_auth_source("x-api-key");
+            "x-api-key",
+        );
         if messages {
             crate::messages::forward_client_anthropic_beta(&mut headers, self.client);
+        }
+        if let Some(beta) = beta {
+            aisix_provider_anthropic::platform::add_header_beta(&mut headers, beta);
         }
 
         let client = crate::http_client::client_for(key.upstream_connection().as_ref());
@@ -729,9 +735,9 @@ impl Attempt<'_> {
             .get(axum::http::header::CONTENT_TYPE)
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-        let bytes = aisix_gateway::upstream_body(resp)
-            .await
-            .map_err(|e| ProxyError::Bridge(aisix_gateway::upstream_body_read_error(&e)))?;
+        let bytes = aisix_gateway::upstream_body(resp).await.map_err(|e| {
+            ProxyError::Bridge(aisix_gateway::upstream_body_read_error(&e, send_started))
+        })?;
         if let Some(err) = aisix_gateway::in_band_error_body(&bytes)
             .as_ref()
             .and_then(aisix_provider_anthropic::wire::body_in_band_error)

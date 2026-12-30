@@ -2,7 +2,9 @@
 //!
 //! Per-chunk streaming read-timeout: the deadline bounds the
 //! wait for EACH chunk — the first one and every inter-chunk gap — and
-//! resets after each successful read. A *first-chunk* timeout lets the
+//! resets after each successful read. Once a converted stream has given its
+//! first chunk, anything the upstream sends is such a read, a heartbeat that
+//! converts to no chunk included, as it is on a stream relayed as bytes. A *first-chunk* timeout lets the
 //! caller fail over before any bytes reach the client (issue AC2); a
 //! *mid-stream* timeout terminates the stream like any other upstream
 //! error, because once the `200` is committed a clean fallback is no
@@ -22,8 +24,10 @@
 //! [`send_with_deadline`] bounds the connect phase of a raw passthrough so
 //! a slow upstream that never returns response headers also fails over.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use aisix_gateway::BridgeError;
@@ -34,7 +38,8 @@ use futures::{Stream, StreamExt};
 pub(crate) type TypedStream<T> =
     std::pin::Pin<Box<dyn Stream<Item = Result<T, BridgeError>> + Send>>;
 
-/// Wrap a [`TypedStream`] so each `next()` is bounded by `per_chunk`.
+/// Wrap a [`TypedStream`] so each `next()` is bounded by `per_chunk`,
+/// counted after the first item from the last thing the upstream sent.
 /// On elapse, yield a single [`BridgeError::Timeout`] and end the stream.
 /// `None` returns the stream unchanged (zero overhead on the hot path).
 pub(crate) fn with_read_timeout<T: Send + 'static>(
@@ -48,11 +53,29 @@ pub(crate) fn with_read_timeout<T: Send + 'static>(
         // `ChatChunkStream` is a `Pin<Box<..>>`, hence `Unpin`; a plain
         // `mut` binding is enough to poll it via `StreamExt::next`.
         let mut upstream = upstream;
+        let read = Arc::new(AtomicBool::new(false));
+        let mut answering = false;
         loop {
-            match tokio::time::timeout(d, upstream.next()).await {
-                Ok(Some(item)) => yield item,
+            let mut idle = std::pin::pin!(tokio::time::sleep(d));
+            let next = std::future::poll_fn(|cx| {
+                let polled = aisix_gateway::response_tap::noting_reads(&read, || {
+                    upstream.poll_next_unpin(cx)
+                });
+                if let Poll::Ready(item) = polled {
+                    return Poll::Ready(Ok(item));
+                }
+                if read.swap(false, Ordering::Relaxed) && answering {
+                    idle.as_mut().reset(tokio::time::Instant::now() + d);
+                }
+                idle.as_mut().poll(cx).map(Err)
+            });
+            match next.await {
+                Ok(Some(item)) => {
+                    answering = true;
+                    yield item;
+                }
                 Ok(None) => break,
-                Err(_) => {
+                Err(()) => {
                     yield Err(BridgeError::Timeout {
                         elapsed_ms: d.as_millis() as u64,
                         cause: String::new(),

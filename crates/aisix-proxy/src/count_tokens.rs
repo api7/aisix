@@ -177,7 +177,7 @@ pub async fn count_tokens(
     client: ClientContext,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     match body {
         Ok(Json(body)) => {
             let request = CountRequest {
@@ -205,7 +205,7 @@ pub async fn input_tokens(
     client: ClientContext,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     match body {
         Ok(Json(body)) => {
             let request = CountRequest {

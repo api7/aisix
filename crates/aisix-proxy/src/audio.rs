@@ -107,7 +107,7 @@ pub async fn transcriptions(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -349,7 +349,7 @@ pub async fn translations(
     client: ClientContext,
     multipart: Result<Multipart, axum::extract::multipart::MultipartRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
 
@@ -583,7 +583,7 @@ pub async fn speech(
     // envelope — see completions.rs.
     body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let started = Instant::now();
+    let started = crate::attribution::request_started();
     let Json(body) = match body {
         Ok(json) => json,
         // Answer through `reject` — see completions.rs.
@@ -1033,6 +1033,7 @@ async fn read_held_transcript(
     (max_buffer_bytes, fail_open): (usize, bool),
     read_budget: Option<Duration>,
     mut finish: AudioFinish,
+    started: Instant,
 ) -> Result<AudioUpstreamBody, aisix_gateway::BridgeError> {
     use futures::StreamExt as _;
     let mut transcript = crate::held_content::TranscriptHeld::default();
@@ -1056,7 +1057,7 @@ async fn read_held_transcript(
         let next = read.and_then(|chunk| {
             chunk
                 .transpose()
-                .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))
         });
         let chunk = match next {
             Ok(Some(chunk)) => chunk,
@@ -2088,9 +2089,8 @@ async fn multipart_dispatch(
 ) -> Result<AudioDispatchSuccess, ProxyError> {
     // The request clock for the streamed relay's end-of-stream emit
     // (#998): the handler has long returned by the time it fires, so it
-    // can't read `started` there. Taken before the upload is drained, so
-    // it measures the same span the handler's own clock does.
-    let dispatch_started = Instant::now();
+    // can't read `started` there.
+    let dispatch_started = crate::attribution::request_started();
 
     // Collect all fields first so we can find `model` before building the
     // outgoing reqwest multipart.
@@ -2429,8 +2429,8 @@ async fn multipart_dispatch(
                         &target.id,
                         client_ctx,
                     ),
-                )
-                .note_auth_source(auth.0.as_str());
+                    auth.0.as_str(),
+                );
 
                 let client =
                     crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -2529,6 +2529,7 @@ async fn multipart_dispatch(
                                 hold_cap,
                                 stream_budget,
                                 AudioFinish::new(display_name),
+                                send_started,
                             )
                             .await
                             .map_err(|be| {
@@ -2553,11 +2554,16 @@ async fn multipart_dispatch(
                                             elapsed_ms: d.as_millis() as u64,
                                             cause: String::new(),
                                         })?
-                                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                                        .map_err(|e| {
+                                            aisix_gateway::upstream_body_read_error(
+                                                &e,
+                                                send_started,
+                                            )
+                                        })
                                 }
-                                None => aisix_gateway::upstream_body(resp)
-                                    .await
-                                    .map_err(|e| aisix_gateway::upstream_body_read_error(&e)),
+                                None => aisix_gateway::upstream_body(resp).await.map_err(|e| {
+                                    aisix_gateway::upstream_body_read_error(&e, send_started)
+                                }),
                             }
                         };
                         let body_bytes = read.await.map_err(|be| {
@@ -3250,24 +3256,6 @@ async fn speech_dispatch(
 
     crate::usage_attr::note_failure_request(snapshot, || body.to_string());
 
-    // Content capture (#700, LiteLLM parity): the post-redaction request
-    // body (the `input` text to synthesize) is the prompt; the binary audio
-    // response is NOT captured — LiteLLM logs no TTS response either.
-    let captured_content = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .entries()
-            .iter()
-            .map(|e| &e.value),
-    )
-    .map(|cap| {
-        CapturedContent::new(
-            &serde_json::to_string(&body).unwrap_or_default(),
-            "",
-            cap as usize,
-        )
-    });
-
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
     let mut reservation = crate::quota::enforce(state, snapshot, auth, Some(&model_rl)).await?;
@@ -3389,8 +3377,8 @@ async fn speech_dispatch(
                     &target.id,
                     client_ctx,
                 ),
-            )
-            .note_auth_source(auth.0.as_str());
+                auth.0.as_str(),
+            );
 
             let client =
                 crate::http_client::client_for(pk_entry.value.upstream_connection().as_ref());
@@ -3488,6 +3476,26 @@ async fn speech_dispatch(
     if let Some(member) = member_reservation {
         reservation.merge(member);
     }
+
+    // Content capture (#700, LiteLLM parity): the post-redaction request
+    // body (the `input` text to synthesize) is the prompt; the binary audio
+    // response is NOT captured — LiteLLM logs no TTS response either. Built once
+    // the upstream has answered: a copy made before would be held for the whole
+    // wait.
+    let captured_content = content_capture_cap(
+        snapshot
+            .observability_exporters
+            .entries()
+            .iter()
+            .map(|e| &e.value),
+    )
+    .map(|cap| {
+        CapturedContent::new(
+            &serde_json::to_string(&body).unwrap_or_default(),
+            "",
+            cap as usize,
+        )
+    });
 
     state.health.record_success(&target.model.display_name);
     state.runtime_status.mark_healthy(&target.id);

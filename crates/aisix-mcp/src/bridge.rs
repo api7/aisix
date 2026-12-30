@@ -502,12 +502,13 @@ impl McpUpstream {
     /// Drop the cached token the upstream just rejected. `false` when the
     /// credential it saw is not one the gateway can obtain afresh.
     fn discard_token(&self) -> bool {
-        if self.forwards_authorization() {
-            return false;
-        }
         match &self.auth {
-            McpAuth::OAuth2(cfg) => crate::oauth::invalidate(cfg),
-            McpAuth::TokenExchange(auth) => auth.invalidate(),
+            McpAuth::OAuth2(cfg)
+                if !aisix_core::brings_api_credential(&self.forwarded_client_headers) =>
+            {
+                crate::oauth::invalidate(cfg)
+            }
+            McpAuth::TokenExchange(auth) if !self.forwards_authorization() => auth.invalidate(),
             _ => return false,
         }
         true
@@ -744,17 +745,21 @@ impl RmcpBridge {
         // forwarded value cannot disagree.
         let forwarded = &upstream.forwarded_client_headers;
         let claims = |name: &str| forwarded.iter().any(|(n, _)| n.as_str() == name);
+        // A credential the gateway holds is not sent beside one of the
+        // caller's, whichever slot either is in. One that is itself the
+        // caller's yields only to a forward of its own slot.
+        let replaced = aisix_core::brings_api_credential(forwarded);
         let mut custom: HashMap<HeaderName, HeaderValue> = HashMap::new();
         let mut auth_header: Option<String> = None;
         match &upstream.auth {
             McpAuth::None => {}
             McpAuth::Bearer(token) => {
-                if !claims("authorization") {
+                if !replaced {
                     auth_header = Some(token.clone());
                 }
             }
             McpAuth::ApiKey(key) => {
-                if !claims(API_KEY_HEADER) {
+                if !replaced {
                     // A key with non-header-safe bytes is a clean config error,
                     // not a panic — and the key itself never enters the message.
                     let mut value = HeaderValue::from_str(key).map_err(|_| {
@@ -773,7 +778,7 @@ impl RmcpBridge {
                 // forwarded header is about to displace is a round trip
                 // to the identity provider whose only possible effect is
                 // failing a request that did not need it.
-                if !claims("authorization") {
+                if !replaced {
                     auth_header = Some(crate::oauth::token(cfg, deadline).await?);
                 }
             }

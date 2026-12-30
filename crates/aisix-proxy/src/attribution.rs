@@ -509,6 +509,10 @@ struct Cell {
     )>,
     /// See [`note_semantic_decision`].
     semantic: Option<aisix_obs::SemanticAccessLog>,
+    /// See [`note_target_refusal`].
+    target_refusal: Option<TargetRefusal>,
+    /// See [`hold_latency_probe`].
+    latency_probe: Option<Arc<()>>,
     /// See [`note_error_source`].
     noted_error_source: Option<aisix_obs::ErrorSource>,
     /// See [`note_relayed_error_body`].
@@ -548,6 +552,15 @@ struct Cell {
     /// What each settled attempt's upstream response left, by attempt
     /// index, until that attempt's usage event takes it.
     attempt_responses: std::collections::BTreeMap<u32, aisix_gateway::UpstreamResponseCapture>,
+}
+
+/// A target or ensemble member the request was refused under that target's
+/// own rate limit; see [`note_target_refusal`].
+struct TargetRefusal {
+    reset_secs: u64,
+    scope: String,
+    layer: &'static str,
+    policy: Option<(String, String)>,
 }
 
 /// How long this request has spent waiting on an upstream, measured from
@@ -847,17 +860,16 @@ pub(crate) struct RequestAttribution {
     internal_calls: Arc<InternalCallLedger>,
     user_agent: Option<Arc<crate::client_ip::InboundUserAgent>>,
     downstream_tls: Option<aisix_obs::DownstreamTlsInfo>,
+    arrived: Option<Instant>,
     /// The upstream response data the exporters asked for.
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
     pub(crate) sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
-    /// When the gateway received the request.
-    started: Option<Instant>,
 }
 
 impl RequestAttribution {
     pub(crate) fn started_at(mut self, started: Instant) -> Self {
-        self.started = Some(started);
+        self.arrived = Some(started);
         self
     }
 
@@ -898,9 +910,9 @@ impl RequestAttribution {
             internal_calls: Arc::clone(&self.internal_calls),
             user_agent: self.user_agent.clone(),
             downstream_tls: self.downstream_tls,
+            arrived: self.arrived,
             response_tap: Arc::default(),
             sse: None,
-            started: self.started,
         }
     }
 
@@ -1016,6 +1028,28 @@ impl RequestAttribution {
     pub(crate) fn observe_responses_finish(&self) {
         self.lock().responses_finish = Some(aisix_obs::ResponsesFinishObserver::default());
         self.bodies.capturing_output.store(true, Ordering::Relaxed);
+    }
+
+    /// Count the refusal [`note_target_refusal`] holds, once the request has
+    /// ended as a 429.
+    pub(crate) fn count_target_refusal(&self, metrics: &aisix_obs::Metrics) {
+        let refused = self.lock().target_refusal.take();
+        if let Some(refused) = refused {
+            metrics.record_ratelimit_rejection(
+                &refused.scope,
+                refused.layer,
+                refused
+                    .policy
+                    .as_ref()
+                    .map(|(id, name)| (id.as_str(), name.as_str())),
+            );
+        }
+    }
+
+    /// Let another request sample the target this one was chosen to: its own
+    /// attempt is over or counted in flight.
+    pub(crate) fn release_latency_probe(&self) {
+        self.lock().latency_probe = None;
     }
 
     pub(crate) fn note_head_written(&self) {
@@ -1773,7 +1807,7 @@ pub(crate) fn note_resolved_entry(entry_model_id: &str) {
 /// cannot see.
 pub(crate) fn note_attempt_started(attempt: InFlightAttempt) {
     let _ = CURRENT.try_with(|a| {
-        a.response_tap.take();
+        a.response_tap.begin_attempt();
         let mut cell = a.lock();
         cell.cancel.in_flight = Some(attempt);
         cell.upstream_clock.begin(Instant::now());
@@ -1978,6 +2012,46 @@ pub(crate) fn note_terminal_event(event: &aisix_obs::UsageEvent, provider_reques
     });
 }
 
+/// Hold a target's rate-limit refusal until the request's status is known
+/// ([`RequestAttribution::count_target_refusal`]): another target may still
+/// serve the request. Of several, the limit that resets first is kept, the one
+/// `quota::sooner_refusal` answers with. `false` when no request will settle
+/// it.
+pub(crate) fn note_target_refusal(
+    err: &aisix_ratelimit::RateLimitError,
+    layer: &'static str,
+    policy: Option<(&str, &str)>,
+) -> bool {
+    CURRENT
+        .try_with(|a| {
+            let mut cell = a.lock();
+            if cell.request_span.is_none() || cell.head_written {
+                return false;
+            }
+            let reset_secs = err.detail().reset_secs;
+            if cell
+                .target_refusal
+                .as_ref()
+                .is_none_or(|kept| reset_secs < kept.reset_secs)
+            {
+                cell.target_refusal = Some(TargetRefusal {
+                    reset_secs,
+                    scope: err.scope().to_string(),
+                    layer,
+                    policy: policy.map(|(id, name)| (id.to_owned(), name.to_owned())),
+                });
+            }
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// Keep what `ModelRuntimeStatusTracker::claim_latency_probe` granted this
+/// request until its handler has answered.
+pub(crate) fn hold_latency_probe(request: Arc<()>) {
+    let _ = CURRENT.try_with(|a| a.lock().latency_probe = Some(request));
+}
+
 /// Name what ended a request whose handler answers with a rendered response
 /// and files no usage event for this failure (see [`rendered_error_source`]).
 pub(crate) fn note_error_source(source: aisix_obs::ErrorSource) {
@@ -2084,7 +2158,7 @@ pub(crate) fn note_usage_emitted(terminal: bool, attempt_index: u32) {
 /// [`UpstreamClock`].
 pub(crate) fn note_upstream_wait_begin() {
     let _ = CURRENT.try_with(|a| {
-        a.response_tap.take();
+        a.response_tap.begin_attempt();
         a.lock().upstream_clock.begin(Instant::now());
     });
 }
@@ -2095,6 +2169,14 @@ pub(crate) fn observed_upstream_response() -> bool {
     CURRENT
         .try_with(|a| a.response_tap.has_response())
         .unwrap_or(false)
+}
+
+/// The `request-id` header the last attempt's upstream answered with.
+pub(crate) fn upstream_request_id_header() -> Option<axum::http::HeaderValue> {
+    CURRENT
+        .try_with(|a| a.response_tap.request_id_header().clone())
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn note_confirmed_provider_key(id: &str) {
@@ -2134,6 +2216,17 @@ pub(crate) fn note_upstream_wait_end(success: bool) {
 /// stamps `upstream_ttft_ms` calls this at the same point.
 pub(crate) fn note_upstream_first_frame() {
     let _ = CURRENT.try_with(|a| a.lock().upstream_clock.first_frame(Instant::now()));
+}
+
+/// When the request arrived: the clock of every duration the gateway reports
+/// for it. A handler's own first line is too late, since it runs after its
+/// extractors have received the whole body.
+pub(crate) fn request_started() -> Instant {
+    CURRENT
+        .try_with(|a| a.arrived)
+        .ok()
+        .flatten()
+        .unwrap_or_else(Instant::now)
 }
 
 /// The duration of the attempt that began at `started` and has just been
@@ -2178,7 +2271,7 @@ pub(crate) fn stream_elapsed(started: Instant) -> Duration {
 
 /// How long the request in scope has been with the gateway.
 pub(crate) fn request_elapsed() -> Option<Duration> {
-    CURRENT.try_with(|a| a.started).ok()?.map(|s| s.elapsed())
+    CURRENT.try_with(|a| a.arrived).ok()?.map(|at| at.elapsed())
 }
 
 /// The time this request has spent waiting on upstreams so far, or `None`

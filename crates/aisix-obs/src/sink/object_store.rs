@@ -1625,8 +1625,12 @@ mod tests {
             for id in ["r1", "r2"] {
                 assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(event(id)))));
             }
-            let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
-            cancel_tx.send(true).unwrap();
+            let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
+            cancel_tx
+                .send(Some(
+                    tokio::time::Instant::now() + crate::sink::DRAIN_RETRY_BUDGET,
+                ))
+                .unwrap();
             tokio::spawn(worker.run(cancel))
                 .await
                 .expect("the worker outlives its deliveries");
@@ -1681,7 +1685,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
         let run = tokio::spawn(worker.run(cancel));
         assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(event("r1")))));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1692,7 +1696,11 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "no delivery error");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        cancel_tx.send(true).unwrap();
+        cancel_tx
+            .send(Some(
+                tokio::time::Instant::now() + crate::sink::DRAIN_RETRY_BUDGET,
+            ))
+            .unwrap();
         run.await.unwrap();
 
         assert!(
@@ -1722,7 +1730,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (cancel_tx, cancel) = tokio::sync::watch::channel(false);
+        let (cancel_tx, cancel) = tokio::sync::watch::channel(None);
         let run = tokio::spawn(worker.run(cancel));
         assert!(handle.try_enqueue(Arc::new(SinkRecord::metadata_only(event("r1")))));
 
@@ -1749,7 +1757,11 @@ mod tests {
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
-        cancel_tx.send(true).unwrap();
+        cancel_tx
+            .send(Some(
+                tokio::time::Instant::now() + crate::sink::DRAIN_RETRY_BUDGET,
+            ))
+            .unwrap();
         run.await.unwrap();
     }
 

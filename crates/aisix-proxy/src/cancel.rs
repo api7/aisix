@@ -231,11 +231,9 @@ pub(crate) fn emit(
             // `begin_attempt` publishes an attempt BEFORE the target's own
             // rate-limit reservation and before the bridge assembles the
             // request, so an attempt in flight has not necessarily reached
-            // a provider — `AttemptRecord::dispatched` records exactly that
-            // case as false. Claiming it would make `emit_usage` fabricate
-            // an upstream span for a call nobody made, and there is no
-            // latency to report that would mean what an attempt's normally
-            // means.
+            // a provider, and there is no latency to report that would mean
+            // what an attempt's normally means. Its span is a CLIENT one
+            // all the same (`abandon_attempt` below).
             dispatched: false,
             latency_ms: 0,
         })
@@ -310,7 +308,10 @@ pub(crate) fn emit(
     }
     // The selected target alone is insufficient: a cancel can drop a
     // reservation or request preparation before it reaches the upstream.
-    if ctx.in_flight.is_some() {
+    if let Some(in_flight) = &ctx.in_flight {
+        if let Some(trace) = trace {
+            trace.abandon_attempt(in_flight.index);
+        }
         if (dispatched || crate::attribution::observed_upstream_response())
             && !aisix_gateway::response_tap::upstream_used_caller_credential()
         {

@@ -169,6 +169,21 @@ describe("latency-aware (least_latency) routing e2e", () => {
     expect(slow.receivedRequests.length - slowBaseline).toBe(0);
   });
 
+  test("a target with no latency yet is measured by one request at a time", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return ctx.skip();
+    const [measured, unmeasured] = await createGroup("lat-one-probe", [
+      { nonStreamBody: okBody("ok") },
+      { nonStreamBody: okBody("ok"), responseDelayMs: 1_000 },
+    ]);
+    expect((await chat("lat-one-probe")).status).toBe(200);
+    expect(measured.receivedRequests.length).toBe(1);
+
+    const together = await Promise.all(Array.from({ length: 4 }, () => chat("lat-one-probe")));
+    expect(together.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+    expect(unmeasured.receivedRequests.length).toBe(1);
+    expect(measured.receivedRequests.length).toBe(4);
+  });
+
   function errorBody(status: number) {
     return { error: { message: `upstream ${status}`, type: "upstream" } };
   }

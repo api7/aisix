@@ -43,6 +43,7 @@ const OPENAI_RETRIED = "urid-openai-retried";
 const OPENAI_OK = "urid-openai-ok";
 const BEDROCK_OK = "urid-bedrock-nova-ok";
 const ANTHROPIC = "urid-anthropic";
+const ANTHROPIC_OK = "urid-anthropic-ok";
 const AZURE = "urid-azure";
 const BEDROCK = "urid-bedrock-nova";
 const BEDROCK_CLAUDE = "urid-bedrock-claude";
@@ -63,11 +64,11 @@ function readBody(req: IncomingMessage): Promise<string> {
 
 async function startUpstream(): Promise<{ server: Server; baseUrl: string }> {
   const server = createServer(async (req, res) => {
-    await readBody(req);
+    const body = await readBody(req);
     const path = decodeURIComponent((req.url ?? "/").split("?")[0]);
-    const fail = (status: number, headers: Record<string, string>, body: unknown) => {
+    const fail = (status: number, headers: Record<string, string>, answer: unknown) => {
       res.writeHead(status, { "content-type": "application/json", ...headers });
-      res.end(JSON.stringify(body));
+      res.end(JSON.stringify(answer));
     };
     const openAiError = { error: { message: "rejected by the mock", type: "invalid_request_error" } };
 
@@ -117,6 +118,30 @@ async function startUpstream(): Promise<{ server: Server; baseUrl: string }> {
       return fail(429, { "x-request-id": "azure-chat", "apim-request-id": "azure-apim" }, {
         error: { code: "429", message: "Rate limit is exceeded." },
       });
+    }
+    // Anthropic, answering.
+    if (path.startsWith("/ant-ok/")) {
+      const headers = { "request-id": "req_ant_ok", "anthropic-ratelimit-requests-remaining": "7" };
+      const message = { id: "msg_urid", type: "message", role: "assistant", model: "claude", content: [],
+        stop_reason: null as string | null, usage: { input_tokens: 1, output_tokens: 1 } };
+      if (!(JSON.parse(body) as { stream?: boolean }).stream) {
+        res.writeHead(200, { "content-type": "application/json", ...headers });
+        res.end(JSON.stringify({ ...message, stop_reason: "end_turn", content: [{ type: "text", text: "ok" }] }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream", ...headers });
+      for (const event of [
+        { type: "message_start", message },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+        { type: "message_stop" },
+      ]) {
+        res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+      res.end();
+      return;
     }
     // Anthropic.
     if (path.startsWith("/ant/")) {
@@ -271,6 +296,11 @@ describe("the provider's request id on failed attempts and token counts", () => 
       adapter: "anthropic",
       api_base: `${up.baseUrl}/ant`,
     });
+    const anthropicOk = await pk("urid-anthropic-ok-pk", {
+      provider: "anthropic",
+      adapter: "anthropic",
+      api_base: `${up.baseUrl}/ant-ok`,
+    });
     const azure = await pk("urid-azure-pk", { provider: "azure-openai", adapter: "azure-openai", api_base: up.baseUrl });
     const bedrock = await pk("urid-bedrock-pk", {
       provider: "bedrock",
@@ -294,6 +324,7 @@ describe("the provider's request id on failed attempts and token counts", () => 
       [OPENAI_RETRIED, retried, "openai", "gpt-4o-mini", 1],
       [OPENAI_OK, answering, "openai", "text-embedding-3-small", 0],
       [ANTHROPIC, anthropic, "anthropic", "claude-sonnet-4-5", 0],
+      [ANTHROPIC_OK, anthropicOk, "anthropic", "claude-sonnet-4-5", 0],
       [AZURE, azure, "azure-openai", "gpt-4o-mini", 0],
       [BEDROCK, bedrock, "bedrock", "amazon.nova-lite-v1:0", 0],
       [BEDROCK_OK, bedrock, "bedrock", "amazon.nova-ok-v1:0", 0],
@@ -497,6 +528,29 @@ describe("the provider's request id on failed attempts and token counts", () => 
       const line = await accessLine(res.requestId);
       expect(field(line, "provider"), line).toBe(provider);
       expect(field(line, "provider_request_id"), line).toBe(upstreamId);
+    });
+  }
+
+  for (const [model, status, stream, id] of [
+    [ANTHROPIC_OK, 200, false, "req_ant_ok"],
+    [ANTHROPIC_OK, 200, true, "req_ant_ok"],
+    [ANTHROPIC, 400, false, "req_ant_messages"],
+    [ANTHROPIC, 400, true, "req_ant_messages"],
+    // Only the header Anthropic itself names is one of the Messages API's.
+    [OPENAI, 400, false, null],
+    ["urid-no-such-model", 404, false, null],
+  ] as const) {
+    test(`/v1/messages on ${model} with stream=${stream} answers with the upstream's request-id: ${id}`, async (ctx) => {
+      if (!etcdReachable || !app) return ctx.skip();
+      const res = await fetch(`${app.proxyUrl}/v1/messages`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({ ...messages(model), stream }),
+      });
+      const text = await res.text();
+      expect(res.status, text).toBe(status);
+      expect(res.headers.get("request-id")).toBe(id);
+      expect([...res.headers.keys()].filter((name) => name.startsWith("anthropic-ratelimit"))).toEqual([]);
     });
   }
 

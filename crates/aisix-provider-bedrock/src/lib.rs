@@ -105,6 +105,7 @@ mod native;
 mod openai_compat;
 mod profile;
 mod response_fields;
+mod tool_names;
 mod wire;
 
 pub use bridge::{BedrockBridge, BedrockPublisher};

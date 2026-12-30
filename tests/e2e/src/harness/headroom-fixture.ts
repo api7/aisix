@@ -326,7 +326,8 @@ export function startHeadroomFixture() {
         });
       }
       return json(res, 200, {
-        body: compressed, wire_shape: wire === "responses" ? "openai_responses" : "messages",
+        body: compressed,
+        wire_shape: wire === "responses" ? "openai_responses" : sent.includes('"toolUse"') ? "converse" : "messages",
         turn_id: turnId, obligations: ccr ? ["redrive"] : [],
         ...(compressible
           ? { tokens_before: TOKENS.before, tokens_after: TOKENS.after, tokens_saved: TOKENS.saved }
