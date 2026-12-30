@@ -1319,6 +1319,7 @@ impl Bridge for BedrockBridge {
             fetch_media_urls(&req, ctx, Encoding::Bytes, user_and_tool_turns, |_| true).await?;
         let charged = fetched.charge(ctx);
         let ctx = &*charged;
+        aisix_gateway::structured_output::response_format(&req)?;
         let structured = bedrock_structured_output(&req, upstream_id);
         let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let guarded = crate::converse_req::NativeBlocks::from_request(&req)?
@@ -2050,6 +2051,7 @@ impl BedrockBridge {
         let (client, auth_wait) = self.build_client_from_ctx(ctx).await?;
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
+        aisix_gateway::structured_output::response_format(&req)?;
         let structured = bedrock_structured_output(&req, upstream_id);
         let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let mut parts = ConverseParts::build(
@@ -2158,6 +2160,7 @@ impl BedrockBridge {
         let publisher = BedrockPublisher::from_model_id(upstream_id);
         let native = crate::converse_req::NativeBlocks::from_request(&req)?;
         // `chat_stream_cow` serves the synthetic-tool shape before this.
+        aisix_gateway::structured_output::response_format(&req)?;
         let structured = bedrock_structured_output(&req, upstream_id);
         let tool_config = build_tool_config(&req, publisher, structured.as_ref())?;
         let mut parts = ConverseParts::build(

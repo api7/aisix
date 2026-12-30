@@ -58,6 +58,19 @@ pub fn close_unstated_object_schemas(schema: &mut serde_json::Value) {
     for_each_subschema(obj, &mut close_unstated_object_schemas);
 }
 
+/// The request's OpenAI `response_format`, refused unless it is an object.
+pub fn response_format(
+    req: &crate::ChatFormat,
+) -> Result<Option<&serde_json::Value>, crate::BridgeError> {
+    match req.extra.get("response_format") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(format @ serde_json::Value::Object(_)) => Ok(Some(format)),
+        Some(_) => Err(crate::BridgeError::InvalidRequest(
+            "response_format must be an object".into(),
+        )),
+    }
+}
+
 /// Recursively make every object schema satisfy OpenAI **strict** mode:
 /// `additionalProperties: false`, and every declared property listed in
 /// `required`. Strict mode defines optionality through a nullable type

@@ -168,14 +168,8 @@ pub fn refuse_audio_output(req: &ChatFormat) -> Result<(), BridgeError> {
 /// A `response_format` that is not an OpenAI one — not an object, or a
 /// `type` other than `text` / `json_object` / `json_schema` — is refused.
 fn gemini_json_output(req: &ChatFormat) -> Result<GeminiJsonOutput, BridgeError> {
-    let response_format = match req.extra.get("response_format") {
-        None | Some(serde_json::Value::Null) => return Ok(GeminiJsonOutput::None),
-        Some(rf @ serde_json::Value::Object(_)) => rf,
-        Some(_) => {
-            return Err(BridgeError::InvalidRequest(
-                "response_format must be an object".into(),
-            ))
-        }
+    let Some(response_format) = crate::structured_output::response_format(req)? else {
+        return Ok(GeminiJsonOutput::None);
     };
     match response_format.get("type").and_then(|t| t.as_str()) {
         Some("text") => return Ok(GeminiJsonOutput::None),

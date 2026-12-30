@@ -948,6 +948,7 @@ pub fn build_request<'a>(
     // parameter. Its schema goes in `output_config.format`, for every
     // model. It reaches this bridge from a chat caller and from the
     // `/v1/responses` translation of `text.format`.
+    aisix_gateway::structured_output::response_format(req)?;
     let structured_output = structured_output_schema(req);
     extras.shift_remove("response_format");
     if let Some(schema) = structured_output {

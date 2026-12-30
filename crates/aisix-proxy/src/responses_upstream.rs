@@ -140,6 +140,7 @@ impl ResponsesChatBridge {
         }
         let (req, legacy) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        check_request(&req)?;
         let mut body = build_request(&req, model, &ctx.provider_key_id, streaming);
         drop(req);
         if let Some(r) = pk.request.as_ref() {
@@ -329,6 +330,7 @@ impl CountApi {
         let model = upstream_model(ctx)?;
         let (req, _) = legacy_functions_as_tools(req)?;
         let req = aisix_gateway::tool_calls::chat_without_thought_signatures(req);
+        check_request(&req)?;
         let mut body = build_request(&req, model, &ctx.provider_key_id, false);
         drop(req);
         // A summary is output, and asking for one is refused on accounts
@@ -460,6 +462,41 @@ const MAPPED_FIELDS: &[&str] = &[
     "reasoning",
     "text",
 ];
+
+/// Refuse what [`build_request`] would leave out of the body: `tools` and
+/// `response_format` of the wrong shape, which the upstream then never gets
+/// to refuse.
+fn check_request(req: &ChatFormat) -> Result<(), BridgeError> {
+    aisix_gateway::structured_output::response_format(req)?;
+    let tools = match req.extra.get("tools") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(tools)) => tools,
+        Some(_) => return Err(BridgeError::InvalidRequest("tools must be an array".into())),
+    };
+    for (i, tool) in tools.iter().enumerate() {
+        let invalid = |what: &str| BridgeError::InvalidRequest(format!("tools[{i}]{what}"));
+        if !tool.is_object() {
+            return Err(invalid(" must be an object"));
+        }
+        let Some(kind @ ("function" | "custom")) = tool.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let definition = tool
+            .get(kind)
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid(&format!(".{kind} is required")))?;
+        if !definition.get("name").is_some_and(Value::is_string) {
+            return Err(invalid(&format!(".{kind}.name is required")));
+        }
+        if definition
+            .get("parameters")
+            .is_some_and(|p| !p.is_null() && !p.is_object())
+        {
+            return Err(invalid(&format!(".{kind}.parameters must be an object")));
+        }
+    }
+    Ok(())
+}
 
 /// The Responses request body for `req`, sent to `model` through the key
 /// `provider_key`.
