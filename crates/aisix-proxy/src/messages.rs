@@ -1615,7 +1615,9 @@ async fn anthropic_passthrough_dispatch(
                 .iter()
                 .map(|e| &e.value),
         );
-        let captured_prompt_c = content_cap.map(|_| crate::util::outbound_text(&body_bytes));
+        let captured_prompt_c = crate::usage_attr::CapturedRequest::new(content_cap, || {
+            crate::util::outbound_text(&body_bytes)
+        });
         // #688: carry the rate-limit reservation into the end-of-stream guard.
         // The winning streaming attempt owns it now; the keys drive post-stream
         // TPM/TPD accounting and `into_stream_hold` keeps the concurrency slot(s)
@@ -1779,14 +1781,7 @@ async fn anthropic_passthrough_dispatch(
                     },
                     // Prompt captured up front; response assembled by the frame
                     // parser into `usage.response_text`. Both gated on the cap.
-                    match (&captured_prompt_c, content_cap) {
-                        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                            prompt,
-                            &usage.response_text,
-                            cap as usize,
-                        )),
-                        _ => None,
-                    },
+                    captured_prompt_c.map(|request| request.answered(&usage.response_text)),
                     // Drop-guard emit at stream end = the request's end.
                     /* terminal */
                     true,
@@ -2631,7 +2626,9 @@ async fn cross_provider_dispatch(
                 .map(|e| &e.value),
         );
         let captured_prompt_for_telem =
-            content_cap.map(|_| serde_json::to_string(body).unwrap_or_default());
+            crate::usage_attr::CapturedRequest::new(content_cap, || {
+                serde_json::to_string(body).unwrap_or_default()
+            });
         // #688: carry the rate-limit reservation into the end-of-stream guard —
         // keys drive post-stream TPM/TPD accounting, the hold keeps the
         // concurrency slot(s) until the stream ends. `take()` leaves the
@@ -2775,14 +2772,7 @@ async fn cross_provider_dispatch(
                     },
                     // Prompt captured up front, response assembled across the
                     // stream into `comp.response_text`; both gated on the cap.
-                    match (&captured_prompt_for_telem, content_cap) {
-                        (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                            prompt,
-                            &comp.response_text,
-                            cap as usize,
-                        )),
-                        _ => None,
-                    },
+                    captured_prompt_for_telem.map(|request| request.answered(&comp.response_text)),
                     // Drop-guard emit at stream end = the request's end.
                     /* terminal */
                     true,

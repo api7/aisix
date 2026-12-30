@@ -170,6 +170,7 @@ const MODES = {
 /** The routes whose checks go on once the response is over. */
 const OUTLIVING = [
   "chat", "messages-native", "messages-converted", "responses-native", "responses-converted", "gemini-native",
+  "transcription",
 ];
 const CASES = Object.keys(ROUTES).flatMap((route) =>
   (Object.keys(MODES) as (keyof typeof MODES)[])

@@ -499,7 +499,9 @@ async fn dispatch(
     .await;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(&body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(&body).unwrap_or_default()
+    });
     let crate::routing::Dispatched {
         value: (answered, provider_label, pk_id),
         target,
@@ -542,14 +544,8 @@ async fn dispatch(
                 .commit_tokens(aisix_ratelimit::TokenCharge::reported(total_tokens))
                 .await;
             // Content capture (#700): CapturedContent::new truncates to the cap.
-            let captured_content = match (&captured_prompt, content_cap) {
-                (Some(prompt), Some(cap)) => Some(CapturedContent::new(
-                    prompt,
-                    &captured_image_response(&resp_json),
-                    cap as usize,
-                )),
-                _ => None,
-            };
+            let captured_content = captured_prompt
+                .map(|request| request.answered(&captured_image_response(&resp_json)));
             Ok(ImageDispatchSuccess {
                 response: Json(resp_json).into_response(),
                 provider: provider_label,

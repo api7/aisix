@@ -1572,7 +1572,9 @@ async fn responses_to_target(
     .map_err(ProxyError::Bridge)?;
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| serde_json::to_string(body).unwrap_or_default());
+    let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
+        serde_json::to_string(body).unwrap_or_default()
+    });
 
     let status = upstream_resp.status();
 
@@ -1847,12 +1849,7 @@ async fn responses_to_target(
                     guardrail_blocked: true,
                     guardrail_block_message,
                     usage_handled_by_stream: false,
-                    captured_content: match (&captured_prompt, content_cap) {
-                        (Some(prompt), Some(cap)) => {
-                            Some(CapturedContent::new(prompt, "", cap as usize))
-                        }
-                        _ => None,
-                    },
+                    captured_content: captured_prompt.map(|request| request.answered("")),
                     output_redactions: crate::redact::RedactionCounts::new(),
                     output_monitor_hits: Vec::new(),
                 });
@@ -1922,12 +1919,7 @@ async fn responses_to_target(
                     guardrail_blocked: true,
                     guardrail_block_message,
                     usage_handled_by_stream: false,
-                    captured_content: match (&captured_prompt, content_cap) {
-                        (Some(prompt), Some(cap)) => {
-                            Some(CapturedContent::new(prompt, "", cap as usize))
-                        }
-                        _ => None,
-                    },
+                    captured_content: captured_prompt.map(|request| request.answered("")),
                     output_redactions: crate::redact::RedactionCounts::new(),
                     output_monitor_hits: Vec::new(),
                 });
@@ -2029,12 +2021,7 @@ async fn responses_to_target(
                     usage_handled_by_stream: false,
                     output_redactions: crate::redact::RedactionCounts::new(),
                     output_monitor_hits,
-                    captured_content: match (&captured_prompt, content_cap) {
-                        (Some(prompt), Some(cap)) => {
-                            Some(CapturedContent::new(prompt, "", cap as usize))
-                        }
-                        _ => None,
-                    },
+                    captured_content: captured_prompt.map(|request| request.answered("")),
                 });
             }
             // A `BufferFull` output chain buffers the whole response and
@@ -2056,20 +2043,16 @@ async fn responses_to_target(
             // Content capture (AISIX-Cloud#947): the assembled output text,
             // read from the POST-redaction buffer so masked PII stays masked
             // in the exported content.
-            let captured_content = match (&captured_prompt, content_cap) {
-                (Some(prompt), Some(cap)) => Some(
-                    CapturedContent::new(prompt, &responses_sse_output_text(&buf), cap as usize)
-                        .with_output(Some({
-                            let mut c = aisix_obs::OutputCollector::new(
-                                aisix_obs::OutputWire::OpenAiResponses,
-                                cap as usize,
-                            );
-                            c.feed_sse(&buf);
-                            c.finish()
-                        })),
-                ),
-                _ => None,
-            };
+            let captured_content = captured_prompt.map(|request| {
+                let mut c = aisix_obs::OutputCollector::new(
+                    aisix_obs::OutputWire::OpenAiResponses,
+                    request.cap,
+                );
+                c.feed_sse(&buf);
+                request
+                    .answered(&responses_sse_output_text(&buf))
+                    .with_output(Some(c.finish()))
+            });
             // After every telemetry read above, which records the
             // upstream's own ids.
             let buf = mark.apply_to_sse_buffer(buf);
@@ -2212,7 +2195,6 @@ async fn responses_to_target(
         );
         let tail_c = tail.clone();
         let limiter_c = std::sync::Arc::clone(&state.limiter);
-        let captured_prompt_c = captured_prompt.clone();
         // AISIX-Cloud#1010: a monitor-only output chain (EndOfStreamCheck —
         // the only way an output-hook chain reaches this live-forward branch)
         // still gets its end-of-stream scan, so would-block / would-mask
@@ -2266,12 +2248,7 @@ async fn responses_to_target(
                 // Content capture (AISIX-Cloud#947): prompt captured up front,
                 // output text assembled by the stream wrapper (empty when no
                 // exporter wants content).
-                let captured_content = match (&captured_prompt_c, content_cap) {
-                    (Some(prompt), Some(cap)) => {
-                        Some(CapturedContent::new(prompt, &out_text, cap as usize))
-                    }
-                    _ => None,
-                };
+                let captured_content = captured_prompt.map(|request| request.answered(&out_text));
                 let attempt_elapsed = crate::attribution::stream_elapsed(attempt_started);
                 // A stream the consumer abandoned mid-flight is reported as
                 // 499. An upstream failure after the headers — a transport
@@ -2485,10 +2462,7 @@ async fn responses_to_target(
                     // the (post-mask) prompt; the blocked output itself stays
                     // out of the log — blocking it and then archiving it would
                     // defeat the block.
-                    captured_content: match (&captured_prompt, content_cap) {
-                        (Some(p), Some(cap)) => Some(CapturedContent::new(p, "", cap as usize)),
-                        _ => None,
-                    },
+                    captured_content: captured_prompt.map(|request| request.answered("")),
                 });
             }
         }
@@ -2503,17 +2477,16 @@ async fn responses_to_target(
         // Content capture (AISIX-Cloud#947): the assistant's assembled output
         // text, read from the POST-redaction body so masked PII stays masked
         // in the exported content.
-        let captured_content = match (&captured_prompt, content_cap) {
-            (Some(prompt), Some(cap)) => Some(
-                CapturedContent::new(prompt, &responses_output_text(&json_body), cap as usize)
-                    .with_output(Some(aisix_obs::OutputCollector::from_body(
-                        aisix_obs::OutputWire::OpenAiResponses,
-                        cap as usize,
-                        &json_body,
-                    ))),
-            ),
-            _ => None,
-        };
+        let captured_content = captured_prompt.map(|request| {
+            let output = aisix_obs::OutputCollector::from_body(
+                aisix_obs::OutputWire::OpenAiResponses,
+                request.cap,
+                &json_body,
+            );
+            request
+                .answered(&responses_output_text(&json_body))
+                .with_output(Some(output))
+        });
 
         crate::headroom::add_wire_usage(aisix_gateway::headroom::Wire::Responses, &mut json_body);
         // Last, after every telemetry read of the body.
@@ -2695,7 +2668,8 @@ async fn responses_cross_provider_to_target(
             })?;
         // Serialized once the upstream has answered, not before: a copy made
         // up front would be alive for the whole upstream wait.
-        let captured_prompt = content_cap.map(|_| captured_request(body));
+        let captured_prompt =
+            crate::usage_attr::CapturedRequest::new(content_cap, || captured_request(body));
         // #554: peek the first chunk so a slow/erroring first token fails
         // over before the 200 is committed (when a stream budget is set);
         // the wrapper keeps enforcing the per-chunk read timeout either way.
@@ -2813,7 +2787,6 @@ async fn responses_cross_provider_to_target(
         );
         let tail_c = tail.clone();
         let limiter_c = std::sync::Arc::clone(&state.limiter);
-        let captured_prompt_c = captured_prompt.clone();
         // Token-estimation fallback context (AISIX-Cloud#1074): the request
         // body is copied because the stream owns it until an end-of-stream
         // Drop. Tokenized only if the bridged upstream never reports usage.
@@ -2904,18 +2877,9 @@ async fn responses_cross_provider_to_target(
                 // `comp.response_text` (empty when no exporter wants content
                 // or when the response was blocked before release; a window
                 // hold's refused stream still reports what went out).
-                let captured_content = match (&captured_prompt_c, content_cap) {
-                    (Some(prompt), Some(cap))
-                        if !comp.guardrail_blocked || comp.capture_refused =>
-                    {
-                        Some(CapturedContent::new(
-                            prompt,
-                            &comp.response_text,
-                            cap as usize,
-                        ))
-                    }
-                    _ => None,
-                };
+                let captured_content = captured_prompt
+                    .filter(|_| !comp.guardrail_blocked || comp.capture_refused)
+                    .map(|request| request.answered(&comp.response_text));
                 let attempt_elapsed = crate::attribution::stream_elapsed(attempt_started);
                 let snap_c = state_c.snapshot.load();
                 let pk_c =
@@ -3008,7 +2972,8 @@ async fn responses_cross_provider_to_target(
     crate::attribution::note_upstream_wait_end(true);
     // Serialized once the upstream has answered, not before: a copy made
     // up front would be alive for the whole upstream wait.
-    let captured_prompt = content_cap.map(|_| captured_request(body));
+    let captured_prompt =
+        crate::usage_attr::CapturedRequest::new(content_cap, || captured_request(body));
     state.health.record_success(&model.display_name);
     state.runtime_status.mark_healthy(model_id);
 
@@ -3149,10 +3114,7 @@ async fn responses_cross_provider_to_target(
                 // the (post-mask) prompt; the blocked output itself stays
                 // out of the log — blocking it and then archiving it would
                 // defeat the block.
-                captured_content: match (&captured_prompt, content_cap) {
-                    (Some(p), Some(cap)) => Some(CapturedContent::new(p, "", cap as usize)),
-                    _ => None,
-                },
+                captured_content: captured_prompt.map(|request| request.answered("")),
             });
         }
     }
@@ -3175,17 +3137,16 @@ async fn responses_cross_provider_to_target(
     // Content capture (AISIX-Cloud#947): the client-visible Responses JSON
     // (post-redaction) is the source, so the exported text matches what the
     // caller received.
-    let captured_content = match (&captured_prompt, content_cap) {
-        (Some(prompt), Some(cap)) => Some(
-            CapturedContent::new(prompt, &responses_output_text(&json_body), cap as usize)
-                .with_output(Some(aisix_obs::OutputCollector::from_body(
-                    aisix_obs::OutputWire::OpenAiResponses,
-                    cap as usize,
-                    &json_body,
-                ))),
-        ),
-        _ => None,
-    };
+    let captured_content = captured_prompt.map(|request| {
+        let output = aisix_obs::OutputCollector::from_body(
+            aisix_obs::OutputWire::OpenAiResponses,
+            request.cap,
+            &json_body,
+        );
+        request
+            .answered(&responses_output_text(&json_body))
+            .with_output(Some(output))
+    });
     mark.apply_to_body(&mut json_body);
     let mut response = Json(json_body).into_response();
     if let Ok(hv) = HeaderValue::from_str(request_id) {
