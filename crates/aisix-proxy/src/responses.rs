@@ -655,26 +655,28 @@ async fn dispatch(
         .flatten();
     *audit_out = resolved_chain.audit_log();
     if aisix_guardrails::Guardrail::runs_on_input(resolved_chain.as_ref()) {
-        let chat = responses_input_to_chat(&model_name, body);
-        let (verdict, hits) = aisix_guardrails::Guardrail::check_input_non_segment_observed(
-            resolved_chain.as_ref(),
-            &chat,
+        let verdict = crate::redact::Screening {
+            chain: resolved_chain.as_ref(),
+            dir: crate::redact::Direction::Input,
+            model: Some(model_name.as_str()),
+            signed: Vec::new(),
+            unreleased: Vec::new(),
+            joined: false,
+            redactions: redactions_out,
+            monitor_hits: monitor_hits_out,
+        }
+        .run(
+            body,
+            |body, _| {
+                crate::redact::WholeText::Request(std::borrow::Cow::Owned(responses_input_to_chat(
+                    &model_name,
+                    body,
+                )))
+            },
+            |g, body| crate::redact::redact_responses_request(g, body),
         )
-        .await;
-        monitor_hits_out.extend(hits);
-        // Segment pass: one Bedrock call over the body's text slots; an
-        // ANONYMIZE disposition writes the masked text back into the
-        // Responses body (#932 bedrock follow-up).
-        let verdict = crate::redact::moderate_body(
-            resolved_chain.as_ref(),
-            crate::redact::Direction::Input,
-            Some(model_name.as_str()),
-            verdict,
-            redactions_out,
-            monitor_hits_out,
-            |g| crate::redact::redact_responses_request(g, body),
-        )
-        .await;
+        .await
+        .verdict;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -704,13 +706,6 @@ async fn dispatch(
             )
             .into());
         }
-        // #932: mask-action PII rules rewrite the Responses body in place
-        // AFTER the block check passes — both the verbatim passthrough and
-        // the cross-provider bridge forward from this body.
-        crate::redact::merge_counts(
-            redactions_out,
-            crate::redact::redact_responses_request(resolved_chain.as_ref(), body),
-        );
     }
 
     crate::usage_attr::note_failure_request(snapshot, || captured_request(body));
@@ -1946,24 +1941,7 @@ async fn responses_to_target(
                 response_usage_charge(&usage),
             )
             .await;
-            let mut out_text = responses_sse_guardrail_text(&buf);
-            // #1100: an excised frame is not released, but a forbidden
-            // literal inside it must still block the response — the block
-            // pass reads raw text, so it can scan a payload nothing could
-            // parse.
-            for payload in &seal.excised {
-                if !out_text.is_empty() {
-                    out_text.push('\n');
-                }
-                out_text.push_str(payload);
-            }
-            let synth = synth_chat_response(&upstream_model, out_text);
-            let (verdict, hits) =
-                aisix_guardrails::Guardrail::check_output_non_segment_observed(chain, &synth).await;
-            let mut output_monitor_hits = hits;
-            // Segment pass over the held SSE frames: one Bedrock call; an
-            // ANONYMIZE disposition rewrites `buf` in place (#932 bedrock
-            // follow-up). The capture below reads the post-mask buffer.
+            let mut output_monitor_hits = Vec::new();
             let mut output_redactions = crate::redact::RedactionCounts::new();
             let unreleased = seal
                 .excised
@@ -1974,23 +1952,44 @@ async fn responses_to_target(
                     in_latest_turn: true,
                 })
                 .collect();
-            let verdict = crate::redact::moderate_body_local_extra(
+            let verdict = crate::redact::Screening {
                 chain,
-                crate::redact::Direction::Output,
-                None,
-                verdict,
-                &mut output_redactions,
-                &mut output_monitor_hits,
+                dir: crate::redact::Direction::Output,
+                model: None,
+                signed: Vec::new(),
                 unreleased,
-                |g| match crate::redact::redact_responses_sse(g, &buf) {
+                joined: false,
+                redactions: &mut output_redactions,
+                monitor_hits: &mut output_monitor_hits,
+            }
+            .run(
+                &mut buf,
+                |buf, _| {
+                    let mut out_text = responses_sse_guardrail_text(buf);
+                    // #1100: an excised frame is not released, but a forbidden
+                    // literal inside it must still block the response — the
+                    // block pass reads raw text, so it can scan a payload
+                    // nothing could parse.
+                    for payload in &seal.excised {
+                        if !out_text.is_empty() {
+                            out_text.push('\n');
+                        }
+                        out_text.push_str(payload);
+                    }
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        synth_chat_response(&upstream_model, out_text),
+                    ))
+                },
+                |g, buf| match crate::redact::redact_responses_sse(g, buf) {
                     Some((rewritten, counts)) => {
-                        buf = rewritten;
+                        *buf = rewritten;
                         counts
                     }
                     None => crate::redact::RedactionCounts::new(),
                 },
             )
-            .await;
+            .await
+            .verdict;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -2036,15 +2035,6 @@ async fn responses_to_target(
                     },
                 });
             }
-            // #932: the whole SSE response is held here — mask the frames
-            // (channel reassembly) before anything reaches the wire.
-            let buf = match crate::redact::redact_responses_sse(chain, &buf) {
-                Some((rewritten, counts)) => {
-                    crate::redact::merge_counts(&mut output_redactions, counts);
-                    rewritten
-                }
-                None => buf,
-            };
             // A `BufferFull` output chain buffers the whole response and
             // returns it here, never reaching the live relay that splices
             // frame-by-frame — so the same pass runs once over the buffer.
@@ -2429,24 +2419,23 @@ async fn responses_to_target(
         // configured output block isn't bypassable by calling /v1/responses
         // (the input half is enforced in `dispatch`). Only when an
         // output-hook guardrail is attached; otherwise this is a no-op.
-        let mut output_seg_counts = crate::redact::RedactionCounts::new();
+        let mut output_redactions = crate::redact::RedactionCounts::new();
         let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
         if aisix_guardrails::Guardrail::runs_on_output(chain) {
-            let synth =
-                synth_chat_response(&upstream_model, responses_output_scan_text(&json_body));
-            let (verdict, hits) =
-                aisix_guardrails::Guardrail::check_output_non_segment_observed(chain, &synth).await;
-            output_monitor_hits.extend(hits);
-            let verdict = crate::redact::moderate_body(
+            let verdict = crate::redact::screen_response(
                 chain,
-                crate::redact::Direction::Output,
-                None,
-                verdict,
-                &mut output_seg_counts,
+                &mut json_body,
+                &mut output_redactions,
                 &mut output_monitor_hits,
-                |g| crate::redact::redact_responses_response(g, &mut json_body),
+                |body, _| {
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        synth_chat_response(&upstream_model, responses_output_scan_text(body)),
+                    ))
+                },
+                crate::redact::redact_responses_response,
             )
-            .await;
+            .await
+            .verdict;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -2503,11 +2492,6 @@ async fn responses_to_target(
         // already honours, so `/v1/responses` stops answering differently
         // depending on which provider happens to be behind the alias.
         crate::model_echo::restamp_body(&mut json_body, requested_model);
-
-        // #932: mask-action PII rules rewrite the response body AFTER the
-        // block check passes.
-        let mut output_redactions = crate::redact::redact_responses_response(chain, &mut json_body);
-        crate::redact::merge_counts(&mut output_redactions, output_seg_counts);
 
         crate::attribution::note_responses_result(&json_body);
         // Content capture (AISIX-Cloud#947): the assistant's assembled output
@@ -3099,26 +3083,22 @@ async fn responses_cross_provider_to_target(
     // #719: run output guardrails on the bridged response before re-encoding
     // it as Responses JSON — the assistant text + tool calls are
     // client-visible output, scanned the same way /v1/chat/completions does.
-    let mut output_seg_counts = crate::redact::RedactionCounts::new();
+    let mut output_redactions = crate::redact::RedactionCounts::new();
     let mut output_monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     if aisix_guardrails::Guardrail::runs_on_output(chain.as_ref()) {
         if let Some(calls) = resp.message.extra.get_mut("tool_calls") {
             reply.mark_custom_calls(calls);
         }
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_output_non_segment_observed(chain.as_ref(), &resp)
-                .await;
-        output_monitor_hits.extend(hits);
-        let verdict = crate::redact::moderate_body(
+        let verdict = crate::redact::screen_response(
             chain.as_ref(),
-            crate::redact::Direction::Output,
-            None,
-            verdict,
-            &mut output_seg_counts,
+            &mut resp,
+            &mut output_redactions,
             &mut output_monitor_hits,
-            |g| crate::redact::redact_chat_response(g, &mut resp),
+            crate::redact::chat_response_whole_text,
+            crate::redact::redact_chat_response,
         )
-        .await;
+        .await
+        .verdict;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -3166,11 +3146,6 @@ async fn responses_cross_provider_to_target(
             });
         }
     }
-
-    // #932: mask-action PII rules rewrite the bridged response AFTER the
-    // block check passes, BEFORE it is re-encoded as Responses JSON.
-    let mut output_redactions = crate::redact::redact_chat_response(chain.as_ref(), &mut resp);
-    crate::redact::merge_counts(&mut output_redactions, output_seg_counts);
 
     if aisix_gateway::headroom::is_active() {
         if let Some(prior) = crate::attribution::headroom_usage() {
@@ -5591,7 +5566,7 @@ fn responses_sse_output_text(bytes: &[u8]) -> String {
 /// delta followed by a different `.done`, item, part, or terminal snapshot
 /// must still block rather than being hidden by terminal precedence. A text
 /// repeated exactly is read once.
-fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
+pub(crate) fn responses_sse_guardrail_text(bytes: &[u8]) -> String {
     let mut text = crate::sse_window::ScanText::default();
     for payload in crate::redact::sse_frame_payloads(bytes) {
         let data = payload.trim();

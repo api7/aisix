@@ -4208,72 +4208,73 @@ pub fn build_responses_bridge_stream(
             usage: UsageStats::new(0, 0),
             service_tier: None,
         };
-        let (verdict, hits) =
-            aisix_guardrails::Guardrail::check_output_non_segment_observed(
-                chain.as_ref(),
-                &synth,
-            )
-            .await;
-        guard.comp().monitor_hits.extend(hits);
-        // Segment pass over the held SSE frames: one Bedrock call; an
-        // ANONYMIZE disposition rewrites the held bytes (#932 bedrock
-        // follow-up).
         let mut seg_counts = crate::redact::RedactionCounts::new();
         let mut seg_hits = Vec::new();
-        let mut joined: Vec<u8> = Vec::with_capacity(held.iter().map(bytes::Bytes::len).sum());
-        for b in &held {
-            joined.extend_from_slice(b);
-        }
-        let mut seg_rewrote = false;
-        // Live-forward has no held frames to walk: the assembled message is
-        // judged the way the buffered walk would split it — the text, and
-        // each tool call's arguments — not the flattened text (#1027).
-        let live_segments = (!buffering).then(|| {
-            let mut probe = synth.clone();
-            crate::redact::collect_segments(|g| {
-                let _ = crate::redact::redact_chat_response(g, &mut probe);
-            })
-        });
-        let verdict = crate::redact::moderate_body_local_given(
-            chain.as_ref(),
-            crate::redact::Direction::Output,
-            None,
-            verdict,
-            &mut seg_counts,
-            &mut seg_hits,
-            live_segments,
-            |g| match crate::redact::redact_responses_sse(g, &joined) {
-                Some((rewritten, counts)) => {
-                    joined = rewritten;
-                    seg_rewrote = true;
-                    counts
-                }
-                None => crate::redact::RedactionCounts::new(),
-            },
-        )
-        .await;
-        guard.comp().monitor_hits.extend(seg_hits);
-        // Only the hold-back walk rewrites wire bytes; the live walk is
-        // read-only. Not read off the counts: a service may rewrite without
-        // naming anything.
-        if seg_rewrote {
-            // Bedrock masked the held bytes — rebuild the content-
-            // capture accumulator from the masked text channels,
-            // keeping the original soft cap (#932 × AISIX-Cloud#947).
-            if let Some(cap) = content_cap {
-                let mut rebuilt = crate::redact::responses_sse_text(&joined);
-                let mut cut = (cap as usize).min(rebuilt.len());
-                while cut < rebuilt.len() && !rebuilt.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                rebuilt.truncate(cut);
-                guard.comp().response_text = rebuilt;
+        let screened = if buffering {
+            let mut joined: Vec<u8> = Vec::with_capacity(held.iter().map(bytes::Bytes::len).sum());
+            for b in &held {
+                joined.extend_from_slice(b);
             }
-            crate::redact::merge_counts(
-                &mut guard.comp().redacted_entity_counts,
-                seg_counts,
-            );
-        }
+            let screened = crate::redact::screen_response(
+                chain.as_ref(),
+                &mut (&mut joined, synth),
+                &mut seg_counts,
+                &mut seg_hits,
+                |(joined, synth), rewritten| {
+                    if !rewritten {
+                        return crate::redact::chat_response_whole_text(synth, false);
+                    }
+                    let text = crate::responses::responses_sse_guardrail_text(joined);
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        crate::guardrail_stream::synth_chat_response(&synth.model, text),
+                    ))
+                },
+                |g, (joined, _)| match crate::redact::redact_responses_sse(g, joined) {
+                    Some((rewritten, counts)) => {
+                        **joined = rewritten;
+                        counts
+                    }
+                    None => crate::redact::RedactionCounts::new(),
+                },
+            )
+            .await;
+            if screened.rewritten {
+                // The held bytes were masked — rebuild the content-capture
+                // accumulator from their text channels, keeping the original
+                // soft cap (#932 × AISIX-Cloud#947).
+                if let Some(cap) = content_cap {
+                    let mut rebuilt = crate::redact::responses_sse_text(&joined);
+                    let mut cut = (cap as usize).min(rebuilt.len());
+                    while cut < rebuilt.len() && !rebuilt.is_char_boundary(cut) {
+                        cut += 1;
+                    }
+                    rebuilt.truncate(cut);
+                    guard.comp().response_text = rebuilt;
+                }
+                held = vec![bytes::Bytes::from(joined)];
+                crate::redact::merge_counts(
+                    &mut guard.comp().redacted_entity_counts,
+                    seg_counts,
+                );
+            }
+            screened
+        } else {
+            // Live-forward has no held frames to walk: the assembled message
+            // is judged the way the buffered walk would split it — the text,
+            // and each tool call's arguments — not the flattened text (#1027).
+            let mut synth = synth;
+            crate::redact::screen_response(
+                chain.as_ref(),
+                &mut synth,
+                &mut seg_counts,
+                &mut seg_hits,
+                crate::redact::chat_response_whole_text,
+                crate::redact::redact_chat_response,
+            )
+            .await
+        };
+        guard.comp().monitor_hits.extend(seg_hits);
+        let verdict = screened.verdict;
         if let aisix_guardrails::GuardrailVerdict::Block {
             reason,
             guardrail_name,
@@ -4301,39 +4302,7 @@ pub fn build_responses_bridge_stream(
             return;
         }
         guard.comp().response_text_held = false;
-        if seg_rewrote {
-            held = vec![bytes::Bytes::from(joined)];
-        }
-        // Passed (#932): mask the held SSE frames (channel reassembly)
-        // before release, then hand them to the client.
-        if !held.is_empty() && aisix_guardrails::Guardrail::redacts_output(chain.as_ref()) {
-            let mut joined: Vec<u8> = Vec::with_capacity(held.iter().map(bytes::Bytes::len).sum());
-            for b in &held {
-                joined.extend_from_slice(b);
-            }
-            if let Some((rewritten, counts)) =
-                crate::redact::redact_responses_sse(chain.as_ref(), &joined)
-            {
-                // The wire bytes were masked — mask the content-capture
-                // accumulator too, or the exported content would carry
-                // PII the client never saw (#932 × AISIX-Cloud#947).
-                if let Some(chain) = capture_chain.as_ref() {
-                    crate::redact::redact_captured_output(
-                        chain,
-                        &mut guard.comp().response_text,
-                    );
-                }
-                crate::redact::merge_counts(
-                    &mut guard.comp().redacted_entity_counts,
-                    counts,
-                );
-                downstream_mark!();
-                guard.comp().reached_end = true;
-                yield Ok(bytes::Bytes::from(rewritten));
-                return;
-            }
-        }
-        // Release the held events verbatim.
+        // Release the held events, masked where a rule says so.
         let mut releasing = held.into_iter();
         while let Some(b) = releasing.next() {
             downstream_mark!();

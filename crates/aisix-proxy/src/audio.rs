@@ -2122,13 +2122,6 @@ async fn multipart_dispatch(
         // EVERY `prompt` field: multipart allows repeated names and the form
         // is rebuilt with all of them, so all are scanned — an empty first
         // field must not skip a later one.
-        let prompt_messages: Vec<ChatMessage> = fields
-            .iter()
-            .filter(|(name, ..)| name == "prompt")
-            .filter_map(|(.., data)| std::str::from_utf8(data).ok())
-            .filter(|s| !s.is_empty())
-            .map(|s| ChatMessage::user(s.to_string()))
-            .collect();
         // The chain runs whether or not a `prompt` part was supplied.
         // Gating on "we found text" made the check a text matcher's
         // privilege: a guardrail that decides about the CALL — a policy
@@ -2137,13 +2130,14 @@ async fn multipart_dispatch(
         // so an operator's rule silently allowed exactly the requests
         // that carry nothing to match.
         {
-            let chat = aisix_gateway::ChatFormat::new(&model_name, prompt_messages);
-            let verdict = crate::redact::screen_body(
+            let verdict = crate::redact::screen_request_body(
                 &resolved_chain,
-                crate::redact::ScreenedText::Request(&chat),
+                &model_name,
+                &mut fields,
                 &mut redactions,
                 &mut monitor_hits,
-                |g| crate::dispatch::mask_prompt_fields(g, &mut fields),
+                |fields| crate::dispatch::prompt_fields_to_chat(&model_name, fields),
+                |g, fields| crate::dispatch::mask_prompt_fields(g, fields),
             )
             .await;
             if let aisix_guardrails::GuardrailVerdict::Block {
@@ -2884,23 +2878,43 @@ async fn multipart_dispatch(
             // A mask rewrites the transcript before it reaches the caller. A
             // held stream is masked by the text the check read, so a value
             // split across deltas is masked, in every frame repeating it.
-            let verdict = crate::redact::screen_body(
-                &resolved_chain,
-                crate::redact::ScreenedText::Response(&synth),
-                &mut redactions,
-                &mut monitor_hits,
-                |g| {
-                    if let Some(held) = &mut held {
+            let verdict = crate::redact::Screening {
+                chain: &resolved_chain,
+                dir: crate::redact::Direction::Output,
+                model: None,
+                signed: Vec::new(),
+                unreleased: Vec::new(),
+                joined: true,
+                redactions: &mut redactions,
+                monitor_hits: &mut monitor_hits,
+            }
+            .run(
+                &mut (&mut held, &mut body_bytes, synth),
+                |(held, body_bytes, synth), rewritten| {
+                    if !rewritten {
+                        return crate::redact::chat_response_whole_text(synth, rewritten);
+                    }
+                    let text = match held.as_ref() {
+                        Some(held) => held.scan_text(),
+                        None => transcription_output_text(body_bytes).text,
+                    };
+                    crate::redact::WholeText::Response(std::borrow::Cow::Owned(
+                        crate::guardrail_stream::synth_chat_response(&synth.model, text),
+                    ))
+                },
+                |g, (held, body_bytes, _)| {
+                    if let Some(held) = held.as_mut() {
                         return held.mask(g);
                     }
-                    let masked = crate::redact::redact_transcription_response(g, &body_bytes);
+                    let masked = crate::redact::redact_transcription_response(g, body_bytes);
                     masked.map_or_else(Default::default, |(rewritten, counts)| {
-                        body_bytes = Bytes::from(rewritten);
+                        **body_bytes = Bytes::from(rewritten);
                         counts
                     })
                 },
             )
-            .await;
+            .await
+            .verdict;
             if let aisix_guardrails::GuardrailVerdict::Block {
                 reason,
                 guardrail_name,
@@ -3150,14 +3164,15 @@ async fn speech_dispatch(
     let mut monitor_hits: Vec<aisix_core::GuardrailMonitorHit> = Vec::new();
     let mut redactions = crate::redact::RedactionCounts::new();
     if !resolved_chain.is_empty() {
-        let chat = speech_input_to_chat(&model_name, &body);
         // A mask rewrites the body in place, before it is forwarded (#932).
-        let verdict = crate::redact::screen_body(
+        let verdict = crate::redact::screen_request_body(
             &resolved_chain,
-            crate::redact::ScreenedText::Request(&chat),
+            &model_name,
+            &mut body,
             &mut redactions,
             &mut monitor_hits,
-            |g| crate::redact::redact_speech_request(g, &mut body),
+            |body| speech_input_to_chat(&model_name, body),
+            |g, body| crate::redact::redact_speech_request(g, body),
         )
         .await;
         if let aisix_guardrails::GuardrailVerdict::Block {

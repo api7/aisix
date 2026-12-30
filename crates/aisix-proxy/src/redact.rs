@@ -122,7 +122,7 @@ fn redact_str(
 // Call sites pair this with `check_*_non_segment` so a segment-moderating
 // member is consulted exactly once per hook. The endpoints whose texts are
 // no conversation (embeddings, rerank, images, audio) run the same passes
-// through [`screen_body`]. A call site with nothing to write a mask back to
+// through [`screen_request_body`]. A call site with nothing to write a mask back to
 // (passthrough, jobs, realtime, videos) asks `check_*_unmaskable_observed`,
 // which releases the content and records the mask.
 
@@ -313,7 +313,9 @@ impl Guardrail for SegmentApplier {
     }
 }
 
-/// Complete one hook's moderation over a wire body: fold the already-run
+/// Complete one hook's moderation over a wire body, for a streamed relay that
+/// has run the `check_*_non_segment` fold itself (every other call site goes
+/// through [`Screening::run`]): fold the already-run
 /// `check_*_non_segment` verdict with the two segment passes, both fed by
 /// ONE collect walk of `walk`:
 ///
@@ -354,79 +356,7 @@ pub async fn moderate_body(
         monitor_hits_out,
         Vec::new(),
         LocalSegments::Walk(Vec::new()),
-        walk,
-    )
-    .await
-}
-
-/// [`moderate_body`] plus text that must be SCANNED but must never be
-/// written back.
-///
-/// The walker is both the collect pass and the apply pass, so a slot it
-/// offers is a slot the provider may rewrite. That makes it the wrong place
-/// for a signed Anthropic `thinking` block: the block has to reach the
-/// screening call (an operator's block rule must still fire on it) and must
-/// come back byte-identical (#1104). `scan_only` is appended after the
-/// collected slots and truncated off the masked reply before the apply
-/// walk, so those texts are judged and never rewritten. Each text carries
-/// whether it sits in the latest-turn window.
-///
-/// Without it the segment kinds — `bedrock`, `presidio`, `lakera`,
-/// `aliyun_ai_guardrail`, `custom` — never saw thinking content at all on
-/// `/v1/messages`: they answer `Allow` from `check_input_non_segment` by
-/// design and take their real verdict from this pass, so a block policy on
-/// any of them was bypassable by moving the text into a thinking block.
-#[allow(clippy::too_many_arguments)]
-pub async fn moderate_body_scanning(
-    chain: &dyn Guardrail,
-    dir: Direction,
-    model: Option<&str>,
-    non_segment_verdict: aisix_guardrails::GuardrailVerdict,
-    counts_out: &mut RedactionCounts,
-    monitor_hits_out: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
-    scan_only: Vec<(String, bool)>,
-    walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
-) -> aisix_guardrails::GuardrailVerdict {
-    moderate_body_inner(
-        chain,
-        dir,
-        model,
-        non_segment_verdict,
-        counts_out,
-        monitor_hits_out,
-        scan_only,
-        LocalSegments::Walk(Vec::new()),
-        walk,
-    )
-    .await
-}
-
-/// [`moderate_body`] plus segments only the LOCAL pass judges — text the
-/// walk cannot offer because no held body carries it: frames a held-back
-/// stream excised and will never release (#1100), or a live-forwarded
-/// stream's accumulated text. The `check_*_non_segment` text already
-/// carries them for every other kind, and the remote segment pass never
-/// saw them.
-#[allow(clippy::too_many_arguments)]
-pub async fn moderate_body_local_extra(
-    chain: &dyn Guardrail,
-    dir: Direction,
-    model: Option<&str>,
-    non_segment_verdict: aisix_guardrails::GuardrailVerdict,
-    counts_out: &mut RedactionCounts,
-    monitor_hits_out: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
-    local_extra: Vec<aisix_guardrails::ScanSegment>,
-    walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
-) -> aisix_guardrails::GuardrailVerdict {
-    moderate_body_inner(
-        chain,
-        dir,
-        model,
-        non_segment_verdict,
-        counts_out,
-        monitor_hits_out,
-        Vec::new(),
-        LocalSegments::Walk(local_extra),
+        false,
         walk,
     )
     .await
@@ -457,6 +387,7 @@ pub async fn moderate_body_local_given(
         monitor_hits_out,
         Vec::new(),
         segments.map_or(LocalSegments::Walk(Vec::new()), LocalSegments::Given),
+        false,
         walk,
     )
     .await
@@ -468,59 +399,212 @@ enum LocalSegments {
     Walk(Vec<aisix_guardrails::ScanSegment>),
     /// These alone, for both passes.
     Given(Vec<aisix_guardrails::ScanSegment>),
-    /// The collect walk, with the remote pass reading it joined
-    /// ([`Guardrail::moderate_joined_segments`]): see [`screen_body`].
-    Joined,
 }
 
-/// The texts of a body whose endpoint is no conversation, as the members
-/// that answer by no segment pass read them.
-pub(crate) enum ScreenedText<'a> {
-    Request(&'a ChatFormat),
-    Response(&'a ChatResponse),
+/// A body as the members that read it as one text are given it.
+pub(crate) enum WholeText<'a> {
+    Request(Cow<'a, ChatFormat>),
+    Response(Cow<'a, ChatResponse>),
 }
 
-/// Run a chain over one body of an endpoint that is no conversation
-/// (embeddings, rerank, images, audio): every member's verdict, then, unless
-/// one blocks, every member's mask written into the body. `walk` rewrites the
-/// body's text fields with the guardrail it is given and returns the counts;
-/// it must offer the texts `text` carries.
-pub(crate) async fn screen_body(
+impl WholeText<'static> {
+    /// A request body no longer read as its protocol, whole.
+    pub(crate) fn raw_request(model: &str, body: &Value) -> Self {
+        Self::Request(Cow::Owned(ChatFormat::new(
+            model,
+            vec![aisix_gateway::ChatMessage::user(body.to_string())],
+        )))
+    }
+}
+
+/// The whole-text view of a Messages request: `parsed` until a mask has
+/// changed `body`.
+pub(crate) fn anthropic_whole_text<'a>(
+    body: &Value,
+    parsed: &'a ChatFormat,
+    rewritten: bool,
+) -> WholeText<'a> {
+    if !rewritten {
+        return WholeText::Request(Cow::Borrowed(parsed));
+    }
+    match aisix_provider_anthropic::parse_inbound_request_for_scan(body) {
+        Ok(chat) => WholeText::Request(Cow::Owned(chat)),
+        Err(_) => WholeText::raw_request(&parsed.model, body),
+    }
+}
+
+pub(crate) fn chat_response_whole_text(resp: &ChatResponse, _rewritten: bool) -> WholeText<'_> {
+    WholeText::Response(Cow::Borrowed(resp))
+}
+
+/// What a chain run by [`Screening::run`] decided.
+pub(crate) struct Screened {
+    pub verdict: aisix_guardrails::GuardrailVerdict,
+    /// A mask was written into the body. Not to be read off the counts: a
+    /// service may rewrite without naming anything.
+    pub rewritten: bool,
+}
+
+/// One hook of a chain over a body it can rewrite.
+pub(crate) struct Screening<'a> {
+    pub chain: &'a dyn Guardrail,
+    pub dir: Direction,
+    /// See [`moderate_body`].
+    pub model: Option<&'a str>,
+    /// Signed reasoning texts, each with whether it sits in the latest-turn
+    /// window: judged like a slot the walk offers, and never rewritten, since
+    /// the signature covers them. The walk cannot carry them, because it is
+    /// also what writes a mask back.
+    pub signed: Vec<(String, bool)>,
+    /// Texts only the local kinds judge here, because no frame of the body
+    /// carries them: what a held stream excised and will never release. The
+    /// whole text carries them for the kinds that read it.
+    pub unreleased: Vec<aisix_guardrails::ScanSegment>,
+    /// The body's texts are no conversation and may be thousands
+    /// ([`Guardrail::moderate_joined_segments`]).
+    pub joined: bool,
+    pub redactions: &'a mut RedactionCounts,
+    pub monitor_hits: &'a mut Vec<aisix_core::models::GuardrailMonitorHit>,
+}
+
+impl Screening<'_> {
+    /// Run the chain's members over `body` in chain order: a block ends it, so
+    /// no later member runs or calls its service, and a mask is written into
+    /// `body` before the next member reads it.
+    ///
+    /// `whole` renders `body` as one text, told whether a mask has changed it
+    /// since the call. `walk` rewrites the body's text slots with the
+    /// guardrail it is given and returns the counts.
+    pub(crate) async fn run<B>(
+        self,
+        body: &mut B,
+        mut whole: impl for<'b> FnMut(&'b B, bool) -> WholeText<'b>,
+        mut walk: impl FnMut(&dyn Guardrail, &mut B) -> RedactionCounts,
+    ) -> Screened {
+        let input = self.dir.is_input();
+        let mut screened = Screened {
+            verdict: aisix_guardrails::GuardrailVerdict::Allow,
+            rewritten: false,
+        };
+        let steps = self.chain.steps(input);
+        for step in in_steps(self.chain, &steps) {
+            let verdict = if step.judges_whole_text(input) {
+                let (verdict, hits) = match whole(body, screened.rewritten) {
+                    WholeText::Request(req) => step.check_input_non_segment_observed(&req).await,
+                    WholeText::Response(resp) => {
+                        step.check_output_non_segment_observed(&resp).await
+                    }
+                };
+                self.monitor_hits.extend(hits);
+                verdict
+            } else {
+                aisix_guardrails::GuardrailVerdict::Allow
+            };
+            let mut write = |g: &dyn Guardrail| {
+                let counts = walk(g, body);
+                screened.rewritten |= !counts.is_empty();
+                counts
+            };
+            let verdict = moderate_body_inner(
+                step,
+                self.dir,
+                self.model,
+                verdict,
+                self.redactions,
+                self.monitor_hits,
+                self.signed.clone(),
+                LocalSegments::Walk(self.unreleased.clone()),
+                self.joined,
+                &mut write,
+            )
+            .await;
+            let blocked = verdict.is_block();
+            let redacts = if input {
+                step.redacts_input()
+            } else {
+                step.redacts_output()
+            };
+            if redacts && !blocked {
+                merge_counts(self.redactions, write(step));
+            }
+            screened.verdict = std::mem::replace(
+                &mut screened.verdict,
+                aisix_guardrails::GuardrailVerdict::Allow,
+            )
+            .merged_with(verdict);
+            if blocked {
+                break;
+            }
+        }
+        screened
+    }
+}
+
+/// The steps of `chain` to run one after the other, `steps` being
+/// [`Guardrail::steps`] of it.
+pub(crate) fn in_steps<'a>(
+    chain: &'a dyn Guardrail,
+    steps: &'a [std::sync::Arc<dyn Guardrail>],
+) -> impl Iterator<Item = &'a dyn Guardrail> {
+    steps
+        .is_empty()
+        .then_some(chain)
+        .into_iter()
+        .chain(steps.iter().map(|step| step.as_ref()))
+}
+
+/// Run a chain over the request of an endpoint that is no conversation
+/// (embeddings, rerank, images, audio). `whole` must carry the texts `walk`
+/// offers.
+pub(crate) async fn screen_request_body<B>(
     chain: &aisix_guardrails::GuardrailChain,
-    text: ScreenedText<'_>,
+    model: &str,
+    body: &mut B,
     redactions: &mut RedactionCounts,
     monitor_hits: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
-    mut walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
+    whole: impl Fn(&B) -> ChatFormat,
+    walk: impl FnMut(&dyn Guardrail, &mut B) -> RedactionCounts,
 ) -> aisix_guardrails::GuardrailVerdict {
-    let (dir, model, (verdict, hits)) = match text {
-        ScreenedText::Request(req) => (
-            Direction::Input,
-            Some(req.model.as_str()),
-            chain.check_input_beside_segments(req).await,
-        ),
-        ScreenedText::Response(resp) => (
-            Direction::Output,
-            None,
-            chain.check_output_beside_segments(resp).await,
-        ),
-    };
-    monitor_hits.extend(hits);
-    let verdict = moderate_body_inner(
+    Screening {
         chain,
-        dir,
-        model,
-        verdict,
+        dir: Direction::Input,
+        model: Some(model),
+        signed: Vec::new(),
+        unreleased: Vec::new(),
+        joined: true,
         redactions,
         monitor_hits,
-        Vec::new(),
-        LocalSegments::Joined,
-        &mut walk,
-    )
-    .await;
-    if !verdict.is_block() {
-        merge_counts(redactions, walk(chain));
     }
-    verdict
+    .run(
+        body,
+        |body, _| WholeText::Request(Cow::Owned(whole(body))),
+        walk,
+    )
+    .await
+    .verdict
+}
+
+/// Run a chain's output hook over a response held whole.
+pub(crate) async fn screen_response<B>(
+    chain: &dyn Guardrail,
+    body: &mut B,
+    redactions: &mut RedactionCounts,
+    monitor_hits: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
+    whole: impl for<'b> FnMut(&'b B, bool) -> WholeText<'b>,
+    walk: impl FnMut(&dyn Guardrail, &mut B) -> RedactionCounts,
+) -> Screened {
+    Screening {
+        chain,
+        dir: Direction::Output,
+        model: None,
+        signed: Vec::new(),
+        unreleased: Vec::new(),
+        joined: false,
+        redactions,
+        monitor_hits,
+    }
+    .run(body, whole, walk)
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -533,6 +617,7 @@ async fn moderate_body_inner(
     monitor_hits_out: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
     scan_only: Vec<(String, bool)>,
     local: LocalSegments,
+    joined: bool,
     mut walk: impl FnMut(&dyn Guardrail) -> RedactionCounts,
 ) -> aisix_guardrails::GuardrailVerdict {
     use aisix_guardrails::{ScanSegment, SegmentMark, SegmentRole};
@@ -545,7 +630,6 @@ async fn moderate_body_inner(
     if !runs {
         return non_segment_verdict;
     }
-    let joined = matches!(local, LocalSegments::Joined);
     let has_local = chain.checks_local_segments();
     let remote = chain.moderates_segments();
     if non_segment_verdict.is_block() || !(has_local || remote) {
@@ -563,7 +647,6 @@ async fn moderate_body_inner(
     let (mut collected, local_extra) = match local {
         LocalSegments::Given(segments) => (segments, None),
         LocalSegments::Walk(extra) => (collect_segments(|g| drop(walk(g))), Some(extra)),
-        LocalSegments::Joined => (collect_segments(|g| drop(walk(g))), Some(Vec::new())),
     };
     // Given segments describe a body already sent, which no mask reaches.
     let writes_back = local_extra.is_some();
@@ -1171,7 +1254,7 @@ fn redact_anthropic_document(
 }
 
 /// The text of every signed reasoning content part in a chat request, for
-/// SCAN-ONLY submission to the segment pass ([`moderate_body_scanning`]) —
+/// SCAN-ONLY submission to the segment pass ([`Screening::signed`]) —
 /// the chat-wire counterpart of [`anthropic_signed_reasoning_texts`], and
 /// the slots [`redact_chat_format`] leaves unoffered.
 ///
@@ -1221,7 +1304,7 @@ fn is_signed_thinking(block: &Value) -> bool {
 
 /// The plaintext of every signed reasoning block in an Anthropic request,
 /// for SCAN-ONLY submission to the segment pass
-/// ([`moderate_body_scanning`]).
+/// ([`Screening::signed`]).
 ///
 /// Deliberately not part of `redact_anthropic_content`'s walk: that walk is
 /// also the write-back path, and a signed `thinking` block must be
@@ -3098,6 +3181,33 @@ pub(crate) fn redact_responses_aggregate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run `chain`'s input hook over a Messages body as the endpoint does.
+    async fn screen_anthropic(
+        chain: &dyn Guardrail,
+        body: &mut Value,
+        counts: &mut RedactionCounts,
+        hits: &mut Vec<aisix_core::models::GuardrailMonitorHit>,
+    ) -> aisix_guardrails::GuardrailVerdict {
+        let parsed = aisix_provider_anthropic::parse_inbound_request_for_scan(body).unwrap();
+        Screening {
+            chain,
+            dir: Direction::Input,
+            model: None,
+            signed: anthropic_signed_reasoning_texts(body),
+            unreleased: Vec::new(),
+            joined: false,
+            redactions: counts,
+            monitor_hits: hits,
+        }
+        .run(
+            &mut (body, parsed),
+            |(body, parsed), rewritten| anthropic_whole_text(body, parsed, rewritten),
+            |g, (body, _)| redact_anthropic_request(g, body),
+        )
+        .await
+        .verdict
+    }
     use aisix_gateway::{ChatDelta, ChatMessage};
     use aisix_guardrails::{builtin_rule, GuardrailChain, PiiAction, PiiGuardrail};
     use serde_json::json;
@@ -3760,17 +3870,7 @@ mod tests {
 
         let mut counts = RedactionCounts::new();
         let mut hits = Vec::new();
-        let verdict = moderate_body_scanning(
-            chain.as_ref(),
-            Direction::Input,
-            None,
-            GuardrailVerdict::Allow,
-            &mut counts,
-            &mut hits,
-            anthropic_signed_reasoning_texts(&body),
-            |g| redact_anthropic_request(g, &mut body),
-        )
-        .await;
+        let verdict = screen_anthropic(chain.as_ref(), &mut body, &mut counts, &mut hits).await;
 
         let seen = seg.seen.lock().unwrap().clone();
         assert!(
@@ -3826,17 +3926,7 @@ mod tests {
 
         let mut counts = RedactionCounts::new();
         let mut hits = Vec::new();
-        moderate_body_scanning(
-            chain.as_ref(),
-            Direction::Input,
-            None,
-            GuardrailVerdict::Allow,
-            &mut counts,
-            &mut hits,
-            anthropic_signed_reasoning_texts(&body),
-            |g| redact_anthropic_request(g, &mut body),
-        )
-        .await;
+        screen_anthropic(chain.as_ref(), &mut body, &mut counts, &mut hits).await;
 
         let blocks = &body["messages"][0]["content"];
         assert_eq!(

@@ -31,6 +31,7 @@ use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures::{Stream, StreamExt};
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -1976,44 +1977,55 @@ async fn dispatch(
     // + fail_open=true) doesn't short-circuit; the reason is stashed
     // and attached to the telemetry event when the request finishes.
     let mut bypass_reason: Option<String> = None;
-    // Split moderation: local/blob members check first (on the original
-    // text), then the segment pass runs the Bedrock call and writes
-    // ANONYMIZE masks back into `req` (#932 bedrock follow-up).
     let policy_req = native_body
         .as_ref()
         .filter(|raw| resolved_chain.runs_on_input() && gemini::needs_policy_input(raw))
         .map(|raw| gemini::policy_input(&req.model, raw))
         .transpose()
         .map_err(&with_model)?;
-    let (input_verdict, hits) = resolved_chain
-        .check_input_non_segment_observed(policy_req.as_ref().unwrap_or(req))
-        .await;
-    drop(policy_req);
-    monitor_hits_out.extend(hits);
     // The segment walker below borrows `req` mutably, so the addressed
-    // model the check pass just read from `req.model` is taken first.
+    // model is taken first.
     let addressed_model = req.model.clone();
-    let signed_reasoning = crate::redact::chat_signed_reasoning_texts(req);
-    // Not read off the counts: a service may rewrite without naming anything.
-    let mut native_rewritten = false;
-    let input_verdict = crate::redact::moderate_body_scanning(
-        resolved_chain.as_ref(),
-        crate::redact::Direction::Input,
-        Some(addressed_model.as_str()),
-        input_verdict,
-        redactions_out,
-        monitor_hits_out,
-        signed_reasoning,
-        |g| match &mut native_body {
-            Some(raw) => {
-                let counts = gemini::redact(g, raw);
-                native_rewritten |= !counts.is_empty();
-                counts
+    let signed = crate::redact::chat_signed_reasoning_texts(req);
+    let screened = crate::redact::Screening {
+        chain: resolved_chain.as_ref(),
+        dir: crate::redact::Direction::Input,
+        model: Some(addressed_model.as_str()),
+        signed,
+        unreleased: Vec::new(),
+        joined: false,
+        redactions: redactions_out,
+        monitor_hits: monitor_hits_out,
+    }
+    .run(
+        &mut (&mut *req, native_body.as_mut(), policy_req),
+        |(req, native, policy_req), rewritten| {
+            use crate::redact::WholeText;
+            let Some(raw) = native.as_deref().filter(|_| rewritten) else {
+                return WholeText::Request(Cow::Borrowed(policy_req.as_ref().unwrap_or(req)));
+            };
+            let reread = if gemini::needs_policy_input(raw) {
+                gemini::policy_input(&req.model, raw)
+            } else {
+                gemini::translate(&req.model, req.is_streaming(), raw)
+            };
+            match reread {
+                Ok(chat) => WholeText::Request(Cow::Owned(chat)),
+                Err(_) => WholeText::raw_request(&req.model, raw),
             }
+        },
+        |g, (req, native, _)| match native {
+            Some(raw) => gemini::redact(g, raw),
             None => crate::redact::redact_chat_format(g, req),
         },
     )
     .await;
+    // Everything downstream reads `req`: semantic routing, the cache keys and
+    // the captured content, so it carries the masks before any of them runs.
+    if let Some(raw) = native_body.as_ref().filter(|_| screened.rewritten) {
+        *req = gemini::translate(&req.model, req.is_streaming(), raw).map_err(&with_model)?;
+    }
+    let input_verdict = screened.verdict;
     match input_verdict {
         GuardrailVerdict::Allow => {}
         GuardrailVerdict::Block {
@@ -2057,24 +2069,6 @@ async fn dispatch(
         }
     }
 
-    // #932: mask-action PII rules rewrite the request in place AFTER the
-    // block check passes and BEFORE any downstream use — the semantic-
-    // routing embedding, the cache-key fingerprint, and the upstream
-    // dispatch all see the masked text, so the matched values never leave
-    // the gateway.
-    if let Some(raw) = native_body.as_mut() {
-        let counts = gemini::redact(resolved_chain.as_ref(), raw);
-        native_rewritten |= !counts.is_empty();
-        crate::redact::merge_counts(redactions_out, counts);
-        if native_rewritten {
-            *req = gemini::translate(&req.model, req.is_streaming(), raw).map_err(&with_model)?;
-        }
-    } else {
-        crate::redact::merge_counts(
-            redactions_out,
-            crate::redact::redact_chat_format(resolved_chain.as_ref(), req),
-        );
-    }
     crate::usage_attr::note_failure_request(snapshot, || captured_request_json(req));
 
     // Key-level budgets, decided from the pushed budget documents.
@@ -3253,21 +3247,19 @@ async fn dispatch(
                     .await;
                 // #448: a cache hit is client-visible output just like a
                 // fresh upstream response, so it must run output guardrails
-                // before being returned — not bypass them.
-                let (cached_verdict, hits) = resolved_chain
-                    .check_output_non_segment_observed(&cached)
-                    .await;
-                monitor_hits_out.extend(hits);
-                let cached_verdict = crate::redact::moderate_body(
+                // before being returned — not bypass them. Entries are stored
+                // masked (see the write below), but entries written before a
+                // rule was added/tightened must still be masked here.
+                let cached_verdict = crate::redact::screen_response(
                     resolved_chain.as_ref(),
-                    crate::redact::Direction::Output,
-                    None,
-                    cached_verdict,
+                    &mut cached,
                     redactions_out,
                     monitor_hits_out,
-                    |g| crate::redact::redact_chat_response(g, &mut cached),
+                    crate::redact::chat_response_whole_text,
+                    crate::redact::redact_chat_response,
                 )
-                .await;
+                .await
+                .verdict;
                 match cached_verdict {
                     GuardrailVerdict::Block {
                         reason,
@@ -3294,14 +3286,6 @@ async fn dispatch(
                     }
                     _ => {}
                 }
-                // #932: cache hits are client-visible output like a fresh
-                // upstream response — mask them too. Entries are stored
-                // masked (see the write below), but entries written before
-                // a rule was added/tightened must still be caught here.
-                crate::redact::merge_counts(
-                    redactions_out,
-                    crate::redact::redact_chat_response(resolved_chain.as_ref(), &mut cached),
-                );
                 let prompt = cached.usage.prompt_tokens as u64;
                 let completion = cached.usage.completion_tokens as u64;
                 let total = cached.usage.total_tokens as u64;
@@ -3896,20 +3880,16 @@ async fn dispatch(
         .commit_tokens(aisix_ratelimit::TokenCharge::new(total, usage_estimated))
         .await;
 
-    let (output_verdict, hits) = resolved_chain
-        .check_output_non_segment_observed(&upstream)
-        .await;
-    monitor_hits_out.extend(hits);
-    let output_verdict = crate::redact::moderate_body(
+    let output_verdict = crate::redact::screen_response(
         resolved_chain.as_ref(),
-        crate::redact::Direction::Output,
-        None,
-        output_verdict,
+        &mut upstream,
         redactions_out,
         monitor_hits_out,
-        |g| crate::redact::redact_chat_response(g, &mut upstream),
+        crate::redact::chat_response_whole_text,
+        crate::redact::redact_chat_response,
     )
-    .await;
+    .await
+    .verdict;
     match output_verdict {
         GuardrailVerdict::Allow => {}
         GuardrailVerdict::Block {
@@ -3990,14 +3970,8 @@ async fn dispatch(
         }
     }
 
-    // #932: mask-action PII rules rewrite the response AFTER the block
-    // check passes and BEFORE the cache write below, so cached entries
-    // are stored masked — the matched values don't persist at rest.
-    crate::redact::merge_counts(
-        redactions_out,
-        crate::redact::redact_chat_response(resolved_chain.as_ref(), &mut upstream),
-    );
-
+    // `upstream` is masked by here, before the cache write below, so cached
+    // entries are stored masked — the matched values don't persist at rest.
     let prior_usage = headroom
         .as_ref()
         .and_then(|_| crate::attribution::headroom_usage());
@@ -5125,20 +5099,16 @@ async fn dispatch_ensemble(
     // would double-count the judge AND still miss the panel.
     let mut ensemble_redactions = input_redactions.clone();
     let mut ensemble_monitor_hits = input_monitor_hits.clone();
-    let (ensemble_verdict, hits) = resolved_chain
-        .check_output_non_segment_observed(&outcome.response)
-        .await;
-    ensemble_monitor_hits.extend(hits);
-    let ensemble_verdict = crate::redact::moderate_body(
+    let ensemble_verdict = crate::redact::screen_response(
         resolved_chain.as_ref(),
-        crate::redact::Direction::Output,
-        None,
-        ensemble_verdict,
+        &mut outcome.response,
         &mut ensemble_redactions,
         &mut ensemble_monitor_hits,
-        |g| crate::redact::redact_chat_response(g, &mut outcome.response),
+        crate::redact::chat_response_whole_text,
+        crate::redact::redact_chat_response,
     )
-    .await;
+    .await
+    .verdict;
     match ensemble_verdict {
         GuardrailVerdict::Allow => {}
         GuardrailVerdict::Block {
@@ -5182,14 +5152,8 @@ async fn dispatch_ensemble(
             }
         }
     }
-    // Allow / Bypass continuation: mask the synthesized answer (#932) —
-    // the check above ran on the original text, the client gets the masked
-    // one — then emit the (non-blocked) sub-call events with the final
-    // bypass value (which an output bypass above may have set).
-    crate::redact::merge_counts(
-        &mut ensemble_redactions,
-        crate::redact::redact_chat_response(resolved_chain.as_ref(), &mut outcome.response),
-    );
+    // Allow / Bypass continuation: emit the (non-blocked) sub-call events
+    // with the final bypass value (which an output bypass above may have set).
     crate::attribution::settle_ensemble();
     emit_subcalls(
         &outcome,
@@ -7169,44 +7133,19 @@ where
                     // guardrail. Window mode keeps only the current window
                     // (bounded memory); other modes accumulate the whole
                     // response in content_buffer. No-op without a guardrail.
-                    // A streamed `refusal` reaches the caller beside the
-                    // content, so it is scanned with it.
-                    let refusal = chunk.delta.extra.get("refusal").and_then(|r| r.as_str());
-                    let channels = [
-                        (ChoiceTexts::CONTENT, chunk.delta.content.as_deref()),
-                        (ChoiceTexts::REFUSAL, refusal),
-                    ];
                     if cap_released {
                         // Past a fail-open cap the rest goes out unscanned.
                     } else if let Some(w) = window.as_mut() {
                         w.push_text(&chunk);
                     } else if let Some(buf) = content_buffer.as_mut() {
-                        for (channel, text) in channels {
-                            if let Some(text) = text {
-                                buf.push(chunk.choice_index, channel, text);
-                            }
-                        }
+                        buf.push_answer(&chunk);
                     }
                     // #448 streaming parity: collect tool-call name + arguments
                     // for the output guardrail. `delta.tool_calls` streams as
                     // partial JSON objects; concatenate their text WITHOUT a
                     // separator so a literal split across deltas reassembles.
-                    // A legacy `delta.function_call` is one more call, in
-                    // the shape of a tool-call delta. Each call is its own
-                    // channel of its choice.
-                    let legacy_call = chunk
-                        .delta
-                        .extra
-                        .get("function_call")
-                        .map(|f| serde_json::json!({"function": f}));
-                    let calls: Vec<(u64, &serde_json::Value)> = chunk
-                        .delta
-                        .tool_calls
-                        .iter()
-                        .flatten()
-                        .map(|tc| (tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0), tc))
-                        .chain(legacy_call.as_ref().map(|tc| (u64::MAX, tc)))
-                        .collect();
+                    // Each call is its own channel of its choice.
+                    let calls = crate::chunk_window::chunk_calls(&chunk);
                     if let (false, Some(buf), false, false) = (
                         calls.is_empty(),
                         tool_calls_buf.as_mut(),
@@ -7214,7 +7153,7 @@ where
                         tool_calls_overflowed,
                     ) {
                         for (channel, tc) in calls {
-                            let parts = crate::chunk_window::tool_call_parts(tc);
+                            let parts = crate::chunk_window::tool_call_parts(&tc);
                             if let Some((cap, _)) = window_tool_calls_cap {
                                 if buf.len() + parts.len() > cap {
                                     tool_calls_overflowed = true;
@@ -7575,38 +7514,64 @@ where
                     // Each window member scans what it has not; otherwise the
                     // whole response. Consulted with no text as well: a
                     // `custom` row decides for itself.
-                    let rest = match window.as_mut() {
-                        Some(w) => w.scan_rest(&tc_part, &synth).await,
+                    let mut seg_counts = crate::redact::RedactionCounts::new();
+                    let mut seg_hits = Vec::new();
+                    let verdict = match window.as_mut() {
+                        Some(w) => {
+                            let rest = w.scan_rest(&tc_part, &synth).await;
+                            // The segment pass still reads text a member holds
+                            // even when no member had anything left to scan.
+                            if rest.is_some() || crate::chunk_window::holds_text(&pending) {
+                                let (verdict, hits) = rest.unwrap_or((
+                                    aisix_guardrails::GuardrailVerdict::Allow,
+                                    Vec::new(),
+                                ));
+                                guard.comp().monitor_hits.extend(hits);
+                                let verdict = crate::redact::moderate_body(
+                                    ctx.chain.as_ref(),
+                                    crate::redact::Direction::Output,
+                                    None,
+                                    verdict,
+                                    &mut seg_counts,
+                                    &mut seg_hits,
+                                    |g| crate::redact::redact_chat_chunks(g, &mut pending),
+                                )
+                                .await;
+                                Some(verdict)
+                            } else {
+                                None
+                            }
+                        }
                         None => {
                             let none = ChoiceTexts::default();
                             let whole = whole_scan_response(
-                                guard.comp(),
+                                synth(String::new()),
                                 content_buffer.as_ref().unwrap_or(&none),
                                 tool_calls_buf.as_ref().unwrap_or(&none),
                                 "",
                             );
-                            Some(ctx.chain.check_output_non_segment_observed(&whole).await)
+                            let screened = crate::redact::screen_response(
+                                ctx.chain.as_ref(),
+                                &mut (&mut pending, whole),
+                                &mut seg_counts,
+                                &mut seg_hits,
+                                |(pending, whole), rewritten| {
+                                    if !rewritten {
+                                        return crate::redact::chat_response_whole_text(whole, false);
+                                    }
+                                    let (content, calls) =
+                                        crate::chunk_window::held_texts(pending.iter());
+                                    crate::redact::WholeText::Response(Cow::Owned(
+                                        whole_scan_response(synth(String::new()), &content, &calls, ""),
+                                    ))
+                                },
+                                |g, (pending, _)| crate::redact::redact_chat_chunks(g, pending),
+                            )
+                            .await;
+                            Some(screened.verdict)
                         }
                     };
-                    // The segment pass still reads text a member holds even
-                    // when no member had anything left to scan.
-                    let held_text = crate::chunk_window::holds_text(&pending);
-                    let blocked = if rest.is_some() || held_text {
-                        let (verdict, hits) =
-                            rest.unwrap_or((aisix_guardrails::GuardrailVerdict::Allow, Vec::new()));
-                        guard.comp().monitor_hits.extend(hits);
-                        let mut seg_counts = crate::redact::RedactionCounts::new();
-                        let mut seg_hits = Vec::new();
-                        let verdict = crate::redact::moderate_body(
-                            ctx.chain.as_ref(),
-                            crate::redact::Direction::Output,
-                            None,
-                            verdict,
-                            &mut seg_counts,
-                            &mut seg_hits,
-                            |g| crate::redact::redact_chat_chunks(g, &mut pending),
-                        )
-                        .await;
+                    let blocked = if let Some(verdict) = verdict {
                         guard.comp().monitor_hits.extend(seg_hits);
                         // A remote mask rewrote the held chunks; the capture
                         // reads them as they go out.
@@ -7648,11 +7613,11 @@ where
                         false
                     };
                     if !blocked {
-                        // #932: the whole response is held here, so mask-
-                        // action PII rules rewrite the held chunks before
-                        // anything reaches the wire (channel reassembly —
-                        // a masked span can cross chunk boundaries).
-                        if let Some(ctx) = output_guardrail.as_ref() {
+                        // #932: mask-action PII rules rewrite the held chunks
+                        // before anything reaches the wire (channel reassembly
+                        // — a masked span can cross chunk boundaries). Without
+                        // a window the screening above did.
+                        if window.is_some() {
                             let counts =
                                 crate::redact::redact_chat_chunks(ctx.chain.as_ref(), &mut pending);
                             crate::redact::merge_counts(
@@ -7678,7 +7643,7 @@ where
                 // EndOfStreamCheck: scan content + tool-call text (#448 parity).
                 let none = ChoiceTexts::default();
                 let calls = tool_calls_buf.as_ref().unwrap_or(&none);
-                let synthesized = whole_scan_response(guard.comp(), content, calls, "");
+                let synthesized = whole_scan_response(stream_scan_response(guard.comp())(String::new()), content, calls, "");
                 // Every kind that reads slots judges the ones the buffered
                 // branch's mask walker would rewrite, not the joined text
                 // above (#1027), so a monitor observes what `block` would do.
@@ -7798,9 +7763,10 @@ fn stream_scan_response(comp: &StreamCompletion) -> impl Fn(String) -> ChatRespo
 }
 
 /// What the output guardrails read of a streamed response at its end: a
-/// message per choice, and `extra` with the first.
+/// message per choice, and `extra` with the first. `frame` carries what is not
+/// text.
 fn whole_scan_response(
-    comp: &StreamCompletion,
+    frame: ChatResponse,
     content: &ChoiceTexts,
     calls: &ChoiceTexts,
     extra: &str,
@@ -7814,7 +7780,7 @@ fn whole_scan_response(
     ChatResponse {
         message,
         more_choices,
-        ..stream_scan_response(comp)(String::new())
+        ..frame
     }
 }
 
@@ -8028,12 +7994,9 @@ where
                 // A whole-response scan reads each candidate's text and each
                 // tool call; a window reads the frames themselves.
                 if output_guardrail.is_some() && window.is_none() && !released {
-                    if let Some(text) = chunk.delta.content.as_deref() {
-                        content.push(chunk.choice_index, ChoiceTexts::CONTENT, text);
-                    }
-                    for tc in chunk.delta.tool_calls.iter().flatten() {
-                        let channel = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
-                        let parts = crate::chunk_window::tool_call_parts(tc);
+                    content.push_answer(chunk);
+                    for (channel, tc) in crate::chunk_window::chunk_calls(chunk) {
+                        let parts = crate::chunk_window::tool_call_parts(&tc);
                         tool_calls.push_call(chunk.choice_index, channel, parts);
                     }
                 }
@@ -8276,27 +8239,42 @@ where
             } else if hold_back {
                 // `buffer_full`: scan the whole response, then mask and
                 // release it.
-                let whole = whole_scan_response(guard.comp(), &content, &tool_calls, &partial_args.text());
-                let (verdict, hits) = ctx.chain.check_output_non_segment_observed(&whole).await;
-                guard.comp().monitor_hits.extend(hits);
+                let synth = stream_scan_response(guard.comp());
+                let whole = whole_scan_response(
+                    synth(String::new()),
+                    &content,
+                    &tool_calls,
+                    &partial_args.text(),
+                );
                 let mut seg_counts = crate::redact::RedactionCounts::new();
                 let mut seg_hits = Vec::new();
-                let verdict = crate::redact::moderate_body(
+                let verdict = crate::redact::screen_response(
                     ctx.chain.as_ref(),
-                    crate::redact::Direction::Output,
-                    None,
-                    verdict,
+                    &mut (&mut held, whole),
                     &mut seg_counts,
                     &mut seg_hits,
-                    |g| match gemini::native::redact_frames(g, &held) {
+                    |(held, whole), rewritten| {
+                        if !rewritten {
+                            return crate::redact::chat_response_whole_text(whole, false);
+                        }
+                        let (content, calls, partial) = gemini::native::held_texts(held);
+                        crate::redact::WholeText::Response(Cow::Owned(whole_scan_response(
+                            synth(String::new()),
+                            &content,
+                            &calls,
+                            &partial.text(),
+                        )))
+                    },
+                    |g, (held, _)| match gemini::native::redact_frames(g, held) {
                         Some((rewritten, counts)) => {
-                            held = rewritten;
+                            **held = rewritten;
                             counts
                         }
                         None => crate::redact::RedactionCounts::new(),
                     },
                 )
-                .await;
+                .await
+                .verdict;
                 {
                     let comp = guard.comp();
                     comp.monitor_hits.extend(seg_hits);
@@ -8320,12 +8298,6 @@ where
                                 comp.bypass_reason = reason;
                             }
                         }
-                        if let Some((rewritten, counts)) =
-                            gemini::native::redact_frames(ctx.chain.as_ref(), &held)
-                        {
-                            held = rewritten;
-                            crate::redact::merge_counts(&mut guard.comp().redacted_entity_counts, counts);
-                        }
                         if content_cap.is_some() {
                             let text = gemini::native::frames_text(&held);
                             push_capture(&mut guard.comp().response_text, content_cap, &text);
@@ -8338,7 +8310,12 @@ where
                 }
             } else {
                 // A chain that does not hold: one check of what went out.
-                let whole = whole_scan_response(guard.comp(), &content, &tool_calls, &partial_args.text());
+                let whole = whole_scan_response(
+                    stream_scan_response(guard.comp())(String::new()),
+                    &content,
+                    &tool_calls,
+                    &partial_args.text(),
+                );
                 let segments = crate::redact::collect_segments(|g| {
                     ChoiceTexts::offer(&content, &tool_calls, g);
                     partial_args.offer(g);

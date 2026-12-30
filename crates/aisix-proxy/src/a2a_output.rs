@@ -14,6 +14,7 @@
 //! its update carries neither flag, and at every event that ends the stream: a client reads no further than that,
 //! and an agent may leave the connection open behind it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -28,7 +29,7 @@ use crate::error::ProxyError;
 use crate::guardrail_stream::{guardrail_name_field, synth_chat_response};
 use crate::held_content::{HeldBuffer, HeldBytes};
 use crate::json_splice::PathSeg;
-use crate::redact::{collect_segments, merge_counts, Direction, RedactionCounts};
+use crate::redact::{collect_segments, merge_counts, Direction, RedactionCounts, WholeText};
 use crate::sse_window::{distribute, FrameClass, FrameEnd, FrameWindow, Logprobs, TextSlot};
 
 /// The `model` an A2A scan names: the endpoint resolves none.
@@ -198,46 +199,54 @@ async fn screen(
     contents: &[Content],
     found: &mut Findings,
 ) -> Option<Block> {
-    let text = scan_text(envelope, contents);
-    let (verdict, hits) = if dir.is_input() {
-        let chat = aisix_gateway::ChatFormat::new(
-            SCAN_MODEL,
-            vec![aisix_gateway::ChatMessage::user(text)],
-        );
-        chain.check_input_non_segment_observed(&chat).await
-    } else {
-        chain
-            .check_output_non_segment_observed(&synth_chat_response(SCAN_MODEL, text))
-            .await
-    };
-    found.hits.extend(hits);
-    let pieces = separate_pieces(contents);
-    let apart = pieces
-        .iter()
-        .map(|piece| scan_text(envelope, std::slice::from_ref(piece)))
-        .filter(|text| !text.is_empty())
-        .map(|text| ScanSegment {
-            text,
-            role: SegmentRole::ScanOnly,
-            in_latest_turn: true,
-        })
-        .collect();
-    let verdict = crate::redact::moderate_body_local_extra(
-        chain,
-        dir,
-        dir.is_input().then_some(SCAN_MODEL),
-        verdict,
-        &mut found.redactions,
-        &mut found.hits,
-        apart,
-        |g| walk(g, dir, envelope, contents),
-    )
-    .await;
-    let block = Block::of(verdict);
-    if block.is_none() {
-        merge_counts(&mut found.redactions, mask(chain, dir, envelope, contents));
+    let steps = chain.steps(dir.is_input());
+    let mut settled = GuardrailVerdict::Allow;
+    for step in crate::redact::in_steps(chain, &steps) {
+        let pieces = separate_pieces(contents);
+        let apart = pieces
+            .iter()
+            .map(|piece| scan_text(envelope, std::slice::from_ref(piece)))
+            .filter(|text| !text.is_empty())
+            .map(|text| ScanSegment {
+                text,
+                role: SegmentRole::ScanOnly,
+                in_latest_turn: true,
+            })
+            .collect();
+        let verdict = crate::redact::Screening {
+            chain: step,
+            dir,
+            model: dir.is_input().then_some(SCAN_MODEL),
+            signed: Vec::new(),
+            unreleased: apart,
+            joined: false,
+            redactions: &mut found.redactions,
+            monitor_hits: &mut found.hits,
+        }
+        .run(
+            envelope,
+            |envelope, _| {
+                let text = scan_text(envelope, contents);
+                if dir.is_input() {
+                    WholeText::Request(Cow::Owned(aisix_gateway::ChatFormat::new(
+                        SCAN_MODEL,
+                        vec![aisix_gateway::ChatMessage::user(text)],
+                    )))
+                } else {
+                    WholeText::Response(Cow::Owned(synth_chat_response(SCAN_MODEL, text)))
+                }
+            },
+            |g, envelope| walk(g, dir, envelope, contents),
+        )
+        .await
+        .verdict;
+        settled = settled.merged_with(verdict);
+        if settled.is_block() {
+            break;
+        }
+        merge_counts(&mut found.redactions, walk(step, dir, envelope, &pieces));
     }
-    block
+    Block::of(settled)
 }
 
 /// Screen the caller's message. A refused request is left as the content
@@ -781,58 +790,73 @@ impl OutputRelay {
     async fn settle(&mut self, out: &mut Vec<Value>) -> Option<Block> {
         let synth = |text| synth_chat_response(SCAN_MODEL, text);
         let fresh = self.fresh_hold();
-        let (mut window, mut raw, verdict, hits, _share) = match &mut self.mode {
+        let (raw, verdict, _share) = match &mut self.mode {
             Mode::Window(window) => {
                 if !window.saw_output() {
                     return None;
                 }
                 let rest = window.scan_rest(synth).await;
                 merge_counts(&mut self.found.redactions, window.take_counts());
-                let (raw, share) = window.take_held_counted();
+                let (mut raw, share) = window.take_held_counted();
                 let (verdict, hits) = rest.unwrap_or((GuardrailVerdict::Allow, Vec::new()));
-                let Mode::Window(window) = std::mem::replace(&mut self.mode, fresh) else {
+                self.found.hits.extend(hits);
+                let Mode::Window(mut window) = std::mem::replace(&mut self.mode, fresh) else {
                     unreachable!("matched above")
                 };
-                (Some(window), raw, verdict, hits, share)
+                let mut redact = |g: &dyn Guardrail| {
+                    let rewritten = window.redact_frames(&raw, g);
+                    rewritten.map_or_else(RedactionCounts::new, |(bytes, counts)| {
+                        raw = bytes;
+                        counts
+                    })
+                };
+                let verdict = crate::redact::moderate_body(
+                    self.chain.as_ref(),
+                    Direction::Output,
+                    None,
+                    verdict,
+                    &mut self.found.redactions,
+                    &mut self.found.hits,
+                    &mut redact,
+                )
+                .await;
+                if !verdict.is_block() {
+                    let counts = redact(self.chain.as_ref());
+                    merge_counts(&mut self.found.redactions, counts);
+                }
+                (raw, verdict, share)
             }
             Mode::Buffer { raw, share, .. } => {
                 if raw.is_empty() {
                     return None;
                 }
-                let raw = std::mem::take(raw);
+                let mut raw = std::mem::take(raw);
                 let share = std::mem::take(share);
                 self.mode = fresh;
-                let text = crate::sse_window::read_held(&raw, classify).scan_text();
-                let (verdict, hits) = self
-                    .chain
-                    .check_output_non_segment_observed(&synth(text))
-                    .await;
-                (None, raw, verdict, hits, share)
+                let verdict = crate::redact::screen_response(
+                    self.chain.as_ref(),
+                    &mut raw,
+                    &mut self.found.redactions,
+                    &mut self.found.hits,
+                    |raw, _| {
+                        let text = crate::sse_window::read_held(raw, classify).scan_text();
+                        WholeText::Response(Cow::Owned(synth(text)))
+                    },
+                    |g, raw| {
+                        let rewritten = crate::sse_window::redact_frames(raw, classify, g);
+                        rewritten.map_or_else(RedactionCounts::new, |(bytes, counts)| {
+                            *raw = bytes;
+                            counts
+                        })
+                    },
+                )
+                .await
+                .verdict;
+                (raw, verdict, share)
             }
             Mode::Observe(_) | Mode::Live => return None,
         };
         self.ran = true;
-        self.found.hits.extend(hits);
-        let mut redact = |raw: &mut Vec<u8>, g: &dyn Guardrail| {
-            let rewritten = match &mut window {
-                Some(window) => window.redact_frames(raw, g),
-                None => crate::sse_window::redact_frames(raw, classify, g),
-            };
-            rewritten.map_or_else(RedactionCounts::new, |(bytes, counts)| {
-                *raw = bytes;
-                counts
-            })
-        };
-        let verdict = crate::redact::moderate_body(
-            self.chain.as_ref(),
-            Direction::Output,
-            None,
-            verdict,
-            &mut self.found.redactions,
-            &mut self.found.hits,
-            |g| redact(&mut raw, g),
-        )
-        .await;
         if let Some(block) = Block::of(verdict) {
             // Back where a refusal reads what never went out.
             self.mode = Mode::Buffer {
@@ -842,8 +866,6 @@ impl OutputRelay {
             };
             return Some(block);
         }
-        let counts = redact(&mut raw, self.chain.as_ref());
-        merge_counts(&mut self.found.redactions, counts);
         self.unwrap(&raw, out);
         self.all_released();
         None

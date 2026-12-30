@@ -54,6 +54,29 @@ impl ChainMember {
             self.guardrail.runs_on_output()
         }
     }
+
+    /// Where a step runs this member ([`Guardrail::steps`]): the whole-text
+    /// checks first, then the local segment checks, then the remote pass.
+    fn pass(&self) -> u8 {
+        if self.guardrail.moderates_segments() {
+            2
+        } else if self.guardrail.checks_local_segments() {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Whether what follows this member may have to read another text than it
+    /// was given.
+    fn may_rewrite(&self, input: bool) -> bool {
+        self.guardrail.moderates_segments()
+            || if input {
+                self.guardrail.redacts_input()
+            } else {
+                self.guardrail.redacts_output()
+            }
+    }
 }
 
 #[derive(Clone)]
@@ -81,21 +104,13 @@ pub struct GuardrailChain {
     audit: Option<Arc<GuardrailAuditLog>>,
 }
 
-/// Which members a check fold asks, and how.
+/// How a check fold asks its members.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asked {
-    All,
-    /// All, at a call site with no channel to write a mask back: what a mask
-    /// is asked for is recorded as `mask_unsupported`.
+    Plain,
+    /// At a call site with no channel to write a mask back: what a mask is
+    /// asked for is recorded as `mask_unsupported`.
     Unmaskable,
-    /// Those that do not answer by a segment pass.
-    BesideSegments,
-}
-
-impl Asked {
-    fn asks(self, m: &ChainMember) -> bool {
-        self != Self::BesideSegments || !m.guardrail.judged_by_segments()
-    }
 }
 
 /// The message window each member reads, resolved once per fold.
@@ -396,11 +411,7 @@ impl GuardrailChain {
         let mut bypass: Option<String> = None;
         let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
         let narrowed = latest_turn_view_if_needed(&self.members, req);
-        for m in self
-            .members
-            .iter()
-            .filter(|m| m.applies(true) && asked.asks(m))
-        {
+        for m in self.members.iter().filter(|m| m.applies(true)) {
             let started = Instant::now();
             let input = member_input(m, req, &narrowed);
             let (verdict, member_hits, unplaced) = if asked == Asked::Unmaskable {
@@ -469,11 +480,7 @@ impl GuardrailChain {
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
         let mut bypass: Option<String> = None;
         let mut hits: Vec<GuardrailMonitorHit> = Vec::new();
-        for m in self
-            .members
-            .iter()
-            .filter(|m| m.applies(false) && asked.asks(m))
-        {
+        for m in self.members.iter().filter(|m| m.applies(false)) {
             let started = Instant::now();
             let (verdict, member_hits, unplaced) = if asked == Asked::Unmaskable {
                 let outcome = m.guardrail.check_output_unmaskable(resp).await;
@@ -524,25 +531,6 @@ impl GuardrailChain {
             None => GuardrailVerdict::Allow,
         };
         (verdict, hits)
-    }
-
-    /// [`Guardrail::check_input_observed`] over the members that do not
-    /// answer by a segment pass, for a call site that runs both passes
-    /// beside it ([`Guardrail::check_local_segments`],
-    /// [`Guardrail::moderate_joined_segments`]).
-    pub async fn check_input_beside_segments(
-        &self,
-        req: &ChatFormat,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_input_observed(req, Asked::BesideSegments).await
-    }
-
-    /// [`Self::check_input_beside_segments`] for the response side.
-    pub async fn check_output_beside_segments(
-        &self,
-        resp: &ChatResponse,
-    ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_output_observed(resp, Asked::BesideSegments).await
     }
 
     /// Record what an enforcing mask member matched at a call site that
@@ -943,6 +931,43 @@ impl Guardrail for GuardrailChain {
             .collect()
     }
 
+    fn judges_whole_text(&self, input: bool) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.guardrail.judges_whole_text(input))
+    }
+
+    fn steps(&self, input: bool) -> Vec<Arc<dyn Guardrail>> {
+        let mut steps: Vec<Vec<ChainMember>> = Vec::new();
+        let mut last: Option<&ChainMember> = None;
+        for m in self.members.iter().filter(|m| m.applies(input)) {
+            match (last, steps.last_mut()) {
+                (Some(before), Some(step))
+                    if !before.may_rewrite(input) && before.pass() <= m.pass() =>
+                {
+                    step.push(m.clone())
+                }
+                _ => steps.push(vec![m.clone()]),
+            }
+            last = Some(m);
+        }
+        if steps.len() < 2 {
+            return Vec::new();
+        }
+        steps
+            .into_iter()
+            .map(|members| {
+                Arc::new(GuardrailChain {
+                    members,
+                    headroom: None,
+                    applied: Vec::new(),
+                    sink: self.sink.clone(),
+                    audit: self.audit.clone(),
+                }) as Arc<dyn Guardrail>
+            })
+            .collect()
+    }
+
     /// The earliest release point among the output members.
     fn stream_release_point(&self, text: &str, upto: usize) -> usize {
         self.members
@@ -1136,14 +1161,14 @@ impl Guardrail for GuardrailChain {
         &self,
         req: &ChatFormat,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_input_observed(req, Asked::All).await
+        self.fold_input_observed(req, Asked::Plain).await
     }
 
     async fn check_output_observed(
         &self,
         resp: &ChatResponse,
     ) -> (GuardrailVerdict, Vec<GuardrailMonitorHit>) {
-        self.fold_output_observed(resp, Asked::All).await
+        self.fold_output_observed(resp, Asked::Plain).await
     }
 
     async fn check_input_unmaskable(&self, req: &ChatFormat) -> SegmentsOutcome {

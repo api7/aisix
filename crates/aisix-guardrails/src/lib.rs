@@ -1559,6 +1559,28 @@ pub trait Guardrail: Send + Sync + 'static {
         self.moderates_segments() || self.checks_local_segments()
     }
 
+    /// Whether a member reads `input`'s side of the exchange as one text,
+    /// through the `check_*_non_segment` folds.
+    fn judges_whole_text(&self, input: bool) -> bool {
+        let runs = if input {
+            self.runs_on_input()
+        } else {
+            self.runs_on_output()
+        };
+        runs && !self.judged_by_segments()
+    }
+
+    /// The chain cut into the steps a call site runs one after the other so
+    /// that its members apply in chain order: a step's passes (the
+    /// `check_*_non_segment` fold, the local segment check, the remote
+    /// segment pass, the local masks) come in the order of its members, and
+    /// a member that may rewrite the text ends its step, so the next one
+    /// reads what it left. Empty when the whole chain is one step, which is
+    /// also what a guardrail that is no chain is.
+    fn steps(&self, _input: bool) -> Vec<std::sync::Arc<dyn Guardrail>> {
+        Vec::new()
+    }
+
     /// `check_input` minus segment-moderating and local-segment members —
     /// used by call sites that ALSO run [`Self::moderate_input_segments`]
     /// and [`Self::check_local_segments`], so a member isn't consulted

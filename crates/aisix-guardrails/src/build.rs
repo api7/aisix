@@ -1558,6 +1558,14 @@ impl Guardrail for LiveGuardrailChain {
         self.current().stream_window_members()
     }
 
+    fn judges_whole_text(&self, input: bool) -> bool {
+        self.current().judges_whole_text(input)
+    }
+
+    fn steps(&self, input: bool) -> Vec<Arc<dyn Guardrail>> {
+        self.current().steps(input)
+    }
+
     fn runs_on_output(&self) -> bool {
         self.current().runs_on_output()
     }

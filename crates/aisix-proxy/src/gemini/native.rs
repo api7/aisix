@@ -1480,6 +1480,28 @@ pub(crate) fn push_partial_args_text(raw: &[u8], text: &mut PartialArgsText) {
     }
 }
 
+/// What a scan of the whole response reads of the native frames in `raw`: the
+/// answer text, the tool calls, and the arguments streamed as `partialArgs`.
+pub(crate) fn held_texts(
+    raw: &[u8],
+) -> (
+    crate::chunk_window::ChoiceTexts,
+    crate::chunk_window::ChoiceTexts,
+    PartialArgsText,
+) {
+    let mut next_tool = HashMap::new();
+    let mut held = Vec::new();
+    for payload in crate::redact::sse_frame_payloads(raw) {
+        if let Ok(v) = serde_json::from_str::<Value>(payload.trim()) {
+            held.extend(chunks(&v, &mut next_tool).unwrap_or_default());
+        }
+    }
+    let (content, calls) = crate::chunk_window::held_texts(&held);
+    let mut partial = PartialArgsText::default();
+    push_partial_args_text(raw, &mut partial);
+    (content, calls, partial)
+}
+
 /// The answer text the frames of `raw` carry, in order.
 pub(crate) fn frames_text(raw: &[u8]) -> String {
     crate::sse_window::split_frames(raw)
