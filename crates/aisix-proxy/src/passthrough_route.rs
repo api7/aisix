@@ -3547,9 +3547,13 @@ fn append_tool_output_element(
         return append_raw_string_value(out, raw);
     }
     if raw_is_object(raw) {
-        append_raw_top_level_strings(out, raw.get().as_bytes(), "text")?;
-        let is_part = |value| crate::responses::is_tool_output_part(&value);
-        if serde_json::from_str(raw.get()).is_ok_and(is_part) {
+        let is_part = serde_json::from_str(raw.get())
+            .is_ok_and(|value| crate::responses::is_tool_output_part(&value));
+        // Read by value below, a repeated `text` would show only its last.
+        if is_part || raw_top_level_values(raw.get().as_bytes(), "text")?.len() > 1 {
+            append_raw_top_level_strings(out, raw.get().as_bytes(), "text")?;
+        }
+        if is_part {
             return Some(());
         }
     }

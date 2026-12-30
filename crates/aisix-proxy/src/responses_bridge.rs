@@ -998,13 +998,11 @@ fn function_call_output_to_chat(output: &Value) -> ChatContent {
 }
 
 /// Whether one array element is a Responses content part rather than a
-/// member of a plain JSON array: a bare string, a typed part this bridge
-/// maps, or anything carrying a `text` member.
+/// member of a plain JSON array: a bare string, or a typed part this bridge
+/// maps. A record is not one for having a `text` member: its other members
+/// are part of what the tool returned.
 pub(crate) fn is_content_part(item: &Value) -> bool {
     if item.is_string() {
-        return true;
-    }
-    if item.get("text").is_some_and(Value::is_string) {
         return true;
     }
     matches!(
@@ -5341,6 +5339,24 @@ mod tests {
             chat.messages.last().unwrap().content.as_deref(),
             Some("rows:\n42\n{\"total\":3}\nplain")
         );
+
+        // A record keeps all of its members when one of them is `text`.
+        let hit = json!({"text": "21C", "source": "kb"});
+        let both = json!([{"type": "input_text", "text": "rows:"}, hit]);
+        for (output, expected) in [
+            (json!([hit]), r#"[{"text":"21C","source":"kb"}]"#),
+            (both, "rows:\n{\"text\":\"21C\",\"source\":\"kb\"}"),
+        ] {
+            let body = json!({
+                "model": "m",
+                "input": [call_item("c1"), {"type": "function_call_output", "call_id": "c1", "output": output}],
+            });
+            let chat = responses_request_to_chat("m", &body);
+            assert_eq!(
+                chat.messages.last().unwrap().content.as_deref(),
+                Some(expected)
+            );
+        }
 
         // An empty array is not a value worth serialising as "[]".
         let body = json!({

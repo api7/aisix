@@ -41,6 +41,14 @@ const SHAPES: Record<string, [string, Body]> = {
     call("function_call", { name: "lookup", arguments: "{}" }),
     call("function_call_output", { output: [{ mail: EMAIL }, { mail: null }] }),
   ),
+  "a function result that is a list of records with a text member": responses(
+    call("function_call", { name: "lookup", arguments: "{}" }),
+    call("function_call_output", { output: [{ text: "Refund policy", source: `kb/${EMAIL}` }] }),
+  ),
+  "a custom tool result that is an object with a text member": responses(
+    call("custom_tool_call", { name: "lookup", input: "go" }),
+    call("custom_tool_call_output", { output: { text: "Refund policy", source: { owner: EMAIL } } }),
+  ),
   "a function result of parts": responses(
     call("function_call", { name: "lookup", arguments: "{}" }),
     call("function_call_output", { output: [{ type: "input_text", text: EMAIL }, { type: "input_image", image_url: PIXEL }] }),
