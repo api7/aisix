@@ -779,7 +779,7 @@ impl RmcpBridge {
             }
             McpAuth::Unresolved(reason) => {
                 if !replaced {
-                    return Err(McpError::credential_failure(reason.as_str()).into());
+                    return Err(McpError::UnresolvedSecret(reason.clone()).into());
                 }
             }
             McpAuth::OAuth2(cfg) => {

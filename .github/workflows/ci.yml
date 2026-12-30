@@ -492,6 +492,14 @@ jobs:
         # skipping forever now that the main service is redis:8.
         image: redis:7-alpine
         ports: ["6377:6379"]
+      vault:
+        # A development server, in memory and unsealed, for the secret store
+        # cases. Each case writes below a path of its own.
+        image: hashicorp/vault:1.21.2
+        env:
+          VAULT_DEV_ROOT_TOKEN_ID: aisix-e2e-vault
+        ports: ["8200:8200"]
+        options: --cap-add=IPC_LOCK
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v8
@@ -539,6 +547,7 @@ jobs:
           # Redis makes the run fail when it does not answer.
           AISIX_E2E_REDIS: redis://127.0.0.1:6379
           AISIX_E2E_REDIS_PLAIN: redis://127.0.0.1:6377
+          AISIX_E2E_VAULT: http://127.0.0.1:8200
           # One entry per etcd service above. vitest derives maxWorkers
           # from this list (see tests/e2e/vitest.config.ts), and
           # harness/etcd.ts hands each fork its own entry.

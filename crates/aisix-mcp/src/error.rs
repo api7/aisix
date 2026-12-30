@@ -30,6 +30,11 @@ pub enum McpError {
     #[error("upstream user authorization failed: {0}")]
     UserOAuth(UserOAuthError),
 
+    /// The server's credential could not be read from its secret store. The
+    /// text names the store and is for the caller too.
+    #[error("{0}")]
+    UnresolvedSecret(String),
+
     /// As [`McpError::Request`], for an upstream that answered `401` after the
     /// session opened, which is worth telling apart when the caller's token
     /// can be refreshed.
@@ -135,6 +140,9 @@ impl McpError {
     pub fn tool_call_failure(&self) -> Option<ToolCallFailure> {
         match self {
             McpError::Upstream { failure, .. } => Some(failure.clone()),
+            McpError::UnresolvedSecret(reason) => {
+                Some(ToolCallFailure::CredentialUnavailable(reason.clone()))
+            }
             McpError::Unauthorized(_) => Some(ToolCallFailure::UpstreamStatus(401)),
             McpError::TokenExchange(error) => Some(ToolCallFailure::CredentialUnavailable(
                 error

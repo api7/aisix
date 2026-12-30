@@ -1,4 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 
@@ -1969,4 +1972,43 @@ describe("relay mode, with no provider offering a login", () => {
       `Bearer resource_metadata="${app.proxyUrl}/.well-known/oauth-protected-resource/mcp/main"`,
     );
   });
+});
+
+describe("a login client secret read from a secret store", () => {
+  test("refuses the sign-in while the value is missing and uses it once it is there", async () => {
+    const etcd = new EtcdClient();
+    if (!(await etcd.ping())) return;
+    const cp = await startMockControlPlane();
+    const provider = await startMockOidcProvider({ clientSecret: "login-secret" });
+    const upstream = await new OAuthMcpUpstream().start();
+    const secrets = await mkdtemp(join(tmpdir(), "aisix-e2e-login-"));
+    let app: SpawnedApp | undefined;
+    try {
+      app = await spawnApp({
+        extra: { managed: cp.managed, secrets: { file_dir: secrets } },
+        awaitProxyListener: false,
+      });
+      const seed = new SeedClient(etcd, `${app.etcdPrefix}/${cp.envId}`);
+      const referring = { ...provider, clientSecret: "$secret://file/login" };
+      await seedEnvironment(seed, app.proxyUrl, referring, upstream, upstream);
+      const main = `${app.proxyUrl}/mcp/main`;
+      const authorize = async () => {
+        const res = await fetch(authorizeUrl(main), { redirect: "manual" }).catch(() => undefined);
+        return res && { status: res.status, text: await res.text(), location: res.headers.get("location") ?? "" };
+      };
+      await waitConfigPropagation(async () => (await authorize())?.text.includes("mcp_oauth_misconfigured") ?? false);
+
+      await writeFile(join(secrets, "login"), "login-secret\n");
+      await waitConfigPropagation(async () => (await authorize())?.location.startsWith(provider.url) ?? false);
+      provider.claims = claimsOf("alice");
+      await signInByHand(main);
+      expect(provider.tokenRequests.map((r) => r.client_secret)).toEqual(["login-secret"]);
+    } finally {
+      await app?.exit();
+      await upstream.close();
+      await provider.close();
+      await cp.close();
+      await rm(secrets, { recursive: true });
+    }
+  }, 60_000);
 });

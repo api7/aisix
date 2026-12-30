@@ -15,6 +15,11 @@ pub enum A2aError {
     #[error("{0}")]
     Connect(A2aErrorDetail),
 
+    /// The agent's credential could not be read from its secret store, so
+    /// the agent was not contacted.
+    #[error("{0}")]
+    UnresolvedSecret(String),
+
     /// The upstream answered the JSON-RPC call with a non-success HTTP status.
     #[error("upstream A2A request failed: upstream returned HTTP {0}")]
     UpstreamStatus(u16),
@@ -74,13 +79,14 @@ impl A2aError {
     pub fn client_message(&self) -> std::borrow::Cow<'_, str> {
         match self {
             Self::Connect(detail) | Self::Request(detail) => detail.message.as_str().into(),
-            Self::UpstreamStatus(_) => self.to_string().into(),
+            Self::UnresolvedSecret(_) | Self::UpstreamStatus(_) => self.to_string().into(),
         }
     }
 
     /// No connection to the agent was made, so it received nothing.
     pub fn never_connected(&self) -> bool {
-        matches!(self, Self::Connect(detail) if detail.never_connected)
+        matches!(self, Self::UnresolvedSecret(_))
+            || matches!(self, Self::Connect(detail) if detail.never_connected)
     }
 
     pub fn diagnostic_message(&self) -> std::borrow::Cow<'_, str> {
@@ -90,7 +96,7 @@ impl A2aError {
                 .as_deref()
                 .unwrap_or(&detail.message)
                 .into(),
-            Self::UpstreamStatus(_) => self.to_string().into(),
+            Self::UnresolvedSecret(_) | Self::UpstreamStatus(_) => self.to_string().into(),
         }
     }
 }

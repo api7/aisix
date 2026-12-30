@@ -4,8 +4,6 @@
 //! does when its call fails, so the row's failure policy decides. Skipping
 //! the row instead would let through what it exists to stop.
 
-use std::sync::Arc;
-
 use aisix_core::models::{Guardrail as DomainGuardrail, GuardrailHookPoint, GuardrailKind};
 use aisix_gateway::{ChatFormat, ChatResponse};
 use async_trait::async_trait;
@@ -112,6 +110,8 @@ impl Guardrail for UnresolvedGuardrail {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use aisix_core::models::{SecretErrorClass, UnresolvedSecret};
     use aisix_gateway::{ChatMessage, FinishReason, UsageStats};
     use serde_json::{json, Value};

@@ -464,7 +464,7 @@ impl HttpBridge {
                 req.header(API_KEY_HEADER, key)
             }
             A2aAuth::Unresolved(reason) if !replaced => {
-                return Err(A2aError::Connect(reason.clone().into()));
+                return Err(A2aError::UnresolvedSecret(reason.clone()));
             }
             A2aAuth::Bearer(_) | A2aAuth::ApiKey(_) | A2aAuth::Unresolved(_) => req,
         };

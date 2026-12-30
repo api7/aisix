@@ -60,6 +60,7 @@ export {
 export { startMockControlPlane, type MockControlPlane, type StoreRecord } from "./managed-cp.js";
 export { OAuthMcpUpstream, type OAuthMcpUpstreamOptions } from "./upstream-oauth-mcp.js";
 export { startMockOidcProvider, type MockOidcProvider } from "./mock-oidc-provider.js";
+export { VaultClient } from "./vault.js";
 export { startPrefixStrippingProxy } from "./prefix-proxy.js";
 export {
   Browser,

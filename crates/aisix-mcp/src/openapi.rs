@@ -219,7 +219,7 @@ impl OpenApiBridge {
             | McpAuthType::OAuth2TokenExchange
                 if server.unresolved_secret.is_some() =>
             {
-                return Err(McpError::credential_failure(
+                return Err(McpError::UnresolvedSecret(
                     crate::bridge::unresolved_secret(server),
                 ));
             }
