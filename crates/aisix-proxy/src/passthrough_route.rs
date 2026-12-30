@@ -7081,6 +7081,52 @@ fn frame_capture_text(protocol: PassthroughProtocol, frame: &[u8], scan: &str) -
     scan.to_string()
 }
 
+/// Whether a stream speaks the protocol its request was detected as. The
+/// output guardrails read nothing of one that speaks another.
+#[derive(Default)]
+struct StreamReading {
+    own: bool,
+    foreign: bool,
+}
+
+impl StreamReading {
+    fn event(
+        &mut self,
+        protocol: PassthroughProtocol,
+        frame: &[u8],
+        event: Option<&serde_json::Value>,
+    ) {
+        let Some(event) = event.filter(|_| !self.own) else {
+            return;
+        };
+        let own = frame_in_band_error(protocol, event).is_some()
+            || match protocol {
+                PassthroughProtocol::Raw => true,
+                PassthroughProtocol::OpenaiChat | PassthroughProtocol::AnthropicMessages => {
+                    anthropic_stream_frame(event).is_some()
+                }
+                PassthroughProtocol::OpenaiCompletions => event.get("choices").is_some(),
+                PassthroughProtocol::OpenaiResponses => event["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("response.")),
+            }
+            || crate::redact::frame_payload(frame)
+                .is_some_and(|payload| image_event_has_no_text(payload.trim().as_bytes()));
+        self.own = own;
+        self.foreign |= !own;
+    }
+
+    /// Text a guardrail is given was read, whatever frame it came in.
+    fn text(&mut self, text: &StreamGuardrailText) {
+        self.own |= text.continuations.iter().any(|c| !c.text.is_empty())
+            || text.supplemental.iter().any(|value| !value.is_empty());
+    }
+
+    fn is_foreign(&self) -> bool {
+        self.foreign && !self.own
+    }
+}
+
 /// The SSE error frames appended when an output guardrail blocks mid-relay, in
 /// the protocol of the stream they end: what the typed endpoint of that
 /// protocol emits for the same refusal.
@@ -7409,6 +7455,7 @@ fn stream_response(
         // What the upstream's stream broke off on, before its end.
         let mut broken: Option<(aisix_gateway::BridgeError, axum::BoxError)> = None;
         let mut refusal = RefusalFrames::new(protocol);
+        let mut reading = StreamReading::default();
 
         'outer: loop {
             let chunk = match tokio::select! {
@@ -7500,6 +7547,9 @@ fn stream_response(
                 } else {
                     parts.held()
                 };
+                if output_guardrail_active {
+                    reading.event(protocol, &frame, event.as_ref());
+                }
                 drop(event);
                 let delta = parts.scan;
                 if let Some(u) = usage {
@@ -7544,6 +7594,9 @@ fn stream_response(
                 }
                 let guardrail_text = (output_guardrail_active && !fail_opened)
                     .then(|| stream_guardrail_text(protocol, &frame, delta.clone()));
+                if let Some(text) = &guardrail_text {
+                    reading.text(text);
+                }
                 let unevaluable_output = guardrail_text.as_ref().is_some_and(|text| {
                     text.unevaluable
                         || stream_continuation_identity_conflicts(&continuation_bufs, text)
@@ -7913,6 +7966,9 @@ fn stream_response(
                 } else {
                     parts.held()
                 };
+                if output_guardrail_active {
+                    reading.event(protocol, &rest, event.as_ref());
+                }
                 drop(event);
                 let delta = parts.scan;
                 if let Some(u) = usage {
@@ -7969,6 +8025,9 @@ fn stream_response(
                         let guardrail_text =
                             (output_guardrail_active && !fail_opened)
                                 .then(|| stream_guardrail_text(protocol, &rest, delta.clone()));
+                        if let Some(text) = &guardrail_text {
+                            reading.text(text);
+                        }
                         let unevaluable_output = guardrail_text.as_ref().is_some_and(|text| {
                     text.unevaluable
                         || stream_continuation_identity_conflicts(&continuation_bufs, text)
@@ -8095,7 +8154,16 @@ fn stream_response(
             // of it, and one that leaves during the checks below abandoned
             // nothing.
             telemetry.reached_end |= pending.is_empty();
-            if let (Some(w), true, false) = (
+            if output_guardrail_active && !fail_opened && reading.is_foreign() {
+                tracing::warn!(
+                    guardrail_hook = "output",
+                    route = %route_name,
+                    "the upstream streamed in another protocol than the request's; its output guardrails did not check the response",
+                );
+                if !unscanned_recorded {
+                    chain.record_bypass(crate::error::TAG_UNSCANNABLE_BODY);
+                }
+            } else if let (Some(w), true, false) = (
                 window.as_mut(),
                 matches!(policy, StreamOutputPolicy::Window { .. }),
                 fail_opened,
