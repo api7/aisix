@@ -276,7 +276,7 @@ impl OpenAiBridge {
             let resp = aisix_gateway::tap_upstream_response(resp);
             let status = resp.status();
             if !status.is_success() {
-                let error = map_http_error(status, resp).await;
+                let error = Box::pin(map_http_error(status, resp)).await;
                 return Err(with_system_placement_hint(
                     error,
                     has_mid_instruction,
@@ -319,8 +319,7 @@ impl OpenAiBridge {
         .await?;
         let started = Instant::now();
 
-        let resp =
-            with_deadline(ctx.deadline, started, async move { outbound.send().await }).await?;
+        let resp = with_deadline(ctx.deadline, started, outbound.send()).await?;
 
         let resp = aisix_gateway::tap_upstream_response(resp);
         let status = resp.status();
@@ -534,23 +533,25 @@ pub fn parse_openai_error_envelope(body: &[u8]) -> Option<aisix_gateway::Upstrea
 }
 
 /// Wrap a future in the optional deadline. `None` → no timeout.
-async fn with_deadline<T, F>(
+/// Not an `async fn`: that would store `fut` once more for each branch.
+fn with_deadline<T, F>(
     deadline: Option<Duration>,
     started: Instant,
     fut: F,
-) -> Result<T, BridgeError>
+) -> impl std::future::Future<Output = Result<T, BridgeError>>
 where
     F: std::future::Future<Output = Result<T, BridgeError>>,
 {
+    use futures::future::{Either, FutureExt};
     match deadline {
-        None => fut.await,
-        Some(d) => match tokio::time::timeout(d, fut).await {
+        None => Either::Left(fut),
+        Some(d) => Either::Right(tokio::time::timeout(d, fut).map(move |sent| match sent {
             Ok(r) => r,
             Err(_) => Err(BridgeError::Timeout {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cause: String::new(),
             }),
-        },
+        })),
     }
 }
 

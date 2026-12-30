@@ -979,7 +979,7 @@ async fn dispatch(
                     )
                     .await
                 } else {
-                    responses_cross_provider_to_target(
+                    Box::pin(responses_cross_provider_to_target(
                         state,
                         snapshot,
                         attempt_body(),
@@ -999,7 +999,7 @@ async fn dispatch(
                         &mut member_reservation,
                         redactions_out.clone(),
                         monitor_hits_out.clone(),
-                    )
+                    ))
                     .await
                 }
             })

@@ -1042,15 +1042,22 @@ pub fn upstream_body_stream(
     })
 }
 
-pub async fn upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes> {
+pub fn upstream_body(
+    response: reqwest::Response,
+) -> impl std::future::Future<Output = reqwest::Result<Bytes>> {
+    use futures::future::Either;
     if response
         .extensions()
         .get::<Arc<UpstreamBodyTap>>()
         .is_none()
         && response.extensions().get::<Arc<SseHttpTap>>().is_none()
     {
-        return response.bytes().await;
+        return Either::Left(response.bytes());
     }
+    Either::Right(Box::pin(tapped_upstream_body(response)))
+}
+
+async fn tapped_upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes> {
     let mut stream = std::pin::pin!(upstream_body_stream(response));
     let Some(first) = stream.next().await.transpose()? else {
         return Ok(Bytes::new());
@@ -1070,15 +1077,19 @@ pub async fn upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes
 /// Decode just as reqwest's `Response::json` does, with the same error shown
 /// to the caller. A serde error may quote response content, so log only the
 /// causes of real read errors.
-pub async fn upstream_json<T: serde::de::DeserializeOwned>(
+pub fn upstream_json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
     started: std::time::Instant,
-) -> Result<T, crate::BridgeError> {
-    let body = upstream_body(response)
-        .await
-        .map_err(|e| crate::upstream_body_read_error(&e, started))?;
-    crate::json::from_slice(&body)
-        .map_err(|_| crate::BridgeError::UpstreamDecode("error decoding response body".to_string()))
+) -> impl std::future::Future<Output = Result<T, crate::BridgeError>> {
+    let body = upstream_body(response);
+    async move {
+        let body = body
+            .await
+            .map_err(|e| crate::upstream_body_read_error(&e, started))?;
+        crate::json::from_slice(&body).map_err(|_| {
+            crate::BridgeError::UpstreamDecode("error decoding response body".to_string())
+        })
+    }
 }
 
 /// Log an error response whose body could not be read. Names the request
