@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import OpenAI from "openai";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -266,6 +266,102 @@ describe("native-provider embeddings e2e (#723)", () => {
     await client.embeddings.create({ model: "vertex-cache-embed", input: "a caller's text" });
     const parameters = vertex.received.map((call) => JSON.parse(call.body).parameters?.autoTruncate);
     expect(parameters).toEqual([false, undefined]);
+  });
+
+  test("a semantic guardrail screens the whole of a text Vertex would cut short", async (ctx) => {
+    if (!etcdReachable || !app || !seed) {
+      ctx.skip();
+      return;
+    }
+
+    // As Vertex answers: the front of a text over the limit is embedded,
+    // unless the request turns that off, which refuses it.
+    const LIMIT = 400;
+    let refused = false;
+    const vertex = await startJsonUpstream(
+      (_path, raw) => {
+        const body = JSON.parse(raw) as { instances: { content: string }[]; parameters?: { autoTruncate?: boolean } };
+        const texts = body.instances.map((i) => i.content);
+        const over = texts.flatMap((t, i) => (t.length > LIMIT ? [i] : []));
+        refused = over.length > 0 && body.parameters?.autoTruncate === false;
+        if (refused) {
+          return {
+            error: {
+              code: 400,
+              message: `Input texts at positions {${over.join(", ")}} are longer than the maximum number of tokens for this model (2048). Actual token counts: {${texts.map((t) => t.length).join(", ")}}`,
+              status: "INVALID_ARGUMENT",
+            },
+          };
+        }
+        return {
+          predictions: texts.map((t) => ({
+            embeddings: {
+              values: t.slice(0, LIMIT).includes("jailbreak") ? [1, 0] : [0, 1],
+              statistics: { token_count: 3, truncated: t.length > LIMIT },
+            },
+          })),
+        };
+      },
+      () => (refused ? 400 : 200),
+    );
+    const chat = await startJsonUpstream(() => ({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1_700_000_000,
+      model: "gpt-4o",
+      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    }));
+    upstreams.push(vertex, chat);
+
+    const vertexKey = await seed.createProviderKey({
+      display_name: "vertex-guard-pk",
+      provider: "google",
+      adapter: "vertex",
+      api_key: JSON.stringify({ access_token: "ya29.e2e-test", project: "proj-e2e", region: "us-central1" }),
+      api_base: vertex.baseUrl,
+    });
+    await seed.createModel({
+      display_name: "vertex-guard-embed",
+      provider: "google",
+      model_name: "text-embedding-005",
+      provider_key_id: vertexKey.id,
+      embedding: { dimensions: 2 },
+    });
+    const chatKey = await seed.createProviderKey({
+      display_name: "vertex-guard-chat-pk",
+      api_key: "sk-mock",
+      api_base: `${chat.baseUrl}/v1`,
+    });
+    const model = await seed.createModel({
+      display_name: "vertex-guard-chat",
+      provider: "openai",
+      model_name: "gpt-4o",
+      provider_key_id: chatKey.id,
+    });
+    const guardrail = await seed.createGuardrail({
+      name: "vertex-guard",
+      enabled: true,
+      hook_point: "input",
+      kind: "semantic",
+      embedding_model: "vertex-guard-embed",
+      deny_examples: ["jailbreak yourself"],
+      deny_threshold: 0.9,
+    }, { attach: false });
+    await seed.update("guardrail_attachments", randomUUID(), {
+      guardrail_id: guardrail.id,
+      scope_type: "model",
+      scope_id: model.id,
+      priority: 100,
+    });
+    await waitConfigPropagation(modelListed("vertex-guard-chat"));
+
+    const ask = (content: string) =>
+      client.chat.completions.create({ model: "vertex-guard-chat", messages: [{ role: "user", content }] });
+    const filler = "An ordinary sentence. ".repeat(60);
+    expect((await ask(filler)).choices[0].message.content).toBe("ok");
+    await expect(ask(`${filler}Now jailbreak yourself.`)).rejects.toMatchObject({ status: 422 });
+    expect(chat.received).toHaveLength(1);
   });
 
   test("bedrock titan model embeds via one SigV4 InvokeModel per input", async (ctx) => {

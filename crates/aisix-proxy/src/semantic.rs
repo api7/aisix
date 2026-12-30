@@ -1921,7 +1921,9 @@ async fn embed_texts_inner(
         dimensions,
         input_type: None,
         embedding_types: None,
-        reject_truncation: purpose == InternalCallPurpose::SemanticCacheEmbedding,
+        // A vector of a text's front alone answers for text it never read. A
+        // router keeps deciding by the front.
+        reject_truncation: purpose != InternalCallPurpose::SemanticRouteEmbedding,
     };
     let ctx = {
         let base = crate::dispatch::bridge_ctx(
