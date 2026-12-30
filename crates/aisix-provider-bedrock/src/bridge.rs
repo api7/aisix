@@ -2258,6 +2258,7 @@ impl BedrockBridge {
                 }
                 match event {
                     Ok(Some(event)) => {
+                        aisix_gateway::response_tap::note_upstream_read();
                         for mut chunk in emit_converse_chunk(event, &upstream_id_owned, &mut state) {
                             chunk.id = request_id.clone();
                             if fields.is_some() && chunk.finish_reason.is_some() {

@@ -577,7 +577,7 @@ impl Bridge for AnthropicBridge {
                 ));
             }
 
-            let parsed: AnthropicResponse = crate::wire::decode_success_body(resp).await?;
+            let parsed: AnthropicResponse = crate::wire::decode_success_body(resp, started).await?;
             Ok(legacy.reply(response_into_chat_response_from(parsed, &origin)))
         })
         .await

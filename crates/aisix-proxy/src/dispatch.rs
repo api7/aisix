@@ -1224,8 +1224,9 @@ pub(crate) fn upstream_body_is_sse(headers: &axum::http::HeaderMap) -> bool {
 pub(crate) async fn json_body_within(
     resp: reqwest::Response,
     deadline: Option<std::time::Duration>,
+    started: Instant,
 ) -> Result<serde_json::Value, BridgeError> {
-    let read = aisix_gateway::upstream_json(resp);
+    let read = aisix_gateway::upstream_json(resp, started);
     match deadline {
         Some(d) => tokio::time::timeout(d, read)
             .await

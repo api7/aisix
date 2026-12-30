@@ -1012,6 +1012,7 @@ async fn read_held_transcript(
     (max_buffer_bytes, fail_open): (usize, bool),
     read_budget: Option<Duration>,
     mut finish: AudioFinish,
+    started: Instant,
 ) -> Result<AudioUpstreamBody, aisix_gateway::BridgeError> {
     use futures::StreamExt as _;
     let mut transcript = crate::held_content::TranscriptHeld::default();
@@ -1035,7 +1036,7 @@ async fn read_held_transcript(
         let next = read.and_then(|chunk| {
             chunk
                 .transpose()
-                .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))
         });
         let chunk = match next {
             Ok(Some(chunk)) => chunk,
@@ -2460,6 +2461,7 @@ async fn multipart_dispatch(
                                 hold_cap,
                                 stream_budget,
                                 AudioFinish::new(display_name),
+                                send_started,
                             )
                             .await
                             .map_err(|be| {
@@ -2484,11 +2486,16 @@ async fn multipart_dispatch(
                                             elapsed_ms: d.as_millis() as u64,
                                             cause: String::new(),
                                         })?
-                                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                                        .map_err(|e| {
+                                            aisix_gateway::upstream_body_read_error(
+                                                &e,
+                                                send_started,
+                                            )
+                                        })
                                 }
-                                None => aisix_gateway::upstream_body(resp)
-                                    .await
-                                    .map_err(|e| aisix_gateway::upstream_body_read_error(&e)),
+                                None => aisix_gateway::upstream_body(resp).await.map_err(|e| {
+                                    aisix_gateway::upstream_body_read_error(&e, send_started)
+                                }),
                             }
                         };
                         let body_bytes = read.await.map_err(|be| {

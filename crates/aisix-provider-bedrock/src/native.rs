@@ -514,7 +514,7 @@ async fn mantle_count_tokens(
         )
         .with_body_read_error(body.read_error));
     }
-    let json: Value = aisix_gateway::upstream_json(resp).await?;
+    let json: Value = aisix_gateway::upstream_json(resp, started).await?;
     let tokens = json
         .get("input_tokens")
         .and_then(Value::as_u64)

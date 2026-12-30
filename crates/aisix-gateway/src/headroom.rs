@@ -614,7 +614,7 @@ async fn run_turn(
                     {
                         crate::response_tap::note_partial_success_body(&saved.headers, &prefix);
                     }
-                    crate::upstream_body_read_error(&error)
+                    crate::upstream_body_read_error(&error, started)
                 }
                 BodyReadError::TooLarge => {
                     BridgeError::UpstreamDecode(format!("response exceeds {RESPONSE_LIMIT} bytes"))

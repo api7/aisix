@@ -988,7 +988,7 @@ impl Bridge for VertexBridge {
                 return Err(map_http_error(status, resp).await);
             }
             let parsed: VertexPredictEmbeddingsResponse =
-                aisix_gateway::upstream_json(resp).await?;
+                aisix_gateway::upstream_json(resp, started).await?;
 
             let mut data = Vec::with_capacity(parsed.predictions.len());
             let mut prompt_tokens: u64 = 0;
@@ -1148,6 +1148,7 @@ impl VertexBridge {
                 upstream_id,
                 gemini_chat::ResponseSource::Vertex,
                 &ctx.provider_key_id,
+                started,
             )
             .await
         })
@@ -1298,7 +1299,7 @@ impl VertexBridge {
                 ));
             }
             let parsed: AnthropicResponse =
-                aisix_provider_anthropic::wire::decode_success_body(resp).await?;
+                aisix_provider_anthropic::wire::decode_success_body(resp, started).await?;
             Ok(response_into_chat_response_from(
                 parsed,
                 &claude_origin(ctx),
@@ -1581,9 +1582,12 @@ impl VertexBridge {
                 ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::Vertex)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::Vertex,
+                started,
+            )
+            .await?;
             Ok(
                 openai_response_into_chat_response_from(parsed, &ctx.provider_key_id)
                     .with_fallback_service_tier(header_tier),
@@ -1813,9 +1817,12 @@ impl VertexBridge {
                 ));
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::Vertex)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::Vertex,
+                started,
+            )
+            .await?;
             Ok(
                 openai_response_into_chat_response_from(parsed, &ctx.provider_key_id)
                     .with_fallback_service_tier(header_tier),

@@ -2474,10 +2474,11 @@ pub fn body_in_band_error(body: &serde_json::Value) -> Option<BridgeError> {
 /// instead.
 pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
+    started: std::time::Instant,
 ) -> Result<T, BridgeError> {
     let body = aisix_gateway::upstream_body(resp)
         .await
-        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))?;
+        .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))?;
     if let Some(err) = aisix_gateway::in_band_error_body(&body)
         .as_ref()
         .and_then(body_in_band_error)

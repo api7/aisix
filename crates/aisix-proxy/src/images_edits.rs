@@ -700,7 +700,7 @@ async fn dispatch(
                                 tracker,
                                 model_id,
                                 cooldown_cfg,
-                                aisix_gateway::upstream_body_read_error(&e),
+                                aisix_gateway::upstream_body_read_error(&e, send_started),
                             )
                         })?;
                         // The edits response is a JSON object (`{created,

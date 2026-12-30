@@ -705,7 +705,7 @@ async fn dispatch(
                                     tracker,
                                     model_id,
                                     cooldown_cfg,
-                                    aisix_gateway::upstream_body_read_error(&e),
+                                    aisix_gateway::upstream_body_read_error(&e, send_started),
                                 )
                             })?;
                         Ok((upstream_headers, body_bytes))

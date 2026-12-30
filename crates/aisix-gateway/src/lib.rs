@@ -97,6 +97,7 @@ pub use upstream_headers::{
 };
 pub use upstream_http::{
     classify_send_error, client_builder, error_with_causes, json_body, log_body_read_causes,
-    redact_url, send_error, transport_error_message, upstream_body_read_error, UpstreamHttpConfig,
+    redact_url, send_error, transport_error_message, upstream_body_lost, upstream_body_read_error,
+    UpstreamHttpConfig,
 };
 pub use upstream_tls::TlsSettings;

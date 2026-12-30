@@ -972,6 +972,21 @@ pub fn read_out(mut stream: impl Stream + Unpin + Send + 'static) {
     });
 }
 
+tokio::task_local! {
+    static READS: Arc<AtomicBool>;
+}
+
+/// Poll a stream built on an upstream response and set `read` if that took in
+/// anything from the upstream, whether or not the stream had an item to give.
+pub fn noting_reads<T>(read: &Arc<AtomicBool>, poll: impl FnOnce() -> T) -> T {
+    READS.sync_scope(Arc::clone(read), poll)
+}
+
+/// Something of the upstream's answer arrived; see [`noting_reads`].
+pub fn note_upstream_read() {
+    let _ = READS.try_with(|read| read.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// Read the response stream and keep the prefix actually consumed by this
 /// attempt, or the latest complete SSE frames. Responses that were never
 /// registered have no capture to update.
@@ -986,6 +1001,7 @@ pub fn upstream_body_stream(
         let polled = stream.poll_next_unpin(cx);
         match &polled {
             Poll::Ready(Some(Ok(bytes))) => {
+                note_upstream_read();
                 if let Some(capture) = &capture {
                     capture.push(bytes);
                 }
@@ -1031,10 +1047,11 @@ pub async fn upstream_body(response: reqwest::Response) -> reqwest::Result<Bytes
 /// causes of real read errors.
 pub async fn upstream_json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
+    started: std::time::Instant,
 ) -> Result<T, crate::BridgeError> {
     let body = upstream_body(response)
         .await
-        .map_err(|e| crate::upstream_body_read_error(&e))?;
+        .map_err(|e| crate::upstream_body_read_error(&e, started))?;
     serde_json::from_slice(&body)
         .map_err(|_| crate::BridgeError::UpstreamDecode("error decoding response body".to_string()))
 }

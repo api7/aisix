@@ -393,6 +393,7 @@ async fn send_upstream(
     body: UpstreamBody,
     request_id: &str,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
+    let started = Instant::now();
     let resp = open_upstream(
         state,
         target,
@@ -403,7 +404,7 @@ async fn send_upstream(
         ReadBudget::Whole,
     )
     .await?;
-    read_upstream(state, target, resp, None).await
+    read_upstream(state, target, resp, None, started).await
 }
 
 /// Send one upstream request with per-adapter auth and cooldown accounting
@@ -555,13 +556,14 @@ async fn read_upstream(
     target: &JobTarget,
     resp: reqwest::Response,
     deadline: Option<Duration>,
+    started: Instant,
 ) -> Result<(StatusCode, HeaderMap, Bytes), ProxyError> {
     let status = resp.status();
     let headers = resp.headers().clone();
     let read = async {
         aisix_gateway::upstream_body(resp).await.map_err(|e| {
             if status.is_success() {
-                aisix_gateway::upstream_body_read_error(&e)
+                aisix_gateway::upstream_body_read_error(&e, started)
             } else {
                 aisix_gateway::BridgeError::upstream_body_unread(status.as_u16(), &e)
             }
@@ -1595,6 +1597,7 @@ async fn check_input_models(
     use std::ops::ControlFlow;
 
     let url = upstream_url(target, &format!("/files/{raw_file_id}/content"), "")?;
+    let started = Instant::now();
     let resp = open_upstream(
         state,
         target,
@@ -1607,7 +1610,9 @@ async fn check_input_models(
     .await?;
     let budget = stream_budget(state, target);
     if !resp.status().is_success() {
-        return read_upstream(state, target, resp, budget).await.map(Some);
+        return read_upstream(state, target, resp, budget, started)
+            .await
+            .map(Some);
     }
     // The file is not the answer to this request, so no failure row may
     // report it as one.
@@ -1657,7 +1662,7 @@ async fn check_input_models(
         ControlFlow::Continue(())
     })
     .await
-    .map_err(|e| aisix_gateway::upstream_body_read_error(&e));
+    .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started));
     let refused = match stalled.fired() {
         Some(timeout) => Err(timeout),
         None => refused,
@@ -2565,6 +2570,7 @@ async fn relay_file(
     request_id: &str,
     reservation: aisix_ratelimit::MultiReservation,
 ) -> Result<Response, ProxyError> {
+    let started = Instant::now();
     let upstream = open_upstream(
         state,
         target,
@@ -2629,7 +2635,8 @@ async fn relay_file(
         }
         resp
     } else {
-        let (status, headers, bytes) = read_upstream(state, target, upstream, budget).await?;
+        let (status, headers, bytes) =
+            read_upstream(state, target, upstream, budget, started).await?;
         let mut resp = Response::new(Body::from(bytes));
         *resp.status_mut() = status;
         if let Some(ct) = headers.get(header::CONTENT_TYPE) {

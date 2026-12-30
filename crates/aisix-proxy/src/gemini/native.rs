@@ -318,6 +318,7 @@ impl Bridge for ChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
+        let started = Instant::now();
         let model = upstream_model(ctx)?;
         let (response, legacy) = send_chat(req, ctx, GeminiAction::Generate, None).await?;
         let response = gemini_chat::read_response(
@@ -325,6 +326,7 @@ impl Bridge for ChatBridge {
             model,
             gemini_chat::ResponseSource::GeminiApi,
             &ctx.provider_key_id,
+            started,
         )
         .await?;
         Ok(legacy.reply(response))
@@ -448,10 +450,10 @@ pub(crate) async fn count(
     request: &Value,
     platform: Option<&dyn Bridge>,
 ) -> Result<Value, BridgeError> {
+    let started = Instant::now();
     let request = with_signatures_for(request, &ctx.provider_key_id);
-    counted(send(ctx, request, GeminiAction::CountTokens, platform).await?)
-        .await
-        .map(|(_, answer)| answer)
+    let response = send(ctx, request, GeminiAction::CountTokens, platform).await?;
+    counted(response, started).await.map(|(_, answer)| answer)
 }
 
 /// [`count`] for a chat request, through the conversion [`send_chat`] takes.
@@ -460,16 +462,20 @@ pub(crate) async fn count_chat(
     ctx: &BridgeContext,
     platform: Option<&dyn Bridge>,
 ) -> Result<u64, BridgeError> {
+    let started = Instant::now();
     let (response, _) = send_chat(req, ctx, GeminiAction::CountTokens, platform).await?;
-    counted(response)
+    counted(response, started)
         .await
         .map(|(tokens, _)| tokens)
         .map_err(without_native_body)
 }
 
-async fn counted(response: reqwest::Response) -> Result<(u64, Value), BridgeError> {
+async fn counted(
+    response: reqwest::Response,
+    started: Instant,
+) -> Result<(u64, Value), BridgeError> {
     let response = aisix_gateway::tap_upstream_response(response);
-    let mut answer: Value = aisix_gateway::upstream_json(response).await?;
+    let mut answer: Value = aisix_gateway::upstream_json(response, started).await?;
     if let Some(err) = in_band_error(&mut answer) {
         return Err(err);
     }
@@ -729,6 +735,7 @@ pub(crate) async fn chat(
     body: &Value,
     platform: Option<&dyn Bridge>,
 ) -> Result<(ChatResponse, Vec<u8>), BridgeError> {
+    let started = Instant::now();
     let resp = send(
         ctx,
         with_signatures_for(body, &ctx.provider_key_id),
@@ -739,7 +746,7 @@ pub(crate) async fn chat(
     let header_tier = gemini_header_service_tier(resp.headers());
     let raw = aisix_gateway::upstream_body(resp)
         .await
-        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))?;
+        .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))?;
     let value: Value = serde_json::from_slice(&raw)
         .map_err(|_| BridgeError::UpstreamDecode("error decoding response body".to_string()))?;
     let response = response(value)?.with_fallback_service_tier(header_tier);

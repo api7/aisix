@@ -758,9 +758,12 @@ impl Bridge for OpenAiBridge {
             }
             let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
 
-            let parsed: OpenAiResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI)
-                    .await?;
+            let parsed: OpenAiResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::OpenAI,
+                started,
+            )
+            .await?;
             Ok(
                 response_into_chat_response_from(parsed, &ctx.provider_key_id)
                     .with_fallback_service_tier(header_tier),
@@ -816,9 +819,12 @@ impl Bridge for OpenAiBridge {
                 return Err(map_http_error(status, resp).await);
             }
 
-            let parsed: OpenAiEmbedResponse =
-                aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI)
-                    .await?;
+            let parsed: OpenAiEmbedResponse = aisix_gateway::decode_success_body(
+                resp,
+                aisix_gateway::UpstreamWire::OpenAI,
+                started,
+            )
+            .await?;
             Ok(embed_response_into(parsed))
         })
         .await
@@ -869,7 +875,8 @@ impl Bridge for OpenAiBridge {
                 return Err(map_http_error(status, resp).await);
             }
 
-            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI).await
+            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI, started)
+                .await
         })
         .await
     }
@@ -919,7 +926,8 @@ impl Bridge for OpenAiBridge {
                 return Err(map_http_error(status, resp).await);
             }
 
-            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI).await
+            aisix_gateway::decode_success_body(resp, aisix_gateway::UpstreamWire::OpenAI, started)
+                .await
         })
         .await
     }

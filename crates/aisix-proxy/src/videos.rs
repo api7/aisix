@@ -1232,6 +1232,7 @@ fn provider_call_once<'a>(
     target.forwarded_client.apply(&mut headers, "authorization");
     target.forwarded_client.note_auth_source();
 
+    let replayable = method == reqwest::Method::GET;
     let mut builder = client.request(method, url).headers(headers);
     if let Some(b) = body {
         builder = builder
@@ -1258,9 +1259,14 @@ fn provider_call_once<'a>(
                 .await,
             ));
         }
-        let bytes = aisix_gateway::upstream_body(resp)
-            .await
-            .map_err(|e| note(aisix_gateway::upstream_body_read_error(&e)))?;
+        let bytes = aisix_gateway::upstream_body(resp).await.map_err(|e| {
+            // A submit whose answer was cut short has created its task.
+            note(if replayable {
+                aisix_gateway::upstream_body_read_error(&e, started)
+            } else {
+                aisix_gateway::upstream_body_lost(&e)
+            })
+        })?;
 
         serde_json::from_slice(&bytes).map_err(|e| {
             aisix_gateway::BridgeError::UpstreamDecode(format!(

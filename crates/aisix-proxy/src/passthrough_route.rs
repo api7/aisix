@@ -1511,7 +1511,7 @@ async fn dispatch(
         Ok(body) => body,
         Err(e) => {
             let err = if status.is_success() {
-                aisix_gateway::upstream_body_read_error(&e)
+                aisix_gateway::upstream_body_read_error(&e, started)
             } else {
                 aisix_gateway::BridgeError::upstream_body_unread(status.as_u16(), &e)
             };

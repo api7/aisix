@@ -1723,7 +1723,7 @@ async fn responses_to_target(
                 let next = read.and_then(|chunk| {
                     chunk
                         .transpose()
-                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e))
+                        .map_err(|e| aisix_gateway::upstream_body_read_error(&e, started))
                 });
                 let next = match next {
                     Ok(next) => next,
@@ -2370,7 +2370,7 @@ async fn responses_to_target(
         })
     } else {
         let mut json_body: Value =
-            crate::dispatch::json_body_within(upstream_resp, buffered_body_deadline)
+            crate::dispatch::json_body_within(upstream_resp, buffered_body_deadline, send_started)
                 .await
                 .and_then(|body| match responses_body_in_band_error(&body) {
                     Some(err) => Err(err),

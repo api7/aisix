@@ -1863,7 +1863,7 @@ async fn anthropic_passthrough_dispatch(
         // parse is a real upstream problem worth taking out of
         // rotation, not a caller bug.
         let mut json_body: Value = answer
-            .into_json(buffered_body_deadline)
+            .into_json(buffered_body_deadline, send_started)
             .await
             .map_err(|be| {
                 crate::cooldown::note_failure(
@@ -2153,10 +2153,11 @@ impl Upstream {
     async fn into_json(
         self,
         deadline: Option<std::time::Duration>,
+        started: Instant,
     ) -> Result<Value, aisix_gateway::BridgeError> {
         match self {
             Self::Http(resp) => {
-                let body = crate::dispatch::json_body_within(resp, deadline).await?;
+                let body = crate::dispatch::json_body_within(resp, deadline, started).await?;
                 match aisix_provider_anthropic::wire::body_in_band_error(&body) {
                     Some(err) => Err(err),
                     None => Ok(body),

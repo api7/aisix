@@ -102,9 +102,11 @@ impl Bridge for ResponsesChatBridge {
         req: Cow<'_, ChatFormat>,
         ctx: &BridgeContext,
     ) -> Result<ChatResponse, BridgeError> {
+        let started = Instant::now();
         let (resp, legacy, image_tool) = self.send(req, ctx, false).await?;
         let resp = aisix_gateway::tap_upstream_response(resp);
-        let body: ResponseBody = aisix_gateway::decode_success_body(resp, self.wire()).await?;
+        let body: ResponseBody =
+            aisix_gateway::decode_success_body(resp, self.wire(), started).await?;
         image_tool.record(&body.0);
         let response = response_into_chat(body, &ctx.provider_key_id, self.wire())?;
         Ok(legacy.reply(response))
@@ -406,7 +408,8 @@ impl CountApi {
         if !resp.status().is_success() {
             return Err(crate::dispatch::held_route_http_error(false, resp).await);
         }
-        let answer: Value = aisix_gateway::decode_success_body(resp, UpstreamWire::OpenAI).await?;
+        let answer: Value =
+            aisix_gateway::decode_success_body(resp, UpstreamWire::OpenAI, started).await?;
         answer
             .get("input_tokens")
             .and_then(Value::as_u64)
@@ -1807,7 +1810,7 @@ pub(crate) fn seal_stream(stream: ChatChunkStream, key: Option<EnvelopeKey>) -> 
             chunk
                 .delta
                 .extra
-                .insert("thinking_blocks".into(), blocks.into());
+                .insert("thinking_blocks".into(), json!([block]));
         }
         Ok(chunk)
     }))
