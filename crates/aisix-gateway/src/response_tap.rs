@@ -81,15 +81,20 @@ pub fn provider_request_id(headers: &http::HeaderMap) -> String {
     PROVIDER_REQUEST_ID_HEADERS
         .iter()
         .find_map(|name| {
-            let value: String = headers
-                .get(*name)?
-                .to_str()
-                .ok()?
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_VALUE_CHARS)
-                .collect();
-            let value = value.trim();
+            // ASCII, as `to_str` passes nothing else.
+            let value = headers.get(*name)?.to_str().ok()?;
+            let kept: String;
+            let value =
+                if value.len() <= MAX_VALUE_CHARS && !value.bytes().any(|b| b.is_ascii_control()) {
+                    value.trim()
+                } else {
+                    kept = value
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(MAX_VALUE_CHARS)
+                        .collect();
+                    kept.trim()
+                };
             (!value.is_empty()).then(|| value.to_string())
         })
         .unwrap_or_default()
@@ -106,6 +111,8 @@ pub struct UpstreamResponseCapture {
     pub request_id: String,
     /// See [`note_billed_prompt_tokens`].
     pub billed_prompt_tokens: u32,
+    /// What a failed attempt had reported by [`note_started_usage`].
+    pub started_usage: Option<crate::UsageStats>,
     body: Option<Arc<UpstreamBodyTap>>,
     pub sse: Option<Arc<SseHttpTap>>,
 }
@@ -117,6 +124,7 @@ impl UpstreamResponseCapture {
             && self.headers.is_empty()
             && self.request_id.is_empty()
             && self.billed_prompt_tokens == 0
+            && self.started_usage.is_none()
             && self.body.is_none()
             && self.sse.is_none()
     }
@@ -390,6 +398,7 @@ impl ResponseHeaderTap {
             headers: capture_header_values(headers, &self.names),
             request_id: provider_request_id(headers),
             billed_prompt_tokens: current.billed_prompt_tokens,
+            started_usage: None,
             body,
             sse: None,
         };
@@ -422,6 +431,15 @@ impl ResponseHeaderTap {
     /// Move the latest capture out, leaving nothing behind.
     pub fn take(&self) -> UpstreamResponseCapture {
         std::mem::take(&mut *self.lock())
+    }
+
+    /// [`Self::take`] for an attempt that failed: nothing after it carries
+    /// the usage its stream had started to report, so the capture does.
+    pub fn take_failed(&self) -> UpstreamResponseCapture {
+        UpstreamResponseCapture {
+            started_usage: self.started_usage().take(),
+            ..self.take()
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, UpstreamResponseCapture> {
@@ -469,10 +487,17 @@ pub fn billed_prompt_tokens() -> u32 {
 
 /// Record the usage a streaming upstream reported before anything a chunk
 /// could carry (Claude's `message_start`, ahead of thinking it streams none
-/// of), and `None` once a chunk carries it. A caller that leaves in between
-/// is accounted from here.
+/// of), and `None` once a chunk carries it. A caller that leaves in between,
+/// or an attempt that fails there, is accounted from here.
 pub fn note_started_usage(usage: Option<crate::UsageStats>) {
     let _ = TAP.try_with(|tap| *tap.started_usage() = usage);
+}
+
+/// What [`note_started_usage`] last recorded, left in place.
+pub fn started_usage() -> Option<crate::UsageStats> {
+    TAP.try_with(|tap| tap.started_usage().clone())
+        .ok()
+        .flatten()
 }
 
 /// Take what [`note_started_usage`] last recorded.

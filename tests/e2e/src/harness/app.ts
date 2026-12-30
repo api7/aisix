@@ -217,6 +217,8 @@ export interface AppOverrides {
    * line it expects rather than assume the binary got anywhere.
    */
   awaitListeners?: boolean;
+  /** The `RLIMIT_NOFILE` the binary is started under. Inherited when unset. */
+  openFiles?: { soft: number; hard: number };
   /**
    * `managed.snapshot_cache_path` — enables the on-disk snapshot cache
    * (#871) without managed mode. Point two sequential apps (same
@@ -541,7 +543,18 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
   if (overrides.configViaEnv) childEnv.AISIX_CONFIG = cfgPath;
 
   const args = overrides.configViaEnv ? [] : ["--config", cfgPath];
-  const child = spawn(BIN_PATH, args, {
+  const [command, commandArgs] = overrides.openFiles
+    ? [
+        "/bin/sh",
+        [
+          "-c",
+          `ulimit -Sn ${overrides.openFiles.soft} && ulimit -Hn ${overrides.openFiles.hard} && exec "$0" "$@"`,
+          BIN_PATH,
+          ...args,
+        ],
+      ]
+    : [BIN_PATH, args];
+  const child = spawn(command, commandArgs, {
     stdio: ["ignore", "pipe", "pipe"],
     env: childEnv,
   });

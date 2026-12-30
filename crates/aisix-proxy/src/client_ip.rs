@@ -262,7 +262,7 @@ pub(crate) fn exported_header_names(
     };
     let mut names: Vec<String> = snap
         .observability_exporters
-        .entries()
+        .rows()
         .iter()
         .filter(|e| e.value.enabled)
         .flat_map(|e| {

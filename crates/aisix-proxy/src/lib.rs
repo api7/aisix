@@ -150,6 +150,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
+use tower::ServiceBuilder;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 /// Product token emitted in the `Server` response header. Format follows
@@ -410,24 +411,28 @@ fn apply_shared_proxy_layers(
     state: &ProxyState,
     body_limit: usize,
 ) -> Router<ProxyState> {
-    router
-        .layer(if body_limit > 0 {
-            axum::extract::DefaultBodyLimit::max(body_limit)
-        } else {
-            axum::extract::DefaultBodyLimit::disable()
-        })
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            enforce_request_body_limit,
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            record_request_telemetry,
-        ))
-        .layer(SetResponseHeaderLayer::overriding(
-            header::SERVER,
-            SERVER_HEADER_VALUE.clone(),
-        ))
+    // One `layer` call for all four: each one boxes the service and its
+    // future once more. A `ServiceBuilder` lists them outermost first.
+    router.layer(
+        ServiceBuilder::new()
+            .layer(SetResponseHeaderLayer::overriding(
+                header::SERVER,
+                SERVER_HEADER_VALUE.clone(),
+            ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                record_request_telemetry,
+            ))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                enforce_request_body_limit,
+            ))
+            .layer(if body_limit > 0 {
+                axum::extract::DefaultBodyLimit::max(body_limit)
+            } else {
+                axum::extract::DefaultBodyLimit::disable()
+            }),
+    )
 }
 
 /// Collapse a raw request path to a fixed route template so metric labels
@@ -907,7 +912,7 @@ fn capture_streamed_output(
         cell.observe_responses_finish();
     }
     let snapshot = state.snapshot.load();
-    let exporters = snapshot.observability_exporters.entries();
+    let exporters = snapshot.observability_exporters.rows();
     if let Some(cap) = aisix_obs::content_capture_cap(exporters.iter().map(|e| &e.value)) {
         cell.capture_stream_output(aisix_obs::OutputCollector::new(wire, cap as usize));
     }

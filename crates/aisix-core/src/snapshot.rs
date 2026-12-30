@@ -18,7 +18,7 @@
 mod reclaim;
 
 use crate::resource::{Resource, ResourceEntry};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -39,6 +39,11 @@ pub fn pending_reclaim() -> usize {
 /// rather than replaying the previous snapshot's, so it can never
 /// coincide with the value a cache is holding.
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// An index of a [`ResourceTable`]. A request looks up a dozen or more rows,
+/// and the standard library's hasher took most of each look-up. Only
+/// configuration is ever inserted, so a caller cannot choose colliding keys.
+type Index<V> = DashMap<Arc<str>, V, foldhash::fast::RandomState>;
 
 /// The ids of every row carrying one name. A set rather than a list for the
 /// kinds whose rows all share a name (`budgets`), where adding a row must
@@ -86,8 +91,8 @@ impl NameOwners {
 #[derive(Debug)]
 pub struct ResourceTable<T: Resource> {
     // Index strings are immutable and shared across copy-on-write snapshots.
-    by_id: DashMap<Arc<str>, Arc<ResourceEntry<T>>>,
-    by_name: DashMap<Arc<str>, NameOwners>,
+    by_id: Index<Arc<ResourceEntry<T>>>,
+    by_name: Index<NameOwners>,
     /// Cached entry count, maintained by [`ResourceTable::insert`] /
     /// [`ResourceTable::remove`]. DashMap's own `len()` / `is_empty()`
     /// visit every shard (a CAS pair per shard), so per-request
@@ -97,6 +102,33 @@ pub struct ResourceTable<T: Resource> {
     /// Stamp bumped on every mutation of THIS table and carried across
     /// [`Clone`]. See [`ResourceTable::generation`].
     generation: AtomicU64,
+    /// What [`ResourceTable::rows`] collected last.
+    rows: ArcSwapOption<CollectedRows<T>>,
+}
+
+/// Every row of a [`ResourceTable`] as of one of its generations.
+#[derive(Debug)]
+struct CollectedRows<T> {
+    generation: u64,
+    rows: Vec<Arc<ResourceEntry<T>>>,
+}
+
+/// The rows [`ResourceTable::rows`] returns, shared with every other caller.
+#[derive(Debug)]
+pub struct Rows<T>(Option<Arc<CollectedRows<T>>>);
+
+impl<T> Default for Rows<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> std::ops::Deref for Rows<T> {
+    type Target = [Arc<ResourceEntry<T>>];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().map_or(&[], |collected| &collected.rows)
+    }
 }
 
 /// Manual impl: the atomics are not `Clone`. The count is re-seeded
@@ -114,6 +146,7 @@ impl<T: Resource> Clone for ResourceTable<T> {
             by_name: self.by_name.clone(),
             count,
             generation: AtomicU64::new(self.generation.load(Ordering::Acquire)),
+            rows: ArcSwapOption::new(self.rows.load_full()),
         }
     }
 }
@@ -121,13 +154,14 @@ impl<T: Resource> Clone for ResourceTable<T> {
 impl<T: Resource> Default for ResourceTable<T> {
     fn default() -> Self {
         Self {
-            by_id: DashMap::new(),
-            by_name: DashMap::new(),
+            by_id: Index::default(),
+            by_name: Index::default(),
             count: AtomicUsize::new(0),
             // Empty and never mutated: an unconfigured kind keeps
             // generation 0 forever, so two empty tables compare equal
             // and no consumer rebuilds anything for them.
             generation: AtomicU64::new(0),
+            rows: ArcSwapOption::empty(),
         }
     }
 }
@@ -266,6 +300,30 @@ impl<T: Resource> ResourceTable<T> {
             return Vec::new();
         }
         self.by_id.iter().map(|kv| kv.value().clone()).collect()
+    }
+
+    /// [`Self::entries`] for a table the request path lists several times per
+    /// request: collected once per [`Self::generation`] and shared after that.
+    /// Collecting visits every shard, and there are four for each CPU core.
+    pub fn rows(&self) -> Rows<T> {
+        if self.is_empty() {
+            return Rows::default();
+        }
+        // Read ahead of the rows, so that a mutation landing in between leaves
+        // a list the next caller replaces, never one that passes for current.
+        let generation = self.generation();
+        let collected = self.rows.load();
+        if let Some(collected) = collected.as_ref() {
+            if collected.generation == generation {
+                return Rows(Some(Arc::clone(collected)));
+            }
+        }
+        let collected = Arc::new(CollectedRows {
+            generation,
+            rows: self.entries(),
+        });
+        self.rows.store(Some(Arc::clone(&collected)));
+        Rows(Some(collected))
     }
 
     /// Collect only matching rows without cloning handles for the rest of the
@@ -563,6 +621,36 @@ mod tests {
         assert_eq!(t.get_by_id("a-1").unwrap().name(), "alpha");
         assert_eq!(t.get_by_name("beta").unwrap().id(), "b-2");
         assert!(t.get_by_name("missing").is_none());
+    }
+
+    #[test]
+    fn rows_are_collected_once_per_generation() {
+        let ids = |rows: &Rows<Item>| {
+            let mut ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        let t = ResourceTable::<Item>::new();
+        assert!(t.rows().is_empty());
+
+        t.insert(entry("a-1", "alpha"));
+        let first = t.rows();
+        assert_eq!(ids(&first), ["a-1"]);
+        assert!(std::ptr::eq(&*first, &*t.rows()));
+
+        let copy = t.clone();
+        assert!(std::ptr::eq(&*first, &*copy.rows()));
+        copy.insert(entry("b-2", "beta"));
+        assert_eq!(ids(&copy.rows()), ["a-1", "b-2"]);
+        assert_eq!(ids(&t.rows()), ["a-1"]);
+
+        copy.insert(entry("b-2", "renamed"));
+        assert!(copy.rows().iter().any(|row| row.name() == "renamed"));
+        copy.remove("a-1");
+        assert_eq!(ids(&copy.rows()), ["b-2"]);
+        copy.remove("b-2");
+        assert!(copy.rows().is_empty());
+        assert_eq!(ids(&first), ["a-1"]);
     }
 
     #[test]

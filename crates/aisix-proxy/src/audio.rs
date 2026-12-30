@@ -2257,7 +2257,7 @@ async fn multipart_dispatch(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );
@@ -2732,7 +2732,9 @@ async fn multipart_dispatch(
                     crate::redact::merge_counts(&mut redactions, outcome.output_redactions.clone());
                     let guardrail_blocked = outcome.refusal.is_some();
                     let winner = winner_c.map(|mut w| {
-                        w.latency_ms = crate::attempt::ms_since(attempt_started);
+                        w.latency_ms = crate::attempt::measured_ms(
+                            crate::attribution::stream_elapsed(attempt_started),
+                        );
                         w
                     });
                     let status = crate::attempt::guarded_stream_status(
@@ -3498,7 +3500,7 @@ async fn speech_dispatch(
     let captured_content = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     )

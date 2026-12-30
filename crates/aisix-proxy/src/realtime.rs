@@ -1966,8 +1966,7 @@ async fn run_session(
     crate::usage_attr::apply_pk_telemetry(&mut event, &pk);
     crate::usage_attr::apply_caller_identity(&mut event, auth.jwt.as_ref(), &auth.caller());
     crate::usage_attr::report_findings(&mut event, true, &audit);
-    let usage_model =
-        crate::usage_attr::usage_event_model_label(&snap, &event.requested_model).into_owned();
+    let usage_model = crate::usage_attr::usage_event_model_label(&snap, &requested_model);
     let content = refusal_frame
         .as_deref()
         .and_then(|frame| failure_response_content(&snap, frame.as_bytes()))
@@ -1990,7 +1989,7 @@ async fn run_session(
         &state,
         &snap,
         crate::operation::REALTIME,
-        event.clone(),
+        event,
         crate::usage_attr::usage_attribution(&usage_model, &pk),
         content.as_ref(),
         client.trace.as_ref(),

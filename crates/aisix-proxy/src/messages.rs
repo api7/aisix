@@ -975,6 +975,7 @@ async fn dispatch(
                 Err(e) => {
                     target_gate
                         .settle_failed(
+                            reservation.get_or_insert_with(Default::default),
                             member_reservation.take(),
                             crate::attempt::spent_a_request_from_proxy(&e),
                         )
@@ -1622,7 +1623,7 @@ async fn anthropic_passthrough_dispatch(
         let content_cap = content_capture_cap(
             snapshot
                 .observability_exporters
-                .entries()
+                .rows()
                 .iter()
                 .map(|e| &e.value),
         );
@@ -1985,7 +1986,7 @@ async fn anthropic_passthrough_dispatch(
                 .snapshot
                 .load()
                 .observability_exporters
-                .entries()
+                .rows()
                 .iter()
                 .map(|e| &e.value),
         )
@@ -2631,7 +2632,7 @@ async fn cross_provider_dispatch(
         let content_cap = content_capture_cap(
             snapshot
                 .observability_exporters
-                .entries()
+                .rows()
                 .iter()
                 .map(|e| &e.value),
         );
@@ -3012,7 +3013,7 @@ async fn cross_provider_dispatch(
     let captured_content = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     )
@@ -4211,14 +4212,12 @@ fn emit_anthropic_usage_event(
     // path. Bucketed prometheus counter (#408).
     crate::usage_attr::apply_caller_identity(&mut event, client.jwt.as_ref(), &client.caller);
     crate::usage_attr::report_findings(&mut event, terminal, audit);
-    let usage_model = crate::usage_attr::usage_event_model_label(snap, &event.requested_model);
-    // The metric code below still reads `event`, so the chokepoint gets
-    // its own copy (it stamps `trace_id` on the emitted one).
+    let usage_model = crate::usage_attr::usage_event_model_label(snap, model);
     crate::usage_attr::emit_usage(
         state,
         snap,
         crate::operation::MESSAGES,
-        event.clone(),
+        event,
         crate::usage_attr::usage_attribution(&usage_model, pk),
         content.as_ref(),
         client.trace.as_ref(),

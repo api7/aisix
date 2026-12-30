@@ -229,10 +229,8 @@ impl ApiKey {
     /// function — test fixtures and the `aisix-proxy::auth`
     /// extractor both call through here.
     pub fn hash_bearer(plaintext: &str) -> String {
-        hex::encode(aws_lc_rs::digest::digest(
-            &aws_lc_rs::digest::SHA256,
-            plaintext.as_bytes(),
-        ))
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, plaintext.as_bytes());
+        crate::hex_lower(digest.as_ref())
     }
 
     /// True if the key's `expires_at` deadline has passed at `now`.

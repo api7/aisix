@@ -15,6 +15,7 @@ import {
   type MockSls,
   type SpawnedApp,
 } from "../harness/index.js";
+import { startMockOtlp, type MockOtlp } from "../harness/otlp-mock.js";
 
 // E2E: a caller that hangs up while the output checks at the end of a stream
 // still run. Whether it abandoned the request depends on what it had by then:
@@ -22,7 +23,8 @@ import {
 // a 499 with what the checks had found; an answer relayed live was already
 // delivered whole, so the request stays a 200. On the chat, messages and
 // responses APIs the checks of a live answer outlive the response: it ends
-// without them, and the usage event has what they found.
+// without them, and the usage event has what they found, while its durations
+// and its trace end where the response did.
 
 // One key a case: its guardrails and its usage event are found by the key.
 const keyOf = (name: string) => `sk-${name}`;
@@ -207,6 +209,7 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
   let etcdReachable = false;
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
+  let otlp: MockOtlp | undefined;
   let upstream: Server | undefined;
   let service: Server | undefined;
   /** What the screening service was asked, and the answers it still owes. */
@@ -229,6 +232,7 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
     if (!etcdReachable) return;
 
     sls = await startMockSls();
+    otlp = await startMockOtlp();
     // Keyed on the case, which the provider key's base path names.
     const up = await listen((path, res) => {
       const found = [...CASES, HALF].find(({ name }) => path.startsWith(`/${name}/`));
@@ -253,6 +257,14 @@ describe("a caller that leaves during the checks at the end of a stream", () => 
       project: "aisix-e2e-obs",
       logstore: LOGSTORE,
       credential_ref: "mock",
+      content_mode: "metadata_only",
+    });
+
+    await seed.createObservabilityExporter({
+      name: "otlp-end-check",
+      enabled: true,
+      kind: "otlp_http",
+      endpoint: otlp.url,
       content_mode: "metadata_only",
     });
 
@@ -359,6 +371,7 @@ export async function checkOutput(ctx) {
       await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
     }
     await sls?.close();
+    await otlp?.close();
   });
 
   for (const { name, route, mode } of CASES) {
@@ -431,6 +444,13 @@ export async function checkOutput(ctx) {
         await waitConfigPropagation(async () => (await latency("count")) > 0);
         expect(await latency("count")).toBe(1);
         expect(await latency("sum")).toBeLessThan(CHECK_MS / 1000);
+        expect(Number(row.get("upstream_latency_ms"))).toBeLessThan(CHECK_MS);
+        const spans = () => otlp!.spans.filter((span) => span.traceId === row.get("trace_id"));
+        await waitConfigPropagation(async () => spans().some((span) => span.kind === 2));
+        for (const span of spans()) {
+          const took = Number(BigInt(span.endTimeUnixNano) - BigInt(span.startTimeUnixNano)) / 1e6;
+          expect(took, span.name).toBeLessThan(CHECK_MS);
+        }
       }
     });
   }

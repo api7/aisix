@@ -47,6 +47,7 @@ use crate::json::Json;
 use crate::routing::{is_retryable, RoutingRequest};
 use crate::state::ProxyState;
 use crate::stream_tail::StreamTail;
+use crate::usage_attr::CapturedRequest;
 
 /// Header set on every non-streaming response indicating whether the
 /// response came from the cache (`hit`), the upstream (`miss`), or the
@@ -1895,7 +1896,7 @@ async fn dispatch(
     let content_cap = content_capture_cap(
         snapshot
             .observability_exporters
-            .entries()
+            .rows()
             .iter()
             .map(|e| &e.value),
     );
@@ -2070,10 +2071,39 @@ async fn dispatch(
         }
     }
 
-    crate::usage_attr::note_failure_request(snapshot, || captured_request_json(req));
+    // Nothing changes the request from here on, so what a failure row reports
+    // of it is also what the success paths capture. Boxed to keep this future
+    // small: every request allocates it, with capture or without.
+    let req: &ChatFormat = req;
+    let captured_prompt =
+        CapturedRequest::new(content_cap, || captured_request_json(req)).map(Box::new);
+    if let Some(request) = &captured_prompt {
+        request.note_for_failure();
+    }
 
     // Key-level budgets, decided from the pushed budget documents.
     crate::budget::enforce_key(state, snapshot, auth).map_err(&with_model)?;
+
+    // Multi-layer rate-limit reservation (api_key inline + model inline + policies).
+    // `mut` so a routing dispatch can fold the winning target's model-layer
+    // reservation into it once the winner is known (AISIX-Cloud#1087).
+    let model_rl = crate::quota::ModelRateLimit::from_model(
+        &req.model,
+        &virtual_entry.id,
+        &virtual_entry.value,
+    );
+    // A semantic router asks its embedding or classifier model for the
+    // target, so its request passes the limits before a target is resolved,
+    // as on `/v1/messages` and `/v1/responses`. Resolving any other entry
+    // calls no model, and those requests reserve below: one that no target
+    // can serve has consumed nothing.
+    let reserves_first = virtual_entry.value.is_semantic();
+    let mut reservation = aisix_ratelimit::MultiReservation::default();
+    if reserves_first {
+        reservation = crate::quota::enforce_rate_limit(state, snapshot, auth, Some(&model_rl))
+            .await
+            .map_err(&with_model)?;
+    }
 
     // Resolve the attempt-list of underlying Model entries. A semantic
     // router embeds the request and scores it against route examples to
@@ -2141,8 +2171,10 @@ async fn dispatch(
             updates_pins: true,
         },
     )
-    .await
-    .map_err(&with_model)?;
+    .await;
+    let plan = crate::quota::refund_unplanned(plan, &mut reservation)
+        .await
+        .map_err(&with_model)?;
     let bypass_chat_cache = bypass_chat_cache.into_inner();
     let attempt_models = &plan.attempts;
     let semantic_route = plan.semantic_route.clone();
@@ -2158,27 +2190,29 @@ async fn dispatch(
     // and dispatched in `dispatch_ensemble`, branched below.
     if attempt_models.len() == 1 && !virtual_entry.value.is_ensemble() {
         let only = &attempt_models[0].model;
-        let _provider = crate::dispatch::require_provider(only).map_err(with_model)?;
         // Pre-flight the PK-based two-tier dispatch so a missing
         // family/specialized bridge surfaces as 503 here, before
         // we commit to a long upstream call.
-        let pk_entry = crate::dispatch::resolve_provider_key(snapshot, only).map_err(with_model)?;
-        if ChatTarget::resolve(state, only, &pk_entry.value, native_body.as_ref()).is_none() {
-            return Err(with_model(ProxyError::ProviderUnavailable));
+        let usable = crate::dispatch::require_provider(only)
+            .and_then(|_| crate::dispatch::resolve_provider_key(snapshot, only))
+            .and_then(|pk_entry| {
+                ChatTarget::resolve(state, only, &pk_entry.value, native_body.as_ref())
+                    .map(|_| ())
+                    .ok_or(ProxyError::ProviderUnavailable)
+            });
+        if let Err(err) = usable {
+            // The chosen target was never called: a semantic router's
+            // request, reserved above, gives its reservation back.
+            std::mem::take(&mut reservation).refund().await;
+            return Err(with_model(err));
         }
     }
 
-    // Multi-layer rate-limit reservation (api_key inline + model inline + policies).
-    // `mut` so a routing dispatch can fold the winning target's model-layer
-    // reservation into it once the winner is known (AISIX-Cloud#1087).
-    let model_rl = crate::quota::ModelRateLimit::from_model(
-        &req.model,
-        &virtual_entry.id,
-        &virtual_entry.value,
-    );
-    let mut reservation = crate::quota::enforce_rate_limit(state, snapshot, auth, Some(&model_rl))
-        .await
-        .map_err(&with_model)?;
+    if !reserves_first {
+        reservation = crate::quota::enforce_rate_limit(state, snapshot, auth, Some(&model_rl))
+            .await
+            .map_err(&with_model)?;
+    }
     plan.reserve_group(state, snapshot, auth, &mut reservation)
         .await
         .map_err(&with_model)?;
@@ -2496,6 +2530,7 @@ async fn dispatch(
                         drop(in_flight);
                         target_gate
                             .settle_failed(
+                                &reservation,
                                 member_reservation,
                                 crate::attempt::spent_a_request(&err),
                             )
@@ -2704,8 +2739,7 @@ async fn dispatch(
         // Capture the prompt for content-capturing exporters; the response is
         // assembled inside the stream into `comp.response_text`. Both gated on
         // `content_cap` (None on the common content-free path).
-        let captured_prompt_for_telem =
-            crate::usage_attr::CapturedRequest::new(content_cap, || captured_request_json(req));
+        let captured_prompt_for_telem = captured_prompt.clone();
         // #790: the bridge sets `stream_options.include_usage` on every
         // streaming upstream leg, whatever the client sent — the usage that
         // produces is for the gateway's own accounting. It reaches the
@@ -3427,7 +3461,8 @@ async fn dispatch(
                         envelope_key.as_ref(),
                     );
                 }
-                let (mut response, captured_content) = wire.unary(now, cached, req, content_cap);
+                let (mut response, captured_content) =
+                    wire.unary(now, cached, req, captured_prompt.as_deref());
                 if state.expose_debug_headers {
                     response
                         .headers_mut()
@@ -3727,7 +3762,11 @@ async fn dispatch(
                 }
                 Err(err) => {
                     target_gate
-                        .settle_failed(member_reservation, crate::attempt::spent_a_request(&err))
+                        .settle_failed(
+                            &reservation,
+                            member_reservation,
+                            crate::attempt::spent_a_request(&err),
+                        )
                         .await;
                     routing.record(
                         state,
@@ -4145,9 +4184,10 @@ async fn dispatch(
     if winner_wire == Wire::OpenAi {
         crate::responses_upstream::seal_message(&mut upstream.message, envelope_key.as_ref());
     }
+    let capture = captured_prompt.as_deref();
     let (mut response, captured_content) = match native_raw {
-        Some(raw) => gemini::native_unary(raw, upstream, req, content_cap),
-        None => winner_wire.unary(now, upstream, req, content_cap),
+        Some(raw) => gemini::native_unary(raw, upstream, capture),
+        None => winner_wire.unary(now, upstream, req, capture),
     };
     // Header only when the gate was open — policy-disabled requests have
     // no cache header at all so a user can tell at a glance whether the
@@ -5556,7 +5596,7 @@ pub(crate) fn answer_with_refusal(
 
 pub(crate) fn chat_message_output(
     message: &aisix_gateway::ChatMessage,
-    cap: u32,
+    cap: usize,
 ) -> Option<aisix_obs::OutputCapture> {
     let reasoning = message.reasoning_text();
     let refusal = refusal_text(message);
@@ -5575,7 +5615,7 @@ pub(crate) fn chat_message_output(
     let body = serde_json::json!({"choices": [{"index": 0, "message": message}]});
     Some(aisix_obs::OutputCollector::from_body(
         aisix_obs::OutputWire::OpenAiChat,
-        cap as usize,
+        cap,
         &body,
     ))
 }

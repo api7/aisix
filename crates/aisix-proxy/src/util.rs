@@ -59,7 +59,11 @@ pub(crate) fn outbound_json<T: serde::Serialize + ?Sized>(
 /// The outbound request as text, for content capture: the wire bytes are
 /// exactly what `serde_json::to_string` of the body would produce.
 pub(crate) fn outbound_text(outbound: &[u8]) -> String {
-    String::from_utf8_lossy(outbound).into_owned()
+    // The strict check reads plain text several times faster than the lossy one.
+    std::str::from_utf8(outbound).map_or_else(
+        |_| String::from_utf8_lossy(outbound).into_owned(),
+        str::to_owned,
+    )
 }
 
 /// The outbound request as a `Value`, rebuilt from its wire bytes for a
