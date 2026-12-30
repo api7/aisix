@@ -73,12 +73,9 @@ impl Transcript {
         {
             rows.len()
         } else {
-            // The provider verifies a signed thinking block against everything
-            // before it, so nothing there may change once it is signed.
-            let signed = rows.iter().rposition(holds_signed_thinking).unwrap_or(0);
             rows.iter()
                 .rposition(|row| !auto_cache_markers && has_breakpoint(row))
-                .map_or(signed, |i| signed.max(i + 1))
+                .map_or(0, |i| i + 1)
         };
         let latest_user = question
             .and_then(|text| {
@@ -626,24 +623,6 @@ fn is_tool_result(row: &Value) -> bool {
             })
 }
 
-/// Whether a row replays thinking its provider signed: a Messages or
-/// Converse block, or a Chat reasoning part.
-fn holds_signed_thinking(row: &Value) -> bool {
-    row["content"].as_array().into_iter().flatten().any(|part| {
-        part["type"] == "redacted_thinking"
-            || crate::chat::reasoning_part_slots(part)
-                .iter()
-                .any(|slot| slot.signed)
-            || part.get("reasoningContent").is_some_and(|reasoning| {
-                reasoning.get("redactedContent").is_some()
-                    || reasoning
-                        .pointer("/reasoningText/signature")
-                        .and_then(Value::as_str)
-                        .is_some_and(|signature| !signature.is_empty())
-            })
-    })
-}
-
 fn part_text(part: &Value) -> Option<&str> {
     part["text"]
         .as_str()
@@ -1175,57 +1154,6 @@ mod tests {
                 assert!(sent.contains(offered), "{sent}");
             }
         }
-    }
-
-    /// Nothing before the last signed thinking is offered; an unsigned block
-    /// protects nothing.
-    #[test]
-    fn the_history_a_signed_thinking_block_covers_is_not_offered() {
-        let messages = |thinking: Value| {
-            json!({"messages": [
-                {"role": "user", "content": "older question"},
-                {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "read", "input": {}}]},
-                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "older result"}]},
-                {"role": "assistant", "content": [thinking, {"type": "text", "text": "a"}]},
-                {"role": "user", "content": [{"type": "text", "text": "later question"}]},
-                {"role": "assistant", "content": "a"},
-                {"role": "user", "content": "current prompt"}]})
-        };
-        for (wire, signed) in [
-            (
-                Wire::Messages,
-                json!({"type": "thinking", "thinking": "t", "signature": "s"}),
-            ),
-            (
-                Wire::Messages,
-                json!({"type": "redacted_thinking", "data": "d"}),
-            ),
-            (
-                Wire::Converse,
-                json!({"reasoningContent": {"reasoningText": {"text": "t", "signature": "s"}}}),
-            ),
-            (
-                Wire::Converse,
-                json!({"reasoningContent": {"redactedContent": "d"}}),
-            ),
-        ] {
-            let sent = payload_of(wire, messages(signed), None);
-            assert_eq!(sent["config"]["frozen_message_count"], 3);
-            let sent = sent.to_string();
-            for covered in ["older question", "older result"] {
-                assert!(!sent.contains(covered), "{sent}");
-            }
-            assert!(sent.contains("later question"), "{sent}");
-        }
-        // The gateway's own breakpoint, at the end, freezes nothing further.
-        let mut marked = messages(json!({"type": "thinking", "thinking": "t", "signature": "s"}));
-        marked["messages"][6]["content"] = json!([{"type": "text", "text": "current prompt",
-            "cache_control": {"type": "ephemeral"}}]);
-        let transcript = Transcript::new(Wire::Messages, marked, None, true).unwrap();
-        assert_eq!(transcript.frozen, 3);
-        let unsigned = json!({"type": "thinking", "thinking": "t"});
-        let sent = payload_of(Wire::Messages, messages(unsigned), None).to_string();
-        assert!(sent.contains("older result"), "{sent}");
     }
 
     #[test]

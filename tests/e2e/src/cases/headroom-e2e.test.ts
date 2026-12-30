@@ -818,20 +818,6 @@ describe("Headroom compression and remote CCR", () => {
       .toEqual([{ type: "text", text: expect.stringContaining(SUMMARY) }]);
   });
 
-  // Claude checks a signed thinking block against everything before it.
-  test("nothing a signed thinking block covers is compressed", async (ctx) => {
-    if (!app) return ctx.skip();
-    const block = { type: "thinking", thinking: "The record is unusual.", signature: "c2lnbmVk" };
-    const response = await generate(SURFACES[1], SURFACES[1].entry, {
-      history: (rows) => (rows as Array<{ content: unknown }>).map((row) =>
-        row.content === ASSISTANT_HISTORY ? { ...row, content: [block, { type: "text", text: ASSISTANT_HISTORY }] } : row),
-    });
-    expect(response.status, await response.text()).toBe(200);
-    expect(headroom.calls).toHaveLength(0);
-    expect(upstream.calls[0].body.messages).toContainEqual(expect.objectContaining({ content: expect.arrayContaining([block]) }));
-    expect(toolResult("messages", upstream.calls[0].body, "read_logs")).toBe(LOGS);
-  });
-
   test("a mid-conversation instruction sent as a user message leaves the user turn protected", async (ctx) => {
     if (!app) return ctx.skip();
     const response = await generate(CHAT, SURFACES[1].entry, {
