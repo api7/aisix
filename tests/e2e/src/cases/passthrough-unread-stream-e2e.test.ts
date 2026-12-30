@@ -90,6 +90,9 @@ const STREAMS: Record<string, (text: string) => string> = {
       { type: "content-delta", index: 0, delta: { message: { content: { text } } } },
       { type: "error", error: { type: "server_error", message: "busy" } },
     ]),
+  // Some providers send an empty `error` with every good frame.
+  completionsEmptyError: (text) => sse([{ id: "c", choices: [{ index: 0, text }], error: {} }]),
+  flatError: () => sse([{ type: "error", code: "server_error", message: "busy" }]),
   bareError: () => sse([{ error: { message: "busy" } }]),
   failed: () => sse([{ type: "error", error: { type: "overloaded_error", message: "busy" } }]),
 };
@@ -110,6 +113,7 @@ const UNREAD = [
   ["chat", "wholeMessage"],
   ["chat", "completionsFailed"],
   ["chat", "cohereFailed"],
+  ["chat", "completionsEmptyError"],
   ["messages", "cohere"],
   ["messages", "responses"],
   ["messages", "completions"],
@@ -142,6 +146,7 @@ const READ = [
   ["completions", "completions"],
   ["completions", "azureCompletions"],
   ["chat", "failed"],
+  ["chat", "flatError"],
   ["responses", "failed"],
   ["responses", "bareError"],
 ] as const;

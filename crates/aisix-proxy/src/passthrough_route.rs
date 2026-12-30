@@ -3590,6 +3590,12 @@ fn append_responses_item_strings(
     // reasoning or compaction item.
     let kind = raw_top_level_unique_type(item_body).ok().flatten();
     let kind = kind.as_deref().unwrap_or_default();
+    let tool_output = raw_top_level_values(item_body, "type")?.iter().any(|kind| {
+        matches!(
+            serde_json::from_str::<String>(kind.get()).as_deref(),
+            Ok("function_call_output" | "custom_tool_call_output")
+        )
+    });
     let mut excluded = text_keys.to_vec();
     excluded.extend(["call_id", "approval_request_id"]);
     if matches!(raw_top_level_unique_string(item_body, "role"), Ok(Some(_))) {
@@ -3622,9 +3628,7 @@ fn append_responses_item_strings(
         for value in raw_top_level_values(item_body, key)? {
             if key == "arguments" {
                 append_scan_text(out, &arguments_source_text(&value, scan_error)?)?;
-            } else if key == "output"
-                && matches!(kind, "function_call_output" | "custom_tool_call_output")
-            {
+            } else if key == "output" && tool_output {
                 append_tool_output(out, &value, scan_error)?;
             } else {
                 append_raw_text_value(out, &value, key == "content", scan_error)?;
@@ -7139,7 +7143,10 @@ impl StreamReading {
         };
         // Any protocol can end on an error, which tells nothing about what
         // came before it.
-        if frame_in_band_error(protocol, event).is_some() || !event["error"].is_null() {
+        if frame_in_band_error(protocol, event).is_some()
+            || event["type"] == "error"
+            || aisix_gateway::in_band_error_reported(&event["error"])
+        {
             return;
         }
         // Where a choice has its answer tells a chat chunk from a completion
@@ -11150,6 +11157,22 @@ data: {"type":"error","error":{"type":"server_error","code":null,"message":"nest
         // green above means the reasoning item was skipped rather than the
         // whole walk having come back empty.
         assert!(!scanned.contains("\"output\""), "got {scanned:?}");
+    }
+
+    /// A repeated `type` reaches the upstream as sent, and which one it takes
+    /// is its own choice.
+    #[test]
+    fn a_tool_result_with_a_repeated_type_is_request_scan_text() {
+        for types in [
+            r#""type":"message","type":"function_call_output""#,
+            r#""type":"custom_tool\u005fcall_output","type":"message""#,
+        ] {
+            let body =
+                format!(r#"{{"input":[{{{types},"call_id":"c","output":[{{"stdout":"HIT"}}]}}]}}"#);
+            let scan =
+                request_guardrail_text(PassthroughProtocol::OpenaiResponses, body.as_bytes());
+            assert!(scan.contains("HIT"), "{body}");
+        }
     }
 
     /// Tool-call ids are opaque handles and never scan text, on either
