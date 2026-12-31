@@ -1022,10 +1022,11 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         aisix_obs::HistogramBuckets::from_config(&cfg.observability.metrics.buckets)
             .map_err(|e| anyhow::anyhow!(e))?;
     let metrics = Arc::new(
-        Metrics::new_with_labels(
+        Metrics::new_with_expire_after_idle(
             &cfg.etcd.env_id,
             &histogram_buckets,
             &cfg.observability.metrics.labels,
+            cfg.observability.metrics.expire_after_idle(),
         )
         .map_err(|e| anyhow::anyhow!(e))?,
     );
@@ -1157,6 +1158,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                         // value while still claiming to describe the present.
                         let snap = snapshot.load();
                         metrics.retire_stale_gauges(|series| gauge_series_is_live(&snap, series));
+                        metrics.remove_idle_series();
                     })
                     .await;
                     if let Err(error) = result {
@@ -3796,6 +3798,7 @@ fn run_tpc_worker(
         .enable_all()
         .build()?;
     aisix_obs::memory::register_runtime(format!("tpc-{worker}"), rt.handle().clone());
+    aisix_obs::metrics::mark_worker_thread();
     // Every dispatch from this thread now uses this thread's pool, so an
     // upstream response is read by the same runtime that is waiting for
     // it. Marked inside the worker because the marker is per thread.

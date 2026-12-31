@@ -256,6 +256,35 @@ observability:
       # address; the endpoint is unauthenticated, so restrict access at
       # the network layer.
       addr: "0.0.0.0:9090"
+    # Remove the series of an API key that has had no request for this many
+    # seconds, from /metrics and from memory. On a metric without a key label
+    # the user or the team counts instead; a series that names none of them
+    # is never removed. The gauges of a rate limit stay for as long as the key
+    # has the limit, those of a budget for as long as the key is there, and go
+    # this long after it.
+    # 0, the default, keeps every series until the gateway restarts, so
+    # /metrics and memory grow with the number of keys ever used: about 180 KB
+    # for a key that calls three models, 900 MB for 5,000 keys.
+    #
+    # 86400 (24 hours) is recommended where keys come and go. If the keys of
+    # one day still take too much, first drop the labels no dashboard uses
+    # (`labels` above), then shorten this to a few hours. 1 to 59 is refused.
+    #
+    # Keep it longer than the longest request, stream or realtime session: a
+    # request counts when it ends, and until then its key can look idle. Where
+    # `labels` is set, name the key by the same label on every metric. A
+    # metric that has only `api_key_name` left is judged by the metrics that
+    # have `api_key_name`, not by those that have only `api_key_id`.
+    #
+    # A key used again counts from 0, like a new one: `increase()` can miss
+    # what it did before the first scrape. The shorter this is, the more often
+    # that happens to keys that are only used now and then.
+    #
+    # Only metrics are removed, not the API key itself, nor what Prometheus has
+    # stored already. It happens in the background, up to 20 minutes after the
+    # time is over. Restart after changing this.
+    # Env: AISIX_OBSERVABILITY__METRICS__EXPIRE_AFTER_IDLE_SECS=86400
+    expire_after_idle_secs: 0
     # Optional User-Agent rules for client_type in usage events, observability
     # exports, and the aisix_llm_tokens_by_client_total metric. The first matching
     # rule takes precedence over built-in clients. `pattern` is a case-insensitive,

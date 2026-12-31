@@ -1497,6 +1497,25 @@ pub struct MetricsConfig {
     /// Prometheus scrape surface. Validated at boot (fail-fast), never
     /// hot-reloaded.
     pub buckets: HistogramBucketsConfig,
+    /// Remove the series of an API key (or of a user or a team, on the
+    /// metrics that name no key) that has had no request for this many
+    /// seconds, from `/metrics` and from memory. The gauges of a rate limit
+    /// go this long after the key or its limit is gone, those of a budget
+    /// this long after the key is gone. `0`, the default, keeps every series
+    /// until the gateway restarts. A request counts when it ends, so this
+    /// has to be longer than the longest one. Read at startup.
+    pub expire_after_idle_secs: u64,
+}
+
+impl MetricsConfig {
+    /// The shortest [`Self::expire_after_idle_secs`]. Below a usual scrape
+    /// interval, a series could go before Prometheus has read it.
+    pub const SHORTEST_EXPIRE_AFTER_IDLE_SECS: u64 = 60;
+
+    /// [`Self::expire_after_idle_secs`], `None` when it is off.
+    pub fn expire_after_idle(&self) -> Option<Duration> {
+        (self.expire_after_idle_secs > 0).then(|| Duration::from_secs(self.expire_after_idle_secs))
+    }
 }
 
 fn deserialize_metric_labels<'de, D>(
@@ -2923,6 +2942,15 @@ impl Config {
         if metrics_addr.parse::<std::net::SocketAddr>().is_err() {
             return Err(BootstrapError::Config(format!(
                 "observability.metrics.prometheus.addr invalid socket address: {metrics_addr}"
+            )));
+        }
+        let expire_after_idle = self.observability.metrics.expire_after_idle_secs;
+        if (1..MetricsConfig::SHORTEST_EXPIRE_AFTER_IDLE_SECS).contains(&expire_after_idle) {
+            return Err(BootstrapError::Config(format!(
+                "observability.metrics.expire_after_idle_secs must be 0 (never remove a series) or \
+                 at least {} (got {expire_after_idle}): a series could otherwise be removed before \
+                 Prometheus has scraped it",
+                MetricsConfig::SHORTEST_EXPIRE_AFTER_IDLE_SECS
             )));
         }
         let debug = &self.observability.debug;
@@ -5410,6 +5438,49 @@ observability:
             err.to_string().contains("prometheus.addr"),
             "error should name the bad field: {err}"
         );
+    }
+
+    #[test]
+    fn expire_after_idle_secs_is_off_or_at_least_a_minute() {
+        let load = |line: &str| {
+            let f = write_yaml(&format!(
+                r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+observability:
+  metrics:
+    prometheus: {{}}
+    {line}
+"#
+            ));
+            Config::load_from_path(Some(f.path()))
+        };
+        for (line, idle) in [
+            ("", None),
+            ("expire_after_idle_secs: 0", None),
+            ("expire_after_idle_secs: 60", Some(60)),
+            ("expire_after_idle_secs: 86400", Some(86_400)),
+        ] {
+            let cfg = load(line).unwrap();
+            assert_eq!(
+                cfg.observability.metrics.expire_after_idle(),
+                idle.map(Duration::from_secs),
+                "{line:?}"
+            );
+        }
+        for refused in [1, 59] {
+            let err = load(&format!("expire_after_idle_secs: {refused}")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("observability.metrics.expire_after_idle_secs"),
+                "error should name the bad field: {err}"
+            );
+        }
     }
 
     #[test]
