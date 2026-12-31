@@ -366,7 +366,7 @@ pub(crate) fn stream_is_refused(refused: &connection_limit::Refused) {
 }
 
 /// The most a [`StreamBody`] hands hyper at once: HTTP/2's default maximum
-/// frame, so splitting adds no frames.
+/// frame, so splitting there adds no frames.
 const STREAM_CHUNK: usize = 16 * 1024;
 
 /// A response body on an HTTP/2 stream, telling [`StreamExecutor`] when the
@@ -375,6 +375,11 @@ const STREAM_CHUNK: usize = 16 * 1024;
 /// Large chunks are split, because hyper asks for the next one only once the
 /// client has made room for all of the last: a slow client would look
 /// stalled for as long as one large chunk takes it.
+///
+/// For the same reason the last byte of an answer is a chunk of its own.
+/// hyper drops the body with its last chunk, however much of that the client
+/// has room for. Like this, the body is there until the client has made room
+/// for the whole answer, and so is the place that the request takes.
 pub(crate) struct StreamBody {
     inner: Body,
     rest: Bytes,
@@ -418,6 +423,8 @@ impl HttpBody for StreamBody {
             Ok(mut data) => {
                 if data.len() > STREAM_CHUNK {
                     me.rest = data.split_off(STREAM_CHUNK);
+                } else if data.len() > 1 && me.inner.is_end_stream() {
+                    me.rest = data.split_off(data.len() - 1);
                 }
                 Frame::data(data)
             }

@@ -407,6 +407,11 @@ describe("connection limit of a proxy worker", () => {
   test("health probes are answered while every place is taken, however many connections say nothing", async () => {
     await fill("probes");
     const before = await scrapeMetrics(app.metricsUrl);
+    // This one is to be refused, but it has not sent all of its request.
+    const uploading = await connect();
+    const upload = rawRequest("/v1/chat/completions", chatBody("cut-off", false, 10_000));
+    uploading.socket.write(upload.slice(0, 5_000));
+    await new Promise((r) => setTimeout(r, 200));
     const silent = EXTRA + 40;
     for (let i = 0; i < silent; i += 1) await connect();
     for (const url of [httpUrl, httpsUrl]) {
@@ -420,7 +425,11 @@ describe("connection limit of a proxy worker", () => {
     expect(
       metricDelta(before, after, OVER_LIMIT, { result: "closed_without_answer" }),
     ).toBeGreaterThanOrEqual(silent - EXTRA);
+    // It was the oldest. A client that got no 503 is not counted as if it had.
+    expect(await eventually(async () => uploading.ended)).toBe(true);
+    expect(uploading.received).toBe("");
     expect(metricDelta(before, after, OVER_LIMIT, { result: "refused_503" })).toBe(0);
+    expect(metricDelta(before, after, "aisix_proxy_requests_total", { status: "503" })).toBe(0);
   }, 60_000);
 
   test("the connection that has been idle longest makes room for a new one", async () => {
