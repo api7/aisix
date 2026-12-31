@@ -281,7 +281,7 @@ observability:
     # that happens to keys that are only used now and then.
     #
     # Only metrics are removed, not the API key itself, nor what Prometheus has
-    # stored already. It happens in the background, up to 10 minutes after the
+    # stored already. It happens in the background, up to 20 minutes after the
     # time is over. Restart after changing this.
     # Env: AISIX_OBSERVABILITY__METRICS__EXPIRE_AFTER_IDLE_SECS=86400
     expire_after_idle_secs: 0
