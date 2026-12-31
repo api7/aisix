@@ -50,12 +50,15 @@ impl RequestSampling {
         };
         let at_arrival = self
             .exporters
-            .iter()
-            .find(|e| e.id == exporter.id && e.value.enabled);
-        let rate = match at_arrival.map(|e| &e.value.kind) {
+            .get_by_id(&exporter.id)
+            .filter(|e| e.value.enabled);
+        self.rate_draws(match at_arrival.map(|e| &e.value.kind) {
             Some(ExporterKind::OtlpHttp(then)) => then.sample_rate,
             _ => now.sample_rate,
-        };
+        })
+    }
+
+    fn rate_draws(&self, rate: Option<f64>) -> bool {
         rate_draws(rate, || {
             *self.bucket.get_or_init(|| sample_bucket(&self.request_id))
         })
@@ -66,18 +69,24 @@ impl RequestSampling {
     /// model, is not known when the request arrives, and what it matches is
     /// exported whatever the rate says.
     pub fn records(&self, exporter: &ResourceEntry<ObservabilityExporter>) -> bool {
-        self.draws(exporter)
-            || self
-                .debug_at
-                .zip(exporter.value.sse_debug.as_ref())
-                .is_some_and(|(arrived, rule)| rule.expires_at > arrived)
+        self.draws(exporter) || self.may_debug(exporter)
+    }
+
+    fn may_debug(&self, exporter: &ResourceEntry<ObservabilityExporter>) -> bool {
+        self.debug_at
+            .zip(exporter.value.sse_debug.as_ref())
+            .is_some_and(|(arrived, rule)| rule.expires_at > arrived)
     }
 
     /// The enabled exporters that record the request, as it found them.
     pub fn recording(&self) -> impl Iterator<Item = &Arc<ResourceEntry<ObservabilityExporter>>> {
-        self.exporters
-            .iter()
-            .filter(|e| e.value.enabled && self.records(e))
+        self.exporters.iter().filter(|e| {
+            let drawn = match &e.value.kind {
+                ExporterKind::OtlpHttp(cfg) => self.rate_draws(cfg.sample_rate),
+                _ => true,
+            };
+            e.value.enabled && (drawn || self.may_debug(e))
+        })
     }
 
     /// Whether any `otlp_http` exporter records the request, so that span
@@ -196,6 +205,27 @@ mod tests {
         let sampling = arrived("req", &[over.clone(), other.clone()]);
         assert!(sampling.records(&other));
         assert!(!sampling.records(&over));
+    }
+
+    #[test]
+    fn the_work_grows_with_the_exporters_and_not_with_their_square() {
+        let fastest = |count: usize| {
+            let exporters: Vec<_> = (0..count)
+                .map(|i| exporter(&format!("exporter-{i}"), json!({"sample_rate": 0})))
+                .collect();
+            let sampling = arrived("req", &exporters);
+            let run = || {
+                let started = std::time::Instant::now();
+                assert_eq!(sampling.recording().count(), 0);
+                assert!(!exporters.iter().any(|e| sampling.records(e)));
+                started.elapsed()
+            };
+            (0..5).map(|_| run()).min().unwrap()
+        };
+        // 64 times the exporters take 64 times as long, or 4,096 times if each
+        // one is searched for among all the others.
+        let (few, many) = (fastest(128), fastest(128 * 64));
+        assert!(many < few * 512, "128: {few:?}, 8192: {many:?}");
     }
 
     #[test]

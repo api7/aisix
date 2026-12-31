@@ -20,9 +20,9 @@ mod reclaim;
 use crate::resource::{Resource, ResourceEntry};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 /// Retired configuration snapshots still held by an in-flight reader and
 /// so not yet freed.
@@ -111,6 +111,8 @@ pub struct ResourceTable<T: Resource> {
 struct CollectedRows<T> {
     generation: u64,
     rows: Vec<Arc<ResourceEntry<T>>>,
+    /// Where each id is in `rows`, built by the first [`Rows::get_by_id`].
+    positions: OnceLock<HashMap<Box<str>, usize, foldhash::fast::RandomState>>,
 }
 
 /// The rows [`ResourceTable::rows`] returns, shared with every other caller.
@@ -120,6 +122,17 @@ pub struct Rows<T>(Option<Arc<CollectedRows<T>>>);
 impl<T> Default for Rows<T> {
     fn default() -> Self {
         Self(None)
+    }
+}
+
+impl<T> Rows<T> {
+    pub fn get_by_id(&self, id: &str) -> Option<&Arc<ResourceEntry<T>>> {
+        let collected = self.0.as_ref()?;
+        let positions = collected.positions.get_or_init(|| {
+            let ids = collected.rows.iter().map(|row| row.id.as_str().into());
+            ids.zip(0..).collect()
+        });
+        positions.get(id).map(|&at| &collected.rows[at])
     }
 }
 
@@ -321,6 +334,7 @@ impl<T: Resource> ResourceTable<T> {
         let collected = Arc::new(CollectedRows {
             generation,
             rows: self.entries(),
+            positions: OnceLock::new(),
         });
         self.rows.store(Some(Arc::clone(&collected)));
         Rows(Some(collected))
@@ -648,6 +662,9 @@ mod tests {
         assert!(copy.rows().iter().any(|row| row.name() == "renamed"));
         copy.remove("a-1");
         assert_eq!(ids(&copy.rows()), ["b-2"]);
+        assert_eq!(copy.rows().get_by_id("b-2").unwrap().name(), "renamed");
+        assert!(copy.rows().get_by_id("a-1").is_none());
+        assert_eq!(first.get_by_id("a-1").unwrap().name(), "alpha");
         copy.remove("b-2");
         assert!(copy.rows().is_empty());
         assert_eq!(ids(&first), ["a-1"]);
