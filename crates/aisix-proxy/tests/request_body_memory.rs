@@ -700,6 +700,24 @@ fn responses_body((images, image_bytes): (usize, usize)) -> String {
     )
 }
 
+/// Stands in a request for the schema that [`schema_body`] gives it.
+const SCHEMA: &str = "<schema>";
+
+/// `request` with a JSON schema of `(properties, bytes of each description)`.
+fn schema_body(request: serde_json::Value, (count, bytes): (usize, usize)) -> String {
+    let properties: serde_json::Map<_, _> = (0..count)
+        .map(|i| {
+            let property = serde_json::json!({"type": "string", "description": SLOT});
+            (format!("p{i}"), property)
+        })
+        .collect();
+    let schema = serde_json::json!({"type": "object", "properties": properties}).to_string();
+    let request = request
+        .to_string()
+        .replacen(&format!("\"{SCHEMA}\""), &schema, 1);
+    fill(serde_json::from_str(&request).unwrap(), blobs(count, bytes))
+}
+
 fn rerank_body((documents, document_bytes): (usize, usize)) -> String {
     fill(
         serde_json::json!({"model": "reranker", "query": "which one?", "documents": vec![SLOT; documents]}),
@@ -1139,6 +1157,50 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
                         "\"claude\"",
                         "\"gpt-then-claude\"",
                         1,
+                    )
+                },
+            )
+        },
+        // What is not content is built beside the client's own bytes, so it
+        // has to be small.
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "messages, output schema (no content capture)",
+                "/v1/messages",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "claude",
+                            "max_tokens": 64,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "output_config": {"format": {
+                                "type": "json_schema",
+                                "schema": SCHEMA,
+                            }},
+                        }),
+                        size,
+                    )
+                },
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "responses, output schema (no content capture)",
+                "/v1/responses",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "vision",
+                            "input": "hi",
+                            "text": {"format": {
+                                "type": "json_schema",
+                                "name": "answer",
+                                "schema": SCHEMA,
+                            }},
+                        }),
+                        size,
                     )
                 },
             )

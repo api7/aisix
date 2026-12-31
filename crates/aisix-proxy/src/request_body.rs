@@ -216,6 +216,21 @@ impl Unparsed {
 /// More keys than this in one object are not compared with each other.
 const MAX_KEYS: usize = 64;
 
+/// Of more than this in the fields that are not content, the gateway would
+/// hold a second copy beside the bytes: a large schema, for one.
+const MAX_KEPT: usize = 16 * 1024;
+
+/// About what `value` takes in memory.
+fn kept_size(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(list) => list.iter().map(kept_size).sum(),
+            Value::Object(object) => object.iter().map(|(k, v)| k.len() + kept_size(v)).sum(),
+            _ => 0,
+        }
+}
+
 /// serde_json builds something else than an object from one with such a key.
 const SERDE_JSON_KEY: &str = "$serde_json::private::";
 
@@ -263,7 +278,7 @@ impl<'de> Visitor<'de> for TopLevel {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut walked = Walked::default();
         let mut fields = Map::new();
-        let mut model = None;
+        let (mut model, mut kept) = (None, 0);
         while let Some(key) = map.next_key::<&'de str>()? {
             walked.key(0, key)?;
             if key == "model" {
@@ -279,6 +294,10 @@ impl<'de> Visitor<'de> for TopLevel {
                 keep,
             })?;
             if let (true, Seen::Value(value)) = (keep, value) {
+                kept += kept_size(&value);
+                if kept > MAX_KEPT {
+                    return Err(A::Error::custom("too much beside the content"));
+                }
                 fields.insert(key.to_owned(), value);
             }
         }
@@ -656,6 +675,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let numbers = vec!["1"; MAX_KEPT / size_of::<Value>()].join(",");
+        let large = format!(r#"{{"model":"m","messages":[],"metadata":[{numbers}]}}"#);
         for text in [
             // Not a request.
             "",
@@ -697,6 +718,8 @@ mod tests {
             r#"{"model":"m","messages":[{"type":"\u0074hinking"}]}"#,
             r#"{"model":"m","messages":[{"id":"\u0074oolu"}]}"#,
             &wide,
+            // Held twice.
+            &large,
         ] {
             assert!(walk(text).is_none(), "{text}");
             assert!(
