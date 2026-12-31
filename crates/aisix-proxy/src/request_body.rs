@@ -19,10 +19,11 @@
 //!   read as a whole, which also words the error of a broken one.
 
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use aisix_core::{AisixSnapshot, ApiSurface, Model};
-use aisix_gateway::tool_calls;
+use aisix_core::{AisixSnapshot, ApiSurface, Model, ProviderKey};
+use aisix_gateway::chat::effort_asks_for_thoughts;
+use aisix_gateway::{tool_calls, Bridge, ChatFormat, ChatText, ChatTextNeeds};
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use memchr::memmem;
@@ -30,8 +31,9 @@ use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visi
 use serde_json::{Map, Value};
 
 use crate::auth::AuthenticatedKey;
-use crate::json::Unread;
+use crate::json::{JsonRequest, Unread};
 use crate::state::ProxyState;
+use crate::token_estimate::PromptInput;
 
 /// The fields of a Messages request that are walked over, not parsed.
 pub(crate) const MESSAGES_CONTENT: &[&str] = &["messages", "system", "tools"];
@@ -46,11 +48,41 @@ pub(crate) const RESPONSES_CONTENT: &[&str] = &[
     "prompt_cache_options",
 ];
 
-pub(crate) struct RequestBody {
+/// Those of a Chat Completions request.
+pub(crate) const CHAT_CONTENT: &[&str] = &["messages", "tools"];
+
+pub(crate) struct RequestBody<T = Value> {
     /// `None` when the request was read as a whole, and once it may have been
     /// changed.
     unparsed: Option<Unparsed>,
-    parsed: OnceLock<Value>,
+    parsed: OnceLock<T>,
+}
+
+/// What a request is parsed into.
+pub(crate) trait Request: JsonRequest {
+    /// How the bytes are walked over.
+    fn walk(bytes: &Bytes, content: &'static [&'static str]) -> Option<Unparsed> {
+        Unparsed::walk(bytes, content)
+    }
+
+    fn read_whole(body: Unread<Self>) -> Result<Self, JsonRejection> {
+        body.read()
+    }
+}
+
+impl Request for Value {}
+
+impl Request for ChatFormat {
+    fn walk(bytes: &Bytes, content: &'static [&'static str]) -> Option<Unparsed> {
+        Unparsed::walk_chat(bytes, content)
+    }
+
+    fn read_whole(body: Unread<Self>) -> Result<Self, JsonRejection> {
+        let mut request = body.read()?;
+        request.thoughts_requested =
+            effort_asks_for_thoughts(request.extra.get("reasoning_effort"));
+        Ok(request)
+    }
 }
 
 /// A request as the client sent it, with what the walk over it found.
@@ -58,6 +90,11 @@ pub(crate) struct Unparsed {
     bytes: Bytes,
     /// The value of `model` in `bytes`, quotes included.
     model: Range<usize>,
+    /// The key `max_tokens` in `bytes`, quotes included.
+    token_cap: Option<Range<usize>>,
+    /// Where the role of each of the assistant's messages without a `content`
+    /// is. The gateway writes one, with nothing in it.
+    no_content: Vec<Range<usize>>,
     /// The top-level fields that are not content.
     fields: Map<String, Value>,
     content: &'static [&'static str],
@@ -81,6 +118,8 @@ pub(crate) struct Found {
     pub additional_tools: bool,
     /// OpenAI's image generation tool.
     pub image_tool: bool,
+    /// A Chat message of the role `developer`.
+    pub developer_role: bool,
 }
 
 impl Found {
@@ -90,21 +129,22 @@ impl Found {
         refused_by_claude: true,
         additional_tools: true,
         image_tool: true,
+        developer_role: true,
     };
 }
 
-impl RequestBody {
+impl<T: Request> RequestBody<T> {
     /// Read `body` as [`crate::json::Json`] does. `may_forward` tells from
     /// the bytes whether the request can go on as it is; asked only to spare
     /// every other one the walk.
     pub(crate) fn read(
-        body: Unread<Value>,
+        body: Unread<T>,
         content: &'static [&'static str],
         may_forward: impl FnOnce(&[u8]) -> bool,
     ) -> Result<Self, JsonRejection> {
         if let Unread::Bytes(bytes) = &body {
             if let Some(unparsed) = may_forward(bytes)
-                .then(|| Unparsed::walk(bytes, content))
+                .then(|| T::walk(bytes, content))
                 .flatten()
             {
                 return Ok(Self {
@@ -115,21 +155,21 @@ impl RequestBody {
         }
         Ok(Self {
             unparsed: None,
-            parsed: OnceLock::from(body.read()?),
+            parsed: OnceLock::from(T::read_whole(body)?),
         })
     }
 
     /// The parsed request. The gateway writes what it sends from here on.
-    pub(crate) fn value(&self) -> &Value {
+    pub(crate) fn value(&self) -> &T {
         self.parsed.get_or_init(|| {
-            let bytes = self.unparsed.as_ref().map(|unparsed| &unparsed.bytes);
-            // Never the default: the walk was a parse of these bytes.
-            bytes.map_or(Value::Null, |bytes| crate::util::outbound_value(bytes))
+            let unparsed = self.unparsed.as_ref().expect("one of the two is there");
+            T::read_whole(Unread::Bytes(unparsed.bytes.clone()))
+                .unwrap_or_else(|_| unreachable!("the walk was a parse of these bytes"))
         })
     }
 
     /// [`Self::value`], to change it.
-    pub(crate) fn value_mut(&mut self) -> &mut Value {
+    pub(crate) fn value_mut(&mut self) -> &mut T {
         self.value();
         self.unparsed = None;
         self.parsed.get_mut().expect("parsed above")
@@ -146,7 +186,9 @@ impl RequestBody {
     pub(crate) fn found(&self) -> Found {
         self.unparsed().map_or(Found::ANYTHING, |body| body.found)
     }
+}
 
+impl RequestBody {
     /// A top-level field, whichever it is.
     pub(crate) fn get(&self, key: &str) -> Option<&Value> {
         match self.unparsed() {
@@ -165,6 +207,68 @@ impl RequestBody {
     }
 }
 
+impl RequestBody<ChatFormat> {
+    pub(crate) fn model(&self) -> &str {
+        match self.unparsed() {
+            Some(body) => body.fields["model"].as_str().unwrap_or_default(),
+            None => &self.value().model,
+        }
+    }
+
+    pub(crate) fn has_messages(&self) -> bool {
+        // The walk refuses a request without.
+        self.unparsed().is_some() || !self.value().messages.is_empty()
+    }
+
+    pub(crate) fn is_streaming(&self) -> bool {
+        match self.unparsed() {
+            Some(body) => body.streams(),
+            None => self.value().is_streaming(),
+        }
+    }
+
+    /// A top-level field that [`ChatFormat`] has no field for.
+    pub(crate) fn extra(&self, key: &str) -> Option<&Value> {
+        match self.unparsed() {
+            Some(body) if !body.content.contains(&key) => body.fields.get(key),
+            _ => self.value().extra.get(key),
+        }
+    }
+
+    /// [`ChatFormat::include_usage`]
+    pub(crate) fn include_usage(&self) -> bool {
+        self.extra("stream_options")
+            .and_then(|options| options.get("include_usage"))
+            == Some(&Value::Bool(true))
+    }
+
+    pub(crate) fn params(&self) -> aisix_obs::GenAiRequestParams {
+        match self.unparsed() {
+            Some(body) => aisix_obs::GenAiRequestParams::from_openai_chat(&body.fields),
+            None => crate::span_facts::chat_params(self.value()),
+        }
+    }
+
+    /// The request as an estimate of its tokens reads it, by `of` if it is
+    /// parsed. A stream keeps it to the end, so it does not share the buffer
+    /// the request was read into, which may be much larger.
+    pub(crate) fn prompt(&self, of: impl FnOnce(&ChatFormat) -> PromptInput) -> PromptInput {
+        match self.unparsed() {
+            Some(body) => PromptInput::ChatWire(Bytes::copy_from_slice(&body.bytes)),
+            None => of(self.value()),
+        }
+    }
+}
+
+impl From<ChatFormat> for RequestBody<ChatFormat> {
+    fn from(request: ChatFormat) -> Self {
+        Self {
+            unparsed: None,
+            parsed: OnceLock::from(request),
+        }
+    }
+}
+
 impl aisix_obs::RequestFields for RequestBody {
     fn get(&self, key: &str) -> Option<&Value> {
         self.get(key)
@@ -173,61 +277,144 @@ impl aisix_obs::RequestFields for RequestBody {
 
 impl Unparsed {
     fn walk(bytes: &Bytes, content: &'static [&'static str]) -> Option<Self> {
+        Self::walk_as(bytes, content, false)
+    }
+
+    /// [`Self::walk`] of a Chat Completions request. What [`ChatFormat`] and
+    /// the bridge would change in it, or refuse, it refuses.
+    fn walk_chat(bytes: &Bytes, content: &'static [&'static str]) -> Option<Self> {
+        let sent = Self::walk_as(bytes, content, true)?;
+        let is = |key: &str, usual: fn(&Value) -> bool| sent.fields.get(key).is_none_or(usual);
+        // The gateway reads an `f64`, which has not every larger integer.
+        let number = |value: &Value| value.as_f64().is_some_and(|n| n.abs() < 1e15);
+        let tokens = |value: &Value| value.as_u64().is_some_and(|n| n <= u32::MAX.into());
+        (is("temperature", number)
+            && is("top_p", number)
+            && is("max_tokens", tokens)
+            && is("stream", Value::is_boolean))
+        .then_some(sent)
+    }
+
+    fn walk_as(bytes: &Bytes, content: &'static [&'static str], chat: bool) -> Option<Self> {
         let text = std::str::from_utf8(bytes).ok()?;
         let mut json = serde_json::Deserializer::from_str(text);
-        let (model, fields, found) = json.deserialize_map(TopLevel { content }).ok()?;
+        let walked = json
+            .deserialize_map(TopLevel {
+                text,
+                content,
+                chat,
+            })
+            .ok()?;
         // What follows the request is no part of it.
         json.end().ok()?;
-        let start = model.as_ptr().addr() - text.as_ptr().addr();
+        let quoted = |text_in: &str| {
+            let start = text_in.as_ptr().addr() - text.as_ptr().addr();
+            start - 1..start + text_in.len() + 1
+        };
         Some(Self {
             bytes: bytes.clone(),
-            model: start - 1..start + model.len() + 1,
-            fields,
+            model: quoted(walked.model),
+            token_cap: walked.token_cap.map(quoted),
+            no_content: walked.no_content.into_iter().map(quoted).collect(),
+            fields: walked.fields,
             content,
-            found,
+            found: walked.found,
         })
     }
 
     /// The client's bytes with the name the upstream knows the model by.
     pub(crate) fn with_model(&self, model: &str) -> Bytes {
-        let name = Value::from(model).to_string();
-        if self.bytes[self.model.clone()] == *name.as_bytes() {
-            if self.streams() {
-                // The stream keeps them to its end, and the buffer that the
-                // request was read into may be much larger.
-                return Bytes::copy_from_slice(&self.bytes);
+        let sent = self.with(&[(self.model.clone(), Value::from(model).to_string())]);
+        if self.streams() && sent.as_ptr() == self.bytes.as_ptr() {
+            // The stream keeps them to its end, and the buffer that the
+            // request was read into may be much larger.
+            return Bytes::copy_from_slice(&sent);
+        }
+        sent
+    }
+
+    /// A Chat Completions request as the gateway sends it to an upstream with
+    /// `needs`. `None` when it takes more than putting something else in the
+    /// place of a name.
+    pub(crate) fn chat_for(&self, model: &str, needs: ChatTextNeeds) -> Option<Bytes> {
+        if self.found.gateway_state || (needs.no_developer_role && self.found.developer_role) {
+            return None;
+        }
+        let mut name = Value::from(model).to_string();
+        if !self.fields.contains_key("stream") {
+            name.push_str(r#","stream":false"#);
+        }
+        if self.streams() {
+            // The gateway counts the tokens of every stream.
+            match self.fields.get("stream_options") {
+                None => name.push_str(r#","stream_options":{"include_usage":true}"#),
+                Some(options) if options.get("include_usage") == Some(&Value::Bool(true)) => {}
+                Some(_) => return None,
             }
+        }
+        let mut places = vec![(self.model.clone(), name)];
+        if let Some(token_cap) = self.token_cap.clone().filter(|_| needs.renamed_token_cap) {
+            if self.fields.contains_key("max_completion_tokens") {
+                return None;
+            }
+            places.push((token_cap, r#""max_completion_tokens""#.to_owned()));
+        }
+        let null = r#""assistant","content":null"#;
+        places.extend(
+            self.no_content
+                .iter()
+                .map(|role| (role.clone(), null.into())),
+        );
+        places.sort_by_key(|(place, _)| place.start);
+        Some(self.with(&places))
+    }
+
+    /// The client's bytes with other text in some places, given in order.
+    fn with(&self, places: &[(Range<usize>, String)]) -> Bytes {
+        if places
+            .iter()
+            .all(|(place, text)| self.bytes[place.clone()] == *text.as_bytes())
+        {
             return self.bytes.clone();
         }
-        [
-            &self.bytes[..self.model.start],
-            name.as_bytes(),
-            &self.bytes[self.model.end..],
-        ]
-        .concat()
-        .into()
+        let longer: usize = places.iter().map(|(_, text)| text.len()).sum();
+        let mut out = Vec::with_capacity(self.bytes.len() + longer);
+        let mut at = 0;
+        for (place, text) in places {
+            out.extend_from_slice(&self.bytes[at..place.start]);
+            out.extend_from_slice(text.as_bytes());
+            at = place.end;
+        }
+        out.extend_from_slice(&self.bytes[at..]);
+        out.into()
     }
 
     pub(crate) fn streams(&self) -> bool {
         self.fields.get("stream") == Some(&Value::Bool(true))
+    }
+
+    /// [`RequestBody::extra`]
+    pub(crate) fn field(&self, key: &str) -> Option<&Value> {
+        self.fields.get(key)
     }
 }
 
 /// More keys than this in one object are not compared with each other.
 const MAX_KEYS: usize = 64;
 
-/// The fields that are not content are held twice, parsed and in the bytes.
-/// They may be this long: a usual output schema is, a very large one is not.
+/// What is not content is held twice, parsed and in the bytes, and a stream
+/// keeps the bytes to its end. It may be this long as the client wrote it: a
+/// usual output schema is, a very large one is not.
 const MAX_KEPT: usize = 16 * 1024;
 
-/// About how long `value` is as JSON.
-fn json_len(value: &Value) -> usize {
-    match value {
-        Value::String(text) => text.len() + 2,
-        Value::Array(list) => list.iter().map(|v| json_len(v) + 1).sum(),
-        Value::Object(object) => object.iter().map(|(k, v)| k.len() + json_len(v) + 4).sum(),
-        _ => 8,
-    }
+/// How long the value is in `member`, which is what follows a key, up to the
+/// next one.
+fn value_len(member: &str) -> usize {
+    const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+    let member = member.trim_matches(SPACE);
+    let member = member.strip_prefix(':').unwrap_or(member);
+    let member = member.strip_suffix([',', '}']).unwrap_or(member);
+    member.trim_matches(SPACE).len()
 }
 
 /// serde_json builds something else than an object from one with such a key.
@@ -238,6 +425,8 @@ struct Walked<'de> {
     found: Found,
     /// The keys of every object the walk is in.
     keys: Vec<&'de str>,
+    /// The roles of the assistant's messages without a `content`.
+    no_content: Vec<&'de str>,
 }
 
 impl<'de> Walked<'de> {
@@ -255,6 +444,7 @@ impl<'de> Walked<'de> {
     fn text(&mut self, key: &str, text: &str) {
         self.found.gateway_state |= crate::responses_affinity::is_tagged(text)
             || crate::job_ids::is_sealed(text)
+            || (key == "thought_signature" && tool_calls::untag_thought_signature(text).is_some())
             || (tool_calls::is_tool_call_id_key(key)
                 && tool_calls::split_thought_signature(text).1.is_some());
         self.found.billing_line |= aisix_provider_anthropic::starts_with_billing_header(text);
@@ -263,12 +453,22 @@ impl<'de> Walked<'de> {
     }
 }
 
-struct TopLevel {
+struct TopLevel<'de> {
+    text: &'de str,
     content: &'static [&'static str],
+    chat: bool,
 }
 
-impl<'de> Visitor<'de> for TopLevel {
-    type Value = (&'de str, Map<String, Value>, Found);
+struct Top<'de> {
+    model: &'de str,
+    token_cap: Option<&'de str>,
+    no_content: Vec<&'de str>,
+    fields: Map<String, Value>,
+    found: Found,
+}
+
+impl<'de> Visitor<'de> for TopLevel<'de> {
+    type Value = Top<'de>;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a request")
@@ -277,31 +477,227 @@ impl<'de> Visitor<'de> for TopLevel {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
         let mut walked = Walked::default();
         let mut fields = Map::new();
-        let (mut model, mut kept) = (None, 0);
+        let (mut model, mut token_cap, mut messages) = (None, None, !self.chat);
+        // How long the content is so far, and where the key of the last field
+        // ends, if that is content.
+        let (mut content_len, mut content_key) = (0, None);
+        let mut kept_at = |end: usize, next_key: Option<usize>| {
+            if let Some(start) = content_key {
+                content_len += value_len(&self.text[start..end]);
+            }
+            content_key = next_key;
+            if end - content_len > MAX_KEPT {
+                return Err(A::Error::custom("too much beside the content"));
+            }
+            Ok(())
+        };
         while let Some(key) = map.next_key::<&'de str>()? {
             walked.key(0, key)?;
-            if key == "model" {
-                let name: &'de str = map.next_value()?;
-                model = Some(name);
-                fields.insert(key.to_owned(), name.into());
-                continue;
+            let content = self.content.contains(&key);
+            let start = key.as_ptr().addr() - self.text.as_ptr().addr();
+            kept_at(start - 1, content.then_some(start + key.len() + 1))?;
+            match key {
+                "model" => {
+                    let name: &'de str = map.next_value()?;
+                    model = Some(name);
+                    fields.insert(key.to_owned(), name.into());
+                    continue;
+                }
+                "messages" if self.chat => {
+                    map.next_value_seed(ChatMessages(&mut walked))?;
+                    messages = true;
+                    continue;
+                }
+                // Of a stream, the bytes are kept to its end to estimate the
+                // tokens, and the estimate leaves these out.
+                "functions" if self.chat => return Err(A::Error::custom("not a usual field")),
+                "max_tokens" => token_cap = Some(key),
+                _ => {}
             }
-            let keep = !self.content.contains(&key);
+            let keep = !content;
             let value = map.next_value_seed(Walk {
                 walked: &mut walked,
                 key,
                 keep,
             })?;
             if let (true, Seen::Value(value)) = (keep, value) {
-                kept += json_len(&value);
-                if kept > MAX_KEPT {
-                    return Err(A::Error::custom("too much beside the content"));
-                }
                 fields.insert(key.to_owned(), value);
             }
         }
-        let model = model.ok_or_else(|| A::Error::missing_field("model"))?;
-        Ok((model, fields, walked.found))
+        kept_at(self.text.len(), None)?;
+        if !messages {
+            return Err(A::Error::missing_field("messages"));
+        }
+        Ok(Top {
+            model: model.ok_or_else(|| A::Error::missing_field("model"))?,
+            token_cap,
+            no_content: walked.no_content,
+            fields,
+            found: walked.found,
+        })
+    }
+}
+
+/// The `messages` of a Chat Completions request: what [`ChatFormat`] takes
+/// and the bridge writes as it was.
+struct ChatMessages<'a, 'de>(&'a mut Walked<'de>);
+
+impl<'de> DeserializeSeed<'de> for ChatMessages<'_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> Result<(), D::Error> {
+        json.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ChatMessages<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a list of messages")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut any = false;
+        while seq.next_element_seed(ChatMessage(self.0))?.is_some() {
+            any = true;
+        }
+        if any {
+            Ok(())
+        } else {
+            Err(A::Error::custom("no message"))
+        }
+    }
+}
+
+struct ChatMessage<'a, 'de>(&'a mut Walked<'de>);
+
+impl<'de> DeserializeSeed<'de> for ChatMessage<'_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> Result<(), D::Error> {
+        json.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ChatMessage<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a message")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let walked = self.0;
+        let object = walked.keys.len();
+        let (mut role, mut content) = (None, None);
+        while let Some(key) = map.next_key::<&'de str>()? {
+            walked.key(object, key)?;
+            if key == "role" {
+                role = Some(map.next_value::<&'de str>()?);
+                continue;
+            }
+            let kind = map.next_value_seed(ChatField(Walk {
+                walked,
+                key,
+                keep: false,
+            }))?;
+            let usual = match key {
+                "content" => {
+                    content = Some(kind);
+                    kind != Kind::Other
+                }
+                "name" | "tool_call_id" => kind == Kind::Text,
+                // The gateway's own.
+                "content_blocks" | "thinking_blocks" => false,
+                _ => true,
+            };
+            if !usual {
+                return Err(A::Error::custom("not a usual message"));
+            }
+        }
+        walked.keys.truncate(object);
+        let usual = match (role, content) {
+            (Some("system" | "user" | "tool" | "function"), Some(kind)) => kind != Kind::Null,
+            (Some("developer"), Some(kind)) => {
+                walked.found.developer_role = true;
+                kind != Kind::Null
+            }
+            (Some("assistant"), Some(_)) => true,
+            (Some(role @ "assistant"), None) => {
+                walked.no_content.push(role);
+                true
+            }
+            _ => false,
+        };
+        if usual {
+            Ok(())
+        } else {
+            Err(A::Error::custom("not a usual message"))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Null,
+    Text,
+    List,
+    Other,
+}
+
+/// [`Walk`] for a field of a message, telling what it holds.
+struct ChatField<'a, 'de>(Walk<'a, 'de>);
+
+impl<'de> DeserializeSeed<'de> for ChatField<'_, 'de> {
+    type Value = Kind;
+
+    fn deserialize<D: Deserializer<'de>>(self, json: D) -> Result<Kind, D::Error> {
+        json.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ChatField<'_, 'de> {
+    type Value = Kind;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Kind, E> {
+        Ok(Kind::Null)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Kind, E> {
+        Ok(Kind::Other)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Kind, E> {
+        Ok(Kind::Other)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Kind, E> {
+        Ok(Kind::Other)
+    }
+
+    fn visit_f64<E: Error>(self, value: f64) -> Result<Kind, E> {
+        self.0.visit_f64(value).map(|_| Kind::Other)
+    }
+
+    fn visit_borrowed_str<E: Error>(self, text: &'de str) -> Result<Kind, E> {
+        self.0.visit_borrowed_str(text).map(|_| Kind::Text)
+    }
+
+    fn visit_str<E: Error>(self, text: &str) -> Result<Kind, E> {
+        self.0.visit_str(text).map(|_| Kind::Text)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Kind, A::Error> {
+        self.0.visit_seq(seq).map(|_| Kind::List)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Kind, A::Error> {
+        self.0.visit_map(map).map(|_| Kind::Other)
     }
 }
 
@@ -440,8 +836,7 @@ impl<'de> Visitor<'de> for Walk<'_, 'de> {
 /// Whether `model` is served by an upstream of the client's protocol and
 /// neither it nor its provider key has the gateway change a request.
 pub(crate) fn forwards(snapshot: &AisixSnapshot, model: &Model, surface: ApiSurface) -> bool {
-    let key = model.provider_key_id.as_deref();
-    let Some(key) = key.and_then(|id| snapshot.provider_keys.get_by_id(id)) else {
+    let Some(key) = provider_key(snapshot, model) else {
         return false;
     };
     let rewrites = key
@@ -454,6 +849,27 @@ pub(crate) fn forwards(snapshot: &AisixSnapshot, model: &Model, surface: ApiSurf
         && crate::dispatch::serves_natively_with(model, Some(&key.value), surface)
 }
 
+/// [`forwards`] for a Chat Completions request, which `bridge` sends.
+pub(crate) fn forwards_chat<'a>(
+    bridge: &'a dyn Bridge,
+    model: &Model,
+    key: &ProviderKey,
+) -> Option<(&'a dyn ChatText, ChatTextNeeds)> {
+    if model.effort_mapping.is_some() {
+        return None;
+    }
+    let bridge = bridge.chat_text()?;
+    Some((bridge, bridge.needs(key)?))
+}
+
+fn provider_key(
+    snapshot: &AisixSnapshot,
+    model: &Model,
+) -> Option<Arc<aisix_core::ResourceEntry<ProviderKey>>> {
+    let id = model.provider_key_id.as_deref()?;
+    snapshot.provider_keys.get_by_id(id)
+}
+
 /// The `may_forward` of [`RequestBody::read`]: a guess from the first
 /// `"model"` in the bytes that names a model, and from the configuration. It
 /// decides nothing but whether the walk is worth its time.
@@ -462,6 +878,40 @@ pub(crate) fn may_forward(
     auth: &AuthenticatedKey,
     surface: ApiSurface,
     bytes: &[u8],
+) -> bool {
+    may_forward_to(state, auth, bytes, |snapshot, model| {
+        forwards(snapshot, model, surface)
+            && !match surface {
+                ApiSurface::Responses => holds_gateway_state(bytes),
+                // Anthropic's own. What `dispatch` has for it records a target.
+                _ if model.provider.as_deref() == Some("anthropic") => {
+                    holds_unsigned_thinking(bytes)
+                }
+                _ => memmem::find(bytes, BILLING_LINE).is_some(),
+            }
+    })
+}
+
+/// [`may_forward`] for a Chat Completions request.
+pub(crate) fn may_forward_chat(state: &ProxyState, auth: &AuthenticatedKey, bytes: &[u8]) -> bool {
+    // The key of a cached answer is made of the content.
+    let policies = state.snapshot.load().cache_policies.entries();
+    !policies.iter().any(|policy| policy.value.enabled)
+        && !holds_functions(bytes)
+        && may_forward_to(state, auth, bytes, |snapshot, model| {
+            provider_key(snapshot, model).is_some_and(|key| {
+                crate::dispatch::resolve_chat_bridge(&state.hub, &key.value)
+                    .and_then(|bridge| Some(forwards_chat(&*bridge, model, &key.value)?.1))
+                    .is_some_and(|needs| !(needs.no_developer_role && holds_developer_role(bytes)))
+            })
+        })
+}
+
+fn may_forward_to(
+    state: &ProxyState,
+    auth: &AuthenticatedKey,
+    bytes: &[u8],
+    forwards: impl Fn(&AisixSnapshot, &Model) -> bool,
 ) -> bool {
     let snapshot = &state.snapshot.load();
     if crate::usage_attr::content_cap(snapshot).is_some() {
@@ -486,20 +936,9 @@ pub(crate) fn may_forward(
             });
         !chain.is_empty() || chain.headroom().is_some()
     };
-    let worth_it = |model: &Model| {
-        forwards(snapshot, model, surface)
-            && !match surface {
-                ApiSurface::Responses => holds_gateway_state(bytes),
-                // Anthropic's own. What `dispatch` has for it records a target.
-                _ if model.provider.as_deref() == Some("anthropic") => {
-                    holds_unsigned_thinking(bytes)
-                }
-                _ => memmem::find(bytes, BILLING_LINE).is_some(),
-            }
-    };
     !guarded
         && match &entry.value.routing {
-            None => worth_it(&entry.value),
+            None => forwards(snapshot, &entry.value),
             // Where one of them would have it parsed, that costs as much as
             // the others gain.
             Some(routing) => {
@@ -507,7 +946,7 @@ pub(crate) fn may_forward(
                 !first.is_empty()
                     && first.iter().all(|target| {
                         let target = snapshot.models.get_by_name(&target.model_ref(snapshot));
-                        target.is_some_and(|target| worth_it(&target.value))
+                        target.is_some_and(|target| forwards(snapshot, &target.value))
                     })
             }
         }
@@ -528,6 +967,16 @@ fn holds_gateway_state(bytes: &[u8]) -> bool {
         let rest = &bytes[at + NAME.len()..];
         rest.starts_with(b"_enc_v1:") || rest.starts_with(b"-v2.")
     })
+}
+
+/// What newer clients call the system prompt.
+fn holds_developer_role(bytes: &[u8]) -> bool {
+    memmem::find(bytes, b"\"developer\"").is_some()
+}
+
+/// What tools were called at first.
+fn holds_functions(bytes: &[u8]) -> bool {
+    memmem::find(bytes, b"\"functions\"").is_some()
 }
 
 /// The thinking of a model that does not sign it, in a history that goes on
@@ -680,6 +1129,26 @@ mod tests {
         };
         assert!(walk(&with_schema(MAX_KEPT * 3 / 4)).is_some());
         let large = with_schema(MAX_KEPT * 5 / 4);
+        // The client's own bytes count, not what they say, wherever they are.
+        let long = " ".repeat(MAX_KEPT);
+        let escaped = format!(
+            r#"{{"model":"m","messages":[],"user":"{}"}}"#,
+            r"\u4f60".repeat(MAX_KEPT / 6)
+        );
+        let spaced = [
+            format!(r#"{{"model":"m","messages":[],"user":{long}"u"}}"#),
+            format!(r#"{{"model":"m","messages":{long}[{long}]{long},"user":"u"}}"#),
+            format!(r#"{{"model":"m","messages":[]{long}}}"#),
+            format!(r#"{{"model":"m","messages":[]}}{long}"#),
+            format!(r#"{long}{{"model":"m","messages":[]}}"#),
+        ];
+        for text in [
+            format!(r#"{{"model":"m","messages":[{long}],"user":"u"}}"#),
+            format!(r#"{{"messages" :[ ],"system":"{long}","model":"m"}}"#),
+            format!(r#"{{"model":"m","system": {{"a":{{{long}}}}} }}"#),
+        ] {
+            assert!(walk(&text).is_some(), "{text}");
+        }
         for text in [
             // Not a request.
             "",
@@ -721,8 +1190,14 @@ mod tests {
             r#"{"model":"m","messages":[{"type":"\u0074hinking"}]}"#,
             r#"{"model":"m","messages":[{"id":"\u0074oolu"}]}"#,
             &wide,
-            // Held twice.
+            // More than is held twice.
             &large,
+            &escaped,
+            &spaced[0],
+            &spaced[1],
+            &spaced[2],
+            &spaced[3],
+            &spaced[4],
         ] {
             assert!(walk(text).is_none(), "{text}");
             assert!(
@@ -962,6 +1437,400 @@ mod tests {
         // Both sides of every flag were reached.
         assert!(left_alone.iter().all(|n| *n > 1_000), "{left_alone:?}");
         assert!(changed.iter().all(|n| *n > 50), "{changed:?}");
+    }
+
+    const OPENAI: ChatTextNeeds = ChatTextNeeds {
+        renamed_token_cap: true,
+        no_developer_role: false,
+    };
+    const COMPATIBLE: ChatTextNeeds = ChatTextNeeds {
+        renamed_token_cap: false,
+        no_developer_role: true,
+    };
+
+    fn chat(text: &str) -> Option<Unparsed> {
+        Unparsed::walk_chat(&Bytes::copy_from_slice(text.as_bytes()), CHAT_CONTENT)
+    }
+
+    fn sent(text: &str, needs: ChatTextNeeds) -> Option<String> {
+        let sent = chat(text).unwrap().chat_for("up", needs)?;
+        Some(String::from_utf8(sent.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn what_a_chat_upstream_needs_is_put_into_the_bytes() {
+        let messages = r#""messages" : [ {"role":"user","content":"hi"} ]"#;
+        let text = format!(r#"{{ "max_tokens":5, "model": "m", {messages} }}"#);
+        assert_eq!(
+            sent(&text, OPENAI).unwrap(),
+            format!(r#"{{ "max_completion_tokens":5, "model": "up","stream":false, {messages} }}"#)
+        );
+        assert_eq!(
+            sent(&text, COMPATIBLE).unwrap(),
+            format!(r#"{{ "max_tokens":5, "model": "up","stream":false, {messages} }}"#)
+        );
+        let text = format!(r#"{{"model":"m","stream":true,{messages},"max_tokens":5}}"#);
+        assert_eq!(
+            sent(&text, OPENAI).unwrap(),
+            format!(
+                r#"{{"model":"up","stream_options":{{"include_usage":true}},"stream":true,{messages},"max_completion_tokens":5}}"#
+            )
+        );
+        let text = format!(r#"{{"model":"up","stream":false,{messages}}}"#);
+        let same = chat(&text).unwrap();
+        assert_eq!(
+            same.chat_for("up", OPENAI).unwrap().as_ptr(),
+            same.bytes.as_ptr(),
+            "no copy"
+        );
+    }
+
+    #[test]
+    fn a_chat_request_that_takes_more_is_written_by_the_gateway() {
+        let request = |more: &str, role: &str| {
+            format!(r#"{{"model":"m","messages":[{{"role":"{role}","content":"hi"}}]{more}}}"#)
+        };
+        for (more, role, needs, forwarded) in [
+            ("", "user", OPENAI, true),
+            ("", "developer", OPENAI, true),
+            ("", "developer", COMPATIBLE, false),
+            (
+                r#","stream":true,"stream_options":{"include_usage":false}"#,
+                "user",
+                OPENAI,
+                false,
+            ),
+            (
+                r#","stream":true,"stream_options":null"#,
+                "user",
+                OPENAI,
+                false,
+            ),
+            (
+                r#","stream":true,"stream_options":{"include_usage":true,"x":1}"#,
+                "user",
+                OPENAI,
+                true,
+            ),
+            (
+                r#","stream_options":{"include_usage":false}"#,
+                "user",
+                OPENAI,
+                true,
+            ),
+            (
+                r#","max_tokens":1,"max_completion_tokens":null"#,
+                "user",
+                OPENAI,
+                false,
+            ),
+            (
+                r#","max_tokens":1,"max_completion_tokens":2"#,
+                "user",
+                OPENAI,
+                false,
+            ),
+            (
+                r#","max_tokens":1,"max_completion_tokens":2"#,
+                "user",
+                COMPATIBLE,
+                true,
+            ),
+            (r#","max_completion_tokens":2"#, "user", OPENAI, true),
+        ] {
+            let text = request(more, role);
+            assert_eq!(sent(&text, needs).is_some(), forwarded, "{text}");
+        }
+        let message = |fields: &str| format!(r#"{{"model":"m","messages":[{{{fields}}}]}}"#);
+        assert_eq!(
+            sent(&message(r#""role" : "assistant" ,"tool_calls":[]"#), OPENAI).unwrap(),
+            message(r#""role" : "assistant","content":null ,"tool_calls":[]"#)
+                .replace(r#""m""#, r#""up","stream":false"#)
+        );
+        for (role, found) in [("developer", true), ("system", false)] {
+            let text = message(&format!(r#""role" : "{role}","content":"\"developer\"""#));
+            assert_eq!(chat(&text).unwrap().found.developer_role, found);
+            assert_eq!(holds_developer_role(text.as_bytes()), found, "{text}");
+        }
+        for (more, found) in [(r#","functions" : []"#, true), (r#","tools":[]"#, false)] {
+            let text = request(more, "user");
+            assert_eq!(chat(&text).is_none(), found, "{text}");
+            assert_eq!(holds_functions(text.as_bytes()), found, "{text}");
+        }
+        for text in [
+            r#"{"model":"m"}"#.to_owned(),
+            r#"{"model":"m","messages":[]}"#.to_owned(),
+            r#"{"model":"m","messages":null}"#.to_owned(),
+            r#"{"model":"m","messages":{}}"#.to_owned(),
+            r#"{"model":"m","messages":["hi"]}"#.to_owned(),
+            message(r#""content":"hi""#),
+            message(r#""role":"Developer","content":"hi""#),
+            message(r#""role":"\u0075ser","content":"hi""#),
+            message(r#""role":null,"content":"hi""#),
+            message(r#""role":"user""#),
+            message(r#""role":"user","content":null"#),
+            message(r#""role":"user","content":7"#),
+            message(r#""role":"system","content":{"text":"hi"}"#),
+            message(r#""role":"Assistant""#),
+            message(r#""role":"user","content":"hi","name":null"#),
+            message(r#""role":"user","content":"hi","name":7"#),
+            message(r#""role":"tool","content":"hi","tool_call_id":null"#),
+            message(r#""role":"user","content":"hi","content_blocks":[]"#),
+            message(r#""role":"assistant","content":"hi","thinking_blocks":[]"#),
+            request(r#","stream":null"#, "user"),
+            request(r#","stream":1"#, "user"),
+            request(r#","max_tokens":null"#, "user"),
+            request(r#","max_tokens":1.0"#, "user"),
+            request(r#","max_tokens":4294967296"#, "user"),
+            request(r#","temperature":null"#, "user"),
+            request(r#","temperature":"0""#, "user"),
+            request(r#","temperature":9007199254740993"#, "user"),
+            request(r#","top_p":true"#, "user"),
+        ] {
+            assert!(chat(&text).is_none(), "{text}");
+        }
+    }
+
+    impl Random {
+        fn some<T: Clone>(&mut self, of: &[T]) -> T {
+            of[self.below(of.len())].clone()
+        }
+
+        /// Fields in any order; a `None` is left out.
+        fn object(&mut self, mut fields: Vec<(&str, Option<Value>)>) -> Value {
+            let mut object = Map::new();
+            while !fields.is_empty() {
+                let at = self.below(fields.len());
+                let (key, value) = fields.swap_remove(at);
+                if let Some(value) = value {
+                    object.insert(key.into(), value);
+                }
+            }
+            object.into()
+        }
+
+        /// Mostly the first of `of`.
+        fn usually(&mut self, of: &[Option<Value>]) -> Option<Value> {
+            if self.below(12) > 0 {
+                of[0].clone()
+            } else {
+                self.some(of)
+            }
+        }
+
+        fn chat_message(&mut self, special: &[String]) -> Value {
+            let role = self.pick(&[
+                "system",
+                "developer",
+                "user",
+                "assistant",
+                "tool",
+                "function",
+            ]);
+            let role =
+                self.usually(&[Some(role.into()), None, Some("User".into()), Some(json!(1))]);
+            let text = self.text(special);
+            let parts = json!([
+                {"type": "text", "text": self.text(special)},
+                {"type": "file", "file": {"file_id": self.text(special)}},
+            ]);
+            let content = self.some(&[text, parts, json!([])]);
+            let content = self.usually(&[
+                Some(content),
+                None,
+                Some(json!(null)),
+                Some(json!(5)),
+                Some(json!({"text": "x"})),
+                Some(json!([7, "x", null, {}, {"type": "text"}])),
+            ]);
+            let calls = json!([{
+                "id": self.text(special),
+                "type": "function",
+                "function": {"name": "f", "arguments": "{\"a\": 1}"},
+                "extra_content": {"google": {"thought_signature": self.text(special)}},
+            }]);
+            let calls = self.some(&[None, Some(calls), Some(json!([])), Some(json!(null))]);
+            let odd = [json!(7), json!("x"), json!({}), json!([7, {}, {"id": 7}])].map(Some);
+            let calls = self.usually(&[&[calls], &odd[..]].concat());
+            let id = self.text(special);
+            let id = self.some(&[None, None, Some(id)]);
+            let id = self.usually(&[id, Some(json!(null)), Some(json!(3))]);
+            let name = self.usually(&[None, Some("n".into()), Some(json!(null)), Some(json!(3))]);
+            let blocks =
+                json!([{"type": "thinking", "thinking": "t", "signature": self.text(special)}]);
+            let blocks = self.usually(&[None, Some(blocks)]);
+            let own = self.usually(&[None, Some(json!([{"type": "text", "text": "other"}]))]);
+            self.object(vec![
+                ("role", role),
+                ("content", content),
+                ("tool_calls", calls),
+                ("tool_call_id", id),
+                ("name", name),
+                ("thinking_blocks", blocks),
+                ("content_blocks", own),
+                ("refusal", Some(json!(null))),
+            ])
+        }
+
+        fn chat(&mut self, special: &[String]) -> Value {
+            let messages: Vec<_> = (0..self.below(4))
+                .map(|_| self.chat_message(special))
+                .collect();
+            let number = [
+                None,
+                Some(json!(1)),
+                Some(json!(0.7)),
+                Some(json!(null)),
+                Some(json!("1")),
+                Some(json!(u64::MAX)),
+            ];
+            let cap = [
+                None,
+                Some(json!(5)),
+                Some(json!(5)),
+                Some(json!(null)),
+                Some(json!(5.0)),
+                Some(json!(-5)),
+                Some(json!(u64::from(u32::MAX) + 1)),
+            ];
+            let stream = [
+                None,
+                Some(json!(true)),
+                Some(json!(true)),
+                Some(json!(false)),
+                Some(json!(null)),
+            ];
+            let options = [
+                None,
+                None,
+                Some(json!({"include_usage": true, "x": 1})),
+                Some(json!({"include_usage": false})),
+                Some(json!({})),
+                Some(json!(null)),
+            ];
+            let temperature = self.usually(&number);
+            let top_p = self.some(&number[..3]);
+            let max_tokens = self.some(&cap);
+            let max_completion_tokens = self.usually(&[None, Some(json!(6)), Some(json!(null))]);
+            let stream = self.some(&stream);
+            let stream_options = self.some(&options);
+            let tools = json!([{"type": "function", "function": {"name": self.text(special)}}]);
+            let user = self.text(special);
+            self.object(vec![
+                ("model", Some("m".into())),
+                ("messages", Some(messages.into())),
+                ("temperature", temperature),
+                ("top_p", top_p),
+                ("max_tokens", max_tokens),
+                ("max_completion_tokens", max_completion_tokens),
+                ("stream", stream),
+                ("stream_options", stream_options),
+                ("tools", Some(tools)),
+                ("stop", Some(json!(null))),
+                ("seed", Some(json!(-1))),
+                ("metadata", Some(json!({"user": user}))),
+            ])
+        }
+    }
+
+    /// JSON whose numbers are compared by value: `1` and `1.0` are one.
+    fn by_value(value: Value) -> Value {
+        match value {
+            Value::Number(n) => json!(n.as_f64()),
+            Value::Array(list) => list.into_iter().map(by_value).collect(),
+            Value::Object(map) => map.into_iter().map(|(k, v)| (k, by_value(v))).collect(),
+            other => other,
+        }
+    }
+
+    /// What goes on as the client wrote it is what the gateway would have
+    /// written, and what the gateway refuses is never forwarded.
+    #[test]
+    fn a_forwarded_chat_request_is_the_one_the_gateway_writes() {
+        use aisix_provider_openai::wire::{build_request, messages_from, DeveloperRoleMode};
+        use std::borrow::Cow;
+        let special = [
+            job_ids::IdSigner::new(b"secret").sign_id("file-1", &model(), &owner()),
+            envelope(),
+            tool_calls::signed_id("call_1", "c2ln", "pk-1"),
+            tool_calls::tag_thought_signature("c2ln", "pk-1").unwrap(),
+        ];
+        let key = EnvelopeKey::derive(b"secret");
+        let provider_key: ProviderKey =
+            serde_json::from_value(json!({"display_name": "k", "api_key": "k"})).unwrap();
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut forwarded, mut refused, mut written) = (0, 0, 0);
+        for _ in 0..40_000 {
+            let text = random.chat(&special).to_string();
+            let parsed = ChatFormat::read(&text);
+            let Some(sent) = chat(&text) else {
+                refused += usize::from(parsed.is_none());
+                written += usize::from(parsed.is_some());
+                continue;
+            };
+            let mut parsed = parsed.unwrap_or_else(|| panic!("not a request: {text}"));
+            assert!(!parsed.messages.is_empty(), "{text}");
+            assert_eq!(sent.streams(), parsed.is_streaming(), "{text}");
+            let body = RequestBody::<ChatFormat>::from(parsed.clone());
+            let unparsed = RequestBody::read(unread_chat(&text), CHAT_CONTENT, |_| true)
+                .ok()
+                .unwrap();
+            assert!(unparsed.unparsed().is_some());
+            assert_eq!(unparsed.model(), body.model());
+            assert_eq!(unparsed.include_usage(), body.include_usage(), "{text}");
+            assert_eq!(unparsed.extra("metadata"), body.extra("metadata"));
+            assert_eq!(unparsed.params(), body.params(), "{text}");
+            assert!(unparsed.unparsed().is_some(), "still not parsed");
+
+            if !sent.found.gateway_state {
+                assert!(context_pin::chat(&parsed).is_none(), "{text}");
+                let before = format!("{parsed:?}");
+                crate::responses_upstream::open_replayed(&mut parsed, Some(&key));
+                assert_eq!(format!("{parsed:?}"), before);
+                for part in parsed
+                    .messages
+                    .iter()
+                    .flat_map(|m| m.content_blocks.iter().flatten())
+                {
+                    let id = part.pointer("/file/file_id").and_then(Value::as_str);
+                    assert!(!id.is_some_and(job_ids::is_sealed), "{text}");
+                }
+            }
+            for (needs, role) in [
+                (OPENAI, DeveloperRoleMode::Preserve),
+                (COMPATIBLE, DeveloperRoleMode::MapToSystem),
+            ] {
+                let Some(bytes) = sent.chat_for("up", needs) else {
+                    written += 1;
+                    continue;
+                };
+                forwarded += 1;
+                let chat = Cow::Borrowed(&parsed);
+                let chat = tool_calls::chat_with_tagged_thought_signatures_resolved(chat, "pk-1");
+                let chat = tool_calls::chat_without_thought_signatures(chat);
+                let messages = messages_from(&chat, role);
+                let typed = build_request(&chat, "up", &messages, chat.is_streaming());
+                let ours = aisix_provider_openai::unrewritten_chat_body(
+                    &chat,
+                    typed,
+                    needs.renamed_token_cap,
+                    &provider_key,
+                );
+                let (ours, _) = ours.unwrap().unwrap();
+                assert_eq!(
+                    by_value(serde_json::from_slice(&bytes).unwrap()),
+                    by_value(serde_json::from_slice(&ours).unwrap()),
+                    "{text}"
+                );
+            }
+        }
+        for n in [forwarded, refused, written] {
+            assert!(n > 5_000, "{forwarded} {refused} {written}");
+        }
+    }
+
+    fn unread_chat(text: &str) -> Unread<ChatFormat> {
+        Unread::Bytes(Bytes::copy_from_slice(text.as_bytes()))
     }
 
     /// The search finds what the walk finds in what those clients send, and

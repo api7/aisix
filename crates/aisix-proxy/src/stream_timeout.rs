@@ -196,35 +196,36 @@ pub(crate) async fn send_with_deadline(
     .await
 }
 
-pub(crate) async fn send_prepared(
+pub(crate) fn send_prepared(
     request: aisix_gateway::headroom::Prepared,
     deadline: Option<Duration>,
     started: Instant,
-) -> Result<reqwest::Response, BridgeError> {
+) -> impl Future<Output = Result<reqwest::Response, BridgeError>> {
     resolve_send(
-        request.send_with(|e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
+        request.send_with(move |e| crate::dispatch::reqwest_error_to_bridge(&e, started)),
         deadline,
         started,
     )
-    .await
 }
 
-async fn resolve_send(
-    send: impl std::future::Future<Output = Result<reqwest::Response, BridgeError>>,
+/// Not an `async fn`: that would store `send` once more for each branch.
+fn resolve_send(
+    send: impl Future<Output = Result<reqwest::Response, BridgeError>>,
     deadline: Option<Duration>,
     started: Instant,
-) -> Result<reqwest::Response, BridgeError> {
-    let sent = match deadline {
-        Some(d) => match tokio::time::timeout(d, send).await {
+) -> impl Future<Output = Result<reqwest::Response, BridgeError>> {
+    use futures::future::{Either, FutureExt};
+    match deadline {
+        Some(d) => Either::Left(tokio::time::timeout(d, send).map(move |sent| match sent {
             Ok(res) => res,
             Err(_) => Err(BridgeError::Timeout {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cause: String::new(),
             }),
-        },
-        None => send.await,
-    };
-    sent.map(aisix_gateway::tap_upstream_response)
+        })),
+        None => Either::Right(send),
+    }
+    .map(|sent| sent.map(aisix_gateway::tap_upstream_response))
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ pub mod access_log;
 pub mod connections;
 pub mod genai;
 pub mod heap_profile;
+mod idle_series;
 mod log_format;
 mod log_writer;
 pub mod memory;

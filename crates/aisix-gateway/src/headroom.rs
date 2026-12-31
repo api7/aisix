@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use aisix_core::models::guardrail::HeadroomConfig;
 use bytes::{Bytes, BytesMut};
+use futures::future::Either;
 use reqwest::{Client, Request, RequestBuilder, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -240,14 +241,26 @@ enum Outbound {
 
 pub struct Prepared(Outbound);
 
-pub async fn prepare(
+/// Not an `async fn`: without a policy the request is handed straight back.
+pub fn prepare(
+    request: RequestBuilder,
+    wire: Wire,
+    model: &str,
+) -> impl Future<Output = Result<Prepared, BridgeError>> + '_ {
+    match CURRENT.try_with(Arc::clone) {
+        Ok(context) => Either::Right(Box::pin(prepare_compressed(context, request, wire, model))),
+        Err(_) => Either::Left(std::future::ready(Ok(Prepared(Outbound::Original(
+            request,
+        ))))),
+    }
+}
+
+async fn prepare_compressed(
+    context: Arc<Context>,
     request: RequestBuilder,
     wire: Wire,
     model: &str,
 ) -> Result<Prepared, BridgeError> {
-    let Ok(context) = CURRENT.try_with(Arc::clone) else {
-        return Ok(Prepared(Outbound::Original(request)));
-    };
     let (client, request) = request.build_split();
     let mut request = request.map_err(crate::send_error(Instant::now()))?;
     let Some(body) = request.body().and_then(reqwest::Body::as_bytes) else {
@@ -293,26 +306,30 @@ impl Prepared {
         deadline
     }
 
-    pub async fn send(self) -> Result<Response, BridgeError> {
-        self.send_with(crate::send_error(Instant::now())).await
+    pub fn send(self) -> impl Future<Output = Result<Response, BridgeError>> {
+        self.send_with(crate::send_error(Instant::now()))
     }
 
-    pub async fn send_with(
+    /// Not an `async fn`: that would keep the request a second time.
+    #[allow(clippy::manual_async_fn)]
+    pub fn send_with(
         self,
         map_error: impl Fn(reqwest::Error) -> BridgeError,
-    ) -> Result<Response, BridgeError> {
-        match self.0 {
-            Outbound::Original(builder) => builder.send().await.map_err(map_error),
-            Outbound::Prepared {
-                client,
-                request,
-                turn: None,
-            } => client.execute(request).await.map_err(map_error),
-            Outbound::Prepared {
-                client,
-                request,
-                turn: Some(turn),
-            } => run_turn(client, request, *turn, map_error).await,
+    ) -> impl Future<Output = Result<Response, BridgeError>> {
+        async move {
+            match self.0 {
+                Outbound::Original(builder) => builder.send().await.map_err(map_error),
+                Outbound::Prepared {
+                    client,
+                    request,
+                    turn: None,
+                } => client.execute(request).await.map_err(map_error),
+                Outbound::Prepared {
+                    client,
+                    request,
+                    turn: Some(turn),
+                } => Box::pin(run_turn(client, request, *turn, map_error)).await,
+            }
         }
     }
 }

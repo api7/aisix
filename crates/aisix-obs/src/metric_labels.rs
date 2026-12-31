@@ -658,6 +658,12 @@ impl LabelRecorder {
         self.selection.labels.get(metric).map_or(&[], Vec::as_slice)
     }
 
+    /// Remove the gauge `key` renders as.
+    pub(crate) fn remove_gauge(&self, key: &Key) {
+        self.inner
+            .remove_gauge(&self.selection.project(key, &self.env_id));
+    }
+
     pub fn new(inner: Arc<PrometheusRecorder>, selection: LabelSelection, env_id: &str) -> Self {
         Self {
             inner,
