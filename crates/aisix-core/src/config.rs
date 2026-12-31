@@ -790,6 +790,23 @@ pub struct ProxyConfig {
     /// Applied at startup. Changing it requires a restart.
     #[serde(default)]
     pub workers: Option<usize>,
+    /// How many client connections each proxy worker holds open. A TCP
+    /// connection counts once, whatever version it speaks and however many
+    /// requests it carries, so this is no limit on requests in progress. The
+    /// proxy listeners of one worker share the limit; the admin, metrics and
+    /// debug listeners have none.
+    ///
+    /// From 15/16 of the limit on, each new connection makes the worker close
+    /// some of those that have been idle longest. If none is idle once the
+    /// limit is reached, the new connection is closed at once, before anything
+    /// is read from it, and without an answer. That holds for a health probe
+    /// of a proxy listener too.
+    ///
+    /// Must be at least 1. There is no value for "no limit".
+    ///
+    /// Applied at startup. Changing it requires a restart.
+    #[serde(default = "ProxyConfig::default_max_connections_per_worker")]
+    pub max_connections_per_worker: usize,
     /// Entry-level URL rewrite rules, applied to every proxy-listener
     /// request **before** all routing, including host-based passthrough
     /// (the admin and metrics listeners are unaffected). The first rule
@@ -825,6 +842,10 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     const fn default_body_limit() -> usize {
         0
+    }
+
+    const fn default_max_connections_per_worker() -> usize {
+        2048
     }
 
     /// The listeners the proxy actually binds, resolving the shorthand
@@ -2934,6 +2955,13 @@ impl Config {
         if self.proxy.workers == Some(0) {
             return Err(BootstrapError::Config(
                 "proxy.workers must be at least 1 (omit it to use the default)".into(),
+            ));
+        }
+        if self.proxy.max_connections_per_worker == 0 {
+            return Err(BootstrapError::Config(
+                "proxy.max_connections_per_worker must be at least 1 (omit it to use the \
+                 default); there is no value for no limit"
+                    .into(),
             ));
         }
         // The dedicated metrics listener address must be a bindable
@@ -6481,6 +6509,41 @@ admin:
             .unwrap_err()
             .to_string();
         assert!(err.contains("proxy.workers"), "unexpected error: {err}");
+    }
+
+    fn with_max_connections(setting: &str) -> Result<Config, BootstrapError> {
+        let f = write_yaml(&format!(
+            r#"
+etcd:
+  endpoints: ["http://localhost:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+{setting}
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+"#
+        ));
+        Config::load_from_path(Some(f.path()))
+    }
+
+    /// The limit is on unless somebody chose another one, and cannot be
+    /// taken away.
+    #[test]
+    fn connections_per_worker_are_limited_by_default() {
+        let limit = |setting| {
+            let config = with_max_connections(setting).unwrap();
+            config.proxy.max_connections_per_worker
+        };
+        assert_eq!(limit(""), 2048);
+        assert_eq!(limit("  max_connections_per_worker: 1"), 1);
+        let err = with_max_connections("  max_connections_per_worker: 0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("proxy.max_connections_per_worker"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -503,6 +503,7 @@ fn router(api_base: &str, capture_content: bool) -> Router {
         tls: None,
         listeners: Vec::new(),
         workers: None,
+        max_connections_per_worker: 2048,
     };
     build_router(
         ProxyState::new(

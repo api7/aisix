@@ -418,6 +418,7 @@ mod tests {
                     accept_headers: accept_headers.iter().map(|s| (*s).to_owned()).collect(),
                 },
                 workers: None,
+                max_connections_per_worker: 2048,
                 url_rewrites: Vec::new(),
                 expose_debug_headers: false,
             },
