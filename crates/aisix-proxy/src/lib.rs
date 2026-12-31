@@ -88,6 +88,7 @@ mod model_resolve;
 mod models;
 mod nvidia_rerank;
 mod operation;
+mod over_limit;
 mod passthrough_route;
 mod policy_index;
 mod quota;
@@ -141,6 +142,7 @@ pub use health::{
     HealthTracker, LivezState, ModelRuntimeStatusTracker, RuntimeStatus, RuntimeStatusSnapshot,
 };
 pub use held_content::holdback_bytes;
+pub use over_limit::OverConnectionLimit;
 pub use request_body_account::in_flight_request_bodies;
 pub use request_id::DownstreamScheme;
 pub use state::{CacheBackends, ProxyState, SemanticRedisCell};
@@ -1426,6 +1428,39 @@ impl ClientCancelGuard {
     }
 }
 
+/// The error envelope the caller of `request` can read, for an answer given
+/// before any handler runs.
+fn rejection_envelope(request: &Request<axum::body::Body>) -> reject::Envelope {
+    // /v1/messages must emit the Anthropic-shape error envelope
+    // (closes #336). The middleware runs BEFORE the handler so the
+    // handler's `into_anthropic_response()` would never see the
+    // rejection — the inbound path picks the envelope shape instead.
+    //
+    // Audit LOW-A (3rd audit): `/v1/messages/` (trailing slash) also
+    // routes to the Anthropic handler via axum's path normalization,
+    // but an exact-match check would miss it. The official Anthropic
+    // SDK never appends a trailing slash so real-world exposure is
+    // near-zero, but non-SDK callers (curl, custom clients) could
+    // hit it. Accept both forms.
+    let path = request.uri().path();
+    let is_anthropic_path =
+        path == "/v1/messages" || path == "/v1/messages/" || path == "/v1/messages/count_tokens";
+    // Passthrough mounts enter through a fallback router without a MatchedPath.
+    let typed_gemini = request.method() == axum::http::Method::POST
+        && gemini::path(path).is_some()
+        && request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some();
+    if typed_gemini {
+        reject::Envelope::Gemini
+    } else if is_anthropic_path {
+        reject::Envelope::Anthropic
+    } else {
+        reject::Envelope::OpenAi
+    }
+}
+
 /// Per RFC 9110 §15.5.14, a request body that exceeds the gateway's
 /// configured `request_body_limit_bytes` must surface as a clean
 /// `413 Content Too Large` response — NOT an `ECONNRESET` from a
@@ -1454,38 +1489,7 @@ async fn enforce_request_body_limit<F: Future<Output = Response>>(
     next: impl FnOnce(Request<axum::body::Body>) -> F,
 ) -> Response {
     let started = std::time::Instant::now();
-    // /v1/messages must emit the Anthropic-shape error envelope
-    // (closes #336). The middleware runs BEFORE the handler so the
-    // handler's `into_anthropic_response()` would never see the
-    // rejection — capture the inbound path here and use it to pick
-    // the envelope shape on the reject paths below. Captured as
-    // `bool` rather than holding a borrow into `request`, so the
-    // `request.into_body()` move on the drain path doesn't conflict
-    // with the captured value (audit HIGH-3 follow-up).
-    //
-    // Audit LOW-A (3rd audit): `/v1/messages/` (trailing slash) also
-    // routes to the Anthropic handler via axum's path normalization,
-    // but an exact-match check would miss it. The official Anthropic
-    // SDK never appends a trailing slash so real-world exposure is
-    // near-zero, but non-SDK callers (curl, custom clients) could
-    // hit it. Accept both forms.
-    let path = request.uri().path();
-    let is_anthropic_path =
-        path == "/v1/messages" || path == "/v1/messages/" || path == "/v1/messages/count_tokens";
-    // Passthrough mounts enter through a fallback router without a MatchedPath.
-    let typed_gemini = request.method() == axum::http::Method::POST
-        && gemini::path(path).is_some()
-        && request
-            .extensions()
-            .get::<axum::extract::MatchedPath>()
-            .is_some();
-    let envelope = if typed_gemini {
-        reject::Envelope::Gemini
-    } else if is_anthropic_path {
-        reject::Envelope::Anthropic
-    } else {
-        reject::Envelope::OpenAi
-    };
+    let envelope = rejection_envelope(&request);
     // RFC 9110 §8.6 — a server SHOULD reject a request that carries
     // duplicate or conflicting `Content-Length` values rather than
     // act on the first one (which is a request-smuggling vector).
@@ -1939,6 +1943,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 4096,
         }
     }
 
@@ -3182,6 +3187,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 4096,
         };
         ProxyState::new(handle, hub, &cfg).without_cache()
     }

@@ -790,6 +790,26 @@ pub struct ProxyConfig {
     /// Applied at startup. Changing it requires a restart.
     #[serde(default)]
     pub workers: Option<usize>,
+    /// How many places each proxy worker has. A request in progress takes
+    /// one until its answer is sent in full, and a connection without a
+    /// request takes one, so an HTTP/1.1 connection always takes one, a
+    /// WebSocket session takes one, and an HTTP/2 connection takes as many
+    /// as it has requests in progress, one at the least. The proxy
+    /// listeners of one worker share its places; the admin, metrics and
+    /// debug listeners have no limit.
+    ///
+    /// When a worker's places are all taken, it closes the connection that
+    /// has waited longest without a request. If there is none, a new request
+    /// is answered with 503 and `Retry-After: 1`. `/livez` and `/readyz` are
+    /// answered either way.
+    ///
+    /// Must be at least 1. There is no value for "no limit": a request in
+    /// progress holds about 130 KB plus three to four times its body, and the
+    /// limit is what keeps their number within the memory of the gateway.
+    ///
+    /// Applied at startup. Changing it requires a restart.
+    #[serde(default = "ProxyConfig::default_max_connections_per_worker")]
+    pub max_connections_per_worker: usize,
     /// Entry-level URL rewrite rules, applied to every proxy-listener
     /// request **before** all routing, including host-based passthrough
     /// (the admin and metrics listeners are unaffected). The first rule
@@ -825,6 +845,10 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     const fn default_body_limit() -> usize {
         0
+    }
+
+    const fn default_max_connections_per_worker() -> usize {
+        4096
     }
 
     /// The listeners the proxy actually binds, resolving the shorthand
@@ -2915,6 +2939,13 @@ impl Config {
         if self.proxy.workers == Some(0) {
             return Err(BootstrapError::Config(
                 "proxy.workers must be at least 1 (omit it to use the default)".into(),
+            ));
+        }
+        if self.proxy.max_connections_per_worker == 0 {
+            return Err(BootstrapError::Config(
+                "proxy.max_connections_per_worker must be at least 1 (omit it to use the \
+                 default); there is no value for no limit"
+                    .into(),
             ));
         }
         // The dedicated metrics listener address must be a bindable
@@ -6410,6 +6441,41 @@ admin:
             .unwrap_err()
             .to_string();
         assert!(err.contains("proxy.workers"), "unexpected error: {err}");
+    }
+
+    fn with_max_connections(setting: &str) -> Result<Config, BootstrapError> {
+        let f = write_yaml(&format!(
+            r#"
+etcd:
+  endpoints: ["http://localhost:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+{setting}
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+"#
+        ));
+        Config::load_from_path(Some(f.path()))
+    }
+
+    /// The limit is on unless somebody chose another one, and cannot be
+    /// taken away.
+    #[test]
+    fn connections_per_worker_are_limited_by_default() {
+        let limit = |setting| {
+            let config = with_max_connections(setting).unwrap();
+            config.proxy.max_connections_per_worker
+        };
+        assert_eq!(limit(""), 4096);
+        assert_eq!(limit("  max_connections_per_worker: 1"), 1);
+        let err = with_max_connections("  max_connections_per_worker: 0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("proxy.max_connections_per_worker"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

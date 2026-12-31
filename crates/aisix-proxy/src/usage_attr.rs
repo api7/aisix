@@ -2116,6 +2116,7 @@ mod tests {
                 tls: None,
                 listeners: Vec::new(),
                 workers: None,
+                max_connections_per_worker: 4096,
             },
         )
         .without_cache()
@@ -2176,6 +2177,7 @@ mod tests {
                 tls: None,
                 listeners: Vec::new(),
                 workers: None,
+                max_connections_per_worker: 4096,
             },
         )
         .without_cache()

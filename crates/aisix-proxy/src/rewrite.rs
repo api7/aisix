@@ -201,6 +201,7 @@ mod tests {
             real_ip: Default::default(),
             request_id: Default::default(),
             workers: None,
+            max_connections_per_worker: 4096,
             url_rewrites: rules,
             expose_debug_headers: false,
         };

@@ -885,6 +885,7 @@ pub(crate) fn attempt_reached_upstream(err: &ProxyError) -> bool {
         | ProxyError::BudgetUnverified
         | ProxyError::RequestTooLarge { .. }
         | ProxyError::RequestBodyStalled { .. }
+        | ProxyError::ConnectionLimitReached
         | ProxyError::RateLimit(_)
         | ProxyError::PolicyRateLimit { .. } => false,
     }

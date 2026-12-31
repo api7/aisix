@@ -144,6 +144,21 @@ pub const M_LLM_TOKENS_BY_CLIENT_TOTAL: &str = "aisix_llm_tokens_by_client_total
 /// request families, which label the completed request with the target it
 /// actually reached.
 pub const M_PROXY_IN_FLIGHT: &str = "aisix_proxy_in_flight_requests";
+/// Places in use on one proxy worker, by `worker` and `state`: `in_progress`
+/// (one for each request until its answer is sent in full, one for a
+/// WebSocket session), `idle` (a connection between requests) and
+/// `no_request` (a connection that has not sent a complete request head
+/// yet). Together they never stay above
+/// [`M_PROXY_CONNECTIONS_LIMIT`].
+pub const M_PROXY_CONNECTIONS: &str = "aisix_proxy_connections";
+/// The places each proxy worker has (`proxy.max_connections_per_worker`).
+pub const M_PROXY_CONNECTIONS_LIMIT: &str = "aisix_proxy_connections_limit";
+/// What a proxy worker did once all of its places were taken, by `worker`
+/// and `result`: `refused_503`, `idle_closed` (a connection without a
+/// request closed to make room), `requests_lost` (requests that reached such
+/// a connection after it was closed) and `closed_without_answer`
+/// (connections closed because even the places that answer 503 were taken).
+pub const M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL: &str = "aisix_proxy_connections_over_limit_total";
 pub const M_PROXY_REQUESTS_TOTAL: &str = "aisix_proxy_requests_total";
 pub const M_PROXY_FAILED_REQUESTS_TOTAL: &str = "aisix_proxy_failed_requests_total";
 pub const M_PROXY_REQUEST_DURATION: &str = "aisix_proxy_request_duration_seconds";
@@ -1322,6 +1337,41 @@ impl Metrics {
                 .set(*depth as f64);
             }
             *last = exporter_queues.iter().map(|(n, _)| n.clone()).collect();
+        });
+    }
+
+    /// Reflect each proxy worker's places into the recorder. Called at
+    /// scrape time.
+    pub fn sync_connections(&self) {
+        self.sync_connection_readings(&crate::connections::read());
+    }
+
+    fn sync_connection_readings(&self, workers: &[crate::connections::ConnectionReading]) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            for reading in workers {
+                let worker = reading.worker.to_string();
+                for (state, places) in [
+                    ("in_progress", reading.in_progress),
+                    ("idle", reading.idle),
+                    ("no_request", reading.no_request),
+                ] {
+                    metrics::gauge!(
+                        M_PROXY_CONNECTIONS,
+                        "worker" => worker.clone(),
+                        "state" => state,
+                    )
+                    .set(places as f64);
+                }
+                metrics::gauge!(M_PROXY_CONNECTIONS_LIMIT).set(reading.limit as f64);
+                for (result, count) in reading.over_limit() {
+                    metrics::counter!(
+                        M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL,
+                        "worker" => worker.clone(),
+                        "result" => result,
+                    )
+                    .absolute(count);
+                }
+            }
         });
     }
 
@@ -4130,6 +4180,43 @@ mod tests {
     /// Both halves of the apply pair have to reach the registry — a
     /// `metrics::histogram!` called anywhere outside `with_local_recorder`
     /// records into nothing, which is the failure this pins.
+    /// Each worker's places and events are series of their own, and a scrape
+    /// shows the numbers as they are then.
+    #[test]
+    fn each_workers_connections_are_rendered_as_they_are_now() {
+        use crate::connections::WorkerConnections;
+        let m = Metrics::new(false);
+        let workers = [
+            WorkerConnections::new(0, 4096),
+            WorkerConnections::new(1, 4096),
+        ];
+        let render = || {
+            let readings: Vec<_> = workers.iter().map(WorkerConnections::read).collect();
+            m.sync_connection_readings(&readings);
+            m.render()
+        };
+        workers[1].set_places(30, 20, 10);
+        render();
+        workers[1].set_places(3, 2, 1);
+        workers[1].count_refused();
+        workers[1].count_refused();
+        workers[1].count_idle_closed();
+        let out = render();
+        for line in [
+            r#"aisix_proxy_connections{worker="0",state="in_progress"} 0"#,
+            r#"aisix_proxy_connections{worker="1",state="in_progress"} 3"#,
+            r#"aisix_proxy_connections{worker="1",state="idle"} 2"#,
+            r#"aisix_proxy_connections{worker="1",state="no_request"} 1"#,
+            "aisix_proxy_connections_limit 4096",
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="refused_503"} 2"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="idle_closed"} 1"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="requests_lost"} 0"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="0",result="refused_503"} 0"#,
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} missing in:\n{out}");
+        }
+    }
+
     #[test]
     fn a_recorded_config_apply_renders_both_series_with_its_trigger() {
         let m = Metrics::new(false);

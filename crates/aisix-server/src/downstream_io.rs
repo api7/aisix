@@ -23,6 +23,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 
+use crate::connection_limit;
+
 /// How long an HTTP/2 connection may go without a byte from the client
 /// before the gateway sends it a PING.
 pub(crate) const HTTP2_PING_INTERVAL: Duration = Duration::from_secs(60);
@@ -49,6 +51,9 @@ pub(crate) struct DownstreamIo {
     write_stall: Option<Duration>,
     blocked_write: Option<BlockedWrite>,
     liveness: Option<Liveness>,
+    /// On the proxy's listeners. After `io`, so that the socket is closed
+    /// when its place is given back.
+    limited: Option<connection_limit::Socket>,
 }
 
 struct BlockedWrite {
@@ -65,7 +70,11 @@ struct Liveness {
 }
 
 impl DownstreamIo {
-    pub(crate) fn new(io: TcpStream, write_stall: Option<Duration>) -> Self {
+    pub(crate) fn new(
+        io: TcpStream,
+        write_stall: Option<Duration>,
+        limited: Option<connection_limit::Socket>,
+    ) -> Self {
         Self {
             io,
             written: 0,
@@ -73,6 +82,7 @@ impl DownstreamIo {
             write_stall,
             blocked_write: None,
             liveness: None,
+            limited,
         }
     }
 
@@ -231,7 +241,11 @@ impl AsyncWrite for DownstreamIo {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        let flushed = Pin::new(&mut self.io).poll_flush(cx);
+        if let (Poll::Ready(Ok(())), Some(limited)) = (&flushed, &self.limited) {
+            limited.flushed();
+        }
+        flushed
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

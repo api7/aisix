@@ -74,6 +74,7 @@ fn enable_jemalloc_background_thread() -> Result<bool, tikv_jemalloc_ctl::Error>
 }
 
 mod cert_bundle;
+mod connection_limit;
 mod downstream_io;
 mod dp_store;
 mod export;
@@ -82,6 +83,7 @@ mod managed_bundle;
 mod proxy_protocol;
 mod telemetry;
 
+use connection_limit::{Answer, Connection, ConnectionLimit, Request, Watched};
 use downstream_io::{DownstreamIo, StreamBody, StreamExecutor};
 
 use aisix_admin::{AdminState, ConfigStore, EtcdConfigStore, FileManagedStore};
@@ -1660,6 +1662,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
         });
     }
     let proxy_workers = cfg.proxy.worker_threads();
+    let max_connections = cfg.proxy.max_connections_per_worker;
     // Only the proxy listeners' connections are counted for the drain: it is
     // about client traffic, and folding the platform's probes into the number
     // would report a connection nobody is waiting on.
@@ -1777,6 +1780,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             shutdown,
             "proxy",
             proxy_workers,
+            max_connections,
             Some(proxy_drain),
             Some(proxy_protocol_trust),
         )
@@ -2913,7 +2917,10 @@ async fn serve_http(
             None => None,
         };
         log_listening(addr, label, tls.is_some());
-        accept_loop(listener, router, tls, timeouts, shutdown, label, None, None).await
+        accept_loop(
+            listener, router, tls, timeouts, shutdown, label, None, None, None,
+        )
+        .await
     }
     .await;
     if let Err(error) = &served {
@@ -2957,6 +2964,9 @@ struct ListenerBind {
 /// The kernel decides which listener gets each connection, hashing the
 /// 4-tuple. That spreads evenly across many client connections and
 /// unevenly across few.
+///
+/// Each worker holds `max_connections` connections and requests in progress
+/// at the most (see [`connection_limit`]).
 #[allow(clippy::too_many_arguments)]
 async fn serve_listeners(
     binds: Vec<ListenerBind>,
@@ -2965,6 +2975,7 @@ async fn serve_listeners(
     shutdown: ShutdownWatch,
     label: &'static str,
     workers: usize,
+    max_connections: usize,
     drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
     proxy_protocol: Option<ProxyProtocolTrust>,
 ) -> anyhow::Result<()> {
@@ -3014,11 +3025,19 @@ async fn serve_listeners(
         per_worker.push(mine);
     }
 
+    #[cfg(unix)]
+    connection_limit::warn_if_files_run_out_first(max_connections, workers);
+    let numbers: Vec<_> = (0..workers)
+        .map(|worker| aisix_obs::connections::register(worker, max_connections as u64))
+        .collect();
+    tokio::spawn(connection_limit::report(numbers.clone()));
+
     // One slot per worker so no worker blocks reporting its exit.
     let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(workers);
     let all_served = std::sync::Arc::new(tokio::sync::Barrier::new(workers));
-    for (worker, listeners) in per_worker.into_iter().enumerate() {
+    for ((worker, listeners), numbers) in per_worker.into_iter().enumerate().zip(numbers) {
         let router = router.clone();
+        let limit = ConnectionLimit::new(max_connections, numbers);
         let shutdown = shutdown.clone();
         let exit_tx = exit_tx.clone();
         let all_served = all_served.clone();
@@ -3044,6 +3063,7 @@ async fn serve_listeners(
                     shutdown,
                     label,
                     worker,
+                    limit,
                     drain,
                     proxy_protocol,
                     all_served,
@@ -3296,6 +3316,7 @@ async fn accept_loop(
     timeouts: DownstreamTimeouts,
     mut shutdown: ShutdownWatch,
     label: &'static str,
+    limit: Option<Arc<ConnectionLimit>>,
     drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
     proxy_protocol: Option<ProxyProtocolTrust>,
 ) -> anyhow::Result<()> {
@@ -3426,7 +3447,9 @@ async fn accept_loop(
             ConnectionGuard(drain.clone())
         });
 
-        let stream = DownstreamIo::new(stream, timeouts.write_stall);
+        let limited = limit.as_ref().map(|limit| limit.accept());
+        let connection = limited.as_ref().map(|socket| socket.connection().clone());
+        let stream = DownstreamIo::new(stream, timeouts.write_stall, limited);
         let alive = alive.clone();
         let shutdown = shutdown.clone();
         let http1 = http1.clone();
@@ -3434,7 +3457,9 @@ async fn accept_loop(
         let tls = tls.clone();
         let make_service = make_service.clone();
         let proxy_protocol = proxy_protocol.clone();
-        tokio::spawn(async move {
+        let limited = connection.clone();
+        // Boxed, or the task below would hold it twice.
+        let served = Box::pin(async move {
             let _alive = alive;
             let _counted = counted;
             // The PROXY header, the TLS handshake and the version read all
@@ -3515,11 +3540,12 @@ async fn accept_loop(
                         }
                     };
                     let deadline = tokio::time::Instant::now() + window;
+                    let stream = Watched::new(stream, connection.clone());
                     match first_bytes(stream, first, deadline).await {
                         Ok(stream) => {
                             serve_connection(
                                 stream, version, service, tls_info, &http1, &http2, deadline,
-                                shutdown, label,
+                                shutdown, connection, label,
                             )
                             .await;
                         }
@@ -3528,20 +3554,36 @@ async fn accept_loop(
                         }
                     }
                 }
-                None => match sniff_downstream_version(stream, deadline).await {
+                None => match sniff_downstream_version(
+                    Watched::new(stream, connection.clone()),
+                    deadline,
+                )
+                .await
+                {
                     Ok((version, mut stream)) => {
                         if version == Downstream::Http2 {
-                            stream.inner.inner.close_when_http2_peer_is_lost();
+                            let socket = &mut stream.inner.inner().inner;
+                            socket.close_when_http2_peer_is_lost();
                         }
                         serve_connection(
                             stream, version, service, None, &http1, &http2, deadline, shutdown,
-                            label,
+                            connection, label,
                         )
                         .await;
                     }
                     Err(e) => {
                         tracing::debug!(label, error = %e, "reading the request preface failed")
                     }
+                },
+            }
+        });
+        tokio::spawn(async move {
+            match limited {
+                None => served.await,
+                Some(connection) => tokio::select! {
+                    biased;
+                    () = served => {}
+                    () = connection.dropped() => {}
                 },
             }
         });
@@ -3618,6 +3660,9 @@ async fn accept_loop(
 ///
 /// `first_request_by` bounds an HTTP/1.1 connection's first request head;
 /// hyper's own timer for it is the idle timeout, which is off by default.
+///
+/// `connection` is the connection as the worker's limit sees it: it hears of
+/// every request, and tells when the connection is to make room for another.
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection<I, S>(
     io: I,
@@ -3628,6 +3673,7 @@ async fn serve_connection<I, S>(
     http2: &hyper::server::conn::http2::Builder<StreamExecutor>,
     first_request_by: tokio::time::Instant,
     mut shutdown: ShutdownWatch,
+    connection: Option<Arc<Connection>>,
     label: &'static str,
 ) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -3642,13 +3688,48 @@ async fn serve_connection<I, S>(
 {
     let io = hyper_util::rt::TokioIo::new(io);
     let service = hyper_util::service::TowerToHyperService::new(service);
-    let service =
-        hyper::service::service_fn(move |mut req: axum::http::Request<hyper::body::Incoming>| {
-            if let Some(info) = tls_info {
-                req.extensions_mut().insert(info);
+    if let Some(connection) = &connection {
+        connection.speaks(version);
+    }
+    let limited = connection.clone();
+    let answer = move |mut req: axum::http::Request<hyper::body::Incoming>| {
+        if let Some(info) = tls_info {
+            req.extensions_mut().insert(info);
+        }
+        let mut request = limited.as_ref().map(Connection::request);
+        let over_limit = request.as_ref().and_then(Request::over_limit);
+        let refused = over_limit.is_some();
+        if let Some(over_limit) = over_limit {
+            req.extensions_mut().insert(over_limit);
+        }
+        let call = hyper::service::Service::call(&service, req);
+        async move {
+            let mut response = match call.await {
+                Ok(response) => response,
+                Err(never) => match never {},
+            };
+            if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
+                if let Some(request) = &mut request {
+                    request.upgraded();
+                }
             }
-            hyper::service::Service::call(&service, req)
-        });
+            // The connection has no place of its own to stay on.
+            if refused && version == Downstream::Http1 {
+                response.headers_mut().insert(
+                    axum::http::header::CONNECTION,
+                    axum::http::HeaderValue::from_static("close"),
+                );
+            }
+            (response, request)
+        }
+    };
+    let told_to_close = async {
+        match &connection {
+            Some(connection) => connection.told_to_close().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(told_to_close);
 
     let served = match version {
         Downstream::Http1 => {
@@ -3680,16 +3761,16 @@ async fn serve_connection<I, S>(
             let service = hyper::service::service_fn(move |req| {
                 seen.store(true, std::sync::atomic::Ordering::Relaxed);
                 retirable_tx.send_if_modified(|r| std::mem::replace(r, false));
-                let call = hyper::service::Service::call(&service, req);
+                let answered = answer(req);
                 let retirable_tx = retirable_tx.clone();
                 async move {
-                    let response = call.await;
-                    if let Ok(response) = &response {
-                        if response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
-                            retirable_tx.send_if_modified(|r| !std::mem::replace(r, true));
-                        }
+                    let (response, request) = answered.await;
+                    if response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
+                        retirable_tx.send_if_modified(|r| !std::mem::replace(r, true));
                     }
-                    response
+                    Ok::<_, std::convert::Infallible>(
+                        response.map(|body| Answer::new(body, request)),
+                    )
                 }
             });
             let conn = http1.serve_connection(io, service).with_upgrades();
@@ -3706,6 +3787,10 @@ async fn serve_connection<I, S>(
                         shutdown.cancelled().await;
                         let _ = retirable.wait_for(|r| *r).await;
                     }, if !retired => {
+                        conn.as_mut().graceful_shutdown();
+                        retired = true;
+                    }
+                    () = told_to_close.as_mut(), if !retired => {
                         conn.as_mut().graceful_shutdown();
                         retired = true;
                     }
@@ -3730,8 +3815,13 @@ async fn serve_connection<I, S>(
             // Pinned by the `graceful-drain-h2` e2e spec, which fails
             // against 0.4.13.
             let service = hyper::service::service_fn(move |req| {
-                let call = hyper::service::Service::call(&service, req);
-                async move { call.await.map(|response| response.map(StreamBody::new)) }
+                let answered = answer(req);
+                async move {
+                    let (response, request) = answered.await;
+                    Ok::<_, std::convert::Infallible>(
+                        response.map(|body| Answer::new(StreamBody::new(body), request)),
+                    )
+                }
             });
             let conn = http2.serve_connection(io, service);
             tokio::pin!(conn);
@@ -3740,6 +3830,10 @@ async fn serve_connection<I, S>(
                 tokio::select! {
                     served = conn.as_mut() => break served.map_err(|e| e.to_string()),
                     _ = shutdown.retire_or_cancel(), if !retired => {
+                        conn.as_mut().graceful_shutdown();
+                        retired = true;
+                    }
+                    () = told_to_close.as_mut(), if !retired => {
                         conn.as_mut().graceful_shutdown();
                         retired = true;
                     }
@@ -3788,6 +3882,7 @@ fn run_tpc_worker(
     shutdown: ShutdownWatch,
     label: &'static str,
     worker: usize,
+    limit: Arc<ConnectionLimit>,
     drain: Option<std::sync::Arc<aisix_proxy::LivezState>>,
     proxy_protocol: Option<ProxyProtocolTrust>,
     all_served: std::sync::Arc<tokio::sync::Barrier>,
@@ -3825,6 +3920,7 @@ fn run_tpc_worker(
                 timeouts,
                 shutdown.clone(),
                 label,
+                Some(limit.clone()),
                 drain.clone(),
                 proxy_protocol.clone(),
             ));
@@ -4026,6 +4122,13 @@ async fn wait_for_signal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker's limit as the proxy's listeners have it, far from full.
+    fn limit() -> Option<Arc<ConnectionLimit>> {
+        let numbers = aisix_obs::connections::WorkerConnections::new(0, 4096);
+        Some(ConnectionLimit::new(4096, Arc::new(numbers)))
+    }
+
     use clap::Parser;
 
     // The shipped-target contract: the runtime mallctl enable must actually
@@ -5175,6 +5278,7 @@ managed:
                 cancel: cancel_rx,
             },
             "test",
+            limit(),
             None,
             None,
         ));
@@ -5388,7 +5492,15 @@ managed:
             cancel: cancel_rx,
         };
         let serving = tokio::spawn(accept_loop(
-            listener, router, None, timeouts, shutdown, "test", drain, None,
+            listener,
+            router,
+            None,
+            timeouts,
+            shutdown,
+            "test",
+            limit(),
+            drain,
+            None,
         ));
         DrainHarness {
             addr,
@@ -5751,6 +5863,7 @@ managed:
                 cancel: cancel_rx,
             },
             "test",
+            limit(),
             Some(livez.clone()),
             None,
         ));
@@ -5901,6 +6014,7 @@ managed:
                         real_ip: Default::default(),
                         request_id: Default::default(),
                         workers: None,
+                        max_connections_per_worker: 4096,
                         url_rewrites: Vec::new(),
                         expose_debug_headers: false,
                     };
@@ -5992,6 +6106,7 @@ managed:
                             cancel: cancel_rx,
                         },
                         "test-tls-pq",
+                        limit(),
                         None,
                         None,
                     ));
@@ -6043,6 +6158,7 @@ managed:
                             cancel: cancel_rx,
                         },
                         "test-tls-classical",
+                        limit(),
                         None,
                         None,
                     ));
@@ -6083,6 +6199,7 @@ managed:
                             cancel: cancel_rx,
                         },
                         "test-http",
+                        limit(),
                         None,
                         None,
                     ));

@@ -45,6 +45,16 @@ pub(crate) enum Envelope {
     Anthropic,
 }
 
+impl Envelope {
+    pub(crate) fn render(self, err: ProxyError) -> Response {
+        match self {
+            Envelope::OpenAi => err.into_response(),
+            Envelope::Gemini => err.gemini_response(),
+            Envelope::Anthropic => err.into_anthropic_response(),
+        }
+    }
+}
+
 /// Emit the access log + request metrics for a request refused before
 /// dispatch, and render `err` into the caller's envelope.
 ///
@@ -63,11 +73,7 @@ pub(crate) fn reject_before_dispatch(
     err: ProxyError,
 ) -> Response {
     record_rejection(state, method, path, request_id, api_key_id, started, &err);
-    match envelope {
-        Envelope::OpenAi => err.into_response(),
-        Envelope::Gemini => err.gemini_response(),
-        Envelope::Anthropic => err.into_anthropic_response(),
-    }
+    envelope.render(err)
 }
 
 pub(crate) fn record_rejection(
@@ -129,6 +135,17 @@ pub(crate) fn record_rejection_with_tls(
         },
         downstream_tls,
     );
+    count_rejection(state, path, api_key_id, started, err);
+}
+
+/// The request metrics of a request refused before dispatch.
+pub(crate) fn count_rejection(
+    state: &ProxyState,
+    path: &str,
+    api_key_id: Option<&str>,
+    started: Instant,
+    err: &ProxyError,
+) {
     // `path` must be normalized, not passed through: `AisixPath` below hands
     // this the RAW `parts.uri.path()` so the access log can name the
     // malformed segment, and that string is caller-controlled (#451).
@@ -144,9 +161,9 @@ pub(crate) fn record_rejection_with_tls(
             model: UNRESOLVED_MODEL_LABEL,
             ..Default::default()
         },
-        status,
+        err.status().as_u16(),
         crate::attempt::error_source(err),
-        elapsed,
+        started.elapsed(),
     );
 }
 
@@ -333,6 +350,7 @@ mod tests {
             real_ip: Default::default(),
             request_id: Default::default(),
             workers: None,
+            max_connections_per_worker: 4096,
             url_rewrites: Vec::new(),
             expose_debug_headers: false,
         };
