@@ -364,6 +364,68 @@ describe("client-facing model echo e2e: the response names what the caller asked
     expect(text).toContain('"delta":"ok"');
   });
 
+  test("/v1/chat/completions keeps the alias and usage across text and extended chunks", async (ctx) => {
+    if (!etcdReachable || !app || !seed) return void ctx.skip();
+
+    const alias = "echo-chat-text";
+    const header = {
+      id: "chatcmpl-echo",
+      object: "chat.completion.chunk",
+      created: 1_700_000_000,
+      model: UPSTREAM_REPORTED_MODEL,
+    };
+    const usage = { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 };
+    const words = ["The", " moon", " is", " bright."];
+    const upstream = await startOpenAiUpstream({
+      streamEvents: [
+        ...words.map((content, i) =>
+          JSON.stringify({
+            ...header,
+            ...(i === 2 ? { system_fingerprint: "fp_echo" } : {}),
+            choices: [{ index: 0, delta: { content }, finish_reason: null, logprobs: null }],
+          }),
+        ),
+        JSON.stringify({ ...header, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+        JSON.stringify({ ...header, choices: [], usage }),
+        "[DONE]",
+      ],
+    });
+    upstreams.push(upstream);
+    await seedAlias(alias, upstream);
+
+    const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: HEADERS,
+      body: JSON.stringify({
+        model: alias,
+        messages: [{ role: "user", content: "Describe the moon." }],
+        stream: true,
+        stream_options: { include_usage: true },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    expectAliasNotUpstreamId(text, alias);
+    const events = text
+      .split(/\r?\n/)
+      .filter((s) => s.startsWith("data:"))
+      .map((s) => s.slice(5).trim());
+    expect(events.pop()).toBe("[DONE]");
+    const frames = events.map((s) => JSON.parse(s));
+    expect(frames).toHaveLength(words.length + 2);
+    expect(frames[0].created).toBeGreaterThan(header.created);
+    for (const frame of frames) {
+      expect(frame).toMatchObject({ ...header, model: alias, created: frames[0].created });
+    }
+    for (const [i, content] of words.entries()) {
+      expect(frames[i].choices).toEqual([{ index: 0, delta: { content } }]);
+      expect(frames[i]).not.toHaveProperty("usage");
+    }
+    expect(frames[2].system_fingerprint).toBe("fp_echo");
+    expect(frames.at(-2).choices[0].finish_reason).toBe("stop");
+    expect(frames.at(-1)).toMatchObject({ choices: [], usage });
+  });
+
   test("/v1/completions echoes the alias", async (ctx) => {
     if (!etcdReachable || !app || !seed) return void ctx.skip();
 

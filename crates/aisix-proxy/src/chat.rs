@@ -20,6 +20,7 @@ use aisix_cache::{semantic_prompt_text, Cache, CacheKey, SemanticCacheStore};
 use aisix_core::models::CacheBackend;
 use aisix_core::models::{CacheScope, SemanticCacheConfig};
 use aisix_core::{AisixSnapshot, AppliedGuardrail};
+use aisix_gateway::bridge::{ChatEvent, ChatEventStream};
 use aisix_gateway::{BridgeError, ChatFormat, ChatResponse};
 use aisix_guardrails::GuardrailVerdict;
 use aisix_obs::{AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels};
@@ -240,6 +241,7 @@ impl<'a> ChatTarget<'a> {
         &self,
         req: &mut RequestBody<ChatFormat>,
         ctx: &aisix_gateway::BridgeContext,
+        relay_created: Option<i64>,
     ) -> Result<Upstream, BridgeError> {
         match self {
             Self::Gemini { raw, platform } => Box::pin(gemini::native::frames(
@@ -253,10 +255,19 @@ impl<'a> ChatTarget<'a> {
                 "contents has no messages representable in Chat Completions".into(),
             )),
             Self::Bridge(bridge) => match as_sent(bridge.as_ref(), req, ctx) {
-                Some((bridge, body)) => bridge.send_stream(body, ctx).await,
+                Some((bridge, body)) => match relay_created {
+                    Some(created) => bridge.relay_stream(body, ctx, req.model(), created).await,
+                    None => bridge
+                        .send_stream(body, ctx)
+                        .await
+                        .map(ChatEvent::from_chunks),
+                },
                 None => {
                     let req = upstream_chat_request(req.value_mut(), ctx);
-                    bridge.chat_stream_cow(req, ctx).await
+                    bridge
+                        .chat_stream_cow(req, ctx)
+                        .await
+                        .map(ChatEvent::from_chunks)
                 }
             }
             .map(Upstream::Chunks),
@@ -281,7 +292,7 @@ fn as_sent<'a>(
 /// A streaming attempt's upstream: normalised chunks the relay renders for
 /// its wire, or a native Gemini stream's own frames, relayed as sent.
 enum Upstream {
-    Chunks(aisix_gateway::ChatChunkStream),
+    Chunks(ChatEventStream),
     Native(gemini::native::FrameStream),
 }
 
@@ -2511,7 +2522,11 @@ async fn dispatch(
                             streaming: true,
                         }
                         .bind(headroom.as_ref()),
-                        target.chat_stream(req, &ctx),
+                        target.chat_stream(req, &ctx,
+                            (target.wire(client) == Wire::OpenAi
+                                && resolved_chain.is_empty()
+                                && content_cap.is_none()).then_some(now),
+                        ),
                     ).await {
                         Err(e) => Err(e),
                         Ok(up) => {
@@ -3009,7 +3024,7 @@ async fn dispatch(
                 } else {
                     upstream
                 };
-                let upstream = complete_chunks(upstream, answer_finish);
+                let upstream = crate::answer_finish::complete_events(upstream, answer_finish);
                 let sse_stream = build_sse_stream(
                     wire,
                     upstream,
@@ -4900,10 +4915,10 @@ async fn dispatch_ensemble(
         let sse_stream = build_sse_stream(
             wire,
             // The judge writes one answer, whatever `n` the caller sent.
-            complete_chunks(
+            ChatEvent::from_chunks(complete_chunks(
                 crate::stream_timeout::with_read_timeout(judge_stream, judge_stream_timeout),
                 AnswerFinish::single(&req.model),
-            ),
+            )),
             created_ts,
             stream_guardrail,
             crate::attribution::request_started(),
@@ -6139,14 +6154,18 @@ impl StreamCompletion {
         err
     }
 
+    fn observe_source(&mut self, id: &str, model: &str) {
+        if !id.is_empty() {
+            self.provider_request_id = crate::usage_attr::sanitize_provider_response_id(id);
+        }
+        if !model.is_empty() {
+            model.clone_into(&mut self.provider_model_version);
+        }
+    }
+
     /// Record what `chunk` says of the answer, and what it generated.
     fn observe_answer(&mut self, chunk: &aisix_gateway::ChatChunk) {
-        if !chunk.id.is_empty() {
-            self.provider_request_id = crate::usage_attr::sanitize_provider_response_id(&chunk.id);
-        }
-        if !chunk.model.is_empty() {
-            self.provider_model_version = chunk.model.clone();
-        }
+        self.observe_source(&chunk.id, &chunk.model);
         if let Some(tier) = &chunk.service_tier {
             self.service_tier = Some(tier.as_str().to_owned());
         }
@@ -7098,7 +7117,7 @@ impl<F: FnOnce(StreamCompletion)> Drop for CompleteOnDrop<F> {
 #[allow(clippy::too_many_arguments)]
 fn build_sse_stream<F>(
     wire: Wire,
-    upstream: aisix_gateway::ChatChunkStream,
+    upstream: ChatEventStream,
     created: i64,
     output_guardrail: Option<StreamGuardrailContext>,
     // Request clock — when the gateway received the request. Measures
@@ -7302,7 +7321,7 @@ where
         }
         while let Some(item) = upstream.next().await {
             let maybe_chunk = match item {
-                Ok(chunk) => {
+                Ok(event) => {
                     // Record TTFT on the first upstream chunk of ANY type,
                     // role-only preambles included — the industry convention
                     // (LiteLLM, caller-side gateways), so the figure matches
@@ -7313,6 +7332,25 @@ where
                             crate::attempt::measured_ms(attempt_started.elapsed());
                         crate::attribution::note_upstream_first_frame();
                     }
+                    let chunk = match event {
+                        ChatEvent::Text(frame) => {
+                            // Eligibility is fixed before dispatch. Usage, completion,
+                            // cancellation and timeouts still use the common stream.
+                            debug_assert!(wire == Wire::OpenAi && output_guardrail.is_none() && content_cap.is_none());
+                            let comp = guard.comp();
+                            comp.observe_source(&frame.id, &frame.model);
+                            comp.answered |= !frame.content.is_empty();
+                            crate::token_estimate::push_capped(&mut comp.est_output_text, &frame.content);
+                            if comp.downstream_latency_ms == 0 {
+                                comp.downstream_latency_ms = crate::attempt::measured_ms(started.elapsed());
+                            }
+                            last_chunk_id = frame.id;
+                            last_chunk_model = frame.model;
+                            yield Ok::<_, Infallible>(Event::default().data(frame.data));
+                            continue;
+                        }
+                        ChatEvent::Chunk(chunk) => chunk,
+                    };
                     if !chunk.id.is_empty() {
                         last_chunk_id.clone_from(&chunk.id);
                     }
@@ -9700,7 +9738,7 @@ mod refusal_capture_tests {
         let slot = Arc::clone(&captured);
         let sse = build_sse_stream(
             gemini::Wire::OpenAi,
-            upstream,
+            ChatEvent::from_chunks(upstream),
             0,
             Some(StreamGuardrailContext {
                 chain: chain.clone(),
