@@ -241,9 +241,30 @@ impl Parked {
     /// before their series are looked up in the registry: one made earlier is
     /// found there, one made later is noticed.
     pub(crate) fn watch(&self, leaving: &ByCaller<CallerSeries>) {
+        let mut parked = self.lock();
+        for (back, leaving) in parked.back.0.iter_mut().zip(&leaving.0) {
+            back.reserve(leaving.len());
+        }
+        drop(parked);
         for (caller, _) in leaving.iter() {
             self.lock().back.insert(caller, false);
         }
+    }
+
+    /// Make room for what [`Self::park`] is about to add. A set that grows
+    /// on the way hashes all it has again under the lock, which a request
+    /// that registers a series waits for: 0.2 s with 400,000 of them. Here
+    /// it has nothing to hash again but the series still held since the last
+    /// pass.
+    pub(crate) fn make_room(&self, leaving: &ByCaller<CallerSeries>) {
+        let (mut counters, mut distributions) = (0, 0);
+        for (_, series) in leaving.iter() {
+            counters += series.counters.len();
+            distributions += series.distributions.len();
+        }
+        let mut parked = self.lock();
+        parked.counters.reserve(counters);
+        parked.distributions.reserve(distributions);
     }
 
     /// Park the series of a caller, unless it is back or has none. To be
@@ -255,6 +276,7 @@ impl Parked {
             parked.back.remove(caller);
             return false;
         }
+        debug_assert!(parked.has_room_for(series));
         parked
             .counters
             .extend(series.counters.iter().cloned().map(ByKey));
@@ -311,12 +333,24 @@ impl Parked {
         Settled::Free
     }
 
+    /// Give the memory back. To be called when no series is parked.
+    pub(crate) fn release(&self) {
+        let empty = std::mem::take(&mut *self.lock());
+        drop(empty);
+    }
+
     fn lock(&self) -> MutexGuard<'_, ParkedSeries> {
         self.0.lock().expect("parked series")
     }
 }
 
 impl ParkedSeries {
+    fn has_room_for(&self, series: &CallerSeries) -> bool {
+        self.counters.capacity() - self.counters.len() >= series.counters.len()
+            && self.distributions.capacity() - self.distributions.len()
+                >= series.distributions.len()
+    }
+
     fn note_use(&mut self, key: &Key) {
         if self.back.is_empty() {
             return;

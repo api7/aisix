@@ -631,6 +631,7 @@ impl Recorder {
                 caller.distributions.push(distribution.clone());
             }
         }
+        self.parked.make_room(&leaving);
         let mut count = 0;
         leaving.retain(|caller, series| {
             if !self.parked.park(caller, series) {
@@ -678,6 +679,7 @@ impl Recorder {
             });
         if state.removed.is_empty() {
             state.removed = ByCaller::default();
+            self.parked.release();
         }
     }
 
@@ -1708,6 +1710,7 @@ mod tests {
             if registration {
                 assert!(parked.take_counter(&errors).is_none());
             }
+            parked.make_room(&leaving);
             leaving.retain(|caller, series| parked.park(caller, series));
             assert_eq!(leaving.is_empty(), sample || registration);
             assert_eq!(
