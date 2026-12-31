@@ -16,8 +16,12 @@
 //! core whenever a request worker is runnable. The cost is real and not
 //! small: CFS weights nice 19 at 15 against nice 0's 1024, so on a
 //! saturated core this work gets what is left rather than a share. That
-//! is the intended trade, and it is why the list below is only work
-//! nothing waits on.
+//! is the intended trade, and it is why it is only for work nothing waits
+//! on.
+//!
+//! The Prometheus exposition is the exception: a scraper waits for it, and
+//! gives up after its timeout, 10 s by default. It runs above the rest and
+//! still below the request workers ([`run_awaited`]).
 //!
 //! What must NOT be demoted: the request workers themselves, and the
 //! listener serving `/livez` and `/readyz` — a liveness probe that loses
@@ -39,6 +43,10 @@
 /// caller therefore demotes a thread it owns for the duration of that
 /// thread's life ([`run_demoted`] gives one out per unit of work).
 pub fn demote_current_thread() {
+    set_current_priority(LOWEST_PRIORITY);
+}
+
+fn set_current_priority(nice: i32) {
     #[cfg(target_os = "linux")]
     {
         // PRIO_PROCESS with a thread id is per-thread on Linux.
@@ -47,14 +55,21 @@ pub fn demote_current_thread() {
                 rustix::process::Pid::from_raw(rustix::thread::gettid().as_raw_nonzero().get())
                     .expect("gettid returns a live thread id"),
             ),
-            LOWEST_PRIORITY,
+            nice,
         );
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = nice;
 }
 
 /// `nice` value for background computation: the lowest the scheduler takes.
-#[cfg(target_os = "linux")]
 const LOWEST_PRIORITY: i32 = 19;
+
+/// `nice` value for computation somebody waits on. Its weight is 110 against
+/// a request worker's 1024, so it gets about a tenth of a core that a worker
+/// keeps busy, where [`LOWEST_PRIORITY`] gets 1.4%. At 5, a quarter of the
+/// core, requests around a scrape were measurably later; at 10 they were not.
+const AWAITED_PRIORITY: i32 = 10;
 
 // Test seam for the spawn-refused path, which no test can provoke for
 // real without exhausting the whole test process' thread budget.
@@ -76,7 +91,8 @@ fn spawning_is_blocked() -> bool {
     }
 }
 
-/// Run `work` on a dedicated demoted thread and return what it produced.
+/// Run `work` on a dedicated thread of the lowest priority and return what it
+/// produced.
 ///
 /// A scoped thread, so `work` may borrow — which is what lets an apply
 /// keep taking `&self` and a borrowed batch. The caller blocks until it
@@ -89,6 +105,16 @@ fn spawning_is_blocked() -> bool {
 /// A panic inside `work` is re-raised on the calling thread, so a caller
 /// that used to see one still does.
 pub fn run_demoted<T: Send>(name: &'static str, work: impl FnOnce() -> T + Send) -> T {
+    run_at(LOWEST_PRIORITY, name, work)
+}
+
+/// [`run_demoted`] for work that somebody waits on and gives up on: below the
+/// request workers, but with a share of a saturated core that lets it finish.
+pub fn run_awaited<T: Send>(name: &'static str, work: impl FnOnce() -> T + Send) -> T {
+    run_at(AWAITED_PRIORITY, name, work)
+}
+
+fn run_at<T: Send>(nice: i32, name: &'static str, work: impl FnOnce() -> T + Send) -> T {
     // A thread the kernel refuses (EAGAIN under a pids cgroup limit) must
     // not become a failed apply: the caller is the configuration watch
     // loop, its panic is swallowed by the task it runs in, and the
@@ -104,7 +130,7 @@ pub fn run_demoted<T: Send>(name: &'static str, work: impl FnOnce() -> T + Send)
             std::thread::Builder::new()
                 .name(name.to_owned())
                 .spawn_scoped(scope, || {
-                    demote_current_thread();
+                    set_current_priority(nice);
                     let work = pending
                         .lock()
                         .expect("background work")
@@ -178,7 +204,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_demoted_thread_runs_at_the_lowest_priority_and_the_caller_does_not() {
+    fn the_new_thread_runs_at_its_own_priority_and_the_caller_keeps_its() {
         fn nice_of_current_thread() -> i32 {
             let tid = rustix::thread::gettid();
             rustix::process::getpriority_process(Some(
@@ -189,6 +215,8 @@ mod tests {
         let before = nice_of_current_thread();
         let inside = run_demoted("test-demoted-nice", nice_of_current_thread);
         assert_eq!(inside, LOWEST_PRIORITY);
+        let awaited = run_awaited("test-awaited-nice", nice_of_current_thread);
+        assert_eq!(awaited, AWAITED_PRIORITY);
         assert_eq!(
             nice_of_current_thread(),
             before,
