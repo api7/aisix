@@ -729,8 +729,10 @@ async fn dispatch(
     crate::usage_attr::note_failure_request(snapshot, || {
         serde_json::to_string(body.value()).unwrap_or_default()
     });
-    if headroom.is_some() {
-        // Compression edits what the gateway writes.
+    if headroom.is_some() || model_entry.value.is_semantic() {
+        // Compression edits what the gateway writes. A semantic router reads
+        // the request and waits for a model of its own, without the client's
+        // bytes, which would be another copy.
         body.value_mut();
     }
 

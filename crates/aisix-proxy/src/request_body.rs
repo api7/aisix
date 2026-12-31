@@ -298,7 +298,13 @@ impl Unparsed {
     fn walk_as(bytes: &Bytes, content: &'static [&'static str], chat: bool) -> Option<Self> {
         let text = std::str::from_utf8(bytes).ok()?;
         let mut json = serde_json::Deserializer::from_str(text);
-        let walked = json.deserialize_map(TopLevel { content, chat }).ok()?;
+        let walked = json
+            .deserialize_map(TopLevel {
+                text,
+                content,
+                chat,
+            })
+            .ok()?;
         // What follows the request is no part of it.
         json.end().ok()?;
         let quoted = |text_in: &str| {
@@ -396,18 +402,19 @@ impl Unparsed {
 /// More keys than this in one object are not compared with each other.
 const MAX_KEYS: usize = 64;
 
-/// The fields that are not content are held twice, parsed and in the bytes.
-/// They may be this long: a usual output schema is, a very large one is not.
+/// What is not content is held twice, parsed and in the bytes, and a stream
+/// keeps the bytes to its end. It may be this long as the client wrote it: a
+/// usual output schema is, a very large one is not.
 const MAX_KEPT: usize = 16 * 1024;
 
-/// About how long `value` is as JSON.
-fn json_len(value: &Value) -> usize {
-    match value {
-        Value::String(text) => text.len() + 2,
-        Value::Array(list) => list.iter().map(|v| json_len(v) + 1).sum(),
-        Value::Object(object) => object.iter().map(|(k, v)| k.len() + json_len(v) + 4).sum(),
-        _ => 8,
-    }
+/// How long the value is in `member`, which is what follows a key, up to the
+/// next one.
+fn value_len(member: &str) -> usize {
+    const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+    let member = member.trim_matches(SPACE);
+    let member = member.strip_prefix(':').unwrap_or(member);
+    let member = member.strip_suffix([',', '}']).unwrap_or(member);
+    member.trim_matches(SPACE).len()
 }
 
 /// serde_json builds something else than an object from one with such a key.
@@ -446,7 +453,8 @@ impl<'de> Walked<'de> {
     }
 }
 
-struct TopLevel {
+struct TopLevel<'de> {
+    text: &'de str,
     content: &'static [&'static str],
     chat: bool,
 }
@@ -459,7 +467,7 @@ struct Top<'de> {
     found: Found,
 }
 
-impl<'de> Visitor<'de> for TopLevel {
+impl<'de> Visitor<'de> for TopLevel<'de> {
     type Value = Top<'de>;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -470,9 +478,24 @@ impl<'de> Visitor<'de> for TopLevel {
         let mut walked = Walked::default();
         let mut fields = Map::new();
         let (mut model, mut token_cap, mut messages) = (None, None, !self.chat);
-        let mut kept = 0;
+        // How long the content is so far, and where the key of the last field
+        // ends, if that is content.
+        let (mut content_len, mut content_key) = (0, None);
+        let mut kept_at = |end: usize, next_key: Option<usize>| {
+            if let Some(start) = content_key {
+                content_len += value_len(&self.text[start..end]);
+            }
+            content_key = next_key;
+            if end - content_len > MAX_KEPT {
+                return Err(A::Error::custom("too much beside the content"));
+            }
+            Ok(())
+        };
         while let Some(key) = map.next_key::<&'de str>()? {
             walked.key(0, key)?;
+            let content = self.content.contains(&key);
+            let start = key.as_ptr().addr() - self.text.as_ptr().addr();
+            kept_at(start - 1, content.then_some(start + key.len() + 1))?;
             match key {
                 "model" => {
                     let name: &'de str = map.next_value()?;
@@ -491,20 +514,17 @@ impl<'de> Visitor<'de> for TopLevel {
                 "max_tokens" => token_cap = Some(key),
                 _ => {}
             }
-            let keep = !self.content.contains(&key);
+            let keep = !content;
             let value = map.next_value_seed(Walk {
                 walked: &mut walked,
                 key,
                 keep,
             })?;
             if let (true, Seen::Value(value)) = (keep, value) {
-                kept += json_len(&value);
-                if kept > MAX_KEPT {
-                    return Err(A::Error::custom("too much beside the content"));
-                }
                 fields.insert(key.to_owned(), value);
             }
         }
+        kept_at(self.text.len(), None)?;
         if !messages {
             return Err(A::Error::missing_field("messages"));
         }
@@ -1109,6 +1129,26 @@ mod tests {
         };
         assert!(walk(&with_schema(MAX_KEPT * 3 / 4)).is_some());
         let large = with_schema(MAX_KEPT * 5 / 4);
+        // The client's own bytes count, not what they say, wherever they are.
+        let long = " ".repeat(MAX_KEPT);
+        let escaped = format!(
+            r#"{{"model":"m","messages":[],"user":"{}"}}"#,
+            r"\u4f60".repeat(MAX_KEPT / 6)
+        );
+        let spaced = [
+            format!(r#"{{"model":"m","messages":[],"user":{long}"u"}}"#),
+            format!(r#"{{"model":"m","messages":{long}[{long}]{long},"user":"u"}}"#),
+            format!(r#"{{"model":"m","messages":[]{long}}}"#),
+            format!(r#"{{"model":"m","messages":[]}}{long}"#),
+            format!(r#"{long}{{"model":"m","messages":[]}}"#),
+        ];
+        for text in [
+            format!(r#"{{"model":"m","messages":[{long}],"user":"u"}}"#),
+            format!(r#"{{"messages" :[ ],"system":"{long}","model":"m"}}"#),
+            format!(r#"{{"model":"m","system": {{"a":{{{long}}}}} }}"#),
+        ] {
+            assert!(walk(&text).is_some(), "{text}");
+        }
         for text in [
             // Not a request.
             "",
@@ -1150,8 +1190,14 @@ mod tests {
             r#"{"model":"m","messages":[{"type":"\u0074hinking"}]}"#,
             r#"{"model":"m","messages":[{"id":"\u0074oolu"}]}"#,
             &wide,
-            // Held twice.
+            // More than is held twice.
             &large,
+            &escaped,
+            &spaced[0],
+            &spaced[1],
+            &spaced[2],
+            &spaced[3],
+            &spaced[4],
         ] {
             assert!(walk(text).is_none(), "{text}");
             assert!(

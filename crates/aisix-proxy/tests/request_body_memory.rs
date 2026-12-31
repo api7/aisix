@@ -436,6 +436,18 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
     .unwrap();
     snap.models
         .insert(ResourceEntry::new("model-panel", panel, 1));
+    let router: Model = serde_json::from_value(serde_json::json!({
+        "display_name": "router",
+        "semantic": {
+            "embedding_model": "embedder",
+            "routes": [{"name": "r", "target": "vision", "examples": ["x"]}],
+            "default": "vision",
+            "match": {"threshold": 0.5},
+        },
+    }))
+    .unwrap();
+    snap.models
+        .insert(ResourceEntry::new("model-router", router, 1));
     // An exporter that captures full content, so every route also builds
     // its captured prompt: that copy must not be held across the wait
     // either. Nothing is delivered — the proxy only reads the setting.
@@ -548,6 +560,13 @@ fn image_generation_body((count, bytes): (usize, usize)) -> String {
         serde_json::json!({"model": "vision", "prompt": "x", "reference_images": vec![SLOT; count]}),
         blobs(count, bytes),
     )
+}
+
+/// `body` with another model's name, in what the client says about its
+/// request, before that of its own.
+fn after_another_name(body: String) -> String {
+    let body = body.strip_prefix('{').unwrap();
+    format!(r#"{{"metadata":{{"model":"vision"}},{body}"#)
 }
 
 /// Builds a request body of `(blocks, bytes per block)`.
@@ -718,6 +737,26 @@ fn schema_body(request: serde_json::Value, (count, bytes): (usize, usize)) -> St
     fill(serde_json::from_str(&request).unwrap(), blobs(count, bytes))
 }
 
+/// A Chat request with a small output schema that takes `spelling` to write.
+fn chat_with_schema_spelled(spelling: &str) -> String {
+    format!(
+        r#"{{"model":"vision","messages":[{{"role":"user","content":"hi"}}],"response_format":{{"type":"json_schema","json_schema":{{"name":"answer","schema":{{"type":"object",{spelling}}}}}}}}}"#
+    )
+}
+
+/// With descriptions of 14 KB, each letter of which is an escape of six bytes.
+fn escaped_schema_body(size: (usize, usize)) -> String {
+    let letters = if size == LARGE { 14_000 } else { 100 };
+    let description = r"\u0061".repeat(letters);
+    chat_with_schema_spelled(&format!(r#""description":"{description}""#))
+}
+
+/// With as much space in it as `size` says.
+fn spaced_schema_body((blocks, block_bytes): (usize, usize)) -> String {
+    let space = " ".repeat(blocks * block_bytes);
+    chat_with_schema_spelled(&format!(r#"{space}"description":"x""#))
+}
+
 fn rerank_body((documents, document_bytes): (usize, usize)) -> String {
     fill(
         serde_json::json!({"model": "reranker", "query": "which one?", "documents": vec![SLOT; documents]}),
@@ -798,6 +837,7 @@ async fn held_while_pending(
     upstream: &mut HeldUpstream,
     path: &str,
     (passed, requests): (usize, usize),
+    excerpt: bool,
     make_body: impl FnOnce() -> String,
 ) -> (isize, isize, usize) {
     upstream.hold.send_replace(true);
@@ -823,7 +863,7 @@ async fn held_while_pending(
             .expect("upstream never received the request")
             .unwrap();
         assert!(
-            received >= body_len / 2,
+            excerpt || received >= body_len / 2,
             "{path}: upstream read only {received} bytes"
         );
     }
@@ -850,16 +890,24 @@ async fn in_flight_multiplier(
     upstream: &mut HeldUpstream,
     family: &Family,
 ) -> (f64, f64) {
-    let (small_held, small_peak, small_len) =
-        held_while_pending(app, upstream, family.path, family.calls(), || {
-            (family.body)(SMALL)
-        })
-        .await;
-    let (large_held, large_peak, large_len) =
-        held_while_pending(app, upstream, family.path, family.calls(), || {
-            (family.body)(LARGE)
-        })
-        .await;
+    let (small_held, small_peak, small_len) = held_while_pending(
+        app,
+        upstream,
+        family.path,
+        family.calls(),
+        family.excerpt,
+        || (family.body)(SMALL),
+    )
+    .await;
+    let (large_held, large_peak, large_len) = held_while_pending(
+        app,
+        upstream,
+        family.path,
+        family.calls(),
+        family.excerpt,
+        || (family.body)(LARGE),
+    )
+    .await;
     let per_byte =
         |large: isize, small: isize| (large - small) as f64 / (large_len - small_len) as f64;
     (
@@ -940,6 +988,9 @@ struct Family {
     /// Calls answered before the measured ones are made (an ensemble's
     /// panel, when the judge is measured).
     passed: usize,
+    /// The measured call carries only some of the caller's text (a semantic
+    /// router's question to its embedding model), no wire copy of the body.
+    excerpt: bool,
     /// Bound on the highest point while the request is sent, where one is
     /// enforced.
     peak: Option<f64>,
@@ -959,6 +1010,7 @@ impl Family {
             body,
             requests: 1,
             passed: 0,
+            excerpt: false,
             peak: None,
             parsed: 1,
             capture_content: true,
@@ -972,7 +1024,8 @@ impl Family {
     /// The parsed copies of the request, plus one wire body per
     /// upstream call in flight.
     fn limit(&self) -> f64 {
-        (self.parsed + self.requests) as f64 + MARGIN
+        let wire = if self.excerpt { 0 } else { self.requests };
+        (self.parsed + wire) as f64 + MARGIN
     }
 }
 
@@ -1169,6 +1222,62 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
                 },
             )
         },
+        // Another model's name comes first, one that the client's own bytes
+        // could go to.
+        Family {
+            requests: 2,
+            capture_content: false,
+            ..Family::new(
+                "ensemble panel (no content capture)",
+                "/v1/chat/completions",
+                ensemble_body,
+            )
+        },
+        Family {
+            requests: 2,
+            capture_content: false,
+            ..Family::new(
+                "ensemble panel, after another name (no content capture)",
+                "/v1/chat/completions",
+                |size| after_another_name(ensemble_body(size)),
+            )
+        },
+        Family {
+            excerpt: true,
+            capture_content: false,
+            ..Family::new(
+                "chat, semantic router, after another name (no content capture)",
+                "/v1/chat/completions",
+                |size| after_another_name(chat_body_for("router", size)),
+            )
+        },
+        Family {
+            excerpt: true,
+            capture_content: false,
+            ..Family::new(
+                "messages, semantic router, after another name (no content capture)",
+                "/v1/messages",
+                |size| {
+                    after_another_name(messages_body_for("router", size)).replacen(
+                        "\"vision\"",
+                        "\"claude\"",
+                        1,
+                    )
+                },
+            )
+        },
+        Family {
+            excerpt: true,
+            capture_content: false,
+            ..Family::new(
+                "responses, semantic router, after another name (no content capture)",
+                "/v1/responses",
+                |size| {
+                    let body = responses_body(size).replacen("\"vision\"", "\"router\"", 1);
+                    after_another_name(body)
+                },
+            )
+        },
         // What is not content is built beside the client's own bytes, so it
         // has to be small.
         Family {
@@ -1279,6 +1388,7 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             &mut upstream,
             family.path,
             family.calls(),
+            family.excerpt,
             || (family.body)(SMALL),
         )
         .await;
@@ -1328,6 +1438,22 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
                     size,
                 )
             })
+        },
+        Family {
+            parsed: 0,
+            ..Family::new(
+                "chat stream, escaped output schema",
+                "/v1/chat/completions",
+                escaped_schema_body,
+            )
+        },
+        Family {
+            parsed: 0,
+            ..Family::new(
+                "chat stream, spaced output schema",
+                "/v1/chat/completions",
+                spaced_schema_body,
+            )
         },
         Family::new("messages stream (bridged)", "/v1/messages", |size| {
             tiny_messages_body_for("vision", size)

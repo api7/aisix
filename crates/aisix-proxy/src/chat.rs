@@ -2121,8 +2121,11 @@ async fn dispatch(
         }
     }
 
-    if headroom.is_some() {
-        // Compression edits what the gateway writes.
+    if headroom.is_some() || virtual_entry.value.is_ensemble() || virtual_entry.value.is_semantic()
+    {
+        // Compression edits what the gateway writes. The other two read the
+        // request and wait for a model of their own, without the client's
+        // bytes, which would be another copy.
         req.value_mut();
     }
 
