@@ -569,11 +569,11 @@ describe("connection limit and HTTP/2", () => {
     expect(await eventually(async () => (await connections("idle")) === 1)).toBe(true);
     expect(await connections("busy")).toBe(0);
 
-    // Idle now, it makes room.
+    // Idle now, it makes room, at once and unasked.
     const newcomer = await Connection.open(app.proxyUrl);
     open.push(newcomer);
     expect(status(await newcomer.ask(chat))).toBe(200);
-    expect(await eventually(async () => client.goaway && client.closed)).toBe(true);
+    expect(await eventually(async () => client.closed)).toBe(true);
   }, 60_000);
 
   test("a connection is not idle while its client has no room for the end of an answer", async () => {

@@ -34,9 +34,12 @@ pub struct ConnectionReading {
     /// Connections that wait for a request, also those that have not had one
     /// yet.
     pub idle: u64,
-    /// Idle connections that were closed to make room.
+    /// Connections closed to make room, while they waited for another
+    /// request.
     pub idle_closed: u64,
-    /// New connections that were closed at once, because no place was free.
+    /// New connections closed before anything was answered on them: at once,
+    /// because no place was free, or for a newer one, because their first
+    /// request had not been read yet.
     pub rejected: u64,
 }
 

@@ -5441,6 +5441,34 @@ managed:
         drop(new);
     }
 
+    /// With no place free, its connection is closed at once, and the request
+    /// must not begin: the upstream would be asked, and the client would get
+    /// no answer.
+    #[tokio::test]
+    async fn a_request_that_comes_as_its_connection_is_closed_does_not_begin() {
+        let begun = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = begun.clone();
+        let (addr, numbers) = serve_with_places(
+            1,
+            axum::Router::new().fallback(move || async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                "ok"
+            }),
+        );
+        let (mut old, _connection) = http2_client(addr, 65_535).await;
+        assert_eq!(http2_answer(&mut old, "/").await.status(), 200);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!((numbers.read().busy, numbers.read().idle), (0, 1));
+
+        // Both arrive in the same turn of the worker, the new connection first.
+        let _new = std::net::TcpStream::connect(addr).expect("connect");
+        let request = axum::http::Request::new(axum::body::Body::empty());
+        let answer = tokio::time::timeout(Duration::from_secs(5), old.send_request(request)).await;
+        assert!(answer.expect("closed at once").is_err());
+        assert_eq!(begun.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(numbers.read().idle_closed, 1);
+    }
+
     async fn head_of(tcp: &mut tokio::net::TcpStream) -> String {
         use tokio::io::AsyncReadExt;
 
@@ -6349,7 +6377,7 @@ managed:
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build_local(Default::default())
+            .build()
             .unwrap();
 
         tracing::subscriber::with_default(subscriber, || {

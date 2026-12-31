@@ -161,7 +161,8 @@ impl ConnectionLimit {
     /// (`ngx_http_keepalive_handler`). An HTTP/2 client is told with GOAWAY,
     /// and the connection keeps its place until the client has closed it too
     /// (`ngx_http_v2_finalize_connection`). It is closed on the spot when it
-    /// is chosen again, and at once if no place is free otherwise.
+    /// is chosen again, and at once if no place is free otherwise, which the
+    /// client is not told.
     fn drain(&self, places: &mut Places) {
         if self.max - places.used > self.max / 16 {
             return;
@@ -173,7 +174,11 @@ impl ConnectionLimit {
             };
             let connection = connection.clone();
             let is_told = connection.closing.load(Relaxed);
-            if !is_told {
+            // Whoever has had no answer yet is turned away, as with a full
+            // worker. Its request may well be on its way.
+            if connection.is_new.load(Relaxed) {
+                self.numbers.count_rejected();
+            } else if !is_told {
                 self.numbers.count_idle_closed();
             }
             if is_told || !connection.http2.load(Relaxed) {
@@ -291,17 +296,13 @@ pub(crate) fn serve(
     let mut served = Box::pin(served);
     poll_fn(move |cx| {
         connection.task().clone_from(cx.waker());
-        let is_cut = connection.cut.load(Relaxed);
-        // HTTP/2 has a last turn then, for the GOAWAY.
-        if is_cut && !connection.http2.load(Relaxed) {
+        // Nothing is read any more: a request must not begin that gets no answer.
+        if connection.cut.load(Relaxed) {
             return Poll::Ready(());
         }
         let polled = served.as_mut().poll(cx);
         connection.paused();
-        match is_cut {
-            true => Poll::Ready(()),
-            false => polled,
-        }
+        polled
     })
 }
 
@@ -415,7 +416,7 @@ pub(crate) async fn report(workers: Vec<Arc<WorkerConnections>>) {
                 idle_closed = line.over_limit[0],
                 rejected = line.over_limit[1],
                 "proxy.max_connections_per_worker connections are not enough: idle ones are \
-                 closed to make room, and new ones where none is idle; raise it if there is \
+                 closed to make room, and new ones are rejected; raise it if there is \
                  memory for it, or add a gateway"
             );
         }
@@ -512,6 +513,13 @@ mod tests {
     fn answer(socket: &Socket) {
         drop(request(socket));
         socket.connection().paused();
+    }
+
+    /// A connection that waits for its next request.
+    fn kept_alive(limit: &Arc<ConnectionLimit>) -> Socket {
+        let socket = accept(limit);
+        answer(&socket);
+        socket
     }
 
     fn idle_http2(limit: &Arc<ConnectionLimit>) -> Socket {
@@ -632,7 +640,7 @@ mod tests {
         for (idle, closed) in [(0, 0), (1, 1), (15, 1), (16, 2), (80, 10), (149, 18)] {
             let (limit, numbers) = worker(160);
             let _busy: Vec<_> = (0..149 - idle).map(|_| busy(&limit)).collect();
-            let waiting: Vec<_> = (0..idle).map(|_| silent(&limit)).collect();
+            let waiting: Vec<_> = (0..idle).map(|_| kept_alive(&limit)).collect();
             let _first = busy(&limit);
             assert_eq!(numbers.read().idle_closed, 0, "11 places were free");
             let _next = busy(&limit);
@@ -644,7 +652,7 @@ mod tests {
             assert_eq!(cut, expected);
         }
         let (limit, numbers) = worker(1600);
-        let _waiting: Vec<_> = (0..1500).map(|_| silent(&limit)).collect();
+        let _waiting: Vec<_> = (0..1500).map(|_| kept_alive(&limit)).collect();
         let _next = busy(&limit);
         assert_eq!(numbers.read().idle_closed, 32);
     }
@@ -666,7 +674,8 @@ mod tests {
         let _c = accept(&limit);
         assert!(is_cut(&first));
         assert!(!is_cut(&busy));
-        assert_eq!(numbers.read().idle_closed, 3);
+        let now = numbers.read();
+        assert_eq!((now.idle_closed, now.rejected), (2, 1), "one was new");
         assert_eq!(open(&numbers), [4, 0], "the new ones have the places");
     }
 

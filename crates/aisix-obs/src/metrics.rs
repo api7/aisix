@@ -154,9 +154,10 @@ pub const M_PROXY_CONNECTIONS: &str = "aisix_proxy_connections";
 /// (`proxy.max_connections_per_worker`).
 pub const M_PROXY_CONNECTIONS_LIMIT: &str = "aisix_proxy_connections_limit";
 /// What a proxy worker did because of its limit, by `worker` and `result`:
-/// `idle_closed` (idle connections closed to make room, from 15/16 of the
-/// limit on) and `rejected` (new connections closed at once, because every
-/// place was taken and none was idle).
+/// `idle_closed` (connections closed to make room while they waited for
+/// another request, from 15/16 of the limit on) and `rejected` (new
+/// connections closed before anything was answered on them, because every
+/// place was taken or to make room for a newer one).
 pub const M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL: &str = "aisix_proxy_connections_over_limit_total";
 pub const M_PROXY_REQUESTS_TOTAL: &str = "aisix_proxy_requests_total";
 pub const M_PROXY_FAILED_REQUESTS_TOTAL: &str = "aisix_proxy_failed_requests_total";
