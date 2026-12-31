@@ -66,8 +66,8 @@ use crate::sink::{
     build_object_store_sink, resolve_datadog_credential, resolve_sls_credential, AliyunSlsSink,
     BatchUnit, CapturedContent, DatadogSink, ErrorRedactor, EventBatch, ExporterPipelines,
     IdempotencyMarker, IdempotencyScheme, ObservabilitySink, OrderingScope, PipelineConfig,
-    SinkAck, SinkCapabilities, SinkContent, SinkError, SinkHealth, SinkRecord, SinkResult,
-    SinkStatsSnapshot,
+    SinkAck, SinkCapabilities, SinkContent, SinkError, SinkHandle, SinkHealth, SinkRecord,
+    SinkResult, SinkStatsSnapshot,
 };
 use crate::sse_diagnostics::SseExport;
 use crate::usage::UsageEvent;
@@ -243,6 +243,55 @@ impl OtlpHttpFanOut {
         })
     }
 
+    /// The pipeline of an OTLP exporter. A row without its credential is
+    /// taken as it is published now: a request can hold one from before the
+    /// credential was read, and its pipeline would wait for good.
+    fn otlp_pipeline(&self, entry: &ResourceEntry<ObservabilityExporter>) -> Option<SinkHandle> {
+        let published = || {
+            let snapshot = self.inner.published.get()?.load();
+            snapshot.observability_exporters.get_by_id(&entry.id)
+        };
+        let started = self.otlp_pipeline_of(entry, || {
+            entry.value.unresolved_secret.is_none()
+                || published().is_none_or(|now| now.value.unresolved_secret.is_some())
+        });
+        started.or_else(|| self.otlp_pipeline_of(&*published()?, || true))
+    }
+
+    fn otlp_pipeline_of(
+        &self,
+        entry: &ResourceEntry<ObservabilityExporter>,
+        is_current: impl FnOnce() -> bool,
+    ) -> Option<SinkHandle> {
+        let exp = &entry.value;
+        let ExporterKind::OtlpHttp(cfg) = &exp.kind else {
+            return None;
+        };
+        self.inner.exporters.get_or_create_if(
+            &entry.id,
+            &exp.name,
+            fingerprint_otlp(cfg)
+                ^ (exp.unresolved_secret.as_ref())
+                    .map_or(0, |reason| fnv1a_64(reason.to_string().as_bytes())),
+            || self.admits(&entry.id) && is_current(),
+            || {
+                let service_name = self.inner.service_name.get().cloned();
+                Arc::new(
+                    OtlpSink::new(
+                        exp.name.clone(),
+                        cfg.endpoint.clone(),
+                        cfg.headers.clone(),
+                        self.inner.client.clone(),
+                    )
+                    .with_service_name(
+                        service_name.unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string()),
+                    )
+                    .with_unresolved_secret(exp.unresolved_secret.as_ref()),
+                ) as Arc<dyn ObservabilitySink>
+            },
+        )
+    }
+
     /// Fan one event out to every enabled exporter, dispatched per kind and
     /// enqueued into that exporter's pipeline (lazily started on first
     /// sighting). The pipeline owns batching / retry / backpressure; enqueue is
@@ -341,30 +390,7 @@ impl OtlpHttpFanOut {
                     {
                         continue;
                     }
-                    self.inner.exporters.get_or_create_if(
-                        &entry.id,
-                        &exp.name,
-                        fingerprint_otlp(cfg)
-                            ^ (exp.unresolved_secret.as_ref())
-                                .map_or(0, |reason| fnv1a_64(reason.to_string().as_bytes())),
-                        || self.admits(&entry.id),
-                        || {
-                            let service_name = self.inner.service_name.get().cloned();
-                            Arc::new(
-                                OtlpSink::new(
-                                    exp.name.clone(),
-                                    cfg.endpoint.clone(),
-                                    cfg.headers.clone(),
-                                    self.inner.client.clone(),
-                                )
-                                .with_service_name(
-                                    service_name
-                                        .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_string()),
-                                )
-                                .with_unresolved_secret(exp.unresolved_secret.as_ref()),
-                            ) as Arc<dyn ObservabilitySink>
-                        },
-                    )
+                    self.otlp_pipeline(entry)
                 }
                 ExporterKind::AliyunSls(cfg) => {
                     let fingerprint = fingerprint_sls(cfg);
@@ -557,6 +583,13 @@ impl OtlpHttpFanOut {
                     .map(|e| e.id.clone())
                     .collect();
                 self.gc(&live);
+                // No request may come to hand a pipeline the credential it
+                // keeps its records for.
+                for entry in snap.observability_exporters.entries() {
+                    if entry.value.enabled && self.inner.exporters.lacks_credential(&entry.id) {
+                        self.otlp_pipeline(&entry);
+                    }
+                }
                 self.inner
                     .sse_sessions
                     .lock()
@@ -851,7 +884,7 @@ impl OtlpSink {
         }
     }
 
-    /// Fail every delivery while a header's value is missing.
+    /// Deliver nothing while a header's value is missing.
     fn with_unresolved_secret(mut self, unresolved: Option<&UnresolvedSecret>) -> Self {
         self.unresolved = unresolved.map(ToString::to_string);
         self
@@ -888,12 +921,13 @@ impl ObservabilitySink for OtlpSink {
         }
     }
 
+    fn missing_credential(&self) -> Option<&str> {
+        self.unresolved.as_deref()
+    }
+
     async fn append_batch(&self, batch: &EventBatch, _marker: &IdempotencyMarker) -> SinkResult {
         if batch.is_empty() {
             return Ok(SinkAck::default());
-        }
-        if let Some(reason) = &self.unresolved {
-            return Err(SinkError::Permanent(reason.clone()));
         }
         // One export request carrying every record's spans — one POST, one
         // atomic retry unit (vs. the per-event fan-out's N spawns).
@@ -4520,5 +4554,68 @@ mod tests {
         cancel_tx.send(true).unwrap();
         reaper.await.unwrap();
         f.shutdown().await;
+    }
+
+    /// An event of a request that still holds the row without its credential
+    /// goes out, too, when the credential has been read since.
+    #[tokio::test]
+    async fn events_wait_for_the_credential_and_need_no_later_request() {
+        let receiver = wiremock::MockServer::builder().start().await;
+        wiremock::Mock::given(wiremock::matchers::header("x-key", "value"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&receiver)
+            .await;
+        let snapshot = |value: &str, unresolved: Option<UnresolvedSecret>| {
+            let mut exporter: ObservabilityExporter = serde_json::from_value(serde_json::json!({
+                "name": "traces",
+                "enabled": true,
+                "kind": "otlp_http",
+                "endpoint": receiver.uri(),
+                "headers": {"x-key": value},
+            }))
+            .unwrap();
+            exporter.unresolved_secret = unresolved;
+            let snap = AisixSnapshot::new();
+            snap.observability_exporters
+                .insert(aisix_core::ResourceEntry::new("id", exporter, 1));
+            snap
+        };
+        let handle = SnapshotHandle::new(snapshot(
+            "",
+            Some(UnresolvedSecret {
+                store: "vault".into(),
+                field: "headers.x-key".into(),
+                class: None,
+            }),
+        ));
+        let old = handle.load().observability_exporters.entries();
+        let (_cancel, cancel) = tokio::sync::watch::channel(false);
+        for held in [true, false] {
+            let f = OtlpHttpFanOut::new();
+            let emit = || {
+                let exporters = old.iter().map(Arc::as_ref);
+                f.fan_out(&Arc::new(sample_event()), None, None, None, exporters);
+            };
+            if held {
+                emit();
+            }
+            tokio::spawn(
+                f.clone()
+                    .reap_on_config_change(handle.clone(), cancel.clone()),
+            );
+            if held {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                assert_eq!(receiver.received_requests().await.unwrap().len(), 0);
+                handle.store(snapshot("value", None));
+            } else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                emit();
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while f.exporter_stats().get("traces").is_none_or(|s| s.sent == 0) {
+                assert!(std::time::Instant::now() < deadline, "not delivered");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 }

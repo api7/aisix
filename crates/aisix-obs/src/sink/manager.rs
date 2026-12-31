@@ -43,12 +43,17 @@ struct Running {
     /// pipeline (old stops, new starts).
     fingerprint: u64,
     handle: SinkHandle,
+    sink: watch::Sender<Arc<dyn ObservabilitySink>>,
     cancel: watch::Sender<Option<Instant>>,
     /// Detached worker; awaited only by [`ExporterPipelines::shutdown`].
     worker: JoinHandle<()>,
 }
 
 impl Running {
+    fn lacks_credential(&self) -> bool {
+        self.sink.borrow().missing_credential().is_some()
+    }
+
     fn stop(self, deadline: Instant) -> Stopped {
         let _ = self.cancel.send(Some(deadline));
         Stopped {
@@ -119,7 +124,9 @@ impl ExporterPipelines {
 
     /// Resolve the pipeline handle for exporter `key`, lazily starting it via
     /// `build` on first sighting — or rebuilding it (stop old, start new) when
-    /// `fingerprint` changed (the exporter's config was updated). `build` runs
+    /// `fingerprint` changed (the exporter's config was updated). A pipeline
+    /// that still lacks a credential is not stopped for that, but given the
+    /// new sink and keeps its records. `build` runs
     /// only when a (re)start is needed; an unchanged exporter just returns its
     /// existing handle. The returned handle is cheap to clone and enqueue into.
     pub fn get_or_create(
@@ -153,14 +160,24 @@ impl ExporterPipelines {
         if !admit() {
             return None;
         }
+        let sink = build();
+        // One that has delivered nothing for want of a credential goes on with
+        // the records it kept.
+        if let Some(waiting) = running.get_mut(key).filter(|r| r.lacks_credential()) {
+            waiting.handle.rename(name);
+            waiting.name = name.to_string();
+            waiting.fingerprint = fingerprint;
+            waiting.sink.send_replace(sink);
+            return Some(waiting.handle.clone());
+        }
         // Config changed — stop the stale pipeline, then rebuild below.
         if let Some(old) = running.remove(key) {
             self.retire(old);
             tracing::info!(exporter = %name, "rebuilding reconfigured exporter pipeline");
         }
-        let sink = build();
+        let (sink, current) = watch::channel(sink);
         let (handle, pipeline) =
-            SinkPipeline::with_metrics(sink, self.cfg.clone(), self.metrics.clone());
+            SinkPipeline::replaceable(current, self.cfg.clone(), self.metrics.clone());
         let (cancel_tx, cancel_rx) = watch::channel(None);
         let worker = match self.runtime.get() {
             Some(runtime) => runtime.spawn(pipeline.run(cancel_rx)),
@@ -172,11 +189,18 @@ impl ExporterPipelines {
                 name: name.to_string(),
                 fingerprint,
                 handle: handle.clone(),
+                sink,
                 cancel: cancel_tx,
                 worker,
             },
         );
         Some(handle)
+    }
+
+    /// Whether the pipeline of exporter `key` keeps its records until it is
+    /// given a sink that has a credential.
+    pub(crate) fn lacks_credential(&self, key: &str) -> bool {
+        (self.running.lock().get(key)).is_some_and(Running::lacks_credential)
     }
 
     /// Stop pipelines whose exporter key is not in `live`. Stopped pipelines
@@ -582,5 +606,123 @@ mod tests {
             ),
             "what was lost is counted: {rendered}"
         );
+    }
+
+    fn flushing() -> ExporterPipelines {
+        ExporterPipelines::new(PipelineConfig {
+            flush_interval: std::time::Duration::from_secs(1),
+            ..PipelineConfig::default()
+        })
+    }
+
+    /// Counts like [`CountingSink`], and has no credential while `missing`.
+    struct LockedSink {
+        name: &'static str,
+        missing: Option<&'static str>,
+        inner: CountingSink,
+    }
+
+    #[async_trait::async_trait]
+    impl ObservabilitySink for LockedSink {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn capabilities(&self) -> SinkCapabilities {
+            self.inner.capabilities()
+        }
+        fn missing_credential(&self) -> Option<&str> {
+            self.missing
+        }
+        async fn append_batch(&self, batch: &EventBatch, m: &IdempotencyMarker) -> SinkResult {
+            assert_eq!(self.missing, None, "nothing is sent without a credential");
+            self.inner.append_batch(batch, m).await
+        }
+        async fn healthcheck(&self) -> SinkHealth {
+            SinkHealth::healthy()
+        }
+    }
+
+    fn locked(
+        name: &'static str,
+        missing: Option<&'static str>,
+        delivered: &Arc<AtomicUsize>,
+    ) -> impl FnOnce() -> Arc<dyn ObservabilitySink> {
+        let inner = CountingSink {
+            delivered: Arc::clone(delivered),
+        };
+        move || {
+            Arc::new(LockedSink {
+                name,
+                missing,
+                inner,
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn records_are_kept_until_the_credential_is_there() {
+        let mgr = flushing();
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let start = |name, fingerprint, missing| {
+            mgr.get_or_create_if(
+                "a",
+                name,
+                fingerprint,
+                || true,
+                locked(name, missing, &delivered),
+            )
+            .unwrap()
+        };
+        let first = start("one", 1, Some("not read yet"));
+        first.try_enqueue(rec());
+        tokio::time::sleep(std::time::Duration::from_secs(150)).await;
+        // Another reason, and later another name: still the same records.
+        start("one", 2, Some("unreachable")).try_enqueue(rec());
+        tokio::time::sleep(std::time::Duration::from_secs(140)).await;
+        assert!(mgr.lacks_credential("a"));
+        let stats = first.stats();
+        assert_eq!((stats.dropped, stats.failed_batches), (0, 0));
+        assert_eq!(stats.last_error.as_deref(), Some("unreachable"));
+
+        let handle = start("two", 3, None);
+        assert_eq!((handle.name(), mgr.len()), ("two", 1));
+        assert!(!mgr.lacks_credential("a"));
+        first.try_enqueue(rec());
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        assert_eq!(delivered.load(Ordering::Relaxed), 3);
+        assert_eq!(handle.stats().last_error, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_credential_ends_with_the_retry_budget_and_holds_no_shutdown() {
+        let metrics = Metrics::new(false);
+        let mgr = flushing().with_metrics(metrics.clone());
+        let delivered = Arc::new(AtomicUsize::new(0));
+        let start = |key| {
+            let handle = mgr.get_or_create(key, 1, locked(key, Some("unreachable"), &delivered));
+            handle.try_enqueue(rec());
+            handle
+        };
+        let handle = start("a");
+        tokio::time::sleep(std::time::Duration::from_secs(290)).await;
+        assert_eq!(handle.stats().dropped, 0);
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        assert_eq!(handle.stats().dropped, 1);
+
+        start("a");
+        start("b");
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        start("b");
+        let since = tokio::time::Instant::now();
+        assert!(mgr.shutdown().await, "the drain finished");
+        assert_eq!(since.elapsed(), std::time::Duration::ZERO);
+        let rendered = metrics.render();
+        for counted in [
+            r#"exporter="a",reason="retries_exhausted"} 1"#,
+            r#"exporter="a",reason="worker_stopped"} 1"#,
+            r#"exporter="b",reason="worker_stopped"} 2"#,
+        ] {
+            assert!(rendered.contains(counted), "{counted}: {rendered}");
+        }
     }
 }

@@ -476,13 +476,20 @@ describe("a store that is down", () => {
     await seed.createModel({ display_name: "m", provider: "openai", model_name: "gpt", provider_key_id: key.id });
     await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["m"] });
 
-    const app = await spawnApp({ etcdPrefix, snapshotCachePath, awaitProxyListener: false });
+    const app = await spawnApp({ etcdPrefix, snapshotCachePath, awaitProxyListener: false, logLevel: "info" });
     apps.push(app);
     await waitMetric(app, "aisix_secret_fetches_total", { store: "main", result: "unreachable" }, (n) => n > 0);
     expect(await ready(app)).toEqual({ status: 503, text: "waiting for a referenced secret store" });
     await expect(fetch(`${app.proxyUrl}/livez`)).rejects.toThrow();
+    const waiting = await waitForLogLine(app, (l) => l.includes("waiting for secret stores"), "the wait for the store");
+    expect(waiting).toMatch(/references\W+1\b/);
+    expect(waiting).toMatch(/stores\W+main\b/);
+    expect(waiting).toMatch(/at_most_seconds\W+60\b/);
+    const binding = (l: string) => /(?<!before )binding the proxy listener/.test(l);
+    expect(app.output().split("\n").filter(binding)).toEqual([]);
 
     await relay.release();
+    await waitForLogLine(app, binding, "the proxy listener being bound");
     await waitConfigPropagation(async () => (await ready(app)).status === 200);
     await waitConfigPropagation(async () => (await chat(app, "m")).status === 200);
     expect(upstream.receivedRequests.at(-1)!.headers.authorization).toBe(`Bearer ${value}`);
@@ -506,6 +513,153 @@ describe("a store that is down", () => {
     expect(await errorText(await chat(late, "m"))).toContain("unreachable");
     expect((await ready(late)).status).toBe(200);
   }, REFRESHED_MS + 60_000);
+
+  test("keeps the events of an exporter until its credential is there", async (ctx) => {
+    if (!reachable) return ctx.skip();
+    const name = `e2e-${randomUUID()}`;
+    await vault.write(name, { key: "collector-key" });
+    const outage = await startEtcdRelay(vault.address);
+    const collector = await startOpenAiUpstream();
+    try {
+      const app = await spawnApp({ extra: { secrets: { startup_wait_seconds: 1 } } });
+      apps.push(app);
+      const seed = new SeedClient(etcd, app.etcdPrefix);
+      await seed.update("secret_stores", randomUUID(), store("main", outage.endpoint));
+      await seed.createObservabilityExporter({
+        name: "traces",
+        enabled: true,
+        kind: "otlp_http",
+        endpoint: collector.baseUrl,
+        headers: { "x-collector": `$secret://main/${name}#key` },
+      });
+      const key = await seed.createProviderKey({ display_name: "k", api_base: `${upstream.baseUrl}/v1`, api_key: "sk" });
+      await seed.createModel({ display_name: "m", provider: "openai", model_name: "gpt", provider_key_id: key.id });
+      await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["m"] });
+      await waitConfigPropagation(async () => (await chat(app, "m")).status === 200);
+
+      const requests: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const res = await chat(app, "m");
+        expect(res.status, await res.text()).toBe(200);
+        requests.push(res.headers.get("x-aisix-request-id")!);
+        // Past the flush interval, so that each would be a batch of its own.
+        await new Promise((done) => setTimeout(done, 1_200));
+      }
+      expect(requests.every(Boolean)).toBe(true);
+      expect(collector.receivedRequests).toEqual([]);
+
+      // No request follows: the credential alone sends them.
+      await outage.release();
+      const received = () => collector.receivedRequests.map((r) => r.body).join("\n");
+      await waitConfigPropagation(async () => requests.every((id) => received().includes(id)), REFRESHED_MS);
+      expect(new Set(collector.receivedRequests.map((r) => r.headers["x-collector"]))).toEqual(new Set(["collector-key"]));
+      const output = app.output().split("\n");
+      expect(output.filter((l) => l.includes("the sink has no credential yet"))).toHaveLength(1);
+      expect(output.filter((l) => l.includes("dropped"))).toEqual([]);
+    } finally {
+      await outage.stop();
+      await collector.close();
+    }
+  }, REFRESHED_MS + 60_000);
+});
+
+describe("an AppRole login that Vault refuses", () => {
+  let app: SpawnedApp | undefined;
+  let upstream: OpenAiUpstream | undefined;
+  let dir: string | undefined;
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+    if (dir) await rm(dir, { recursive: true });
+  });
+
+  test("is not repeated until the store or the file with its SecretID changes, and a locked role is retried", async (ctx) => {
+    if (!reachable) return ctx.skip();
+    const base = `e2e-${randomUUID()}`;
+    const value = `sk-${randomUUID()}`;
+    await vault.write(base, { k: value });
+    await vault.call("PUT", `sys/policies/acl/${base}`, { policy: `path "secret/data/${base}" { capabilities = ["read"] }` });
+    const { accessor } = await (async () => {
+      await vault.call("POST", `sys/auth/${base}`, { type: "approle" });
+      return (await vault.call("GET", `sys/auth/${base}`)).data as { accessor: string };
+    })();
+    await vault.call("POST", `auth/${base}/role/gateway`, { token_policies: base, token_ttl: "1h" });
+    // Shorter than the defaults, so that a lock ends within the test.
+    const LOCKED_MS = 20_000;
+    await vault.call("POST", `sys/auth/${base}/tune`, {
+      user_lockout_config: {
+        lockout_threshold: "3",
+        lockout_duration: `${LOCKED_MS / 1000}s`,
+        lockout_counter_reset_duration: "15m",
+      },
+    });
+    const role_id = (await vault.call("GET", `auth/${base}/role/gateway/role-id`)).data.role_id as string;
+    const secretId = async () => (await vault.call("POST", `auth/${base}/role/gateway/secret-id`)).data.secret_id as string;
+    const locked = async () => {
+      const { by_namespace } = (await vault.call("GET", "sys/locked-users")).data as {
+        by_namespace: { mount_accessors: { mount_accessor: string }[] | null }[] | null;
+      };
+      return (by_namespace ?? []).some((n) => (n.mount_accessors ?? []).some((m) => m.mount_accessor === accessor));
+    };
+    const refusedLogin = () =>
+      fetch(`${vault.address}/v1/auth/${base}/login`, { method: "POST", body: JSON.stringify({ role_id, secret_id: "wrong" }) });
+
+    dir = await mkdtemp(join(tmpdir(), "aisix-e2e-approle-"));
+    await writeFile(join(dir, "secret-id"), "destroyed");
+    upstream = await startOpenAiUpstream();
+    app = await spawnApp({ extra: { secrets: { file_dir: dir } }, logLevel: "info" });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    const approle = (name: string, secret_id: string, extra: Record<string, unknown> = {}) => ({
+      ...store(name, vault.address, { type: "approle", role_id, secret_id, mount: base }),
+      ...extra,
+    });
+    const one = randomUUID();
+    await seed.update("secret_stores", one, approle("one", "$secret://file/secret-id"));
+    await seed.update("secret_stores", randomUUID(), approle("two", "$secret://file/secret-id"));
+    for (const name of ["one", "two", "good"]) {
+      const key = await seed.createProviderKey({
+        display_name: name,
+        api_base: `${upstream.baseUrl}/v1`,
+        api_key: `$secret://${name}/${base}#k`,
+      });
+      await seed.createModel({ display_name: name, provider: "openai", model_name: "gpt", provider_key_id: key.id });
+    }
+    await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["one", "two", "good"] });
+
+    for (const name of ["one", "two"]) {
+      await waitForLogLine(app, (l) => l.includes("secret_id is wrong") && l.includes(name), `the refused login of ${name}`);
+    }
+    // On the schedule of other failures each store would have tried again
+    // three times by now.
+    await new Promise((done) => setTimeout(done, 9_000));
+    expect(await locked()).toBe(false);
+
+    // Any edit of the store tries once more, which makes two refusals; the
+    // third, made here, locks the role.
+    await seed.update("secret_stores", one, approle("one", "$secret://file/secret-id", { refresh_interval_seconds: 40 }));
+    await new Promise((done) => setTimeout(done, 5_000));
+    expect(await locked()).toBe(false);
+    expect((await refusedLogin()).status).toBe(400);
+    expect(await locked()).toBe(true);
+    const since = Date.now();
+
+    // Valid credentials are refused as well now, and work once the lock ends.
+    await seed.update("secret_stores", randomUUID(), approle("good", await secretId()));
+    await waitForLogLine(app, (l) => l.includes("role may be locked"), "the login refused by the lock");
+    const works = async (model: string) => (await chat(app!, model)).status === 200;
+    expect(await works("good")).toBe(false);
+    await waitConfigPropagation(() => works("good"), REFRESHED_MS);
+    const waited = Date.now() - since;
+    expect(waited).toBeGreaterThan(LOCKED_MS - 2_000);
+    expect(waited).toBeLessThan(LOCKED_MS + 40_000);
+    expect(await works("one")).toBe(false);
+
+    // The file is all that changes.
+    await writeFile(join(dir, "secret-id"), await secretId());
+    await waitConfigPropagation(async () => (await works("one")) && (await works("two")), 20_000);
+    expect(upstream.receivedRequests.at(-1)!.headers.authorization).toBe(`Bearer ${value}`);
+  }, 3 * REFRESHED_MS);
 });
 
 describe("a guardrail that is switched on with a credential that cannot be read", () => {
