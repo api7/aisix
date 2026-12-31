@@ -1348,12 +1348,11 @@ impl Metrics {
             if let Some(limit) = limit {
                 metrics::gauge!(M_MEMORY_LIMIT_BYTES).set(limit as f64);
             }
-            crate::memory::for_each_runtime(|name, handle| {
-                let m = handle.metrics();
+            crate::memory::for_each_runtime(|name, handle, alive_tasks| {
                 metrics::gauge!(M_RUNTIME_ALIVE_TASKS, "runtime" => name.to_owned())
-                    .set(m.num_alive_tasks() as f64);
+                    .set(alive_tasks as f64);
                 metrics::gauge!(M_RUNTIME_GLOBAL_QUEUE_DEPTH, "runtime" => name.to_owned())
-                    .set(m.global_queue_depth() as f64);
+                    .set(handle.metrics().global_queue_depth() as f64);
             });
             let component = |name: &'static str, entries: Option<u64>, bytes: Option<u64>| {
                 if let Some(entries) = entries {
@@ -1648,7 +1647,7 @@ impl Metrics {
     /// handle of a removed series. What a worker records until its task has
     /// run is not lost, see [`crate::idle_series`].
     fn let_go_of_removed() {
-        crate::memory::for_each_runtime(|_, runtime| {
+        crate::memory::for_each_runtime(|_, runtime, _| {
             runtime.spawn(async { drop(WORKER_CACHE.take()) });
         });
     }

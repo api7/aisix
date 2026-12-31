@@ -3923,7 +3923,7 @@ fn run_tpc_worker(
                     tracing::info!(%addr, label, worker, "aisix listening (https, thread-per-core)")
                 }
             }
-            serving.spawn_local(accept_loop(
+            let accepting = accept_loop(
                 listener,
                 router.clone(),
                 tls,
@@ -3933,7 +3933,12 @@ fn run_tpc_worker(
                 Some(limit.clone()),
                 drain.clone(),
                 proxy_protocol.clone(),
-            ));
+            );
+            let alive = aisix_obs::memory::LocalTask::new();
+            serving.spawn_local(async move {
+                let _alive = alive;
+                accepting.await
+            });
         }
         let served = join_listeners(serving, label).await;
         // An upstream connection is driven by a task on the runtime of

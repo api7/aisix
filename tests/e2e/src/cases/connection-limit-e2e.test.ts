@@ -443,6 +443,9 @@ describe("connection limit of a proxy worker", () => {
 
   test("a connection that sends no request gives its place up after a second", async () => {
     const chat = (marker: string) => rawRequest("/v1/chat/completions", chatBody(marker, false));
+    const tasks = async () =>
+      sumMetric(await scrapeMetrics(app.metricsUrl), "aisix_runtime_alive_tasks", { runtime: "tpc-0" });
+    const without = await tasks();
     // Its head is there, its body is slow.
     const uploading = await connect();
     const upload = chat("slow-upload");
@@ -453,6 +456,8 @@ describe("connection limit of a proxy worker", () => {
     await Promise.all(Array.from({ length: LIMIT - 1 }, () => connect()));
     const filled = Date.now();
     expect(await eventually(async () => (await places("no_request")) === LIMIT - 1)).toBe(true);
+    // One for each connection at least, also for those without a request.
+    expect(await tasks()).toBeGreaterThanOrEqual(without + LIMIT);
     const early = await (await connect()).ask(chat("early"));
     if (Date.now() - filled < 900) expect(status(early)).toBe(503);
 

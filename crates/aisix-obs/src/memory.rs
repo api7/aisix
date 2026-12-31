@@ -9,6 +9,7 @@
 //! `process_open_fds`, which counts `/proc/self/fd` entries exactly as the
 //! standard process collector does, and so grows with open connections.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// One in-process store's current size.
@@ -104,23 +105,53 @@ fn add(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-/// Every async runtime in the process, by name. Process-wide rather than
-/// per [`MemoryProbes`] because a thread-per-core worker builds its runtime
-/// deep inside the listener, far from any handle to the metrics.
-static RUNTIMES: Mutex<Vec<(String, tokio::runtime::Handle)>> = Mutex::new(Vec::new());
+/// Every async runtime in the process, by name, and the tasks beside it.
+/// Process-wide rather than per [`MemoryProbes`] because a thread-per-core
+/// worker builds its runtime deep inside the listener, far from any handle
+/// to the metrics.
+static RUNTIMES: Mutex<Vec<(String, tokio::runtime::Handle, Arc<AtomicUsize>)>> =
+    Mutex::new(Vec::new());
 
-/// Report `handle`'s task counts under `runtime = name`.
-pub fn register_runtime(name: impl Into<String>, handle: tokio::runtime::Handle) {
-    RUNTIMES
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .push((name.into(), handle));
+thread_local! {
+    /// The tasks on this thread's `LocalSet`.
+    static LOCAL_TASKS: Arc<AtomicUsize> = Arc::default();
 }
 
-pub(crate) fn for_each_runtime(mut visit: impl FnMut(&str, &tokio::runtime::Handle)) {
+/// Report `handle`'s task counts under `runtime = name`, together with each
+/// [`LocalTask`] of this thread.
+pub fn register_runtime(name: impl Into<String>, handle: tokio::runtime::Handle) {
+    RUNTIMES.lock().unwrap_or_else(|p| p.into_inner()).push((
+        name.into(),
+        handle,
+        LOCAL_TASKS.with(Arc::clone),
+    ));
+}
+
+/// A task on a `LocalSet` counts as alive for as long as it holds this: a
+/// runtime's own count has only the tasks spawned on the runtime itself.
+pub struct LocalTask(Arc<AtomicUsize>);
+
+impl LocalTask {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        let tasks = LOCAL_TASKS.with(Arc::clone);
+        tasks.fetch_add(1, Relaxed);
+        Self(tasks)
+    }
+}
+
+impl Drop for LocalTask {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Visits each runtime with its name and the tasks alive on it.
+pub(crate) fn for_each_runtime(mut visit: impl FnMut(&str, &tokio::runtime::Handle, usize)) {
     let runtimes = RUNTIMES.lock().unwrap_or_else(|p| p.into_inner());
-    for (name, handle) in runtimes.iter() {
-        visit(name, handle);
+    for (name, handle, local) in runtimes.iter() {
+        let alive = handle.metrics().num_alive_tasks() + local.load(Relaxed);
+        visit(name, handle, alive);
     }
 }
 

@@ -40,6 +40,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aisix_obs::connections::{ConnectionReading, WorkerConnections};
+use aisix_obs::memory::LocalTask;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
@@ -704,12 +705,12 @@ impl<F: Future<Output = ()>> Future for Served<F> {
 /// the connection is accepted, read and, if its request is refused or a
 /// health probe, answered without waiting for them. With the first other
 /// request it becomes a task of the runtime.
-pub(crate) struct Arriving<F>(Option<Served<F>>);
+pub(crate) struct Arriving<F>(Option<Served<F>>, LocalTask);
 
 impl<F> Arriving<F> {
     pub(crate) fn new(served: F, connection: Arc<Connection>) -> Self {
         connection.ahead.store(true, Relaxed);
-        Self(Some(Served::new(served, connection)))
+        Self(Some(Served::new(served, connection)), LocalTask::new())
     }
 }
 
