@@ -4308,9 +4308,6 @@ mod tests {
         );
     }
 
-    /// Both halves of the apply pair have to reach the registry — a
-    /// `metrics::histogram!` called anywhere outside `with_local_recorder`
-    /// records into nothing, which is the failure this pins.
     /// Each worker's places and events are series of their own, and a scrape
     /// shows the numbers as they are then.
     #[test]
@@ -4348,6 +4345,9 @@ mod tests {
         }
     }
 
+    /// Both halves of the apply pair have to reach the registry — a
+    /// `metrics::histogram!` called anywhere outside `with_local_recorder`
+    /// records into nothing, which is the failure this pins.
     #[test]
     fn a_recorded_config_apply_renders_both_series_with_its_trigger() {
         let m = Metrics::new(false);

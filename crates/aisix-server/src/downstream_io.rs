@@ -75,6 +75,9 @@ impl DownstreamIo {
         write_stall: Option<Duration>,
         limited: Option<connection_limit::Socket>,
     ) -> Self {
+        if let Some(limited) = &limited {
+            limited.belongs_to(descriptor(&io));
+        }
         Self {
             io,
             written: 0,
@@ -102,7 +105,8 @@ impl DownstreamIo {
     /// that the socket buffer is full, which a slow reader keeps it for
     /// minutes at a time; this moves whenever the client takes anything.
     fn taken(&self) -> u64 {
-        self.written.saturating_sub(unacknowledged(&self.io))
+        self.written
+            .saturating_sub(unacknowledged(descriptor(&self.io)))
     }
 
     fn poll_write_stalled(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
@@ -167,6 +171,9 @@ impl DownstreamIo {
                 self.blocked_write = None;
                 if let Ok(n) = result {
                     self.written += n as u64;
+                    if let Some(limited) = &self.limited {
+                        limited.written(n);
+                    }
                 }
                 Poll::Ready(result)
             }
@@ -175,15 +182,23 @@ impl DownstreamIo {
     }
 }
 
-/// Bytes written to `io` that the peer has not acknowledged yet.
 #[cfg(target_os = "linux")]
-fn unacknowledged(io: &TcpStream) -> u64 {
-    use std::os::fd::AsRawFd;
+fn descriptor(io: &TcpStream) -> i32 {
+    std::os::fd::AsRawFd::as_raw_fd(io)
+}
 
+#[cfg(not(target_os = "linux"))]
+fn descriptor(_io: &TcpStream) -> i32 {
+    -1
+}
+
+/// Bytes written to the open `socket` that the peer has not acknowledged yet.
+#[cfg(target_os = "linux")]
+pub(crate) fn unacknowledged(socket: i32) -> u64 {
     let mut queued: libc::c_int = 0;
-    // SAFETY: the descriptor is open for as long as `io` is borrowed, and
-    // SIOCOUTQ (the socket name of TIOCOUTQ) writes one int.
-    let rc = unsafe { libc::ioctl(io.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
+    // SAFETY: SIOCOUTQ (the socket name of TIOCOUTQ) writes one int, and
+    // fails on what is not an open descriptor.
+    let rc = unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &mut queued) };
     if rc == 0 {
         u64::try_from(queued).unwrap_or(0)
     } else {
@@ -193,7 +208,7 @@ fn unacknowledged(io: &TcpStream) -> u64 {
 
 /// Elsewhere only what the socket buffer accepted counts as taken.
 #[cfg(not(target_os = "linux"))]
-fn unacknowledged(_io: &TcpStream) -> u64 {
+pub(crate) fn unacknowledged(_socket: i32) -> u64 {
     0
 }
 

@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -52,7 +52,8 @@ pub(crate) const EXTRA_PLACES: usize = 256;
 
 /// How long an extra place may be held for one thing: a request head to
 /// arrive, a refused request to be read, a closed connection to end or to be
-/// watched.
+/// watched. An HTTP/2 connection ends once its client has taken the last
+/// answers, and has as long again each time the client took some of them.
 const EXTRA_PLACE_TIME: Duration = Duration::from_secs(5);
 
 /// How long a new connection has for its first request head before it counts
@@ -206,6 +207,13 @@ pub(crate) struct Connection {
     ahead: AtomicBool,
     /// Has had a request that is to wait for its turn like all others.
     has_work: AtomicBool,
+    /// A request that may become a WebSocket session came before the
+    /// connection could close, which waits for its answer.
+    upgrading: AtomicBool,
+    /// Bytes written to the socket.
+    written: AtomicU64,
+    /// The socket, for as long as it is open.
+    socket: AtomicI32,
 }
 
 struct State {
@@ -225,6 +233,8 @@ struct State {
     socket_open: bool,
     /// When the extra place has been held long enough.
     due: Instant,
+    /// What the client had taken when that was set.
+    taken: u64,
     /// Wakes the task that serves the connection.
     task: Option<Waker>,
 }
@@ -257,7 +267,17 @@ impl State {
     fn hold_extra_place(&mut self, key: u64, connection: &Connection) {
         self.standing = Standing::Extra(key);
         self.due = Instant::now() + EXTRA_PLACE_TIME;
+        if self.ends_its_answers() {
+            self.taken = connection.taken();
+        }
         self.tell(connection);
+    }
+
+    /// Whether answers may still be on their way that were in progress no
+    /// more: over HTTP/2 those are complete once they are handed over to be
+    /// sent, which waits for the client.
+    fn ends_its_answers(&self) -> bool {
+        self.closing && self.version == Some(Downstream::Http2)
     }
 
     /// Have the connection's task look at what has changed.
@@ -295,6 +315,7 @@ impl ConnectionLimit {
                 upgraded: false,
                 socket_open: true,
                 due: now,
+                taken: 0,
                 task: None,
             }),
             flushing: AtomicBool::new(false),
@@ -303,6 +324,9 @@ impl ConnectionLimit {
             changed: AtomicBool::new(false),
             ahead: AtomicBool::new(false),
             has_work: AtomicBool::new(false),
+            upgrading: AtomicBool::new(false),
+            written: AtomicU64::new(0),
+            socket: AtomicI32::new(-1),
         });
         let places = &mut *self.places();
         if self.take_place(places) {
@@ -371,10 +395,18 @@ impl ConnectionLimit {
     }
 
     /// Give `who` an extra place. If none is left, whoever has held one
-    /// longest loses it.
+    /// longest loses it, a connection that may still be sending answers only
+    /// if nobody else has one.
     fn enter_extra(&self, places: &mut Places, who: Extra) -> u64 {
         if !places.extra_place_left() && !places.stop_watching_one() {
-            match places.extra.pop_first() {
+            let can_go = |extra: &Extra| match extra {
+                Extra::Connection(connection) => !connection.state().ends_its_answers(),
+                Extra::Stream(_) => true,
+            };
+            let first = places.extra.iter().find(|(_, extra)| can_go(extra));
+            let first = first.or_else(|| places.extra.first_key_value());
+            let first = first.map(|(key, _)| *key);
+            match first.and_then(|key| places.extra.remove_entry(&key)) {
                 Some((_, Extra::Connection(oldest))) => {
                     let mut state = oldest.state();
                     if !state.closing {
@@ -406,7 +438,19 @@ impl Connection {
     /// Whether the connection is to close, once whatever it has begun is
     /// done. [`Served`] is polled when it is told.
     pub(crate) fn is_told_to_close(&self) -> bool {
-        self.told_to_close.load(Relaxed)
+        self.told_to_close.load(Relaxed) && !self.upgrading.load(Relaxed)
+    }
+
+    /// The request that begins may become a WebSocket session. An answer
+    /// that says so cannot say as well that the connection is to close.
+    pub(crate) fn may_upgrade(&self) {
+        self.upgrading.store(true, Relaxed);
+    }
+
+    /// Bytes the client has taken of what was written to the socket.
+    fn taken(&self) -> u64 {
+        let waiting = crate::downstream_io::unacknowledged(self.socket.load(Relaxed));
+        self.written.load(Relaxed).saturating_sub(waiting)
     }
 
     /// A request with a place begins, other than a health probe. From here on
@@ -448,6 +492,9 @@ impl Connection {
                 state.hold_extra_place(key, self);
                 return;
             }
+        } else if state.ends_its_answers() && self.taken() != state.taken {
+            state.hold_extra_place(key, self);
+            return;
         }
         places.extra.remove(&key);
         state.drop_now(self);
@@ -518,6 +565,7 @@ impl Connection {
         let places = &mut *self.limit.places();
         let mut state = self.state();
         state.requests -= 1;
+        self.upgrading.store(false, Relaxed);
         if !state.socket_open || state.requests > 0 {
             places.used -= 1;
         } else if state.version == Some(Downstream::Http2) {
@@ -705,12 +753,18 @@ impl<F: Future<Output = ()>> Future for Served<F> {
 /// the connection is accepted, read and, if its request is refused or a
 /// health probe, answered without waiting for them. With the first other
 /// request it becomes a task of the runtime.
-pub(crate) struct Arriving<F>(Option<Served<F>>, LocalTask);
+pub(crate) struct Arriving<F> {
+    served: Option<Served<F>>,
+    _alive: LocalTask,
+}
 
 impl<F> Arriving<F> {
     pub(crate) fn new(served: F, connection: Arc<Connection>) -> Self {
         connection.ahead.store(true, Relaxed);
-        Self(Some(Served::new(served, connection)), LocalTask::new())
+        Self {
+            served: Some(Served::new(served, connection)),
+            _alive: LocalTask::new(),
+        }
     }
 }
 
@@ -718,7 +772,7 @@ impl<F: Future<Output = ()> + Send + 'static> Future for Arriving<F> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Some(mut served) = self.0.take() else {
+        let Some(mut served) = self.served.take() else {
             return Poll::Ready(());
         };
         if Pin::new(&mut served).poll(cx).is_ready() {
@@ -729,7 +783,7 @@ impl<F: Future<Output = ()> + Send + 'static> Future for Arriving<F> {
             tokio::spawn(served);
             return Poll::Ready(());
         }
-        self.0 = Some(served);
+        self.served = Some(served);
         Poll::Pending
     }
 }
@@ -741,6 +795,17 @@ pub(crate) struct Socket(Arc<Connection>);
 impl Socket {
     pub(crate) fn connection(&self) -> &Arc<Connection> {
         &self.0
+    }
+
+    /// The accepted socket itself.
+    pub(crate) fn belongs_to(&self, socket: i32) {
+        self.0.socket.store(socket, Relaxed);
+    }
+
+    pub(crate) fn written(&self, bytes: usize) {
+        // Only the connection's own thread writes it.
+        let written = self.0.written.load(Relaxed) + bytes as u64;
+        self.0.written.store(written, Relaxed);
     }
 
     pub(crate) fn flushed(&self) {
@@ -1325,6 +1390,29 @@ mod tests {
         tokio::time::advance(EXTRA_PLACE_TIME).await;
         assert!(dropped(&probe).await);
         assert_eq!(numbers.read().closed_without_answer, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn answers_that_a_slow_client_still_takes_are_not_cut_off_for_others() {
+        let (limit, numbers) = worker(1);
+        let slow = accept(&limit, Downstream::Http2);
+        drop(slow.connection().request());
+        // The place goes to the first of these, and an extra one to the rest.
+        let waiting: Vec<_> = (0..=EXTRA_PLACES)
+            .map(|_| accept(&limit, Downstream::Http1))
+            .collect();
+        assert!(told(&slow));
+        assert!(!dropped(&slow).await);
+        assert!(!dropped(&waiting[0]).await);
+        assert!(dropped(&waiting[1]).await);
+        assert_eq!(numbers.read().closed_without_answer, 1);
+
+        // It has as long again, but only if its client took something.
+        slow.written(1);
+        tokio::time::advance(EXTRA_PLACE_TIME).await;
+        assert!(!dropped(&slow).await);
+        tokio::time::advance(EXTRA_PLACE_TIME).await;
+        assert!(dropped(&slow).await);
     }
 
     #[tokio::test(start_paused = true)]

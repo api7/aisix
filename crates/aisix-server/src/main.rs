@@ -3695,6 +3695,11 @@ async fn serve_connection<I, S>(
         if let Some(info) = tls_info {
             req.extensions_mut().insert(info);
         }
+        if let Some(connection) = limited.as_ref().filter(|c| c.is_told_to_close()) {
+            if req.headers().contains_key(axum::http::header::UPGRADE) {
+                connection.may_upgrade();
+            }
+        }
         let request = limited.as_ref().map(Connection::request);
         if let Some(over_limit) = request.as_ref().and_then(Request::over_limit) {
             req.extensions_mut().insert(over_limit);
@@ -5365,6 +5370,117 @@ managed:
         assert!(head.contains("\r\nconnection: upgrade\r\n"), "{head}");
         drop(tcp);
         harness.serving.await.expect("join").expect("serve");
+    }
+
+    /// The same, when the connection is to make room for another one just as
+    /// its upgrade request arrives.
+    #[tokio::test(flavor = "local")]
+    async fn an_upgrade_that_crosses_the_closing_of_its_connection_is_not_told_to_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn head_of(tcp: &mut tokio::net::TcpStream) -> String {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let read = tokio::time::timeout(Duration::from_secs(5), tcp.read_u8()).await;
+                head.push(read.expect("in time").expect("an open connection"));
+            }
+            String::from_utf8_lossy(&head).to_ascii_lowercase()
+        }
+        let router = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/session",
+                axum::routing::get(|| async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    axum::http::Response::builder()
+                        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
+                        .header("connection", "upgrade")
+                        .header("upgrade", "websocket")
+                        .body(axum::body::Body::empty())
+                        .expect("101")
+                }),
+            );
+        let (addr, _limit) = serve_with_one_place(router);
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        tcp.write_all(b"GET / HTTP/1.1\r\nhost: a\r\n\r\n")
+            .await
+            .expect("write");
+        assert!(head_of(&mut tcp).await.starts_with("http/1.1 200"));
+        tcp.read_exact(&mut [0; 2]).await.expect("body");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Both reach the worker in the same turn, the new connection first.
+        let _other = std::net::TcpStream::connect(addr).expect("connect");
+        let upgrade = b"GET /session HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\
+                        upgrade: websocket\r\n\r\n";
+        tcp.try_write(upgrade).expect("write");
+        let head = head_of(&mut tcp).await;
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        assert!(head.contains("\r\nconnection: upgrade\r\n"), "{head}");
+    }
+
+    /// Serve `router` on a worker that has a single place.
+    fn serve_with_one_place(router: axum::Router) -> (std::net::SocketAddr, Arc<ConnectionLimit>) {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let numbers = Arc::new(aisix_obs::connections::WorkerConnections::new(0, 1));
+        let limit = ConnectionLimit::new(1, numbers);
+        let its = limit.clone();
+        tokio::task::spawn_local(async move {
+            let (_retire, retire) = watch::channel(false);
+            let (_cancel, cancel) = watch::channel(false);
+            let timeouts = DownstreamTimeouts::default();
+            let shutdown = ShutdownWatch { retire, cancel };
+            accept_loop(
+                listener,
+                router,
+                None,
+                timeouts,
+                shutdown,
+                "test",
+                Some(its),
+                None,
+                None,
+            )
+            .await
+        });
+        (addr, limit)
+    }
+
+    /// An HTTP/2 answer is complete for hyper once all of it waits to be
+    /// sent, which is long before a slow client has it. The connection is
+    /// told to make room then, and must not be cut off meanwhile.
+    #[tokio::test(flavor = "local")]
+    async fn a_slow_http2_client_gets_its_whole_answer_before_it_makes_room() {
+        use http_body_util::BodyExt;
+        const SIZE: usize = 300 * 1024;
+        let answer = axum::routing::get(|| async { vec![b'x'; SIZE] });
+        let (addr, limit) = serve_with_one_place(axum::Router::new().route("/", answer));
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let executor = hyper_util::rt::TokioExecutor::new();
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(executor)
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(65_535)
+            .handshake(hyper_util::rt::TokioIo::new(tcp))
+            .await
+            .expect("handshake");
+        tokio::spawn(conn);
+        let request = axum::http::Request::get("http://a/");
+        let request = request.body(axum::body::Body::empty()).expect("request");
+        let response = sender.send_request(request).await.expect("answer");
+        let (mut body, mut read, mut other) = (response.into_body(), 0, None);
+        let began = std::time::Instant::now();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.unwrap_or_else(|e| panic!("after {read} of {SIZE} bytes: {e:?}"));
+            read += frame.into_data().map_or(0, |data| data.len());
+            // From now on somebody else needs the place.
+            other.get_or_insert_with(|| limit.accept());
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        assert_eq!(read, SIZE);
+        assert!(
+            began.elapsed() > Duration::from_secs(11),
+            "faster than what this is about"
+        );
     }
 
     /// The same, on a pooled connection that has already served a request
