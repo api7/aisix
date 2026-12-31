@@ -157,6 +157,19 @@ struct Patient<S> {
     /// may still fit without that. No more than 4096, because a pipe with that
     /// much room takes a part of any longer line.
     full: Option<(Instant, usize)>,
+    /// Whether the sink took a line only in part so far.
+    mid_line: bool,
+}
+
+impl<S: Write> Patient<S> {
+    /// A line that was given up in the middle is ended first, so that this
+    /// one does not become a part of it.
+    fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        if self.mid_line {
+            self.write_all(b"\n")?;
+        }
+        self.write_all(line)
+    }
 }
 
 impl<S: Write> Write for Patient<S> {
@@ -177,6 +190,9 @@ impl<S: Write> Write for Patient<S> {
                         *missing = missing.saturating_sub(*taken);
                     }
                     self.full = self.full.filter(|(_, missing)| *missing > 0);
+                    if let Ok(taken @ 1..) = result {
+                        self.mid_line = bytes[taken - 1] != b'\n';
+                    }
                     return result;
                 }
             }
@@ -299,6 +315,7 @@ impl LogWriter {
             sink,
             patience: interval,
             full: None,
+            mid_line: false,
         };
         let shared = Arc::new(Shared {
             queue: ArrayQueue::new(capacity),
@@ -326,7 +343,7 @@ impl LogWriter {
                     let mut wrote = false;
                     while let Some(line) = worker.queue.pop() {
                         worker.queued_bytes.fetch_sub(line.len(), Ordering::Relaxed);
-                        match sink.write_all(&line) {
+                        match sink.write_line(&line) {
                             // Reported only once lines get through again:
                             // before that the report would be lost too.
                             Ok(()) => unreported += std::mem::take(&mut failed),
@@ -956,6 +973,31 @@ mod tests {
         assert!(read == sent.as_bytes(), "{} bytes came", read.len());
         assert!(writer.shutdown(Duration::from_secs(5)));
         assert_eq!(dropped_total(), before);
+    }
+
+    #[test]
+    fn a_line_that_is_cut_off_does_not_take_the_next_one_with_it() {
+        let _owns = owning_the_drop_counter();
+        let before = dropped_total();
+        // Room for a part of the long line, and nobody reads.
+        let pipe = Pipe::default();
+        let held = 3000;
+        pipe.0.lock().unwrap().resize(held, b'.');
+        let patience = Duration::from_millis(100);
+        let (queue, writer) = LogWriter::start_flushing_every(patience, pipe.clone(), CAPACITY);
+        let long = "a".repeat(5999) + "\n";
+        queue.make_writer().write_all(long.as_bytes()).unwrap();
+        assert!(writer.flush(Duration::from_secs(5)));
+        let cut = pipe.read().split_off(held);
+        assert!(long.as_bytes().starts_with(&cut) && cut.len() < long.len());
+        // The reader goes on.
+        for line in [b"next\n", b"last\n"] {
+            queue.make_writer().write_all(line).unwrap();
+        }
+        assert!(writer.shutdown(Duration::from_secs(5)));
+        let rest = String::from_utf8(pipe.read()).unwrap();
+        assert_eq!(rest, "\nnext\nlast\n");
+        assert_eq!(dropped_total() - before, 1);
     }
 
     #[test]
