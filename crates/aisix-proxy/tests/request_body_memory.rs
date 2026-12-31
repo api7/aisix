@@ -436,18 +436,31 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
     .unwrap();
     snap.models
         .insert(ResourceEntry::new("model-panel", panel, 1));
-    let router: Model = serde_json::from_value(serde_json::json!({
-        "display_name": "router",
-        "semantic": {
-            "embedding_model": "embedder",
-            "routes": [{"name": "r", "target": "vision", "examples": ["x"]}],
-            "default": "vision",
-            "match": {"threshold": 0.5},
-        },
-    }))
-    .unwrap();
-    snap.models
-        .insert(ResourceEntry::new("model-router", router, 1));
+    for (id, model) in [
+        (
+            "model-router",
+            serde_json::json!({
+                "display_name": "router",
+                "semantic": {
+                    "embedding_model": "router-embedder",
+                    "routes": [{"name": "r", "target": "vision", "examples": ["x"]}],
+                    "default": "vision",
+                    "match": {"threshold": 0.5},
+                },
+            }),
+        ),
+        (
+            "model-router-embedder",
+            serde_json::json!({
+                "display_name": "router-embedder", "provider": "openai",
+                "model_name": "text-embedding-3-small", "provider_key_id": PK_ID,
+                "embedding": {"dimensions": 2},
+            }),
+        ),
+    ] {
+        let model: Model = serde_json::from_value(model).unwrap();
+        snap.models.insert(ResourceEntry::new(id, model, 1));
+    }
     // An exporter that captures full content, so every route also builds
     // its captured prompt: that copy must not be held across the wait
     // either. Nothing is delivered — the proxy only reads the setting.
@@ -862,9 +875,10 @@ async fn held_while_pending(
             .await
             .expect("upstream never received the request")
             .unwrap();
-        assert!(
-            excerpt || received >= body_len / 2,
-            "{path}: upstream read only {received} bytes"
+        assert_eq!(
+            excerpt,
+            received < body_len / 2,
+            "{path}: upstream read {received} bytes"
         );
     }
     // Let anything transient from the send settle before sampling.
