@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import { afterEach, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   spawnApp,
@@ -43,31 +43,32 @@ describe("health checks on the metrics listener", () => {
 
   beforeAll(async () => {
     etcdReachable = await new EtcdClient().ping();
-    if (etcdReachable) cp = await startMockControlPlane();
   });
 
   afterEach(async () => {
     await app?.exit();
     await relay?.stop();
-  });
-
-  afterAll(async () => {
     await cp?.close();
+    app = relay = cp = undefined;
   });
 
-  test.for(["standalone", "managed"])("from start to exit in %s mode", async (mode, ctx) => {
+  test.for(["standalone", "managed"])("from start to exit in %s mode", { timeout: 90_000 }, async (mode, ctx) => {
     if (!etcdReachable) return ctx.skip();
     const prefix = `/aisix-e2e-health-${randomUUID()}`;
-    relay = await startEtcdRelay();
-    // The first configuration does not arrive until the relay lets it.
-    await relay.hold();
+    // The first configuration does not arrive until the test lets it.
+    if (mode === "managed") {
+      cp = await startMockControlPlane();
+      cp.holdEtcdConnection(1);
+    } else {
+      relay = await startEtcdRelay();
+      await relay.hold();
+    }
     app = await spawnApp({
       etcdPrefix: prefix,
       awaitProxyListener: false,
       extra: {
-        etcd: { endpoints: [relay.endpoint], prefix },
         shutdown: { min_drain_secs: DRAIN_WINDOW_SECS },
-        ...(mode === "managed" ? { managed: cp!.managed } : {}),
+        ...(cp ? { managed: cp.managed } : { etcd: { endpoints: [relay!.endpoint], prefix } }),
       },
     });
 
@@ -78,7 +79,8 @@ describe("health checks on the metrics listener", () => {
     expect(why).toContain("[+]shutdown ok");
     await expect(fetch(`${app.proxyUrl}/livez`)).rejects.toThrow();
 
-    await relay.release();
+    cp?.releaseEtcdConnection();
+    await relay?.release();
     expect(await eventually(async () => (await probe(app!, "/readyz"))[0] === 200, 60_000)).toBe(true);
     expect(await probe(app, "/readyz")).toEqual([200, "ok"]);
     const proxied = async () => (await fetch(`${app!.proxyUrl}/readyz`).catch(() => undefined))?.status === 200;
@@ -90,5 +92,5 @@ describe("health checks on the metrics listener", () => {
     expect(await probe(app, "/livez")).toEqual([200, "ok"]);
     expect(await eventually(async () => app!.exitCode() !== null, 15_000)).toBe(true);
     expect(app.exitCode()).toBe(0);
-  }, 90_000);
+  });
 });
