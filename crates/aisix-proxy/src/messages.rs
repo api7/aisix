@@ -1193,7 +1193,7 @@ async fn dispatch_to_target(
 
     let body = match body {
         TargetBody::Written(body) if !speaks_anthropic => {
-            return cross_provider_dispatch(
+            return Box::pin(cross_provider_dispatch(
                 state,
                 snapshot,
                 &body,
@@ -1216,7 +1216,7 @@ async fn dispatch_to_target(
                 member_reservation,
                 input_redactions,
                 input_monitor_hits,
-            )
+            ))
             .await;
         }
         body => body,
@@ -2204,13 +2204,13 @@ async fn fill_missing_anthropic_metrics(
         upstream_model,
         crate::headroom::final_prompt(prompt),
     );
-    let filled = crate::token_estimate::fill_missing_recorded(
+    let filled = Box::pin(crate::token_estimate::fill_missing_recorded(
         est,
         metrics.usage_stats(),
         Some(output_text()),
         rate,
         attempt_started,
-    )
+    ))
     .await;
     if filled.estimated {
         metrics.prompt_tokens = filled.prompt_tokens;

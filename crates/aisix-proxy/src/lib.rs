@@ -1965,6 +1965,23 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// Each request allocates the state of its handler and moves it several
+    /// times. The state is as large as its largest branch, so one that few
+    /// requests take belongs in a box when a limit is passed here.
+    #[test]
+    fn the_state_of_a_handler_stays_small() {
+        fn size<A, B, C, D, F>(_: impl Fn(A, B, C, D) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        for (handler, size, limit) in [
+            ("chat", size(crate::chat::chat_completions), 12_000),
+            ("messages", size(crate::messages::messages), 9_000),
+            ("responses", size(crate::responses::responses), 17_000),
+        ] {
+            assert!(size <= limit, "{handler}: {size} bytes, at most {limit}");
+        }
+    }
+
     fn cfg() -> ProxyConfig {
         ProxyConfig {
             addr: "127.0.0.1:0".into(),

@@ -203,7 +203,7 @@ pub(crate) async fn entry(
     if action == GeminiAction::CountTokens {
         return crate::count_tokens::serve_gemini(&state, auth, client, chat, body, started).await;
     }
-    crate::chat::serve(&state, auth, client, chat.into(), Some(body), started).await
+    crate::chat::serve(&state, &auth, &client, chat.into(), Some(body), started).await
 }
 
 pub(crate) fn google_status(code: u16) -> &'static str {

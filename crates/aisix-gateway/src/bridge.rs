@@ -940,11 +940,11 @@ pub async fn upstream_error_within<F: std::future::Future<Output = BridgeError>>
     read: impl FnOnce(reqwest::Response) -> F,
 ) -> BridgeError {
     let Some(d) = deadline else {
-        return read(resp).await;
+        return Box::pin(read(resp)).await;
     };
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
-    tokio::time::timeout(d, read(resp))
+    tokio::time::timeout(d, Box::pin(read(resp)))
         .await
         .unwrap_or_else(|_| {
             let reason = format!("timed out after {}ms", d.as_millis());
@@ -1217,19 +1217,22 @@ impl<'de> serde::Deserialize<'de> for TopLevelError {
 /// Read a 2xx body and decode it as the success shape `T`, unless it
 /// reports an in-band error ([`in_band_error_in_body`]), which is returned
 /// instead. A body that is neither is [`BridgeError::UpstreamDecode`].
-pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
+pub fn decode_success_body<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     wire: UpstreamWire,
     started: std::time::Instant,
-) -> Result<T, BridgeError> {
-    let body = crate::upstream_body(resp)
-        .await
-        .map_err(|e| crate::upstream_http::upstream_body_read_error(&e, started))?;
-    if let Some(err) = in_band_error_in_body(&body, wire) {
-        return Err(err);
+) -> impl std::future::Future<Output = Result<T, BridgeError>> {
+    let body = crate::upstream_body(resp);
+    async move {
+        let body = body
+            .await
+            .map_err(|e| crate::upstream_http::upstream_body_read_error(&e, started))?;
+        if let Some(err) = in_band_error_in_body(&body, wire) {
+            return Err(err);
+        }
+        crate::json::from_slice(&body)
+            .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
     }
-    crate::json::from_slice(&body)
-        .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
 }
 
 /// [`capture_in_band_error`] over an already-parsed payload.

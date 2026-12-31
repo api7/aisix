@@ -1455,14 +1455,14 @@ impl<'a> TargetGate<'a> {
         } else {
             PolicyPhase::ModelTarget
         };
-        let reserved = reserve_target_layers(
+        let reserved = Box::pin(reserve_target_layers(
             state,
             snapshot,
             Some(&mrl),
             &input,
             phase,
             Some(&mut caller_scoped),
-        )
+        ))
         .await;
         let taken = caller_scoped.taken;
         match reserved {
