@@ -395,16 +395,20 @@ impl ConnectionLimit {
     }
 
     /// Give `who` an extra place. If none is left, whoever has held one
-    /// longest loses it, a connection that may still be sending answers only
-    /// if nobody else has one.
+    /// longest loses it. Connections that may still be sending answers are
+    /// spared as long as they hold no more than half of the places: a client
+    /// can keep such a one going for as long as it likes.
     fn enter_extra(&self, places: &mut Places, who: Extra) -> u64 {
         if !places.extra_place_left() && !places.stop_watching_one() {
-            let can_go = |extra: &Extra| match extra {
-                Extra::Connection(connection) => !connection.state().ends_its_answers(),
-                Extra::Stream(_) => true,
+            let ends_its_answers = |extra: &Extra| match extra {
+                Extra::Connection(connection) => connection.state().ends_its_answers(),
+                Extra::Stream(_) => false,
             };
-            let first = places.extra.iter().find(|(_, extra)| can_go(extra));
-            let first = first.or_else(|| places.extra.first_key_value());
+            let extras = places.extra.values();
+            let ending = extras.filter(|extra| ends_its_answers(extra)).count();
+            let one_of_these_goes = ending > EXTRA_PLACES / 2;
+            let mut extras = places.extra.iter();
+            let first = extras.find(|(_, extra)| ends_its_answers(extra) == one_of_these_goes);
             let first = first.map(|(key, _)| *key);
             match first.and_then(|key| places.extra.remove_entry(&key)) {
                 Some((_, Extra::Connection(oldest))) => {
@@ -1413,6 +1417,39 @@ mod tests {
         assert!(!dropped(&slow).await);
         tokio::time::advance(EXTRA_PLACE_TIME).await;
         assert!(dropped(&slow).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_clients_leave_half_of_the_extra_places_to_others() {
+        let (limit, _) = worker(1);
+        let slow: Vec<_> = (0..=EXTRA_PLACES)
+            .map(|_| {
+                let socket = accept(&limit, Downstream::Http2);
+                drop(socket.connection().request());
+                socket
+            })
+            .collect();
+        let busy = accept(&limit, Downstream::Http1);
+        let _request = busy.connection().request();
+        // A PING now and then is enough for this.
+        slow.iter().for_each(|slow| slow.written(1));
+        tokio::time::advance(EXTRA_PLACE_TIME).await;
+        for slow in &slow[1..] {
+            assert!(!dropped(slow).await);
+        }
+
+        let probes: Vec<_> = (0..EXTRA_PLACES / 2)
+            .map(|_| accept(&limit, Downstream::Http1))
+            .collect();
+        for probe in &probes {
+            assert!(!dropped(probe).await);
+        }
+        // The oldest have made room, and the others keep their places.
+        assert!(dropped(&slow[EXTRA_PLACES / 2]).await);
+        assert!(!dropped(&slow[EXTRA_PLACES / 2 + 1]).await);
+        let _one_more = accept(&limit, Downstream::Http1);
+        assert!(dropped(&probes[0]).await);
+        assert!(!dropped(&slow[EXTRA_PLACES / 2 + 1]).await);
     }
 
     #[tokio::test(start_paused = true)]
