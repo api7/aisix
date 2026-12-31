@@ -154,7 +154,8 @@ struct Patient<S> {
     patience: Duration,
     /// Since when the sink is full, and how many bytes it has to take until
     /// it is clear that somebody reads: as many as did not fit. Shorter lines
-    /// may still fit without that.
+    /// may still fit without that. No more than 4096, because a pipe with that
+    /// much room takes a part of any longer line.
     full: Option<(Instant, usize)>,
 }
 
@@ -163,7 +164,9 @@ impl<S: Write> Write for Patient<S> {
         loop {
             match self.sink.write(bytes) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    let (since, _) = *self.full.get_or_insert((Instant::now(), bytes.len()));
+                    let (since, _) = *self
+                        .full
+                        .get_or_insert((Instant::now(), bytes.len().min(4096)));
                     if since.elapsed() >= self.patience {
                         return Err(error);
                     }
@@ -849,11 +852,13 @@ mod tests {
     impl Write for Pipe {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             let mut held = self.0.lock().unwrap();
-            if held.len() + bytes.len() > Self::HOLDS {
+            let room = Self::HOLDS - held.len();
+            if room < bytes.len().min(4096) {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
-            held.extend_from_slice(bytes);
-            Ok(bytes.len())
+            let taken = bytes.len().min(room);
+            held.extend_from_slice(&bytes[..taken]);
+            Ok(taken)
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -928,6 +933,29 @@ mod tests {
         let lines = String::from_utf8(pipe.read().split_off(held)).unwrap();
         let expected: String = (0..8).map(|n| format!("{n:0>429}\n")).collect();
         assert_eq!(lines, expected, "what fits arrives");
+    }
+
+    #[test]
+    fn a_long_line_is_waited_for_as_long_as_somebody_reads() {
+        let _owns = owning_the_drop_counter();
+        let before = dropped_total();
+        let pipe = Pipe::default();
+        let patience = Duration::from_millis(500);
+        let (queue, writer) = LogWriter::start_flushing_every(patience, pipe.clone(), CAPACITY);
+        let sent = "x".repeat(8 * Pipe::HOLDS) + "\n";
+        queue.make_writer().write_all(sent.as_bytes()).unwrap();
+        // The whole line takes the reader more than twice the patience.
+        let mut read = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read.len() < sent.len() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut held = pipe.0.lock().unwrap();
+            let some = held.len().min(2 * 1024);
+            read.extend(held.drain(..some));
+        }
+        assert!(read == sent.as_bytes(), "{} bytes came", read.len());
+        assert!(writer.shutdown(Duration::from_secs(5)));
+        assert_eq!(dropped_total(), before);
     }
 
     #[test]
