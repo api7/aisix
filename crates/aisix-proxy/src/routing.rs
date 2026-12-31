@@ -1450,7 +1450,7 @@ pub(crate) fn filter_attempt_models(
     let mut unhealthy = Vec::new();
     let mut first_recovery: Option<SystemTime> = None;
 
-    for attempt in attempts.iter().cloned() {
+    for attempt in attempts {
         let stale_after = crate::health::stale_after(&attempt.model);
         let snapshot = runtime_status.status_with_stale(&attempt.id, stale_after);
         match snapshot.status {
@@ -1503,7 +1503,7 @@ pub(crate) fn filter_attempt_models(
         // `try_anyway` dispatches the unfiltered list, so nothing was
         // dropped and there is no exclusion to report.
         _ => FilterOutcome::Selected {
-            attempts,
+            attempts: unhealthy,
             excluded: Vec::new(),
         },
     }
@@ -4220,10 +4220,11 @@ mod tests {
         let t = crate::ModelRuntimeStatusTracker::new();
         t.mark_unhealthy("a", Some(503), "background_check_failed");
         t.mark_unhealthy("b", Some(503), "background_check_failed");
-        let attempts = vec![am("a"), am("b")];
+        let attempts = vec![am("b"), am("a")];
         match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::TryAnyway, false) {
             FilterOutcome::Selected { attempts, excluded } => {
-                assert_eq!(attempts.len(), 2);
+                let ids: Vec<_> = attempts.iter().map(|a| a.id.as_str()).collect();
+                assert_eq!(ids, ["b", "a"]);
                 // Nothing was dropped: `try_anyway` dispatches the whole
                 // list, so reporting an exclusion here would be a lie.
                 assert!(excluded.is_empty());
