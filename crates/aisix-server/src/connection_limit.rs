@@ -36,12 +36,11 @@ use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aisix_obs::connections::{ConnectionReading, WorkerConnections};
 use aisix_obs::memory::LocalTask;
-use futures::task::AtomicWaker;
 use tokio::time::{Instant, Sleep};
 
 /// The places a worker has beside its limit.
@@ -117,8 +116,8 @@ pub(crate) struct Connection {
     unread: AtomicBool,
     /// Something was read since [`Lingering`] last looked.
     heard: AtomicBool,
-    /// The task that serves the connection, woken when it is to close.
-    task: AtomicWaker,
+    /// Wakes the task that serves the connection, for when it is to close.
+    task: Mutex<Waker>,
     /// Still served ahead of the requests in progress, see [`arrive`].
     arriving: AtomicBool,
 }
@@ -169,7 +168,7 @@ impl ConnectionLimit {
             cut: AtomicBool::new(false),
             unread: AtomicBool::new(false),
             heard: AtomicBool::new(false),
-            task: AtomicWaker::new(),
+            task: Mutex::new(Waker::noop().clone()),
             arriving: AtomicBool::new(true),
         });
         let places = &mut *self.places();
@@ -264,21 +263,20 @@ impl Connection {
 
     fn tell(&self, what: &AtomicBool) {
         what.store(true, Relaxed);
-        self.task.wake();
+        self.task().wake_by_ref();
     }
 
-    /// Ready once the connection is told `what`, for the task that serves it.
-    fn poll_told(&self, what: &AtomicBool, cx: &mut Context<'_>) -> Poll<()> {
-        self.task.register(cx.waker());
-        match what.load(Relaxed) {
-            true => Poll::Ready(()),
-            false => Poll::Pending,
-        }
+    fn task(&self) -> MutexGuard<'_, Waker> {
+        self.task.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Ready once the connection is to close, after whatever it has begun.
-    pub(crate) async fn told_to_close(&self) {
-        poll_fn(|cx| self.poll_told(&self.closing, cx)).await
+    /// [`arrive`] sees to it that this is asked again then.
+    pub(crate) fn poll_closing(&self) -> Poll<()> {
+        match self.closing.load(Relaxed) {
+            true => Poll::Ready(()),
+            false => Poll::Pending,
+        }
     }
 
     pub(crate) fn is_arriving(&self) -> bool {
@@ -413,7 +411,8 @@ where
     let its = connection.clone();
     let mut lingering = None;
     let mut served = poll_fn(move |cx| {
-        let is_cut = its.poll_told(&its.cut, cx).is_ready();
+        its.task().clone_from(cx.waker());
+        let is_cut = its.cut.load(Relaxed);
         // One that is cut has its last turn, for the GOAWAY.
         let polled = served.as_mut().poll(cx);
         its.paused();
@@ -503,6 +502,16 @@ impl Request {
 
     pub(crate) fn upgraded(&mut self) {
         self.connection = None;
+    }
+
+    /// The client does not take the end of its answer, and nothing else may
+    /// happen on the connection.
+    pub(crate) fn give_up(self) {
+        let connection = self.connection.clone();
+        drop(self);
+        if let Some(connection) = connection {
+            connection.task().wake_by_ref();
+        }
     }
 }
 
@@ -719,6 +728,19 @@ mod tests {
     }
 
     #[test]
+    fn an_http2_connection_is_idle_without_a_request_whatever_else_it_sends() {
+        let (limit, numbers) = worker(2);
+        let socket = limit.accept();
+        socket.received();
+        socket.connection().speaks_http2();
+        socket.connection().paused();
+        assert_eq!(open(&numbers), [0, 1], "its preface has arrived");
+        socket.received();
+        socket.connection().paused();
+        assert_eq!(open(&numbers), [0, 1], "a PING has");
+    }
+
+    #[test]
     fn all_requests_of_a_connection_share_its_place() {
         let (limit, numbers) = worker(1);
         let socket = limit.accept();
@@ -807,37 +829,39 @@ mod tests {
 
     #[test]
     fn an_http2_client_is_told_before_its_connection_is_closed() {
-        let (limit, numbers) = worker(32);
-        let _busy: Vec<_> = (0..28).map(|_| busy(&limit)).collect();
+        // 4 free places are 1/16.
+        let (limit, numbers) = worker(64);
+        let _busy: Vec<_> = (0..58).map(|_| busy(&limit)).collect();
         let [first, second] = [(); 2].map(|()| idle_http2(&limit));
         let _a = busy(&limit);
         assert!(told_to_close(&first) && !told_to_close(&second));
         let _b = busy(&limit);
         assert!(told_to_close(&second));
         assert!(!is_cut(&first) && !is_cut(&second));
-        assert_eq!(open(&numbers), [30, 2], "they keep their places for now");
+        assert_eq!(open(&numbers), [60, 2], "they keep their places for now");
         assert_eq!(numbers.read().idle_closed, 2);
 
-        // It has been idle longest still, and now its place is needed.
+        // It has been idle longest still, and is chosen again.
         let _c = busy(&limit);
         assert!(is_cut(&first) && !is_cut(&second));
-        assert_eq!(open(&numbers), [31, 1]);
+        assert_eq!(open(&numbers), [61, 1]);
         drop(first);
         assert_eq!(
             open(&numbers),
-            [31, 1],
+            [61, 1],
             "its place was not its own any more"
         );
 
         // A request that was on its way is served as any other.
         let crossing = request(&second);
         assert!(crossing.has_place);
+        let _the_last_places = [busy(&limit), busy(&limit)];
         let none_left = limit.accept();
         assert!(!request(&none_left).has_place);
         assert!(!is_cut(&second));
         drop(crossing);
         second.connection().paused();
-        assert_eq!(open(&numbers), [31, 1]);
+        assert_eq!(open(&numbers), [63, 1]);
         let _d = busy(&limit);
         assert!(is_cut(&second));
         assert_eq!(numbers.read().idle_closed, 2, "each counts once");
@@ -889,6 +913,23 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_closes_is_read_on_where_its_client_may_be_sending() {
+        let (limit, _) = worker(2);
+        let http2 = idle_http2(&limit);
+        let http1 = silent(&limit);
+        assert!(!http2.lingers() && !http1.lingers());
+        let _new = [busy(&limit), busy(&limit)];
+        assert!(told_to_close(&http2) && http2.lingers());
+        assert!(told_to_close(&http1) && !http1.lingers());
+
+        for has_body in [true, false] {
+            let refused = limit.accept();
+            drop(refused.connection().request(false, has_body));
+            assert_eq!(refused.lingers(), has_body);
+        }
+    }
+
+    #[test]
     fn the_extra_places_go_to_the_newest() {
         let (limit, numbers) = worker(1);
         let (_busy, _request) = busy(&limit);
@@ -926,9 +967,9 @@ mod tests {
         let started = Instant::now();
         let mut served = std::pin::pin!(arrive(connection.clone(), served));
         connection.tell(&connection.closing);
-        for second in 0.. {
+        for second in 0..100 {
             talks(second, &socket);
-            connection.task.wake();
+            connection.task().wake_by_ref();
             let step = Duration::from_secs(1);
             if tokio::time::timeout(step, &mut served).await.is_ok() {
                 break;

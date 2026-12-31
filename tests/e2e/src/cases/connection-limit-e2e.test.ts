@@ -481,7 +481,8 @@ describe("connection limit of a proxy worker", () => {
     sending.forEach((connection, i) => connection.socket.write(request.slice(0, cuts[i])));
     expect(await eventually(async () => (await connections("busy")) === 2)).toBe(true);
     const silent: Connection[] = [];
-    for (let i = 2; i < NEARLY_FULL; i += 1) silent.push(await connect());
+    // Half of them have done their TLS handshake.
+    for (let i = 2; i < NEARLY_FULL; i += 1) silent.push(await connect(i % 2 ? httpsUrl : httpUrl));
     expect(await eventually(async () => (await connections("idle")) === silent.length)).toBe(true);
     // One for each connection at least, also for those without a request.
     expect(

@@ -13,7 +13,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
@@ -23,6 +23,7 @@ use http_body::Frame;
 use hyper::body::Buf;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
 use crate::connection_limit;
@@ -274,23 +275,43 @@ tokio::task_local! {
     static STREAM: Arc<StreamWatch>;
 }
 
-/// Since when hyper has had an answer to send on one HTTP/2 stream without
-/// asking its body for more. hyper polls a response body only while the
-/// stream has send capacity, so an unpolled body is a client whose flow
-/// control is closed. A body that was polled and had nothing yet is an
-/// upstream that is silent, and is not timed.
+/// Watches how the client takes the answer on one HTTP/2 stream.
 #[derive(Default)]
-struct StreamWatch(Mutex<Option<Instant>>);
+struct StreamWatch {
+    /// Since when hyper has had an answer to send without asking its body for
+    /// more. hyper polls a response body only while the stream has send
+    /// capacity, so an unpolled body is a client whose flow control is
+    /// closed. A body that was polled and had nothing yet is an upstream that
+    /// is silent, and is not timed.
+    waiting: Mutex<Option<Instant>>,
+    answer: Mutex<Weak<Answer>>,
+    answered: Notify,
+}
 
 impl StreamWatch {
     fn set(&self, waiting: bool) {
-        *self.0.lock().unwrap() = waiting.then(Instant::now);
+        *self.waiting.lock().unwrap() = waiting.then(Instant::now);
+    }
+
+    /// The client has taken some of what waited for it.
+    fn moved(&self) {
+        if let Some(since) = &mut *self.waiting.lock().unwrap() {
+            *since = Instant::now();
+        }
+    }
+
+    /// Resolves once h2 has written the whole answer, or never will. hyper is
+    /// done with the stream before that, when it has handed over the end.
+    async fn answered(&self) {
+        while self.answer.lock().unwrap().strong_count() > 0 {
+            self.answered.notified().await;
+        }
     }
 
     /// Resolves once the client has taken nothing for `limit`.
     async fn stalled(&self, limit: Duration) {
         loop {
-            let since = *self.0.lock().unwrap();
+            let since = *self.waiting.lock().unwrap();
             let now = Instant::now();
             match since {
                 Some(since) if now >= since + limit => return,
@@ -300,9 +321,26 @@ impl StreamWatch {
     }
 }
 
+/// The answer on an HTTP/2 stream, until h2 has written all of it.
+struct Answer {
+    request: Mutex<Option<connection_limit::Request>>,
+    watch: Option<Arc<StreamWatch>>,
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(watch) = &self.watch {
+            watch.answered.notify_one();
+        }
+    }
+}
+
 /// Runs each HTTP/2 stream hyper hands it, and drops the one whose client
 /// has stopped taking the response, which resets that stream and leaves the
-/// connection's others alone.
+/// connection's others alone. When only the end is left, the stream can no
+/// longer be reset, but its request is over then as well: as with NGINX's
+/// `send_timeout` (ngx_http_request.c:3033), it does not keep the connection
+/// busy for good.
 #[derive(Clone)]
 pub(crate) struct StreamExecutor {
     pub(crate) write_stall: Option<Duration>,
@@ -339,9 +377,16 @@ where
         self.spawn(async move {
             tokio::select! {
                 biased;
-                () = STREAM.scope(watch.clone(), stream) => {}
+                () = async {
+                    STREAM.scope(watch.clone(), stream).await;
+                    watch.answered().await;
+                } => {}
                 () = watch.stalled(limit) => {
-                    tracing::debug!("the client stopped reading an HTTP/2 response; resetting the stream");
+                    tracing::debug!("the client stopped reading an HTTP/2 response; giving the stream up");
+                    let answer = watch.answer.lock().unwrap().upgrade();
+                    if let Some(request) = answer.and_then(|answer| answer.request.lock().unwrap().take()) {
+                        request.give_up();
+                    }
                 }
             }
         });
@@ -361,16 +406,14 @@ const STREAM_CHUNK: usize = 16 * 1024;
 pub(crate) struct StreamBody {
     inner: Body,
     rest: Bytes,
-    watch: Option<Arc<StreamWatch>>,
-    request: Option<Arc<connection_limit::Request>>,
+    answer: Arc<Answer>,
 }
 
 /// A piece of a [`StreamBody`]. h2 drops it when it has written all of it, or
 /// never will, and that can be long after it has taken the end of the body.
-/// `request` is in progress until then.
 pub(crate) struct Piece {
     bytes: Bytes,
-    _request: Option<Arc<connection_limit::Request>>,
+    answer: Arc<Answer>,
 }
 
 impl Buf for Piece {
@@ -383,22 +426,28 @@ impl Buf for Piece {
     }
 
     fn advance(&mut self, count: usize) {
-        self.bytes.advance(count)
+        self.bytes.advance(count);
+        if let Some(watch) = &self.answer.watch {
+            watch.moved();
+        }
     }
 }
 
 impl StreamBody {
     /// Must be called on the stream's own task.
     pub(crate) fn new(inner: Body, request: Option<connection_limit::Request>) -> Self {
-        let watch = STREAM.try_with(Arc::clone).ok();
-        if let Some(watch) = &watch {
+        let answer = Arc::new(Answer {
+            request: Mutex::new(request),
+            watch: STREAM.try_with(Arc::clone).ok(),
+        });
+        if let Some(watch) = &answer.watch {
             watch.set(!inner.is_end_stream());
+            *watch.answer.lock().unwrap() = Arc::downgrade(&answer);
         }
         Self {
             inner,
             rest: Bytes::new(),
-            watch,
-            request: request.map(Arc::new),
+            answer,
         }
     }
 }
@@ -417,17 +466,17 @@ impl HttpBody for StreamBody {
         } else {
             Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut me.rest)))))
         };
-        if let Some(watch) = &me.watch {
+        if let Some(watch) = &me.answer.watch {
             watch.set(matches!(&polled, Poll::Ready(Some(Ok(_)))));
         }
         polled.map_ok(|frame| {
             frame.map_data(|mut bytes| {
-                if me.watch.is_some() && bytes.len() > STREAM_CHUNK {
+                if me.answer.watch.is_some() && bytes.len() > STREAM_CHUNK {
                     me.rest = bytes.split_off(STREAM_CHUNK);
                 }
                 Piece {
                     bytes,
-                    _request: me.request.clone(),
+                    answer: me.answer.clone(),
                 }
             })
         })

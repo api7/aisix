@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 pub struct WorkerConnections {
     worker: usize,
     limit: u64,
-    busy: AtomicU64,
-    idle: AtomicU64,
+    /// The busy connections in the upper half, the idle ones in the lower, so
+    /// that nobody reads the two of different moments.
+    open: AtomicU64,
     refused: AtomicU64,
     idle_closed: AtomicU64,
     closed_without_answer: AtomicU64,
@@ -68,8 +69,7 @@ impl WorkerConnections {
         Self {
             worker,
             limit,
-            busy: AtomicU64::new(0),
-            idle: AtomicU64::new(0),
+            open: AtomicU64::new(0),
             refused: AtomicU64::new(0),
             idle_closed: AtomicU64::new(0),
             closed_without_answer: AtomicU64::new(0),
@@ -77,11 +77,12 @@ impl WorkerConnections {
     }
 
     pub fn read(&self) -> ConnectionReading {
+        let open = self.open.load(Relaxed);
         ConnectionReading {
             worker: self.worker,
             limit: self.limit,
-            busy: self.busy.load(Relaxed),
-            idle: self.idle.load(Relaxed),
+            busy: open >> 32,
+            idle: open & u64::from(u32::MAX),
             refused: self.refused.load(Relaxed),
             idle_closed: self.idle_closed.load(Relaxed),
             closed_without_answer: self.closed_without_answer.load(Relaxed),
@@ -90,8 +91,7 @@ impl WorkerConnections {
 
     /// The connections open now.
     pub fn set_open(&self, busy: usize, idle: usize) {
-        self.busy.store(busy as u64, Relaxed);
-        self.idle.store(idle as u64, Relaxed);
+        self.open.store((busy as u64) << 32 | idle as u64, Relaxed);
     }
 
     pub fn count_refused(&self) {

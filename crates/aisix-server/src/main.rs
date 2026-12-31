@@ -3684,7 +3684,7 @@ async fn serve_connection<I, S>(
     let io = hyper_util::rt::TokioIo::new(io);
     let service = hyper_util::service::TowerToHyperService::new(service);
     let limited = connection.clone();
-    let begin = move |mut req: axum::http::Request<hyper::body::Incoming>| {
+    let begin = move |req: &mut axum::http::Request<hyper::body::Incoming>| {
         if let Some(info) = tls_info {
             req.extensions_mut().insert(info);
         }
@@ -3694,13 +3694,12 @@ async fn serve_connection<I, S>(
         if let Some(over_limit) = request.as_ref().and_then(Request::over_limit) {
             req.extensions_mut().insert(over_limit);
         }
-        (hyper::service::Service::call(&service, req), request)
+        request
     };
-    let told_to_close = || async {
-        match &connection {
-            Some(connection) => connection.told_to_close().await,
-            None => std::future::pending().await,
-        }
+    let told_to_close = || {
+        std::future::poll_fn(|_| {
+            (connection.as_ref()).map_or(std::task::Poll::Pending, |c| c.poll_closing())
+        })
     };
 
     let served = match version {
@@ -3730,17 +3729,18 @@ async fn serve_connection<I, S>(
             let retirable_tx = std::sync::Arc::new(retirable_tx);
             let requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let seen = requested.clone();
-            let service = hyper::service::service_fn(move |req| {
+            let service = hyper::service::service_fn(move |mut req| {
                 seen.store(true, std::sync::atomic::Ordering::Relaxed);
                 retirable_tx.send_if_modified(|r| std::mem::replace(r, false));
-                let (call, request) = begin(req);
+                let mut request = begin(&mut req);
+                let call = hyper::service::Service::call(&service, req);
                 let retirable_tx = retirable_tx.clone();
                 async move {
                     if request.as_ref().is_some_and(|r| r.joins_others) {
                         tokio::task::yield_now().await;
                     }
+                    let response = answer(call.await, &mut request);
                     let has_place = request.as_ref().is_none_or(|r| r.has_place);
-                    let (response, request) = answer(call, request).await;
                     // The body keeps the request in progress until hyper has
                     // taken the last of it.
                     let mut response = response.map(|body| {
@@ -3805,10 +3805,11 @@ async fn serve_connection<I, S>(
             // kill exactly the in-flight work it exists to protect.
             // Pinned by the `graceful-drain-h2` e2e spec, which fails
             // against 0.4.13.
-            let service = hyper::service::service_fn(move |req| {
-                let (call, request) = begin(req);
+            let service = hyper::service::service_fn(move |mut req| {
+                let mut request = begin(&mut req);
+                let call = hyper::service::Service::call(&service, req);
                 async move {
-                    let (response, request) = answer(call, request).await;
+                    let response = answer(call.await, &mut request);
                     Ok::<_, std::convert::Infallible>(
                         response.map(|body| StreamBody::new(body, request)),
                     )
@@ -3848,22 +3849,19 @@ async fn serve_connection<I, S>(
     }
 }
 
-/// The answer of `call`, and the request that is in progress until its body is
-/// sent.
-async fn answer(
-    call: impl std::future::Future<Output = Result<axum::response::Response, std::convert::Infallible>>,
-    mut request: Option<Request>,
-) -> (axum::response::Response, Option<Request>) {
-    let response = match call.await {
-        Ok(response) => response,
-        Err(never) => match never {},
-    };
+/// The response to `request`, which lasts as long as the connection if it is a
+/// WebSocket session from here on.
+fn answer(
+    response: Result<axum::response::Response, std::convert::Infallible>,
+    request: &mut Option<Request>,
+) -> axum::response::Response {
+    let Ok(response) = response;
     if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
-        if let Some(request) = &mut request {
+        if let Some(request) = request {
             request.upgraded();
         }
     }
-    (response, request)
+    response
 }
 
 /// Reports a worker's exit exactly once, including when a panic unwinds
@@ -5474,6 +5472,17 @@ managed:
         std::net::SocketAddr,
         Arc<aisix_obs::connections::WorkerConnections>,
     ) {
+        serve_with_places_and(DownstreamTimeouts::default(), places, router)
+    }
+
+    fn serve_with_places_and(
+        timeouts: DownstreamTimeouts,
+        places: usize,
+        router: axum::Router,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<aisix_obs::connections::WorkerConnections>,
+    ) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
         let numbers = Arc::new(aisix_obs::connections::WorkerConnections::new(
@@ -5484,7 +5493,6 @@ managed:
         tokio::task::spawn_local(async move {
             let (_retire, retire) = watch::channel(false);
             let (_cancel, cancel) = watch::channel(false);
-            let timeouts = DownstreamTimeouts::default();
             let shutdown = ShutdownWatch { retire, cancel };
             accept_loop(
                 listener,
@@ -5559,6 +5567,40 @@ managed:
         slow.write_all(&cancel).await.expect("write");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!((numbers.read().busy, numbers.read().idle), (0, 1));
+    }
+
+    /// It does not stay busy for a client that takes nothing more of the end.
+    #[tokio::test(flavor = "local")]
+    async fn an_http2_client_that_does_not_take_its_answer_gives_the_place_up() {
+        use tokio::io::AsyncWriteExt;
+
+        const SIZE: usize = 100;
+        const STEPS: usize = 4;
+        let timeouts = DownstreamTimeouts {
+            write_stall: Some(Duration::from_secs(1)),
+            ..Default::default()
+        };
+        let answer = axum::routing::get(|| async { vec![b'x'; SIZE] });
+        let router = axum::Router::new().route("/", answer);
+        let (addr, numbers) = serve_with_places_and(timeouts, 1, router);
+        let mut slow = raw_http2(addr, 1, 1).await;
+        read_http2_data(&mut slow, 1).await;
+
+        // As long as it takes something now and then, it is being answered.
+        let make_room = |room: usize| http2_frame(8, 0, 1, &(room as u32).to_be_bytes());
+        for _ in 0..STEPS {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            assert_eq!((numbers.read().busy, numbers.read().idle), (1, 0));
+            slow.write_all(&make_room(1)).await.expect("write");
+            read_http2_data(&mut slow, 1).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        assert_eq!((numbers.read().busy, numbers.read().idle), (0, 1));
+
+        // As long as nobody needs the place, it can have the rest.
+        let rest = SIZE - 1 - STEPS;
+        slow.write_all(&make_room(rest)).await.expect("write");
+        read_http2_data(&mut slow, rest).await;
     }
 
     /// The answer on a connection without a place is the last on it. Whatever
