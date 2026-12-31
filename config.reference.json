@@ -91,6 +91,7 @@
       "addr": "0.0.0.0:3000",
       "expose_debug_headers": false,
       "listeners": [],
+      "max_connections_per_worker": 2048,
       "real_ip": {
         "header": "x-forwarded-for",
         "recursive": false,

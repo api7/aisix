@@ -14,6 +14,7 @@
 #![deny(rust_2018_idioms)]
 
 pub mod access_log;
+pub mod connections;
 pub mod genai;
 pub mod hanging_worker;
 pub mod heap_profile;

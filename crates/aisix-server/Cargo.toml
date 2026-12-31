@@ -47,6 +47,7 @@ tokio.workspace = true
 axum.workspace = true
 hyper.workspace = true
 http-body.workspace = true
+http-body-util.workspace = true
 # Unused in code; carries the h2 floor the drain's GOAWAY depends on.
 h2.workspace = true
 tokio-rustls.workspace = true
@@ -116,7 +117,6 @@ tempfile = "3"
 # An HTTP/2 client, so the accept loop's retirement behaviour can be
 # asserted against a real peer rather than inspected.
 hyper = { workspace = true, features = ["client"] }
-http-body-util.workspace = true
 wiremock = "0.6"
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

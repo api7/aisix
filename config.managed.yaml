@@ -154,6 +154,19 @@ proxy:
   # instance per encoding it has counted with (about 17 MiB cl100k, 27 MiB
   # o200k, 39 MiB o200k_harmony).
   # workers: 4
+  # How many client connections each worker holds open. A TCP connection
+  # counts once, whatever version it speaks and however many requests it
+  # carries, so this is no limit on requests in progress: an HTTP/2
+  # connection can carry 200 at a time. Size it by the connections expected
+  # at the same time for each worker, with some room, because the kernel
+  # does not spread them evenly. From 15/16 of the limit on, each new
+  # connection makes the worker close some of those that have been idle
+  # longest. If none is idle once the limit is reached, the new one is closed
+  # at once, without an answer: whether the request is sent again is up to
+  # the client. That holds for a health probe of a proxy listener too. The
+  # limit covers all proxy listeners of a worker together, not the admin and
+  # metrics listeners. It cannot be turned off. Applied at startup.
+  # max_connections_per_worker: 2048
   # Headers a caller may hand the gateway its own request id in; that id
   # then becomes the x-aisix-request-id response header, the request_id on
   # every attempt's usage event, and what the upstream sees. Defaults to

@@ -276,6 +276,7 @@ async fn metrics_handler(
     };
     state.metrics.sync_config_status(&config);
     state.metrics.sync_log_status();
+    state.metrics.sync_connections();
     // Reads files under /proc (and walks the fd table): off the runtime.
     let metrics = state.metrics.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || metrics.sync_memory()).await {

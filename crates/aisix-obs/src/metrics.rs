@@ -144,6 +144,21 @@ pub const M_LLM_TOKENS_BY_CLIENT_TOTAL: &str = "aisix_llm_tokens_by_client_total
 /// request families, which label the completed request with the target it
 /// actually reached.
 pub const M_PROXY_IN_FLIGHT: &str = "aisix_proxy_in_flight_requests";
+/// Client connections open on one proxy worker, by `worker` and `state`:
+/// `busy` (at least one request in progress, or a WebSocket session) and
+/// `idle` (waiting for a request). Together they never go above
+/// [`M_PROXY_CONNECTIONS_LIMIT`]. An HTTP/2 connection counts once, however
+/// many requests it carries.
+pub const M_PROXY_CONNECTIONS: &str = "aisix_proxy_connections";
+/// The connections each proxy worker may hold open
+/// (`proxy.max_connections_per_worker`).
+pub const M_PROXY_CONNECTIONS_LIMIT: &str = "aisix_proxy_connections_limit";
+/// What a proxy worker did because of its limit, by `worker` and `result`:
+/// `idle_closed` (connections closed to make room while they waited for
+/// another request, from 15/16 of the limit on) and `rejected` (new
+/// connections closed before anything was answered on them, because every
+/// place was taken or to make room for a newer one).
+pub const M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL: &str = "aisix_proxy_connections_over_limit_total";
 pub const M_PROXY_REQUESTS_TOTAL: &str = "aisix_proxy_requests_total";
 pub const M_PROXY_FAILED_REQUESTS_TOTAL: &str = "aisix_proxy_failed_requests_total";
 pub const M_PROXY_REQUEST_DURATION: &str = "aisix_proxy_request_duration_seconds";
@@ -1374,6 +1389,37 @@ impl Metrics {
                 .set(*depth as f64);
             }
             *last = exporter_queues.iter().map(|(n, _)| n.clone()).collect();
+        });
+    }
+
+    /// Reflect each proxy worker's connections into the recorder. Called at
+    /// scrape time.
+    pub fn sync_connections(&self) {
+        self.sync_connection_readings(&crate::connections::read());
+    }
+
+    fn sync_connection_readings(&self, workers: &[crate::connections::ConnectionReading]) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            for reading in workers {
+                let worker = reading.worker.to_string();
+                for (state, connections) in [("busy", reading.busy), ("idle", reading.idle)] {
+                    metrics::gauge!(
+                        M_PROXY_CONNECTIONS,
+                        "worker" => worker.clone(),
+                        "state" => state,
+                    )
+                    .set(connections as f64);
+                }
+                metrics::gauge!(M_PROXY_CONNECTIONS_LIMIT).set(reading.limit as f64);
+                for (result, count) in reading.over_limit() {
+                    metrics::counter!(
+                        M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL,
+                        "worker" => worker.clone(),
+                        "result" => result,
+                    )
+                    .absolute(count);
+                }
+            }
         });
     }
 
@@ -4257,6 +4303,41 @@ mod tests {
             RequestOutcome::from_status(502),
             RequestOutcome::UpstreamError
         );
+    }
+
+    /// Each worker's connections and events are series of their own, and a scrape
+    /// shows the numbers as they are then.
+    #[test]
+    fn each_workers_connections_are_rendered_as_they_are_now() {
+        use crate::connections::WorkerConnections;
+        let m = Metrics::new(false);
+        let workers = [
+            WorkerConnections::new(0, 2048),
+            WorkerConnections::new(1, 2048),
+        ];
+        let render = || {
+            let readings: Vec<_> = workers.iter().map(WorkerConnections::read).collect();
+            m.sync_connection_readings(&readings);
+            m.render()
+        };
+        workers[1].set_open(30, 20);
+        render();
+        workers[1].set_open(3, 2);
+        workers[1].count_rejected();
+        workers[1].count_rejected();
+        workers[1].count_idle_closed();
+        let out = render();
+        for line in [
+            r#"aisix_proxy_connections{worker="0",state="busy"} 0"#,
+            r#"aisix_proxy_connections{worker="1",state="busy"} 3"#,
+            r#"aisix_proxy_connections{worker="1",state="idle"} 2"#,
+            "aisix_proxy_connections_limit 2048",
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="rejected"} 2"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="idle_closed"} 1"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="0",result="rejected"} 0"#,
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} missing in:\n{out}");
+        }
     }
 
     /// Both halves of the apply pair have to reach the registry — a

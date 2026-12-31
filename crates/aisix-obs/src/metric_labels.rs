@@ -65,7 +65,7 @@ pub static METRIC_VARIABLES: &[MetricVariable] = &[
     variable!("policy_name", "The name of that same rate-limit policy, or the same missing-policy value as policy_id."),
     variable!("reason", "The bounded reason code defined by the emitting authentication, guardrail, configuration, or exporter metric."),
     variable!("method", "The authentication method used for the credential decision."),
-    variable!("result", "The authentication, guardrail execution, heap-profile dump, or secret read result, as defined by the metric."),
+    variable!("result", "The authentication, guardrail execution, heap-profile dump, or secret read result, as defined by the metric. On proxy connections over the limit: idle_closed for a connection closed to make room while it waited for another request, rejected for a new connection closed before anything was answered on it."),
     variable!("store", "The name of the secret store that was read, or unknown when a reference names none."),
     variable!("guardrail", "The configured guardrail name."),
     variable!("kind", "The guardrail kind on guardrail metrics, or the resource kind on configuration metrics."),
@@ -78,10 +78,11 @@ pub static METRIC_VARIABLES: &[MetricVariable] = &[
     variable!("operation", "The Redis operation or A2A operation, as defined by the metric."),
     variable!("exporter", "The configured observability exporter name. Empty on component metrics other than the exporter queue."),
     variable!("agent", "The registered A2A agent name."),
-    variable!("state", "The A2A task state reported by the upstream agent."),
+    variable!("state", "The A2A task state reported by the upstream agent. On proxy connections: busy for connections with a request in progress and WebSocket sessions, idle for connections waiting for a request."),
     variable!("hash", "The hash of the applied gateway resource configuration."),
     variable!("stat", "The allocator statistic: allocated, active, resident, mapped, retained, or metadata."),
     variable!("runtime", "The async runtime: control, or tpc-N for thread-per-core proxy worker N."),
+    variable!("worker", "The thread-per-core proxy worker, counted from 0."),
     variable!("component", "The in-process store being measured, from a fixed set such as response_cache or log_queue."),
     variable!("side", "Which interval a latency observation measures. On the time-to-first-token metrics: upstream (attempt start to the upstream's first frame) or downstream (request received to the first frame handed to the client). On the end-to-end latency metric: upstream (the upstream duration of the attempt that produced the response) or downstream (the whole request as the client experienced it). Always emitted on the metrics that carry it; it cannot be removed by a label selection."),
 ];
@@ -516,6 +517,17 @@ pub static METRIC_DEFINITIONS: &[MetricDefinition] = &[
     metric!(M_PROCESS_CPU_SECONDS_TOTAL, &[]),
     metric!(M_PROCESS_START_TIME_SECONDS, &[]),
     metric!(M_RUNTIME_ALIVE_TASKS, &["runtime"], required = &["runtime"]),
+    metric!(
+        M_PROXY_CONNECTIONS,
+        &["worker", "state"],
+        required = &["worker", "state"]
+    ),
+    metric!(M_PROXY_CONNECTIONS_LIMIT, &[]),
+    metric!(
+        M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL,
+        &["worker", "result"],
+        required = &["worker", "result"]
+    ),
     metric!(
         M_RUNTIME_GLOBAL_QUEUE_DEPTH,
         &["runtime"],
