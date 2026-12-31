@@ -396,19 +396,18 @@ impl Unparsed {
 /// More keys than this in one object are not compared with each other.
 const MAX_KEYS: usize = 64;
 
-/// Of more than this in the fields that are not content, the gateway would
-/// hold a second copy beside the bytes: a large schema, for one.
+/// The fields that are not content are held twice, parsed and in the bytes.
+/// They may be this long: a usual output schema is, a very large one is not.
 const MAX_KEPT: usize = 16 * 1024;
 
-/// About what `value` takes in memory.
-fn kept_size(value: &Value) -> usize {
-    size_of::<Value>()
-        + match value {
-            Value::String(text) => text.len(),
-            Value::Array(list) => list.iter().map(kept_size).sum(),
-            Value::Object(object) => object.iter().map(|(k, v)| k.len() + kept_size(v)).sum(),
-            _ => 0,
-        }
+/// About how long `value` is as JSON.
+fn json_len(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len() + 2,
+        Value::Array(list) => list.iter().map(|v| json_len(v) + 1).sum(),
+        Value::Object(object) => object.iter().map(|(k, v)| k.len() + json_len(v) + 4).sum(),
+        _ => 8,
+    }
 }
 
 /// serde_json builds something else than an object from one with such a key.
@@ -499,7 +498,7 @@ impl<'de> Visitor<'de> for TopLevel {
                 keep,
             })?;
             if let (true, Seen::Value(value)) = (keep, value) {
-                kept += kept_size(&value);
+                kept += json_len(&value);
                 if kept > MAX_KEPT {
                     return Err(A::Error::custom("too much beside the content"));
                 }
@@ -1104,8 +1103,12 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let numbers = vec!["1"; MAX_KEPT / size_of::<Value>()].join(",");
-        let large = format!(r#"{{"model":"m","messages":[],"metadata":[{numbers}]}}"#);
+        let with_schema = |len: usize| {
+            let schema = vec![r#"{"type":"string"}"#; len / 18].join(",");
+            format!(r#"{{"model":"m","messages":[],"output_config":{{"schema":[{schema}]}}}}"#)
+        };
+        assert!(walk(&with_schema(MAX_KEPT * 3 / 4)).is_some());
+        let large = with_schema(MAX_KEPT * 5 / 4);
         for text in [
             // Not a request.
             "",
