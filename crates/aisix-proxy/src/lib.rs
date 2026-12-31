@@ -1798,9 +1798,8 @@ fn warn_allowed(outcome: DrainOutcome) -> bool {
     true
 }
 
-/// Takes no [`ProxyState`]: liveness answers whether the process should
-/// be restarted, and nothing about the gateway's state changes that
-/// answer. See [`crate::health::livez_response`].
+/// Whether the process should be restarted. See
+/// [`crate::health::livez_response`].
 async fn livez(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {

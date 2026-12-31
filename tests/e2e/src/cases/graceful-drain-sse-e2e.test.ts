@@ -137,6 +137,9 @@ describe("graceful drain e2e: a live SSE stream holds the listener open", () => 
       await new Promise((r) => setTimeout(r, (DRAIN_WINDOW_SECS + 2) * 1000));
       expect(Date.now() - signalledAt).toBeGreaterThan(DRAIN_WINDOW_SECS * 1000);
       expect(await tcpAccepts(proxyUrl)).toBe(true);
+      // The health checks on the metrics listener are there as long.
+      const health = await Promise.all(["/livez", "/readyz"].map((path) => fetch(`${app!.metricsUrl}${path}`)));
+      expect(health.map((answer) => answer.status)).toEqual([200, 503]);
 
       // Drain the rest, then the process may finish and exit on its own.
       // eslint-disable-next-line no-constant-condition

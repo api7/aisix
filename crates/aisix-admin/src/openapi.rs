@@ -68,12 +68,22 @@ const OPENAPI_JSON_BASE: &str = r##"{
                 }
               }
             }
+          },
+          "503": {
+            "description": "A proxy worker has been stuck for a minute, and the instance should be restarted",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "tags": [
           "Health"
         ],
-        "description": "Process liveness: should this instance be restarted? Answers 200 whenever it answers at all, including throughout a graceful drain \u2014 draining is deliberate work, and restarting an instance that is finishing the requests it accepted would kill exactly those. Use /readyz for traffic eligibility (readiness), which is what reports the drain."
+        "description": "Process liveness: should this instance be restarted? Answers 503 when a proxy worker has been stuck for a minute. High load or a worker at its connection limit does not make it fail, nor does a graceful drain \u2014 draining is deliberate work, and restarting an instance that is finishing the requests it accepted would kill exactly those. Use /readyz for traffic eligibility (readiness), which is what reports the drain."
       }
     },
     "/readyz": {
@@ -104,7 +114,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
             }
           },
           "503": {
-            "description": "Not ready: shutting down (drain), or no configuration applied yet",
+            "description": "Not ready: shutting down (drain), no configuration applied yet, proxy listeners not open yet, or a proxy worker stuck",
             "content": {
               "text/plain": {
                 "schema": {
@@ -117,7 +127,7 @@ const OPENAPI_JSON_BASE: &str = r##"{
         "tags": [
           "Health"
         ],
-        "description": "Traffic eligibility (readiness): 200 when the instance can serve, 503 while draining or before the first config apply. Stays 200 for as long as the instance keeps serving that configuration, however long ago the last config event was \u2014 see /admin/v1/health and /status/config for configuration freshness. Distinct from /livez (process liveness)."
+        "description": "Traffic eligibility (readiness): 200 when the instance can serve, 503 while draining, before the first config apply, until the proxy listeners are open, and whenever /livez answers 503. Stays 200 for as long as the instance keeps serving that configuration, however long ago the last config event was \u2014 see /admin/v1/health and /status/config for configuration freshness. Distinct from /livez (process liveness)."
       }
     },
     "/admin/openapi.json": {
@@ -3646,11 +3656,8 @@ mod tests {
             parsed["paths"]["/livez"]["get"]["parameters"][0]["name"],
             "verbose"
         );
-        // Graceful shutdown is documented as 503 (drain), not 500 (#591).
-        // Liveness has no failure response to document: a draining
-        // instance answers 200 like any other, and an instance that
-        // cannot answer does not reply at all.
-        assert!(parsed["paths"]["/livez"]["get"]["responses"]["503"].is_null());
+        // Failing is documented as 503, not 500 (#591).
+        assert!(parsed["paths"]["/livez"]["get"]["responses"]["503"].is_object());
         assert!(parsed["paths"]["/livez"]["get"]["responses"]["500"].is_null());
         assert!(parsed["paths"]["/readyz"]["get"]["responses"]["503"].is_object());
         // /readyz is documented with 200 + 503 (readiness).

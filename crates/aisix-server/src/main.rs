@@ -1471,6 +1471,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let exporter_fan_out = proxy_state.otlp_fan_out.clone();
     let health_tracker = proxy_state.health.clone();
     let livez_state = proxy_state.livez.clone();
+    livez_state.opens_later();
     let runtime_status_tracker = proxy_state.runtime_status.clone();
     let background_snapshot = snapshot_handle.clone();
     let background_hub = hub.clone();
@@ -1623,6 +1624,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                     let secrets = Arc::clone(&secrets);
                     Arc::new(move || secrets.has_started())
                 },
+                livez_state.clone(),
             );
             Some(tokio::spawn(serve_http(
                 metrics_listener,
@@ -3026,6 +3028,9 @@ async fn serve_listeners(
         }
         per_worker.push(mine);
     }
+    if let Some(drain) = &drain {
+        drain.opened();
+    }
 
     #[cfg(unix)]
     connection_limit::warn_if_files_run_out_first(max_connections, workers);
@@ -3886,7 +3891,8 @@ fn run_tpc_worker(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    aisix_obs::memory::register_runtime(format!("tpc-{worker}"), rt.handle().clone());
+    let name = format!("{}{worker}", aisix_obs::hanging_worker::WORKER);
+    aisix_obs::memory::register_runtime(name, rt.handle().clone());
     aisix_obs::metrics::mark_worker_thread();
     // Every dispatch from this thread now uses this thread's pool, so an
     // upstream response is read by the same runtime that is waiting for

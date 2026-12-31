@@ -1236,7 +1236,7 @@ pub struct AdminConfig {
     /// (etcd or file) mode. The proxy and the metrics/status listener are
     /// unaffected, so resources are managed declaratively — a resources
     /// file, or direct writes to the configuration store — with
-    /// `GET /status/config` and the proxy `GET /livez` as the operational
+    /// `GET /status/config`, `GET /livez` and `GET /readyz` as the operational
     /// feedback. Managed mode never binds the admin listener regardless.
     /// Defaults to `true`.
     #[serde(default = "AdminConfig::default_enabled")]
@@ -1612,6 +1612,16 @@ pub struct PrometheusConfig {
 
 impl PrometheusConfig {
     pub const DEFAULT_ADDR: &'static str = "0.0.0.0:9090";
+
+    /// What the metrics listener serves beside the scrape endpoint, so `path`
+    /// cannot be one of them.
+    pub const OTHER_PATHS: [&'static str; 5] = [
+        "/livez",
+        "/readyz",
+        "/status/config",
+        "/status/ready",
+        "/status/models",
+    ];
 }
 
 impl Default for PrometheusConfig {
@@ -2970,6 +2980,18 @@ impl Config {
         if metrics_addr.parse::<std::net::SocketAddr>().is_err() {
             return Err(BootstrapError::Config(format!(
                 "observability.metrics.prometheus.addr invalid socket address: {metrics_addr}"
+            )));
+        }
+        let prometheus = &self.observability.metrics.prometheus;
+        let path = prometheus.path.trim().trim_start_matches('/');
+        if prometheus.enabled
+            && PrometheusConfig::OTHER_PATHS
+                .iter()
+                .any(|other| &other[1..] == path)
+        {
+            return Err(BootstrapError::Config(format!(
+                "observability.metrics.prometheus.path cannot be /{path}: the metrics listener \
+                 serves something else there"
             )));
         }
         let expire_after_idle = self.observability.metrics.expire_after_idle_secs;
@@ -5466,6 +5488,35 @@ observability:
             err.to_string().contains("prometheus.addr"),
             "error should name the bad field: {err}"
         );
+    }
+
+    #[test]
+    fn rejects_a_prometheus_path_that_the_metrics_listener_uses() {
+        let load = |path: &str, enabled: bool| {
+            let f = write_yaml(&format!(
+                r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+observability:
+  metrics:
+    prometheus:
+      enabled: {enabled}
+      path: "{path}"
+"#
+            ));
+            Config::load_from_path(Some(f.path()))
+        };
+        for path in ["/livez", "readyz", "/status/config"] {
+            let err = load(path, true).unwrap_err().to_string();
+            assert!(err.contains("prometheus.path cannot be /"), "{path}: {err}");
+            assert!(load(path, false).is_ok(), "there is no listener then");
+        }
+        assert!(load("/livez/metrics", true).is_ok());
     }
 
     #[test]
