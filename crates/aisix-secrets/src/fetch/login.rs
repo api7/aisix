@@ -53,6 +53,8 @@ pub(super) trait Service: Send + Sync + 'static {
         LOGIN_TIMEOUT
     }
 
+    /// A failure is followed by another attempt after a [`backoff`], or at
+    /// its `retry_at`.
     async fn sign_in(&self) -> Result<Login<Self::Session>, SecretError>;
 
     /// Read `name`. `AuthFailed` says the session is no good, and
@@ -193,7 +195,9 @@ impl<T: Service> SignedIn<T> {
                 }
                 Err(mut failed) => {
                     state.failures = state.failures.saturating_add(1);
-                    failed.retry_at = Some(Instant::now() + backoff(state.failures));
+                    failed
+                        .retry_at
+                        .get_or_insert_with(|| Instant::now() + backoff(state.failures));
                     state.failed = Some(failed.clone());
                     Err(failed)
                 }

@@ -1769,6 +1769,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
             _ = gate_cancel.wait_for(|cancelled| *cancelled) => return Ok(()),
             () = secrets.started(secrets_wait) => {}
         }
+        tracing::info!(addr = %proxy_addrs, "binding the proxy listener");
         serve_listeners(
             proxy_binds,
             proxy_router,
@@ -2867,7 +2868,7 @@ async fn await_first_config(
             _ = &mut applied => {
                 tracing::info!(
                     addr = %proxy_addr,
-                    "first configuration applied — binding the proxy listener",
+                    "first configuration applied",
                 );
                 return true;
             }

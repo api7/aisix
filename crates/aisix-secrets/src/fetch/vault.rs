@@ -1,7 +1,8 @@
 //! HashiCorp Vault: the KV secrets engine, versions 1 and 2.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use aisix_core::models::{SecretErrorClass, VaultAuth, VaultStoreConfig};
@@ -20,11 +21,68 @@ const SERVICE_ACCOUNT_TOKEN: &str = "/var/run/secrets/kubernetes.io/serviceaccou
 /// How often the renewal task looks at the login token.
 const RENEWAL_TICK: Duration = Duration::from_secs(5);
 
+/// How long an AppRole login is not repeated after Vault refused its
+/// credential. By default Vault locks a role for everyone at the fifth refusal
+/// in a row, and its count starts anew only when the last refusal is more than
+/// 15 minutes old. With more than 60 minutes between the attempts of one
+/// gateway, any five attempts of four gateways contain such a gap, whenever
+/// each of them tries; with 15 minutes they would not.
+const REFUSED_LOGIN_DELAY: Duration = Duration::from_secs(62 * 60);
+
+/// What an AppRole login sends, and where.
+#[derive(PartialEq, Eq, Hash)]
+struct AppRoleLogin {
+    url: Url,
+    namespace: Option<String>,
+    role_id: String,
+    secret_id: String,
+}
+
+/// A login whose credential Vault refused.
+struct Refusal {
+    /// When the login was started.
+    asked: Instant,
+    error: SecretError,
+}
+
+impl Refusal {
+    fn is_over(&self) -> bool {
+        self.error.retry_at.is_none_or(|at| Instant::now() >= at)
+    }
+}
+
+/// How the last login ended, locked during one.
+type LastLogin = Arc<tokio::sync::Mutex<Option<Refusal>>>;
+
+/// The AppRole logins of a gateway's stores. Vault counts refusals by role, so
+/// stores that log in with the same credential share one attempt.
+#[derive(Default)]
+pub(crate) struct AppRoleLogins(Mutex<HashMap<AppRoleLogin, LastLogin>>);
+
+impl AppRoleLogins {
+    fn of(&self, login: AppRoleLogin) -> LastLogin {
+        let mut logins = self.0.lock().expect("AppRole logins");
+        // A refusal outlives the store: one that is deleted and written
+        // again has the same credential.
+        logins.retain(|_, last| {
+            Arc::strong_count(last) > 1
+                || (last.try_lock())
+                    .is_ok_and(|last| last.as_ref().is_some_and(|refusal| !refusal.is_over()))
+        });
+        Arc::clone(logins.entry(login).or_default())
+    }
+}
+
 pub(super) struct Vault {
     http: reqwest::Client,
     config: VaultStoreConfig,
     address: Url,
     service_account_token: PathBuf,
+    /// For an AppRole login: how the last one with its credential ended.
+    last_login: Option<LastLogin>,
+    /// Set when the store was edited: only a refusal of a login started since
+    /// then counts, as the edit may come with a repair of the role.
+    edited: Option<Instant>,
 }
 
 pub(super) type VaultFetcher = SignedIn<Vault>;
@@ -82,8 +140,12 @@ fn error(class: SecretErrorClass, message: impl Into<String>) -> SecretError {
     SecretError::new(class, message)
 }
 
-pub(super) fn connect(config: &VaultStoreConfig) -> Result<Arc<dyn SecretFetcher>, SecretError> {
-    let vault = Vault::new(config, SERVICE_ACCOUNT_TOKEN.into())?;
+pub(super) fn connect(
+    config: &VaultStoreConfig,
+    logins: &AppRoleLogins,
+    edited: bool,
+) -> Result<Arc<dyn SecretFetcher>, SecretError> {
+    let vault = Vault::new(config, SERVICE_ACCOUNT_TOKEN.into(), logins, edited)?;
     Ok(fetcher(vault))
 }
 
@@ -94,7 +156,12 @@ fn fetcher(vault: Vault) -> Arc<VaultFetcher> {
 }
 
 impl Vault {
-    fn new(config: &VaultStoreConfig, service_account_token: PathBuf) -> Result<Self, SecretError> {
+    fn new(
+        config: &VaultStoreConfig,
+        service_account_token: PathBuf,
+        logins: &AppRoleLogins,
+        edited: bool,
+    ) -> Result<Self, SecretError> {
         let address = Url::parse(config.address.trim())
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https"))
@@ -119,12 +186,35 @@ impl Vault {
                     "`vault.ca_cert` holds no usable certificate",
                 )
             })?;
-        Ok(Self {
+        let mut vault = Self {
             http,
             config: config.clone(),
             address,
             service_account_token,
-        })
+            last_login: None,
+            edited: edited.then(Instant::now),
+        };
+        if let VaultAuth::Approle {
+            role_id,
+            secret_id,
+            mount,
+            ..
+        } = &config.auth
+        {
+            let login = AppRoleLogin {
+                url: vault.login_url(mount),
+                namespace: (vault.login_namespace())
+                    .map(|namespace| namespace.trim_matches('/').to_owned()),
+                role_id: role_id.clone(),
+                secret_id: secret_id.clone(),
+            };
+            vault.last_login = Some(logins.of(login));
+        }
+        Ok(vault)
+    }
+
+    fn login_url(&self, mount: &str) -> Url {
+        self.url(["auth"].into_iter().chain(segments(mount)).chain(["login"]))
     }
 
     /// `path` segments below the server's `/v1/`, each percent-encoded.
@@ -207,6 +297,54 @@ impl Vault {
         ))
     }
 
+    async fn log_in(&self) -> Result<Login<Token>, SecretError> {
+        let (mount, body) = match &self.config.auth {
+            VaultAuth::Token { token, .. } => return self.look_up(token).await,
+            VaultAuth::Approle {
+                role_id,
+                secret_id,
+                mount,
+                ..
+            } => (mount, json!({ "role_id": role_id, "secret_id": secret_id })),
+            VaultAuth::Kubernetes { role, mount, .. } => {
+                // Read at every login: the kubelet replaces it before it
+                // expires.
+                let jwt = tokio::fs::read_to_string(&self.service_account_token)
+                    .await
+                    .map_err(|_| {
+                        error(
+                            SecretErrorClass::NotConfigured,
+                            "the pod's service account token cannot be read",
+                        )
+                    })?;
+                (mount, json!({ "role": role, "jwt": jwt.trim() }))
+            }
+        };
+        let (status, answer) = self
+            .call(
+                Method::POST,
+                self.login_url(mount),
+                self.login_namespace(),
+                None,
+                Some(body),
+            )
+            .await?;
+        match status {
+            StatusCode::BAD_REQUEST
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND => Err(login_refused(&self.config.auth, status, &answer)),
+            status => match answer.auth.filter(|_| status.is_success()) {
+                Some(auth) => Ok(leased(
+                    auth.client_token,
+                    auth.lease_duration,
+                    auth.renewable,
+                )),
+                None => Err(unexpected("Vault", status)),
+            },
+        }
+    }
+
     async fn get(&self, name: &str, token: &str) -> Result<(StatusCode, Answer), SecretError> {
         let engine = (self.config.kv_version == 2).then_some("data");
         let prefix = self.config.path_prefix.as_deref().unwrap_or_default();
@@ -243,6 +381,38 @@ fn invalid_token() -> SecretError {
         SecretErrorClass::AuthFailed,
         "Vault does not accept the login token",
     )
+}
+
+/// Why Vault refused a login. Its answer is told apart by its fixed error
+/// texts, which differ between releases.
+fn login_refused(auth: &VaultAuth, status: StatusCode, answer: &Answer) -> SecretError {
+    let says = |text: &str| answer.errors.iter().any(|e| e.contains(text));
+    let refused = format!("Vault refused the login with HTTP {}", status.as_u16());
+    let approle = matches!(auth, VaultAuth::Approle { .. });
+    if approle
+        && ["invalid role", "invalid secret", "invalid credentials"]
+            .map(says)
+            .contains(&true)
+    {
+        let mut error = error(
+            SecretErrorClass::AuthFailed,
+            format!(
+                "{refused}: the role_id or secret_id is wrong; tried again once it or the \
+                 store is changed, or in about an hour"
+            ),
+        );
+        error.retry_at = Some(Instant::now() + REFUSED_LOGIN_DELAY);
+        return error;
+    }
+    let message = if approle && says("permission denied") {
+        format!(
+            "{refused}: the role may be locked after repeated failed logins, or the login's \
+             `mount` is wrong"
+        )
+    } else {
+        refused
+    };
+    error(SecretErrorClass::AuthFailed, message)
 }
 
 impl VaultFetcher {
@@ -312,50 +482,21 @@ impl Service for Vault {
     }
 
     async fn sign_in(&self) -> Result<Login<Token>, SecretError> {
-        let (mount, body) = match &self.config.auth {
-            VaultAuth::Token { token, .. } => return self.look_up(token).await,
-            VaultAuth::Approle {
-                role_id,
-                secret_id,
-                mount,
-                ..
-            } => (mount, json!({ "role_id": role_id, "secret_id": secret_id })),
-            VaultAuth::Kubernetes { role, mount, .. } => {
-                // Read at every login: the kubelet replaces it before it
-                // expires.
-                let jwt = tokio::fs::read_to_string(&self.service_account_token)
-                    .await
-                    .map_err(|_| {
-                        error(
-                            SecretErrorClass::NotConfigured,
-                            "the pod's service account token cannot be read",
-                        )
-                    })?;
-                (mount, json!({ "role": role, "jwt": jwt.trim() }))
-            }
+        let Some(last_login) = &self.last_login else {
+            return self.log_in().await;
         };
-        let url = self.url(["auth"].into_iter().chain(segments(mount)).chain(["login"]));
-        let (status, answer) = self
-            .call(Method::POST, url, self.login_namespace(), None, Some(body))
-            .await?;
-        match (status, answer.auth) {
-            (status, Some(auth)) if status.is_success() => Ok(leased(
-                auth.client_token,
-                auth.lease_duration,
-                auth.renewable,
-            )),
-            (
-                StatusCode::BAD_REQUEST
-                | StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND,
-                _,
-            ) => Err(error(
-                SecretErrorClass::AuthFailed,
-                format!("Vault refused the login with HTTP {}", status.as_u16()),
-            )),
-            _ => Err(unexpected("Vault", status)),
+        let mut last_login = last_login.lock().await;
+        let refusal = (last_login.as_ref())
+            .filter(|refusal| !refusal.is_over())
+            .filter(|refusal| self.edited.is_none_or(|edited| refusal.asked >= edited));
+        if let Some(refusal) = refusal {
+            return Err(refusal.error.clone());
         }
+        let asked = Instant::now();
+        let login = self.log_in().await;
+        let refused = login.as_ref().err().filter(|e| e.retry_at.is_some());
+        *last_login = refused.cloned().map(|error| Refusal { asked, error });
+        login
     }
 
     async fn read(&self, name: &str, token: &Token) -> Result<SecretValue, SecretError> {
@@ -401,7 +542,15 @@ mod tests {
     }
 
     fn fetcher(config: &VaultStoreConfig) -> Arc<VaultFetcher> {
-        super::fetcher(Vault::new(config, "/nonexistent".into()).unwrap())
+        super::fetcher(
+            Vault::new(
+                config,
+                "/nonexistent".into(),
+                &AppRoleLogins::default(),
+                false,
+            )
+            .unwrap(),
+        )
     }
 
     fn approle() -> Value {
@@ -474,7 +623,9 @@ mod tests {
                      "namespace": "admin"},
         }))
         .unwrap();
-        let fetcher = super::fetcher(Vault::new(&config, jwt.path().into()).unwrap());
+        let fetcher = super::fetcher(
+            Vault::new(&config, jwt.path().into(), &AppRoleLogins::default(), false).unwrap(),
+        );
         let value = fetcher.fetch("prod/a b").await.unwrap();
         assert_eq!(value.select(Some("key")).unwrap(), "v1");
     }
@@ -625,6 +776,85 @@ mod tests {
             .unwrap_err()
             .retry_at
             .is_some());
+    }
+
+    fn refused(status: u16, text: &str) -> ResponseTemplate {
+        ResponseTemplate::new(status).set_body_json(json!({ "errors": [text] }))
+    }
+
+    /// What Vault answers from 1.18 on, and before it.
+    #[tokio::test]
+    async fn a_wrong_approle_credential_is_not_tried_again_for_an_hour() {
+        for text in ["invalid role or secret ID", "invalid secret id"] {
+            let server = MockServer::builder().start().await;
+            Mock::given(path(LOGIN))
+                .respond_with(refused(400, text))
+                .mount(&server)
+                .await;
+            let logins = AppRoleLogins::default();
+            let store = |auth: Value, edited| {
+                let config = config(&server, auth);
+                let vault = Vault::new(&config, "/nonexistent".into(), &logins, edited);
+                super::fetcher(vault.unwrap())
+            };
+            let (one, two) = (store(approle(), false), store(approle(), false));
+            let (a, b) = tokio::join!(one.fetch("openai"), two.fetch("openai"));
+            for error in [a.unwrap_err(), b.unwrap_err()] {
+                assert_eq!(error.class, SecretErrorClass::AuthFailed);
+                assert!(error.message.contains("secret_id is wrong"), "{error:?}");
+            }
+            assert_eq!(requests(&server, LOGIN).await, 1);
+            elapse(61 * 60).await;
+            assert_eq!(read(&one).await, Err("auth_failed"));
+            assert_eq!(read(&two).await, Err("auth_failed"));
+            drop(two);
+            assert_eq!(
+                read(&store(approle(), false)).await,
+                Err("auth_failed"),
+                "a store added with a credential that was refused"
+            );
+            assert_eq!(requests(&server, LOGIN).await, 1);
+            elapse(60).await;
+            assert_eq!(read(&one).await, Err("auth_failed"));
+            assert_eq!(requests(&server, LOGIN).await, 2);
+
+            // Two that were edited together share the attempt, too.
+            let (one, two) = (store(approle(), true), store(approle(), true));
+            assert_eq!(read(&one).await, Err("auth_failed"));
+            assert_eq!(read(&two).await, Err("auth_failed"));
+            assert_eq!(requests(&server, LOGIN).await, 3);
+            let other = json!({"type": "approle", "role_id": "r", "secret_id": "other"});
+            assert_eq!(read(&store(other, false)).await, Err("auth_failed"));
+            assert_eq!(requests(&server, LOGIN).await, 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_failed_login_is_tried_again_soon() {
+        let jwt = tempfile::NamedTempFile::new().unwrap();
+        let kubernetes = json!({"type": "kubernetes", "role": "r", "mount": "approle"});
+        for (auth, answer, hint) in [
+            (approle(), refused(403, "permission denied"), true),
+            (approle(), refused(400, "missing secret_id"), false),
+            (approle(), ResponseTemplate::new(503), false),
+            (kubernetes.clone(), refused(403, "permission denied"), false),
+            (kubernetes, refused(400, "invalid role name"), false),
+        ] {
+            let server = MockServer::builder().start().await;
+            Mock::given(path(LOGIN))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+            let logins = AppRoleLogins::default();
+            let vault = Vault::new(&config(&server, auth), jwt.path().into(), &logins, false);
+            let fetcher = super::fetcher(vault.unwrap());
+            for attempts in 1..5 {
+                let error = fetcher.fetch("openai").await.unwrap_err();
+                assert_eq!(error.message.contains("may be locked"), hint, "{error:?}");
+                assert_eq!(requests(&server, LOGIN).await, attempts);
+                elapse(60).await;
+            }
+        }
     }
 
     /// The lease is counted on the clock the test moves, and the renewal is
@@ -786,7 +1016,7 @@ mod tests {
         .unwrap();
         assert_eq!(read(&fetcher(&config)).await, Err("unreachable"));
         config.ca_cert = Some("not a certificate".into());
-        let Err(refused) = connect(&config) else {
+        let Err(refused) = connect(&config, &AppRoleLogins::default(), false) else {
             panic!("a CA that is no certificate was accepted")
         };
         assert_eq!(refused.class, SecretErrorClass::NotConfigured);

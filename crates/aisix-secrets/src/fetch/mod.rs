@@ -28,6 +28,7 @@ use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 pub(crate) use file::FileFetcher;
+pub(crate) use vault::AppRoleLogins;
 
 /// The largest secret, or answer of a store, that is read.
 const MAX_BYTES: usize = 1024 * 1024;
@@ -42,13 +43,19 @@ pub trait SecretFetcher: Send + Sync {
 }
 
 /// The fetcher for a `secret_stores` row whose own credentials are resolved.
-pub(crate) fn connect(store: &SecretStore) -> Arc<dyn SecretFetcher> {
+/// `logins` is shared by all of a gateway's stores; `edited` says that the row
+/// has replaced another version of it.
+pub(crate) fn connect(
+    store: &SecretStore,
+    logins: &AppRoleLogins,
+    edited: bool,
+) -> Arc<dyn SecretFetcher> {
     let fetcher = match store {
         SecretStore {
             store_type: SecretStoreType::Vault,
             vault: Some(config),
             ..
-        } => vault::connect(config),
+        } => vault::connect(config, logins, edited),
         SecretStore {
             store_type: SecretStoreType::Aws,
             aws: Some(config),
