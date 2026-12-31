@@ -7,12 +7,16 @@
 //! and `increase()` does not see a counter begin.
 //!
 //! No sample is lost to a removal. A worker can hold the handle of a series
-//! that has just left the registry and still record into it, so a removed
-//! series is parked first and freed once nothing refers to it:
+//! that has just left the registry and still record into it, so the removed
+//! series are parked first and freed once nothing refers to them.
 //!
-//! - registered again while it is parked, it is the same series that comes
-//!   back ([`Parked::take_back`]);
-//! - a sample recorded into it meanwhile puts it back on the next upkeep.
+//! What becomes of them is decided once for all series of a caller
+//! ([`Parked::settle`]). If one of them is registered again or gets a sample
+//! while they are parked, the caller is back, and all of them return with the
+//! values they had. Otherwise all of them are freed at once, and the caller
+//! counts from 0 on every one. Decided one by one, a caller that returns in
+//! between would go on from the old value on some and start again on others,
+//! and its requests and their durations would no longer add up.
 
 use std::{
     borrow::Borrow,
@@ -26,6 +30,8 @@ use std::{
 };
 
 use metrics::Key;
+
+use crate::prometheus::{DistributionSeries, Scalar};
 
 /// The labels that name a caller, the narrowest first. A series belongs to
 /// the first of them it carries with a value.
@@ -64,6 +70,9 @@ pub(crate) trait Removable {
     }
 }
 
+/// The place in [`CALLER_LABELS`] and the value of the narrowest label.
+pub(crate) type Caller = (usize, Box<str>);
+
 /// When each caller was last seen in use.
 #[derive(Default)]
 pub(crate) struct Callers([HashMap<Box<str>, Instant>; CALLER_LABELS.len()]);
@@ -86,16 +95,19 @@ impl Callers {
         }
     }
 
-    /// Whether the series belongs to a caller not in use for `idle`. One
-    /// that names nobody never does.
-    pub(crate) fn has_left(&self, series: &impl Removable, idle: Duration, now: Instant) -> bool {
-        callers(series.key())
-            .min_by_key(|(place, _)| *place)
-            .is_some_and(|(place, value)| {
-                self.0[place]
-                    .get(value)
-                    .is_none_or(|used| now.saturating_duration_since(*used) >= idle)
-            })
+    /// The caller the series belongs to, if it is not in use for `idle`. A
+    /// series that names nobody has none.
+    pub(crate) fn left(
+        &self,
+        series: &impl Removable,
+        idle: Duration,
+        now: Instant,
+    ) -> Option<Caller> {
+        let (place, value) = callers(series.key()).min_by_key(|(place, _)| *place)?;
+        self.0[place]
+            .get(value)
+            .is_none_or(|used| now.saturating_duration_since(*used) >= idle)
+            .then(|| (place, value.into()))
     }
 
     /// Forget the callers whose series a pass has just removed.
@@ -129,79 +141,133 @@ impl<S: Removable> PartialEq for ByKey<S> {
 
 impl<S: Removable> Eq for ByKey<S> {}
 
+type Set<S> = HashSet<ByKey<S>, foldhash::fast::RandomState>;
+
+/// Every removed series of one caller.
+#[derive(Default)]
+pub(crate) struct CallerSeries {
+    pub(crate) counters: Vec<Arc<Scalar>>,
+    pub(crate) distributions: Vec<Arc<DistributionSeries>>,
+}
+
+impl CallerSeries {
+    pub(crate) fn len(&self) -> usize {
+        self.counters.len() + self.distributions.len()
+    }
+
+    /// Whether one of them got a sample since the last pass.
+    pub(crate) fn changed(&self) -> bool {
+        self.counters.iter().any(|series| series.changed())
+            || self.distributions.iter().any(|series| series.changed())
+    }
+
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.counters.append(&mut other.counters);
+        self.distributions.append(&mut other.distributions);
+    }
+}
+
+/// What [`Parked::settle`] decided about the series of a caller.
+pub(crate) enum Settled {
+    /// The caller is back, and the registry has to hold all of them again.
+    InUse,
+    /// Somebody still has a handle of one of them. Ask again later.
+    Held,
+    /// They are not parked any more, and go with their last reference.
+    Free,
+}
+
 /// The series that have left the registry and may still be recorded into.
 ///
 /// The registry asks for a series here while it holds the lock of a shard,
 /// so nothing may enter the registry with this lock held.
-pub(crate) struct Parked<S>(Mutex<HashSet<ByKey<S>, foldhash::fast::RandomState>>);
+#[derive(Default)]
+pub(crate) struct Parked(Mutex<ParkedSeries>);
 
-impl<S> Default for Parked<S> {
-    fn default() -> Self {
-        Self(Mutex::default())
-    }
+#[derive(Default)]
+struct ParkedSeries {
+    counters: Set<Scalar>,
+    distributions: Set<DistributionSeries>,
 }
 
-impl<S: Removable> Parked<S> {
-    /// To be called before the series leaves the registry, so that it can be
-    /// found in one of the two at any moment.
-    pub(crate) fn park(&self, series: Arc<S>) {
-        self.0.lock().expect("parked series").insert(ByKey(series));
-    }
-
-    /// The series of `key`, for the registry to hold again. Asking for it is
-    /// a use, whether a sample has followed yet or not.
-    pub(crate) fn take_back(&self, key: &Key) -> Option<Arc<S>> {
-        let series = self.0.lock().expect("parked series").take(key)?.0;
-        series.seen().store(NEVER_SEEN, Ordering::Relaxed);
-        Some(series)
-    }
-
-    /// Whether the caller, who holds the one reference besides this set's,
-    /// is done with `series`: the registry has it back, or nothing refers to
-    /// it any more and it is not parked from here on.
-    fn settled(&self, series: &Arc<S>) -> bool {
+impl Parked {
+    /// To be called before the series leave the registry, so that each can
+    /// be found in one of the two at any moment.
+    pub(crate) fn park(&self, series: &CallerSeries) {
         let mut parked = self.0.lock().expect("parked series");
-        if !parked
-            .get(series.key())
-            .is_some_and(|held| Arc::ptr_eq(&held.0, series))
-        {
-            return true;
+        parked
+            .counters
+            .extend(series.counters.iter().cloned().map(ByKey));
+        parked
+            .distributions
+            .extend(series.distributions.iter().cloned().map(ByKey));
+    }
+
+    /// The counter of `key`, for the registry to hold again. Asking for it
+    /// is a use, whether a sample has followed yet or not.
+    pub(crate) fn take_counter(&self, key: &Key) -> Option<Arc<Scalar>> {
+        take(&mut self.0.lock().expect("parked series").counters, key)
+    }
+
+    /// Like [`Self::take_counter`].
+    pub(crate) fn take_distribution(&self, key: &Key) -> Option<Arc<DistributionSeries>> {
+        take(
+            &mut self.0.lock().expect("parked series").distributions,
+            key,
+        )
+    }
+
+    /// Decide about all series of a caller at once. `series` has to be the
+    /// one reference to them besides those of this set and of the handles.
+    pub(crate) fn settle(&self, series: &CallerSeries) -> Settled {
+        // Held to the end: with it no handle can appear, because it would
+        // come from the registry, which has to ask here first.
+        let mut parked = self.0.lock().expect("parked series");
+        let returned = !(series.counters.iter().all(|s| holds(&parked.counters, s))
+            && series
+                .distributions
+                .iter()
+                .all(|s| holds(&parked.distributions, s)));
+        if returned {
+            return Settled::InUse;
         }
-        if Arc::strong_count(series) > 2 {
-            return false;
-        }
+        let held = series.counters.iter().any(|s| Arc::strong_count(s) > 2)
+            || series
+                .distributions
+                .iter()
+                .any(|s| Arc::strong_count(s) > 2);
         // Pairs with the release of the last handle, whose samples are then
-        // all visible. No new one can appear: they come from the registry,
-        // which has to go through the lock held here.
+        // all visible.
         fence(Ordering::Acquire);
         if series.changed() {
-            return false;
+            return Settled::InUse;
         }
-        parked.remove(series.key());
-        if parked.is_empty() {
-            parked.shrink_to_fit();
+        if held {
+            return Settled::Held;
         }
-        true
+        for counter in &series.counters {
+            parked.counters.remove(counter.key());
+        }
+        for distribution in &series.distributions {
+            parked.distributions.remove(distribution.key());
+        }
+        if parked.counters.is_empty() && parked.distributions.is_empty() {
+            *parked = ParkedSeries::default();
+        }
+        Settled::Free
     }
 }
 
-/// Go through the removed series: put back those with a sample since, and
-/// free those nothing refers to. `restore` registers a key again.
-pub(crate) fn settle<S: Removable>(
-    removed: &mut Vec<Arc<S>>,
-    parked: &Parked<S>,
-    restore: impl Fn(&Key),
-) {
-    removed.retain(|series| {
-        if series.changed() {
-            restore(series.key());
-            return false;
-        }
-        !parked.settled(series)
-    });
-    if removed.is_empty() {
-        removed.shrink_to_fit();
-    }
+fn take<S: Removable>(parked: &mut Set<S>, key: &Key) -> Option<Arc<S>> {
+    let series = parked.take(key)?.0;
+    series.seen().store(NEVER_SEEN, Ordering::Relaxed);
+    Some(series)
+}
+
+fn holds<S: Removable>(parked: &Set<S>, series: &Arc<S>) -> bool {
+    parked
+        .get(series.key())
+        .is_some_and(|held| Arc::ptr_eq(&held.0, series))
 }
 
 #[cfg(test)]
@@ -300,6 +366,61 @@ mod tests {
         upkeep(&metrics, start + IDLE);
         request(&metrics, "idle");
         assert_eq!(requests_of(&metrics, "idle"), Some(1));
+    }
+
+    /// Requests that come while the removed series are being freed. Whether a
+    /// key goes on from its old values or from 0, its metrics have to agree.
+    #[test]
+    fn requests_and_durations_agree_for_keys_that_return_during_the_removal() {
+        const KEYS: usize = 512;
+        const BEFORE: u64 = 5;
+        let keys: Vec<_> = (0..KEYS).map(|key| format!("key-{key}")).collect();
+        for _ in 0..5 {
+            let metrics = metrics(Some(IDLE));
+            let start = Instant::now();
+            for _ in 0..BEFORE {
+                keys.iter().for_each(|key| request(&metrics, key));
+            }
+            upkeep(&metrics, start);
+            upkeep(&metrics, start + IDLE);
+            assert_eq!(requests_of(&metrics, &keys[0]), None);
+
+            let both_ready = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    both_ready.wait();
+                    upkeep(&metrics, start + IDLE);
+                });
+                both_ready.wait();
+                keys.iter().for_each(|key| request(&metrics, key));
+            });
+            upkeep(&metrics, start + IDLE);
+
+            let rendered = metrics.render();
+            let values = |name: &str| -> HashMap<String, u64> {
+                let name = format!("{name}{{");
+                rendered
+                    .lines()
+                    .filter(|line| line.starts_with(&name))
+                    .map(|line| {
+                        let (_, key) = line.split_once("api_key_id=\"").unwrap();
+                        let key = key.split_once('"').unwrap().0.to_owned();
+                        (key, line.rsplit_once(' ').unwrap().1.parse().unwrap())
+                    })
+                    .collect()
+            };
+            let requests = values("aisix_llm_requests_total");
+            assert_eq!(requests.len(), KEYS);
+            assert!(requests.values().all(|n| [1, BEFORE + 1].contains(n)));
+            let durations = values("aisix_llm_request_duration_seconds_count");
+            assert_eq!(durations.len(), KEYS);
+            let differ: Vec<_> = keys
+                .iter()
+                .map(|key| (key, requests[key], durations[key]))
+                .filter(|(_, requests, durations)| requests != durations)
+                .collect();
+            assert!(differ.is_empty(), "{differ:?}");
+        }
     }
 
     /// The workers keep the handles of the series they write. Both the one

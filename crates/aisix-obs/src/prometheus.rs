@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use crate::idle_series::{self, Callers, Parked, Removable, NEVER_SEEN};
+use crate::idle_series::{Caller, CallerSeries, Callers, Parked, Removable, Settled, NEVER_SEEN};
 
 use crossbeam_queue::SegQueue;
 use metrics::{
@@ -97,7 +97,7 @@ impl Labels {
     }
 }
 
-struct Scalar {
+pub(crate) struct Scalar {
     labels: Labels,
     value: AtomicU64,
 }
@@ -265,7 +265,7 @@ impl Distribution {
     }
 }
 
-struct DistributionSeries {
+pub(crate) struct DistributionSeries {
     labels: Labels,
     kind: &'static str,
     pending: SegQueue<(f64, Instant)>,
@@ -437,13 +437,7 @@ struct Storage {
     distributions: DistributionBuilder,
     // Counter, gauge and histogram membership invalidate independently.
     generation: Arc<[AtomicUsize; 3]>,
-    parked: Arc<ParkedSeries>,
-}
-
-#[derive(Default)]
-struct ParkedSeries {
-    counters: Parked<Scalar>,
-    distributions: Parked<DistributionSeries>,
+    parked: Arc<Parked>,
 }
 
 impl metrics_util::registry::Storage<Key> for Storage {
@@ -454,8 +448,7 @@ impl metrics_util::registry::Storage<Key> for Storage {
     fn counter(&self, key: &Key) -> Self::Counter {
         self.generation[0].fetch_add(1, Ordering::Release);
         self.parked
-            .counters
-            .take_back(key)
+            .take_counter(key)
             .unwrap_or_else(|| Arc::new(Scalar::new(key)))
     }
     fn gauge(&self, key: &Key) -> Self::Gauge {
@@ -464,7 +457,7 @@ impl metrics_util::registry::Storage<Key> for Storage {
     }
     fn histogram(&self, key: &Key) -> Self::Histogram {
         self.generation[2].fetch_add(1, Ordering::Release);
-        if let Some(series) = self.parked.distributions.take_back(key) {
+        if let Some(series) = self.parked.take_distribution(key) {
             return series;
         }
         let (distribution, kind) = match self.distributions.get_distribution(key.name()) {
@@ -505,7 +498,7 @@ pub(crate) struct Recorder {
     descriptions: Mutex<HashMap<String, SharedString>>,
     generation: Arc<[AtomicUsize; 3]>,
     series: Mutex<Option<([usize; 3], Arc<Series>)>>,
-    parked: Arc<ParkedSeries>,
+    parked: Arc<Parked>,
     idle: Mutex<IdleSeries>,
 }
 
@@ -514,14 +507,13 @@ pub(crate) struct Recorder {
 struct IdleSeries {
     callers: Callers,
     /// Every series still parked, and some the registry has back.
-    counters: Vec<Arc<Scalar>>,
-    distributions: Vec<Arc<DistributionSeries>>,
+    removed: HashMap<Caller, CallerSeries>,
 }
 
 impl Recorder {
     pub(crate) fn new(distributions: DistributionBuilder) -> Self {
         let generation = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
-        let parked = Arc::new(ParkedSeries::default());
+        let parked = Arc::new(Parked::default());
         Self {
             registry: Registry::new(Storage {
                 distributions,
@@ -607,70 +599,89 @@ impl Recorder {
     /// `idle`, returning how many. The handles of a removed series have to
     /// be let go before [`Self::settle_removed`] can free it.
     ///
-    /// They leave one by one, so that a request never waits for more than
-    /// one of them at the registry.
+    /// They leave the registry one by one, so that a request never waits for
+    /// more than one of them there.
     pub(crate) fn remove_idle(&self, idle: Duration, now: std::time::Instant) -> usize {
         let mut state = self.idle.lock().expect("idle series");
+        let IdleSeries { callers, removed } = &mut *state;
         let series = self.series();
         for counter in series.counters.iter() {
-            state.callers.observe(&**counter, now);
+            callers.observe(&**counter, now);
         }
         for distribution in series.distributions.iter() {
-            state.callers.observe(&**distribution, now);
+            callers.observe(&**distribution, now);
         }
-        let IdleSeries {
-            callers,
-            counters,
-            distributions,
-        } = &mut *state;
-        let before = (counters.len(), distributions.len());
+        let mut leaving: HashMap<Caller, CallerSeries> = HashMap::new();
         for counter in series.counters.iter() {
-            if callers.has_left(&**counter, idle, now) && !counter.changed() {
-                self.parked.counters.park(counter.clone());
-                self.registry.delete_counter(&counter.labels.key);
-                counters.push(counter.clone());
+            if let Some(caller) = callers.left(&**counter, idle, now) {
+                let series = leaving.entry(caller).or_default();
+                series.counters.push(counter.clone());
             }
         }
         for distribution in series.distributions.iter() {
-            if callers.has_left(&**distribution, idle, now) && !distribution.changed() {
-                self.parked.distributions.park(distribution.clone());
-                self.registry.delete_histogram(&distribution.labels.key);
-                distributions.push(distribution.clone());
+            if let Some(caller) = callers.left(&**distribution, idle, now) {
+                let series = leaving.entry(caller).or_default();
+                series.distributions.push(distribution.clone());
             }
         }
         callers.forget(idle, now);
-        let removed = (counters.len() - before.0, distributions.len() - before.1);
-        // After the removal: a snapshot taken during it is not reused.
-        if removed.0 > 0 {
-            self.generation[0].fetch_add(1, Ordering::Release);
+        let mut count = 0;
+        for (caller, series) in leaving {
+            // In use since this pass began. A sample from here on is found
+            // when the series are settled.
+            if series.changed() {
+                continue;
+            }
+            self.parked.park(&series);
+            for counter in &series.counters {
+                self.registry.delete_counter(&counter.labels.key);
+            }
+            for distribution in &series.distributions {
+                self.registry.delete_histogram(&distribution.labels.key);
+            }
+            count += series.len();
+            removed.entry(caller).or_default().append(series);
         }
-        if removed.1 > 0 {
+        if count > 0 {
+            // After the removal: a snapshot taken during it is not reused.
+            self.generation[0].fetch_add(1, Ordering::Release);
             self.generation[2].fetch_add(1, Ordering::Release);
         }
-        removed.0 + removed.1
+        count
     }
 
     /// Free the removed series nothing refers to any more, and put back
-    /// those that got a sample after they were removed.
+    /// those of a caller that has been in use since: for each caller either
+    /// all of them or none.
     pub(crate) fn settle_removed(&self) {
         let mut state = self.idle.lock().expect("idle series");
-        idle_series::settle(&mut state.counters, &self.parked.counters, |key| {
-            self.registry.get_or_create_counter(key, |_| ());
-        });
-        idle_series::settle(
-            &mut state.distributions,
-            &self.parked.distributions,
-            |key| {
-                self.registry.get_or_create_histogram(key, |_| ());
-            },
-        );
+        state
+            .removed
+            .retain(|_, series| match self.parked.settle(series) {
+                Settled::Held => true,
+                Settled::Free => false,
+                Settled::InUse => {
+                    for counter in &series.counters {
+                        self.registry
+                            .get_or_create_counter(&counter.labels.key, |_| ());
+                    }
+                    for distribution in &series.distributions {
+                        self.registry
+                            .get_or_create_histogram(&distribution.labels.key, |_| ());
+                    }
+                    false
+                }
+            });
+        if state.removed.is_empty() {
+            state.removed.shrink_to_fit();
+        }
     }
 
     /// How many removed series are not freed yet.
     #[cfg(test)]
     pub(crate) fn removed_series_held(&self) -> usize {
         let idle = self.idle.lock().expect("idle series");
-        idle.counters.len() + idle.distributions.len()
+        idle.removed.values().map(CallerSeries::len).sum()
     }
 
     /// Remove one gauge. Unlike [`Self::remove_idle`] this parks nothing: a
@@ -1578,6 +1589,79 @@ mod tests {
         let output = recorder.render();
         assert!(output.contains("requests{api_key_id=\"a\"} 7\n"));
         assert!(output.contains("latency_count{api_key_id=\"a\"} 3\n"));
+    }
+
+    /// One series is still held when the others could be freed. A request
+    /// that comes then has to find all of them or none, or its count and its
+    /// duration disagree from then on.
+    #[test]
+    fn a_held_series_keeps_the_others_of_its_caller() {
+        let recorder = Recorder::new(distributions());
+        let start = std::time::Instant::now();
+        let requests = key_of("requests", &[("api_key_id", "a")]);
+        let latency = key_of("latency", &[("api_key_id", "a")]);
+        let other = key_of("requests", &[("api_key_id", "b")]);
+        counter(&recorder, &requests).increment(5);
+        counter(&recorder, &other).increment(5);
+        let held = histogram(&recorder, &latency);
+        (0..5).for_each(|_| held.record(0.2));
+        upkeep(&recorder, start);
+        assert_eq!(upkeep(&recorder, start + IDLE), 3);
+
+        assert_eq!(upkeep(&recorder, start + IDLE), 0);
+        // Those of the other caller do not wait for it.
+        assert_eq!(recorder.removed_series_held(), 2);
+        counter(&recorder, &requests).increment(1);
+        histogram(&recorder, &latency).record(0.2);
+        let output = recorder.render();
+        assert!(output.contains("requests{api_key_id=\"a\"} 6\n"));
+        assert!(output.contains("latency_count{api_key_id=\"a\"} 6\n"));
+
+        // Held, but without a request: freed as soon as it is let go.
+        drop(held);
+        upkeep(&recorder, start + IDLE);
+        assert_eq!(upkeep(&recorder, start + IDLE * 2), 2);
+        assert_eq!(upkeep(&recorder, start + IDLE * 2), 0);
+        assert_eq!(recorder.removed_series_held(), 0);
+        counter(&recorder, &requests).increment(1);
+        histogram(&recorder, &latency).record(0.2);
+        let output = recorder.render();
+        assert!(output.contains("requests{api_key_id=\"a\"} 1\n"));
+        assert!(output.contains("latency_count{api_key_id=\"a\"} 1\n"));
+    }
+
+    /// The first request of a caller that is back uses one series. Those it
+    /// does not use come back as well: the caller is in use.
+    #[test]
+    fn a_caller_back_in_time_gets_every_series_back() {
+        let start = std::time::Instant::now();
+        for registered_again in [true, false] {
+            let recorder = Recorder::new(distributions());
+            let requests = key_of("requests", &[("api_key_id", "a")]);
+            let errors = key_of("errors", &[("api_key_id", "a")]);
+            let latency = key_of("latency", &[("api_key_id", "a")]);
+            let cached = counter(&recorder, &requests);
+            cached.increment(5);
+            counter(&recorder, &errors).increment(2);
+            histogram(&recorder, &latency).record(0.2);
+            upkeep(&recorder, start);
+            assert_eq!(upkeep(&recorder, start + IDLE), 3);
+            assert_eq!(recorder.series_count(), 0);
+
+            if registered_again {
+                counter(&recorder, &requests).increment(1);
+            } else {
+                cached.increment(1);
+            }
+            drop(cached);
+            assert_eq!(upkeep(&recorder, start + IDLE), 0);
+            let output = recorder.render();
+            assert!(output.contains("requests{api_key_id=\"a\"} 6\n"));
+            assert!(output.contains("errors{api_key_id=\"a\"} 2\n"));
+            assert!(output.contains("latency_count{api_key_id=\"a\"} 1\n"));
+            assert_eq!(recorder.removed_series_held(), 0);
+            assert_eq!(upkeep(&recorder, start + IDLE * 3 / 2), 0);
+        }
     }
 
     /// Writers that keep a handle for a while, as the workers do, against
