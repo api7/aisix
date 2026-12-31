@@ -226,6 +226,9 @@ struct State {
     /// Requests in progress that have none, and are being refused.
     refused: usize,
     had_request: bool,
+    /// Over HTTP/1.1, a request was refused. The 503 says that the connection
+    /// closes, so the client sends no other request that could be lost.
+    last_refused: bool,
     /// The connection has been told to close, to make room.
     closing: bool,
     /// The connection has become a WebSocket session, which is its last
@@ -312,6 +315,7 @@ impl ConnectionLimit {
                 requests: 0,
                 refused: 0,
                 had_request: false,
+                last_refused: false,
                 closing: false,
                 upgraded: false,
                 socket_open: true,
@@ -555,6 +559,8 @@ impl Connection {
             } else {
                 place_lost = true;
             }
+        } else {
+            state.last_refused = true;
         }
         let place_lost = Arc::new(watch::Sender::new(place_lost));
         if let Some(key) = extra_key {
@@ -650,7 +656,8 @@ impl Connection {
         let mut state = self.state();
         // Over HTTP/2 the client says when it has understood that no more
         // requests are taken, so none is lost.
-        if !state.closing || state.requests > 0 || state.version == Some(Downstream::Http2) {
+        let is_http2 = state.version == Some(Downstream::Http2);
+        if !state.closing || state.requests > 0 || state.last_refused || is_http2 {
             return false;
         }
         if self.partial_request.load(Relaxed) {
@@ -1554,6 +1561,25 @@ mod tests {
         assert!(io.read(&mut [0; 64]).await.unwrap() > 0);
         drop(io);
         assert_eq!(numbers.read().requests_lost, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_got_its_503_is_not_counted_as_lost() {
+        let (limit, numbers) = worker(1);
+        let (mut client, mut io) = close_while_client_is_there(&limit);
+        client.write_all(b"POST /v1/messages").await.unwrap();
+        assert!(io.read(&mut [0; 64]).await.unwrap() > 0);
+        let connection = io.connection.clone().unwrap();
+        let busy = accept(&limit, Downstream::Http1);
+        let _request = busy.connection().request();
+        let refused = connection.request();
+        assert!(!placed(&refused));
+        client.write_all(b"the rest of it").await.unwrap();
+        assert!(io.read(&mut [0; 64]).await.unwrap() > 0);
+        drop(refused);
+        drop(io);
+        assert_eq!(numbers.read().requests_lost, 0);
+        assert_eq!(limit.places().watched.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
