@@ -68,10 +68,18 @@ pub struct OtlpHttpConfig {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
 
-    /// Fraction of requests exported as traces, from `0.0` to `1.0`.
+    /// Fraction of requests exported as traces, from `0.0` to `1.0`. A request that `sample_on_statuses` or `sample_on_min_duration_ms` selects is exported as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0, max = 1.0))]
     pub sample_rate: Option<f64>,
+
+    /// Final response statuses whose requests are exported whatever `sample_rate` leaves out. Each entry is a status such as `429` or an inclusive range such as `500-599`, from `100` to `599`. A client that disconnects early is recorded as `499`. Set `sample_rate` as well: without it every request is exported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_on_statuses: Vec<String>,
+
+    /// Duration in milliseconds from which requests are exported whatever `sample_rate` leaves out. It runs from the request's arrival to the end of the response, the last byte of a stream included. Set `sample_rate` as well: without it every request is exported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_on_min_duration_ms: Option<u32>,
 
     /// Controls whether spans include prompt and response content. `metadata_only` omits content. `full` includes content truncated by `content_max_bytes`.
     #[serde(default)]
@@ -81,6 +89,63 @@ pub struct OtlpHttpConfig {
     #[serde(default = "default_content_max_bytes")]
     #[schemars(range(min = 1, max = 1_048_576))]
     pub content_max_bytes: u32,
+}
+
+impl OtlpHttpConfig {
+    /// Whether a request that `sample_rate` leaves out may still be exported,
+    /// which shows only when it ends.
+    pub fn samples_at_end(&self) -> bool {
+        !self.sample_on_statuses.is_empty() || self.sample_on_min_duration_ms.is_some()
+    }
+
+    /// Whether a request that ended like this is exported whatever
+    /// `sample_rate` leaves out. An entry that is no status range selects
+    /// nothing: the write path refuses it, and a stored one must not cost the
+    /// exporter.
+    pub fn samples_ended(&self, status: u16, duration: std::time::Duration) -> bool {
+        self.sample_on_min_duration_ms
+            .is_some_and(|min| duration.as_millis() >= u128::from(min))
+            || self
+                .sample_on_statuses
+                .iter()
+                .filter_map(|entry| status_range(entry))
+                .any(|range| range.contains(&status))
+    }
+
+    pub(super) fn validate_sampling(&self) -> Result<(), (&'static str, String)> {
+        for entry in &self.sample_on_statuses {
+            if status_range(entry).is_none() {
+                return Err((
+                    "/sample_on_statuses",
+                    format!(
+                        "{entry:?} is neither a status from 100 to 599 nor a range of them \
+                         such as \"500-599\""
+                    ),
+                ));
+            }
+        }
+        if self.samples_at_end() && self.sample_rate.is_none() {
+            return Err((
+                "/sample_rate",
+                "required with `sample_on_statuses` or `sample_on_min_duration_ms`: without it \
+                 every request is exported. Set it to 0 to export only what they select"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `"429"` or `"500-599"`, both ends included.
+fn status_range(entry: &str) -> Option<std::ops::RangeInclusive<u16>> {
+    let status = |text: &str| {
+        let digits = text.len() == 3 && text.bytes().all(|b| b.is_ascii_digit());
+        let status = text.parse().ok().filter(|_| digits)?;
+        (100..=599).contains(&status).then_some(status)
+    };
+    let (first, last) = entry.split_once('-').unwrap_or((entry, entry));
+    let range = status(first)?..=status(last)?;
+    (!range.is_empty()).then_some(range)
 }
 
 /// Aliyun SLS PutLogs exporter configuration.
@@ -587,6 +652,48 @@ mod tests {
         // through the DP cannot change what the CP wrote.
         let v = serde_json::to_value(&e).unwrap();
         assert!(v.get("sample_rate").is_none());
+    }
+
+    #[test]
+    fn a_status_or_a_duration_selects_what_the_rate_leaves_out() {
+        let config = |rules: serde_json::Value| {
+            let mut row = serde_json::json!({"endpoint": "http://otel/v1/traces"});
+            row.as_object_mut()
+                .unwrap()
+                .extend(rules.as_object().unwrap().clone());
+            serde_json::from_value::<OtlpHttpConfig>(row).unwrap()
+        };
+        let ended = |c: &OtlpHttpConfig, status, ms| {
+            c.samples_ended(status, std::time::Duration::from_micros(ms))
+        };
+        let none = config(serde_json::json!({"sample_rate": 0}));
+        assert!(!none.samples_at_end() && !ended(&none, 500, u64::MAX));
+
+        let statuses = config(serde_json::json!({"sample_on_statuses": ["500-599", "429"]}));
+        assert!(statuses.samples_at_end());
+        for (status, expected) in [
+            (200, false),
+            (428, false),
+            (429, true),
+            (430, false),
+            (499, false),
+            (500, true),
+            (599, true),
+        ] {
+            assert_eq!(ended(&statuses, status, u64::MAX), expected, "{status}");
+        }
+
+        let slow = config(serde_json::json!({"sample_on_min_duration_ms": 1000}));
+        assert!(slow.samples_at_end());
+        assert!(!ended(&slow, 500, 999_999));
+        assert!(ended(&slow, 200, 1_000_000));
+
+        // What the write path refuses selects nothing, and hides nothing.
+        let odd = config(serde_json::json!({
+            "sample_on_statuses": ["599-500", "+50", "5xx", "", "-", "500-", "600", "503"]
+        }));
+        let selected: Vec<u16> = (0..=999).filter(|s| ended(&odd, *s, 0)).collect();
+        assert_eq!(selected, [503]);
     }
 
     #[test]

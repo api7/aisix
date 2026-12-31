@@ -13,6 +13,7 @@ import {
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
+import { surfaces } from "../harness/surfaces.js";
 import type { OpenAiUpstreamOptions, OpenAiUpstreamStep } from "../harness/upstream-openai.js";
 
 // E2E for AISIX-Cloud#1136: a request whose first attempt ends in a 504 and
@@ -34,64 +35,6 @@ const LOGSTORE = "retried-attempt-store";
 const TIMEOUT_MS = 2_000;
 const SLOW_MS = 6_000;
 
-const CHAT_BODY = {
-  id: "chatcmpl-1136",
-  object: "chat.completion",
-  created: 1,
-  model: "upstream-echo",
-  choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
-  usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
-};
-const CHAT_STREAM = [
-  JSON.stringify({
-    id: "chatcmpl-1136",
-    object: "chat.completion.chunk",
-    model: "upstream-echo",
-    choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }],
-  }),
-  JSON.stringify({
-    id: "chatcmpl-1136",
-    object: "chat.completion.chunk",
-    model: "upstream-echo",
-    choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-    usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
-  }),
-  "[DONE]",
-];
-const ANTHROPIC_BODY = {
-  id: "msg_1136",
-  type: "message",
-  role: "assistant",
-  model: "claude-3-5-haiku-20241022",
-  content: [{ type: "text", text: "ok" }],
-  stop_reason: "end_turn",
-  usage: { input_tokens: 3, output_tokens: 2 },
-};
-// One body every single-shot endpoint's response parser accepts.
-const SINGLE_SHOT_BODY = {
-  id: "video_1136",
-  object: "video",
-  status: "queued",
-  progress: 0,
-  created: 1,
-  created_at: 1,
-  model: "upstream-echo",
-  text: "ok",
-  choices: [{ index: 0, text: "ok", finish_reason: "stop" }],
-  data: [{ object: "embedding", index: 0, embedding: [0.1, 0.2], url: "https://example.com/i.png" }],
-  results: [{ index: 0, relevance_score: 0.9 }],
-  usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5, input_tokens: 3, output_tokens: 2 },
-};
-
-type Kind = "openai" | "openai-bridged-responses" | "anthropic" | "video";
-
-interface Surface {
-  label: string;
-  kind: Kind;
-  ok: OpenAiUpstreamOptions;
-  call: (model: string) => Promise<Response>;
-}
-
 const auth = { authorization: `Bearer ${CALLER_PLAINTEXT}` };
 
 describe("a retried 504 attempt stays in the usage export (AISIX-Cloud#1136)", () => {
@@ -99,115 +42,6 @@ describe("a retried 504 attempt stays in the usage export (AISIX-Cloud#1136)", (
   let app: SpawnedApp | undefined;
   let sls: MockSls | undefined;
   const upstreams: OpenAiUpstream[] = [];
-
-  const json =
-    (path: string, body: (model: string) => Record<string, unknown>) =>
-    (model: string): Promise<Response> =>
-      fetch(`${app!.proxyUrl}${path}`, {
-        method: "POST",
-        headers: { ...auth, "content-type": "application/json" },
-        body: JSON.stringify(body(model)),
-      });
-  const multipart =
-    (path: string, file: string, fields: Record<string, string> = {}) =>
-    (model: string): Promise<Response> => {
-      const form = new FormData();
-      form.set("model", model);
-      for (const [k, v] of Object.entries(fields)) form.set(k, v);
-      form.set(file, new Blob([new Uint8Array([0x49, 0x44, 0x33])], { type: "application/octet-stream" }), "f.bin");
-      return fetch(`${app!.proxyUrl}${path}`, { method: "POST", headers: auth, body: form });
-    };
-
-  const chat = (stream: boolean) =>
-    json("/v1/chat/completions", (model) => ({ model, stream, messages: [{ role: "user", content: "hi" }] }));
-  const messages = (stream: boolean) =>
-    json("/v1/messages", (model) => ({
-      model,
-      stream,
-      max_tokens: 16,
-      messages: [{ role: "user", content: "hi" }],
-    }));
-  const responses = (stream: boolean) => json("/v1/responses", (model) => ({ model, stream, input: "hi" }));
-
-  const surfaces: Surface[] = [
-    { label: "chat", kind: "openai", ok: { nonStreamBody: CHAT_BODY }, call: chat(false) },
-    { label: "chat-stream", kind: "openai", ok: { streamEvents: CHAT_STREAM }, call: chat(true) },
-    { label: "messages-bridged", kind: "openai", ok: { nonStreamBody: CHAT_BODY }, call: messages(false) },
-    { label: "messages-bridged-stream", kind: "openai", ok: { streamEvents: CHAT_STREAM }, call: messages(true) },
-    { label: "messages-native", kind: "anthropic", ok: { nonStreamBody: ANTHROPIC_BODY }, call: messages(false) },
-    {
-      label: "responses-bridged",
-      kind: "openai-bridged-responses",
-      ok: { nonStreamBody: CHAT_BODY },
-      call: responses(false),
-    },
-    {
-      label: "responses-bridged-stream",
-      kind: "openai-bridged-responses",
-      ok: { streamEvents: CHAT_STREAM },
-      call: responses(true),
-    },
-    {
-      label: "count_tokens",
-      kind: "anthropic",
-      ok: { nonStreamBody: { input_tokens: 3 } },
-      call: json("/v1/messages/count_tokens", (model) => ({ model, messages: [{ role: "user", content: "hi" }] })),
-    },
-    {
-      label: "completions",
-      kind: "openai",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: json("/v1/completions", (model) => ({ model, prompt: "hi" })),
-    },
-    {
-      label: "embeddings",
-      kind: "openai",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: json("/v1/embeddings", (model) => ({ model, input: "hi" })),
-    },
-    {
-      label: "rerank",
-      kind: "openai",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: json("/v1/rerank", (model) => ({ model, query: "q", documents: ["a", "b"] })),
-    },
-    {
-      label: "images-generations",
-      kind: "openai",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: json("/v1/images/generations", (model) => ({ model, prompt: "a cat" })),
-    },
-    {
-      label: "images-edits",
-      kind: "openai",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: multipart("/v1/images/edits", "image", { prompt: "a hat" }),
-    },
-    {
-      label: "audio-transcriptions",
-      kind: "openai",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: multipart("/v1/audio/transcriptions", "file"),
-    },
-    {
-      label: "audio-translations",
-      kind: "openai",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: multipart("/v1/audio/translations", "file"),
-    },
-    {
-      label: "audio-speech",
-      kind: "openai",
-      ok: { rawBody: "ID3-whole-audio", rawContentType: "audio/mpeg" },
-      call: json("/v1/audio/speech", (model) => ({ model, input: "hello", voice: "alloy" })),
-    },
-    {
-      label: "videos",
-      kind: "video",
-      ok: { nonStreamBody: SINGLE_SHOT_BODY },
-      call: json("/v1/videos", (model) => ({ model, prompt: "a boat" })),
-    },
-  ];
 
   // The first attempt's two shapes of 504.
   // The first attempt's two shapes of 504, and the status its row carries.
@@ -225,6 +59,7 @@ describe("a retried 504 attempt stays in the usage export (AISIX-Cloud#1136)", (
   const cases = surfaces.flatMap((s) =>
     failures.map(([failure, failedStatus, step]) => ({
       ...s,
+      needs: s.model,
       failure,
       failedStatus,
       step,
@@ -261,20 +96,18 @@ describe("a retried 504 attempt stays in the usage export (AISIX-Cloud#1136)", (
       // First request fails, every later one is served.
       const upstream = await startOpenAiUpstream({ ...c.ok, scriptedResponses: [c.step(c.ok)] });
       upstreams.push(upstream);
-      const base =
-        c.kind === "anthropic" || c.kind === "video" ? upstream.baseUrl : `${upstream.baseUrl}/v1`;
       const pk = await seed.createProviderKey({
         display_name: `${c.model}-pk`,
         api_key: "sk-mock",
-        api_base: base,
-        ...(c.kind === "anthropic" ? { provider: "anthropic", adapter: "anthropic" } : {}),
-        ...(c.kind === "openai-bridged-responses" ? { apis: {} } : {}),
+        api_base: c.needs.root ? upstream.baseUrl : `${upstream.baseUrl}/v1`,
+        ...c.needs.key,
       });
       await seed.createModel({
         display_name: c.model,
-        provider: c.kind === "anthropic" ? "anthropic" : "openai",
-        model_name: c.kind === "anthropic" ? "claude-3-5-haiku-20241022" : "upstream-echo",
+        provider: "openai",
+        model_name: "upstream-echo",
         provider_key_id: pk.id,
+        ...c.needs.row,
         retries: 1,
         timeout: TIMEOUT_MS,
         stream_timeout: TIMEOUT_MS,
@@ -311,7 +144,7 @@ describe("a retried 504 attempt stays in the usage export (AISIX-Cloud#1136)", (
 
   test.concurrent.for(cases)("$label, first attempt $failure: both attempts are exported", { timeout: 60_000 }, async (c, ctx) => {
     if (!etcdReachable || !app || !sls) return ctx.skip();
-    const res = await c.call(c.model);
+    const res = await c.call(app.proxyUrl, auth, c.model);
     const text = await res.text();
     expect(res.status, `${c.label}: ${text}`).toBe(200);
     const requestId = res.headers.get("x-aisix-request-id") ?? "";

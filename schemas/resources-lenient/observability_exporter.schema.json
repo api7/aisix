@@ -304,8 +304,21 @@
           },
           "type": "array"
         },
+        "sample_on_min_duration_ms": {
+          "description": "Duration in milliseconds from which requests are exported whatever `sample_rate` leaves out. It runs from the request's arrival to the end of the response, the last byte of a stream included. Set `sample_rate` as well: without it every request is exported.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sample_on_statuses": {
+          "description": "Final response statuses whose requests are exported whatever `sample_rate` leaves out. Each entry is a status such as `429` or an inclusive range such as `500-599`, from `100` to `599`. A client that disconnects early is recorded as `499`. Set `sample_rate` as well: without it every request is exported.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "sample_rate": {
-          "description": "Fraction of requests exported as traces, from `0.0` to `1.0`.",
+          "description": "Fraction of requests exported as traces, from `0.0` to `1.0`. A request that `sample_on_statuses` or `sample_on_min_duration_ms` selects is exported as well.",
           "format": "double",
           "maximum": 1.0,
           "minimum": 0.0,

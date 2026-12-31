@@ -692,7 +692,10 @@ pub fn validate_pricing(value: &Value) -> Result<(), SchemaError> {
 
 pub fn validate_observability_exporter(value: &Value) -> Result<(), SchemaError> {
     match validate(&SCHEMAS.observability_exporter, value) {
-        Ok(()) => validate_exporter_sse_debug(value),
+        Ok(()) => {
+            validate_exporter_sse_debug(value)?;
+            validate_exporter_sampling(value)
+        }
         Err(err) => Err(name_unknown_fields(
             "observability_exporter",
             &SCHEMAS.observability_exporter,
@@ -886,6 +889,27 @@ pub fn validate_id_signing_key_lenient(value: &Value) -> Result<(), SchemaError>
 pub fn validate_observability_exporter_lenient(value: &Value) -> Result<(), SchemaError> {
     validate(&LENIENT_SCHEMAS.observability_exporter, value)?;
     validate_exporter_sse_debug(value)
+}
+
+/// Write path only: a stored exporter with a rule that selects nothing, or
+/// one its rate makes pointless, still loads.
+fn validate_exporter_sampling(value: &Value) -> Result<(), SchemaError> {
+    use super::observability_exporter::{ExporterKind, ObservabilityExporter};
+    let invalid = |message: String| SchemaError {
+        path: "/".to_owned(),
+        message,
+    };
+    let exporter: ObservabilityExporter =
+        serde_json::from_value(value.clone()).map_err(|err| invalid(err.to_string()))?;
+    let ExporterKind::OtlpHttp(config) = &exporter.kind else {
+        return Ok(());
+    };
+    config
+        .validate_sampling()
+        .map_err(|(path, message)| SchemaError {
+            path: path.to_owned(),
+            message,
+        })
 }
 
 fn validate_exporter_sse_debug(value: &Value) -> Result<(), SchemaError> {
@@ -2664,6 +2688,7 @@ pub fn observability_exporter_root_schema(strict: bool) -> Value {
                 continue;
             };
             let is_object_store = branch_kind(branch_obj) == Some("object_store");
+            let is_otlp_http = branch_kind(branch_obj) == Some("otlp_http");
 
             let props = branch_obj
                 .entry("properties".to_string())
@@ -2682,6 +2707,13 @@ pub fn observability_exporter_root_schema(strict: bool) -> Value {
                             .entry(key.to_string())
                             .or_insert_with(|| v.clone());
                     }
+                }
+                // Write path only, like the header names above: a stored rule
+                // that says nothing must not take the exporter with it.
+                if strict && is_otlp_http {
+                    props_obj["sample_on_statuses"]["items"]["pattern"] =
+                        json!("^[1-5][0-9]{2}(-[1-5][0-9]{2})?$");
+                    props_obj["sample_on_min_duration_ms"]["minimum"] = json!(1);
                 }
             }
 
@@ -5187,6 +5219,65 @@ mod tests {
             "endpoint": "grpc://api.honeycomb.io:4317"
         });
         assert!(validate_observability_exporter(&v).is_err());
+    }
+
+    /// Refused where it is written, naming the field; loaded where it is
+    /// stored already.
+    #[test]
+    fn exporter_sampling_rules_are_strict_on_write_and_lenient_on_load() {
+        let exporter = |rules: Value| {
+            let mut row = json!({
+                "name": "x", "kind": "otlp_http", "endpoint": "https://otel.example/v1/traces",
+            });
+            row.as_object_mut()
+                .unwrap()
+                .extend(rules.as_object().unwrap().clone());
+            row
+        };
+        for accepted in [
+            json!({"sample_rate": 0, "sample_on_statuses": ["500-599", "429"]}),
+            json!({"sample_rate": 0.01, "sample_on_min_duration_ms": 1}),
+            json!({"sample_rate": 1, "sample_on_statuses": ["100-599"], "sample_on_min_duration_ms": 30000}),
+            json!({"sample_on_statuses": []}),
+        ] {
+            let row = exporter(accepted);
+            validate_observability_exporter(&row).unwrap();
+            validate_observability_exporter_lenient(&row).unwrap();
+        }
+        for (refused, field) in [
+            (json!({"sample_on_statuses": ["500-599"]}), "/sample_rate"),
+            (json!({"sample_on_min_duration_ms": 3000}), "/sample_rate"),
+            (
+                json!({"sample_rate": 0, "sample_on_statuses": ["599-500"]}),
+                "/sample_on_statuses",
+            ),
+            (
+                json!({"sample_rate": 0, "sample_on_statuses": ["500", "600"]}),
+                "/sample_on_statuses",
+            ),
+            (
+                json!({"sample_rate": 0, "sample_on_statuses": ["99"]}),
+                "/sample_on_statuses",
+            ),
+            (
+                json!({"sample_rate": 0, "sample_on_statuses": ["5xx"]}),
+                "/sample_on_statuses",
+            ),
+            (
+                json!({"sample_rate": 0, "sample_on_statuses": [""]}),
+                "/sample_on_statuses",
+            ),
+            (
+                json!({"sample_rate": 0, "sample_on_min_duration_ms": 0}),
+                "/sample_on_min_duration_ms",
+            ),
+        ] {
+            let row = exporter(refused);
+            let err = validate_observability_exporter(&row).unwrap_err();
+            assert!(err.path.starts_with(field), "{row}: {err}");
+            validate_observability_exporter_lenient(&row).unwrap();
+            serde_json::from_value::<crate::models::ObservabilityExporter>(row).unwrap();
+        }
     }
 
     #[test]

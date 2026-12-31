@@ -61,7 +61,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::metrics::Metrics;
-use crate::sampling::RequestSampling;
+use crate::sampling::{HeldRecord, RequestSampling, Verdict};
 use crate::sink::is_mcp;
 use crate::sink::{
     build_object_store_sink, resolve_datadog_credential, resolve_sls_credential, AliyunSlsSink,
@@ -121,6 +121,58 @@ struct FanOutInner {
     service_name: std::sync::OnceLock<String>,
     sse_sessions: parking_lot::Mutex<HashMap<String, SseDebugSession>>,
     sse_queue: Arc<tokio::sync::Semaphore>,
+    /// The upstream answers that records held for the end of their request
+    /// may keep. Apart from the exporters' own queues, so that an outage with
+    /// many retried requests leaves those to the records that are exported.
+    held_content: Arc<tokio::sync::Semaphore>,
+}
+
+/// What [`FanOutInner::held_content`] admits, in bytes.
+const HELD_CONTENT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// What one usage event exports.
+#[derive(Clone, Copy)]
+struct Export<'a> {
+    event: &'a Arc<UsageEvent>,
+    content: Option<&'a CapturedContent>,
+    /// The content was left out: `content` only tells that there was some.
+    content_omitted: bool,
+    trace: Option<&'a crate::trace::TraceEmission>,
+    facts: Option<&'a Arc<crate::genai::SpanFacts>>,
+    sse: Option<&'a SseExport>,
+}
+
+/// An [`Export`] that waits for the end of its request.
+pub(crate) struct OtlpRecord {
+    event: Arc<UsageEvent>,
+    content: Option<CapturedContent>,
+    content_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    content_omitted: bool,
+    trace: Option<crate::trace::TraceEmission>,
+    facts: Option<Arc<crate::genai::SpanFacts>>,
+    sse: Option<SseExport>,
+}
+
+impl OtlpRecord {
+    fn export(&self) -> Export<'_> {
+        Export {
+            event: &self.event,
+            content: self.content.as_ref(),
+            content_omitted: self.content_omitted,
+            trace: self.trace.as_ref(),
+            facts: self.facts.as_ref(),
+            sse: self.sse.as_ref(),
+        }
+    }
+}
+
+impl std::fmt::Debug for OtlpRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtlpRecord")
+            .field("request_id", &self.event.request_id)
+            .field("attempt_index", &self.event.attempt_index)
+            .finish_non_exhaustive()
+    }
 }
 
 struct SseDebugSession {
@@ -176,6 +228,7 @@ impl OtlpHttpFanOut {
                 service_name: std::sync::OnceLock::new(),
                 sse_sessions: Default::default(),
                 sse_queue: Arc::new(tokio::sync::Semaphore::new(32 * 1024 * 1024)),
+                held_content: Arc::new(tokio::sync::Semaphore::new(HELD_CONTENT_MAX_BYTES)),
             }),
         }
     }
@@ -366,13 +419,18 @@ impl OtlpHttpFanOut {
         exporters: I,
     ) where
         I: IntoIterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
+        I::IntoIter: Clone,
     {
         self.fan_out_with_sse(event, content, trace, facts, None, None, exporters);
     }
 
     /// `sampling` is the decision taken when the request arrived. Without one
     /// (a record that belongs to no request, such as a batch's), the current
-    /// rate decides on the event's own id.
+    /// settings decide on the event alone.
+    ///
+    /// An exporter that goes by how the request ends gets the records before
+    /// the last one together with it, or none at all: until then they are
+    /// held on `sampling`.
     #[allow(clippy::too_many_arguments)]
     pub fn fan_out_with_sse<'a, I>(
         &self,
@@ -380,12 +438,96 @@ impl OtlpHttpFanOut {
         content: Option<&CapturedContent>,
         trace: Option<&crate::trace::TraceEmission>,
         facts: Option<&Arc<crate::genai::SpanFacts>>,
-        sse: Option<&SseExport>,
+        sse: Option<SseExport>,
         sampling: Option<&RequestSampling>,
         exporters: I,
     ) where
         I: IntoIterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
+        I::IntoIter: Clone,
     {
+        let exporters = exporters.into_iter();
+        // The span of the whole request leaves with the record that ends it,
+        // and that record's status is the request's.
+        let whole = sampling.zip(trace.and_then(|trace| trace.server_span()));
+        if let Some((sampling, span)) = whole {
+            let took = span.end_unix_nano.saturating_sub(span.start_unix_nano);
+            for held in sampling.end(event.status_code, Duration::from_nanos(took)) {
+                self.release(&held, sampling, exporters.clone());
+            }
+        }
+        let export = Export {
+            event,
+            content,
+            content_omitted: false,
+            trace,
+            facts,
+            sse: sse.as_ref(),
+        };
+        let waiting = self.export(export, sampling, exporters.clone());
+        let Some(sampling) = sampling.filter(|_| !waiting.is_empty()) else {
+            return;
+        };
+        let mut record = OtlpRecord {
+            event: Arc::clone(event),
+            content: content.cloned(),
+            content_permit: None,
+            content_omitted: false,
+            trace: trace.cloned(),
+            facts: facts.cloned(),
+            sse,
+        };
+        self.bound_held_content(&mut record);
+        if let Some(late) = sampling.hold(HeldRecord { record, waiting }) {
+            self.release(&late, sampling, exporters);
+        }
+    }
+
+    /// Hand a held record to the exporters that waited for it and get it.
+    fn release<'a>(
+        &self,
+        held: &HeldRecord,
+        sampling: &RequestSampling,
+        exporters: impl Iterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
+    ) {
+        let waited = exporters.filter(|e| held.waiting.contains(&e.id));
+        self.export(held.record.export(), Some(sampling), waited);
+    }
+
+    /// Hold room for what a held record alone keeps in memory of its content,
+    /// the upstream's answer, or leave the content out when there is none. The
+    /// prompt is shared with the request, which is still running.
+    fn bound_held_content(&self, record: &mut OtlpRecord) {
+        let Some(content) = &mut record.content else {
+            return;
+        };
+        let output = content.output.as_ref().map_or(0, |o| o.text_bytes());
+        let bytes = (content.response.len() + output).min(HELD_CONTENT_MAX_BYTES);
+        match Arc::clone(&self.inner.held_content).try_acquire_many_owned(bytes as u32) {
+            Ok(permit) => record.content_permit = Some(permit),
+            Err(_) => {
+                *content = CapturedContent::new("", "", 0);
+                record.content_omitted = true;
+            }
+        }
+    }
+
+    /// Enqueue `export` for every exporter that gets it, and return the ids of
+    /// those that get it only if the request ends in a way they select.
+    fn export<'a>(
+        &self,
+        export: Export<'_>,
+        sampling: Option<&RequestSampling>,
+        exporters: impl Iterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
+    ) -> Vec<String> {
+        let Export {
+            event,
+            content,
+            content_omitted,
+            trace,
+            facts,
+            sse,
+        } = export;
+        let mut waiting = Vec::new();
         let settled;
         let ttl = event.settled_cache_creation_ttl();
         let requested_model = crate::usage::clip_model_name(&event.requested_model);
@@ -418,14 +560,26 @@ impl OtlpHttpFanOut {
             // exporters in the loop still see the event). One decision holds
             // for every event of a request, so all its attempt spans drop or
             // ship together.
-            if let ExporterKind::OtlpHttp(cfg) = &exp.kind {
-                let drawn = match sampling {
-                    Some(sampling) => sampling.draws(entry),
-                    None => otlp_should_sample(cfg.sample_rate, &event.request_id),
-                };
-                if !drawn && !capture.as_ref().is_some_and(|(_, mode, _)| mode.is_full()) {
-                    continue;
+            let verdict = match (sampling, &exp.kind) {
+                (Some(sampling), _) => sampling.verdict(entry),
+                (None, ExporterKind::OtlpHttp(cfg))
+                    if !otlp_should_sample(cfg.sample_rate, &event.request_id)
+                        && !cfg.samples_ended(
+                            event.status_code,
+                            Duration::from_millis(event.upstream_latency_ms.into()),
+                        ) =>
+                {
+                    Verdict::Drop
                 }
+                _ => Verdict::Export,
+            };
+            if verdict != Verdict::Export
+                && !capture.as_ref().is_some_and(|(_, mode, _)| mode.is_full())
+            {
+                if verdict == Verdict::Wait {
+                    waiting.push(entry.id.clone());
+                }
+                continue;
             }
             // Keyed by resource id and rebuilt when a dashboard edit changes
             // how it delivers.
@@ -443,7 +597,12 @@ impl OtlpHttpFanOut {
             let selects_headers =
                 !exp.request_headers.is_empty() || !exp.upstream_response_headers.is_empty();
             let mut record = content_record(&exp.kind, event, content, trace, facts)
-                .map(|record| {
+                .map(|mut record| {
+                    if content_omitted {
+                        let record = Arc::make_mut(&mut record);
+                        record.content = None;
+                        record.content_omitted = Some("queue_capacity");
+                    }
                     if selects_headers {
                         Arc::new(Arc::unwrap_or_clone(record).with_exporter_headers(
                             &exp.request_headers,
@@ -501,6 +660,7 @@ impl OtlpHttpFanOut {
             }
             handle.try_enqueue(record);
         }
+        waiting
     }
 
     /// Stop pipelines for exporters no longer present in `live` (the current
@@ -2351,7 +2511,7 @@ mod tests {
             None,
             None,
             None,
-            Some(&observed),
+            Some(observed),
             None,
             [&ResourceEntry::new("disabled", exporter, 1)],
         );
@@ -2953,6 +3113,8 @@ mod tests {
             endpoint: "https://x/v1/traces".into(),
             headers: Default::default(),
             sample_rate: None,
+            sample_on_statuses: vec![],
+            sample_on_min_duration_ms: None,
             content_mode,
             content_max_bytes: max_bytes,
         })
@@ -3233,6 +3395,8 @@ mod tests {
             endpoint: "https://x/v1/traces".into(),
             headers: Default::default(),
             sample_rate: None,
+            sample_on_statuses: vec![],
+            sample_on_min_duration_ms: None,
             content_mode: SlsContentMode::MetadataOnly,
             content_max_bytes: 128 * 1024,
         };
@@ -4370,6 +4534,290 @@ mod tests {
         // …and delivered nothing: shutdown drained every pipeline, so
         // anything enqueued would have been flushed by now.
         assert!(zero_srv.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Requests against exporters that go by how they end. Every record
+    /// carries its place in the request as its attempt index.
+    mod by_the_end {
+        use super::*;
+        use crate::trace::{SpanEmit, SpanId, SpanRole, TraceEmission, TraceId};
+
+        const SEC: u64 = 1_000_000_000;
+
+        struct Receiver(wiremock::MockServer);
+
+        impl Receiver {
+            async fn start() -> Self {
+                let server = wiremock::MockServer::builder().start().await;
+                wiremock::Mock::given(wiremock::matchers::method("POST"))
+                    .respond_with(wiremock::ResponseTemplate::new(200))
+                    .mount(&server)
+                    .await;
+                Self(server)
+            }
+
+            fn exporter(&self, name: &str, more: Value) -> ResourceEntry<ObservabilityExporter> {
+                let mut row = serde_json::json!({
+                    "name": name, "kind": "otlp_http",
+                    "endpoint": format!("{}/{name}", self.0.uri()),
+                });
+                for (key, value) in more.as_object().unwrap() {
+                    row[key] = value.clone();
+                }
+                ResourceEntry::new(name, serde_json::from_value(row).unwrap(), 1)
+            }
+
+            /// `exporter/attempt` of every record delivered, with the
+            /// upstream answer it carries.
+            async fn got(&self) -> Vec<(String, Option<String>)> {
+                let mut got = Vec::new();
+                for post in self.0.received_requests().await.unwrap() {
+                    let body: Value = serde_json::from_slice(&post.body).unwrap();
+                    for span in body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                        .as_array()
+                        .unwrap()
+                    {
+                        let attribute = |key: &str| {
+                            let all = span["attributes"].as_array().unwrap();
+                            let found = all.iter().find(|a| a["key"] == key)?;
+                            let value = found["value"].as_object().unwrap().values().next();
+                            Some(value.unwrap().as_str().unwrap().to_owned())
+                        };
+                        let Some(attempt) = attribute("aisix.attempt_index") else {
+                            continue;
+                        };
+                        got.push((
+                            format!("{}/{attempt}", &post.url.path()[1..]),
+                            attribute("aisix.content.response")
+                                .or(attribute("aisix.content_omitted")),
+                        ));
+                    }
+                }
+                got.sort();
+                got
+            }
+
+            async fn names(&self) -> Vec<String> {
+                self.got().await.into_iter().map(|(name, _)| name).collect()
+            }
+        }
+
+        fn arrived(exporters: &[ResourceEntry<ObservabilityExporter>]) -> RequestSampling {
+            let table = aisix_core::ResourceTable::default();
+            for exporter in exporters {
+                table.insert(exporter.clone());
+            }
+            RequestSampling::at_arrival("req", table.rows()).unwrap()
+        }
+
+        /// One record of the request: the last one when `took` tells how long
+        /// the request ran.
+        fn emit(
+            fan_out: &OtlpHttpFanOut,
+            sampling: &RequestSampling,
+            exporters: &[ResourceEntry<ObservabilityExporter>],
+            (attempt, status, took): (u32, u16, Option<u64>),
+            answer: &str,
+        ) {
+            let event = UsageEvent {
+                attempt_index: attempt,
+                status_code: status,
+                ..sample_event()
+            };
+            let span = |role, end| SpanEmit {
+                role,
+                span_id: SpanId::random(),
+                parent_span_id: None,
+                start_unix_nano: SEC,
+                end_unix_nano: SEC + end,
+            };
+            let trace = TraceEmission {
+                trace_id: TraceId::random(),
+                remote_flags: None,
+                tracestate: None,
+                spans: std::iter::once(span(SpanRole::Attempt, SEC))
+                    .chain(took.map(|took| span(SpanRole::Server, took)))
+                    .collect(),
+            };
+            fan_out.fan_out_with_sse(
+                &Arc::new(event),
+                Some(&CapturedContent::new("prompt", answer, 1024)),
+                Some(&trace),
+                None,
+                None,
+                Some(sampling),
+                exporters,
+            );
+        }
+
+        #[tokio::test]
+        async fn a_request_is_exported_whole_or_not_at_all_and_only_once() {
+            let rules = |receiver: &Receiver| {
+                [
+                    receiver.exporter("failed", serde_json::json!({"sample_rate": 0, "sample_on_statuses": ["500-599"]})),
+                    receiver.exporter("slow", serde_json::json!({"sample_rate": 0, "sample_on_min_duration_ms": 1500})),
+                    receiver.exporter("both", serde_json::json!({"sample_rate": 0, "sample_on_statuses": ["502"], "sample_on_min_duration_ms": 1500})),
+                    receiver.exporter("all", serde_json::json!({"sample_rate": 1, "sample_on_statuses": ["502"], "sample_on_min_duration_ms": 1})),
+                    receiver.exporter("none", serde_json::json!({"sample_rate": 0})),
+                ]
+            };
+            let whole = |names: &[&str]| -> Vec<String> {
+                let mut all: Vec<_> = names
+                    .iter()
+                    .flat_map(|name| (0..3).map(move |i| format!("{name}/{i}")))
+                    .collect();
+                all.sort();
+                all
+            };
+            for (status, took, expected) in [
+                // Its failed attempts do not make a rescued request a failure.
+                (200, SEC, whole(&["all"])),
+                (200, SEC * 3 / 2, whole(&["all", "both", "slow"])),
+                (502, SEC, whole(&["all", "both", "failed"])),
+                (502, 2 * SEC, whole(&["all", "both", "failed", "slow"])),
+                (499, SEC, whole(&["all"])),
+            ] {
+                let receiver = Receiver::start().await;
+                let exporters = rules(&receiver);
+                let sampling = arrived(&exporters);
+                let fan_out = OtlpHttpFanOut::new();
+                emit(&fan_out, &sampling, &exporters, (0, 503, None), "");
+                emit(&fan_out, &sampling, &exporters, (1, 500, None), "");
+                let first: Vec<_> = fan_out.exporter_stats().into_keys().collect();
+                assert_eq!(first, ["all"], "only a drawn request leaves at once");
+                emit(&fan_out, &sampling, &exporters, (2, status, Some(took)), "");
+                fan_out.shutdown().await;
+                assert_eq!(receiver.names().await, expected, "{status} {took}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_record_that_comes_after_the_end_goes_by_it() {
+            for (status, expected) in [(500, vec!["e/0", "e/1"]), (200, vec![])] {
+                let receiver = Receiver::start().await;
+                let exporters = [receiver.exporter(
+                    "e",
+                    serde_json::json!({"sample_rate": 0, "sample_on_statuses": ["500"]}),
+                )];
+                let sampling = arrived(&exporters);
+                let fan_out = OtlpHttpFanOut::new();
+                emit(&fan_out, &sampling, &exporters, (0, status, Some(SEC)), "");
+                emit(&fan_out, &sampling, &exporters, (1, 200, None), "");
+                fan_out.shutdown().await;
+                assert_eq!(receiver.names().await, expected);
+            }
+        }
+
+        /// What was held is exported by the settings at the end, apart from
+        /// the sampling itself, which stays as the request found it.
+        #[tokio::test]
+        async fn held_records_leave_by_the_settings_at_the_end() {
+            let receiver = Receiver::start().await;
+            let rules = serde_json::json!({
+                "sample_rate": 0, "sample_on_statuses": ["500"], "content_mode": "full",
+            });
+            let names = ["kept", "closed", "off", "deleted"];
+            let before = names.map(|name| receiver.exporter(name, rules.clone()));
+            let sampling = arrived(&before);
+            let fan_out = OtlpHttpFanOut::new();
+            emit(&fan_out, &sampling, &before, (0, 503, None), "secret");
+
+            let after = [
+                receiver.exporter("kept", {
+                    let mut edited = rules.clone();
+                    edited["sample_on_statuses"] = serde_json::json!(["429"]);
+                    edited
+                }),
+                receiver.exporter("closed", {
+                    let mut edited = rules.clone();
+                    edited["content_mode"] = "metadata_only".into();
+                    edited
+                }),
+                receiver.exporter("off", {
+                    let mut edited = rules.clone();
+                    edited["enabled"] = false.into();
+                    edited
+                }),
+            ];
+            emit(&fan_out, &sampling, &after, (1, 500, Some(SEC)), "secret");
+            fan_out.shutdown().await;
+            let secret = Some("secret".to_owned());
+            assert_eq!(
+                receiver.got().await,
+                [
+                    ("closed/0".to_owned(), None),
+                    ("closed/1".to_owned(), None),
+                    ("kept/0".to_owned(), secret.clone()),
+                    ("kept/1".to_owned(), secret),
+                ]
+            );
+        }
+
+        /// The answers of failed attempts are held within a limit of their
+        /// own. Past it the record stays, and tells what is missing.
+        #[tokio::test]
+        async fn what_is_held_is_bounded_and_let_go_with_the_request() {
+            let receiver = Receiver::start().await;
+            let exporters = [receiver.exporter(
+                "e",
+                serde_json::json!({
+                    "sample_rate": 0, "sample_on_statuses": ["500"], "content_mode": "full",
+                }),
+            )];
+            let fan_out = OtlpHttpFanOut::new();
+            let room = || fan_out.inner.held_content.available_permits();
+
+            let sampling = arrived(&exporters);
+            emit(&fan_out, &sampling, &exporters, (0, 503, None), "answer");
+            assert_eq!(room(), HELD_CONTENT_MAX_BYTES - "answer".len());
+            // A request whose end is never told.
+            drop(sampling);
+            assert_eq!(room(), HELD_CONTENT_MAX_BYTES);
+
+            let taken = (HELD_CONTENT_MAX_BYTES - "answer".len()) as u32;
+            let others = fan_out.inner.held_content.try_acquire_many(taken).unwrap();
+            let sampling = arrived(&exporters);
+            emit(&fan_out, &sampling, &exporters, (0, 503, None), "answer");
+            emit(&fan_out, &sampling, &exporters, (1, 503, None), "answer");
+            emit(
+                &fan_out,
+                &sampling,
+                &exporters,
+                (2, 500, Some(SEC)),
+                "answer",
+            );
+            drop(others);
+            assert_eq!(room(), HELD_CONTENT_MAX_BYTES);
+            fan_out.shutdown().await;
+            let got = |name: &str, text: &str| (name.to_owned(), Some(text.to_owned()));
+            assert_eq!(
+                receiver.got().await,
+                [
+                    got("e/0", "answer"),
+                    got("e/1", "queue_capacity"),
+                    got("e/2", "answer"),
+                ]
+            );
+        }
+
+        /// A batch's row belongs to no request and goes by itself.
+        #[tokio::test]
+        async fn a_record_without_a_request_goes_by_its_own_status() {
+            let receiver = Receiver::start().await;
+            let rules = |status: &str| serde_json::json!({"sample_rate": 0, "sample_on_statuses": [status]});
+            let exporters = [
+                receiver.exporter("ok", rules("200")),
+                receiver.exporter("failed", rules("500")),
+            ];
+            let fan_out = OtlpHttpFanOut::new();
+            let event = UsageEvent {
+                status_code: 200,
+                ..sample_event()
+            };
+            fan_out.fan_out(&Arc::new(event), None, None, None, &exporters);
+            fan_out.shutdown().await;
+            assert_eq!(receiver.names().await, ["ok/0"]);
+        }
     }
 
     #[tokio::test]

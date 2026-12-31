@@ -674,6 +674,11 @@ pub struct TraceEmission {
 }
 
 impl TraceEmission {
+    /// The span of the whole request, on the emission that ends it only.
+    pub fn server_span(&self) -> Option<&SpanEmit> {
+        self.spans.iter().find(|span| span.role == SpanRole::Server)
+    }
+
     /// The event's carrier span — the one the encoder attaches the usage
     /// event's full attribute set to: the attempt span (sent or not) when
     /// present, else the logical span, else the SERVER span.

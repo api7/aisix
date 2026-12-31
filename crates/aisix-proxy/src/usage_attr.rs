@@ -1823,7 +1823,7 @@ pub(crate) fn emit_usage(
                     exported_content.as_ref(),
                     emission.as_ref(),
                     facts.as_ref(),
-                    diagnostics.as_ref(),
+                    diagnostics,
                     sampling.as_deref(),
                     exporters.iter().map(Arc::as_ref),
                 );
@@ -1844,7 +1844,7 @@ pub(crate) fn emit_usage(
                 content,
                 emission.as_ref(),
                 facts.as_ref(),
-                diagnostics.as_ref(),
+                diagnostics,
                 sampling.map(Arc::as_ref),
                 exporters.iter().map(Arc::as_ref),
             );
