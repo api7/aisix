@@ -1609,17 +1609,12 @@ fn emit_a2a_usage_counted(
     }
     // As with MCP: an agent call has no model and no ProviderKey, so the
     // attribution labels are the placeholder (AISIX-Cloud#1317).
-    // Opt-in content capture, on the same terms as every other endpoint: only
-    // an exporter configured for full content sees the words, and they never
-    // travel to the control plane — the usage event carries counts only. The
-    // captured text is the message parts, not the JSON-RPC envelopes, so it
-    // reads as a prompt and a completion rather than as protocol scaffolding.
-    let sampling = trace.and_then(|trace| trace.sampling());
-    let captured = crate::usage_attr::content_cap_for(
+    let captured = capture_text(
         &state.snapshot.load(),
-        sampling.map(std::sync::Arc::as_ref),
-    )
-    .map(|cap| CapturedContent::new(&call.text.request, &response_text, cap as usize));
+        trace.map(|trace| &**trace),
+        &call.text.request,
+        &response_text,
+    );
     crate::usage_attr::emit_usage(
         state,
         snap,
@@ -1633,9 +1628,46 @@ fn emit_a2a_usage_counted(
     );
 }
 
+/// Opt-in content capture, on the same terms as every other endpoint: only
+/// an exporter configured for full content sees the words, and they never
+/// travel to the control plane — the usage event carries counts only. The
+/// captured text is the message parts, not the JSON-RPC envelopes, so it
+/// reads as a prompt and a completion rather than as protocol scaffolding.
+fn capture_text(
+    snap: &aisix_core::AisixSnapshot,
+    trace: Option<&aisix_obs::RequestTraceBundle>,
+    request: &str,
+    response: &str,
+) -> Option<CapturedContent> {
+    let sampling = trace.and_then(|trace| trace.sampling());
+    crate::usage_attr::content_cap_for(snap, sampling.map(std::sync::Arc::as_ref))
+        .map(|cap| CapturedContent::new(request, response, cap as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_is_captured_only_for_a_request_an_exporter_records() {
+        for (rate, captured) in [(0, false), (1, true)] {
+            let snap = aisix_core::AisixSnapshot::new();
+            let row = serde_json::json!({
+                "name": "e", "kind": "otlp_http", "endpoint": "http://127.0.0.1:9",
+                "content_mode": "full", "sample_rate": rate,
+            });
+            snap.observability_exporters
+                .insert(aisix_core::ResourceEntry::new(
+                    "e",
+                    serde_json::from_value(row).unwrap(),
+                    1,
+                ));
+            let trace = aisix_obs::RequestTraceBundle::new(None);
+            crate::usage_attr::decide_sampling(&snap, "req", Some(&trace));
+            let text = capture_text(&snap, Some(&trace), "asked", "answered");
+            assert_eq!(text.is_some(), captured, "rate {rate}");
+        }
+    }
 
     #[test]
     fn error_status_maps_transport_errors_to_502() {

@@ -50,7 +50,10 @@ impl RequestSampling {
         let ExporterKind::OtlpHttp(now) = &exporter.value.kind else {
             return true;
         };
-        let at_arrival = self.exporters.iter().find(|e| e.id == exporter.id);
+        let at_arrival = self
+            .exporters
+            .iter()
+            .find(|e| e.id == exporter.id && e.value.enabled);
         let rate = match at_arrival.map(|e| &e.value.kind) {
             Some(ExporterKind::OtlpHttp(then)) => then.sample_rate,
             _ => now.sample_rate,
@@ -155,11 +158,16 @@ mod tests {
         let at = |rate: f64| exporter("edited", json!({"sample_rate": rate}));
         assert!(!arrived("req", &[at(0.0)]).draws(&at(1.0)));
         assert!(arrived("req", &[at(1.0)]).draws(&at(0.0)));
-        // An exporter added meanwhile has only its own rate to go by.
+        // An exporter added or enabled meanwhile has only its own rate to go by.
         let other = exporter("other", json!({}));
-        let sampling = arrived("req", &[other]);
-        assert!(sampling.draws(&at(1.0)));
-        assert!(!sampling.draws(&at(0.0)));
+        let off = |rate: f64| exporter("edited", json!({"sample_rate": rate, "enabled": false}));
+        for found in [vec![other.clone()], vec![other, off(1.0)]] {
+            assert!(!arrived("req", &found).draws(&at(0.0)));
+        }
+        let other = exporter("other", json!({}));
+        for found in [vec![other.clone()], vec![other, off(0.0)]] {
+            assert!(arrived("req", &found).draws(&at(1.0)));
+        }
     }
 
     #[test]

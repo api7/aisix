@@ -463,6 +463,40 @@ describe("DashScope Fun-ASR native tasks", () => {
     }
   });
 
+  test("a sampling rate edited during a later task of a connection applies from the next task on", async ctx => {
+    if (!app) return ctx.skip();
+    const sampled = await startMockOtlp();
+    const client = await openFunAsr(app.proxyUrl, caller);
+    try {
+      const live = async (name: string) => {
+        await seed.createApiKey({ key_hash: keyHash(name), allowed_models: ["cn"] });
+        const probe = new ProxyClient(app.proxyUrl, name);
+        await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+      };
+      const row = { name: "asr-edited", kind: "otlp_http", endpoint: sampled.url };
+      const exporter = await seed.createObservabilityExporter({ ...row, sample_rate: 1 });
+      await live("sk-asr-rate-1");
+      await recognize(client, "cn");
+
+      const id = randomUUID();
+      client.ws.send(JSON.stringify(runTask(id, "cn")));
+      expect((await client.frame()).header).toMatchObject({ task_id: id, event: "task-started" });
+      await seed.update("observability_exporters", exporter.id, { ...row, sample_rate: 0 });
+      await live("sk-asr-rate-0");
+      client.ws.send(JSON.stringify({ header: { action: "finish-task", task_id: id }, payload: { input: {} } }));
+      while ((await client.frame()).header.event !== "task-finished");
+      const next = await recognize(client, "cn");
+
+      const of = (task: string) => sampled.spans.filter(s => s.attributes["gen_ai.response.id"] === task);
+      await usage(next.id);
+      await waitConfigPropagation(async () => of(id).length > 0);
+      expect(of(next.id)).toHaveLength(0);
+    } finally {
+      client.ws.close();
+      await sampled.close();
+    }
+  });
+
   test("rejects a guardrail-blocked command before the upstream handshake", async ctx => {
     if (!app) return ctx.skip();
     const client = await openFunAsr(app.proxyUrl, caller);

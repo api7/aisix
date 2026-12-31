@@ -10421,7 +10421,7 @@ data: [DONE]\n\n",
     async fn an_unsampled_request_collects_nothing_for_an_exporter() {
         use axum::extract::FromRequestParts as _;
 
-        async fn collected(more: serde_json::Value) -> (bool, Option<u32>, String) {
+        async fn collected(more: serde_json::Value) -> (bool, Option<u32>, String, bool) {
             let mut row = serde_json::json!({
                 "name": "e", "kind": "otlp_http", "endpoint": "http://127.0.0.1:9",
                 "content_mode": "full", "content_max_bytes": 4096,
@@ -10452,8 +10452,12 @@ data: [DONE]\n\n",
                     attribution::sse_request().is_some(),
                     usage_attr::content_cap(&state.snapshot.load()),
                     format!("stream {} seed {:?}", request.stream, request.seed),
+                    attribution::handle().unwrap(),
                 ));
-                Response::new(Body::empty())
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap()
             };
             let request = Request::builder()
                 .method("POST")
@@ -10464,11 +10468,17 @@ data: [DONE]\n\n",
                 record_request_telemetry(state, request, handler)
             })
             .await;
-            found.await.unwrap()
+            let (sse, cap, request, cell) = found.await.unwrap();
+            (sse, cap, request, cell.captures_stream_output())
         }
 
-        let everything = (true, Some(4096), "stream true seed Some(7)".to_owned());
-        let nothing = (false, None, "stream true seed None".to_owned());
+        let everything = (
+            true,
+            Some(4096),
+            "stream true seed Some(7)".to_owned(),
+            true,
+        );
+        let nothing = (false, None, "stream true seed None".to_owned(), false);
         let debug_until = |expires_at: chrono::DateTime<chrono::Utc>| {
             serde_json::json!({"sample_rate": 0, "sse_debug": {
                 "expires_at": expires_at, "conditions": [], "sample_rate": 1,

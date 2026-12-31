@@ -714,7 +714,8 @@ pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
     content_cap_for(snap, crate::attribution::sampling().as_deref())
 }
 
-/// [`content_cap`] for a request whose cell is out of reach.
+/// [`content_cap`] for a request whose cell is out of reach, or without
+/// `sampling` whatever request it is.
 pub(crate) fn content_cap_for(
     snap: &AisixSnapshot,
     sampling: Option<&aisix_obs::RequestSampling>,
@@ -789,13 +790,14 @@ pub(crate) fn mask_unparsed_request(
 
 /// A route can already know its rejection before it needs the request body.
 /// Under full export, keep the available prefix without letting the read or
-/// its result change that rejection.
+/// its result change that rejection. The access log reports the size of what
+/// was read, so whether it is read does not depend on the request's sampling.
 pub(crate) async fn note_rejected_request_body(
     snap: &AisixSnapshot,
     body: axum::body::Body,
     request_body_limit: usize,
 ) {
-    let Some(cap) = content_cap(snap).map(|cap| cap as usize) else {
+    let Some(cap) = content_cap_for(snap, None).map(|cap| cap as usize) else {
         return;
     };
     if let Some(captured) = capture_rejected_request_body(body, cap, request_body_limit).await {

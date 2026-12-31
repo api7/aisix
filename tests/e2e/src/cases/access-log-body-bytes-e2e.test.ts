@@ -11,6 +11,7 @@ import {
   type OpenAiUpstream,
   type SpawnedApp,
 } from "../harness/index.js";
+import { startMockOtlp } from "../harness/otlp-mock.js";
 
 // E2E: the access-log line reports how many request-body bytes the gateway
 // read and how many response-body bytes it handed to the server. Every
@@ -386,4 +387,36 @@ describe("the access log reports request and response body sizes", () => {
       expect(numField(line, "response_body_bytes"), line).toBe(r.received);
     });
   }
+
+  // A route that refuses a request before its body is read still reads it
+  // under a full-content export. The line must not tell whether the
+  // exporter's rate took the request. Last, because the exporter stays.
+  test("a refused body is counted whatever rate an exporter samples at", async (ctx) => {
+    if (!etcdReachable || !app) return ctx.skip();
+    const otlp = await startMockOtlp();
+    try {
+      const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+      const exporter = { name: "bytes-otlp", kind: "otlp_http", endpoint: otlp.url, content_mode: "full" };
+      const id = randomUUID();
+      const refused = [
+        ["/a2a/bytes-nope", { jsonrpc: "2.0", id: 1, method: "message/send", params: {} }],
+        ["/v1beta/models/bytes-chat:streamGenerateContent", { contents: [] }],
+      ] as const;
+      for (const sample_rate of [1, 0]) {
+        await seed.update("observability_exporters", id, { ...exporter, sample_rate });
+        const marker = `sk-bytes-rate-${sample_rate}`;
+        await seed.createApiKey({ key_hash: sha256(marker), allowed_models: ["*"] });
+        const probe = new ProxyClient(app.proxyUrl, marker);
+        await waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+        for (const [path, body] of refused) {
+          const r = await send("POST", path, JSON.stringify(body));
+          expect(r.status, r.text).toBeGreaterThanOrEqual(400);
+          const line = await lineFor(r.requestId, `the ${path} line`);
+          expect(numField(line, "request_body_bytes"), `rate ${sample_rate}: ${line}`).toBe(r.sent);
+        }
+      }
+    } finally {
+      await otlp.close();
+    }
+  }, 30_000);
 });

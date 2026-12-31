@@ -1023,6 +1023,11 @@ impl RequestAttribution {
         self.bodies.capturing_output.store(true, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn captures_stream_output(&self) -> bool {
+        self.lock().stream_output.is_some()
+    }
+
     pub(crate) fn observe_response_output(&self, data: &[u8]) {
         if !self.bodies.capturing_output.load(Ordering::Relaxed) {
             return;
