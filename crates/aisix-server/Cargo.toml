@@ -46,7 +46,6 @@ aisix-cache = { path = "../aisix-cache", features = ["redis"] }
 tokio.workspace = true
 axum.workspace = true
 hyper.workspace = true
-futures.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 # Unused in code; carries the h2 floor the drain's GOAWAY depends on.
@@ -113,6 +112,7 @@ fips = [
 ]
 
 [dev-dependencies]
+futures.workspace = true
 tempfile = "3"
 # An HTTP/2 client, so the accept loop's retirement behaviour can be
 # asserted against a real peer rather than inspected.

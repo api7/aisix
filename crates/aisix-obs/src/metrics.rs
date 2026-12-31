@@ -153,12 +153,10 @@ pub const M_PROXY_CONNECTIONS: &str = "aisix_proxy_connections";
 /// The connections each proxy worker may hold open
 /// (`proxy.max_connections_per_worker`).
 pub const M_PROXY_CONNECTIONS_LIMIT: &str = "aisix_proxy_connections_limit";
-/// What a proxy worker did because of its limit, by `worker` and
-/// `result`: `refused_503` (requests on connections it had no place for),
+/// What a proxy worker did because of its limit, by `worker` and `result`:
 /// `idle_closed` (idle connections closed to make room, from 15/16 of the
-/// limit on) and
-/// `closed_without_answer` (connections closed because even the places that
-/// answer 503 were taken).
+/// limit on) and `rejected` (new connections closed at once, because every
+/// place was taken and none was idle).
 pub const M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL: &str = "aisix_proxy_connections_over_limit_total";
 pub const M_PROXY_REQUESTS_TOTAL: &str = "aisix_proxy_requests_total";
 pub const M_PROXY_FAILED_REQUESTS_TOTAL: &str = "aisix_proxy_failed_requests_total";
@@ -1349,11 +1347,12 @@ impl Metrics {
             if let Some(limit) = limit {
                 metrics::gauge!(M_MEMORY_LIMIT_BYTES).set(limit as f64);
             }
-            crate::memory::for_each_runtime(|name, handle, alive_tasks| {
+            crate::memory::for_each_runtime(|name, handle| {
+                let m = handle.metrics();
                 metrics::gauge!(M_RUNTIME_ALIVE_TASKS, "runtime" => name.to_owned())
-                    .set(alive_tasks as f64);
+                    .set(m.num_alive_tasks() as f64);
                 metrics::gauge!(M_RUNTIME_GLOBAL_QUEUE_DEPTH, "runtime" => name.to_owned())
-                    .set(handle.metrics().global_queue_depth() as f64);
+                    .set(m.global_queue_depth() as f64);
             });
             let component = |name: &'static str, entries: Option<u64>, bytes: Option<u64>| {
                 if let Some(entries) = entries {
@@ -1644,7 +1643,7 @@ impl Metrics {
     /// handle of a removed series. What a worker records until its task has
     /// run is not lost, see [`crate::idle_series`].
     fn let_go_of_removed() {
-        crate::memory::for_each_runtime(|_, runtime, _| {
+        crate::memory::for_each_runtime(|_, runtime| {
             runtime.spawn(async { drop(WORKER_CACHE.take()) });
         });
     }
@@ -4323,8 +4322,8 @@ mod tests {
         workers[1].set_open(30, 20);
         render();
         workers[1].set_open(3, 2);
-        workers[1].count_refused();
-        workers[1].count_refused();
+        workers[1].count_rejected();
+        workers[1].count_rejected();
         workers[1].count_idle_closed();
         let out = render();
         for line in [
@@ -4332,10 +4331,9 @@ mod tests {
             r#"aisix_proxy_connections{worker="1",state="busy"} 3"#,
             r#"aisix_proxy_connections{worker="1",state="idle"} 2"#,
             "aisix_proxy_connections_limit 2048",
-            r#"aisix_proxy_connections_over_limit_total{worker="1",result="refused_503"} 2"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="rejected"} 2"#,
             r#"aisix_proxy_connections_over_limit_total{worker="1",result="idle_closed"} 1"#,
-            r#"aisix_proxy_connections_over_limit_total{worker="1",result="closed_without_answer"} 0"#,
-            r#"aisix_proxy_connections_over_limit_total{worker="0",result="refused_503"} 0"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="0",result="rejected"} 0"#,
         ] {
             assert!(out.lines().any(|l| l == line), "{line} missing in:\n{out}");
         }

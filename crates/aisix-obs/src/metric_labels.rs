@@ -65,7 +65,7 @@ pub static METRIC_VARIABLES: &[MetricVariable] = &[
     variable!("policy_name", "The name of that same rate-limit policy, or the same missing-policy value as policy_id."),
     variable!("reason", "The bounded reason code defined by the emitting authentication, guardrail, configuration, or exporter metric."),
     variable!("method", "The authentication method used for the credential decision."),
-    variable!("result", "The authentication, guardrail execution, heap-profile dump, or secret read result, as defined by the metric. On proxy connections over the limit: refused_503 for a request answered with 503, idle_closed for an idle connection closed to make room, closed_without_answer for a connection closed because no answer could be given either."),
+    variable!("result", "The authentication, guardrail execution, heap-profile dump, or secret read result, as defined by the metric. On proxy connections over the limit: idle_closed for an idle connection closed to make room, rejected for a new connection closed at once because no place was free."),
     variable!("store", "The name of the secret store that was read, or unknown when a reference names none."),
     variable!("guardrail", "The configured guardrail name."),
     variable!("kind", "The guardrail kind on guardrail metrics, or the resource kind on configuration metrics."),

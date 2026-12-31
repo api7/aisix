@@ -14,10 +14,9 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use aisix_obs::memory::LocalTask;
 use axum::body::{Body, Bytes, HttpBody};
 use http_body::Frame;
 use hyper::body::Buf;
@@ -255,18 +254,7 @@ impl AsyncWrite for DownstreamIo {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
-        if (self.limited.as_ref()).is_some_and(|limited| limited.lingers()) {
-            let mut thrown_away = [std::mem::MaybeUninit::uninit(); 4096];
-            loop {
-                let mut buf = ReadBuf::uninit(&mut thrown_away);
-                ready!(self.as_mut().poll_read(cx, &mut buf))?;
-                if buf.filled().is_empty() {
-                    break;
-                }
-            }
-        }
-        Poll::Ready(Ok(()))
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
@@ -344,24 +332,6 @@ impl Drop for Answer {
 #[derive(Clone)]
 pub(crate) struct StreamExecutor {
     pub(crate) write_stall: Option<Duration>,
-    /// On the proxy's listeners.
-    pub(crate) connection: Option<Arc<connection_limit::Connection>>,
-}
-
-impl StreamExecutor {
-    /// A stream is served ahead of the requests in progress as long as its
-    /// connection is.
-    fn spawn(&self, stream: impl Future<Output = ()> + Send + 'static) {
-        if (self.connection.as_ref()).is_some_and(|connection| connection.is_arriving()) {
-            let alive = LocalTask::new();
-            tokio::task::spawn_local(async move {
-                let _alive = alive;
-                stream.await;
-            });
-        } else {
-            tokio::spawn(stream);
-        }
-    }
 }
 
 impl<F> hyper::rt::Executor<F> for StreamExecutor
@@ -370,11 +340,11 @@ where
 {
     fn execute(&self, stream: F) {
         let Some(limit) = self.write_stall else {
-            self.spawn(stream);
+            tokio::spawn(stream);
             return;
         };
         let watch = Arc::new(StreamWatch::default());
-        self.spawn(async move {
+        tokio::spawn(async move {
             tokio::select! {
                 biased;
                 () = async {

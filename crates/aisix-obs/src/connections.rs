@@ -18,12 +18,11 @@ pub struct WorkerConnections {
     /// The busy connections in the upper half, the idle ones in the lower, so
     /// that nobody reads the two of different moments.
     open: AtomicU64,
-    refused: AtomicU64,
     idle_closed: AtomicU64,
-    closed_without_answer: AtomicU64,
+    rejected: AtomicU64,
 }
 
-/// What one worker's numbers are now. The last three only grow.
+/// What one worker's numbers are now. The last two only grow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectionReading {
     pub worker: usize,
@@ -35,13 +34,10 @@ pub struct ConnectionReading {
     /// Connections that wait for a request, also those that have not had one
     /// yet.
     pub idle: u64,
-    /// Requests answered with 503 because their connection had no place.
-    pub refused: u64,
     /// Idle connections that were closed to make room.
     pub idle_closed: u64,
-    /// Connections closed without an answer, because the extra places that
-    /// answer 503 were all taken too.
-    pub closed_without_answer: u64,
+    /// New connections that were closed at once, because no place was free.
+    pub rejected: u64,
 }
 
 static WORKERS: Mutex<Vec<Arc<WorkerConnections>>> = Mutex::new(Vec::new());
@@ -70,9 +66,8 @@ impl WorkerConnections {
             worker,
             limit,
             open: AtomicU64::new(0),
-            refused: AtomicU64::new(0),
             idle_closed: AtomicU64::new(0),
-            closed_without_answer: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
         }
     }
 
@@ -83,9 +78,8 @@ impl WorkerConnections {
             limit: self.limit,
             busy: open >> 32,
             idle: open & u64::from(u32::MAX),
-            refused: self.refused.load(Relaxed),
             idle_closed: self.idle_closed.load(Relaxed),
-            closed_without_answer: self.closed_without_answer.load(Relaxed),
+            rejected: self.rejected.load(Relaxed),
         }
     }
 
@@ -94,16 +88,12 @@ impl WorkerConnections {
         self.open.store((busy as u64) << 32 | idle as u64, Relaxed);
     }
 
-    pub fn count_refused(&self) {
-        self.refused.fetch_add(1, Relaxed);
-    }
-
     pub fn count_idle_closed(&self) {
         self.idle_closed.fetch_add(1, Relaxed);
     }
 
-    pub fn count_closed_without_answer(&self) {
-        self.closed_without_answer.fetch_add(1, Relaxed);
+    pub fn count_rejected(&self) {
+        self.rejected.fetch_add(1, Relaxed);
     }
 }
 
@@ -115,11 +105,10 @@ impl ConnectionReading {
 
     /// What happened because of the limit, by the name the metric
     /// and the log use for it.
-    pub fn over_limit(&self) -> [(&'static str, u64); 3] {
+    pub fn over_limit(&self) -> [(&'static str, u64); 2] {
         [
-            ("refused_503", self.refused),
             ("idle_closed", self.idle_closed),
-            ("closed_without_answer", self.closed_without_answer),
+            ("rejected", self.rejected),
         ]
     }
 }

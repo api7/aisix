@@ -798,8 +798,9 @@ pub struct ProxyConfig {
     ///
     /// From 15/16 of the limit on, each new connection makes the worker close
     /// some of those that have been idle longest. If none is idle once the
-    /// limit is reached, requests on the new connection are answered with 503
-    /// and `Retry-After: 1`. `/livez` and `/readyz` are answered either way.
+    /// limit is reached, the new connection is closed at once, before anything
+    /// is read from it, and without an answer. That holds for a health probe
+    /// of a proxy listener too.
     ///
     /// Must be at least 1. There is no value for "no limit".
     ///

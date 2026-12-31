@@ -92,8 +92,7 @@ impl Service<Request> for BeforeRouting {
     }
 }
 
-/// `record_request_telemetry` around `enforce_request_body_limit`, for a
-/// request whose connection has a place (see `over_limit`). See
+/// `record_request_telemetry` around `enforce_request_body_limit`. See
 /// `apply_shared_proxy_layers`.
 #[derive(Clone)]
 pub(crate) struct RequestLayers<S> {
@@ -128,9 +127,6 @@ where
         let ready = self.clone();
         let Self { state, mut inner } = std::mem::replace(self, ready);
         Box::pin(async move {
-            if let Some(over) = crate::OverConnectionLimit::of(&request) {
-                return Ok(over.refuse(&state, &request));
-            }
             let handler = |request| async move {
                 let Ok(response) = inner.call(request).await;
                 response

@@ -422,10 +422,6 @@ pub enum ProxyError {
     /// `downstream.request_body_stall_timeout_secs` (RFC 9110 §15.5.9).
     #[error("no request body data arrived for {timeout_secs} seconds")]
     RequestBodyStalled { timeout_secs: u64 },
-    /// The worker that accepted the connection has no place for it
-    /// (`proxy.max_connections_per_worker`).
-    #[error("the gateway has reached its connection limit; try again later")]
-    ConnectionLimitReached,
     #[error(transparent)]
     RateLimit(#[from] RateLimitError),
     /// A policy-layer rate-limit rejection carrying the offending
@@ -588,7 +584,6 @@ impl ProxyError {
             ProxyError::BudgetUnverified => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             ProxyError::RequestBodyStalled { .. } => StatusCode::REQUEST_TIMEOUT,
-            ProxyError::ConnectionLimitReached => StatusCode::SERVICE_UNAVAILABLE,
             ProxyError::RateLimit(_) => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::PolicyRateLimit { .. } => StatusCode::TOO_MANY_REQUESTS,
             ProxyError::Bridge(b) => {
@@ -645,7 +640,6 @@ impl ProxyError {
             ProxyError::WebSocketUpgradeRequired { .. } => "websocket_upgrade_required",
             ProxyError::RequestTooLarge { .. } => "invalid_request_error",
             ProxyError::RequestBodyStalled { .. } => "invalid_request_error",
-            ProxyError::ConnectionLimitReached => "overloaded_error",
             ProxyError::ProviderUnavailable => "provider_unavailable",
             // A gateway-side dependency failed, like `JwksUnavailable`;
             // `error.code` carries the distinction.
@@ -701,9 +695,6 @@ impl ProxyError {
             // body carries (prd-09b §5.8 retry_after_seconds), so the
             // header and body agree — SDKs back off on the header.
             ProxyError::BudgetExceeded(r) => r.retry_after_seconds,
-            // The shortest wait the header can say: a place is free again
-            // as soon as any connection has nothing to do.
-            ProxyError::ConnectionLimitReached => Some(1),
             // Forward an upstream 429's Retry-After hint so SDK clients
             // back off on the provider's actual cool-down instead of a
             // default. The hint is parsed into `UpstreamStatus.retry_after`
@@ -766,7 +757,6 @@ impl ProxyError {
         match self {
             ProxyError::BudgetExceeded(r) => env.with_code("budget_exceeded").with_budget(r),
             ProxyError::BudgetUnverified => env.with_code("budget_unverified"),
-            ProxyError::ConnectionLimitReached => env.with_code("connection_limit_exceeded"),
             // Attribution for policy-layer 429s (AISIX-Cloud#892): the
             // OpenAI envelope names the offending policy. The Anthropic
             // envelope keeps its strict {type,message} shape.
