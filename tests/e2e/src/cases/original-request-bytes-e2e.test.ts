@@ -353,10 +353,10 @@ describe.each([MESSAGES, RESPONSES, CHAT])("the client's own request on $path", 
     upstream!.received.length = 0;
   });
 
-  const send = async (body: string) => {
+  const send = async (body: string, contentType = "application/json") => {
     const res = await fetch(`${app!.proxyUrl}${surface.path}`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${CALLER}` },
+      headers: { "content-type": contentType, authorization: `Bearer ${CALLER}` },
       body,
     });
     return { status: res.status, text: await res.text() };
@@ -387,6 +387,16 @@ describe.each([MESSAGES, RESPONSES, CHAT])("the client's own request on $path", 
     expect(answer.text).toContain('"ok"');
     expect(got()).toEqual([renamed(request, "plain", "up-plain")]);
   });
+
+  test.each(["application/json; charset=utf-8", "application/json;charset=UTF-8"])(
+    "reaches the upstream as it was written with the content type %s",
+    async (contentType) => {
+      const request = surface.request("plain", "hello");
+      const answer = await send(request, contentType);
+      expect(answer.status, answer.text).toBe(200);
+      expect(got()).toEqual([renamed(request, "plain", "up-plain")]);
+    },
+  );
 
   test("goes from one upstream to the next, to each under its own model name", async () => {
     const request = surface.request("group", "hello");
