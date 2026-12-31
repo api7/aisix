@@ -18,10 +18,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::extract::Request;
 use axum::http;
-use axum::middleware::Next;
-use axum::response::Response;
 use regex::Regex;
 
 use aisix_core::UrlRewriteRule;
@@ -69,13 +67,9 @@ pub fn compile(rules: &[UrlRewriteRule]) -> Arc<[CompiledRewrite]> {
         .collect()
 }
 
-/// Middleware: apply the first matching rewrite rule to the request path.
-pub async fn rewrite_request_uri(
-    State(state): State<ProxyState>,
-    mut request: Request,
-    next: Next,
-) -> Response {
-    let host = crate::host::inbound_host(&request);
+/// Apply the first matching rewrite rule to the request path.
+pub fn rewrite_request_uri(state: &ProxyState, request: &mut Request) {
+    let host = crate::host::inbound_host(request);
     let fired = state.url_rewrites.iter().find_map(|rule| {
         if let Some(hosts) = &rule.hosts {
             if !host
@@ -109,7 +103,6 @@ pub async fn rewrite_request_uri(
             }
         }
     }
-    next.run(request).await
 }
 
 /// `uri` with its path replaced by `new_path`, query preserved. A rule that
@@ -241,6 +234,68 @@ mod tests {
         assert_eq!(get(router.clone(), "/legacy/other").await, 404);
         // The canonical path keeps working alongside the legacy one.
         assert_eq!(get(router, "/livez").await, 200);
+    }
+
+    /// Every answer passes the layers around the router and around its routes,
+    /// one that no handler gave included, and with the path rewritten first.
+    #[tokio::test]
+    async fn every_answer_carries_the_headers_of_every_layer() {
+        use tower::ServiceExt;
+
+        let router = router_with_rules(vec![rule("^/old/(.*)$", "/$1")]);
+        for prefix in ["", "/old"] {
+            for (method, path, expected, allow) in [
+                ("GET", "/livez", 200, None),
+                ("GET", "/no/such/path", 404, None),
+                ("GET", "/v1/chat/completions", 405, Some("POST")),
+                ("POST", "/v1/chat/completions", 401, None),
+            ] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("{prefix}{path}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let response = router.clone().oneshot(request).await.unwrap();
+                let header = |name| response.headers().get(name).map(|v| v.to_str().unwrap());
+                let case = format!("{method} {prefix}{path}");
+                assert_eq!(response.status(), expected, "{case}");
+                assert_eq!(header("allow"), allow, "{case}");
+                assert_eq!(
+                    header("x-aisix-request-id").map(str::len),
+                    Some(36),
+                    "{case}"
+                );
+                assert!(
+                    header("server").is_some_and(|v| v.starts_with("AISIX/")),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The answer to HEAD has its `content-length` in front of the request id
+    /// with rewrites and behind it without them, as it always had.
+    #[tokio::test]
+    async fn an_answer_to_head_keeps_the_order_of_its_headers() {
+        use tower::ServiceExt;
+
+        let (length, id) = ("content-length", "x-aisix-request-id");
+        for (rules, expected) in [
+            (vec![], [id, length]),
+            (vec![rule("^/old/", "/")], [length, id]),
+        ] {
+            let request = Request::head("/livez")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = router_with_rules(rules).oneshot(request).await.unwrap();
+            let names: Vec<_> = response
+                .headers()
+                .keys()
+                .map(|name| name.as_str())
+                .filter(|name| [length, id].contains(name))
+                .collect();
+            assert_eq!(names, expected);
+        }
     }
 
     #[tokio::test]

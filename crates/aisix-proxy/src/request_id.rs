@@ -1,6 +1,7 @@
-use axum::extract::{ConnectInfo, Request, State};
+use std::future::Future;
+
+use axum::extract::{ConnectInfo, Request};
 use axum::http::{HeaderName, HeaderValue};
-use axum::middleware::Next;
 use axum::response::Response;
 use tracing::Instrument as _;
 use uuid::Uuid;
@@ -195,10 +196,10 @@ fn http_version_label(version: axum::http::Version) -> &'static str {
 /// Response-body streams (SSE) are polled after this middleware returns,
 /// so they fall outside the span. Generators that moderate streamed
 /// output re-attach it explicitly — see `chat::build_sse_stream`.
-pub(crate) async fn ensure_request_id(
-    State(state): State<ProxyState>,
+pub(crate) async fn ensure_request_id<F: Future<Output = Response>>(
+    state: &ProxyState,
     mut request: Request,
-    next: Next,
+    next: impl FnOnce(Request) -> F,
 ) -> Response {
     let id = request
         .extensions()
@@ -243,7 +244,7 @@ pub(crate) async fn ensure_request_id(
         // is rendered quoted and escaped, so it cannot forge one.
         span.record("downstream_request_id", downstream);
     }
-    let mut response = next.run(request).instrument(span).await;
+    let mut response = async { next(request).await }.instrument(span).await;
 
     // If the handler already stamped the header (from the same id), keep
     // it; otherwise stamp it here so no response is ever without one.
@@ -374,6 +375,8 @@ mod tests {
     use aisix_core::snapshot::SnapshotHandle;
     use aisix_core::{AisixSnapshot, ProxyConfig, RequestIdConfig};
     use aisix_gateway::Hub;
+    use axum::extract::State;
+    use axum::middleware::Next;
     use axum::response::IntoResponse;
     use axum::routing::get;
     use axum::Router;
@@ -390,6 +393,15 @@ mod tests {
         assert_eq!(http_version_label(axum::http::Version::HTTP_10), "1.0");
         assert_eq!(http_version_label(axum::http::Version::HTTP_09), "0.9");
         assert_eq!(http_version_label(axum::http::Version::HTTP_3), "3");
+    }
+
+    /// The function under test as a middleware of a router.
+    async fn ensure_request_id(
+        State(state): State<ProxyState>,
+        request: Request,
+        next: Next,
+    ) -> Response {
+        super::ensure_request_id(&state, request, |request| next.run(request)).await
     }
 
     fn state_accepting(accept_headers: &[&str]) -> ProxyState {

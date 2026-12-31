@@ -69,13 +69,13 @@
 //!   route can never shadow `/v1/*`, `/mcp`, or `/a2a`. A no-match request
 //!   keeps the pre-existing plain 404, `/passthrough/*` included — that
 //!   namespace is claimed by explicit routes like any other.
-//! - [`host_dispatch`] — a **pre-routing** middleware (after URL rewriting in
-//!   `build_router`). A request whose `Host` matches an enabled route's
+//! - [`host_dispatch`] — the **pre-routing** probe (after URL rewriting, see
+//!   `layers::BeforeRouting`). A request whose `Host` matches an enabled route's
 //!   `hosts` was never addressed to this gateway's own API, so it must not
 //!   fall into a typed route that happens to share the path (forward-proxy
 //!   traffic: a TLS-terminating device delivers e.g.
 //!   `Host: api.githubcopilot.com` with its original path). On a host
-//!   match the middleware dispatches straight to [`entry`]. Existing
+//!   match the request is dispatched straight to [`entry`]. Existing
 //!   path mounts for Gemini generation also take this path, preserving
 //!   their routing and authentication when the gateway is upgraded.
 //!
@@ -104,7 +104,6 @@ use aisix_obs::AccessLog;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use percent_encoding::percent_decode;
 use url::Url;
@@ -173,46 +172,40 @@ const DESCRIBES_RELAYED_BODY: &[&str] = &["content-encoding", "content-length", 
 /// `true` when any enabled route's `hosts` matches the request's inbound
 /// host. The cheap pre-routing probe [`host_dispatch`] uses to decide
 /// whether the request belongs to a foreign-host route at all.
-fn has_host_match(snapshot: &aisix_core::AisixSnapshot, host: Option<&str>) -> bool {
-    let Some(host) = host else { return false };
+///
+/// The request's host is only read when a route asks for one.
+fn has_host_match(snapshot: &aisix_core::AisixSnapshot, req: &Request) -> bool {
+    let mut host = None;
     snapshot
         .passthrough_routes
         .entries()
         .iter()
-        .any(|e| e.value.enabled && e.value.matches_host(host))
+        .filter(|e| e.value.enabled && e.value.hosts.is_some())
+        .any(|e| {
+            host.get_or_insert_with(|| inbound_host(req))
+                .as_deref()
+                .is_some_and(|host| e.value.matches_host(host))
+        })
 }
 
 #[derive(Clone)]
 pub(crate) struct PassthroughDispatch;
 
-/// Pre-routing middleware: dispatch foreign-host traffic to the entry
-/// stack before the typed router can match on the path. See the module
-/// doc. The dispatch target is a layered router carrying the same shared
-/// per-request layers as the main stack (body limits, in-flight/cancel
-/// telemetry, the Server-header override) — calling the bare handler here
-/// would silently exempt foreign-host traffic from all of them.
-pub async fn host_dispatch(
-    State((state, entry_stack)): State<(ProxyState, axum::Router)>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+/// Whether `req` is foreign-host traffic, which goes to the entry stack
+/// before the typed router can match on the path. See the module doc. A
+/// request it claims is marked as such for the layers behind it.
+pub(crate) fn host_dispatch(state: &ProxyState, req: &mut Request) -> bool {
     let snapshot = state.snapshot.load();
     let path = req.uri().path();
-    let matched = has_host_match(&snapshot, inbound_host(&req).as_deref())
+    let matched = has_host_match(&snapshot, req)
         || (req.method() == axum::http::Method::POST
             && crate::gemini::path(path).is_some()
             && match_route(&snapshot, None, path).is_some());
     drop(snapshot);
     if matched {
-        use tower::ServiceExt;
         req.extensions_mut().insert(PassthroughDispatch);
-        return match entry_stack.oneshot(req).await {
-            Ok(resp) => resp,
-            // `Router`'s service error is `Infallible`.
-            Err(never) => match never {},
-        };
     }
-    next.run(req).await
+    matched
 }
 
 /// One matched route plus how it matched (what the target path remainder
