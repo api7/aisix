@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use aisix_obs::memory::LocalTask;
 use axum::body::{Body, Bytes, HttpBody};
 use http_body::Frame;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -279,17 +280,35 @@ tokio::task_local! {
 /// control is closed. A body that was polled and had nothing yet is an
 /// upstream that is silent, and is not timed.
 #[derive(Default)]
-struct StreamWatch(Mutex<Option<Instant>>);
+struct StreamWatch {
+    waiting: Mutex<Option<Instant>>,
+    /// For a refused request, ready when it has lost its place.
+    refused: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+}
 
 impl StreamWatch {
     fn set(&self, waiting: bool) {
-        *self.0.lock().unwrap() = waiting.then(Instant::now);
+        *self.waiting.lock().unwrap() = waiting.then(Instant::now);
+    }
+
+    /// Resolves once the stream is to be dropped. Polled only after the
+    /// stream itself, which says in its first poll whether it is refused.
+    async fn given_up(&self, write_stall: Option<Duration>) {
+        let refused = self.refused.lock().unwrap().take();
+        match (refused, write_stall) {
+            (Some(place_lost), _) => tokio::select! {
+                () = place_lost => {}
+                () = self.stalled(connection_limit::EXTRA_PLACE_TIME) => {}
+            },
+            (None, Some(limit)) => self.stalled(limit).await,
+            (None, None) => std::future::pending().await,
+        }
     }
 
     /// Resolves once the client has taken nothing for `limit`.
     async fn stalled(&self, limit: Duration) {
         loop {
-            let since = *self.0.lock().unwrap();
+            let since = *self.waiting.lock().unwrap();
             let now = Instant::now();
             match since {
                 Some(since) if now >= since + limit => return,
@@ -305,6 +324,8 @@ impl StreamWatch {
 #[derive(Clone)]
 pub(crate) struct StreamExecutor {
     pub(crate) write_stall: Option<Duration>,
+    /// On the proxy's listeners.
+    pub(crate) connection: Option<Arc<connection_limit::Connection>>,
 }
 
 impl<F> hyper::rt::Executor<F> for StreamExecutor
@@ -312,21 +333,36 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     fn execute(&self, stream: F) {
-        let Some(limit) = self.write_stall else {
-            tokio::spawn(stream);
-            return;
-        };
         let watch = Arc::new(StreamWatch::default());
-        tokio::spawn(async move {
+        let write_stall = self.write_stall;
+        let stream = async move {
             tokio::select! {
                 biased;
                 () = STREAM.scope(watch.clone(), stream) => {}
-                () = watch.stalled(limit) => {
+                () = watch.given_up(write_stall) => {
                     tracing::debug!("the client stopped reading an HTTP/2 response; resetting the stream");
                 }
             }
-        });
+        };
+        if (self.connection.as_ref()).is_some_and(|connection| connection.is_ahead()) {
+            let alive = LocalTask::new();
+            tokio::task::spawn_local(async move {
+                let _alive = alive;
+                stream.await;
+            });
+        } else {
+            tokio::spawn(stream);
+        }
     }
+}
+
+/// The current task serves an HTTP/2 stream whose request is refused. Such a
+/// stream has an extra place, for a short time, and is dropped when it loses
+/// it. A client that takes the answer never notices: what is sent of it when
+/// the stream is first polled needs no place.
+pub(crate) fn stream_is_refused(refused: &connection_limit::Refused) {
+    let place_lost = Box::pin(refused.place_lost());
+    let _ = STREAM.try_with(|watch| *watch.refused.lock().unwrap() = Some(place_lost));
 }
 
 /// The most a [`StreamBody`] hands hyper at once: HTTP/2's default maximum

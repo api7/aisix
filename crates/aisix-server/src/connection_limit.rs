@@ -42,7 +42,7 @@ use std::time::Duration;
 use aisix_obs::connections::{ConnectionReading, WorkerConnections};
 use aisix_obs::memory::LocalTask;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
 
 use crate::Downstream;
@@ -51,10 +51,11 @@ use crate::Downstream;
 pub(crate) const EXTRA_PLACES: usize = 256;
 
 /// How long an extra place may be held for one thing: a request head to
-/// arrive, a refused request to be read, a closed connection to end or to be
-/// watched. An HTTP/2 connection ends once its client has taken the last
-/// answers, and has as long again each time the client took some of them.
-const EXTRA_PLACE_TIME: Duration = Duration::from_secs(5);
+/// arrive, a refused request to be read, its answer to be taken, a closed
+/// connection to end or to be watched. An HTTP/2 connection ends once its
+/// client has taken the last answers, and has as long again each time the
+/// client took some of them.
+pub(crate) const EXTRA_PLACE_TIME: Duration = Duration::from_secs(5);
 
 /// How long a new connection has for its first request head before it counts
 /// as waiting. A TLS client that is 300 ms away needs half a second.
@@ -74,8 +75,7 @@ pub(crate) struct ConnectionLimit {
 /// there longest.
 #[derive(Default)]
 struct Places {
-    /// Places taken. Above the limit only while requests are served that
-    /// reached a connection before it heard that it was to close.
+    /// Places taken, never more than the limit.
     used: usize,
     /// Connections that have answered every request so far.
     idle: Queue,
@@ -165,8 +165,9 @@ impl Queue {
 /// Who holds an extra place.
 enum Extra {
     Connection(Arc<Connection>),
-    /// A refused request of an HTTP/2 connection, told here to stop reading.
-    Stream(Arc<Notify>),
+    /// A refused request of an HTTP/2 connection. It is told here that it has
+    /// lost its place.
+    Stream(Arc<watch::Sender<bool>>),
 }
 
 impl Places {
@@ -418,7 +419,7 @@ impl ConnectionLimit {
                     }
                     state.drop_now(&oldest);
                 }
-                Some((_, Extra::Stream(stop_reading))) => stop_reading.notify_one(),
+                Some((_, Extra::Stream(place_lost))) => drop(place_lost.send_replace(true)),
                 None => {}
             }
         }
@@ -455,6 +456,12 @@ impl Connection {
     fn taken(&self) -> u64 {
         let waiting = crate::downstream_io::unacknowledged(self.socket.load(Relaxed));
         self.written.load(Relaxed).saturating_sub(waiting)
+    }
+
+    /// Whether the connection is served ahead of the requests in progress, and
+    /// all it has been asked so far is too.
+    pub(crate) fn is_ahead(&self) -> bool {
+        self.ahead.load(Relaxed) && !self.has_work.load(Relaxed)
     }
 
     /// A request with a place begins, other than a health probe. From here on
@@ -518,17 +525,13 @@ impl Connection {
             // The next request, before the last answer was flushed.
             Standing::InUse if state.requests == 0 => true,
             Standing::InUse => limit.take_place(places),
+            // A request that crosses the closing of its connection is no
+            // exception.
             Standing::Extra(key) => {
                 // Out of the map while others are looked at, so that this
                 // connection is not the one to go.
                 let me = places.extra.remove(&key);
-                let has_place = if state.closing {
-                    // It came before the client knew, so it is served.
-                    places.used += 1;
-                    true
-                } else {
-                    limit.take_place(places)
-                };
+                let has_place = limit.take_place(places);
                 if let (false, Some(me)) = (has_place, me) {
                     places.extra.insert(key, me);
                 }
@@ -543,23 +546,23 @@ impl Connection {
             return Request::Placed(Placed(Some(self.clone())));
         }
         state.refused += 1;
-        let stop_reading = Arc::new(Notify::new());
-        // Over HTTP/1.1 the extra place is the connection's own.
+        let mut place_lost = false;
         let mut extra_key = None;
+        // Over HTTP/1.1 the extra place is the connection's own.
         if state.version == Some(Downstream::Http2) {
             if places.extra_place_left() || places.stop_watching_one() {
-                let key = places.next_key();
-                places
-                    .extra
-                    .insert(key, Extra::Stream(stop_reading.clone()));
-                extra_key = Some(key);
+                extra_key = Some(places.next_key());
             } else {
-                stop_reading.notify_one();
+                place_lost = true;
             }
+        }
+        let place_lost = Arc::new(watch::Sender::new(place_lost));
+        if let Some(key) = extra_key {
+            places.extra.insert(key, Extra::Stream(place_lost.clone()));
         }
         Request::Refused(Box::new(Refused {
             connection: self.clone(),
-            stop_reading,
+            place_lost,
             extra_key,
         }))
     }
@@ -605,12 +608,6 @@ impl Connection {
         }
         let key = places.next_key();
         state.standing = Standing::Idle(places.idle.push(key, self.clone()));
-        drop(state);
-        // Requests that came to closing connections went over the limit; the
-        // next connection to rest brings the number back.
-        if places.used > self.limit.max && self.limit.close_longest_waiting(places) {
-            places.used -= 1;
-        }
     }
 
     /// The socket is closed.
@@ -837,7 +834,7 @@ impl Request {
             Self::Placed(_) => None,
             Self::Refused(refused) => Some(aisix_proxy::OverConnectionLimit {
                 numbers: refused.connection.limit.numbers.clone(),
-                stop_reading: refused.stop_reading.clone(),
+                stop_reading: refused.place_lost.subscribe(),
             }),
         }
     }
@@ -879,9 +876,18 @@ impl Drop for Placed {
 
 pub(crate) struct Refused {
     connection: Arc<Connection>,
-    stop_reading: Arc<Notify>,
+    /// True once a request over HTTP/2 has no extra place any more.
+    place_lost: Arc<watch::Sender<bool>>,
     /// The extra place of a request over HTTP/2.
     extra_key: Option<u64>,
+}
+
+impl Refused {
+    /// Ready when the request has lost its extra place, or never got one.
+    pub(crate) fn place_lost(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut place_lost = self.place_lost.subscribe();
+        async move { drop(place_lost.wait_for(|lost| *lost).await) }
+    }
 }
 
 impl Drop for Refused {
@@ -891,6 +897,7 @@ impl Drop for Refused {
             places.extra.remove(key);
         }
         let mut state = self.connection.state();
+        self.connection.upgrading.store(false, Relaxed);
         state.refused -= 1;
         if let (0, Standing::Extra(key)) = (state.refused, state.standing) {
             state.hold_extra_place(key, &self.connection);
@@ -1277,8 +1284,8 @@ mod tests {
     }
 
     /// How often a worker gets around to every request in progress while a
-    /// new connection does ten steps.
-    fn rounds_of_a_new_connection(has_work: bool) -> usize {
+    /// new connection, or an HTTP/2 stream of it, does ten steps.
+    fn rounds_of_a_new_connection(has_work: bool, is_stream: bool) -> usize {
         const IN_PROGRESS: usize = 1000;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1304,11 +1311,23 @@ mod tests {
                 if has_work {
                     socket.connection().work_begins();
                 }
-                request.turn().await;
-                for _ in 0..10 {
-                    tokio::task::yield_now().await;
+                let steps = async move {
+                    for _ in 0..10 {
+                        tokio::task::yield_now().await;
+                    }
+                    let _ = done.send(());
+                };
+                if is_stream {
+                    let streams = crate::downstream_io::StreamExecutor {
+                        write_stall: None,
+                        connection: Some(socket.connection().clone()),
+                    };
+                    hyper::rt::Executor::execute(&streams, steps);
+                    std::future::pending().await
+                } else {
+                    request.turn().await;
+                    steps.await;
                 }
-                let _ = done.send(());
             };
             tokio::task::spawn_local(Arriving::new(served, connection));
             is_done.await.expect("it ends");
@@ -1318,8 +1337,10 @@ mod tests {
 
     #[test]
     fn a_new_connection_goes_ahead_until_it_has_a_request_with_a_place() {
-        assert_eq!(rounds_of_a_new_connection(false), 0);
-        assert!(rounds_of_a_new_connection(true) >= 9);
+        for is_stream in [false, true] {
+            assert_eq!(rounds_of_a_new_connection(false, is_stream), 0);
+            assert!(rounds_of_a_new_connection(true, is_stream) >= 9);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1349,26 +1370,51 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_request_that_crosses_the_closing_is_served_and_the_limit_restored() {
+    async fn a_request_that_crosses_the_closing_needs_a_place_like_any_other() {
         let (limit, numbers) = worker(1);
+        for version in [Downstream::Http1, Downstream::Http2] {
+            let old = accept(&limit, version);
+            answer(&old);
+            let new = accept(&limit, Downstream::Http1);
+            let new_request = new.connection().request();
+            assert!(told(&old));
+            let late = old.connection().request();
+            assert!(!placed(&late), "{version:?}");
+            assert_eq!(places(&numbers), [1, 0, 0]);
+            drop(late);
+            assert!(!told(&new));
+
+            // The place comes free before the next one.
+            drop(new_request);
+            new.flushed();
+            drop(new);
+            assert_eq!(places(&numbers), [0, 0, 0]);
+            let late = old.connection().request();
+            assert!(placed(&late), "{version:?}");
+            assert_eq!(places(&numbers), [1, 0, 0]);
+            drop(late);
+            old.flushed();
+            assert_eq!(places(&numbers), [0, 0, 0]);
+            assert!(!dropped(&old).await);
+            tokio::time::advance(EXTRA_PLACE_TIME).await;
+            assert!(dropped(&old).await, "it had time to end by itself");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_crosses_the_closing_takes_the_place_of_another_idle_connection() {
+        let (limit, numbers) = worker(2);
         let old = accept(&limit, Downstream::Http1);
         answer(&old);
-        let new = accept(&limit, Downstream::Http1);
-        let new_request = new.connection().request();
+        let idle = accept(&limit, Downstream::Http1);
+        answer(&idle);
+        let _new = accept(&limit, Downstream::Http1);
         assert!(told(&old));
+        assert!(!told(&idle));
         let late = old.connection().request();
         assert!(placed(&late));
-        assert_eq!(places(&numbers), [2, 0, 0]);
-        drop(new_request);
-        new.flushed();
-        assert!(told(&new), "one place too many is in use");
-        assert_eq!(places(&numbers), [1, 0, 0]);
-        drop(late);
-        old.flushed();
-        assert_eq!(places(&numbers), [0, 0, 0]);
-        assert!(!dropped(&old).await);
-        tokio::time::advance(EXTRA_PLACE_TIME).await;
-        assert!(dropped(&old).await, "it had time to end by itself");
+        assert!(told(&idle));
+        assert_eq!(places(&numbers), [1, 0, 1]);
     }
 
     #[tokio::test(start_paused = true)]

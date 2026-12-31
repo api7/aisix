@@ -184,11 +184,16 @@ class Connection {
     return eventually(async () => pred(this.received), timeoutMs);
   }
 
-  /** Send a request, and resolve with the answer once `complete` says it is. */
+  /** Send a request, and resolve with the answer once `complete` says it is.
+   * A part of an answer is a failure. */
   async ask(request: string, complete: (answer: string) => boolean = whole): Promise<string> {
     this.received = "";
     this.socket.write(request);
     await this.got((received) => complete(received) || this.ended);
+    if (!complete(this.received)) {
+      const why = this.ended ? "the connection ended" : "time is up";
+      throw new Error(`${why} without a complete answer: ${JSON.stringify(this.received)}`);
+    }
     return this.received;
   }
 
@@ -365,6 +370,38 @@ describe("connection limit of a proxy worker", () => {
     expect(refused.every(Boolean)).toBe(true);
     expect(completeLines(app).filter((l) => refused.some((id) => l.includes(id)))).toEqual([]);
     expect(completeLines(app).filter((l) => l.includes("connection limit reached"))).toHaveLength(1);
+  }, 60_000);
+
+  test("a client that retries gets its answer once a place is free, and the 503 if none is", async () => {
+    await fill("retries");
+    // As it comes, the official client tries two more times.
+    const sdk = new OpenAI({ baseURL: `${httpUrl}/v1`, apiKey: KEY });
+    const ask = (marker: string) =>
+      sdk.chat.completions
+        .create({ model: MODEL, messages: [{ role: "user", content: marker }] })
+        .then(
+          (answer) => ({ text: answer.choices[0].message.content, status: 200 }),
+          (e: InstanceType<typeof OpenAI.APIError>) => ({ text: String(e.code), status: e.status }),
+        );
+    const refused = async (since: Awaited<ReturnType<typeof scrapeMetrics>>) =>
+      metricDelta(since, await scrapeMetrics(app.metricsUrl), OVER_LIMIT, { result: "refused_503" });
+
+    let before = await scrapeMetrics(app.metricsUrl);
+    const started = Date.now();
+    expect(await ask("never-free")).toEqual({ text: "connection_limit_exceeded", status: 503 });
+    expect(await refused(before)).toBe(3);
+    // It has waited as `Retry-After` says, twice.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(1_900);
+    expect(upstream.arrived.has("never-free")).toBe(false);
+
+    before = await scrapeMetrics(app.metricsUrl);
+    const answer = ask("free-later");
+    expect(await eventually(async () => (await refused(before)) === 1)).toBe(true);
+    upstream.letGo("retries-0-end");
+    expect(await answer).toEqual({ text: "done", status: 200 });
+    expect(await refused(before)).toBe(1);
+    // The others have their places as before.
+    expect(await places("in_progress")).toBe(LIMIT - 1);
   }, 60_000);
 
   test("health probes are answered while every place is taken, however many connections say nothing", async () => {

@@ -10,7 +10,7 @@ use aisix_obs::connections::WorkerConnections;
 use axum::extract::Request;
 use axum::http::header;
 use axum::response::Response;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 use crate::error::ProxyError;
 use crate::state::ProxyState;
@@ -20,8 +20,8 @@ use crate::state::ProxyState;
 pub struct OverConnectionLimit {
     /// Where the worker counts what it refused.
     pub numbers: Arc<WorkerConnections>,
-    /// Notified when the answer must not wait for the rest of the request.
-    pub stop_reading: Arc<Notify>,
+    /// True once the answer must not wait for the rest of the request.
+    pub stop_reading: watch::Receiver<bool>,
 }
 
 impl OverConnectionLimit {
@@ -41,9 +41,8 @@ impl OverConnectionLimit {
     /// only a broken connection. The request metrics count it. It gets no
     /// access-log line, because a client in a loop would write one for every
     /// attempt; the listener's own log line says how many there were.
-    pub(crate) async fn refuse(self, state: &ProxyState, request: Request) -> Response {
+    pub(crate) async fn refuse(mut self, state: &ProxyState, request: Request) -> Response {
         let started = Instant::now();
-        self.numbers.count_refused();
         let endpoint = crate::request_endpoint_label(&request);
         let envelope = crate::rejection_envelope(&request);
         // A client waiting for `100 Continue` has sent nothing yet, and
@@ -52,10 +51,11 @@ impl OverConnectionLimit {
             tokio::select! {
                 biased;
                 _ = crate::drain_body(request.into_body()) => {}
-                () = self.stop_reading.notified() => {}
+                _ = self.stop_reading.wait_for(|stop| *stop) => {}
             }
         }
         let error = ProxyError::ConnectionLimitReached;
+        self.numbers.count_refused();
         crate::reject::count_rejection(state, endpoint, None, started, &error);
         envelope.render(error)
     }
