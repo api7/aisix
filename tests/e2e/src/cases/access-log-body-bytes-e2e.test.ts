@@ -400,7 +400,7 @@ describe("the access log reports request and response body sizes", () => {
       const id = randomUUID();
       const refused = [
         ["/a2a/bytes-nope", { jsonrpc: "2.0", id: 1, method: "message/send", params: {} }],
-        ["/v1beta/models/bytes-chat:streamGenerateContent", { contents: [] }],
+        ["/v1beta1/projects/p/locations/l/publishers/google/models/bytes-chat:streamGenerateContent", { contents: [] }],
       ] as const;
       for (const sample_rate of [1, 0]) {
         await seed.update("observability_exporters", id, { ...exporter, sample_rate });
