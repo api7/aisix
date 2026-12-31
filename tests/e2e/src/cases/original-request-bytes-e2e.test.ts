@@ -9,6 +9,7 @@ import {
   startMockSls,
   waitConfigPropagation,
   waitForSlsLog,
+  waitStatusConfigSynced,
   type MockSls,
   type SpawnedApp,
 } from "../harness/index.js";
@@ -464,13 +465,14 @@ describe.each([MESSAGES, RESPONSES, CHAT])("the client's own request on $path", 
     expect((await send(later)).status).toBe(200);
     expect(got()).toEqual([renamed(later, "later", "up-later")]);
     const attachment = await seed!.attachGuardrailToModel(models.blockGuardrail!, models.later!);
-    await waitConfigPropagation(async () => (await send(later)).status === 422);
+    await waitStatusConfigSynced(app!.metricsUrl, seed!);
     upstream!.received.length = 0;
     expect((await send(later)).status).toBe(422);
     expect(got()).toEqual([]);
 
     await seed!.delete("guardrail_attachments", attachment.id);
-    await waitConfigPropagation(async () => (await send(later)).status === 200);
+    await waitStatusConfigSynced(app!.metricsUrl, seed!);
+    expect((await send(later)).status).toBe(200);
     expect(got().at(-1)).toBe(renamed(later, "later", "up-later"));
   });
 
@@ -807,7 +809,8 @@ describe("what a Chat Completions upstream is told besides", () => {
     expect(got()).toEqual({ ...JSON.parse(request), model: "up-cached" });
 
     await seed!.createCachePolicy({ name: "cached", enabled: true, applies_to: "model:cached" });
-    await waitConfigPropagation(async () => (await send(request)).cache === "hit");
+    await waitStatusConfigSynced(app!.metricsUrl, seed!);
+    expect((await send(request)).cache).toBe("miss");
     upstream!.received.length = 0;
     const same = JSON.stringify(JSON.parse(request));
     for (const [body, cache, calls] of [
@@ -900,22 +903,16 @@ describe("a request whose content is exported", () => {
       credential_ref: "mock",
       content_mode: "full",
     });
+    await waitStatusConfigSynced(app!.metricsUrl, seed!);
     for (const surface of [MESSAGES, RESPONSES, CHAT]) {
-      const said = (n: number) => `exported ${surface.path} ${n}`;
-      let n = 0;
-      await waitConfigPropagation(async () => {
-        await send(surface, said(++n));
-        return waitForSlsLog(
-          sls!,
-          LOGSTORE,
-          (log) => [...log.values()].some((value) => value.includes(`café / ${said(n)}`)),
-          said(n),
-          1_500,
-        ).then(
-          () => true,
-          () => false,
-        );
-      });
+      const said = `exported ${surface.path}`;
+      await send(surface, said);
+      await waitForSlsLog(
+        sls!,
+        LOGSTORE,
+        (log) => [...log.values()].some((value) => value.includes(`café / ${said}`)),
+        said,
+      );
     }
   });
 });
