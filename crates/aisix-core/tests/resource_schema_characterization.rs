@@ -1250,6 +1250,8 @@ const EXTRA_RELAXATIONS: &[(&str, &[&str])] = &[
             "/oneOf/0/properties/request_headers/items/not",
             "/oneOf/0/properties/request_headers/items/pattern",
             "/oneOf/0/properties/request_headers/uniqueItems",
+            "/oneOf/0/properties/sample_on_min_duration_ms/minimum",
+            "/oneOf/0/properties/sample_on_statuses/items/pattern",
             "/oneOf/0/properties/upstream_response_headers/items/not",
             "/oneOf/0/properties/upstream_response_headers/items/pattern",
             "/oneOf/0/properties/upstream_response_headers/uniqueItems",
