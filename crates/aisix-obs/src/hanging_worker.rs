@@ -11,15 +11,18 @@ pub const WORKER: &str = "tpc-";
 
 /// A worker that has not come to the end of a turn for this long hangs. A turn
 /// is 61 polls of tasks at most, so a worker that only has much to do ends
-/// many of them a second, however long its queue is.
+/// many of them a second, however long its queue is. A custom guardrail script
+/// that computes for seconds in each of a dozen requests can hold one for as
+/// long, and nobody gets an answer from that worker meanwhile.
 const HANGS_AFTER: Duration = Duration::from_secs(60);
 
 /// How often a worker has gone to sleep and woken up, and how long it has
 /// worked. Tokio moves one of the two at the end of each turn.
 type Counters = (u64, Duration);
 
-/// What each worker's counters were, and since when.
-type Seen = BTreeMap<String, (Counters, Instant)>;
+/// What each worker's counters were, since when, and whether the log says that
+/// it hangs.
+type Seen = BTreeMap<String, (Counters, Instant, bool)>;
 
 static SEEN: Mutex<Seen> = Mutex::new(BTreeMap::new());
 
@@ -43,10 +46,19 @@ fn hangs(seen: &mut Seen, name: &str, metrics: &RuntimeMetrics, after: Duration)
         metrics.worker_total_busy_duration(0),
     );
     let is_asleep = counters.0 % 2 == 1;
-    match seen.get(name) {
-        Some((last, since)) if *last == counters && !is_asleep => since.elapsed() >= after,
+    match seen.get_mut(name) {
+        Some((last, since, is_logged)) if *last == counters && !is_asleep => {
+            let hangs = since.elapsed() >= after;
+            if hangs && !std::mem::replace(is_logged, true) {
+                tracing::error!(
+                    worker = name,
+                    "a proxy worker hangs: its connections get no answer, and /livez fails"
+                );
+            }
+            hangs
+        }
         _ => {
-            seen.insert(name.into(), (counters, Instant::now()));
+            seen.insert(name.into(), (counters, Instant::now(), false));
             false
         }
     }
@@ -64,25 +76,24 @@ mod tests {
             .build()
             .unwrap();
         let metrics = runtime.handle().metrics();
-        let worker = std::thread::spawn(move || {
+        // It goes on for longer than anybody looks.
+        std::thread::spawn(move || {
             runtime.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_millis(600), work).await;
+                let _ = tokio::time::timeout(Duration::from_secs(3), work).await;
             })
         });
         std::thread::sleep(Duration::from_millis(50));
         let mut seen = Seen::new();
-        let ever = (0..40).any(|_| {
+        (0..40).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
             hangs(&mut seen, "tpc-0", &metrics, Duration::from_millis(100))
-        });
-        worker.join().unwrap();
-        ever
+        })
     }
 
     #[test]
     fn a_worker_hangs_when_a_task_does_not_give_it_back() {
         assert!(ever_hangs(async {
-            tokio::spawn(async { std::thread::sleep(Duration::from_millis(600)) })
+            tokio::spawn(async { std::thread::sleep(Duration::from_secs(3)) })
                 .await
                 .unwrap();
         }));
