@@ -437,6 +437,19 @@ impl<T: CredentialFields> Table<T> {
         }
     }
 
+    /// How many references there are to `secret`.
+    pub(crate) fn references_to(&self, secret: &SecretKey) -> usize {
+        let references = self
+            .rows
+            .values()
+            .flat_map(Row::versions)
+            .flat_map(|version| &version.references);
+        references
+            .filter_map(|reference| reference.parsed.as_ref().ok())
+            .filter(|reference| (&reference.store, &reference.name) == (&secret.0, &secret.1))
+            .count()
+    }
+
     /// The first thing `value` lacks for a row that takes from `secret`.
     pub(crate) fn missing(&self, secret: &SecretKey, value: &SecretValue) -> Option<SecretError> {
         self.rows

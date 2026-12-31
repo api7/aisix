@@ -15,6 +15,7 @@ use super::{
     A2aAgent, ExporterKind, McpServer, ObservabilityExporter, OidcClientSecret, OidcProvider,
     ProviderKey, SecretStore, SecretStoreType,
 };
+use crate::credential::trimmed;
 use crate::resource::Resource;
 
 /// What every reference starts with.
@@ -146,7 +147,7 @@ fn is_store_name(name: &str) -> bool {
 /// part of the message a caller gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SecretErrorClass {
-    /// The store refused the gateway's own login.
+    /// The store refused the gateway's own login, or the gateway has none.
     AuthFailed,
     /// The login works but may not read this secret.
     PermissionDenied,
@@ -264,13 +265,16 @@ impl CredentialFields for ProviderKey {
     fn visit_credentials(&mut self, visit: &mut VisitCredential<'_>) {
         // Bedrock, Vertex and Azure credentials are a JSON document in the
         // same field, and its members may be references.
-        match serde_json::from_str::<Value>(&self.api_key) {
+        let text = trimmed(&self.api_key);
+        match serde_json::from_str::<Value>(text) {
             Ok(mut document @ Value::Object(_)) => {
                 let before = document.clone();
                 visit_strings("api_key", &mut document, visit);
-                if document != before {
-                    self.api_key = document.to_string();
-                }
+                self.api_key = if document != before {
+                    document.to_string()
+                } else {
+                    text.to_owned()
+                };
             }
             _ => visit("api_key", &mut self.api_key),
         }

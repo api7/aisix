@@ -19,6 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aisix_core::credential::trimmed;
 use aisix_core::models::{SecretErrorClass, SecretStore, SecretStoreType};
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -27,6 +28,7 @@ use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 pub(crate) use file::FileFetcher;
+pub(crate) use vault::AppRoleLogins;
 
 /// The largest secret, or answer of a store, that is read.
 const MAX_BYTES: usize = 1024 * 1024;
@@ -41,13 +43,19 @@ pub trait SecretFetcher: Send + Sync {
 }
 
 /// The fetcher for a `secret_stores` row whose own credentials are resolved.
-pub(crate) fn connect(store: &SecretStore) -> Arc<dyn SecretFetcher> {
+/// `logins` is shared by all of a gateway's stores; `edited` says that the row
+/// has replaced another version of it.
+pub(crate) fn connect(
+    store: &SecretStore,
+    logins: &AppRoleLogins,
+    edited: bool,
+) -> Arc<dyn SecretFetcher> {
     let fetcher = match store {
         SecretStore {
             store_type: SecretStoreType::Vault,
             vault: Some(config),
             ..
-        } => vault::connect(config),
+        } => vault::connect(config, logins, edited),
         SecretStore {
             store_type: SecretStoreType::Aws,
             aws: Some(config),
@@ -95,6 +103,9 @@ pub struct SecretError {
     pub message: String,
     /// When the store may be asked again, if it has its own idea of that.
     pub retry_at: Option<Instant>,
+    /// What is missing can still arrive by itself, as a pod's identity does a
+    /// moment after the pod starts.
+    may_arrive: bool,
 }
 
 impl SecretError {
@@ -103,16 +114,27 @@ impl SecretError {
             class,
             message: message.into(),
             retry_at: None,
+            may_arrive: false,
+        }
+    }
+
+    pub(crate) fn that_may_arrive(self) -> Self {
+        Self {
+            may_arrive: true,
+            ..self
         }
     }
 
     /// Whether this is about the secret or the configuration, rather than the
     /// store having no answer for now.
     pub fn is_answer(&self) -> bool {
-        !matches!(
-            self.class,
-            SecretErrorClass::Unreachable | SecretErrorClass::Timeout | SecretErrorClass::Throttled
-        )
+        !self.may_arrive
+            && !matches!(
+                self.class,
+                SecretErrorClass::Unreachable
+                    | SecretErrorClass::Timeout
+                    | SecretErrorClass::Throttled
+            )
     }
 
     /// The attempt ended without saying how.
@@ -172,7 +194,7 @@ impl SecretValue {
     pub fn select(&self, key: Option<&str>) -> Result<String, SecretError> {
         use SecretErrorClass::{InvalidReference, InvalidValue, KeyMissing};
         let member = |members: &Map<String, Value>, key: &str| match members.get(key) {
-            Some(Value::String(value)) => Ok(value.trim().to_owned()),
+            Some(Value::String(value)) => Ok(trimmed(value).to_owned()),
             Some(_) => Err(SecretError::new(
                 InvalidValue,
                 "the secret's value at the referenced key is not a string",
@@ -183,8 +205,8 @@ impl SecretValue {
             )),
         };
         let value = match (self, key) {
-            (Self::Text(text), None) => text.trim().to_owned(),
-            (Self::Text(text), Some(key)) => match serde_json::from_str(text.trim()) {
+            (Self::Text(text), None) => trimmed(text).to_owned(),
+            (Self::Text(text), Some(key)) => match serde_json::from_str(trimmed(text)) {
                 Ok(Value::Object(members)) => member(&members, key)?,
                 _ => {
                     return Err(SecretError::new(
@@ -307,6 +329,16 @@ mod tests {
         assert_eq!(text.select(Some("key")).unwrap(), "sk-1");
         let members = SecretValue::Members(json!({"key": "sk-2"}).as_object().unwrap().clone());
         assert_eq!(members.select(Some("key")).unwrap(), "sk-2");
+        let marked = "\u{feff}{\"key\": \"\u{200b}sk-3\u{feff}\"}\u{200b}";
+        let text = SecretValue::Text(marked.into());
+        assert_eq!(text.select(Some("key")).unwrap(), "sk-3");
+        assert_eq!(
+            text.select(None).unwrap(),
+            "{\"key\": \"\u{200b}sk-3\u{feff}\"}"
+        );
+        let members = json!({"key": "\u{feff}sk-4"}).as_object().unwrap().clone();
+        let members = SecretValue::Members(members);
+        assert_eq!(members.select(Some("key")).unwrap(), "sk-4");
     }
 
     /// A parser's error quotes what it could not parse; ours must not.
@@ -314,6 +346,7 @@ mod tests {
     fn an_unusable_value_is_refused_without_quoting_it() {
         let text = |t: &str| SecretValue::Text(t.into());
         assert_eq!(class(&text(" \n"), None), "invalid_value");
+        assert_eq!(class(&text("\u{feff}\u{200b}"), None), "invalid_value");
         assert_eq!(class(&text("canary"), Some("k")), "invalid_value");
         assert_eq!(class(&text("[\"canary\"]"), Some("k")), "invalid_value");
         assert_eq!(
