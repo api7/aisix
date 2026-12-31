@@ -254,7 +254,9 @@ observability:
       # Dedicated metrics listener — the only Prometheus scrape surface,
       # the same in every deployment mode. Point Prometheus at this
       # address; the endpoint is unauthenticated, so restrict access at
-      # the network layer.
+      # the network layer. Let platform health checks probe /livez and
+      # /readyz here: the proxy listeners serve them too, but there a probe
+      # competes with the client traffic.
       addr: "0.0.0.0:9090"
     # Remove the series of an API key that has had no request for this many
     # seconds, from /metrics and from memory. On a metric without a key label

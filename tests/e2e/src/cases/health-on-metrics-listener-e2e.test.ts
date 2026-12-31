@@ -1,0 +1,94 @@
+import { randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
+import {
+  EtcdClient,
+  spawnApp,
+  startEtcdRelay,
+  startMockControlPlane,
+  type EtcdRelay,
+  type MockControlPlane,
+  type SpawnedApp,
+} from "../harness/index.js";
+
+// E2E: `/livez` and `/readyz` on the metrics listener, which is there from the
+// start and stays until the proxy listener is closed too. A platform can probe
+// it all that time, and no client traffic is in its way.
+//
+//   - `/livez` answers 200 whenever it answers: a gateway that waits for its
+//     configuration or finishes its requests is not to be restarted.
+//   - `/readyz` answers 503 until the proxy listener can serve, and again from
+//     SIGTERM on.
+
+const DRAIN_WINDOW_SECS = 3;
+
+async function probe(app: SpawnedApp, path: string): Promise<[number, string]> {
+  const answer = await fetch(`${app.metricsUrl}${path}`);
+  return [answer.status, await answer.text()];
+}
+
+async function eventually(pred: () => Promise<boolean>, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await pred())) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return true;
+}
+
+describe("health checks on the metrics listener", () => {
+  let etcdReachable = false;
+  let cp: MockControlPlane | undefined;
+  let relay: EtcdRelay | undefined;
+  let app: SpawnedApp | undefined;
+
+  beforeAll(async () => {
+    etcdReachable = await new EtcdClient().ping();
+    if (etcdReachable) cp = await startMockControlPlane();
+  });
+
+  afterEach(async () => {
+    await app?.exit();
+    await relay?.stop();
+  });
+
+  afterAll(async () => {
+    await cp?.close();
+  });
+
+  test.for(["standalone", "managed"])("from start to exit in %s mode", async (mode, ctx) => {
+    if (!etcdReachable) return ctx.skip();
+    const prefix = `/aisix-e2e-health-${randomUUID()}`;
+    relay = await startEtcdRelay();
+    // The first configuration does not arrive until the relay lets it.
+    await relay.hold();
+    app = await spawnApp({
+      etcdPrefix: prefix,
+      awaitProxyListener: false,
+      extra: {
+        etcd: { endpoints: [relay.endpoint], prefix },
+        shutdown: { min_drain_secs: DRAIN_WINDOW_SECS },
+        ...(mode === "managed" ? { managed: cp!.managed } : {}),
+      },
+    });
+
+    expect(await probe(app, "/livez")).toEqual([200, "ok"]);
+    const [starting, why] = await probe(app, "/readyz");
+    expect(starting).toBe(503);
+    expect(why).toContain("[-]config failed");
+    expect(why).toContain("[+]shutdown ok");
+    await expect(fetch(`${app.proxyUrl}/livez`)).rejects.toThrow();
+
+    await relay.release();
+    expect(await eventually(async () => (await probe(app!, "/readyz"))[0] === 200, 60_000)).toBe(true);
+    expect(await probe(app, "/readyz")).toEqual([200, "ok"]);
+    const proxied = async () => (await fetch(`${app!.proxyUrl}/readyz`).catch(() => undefined))?.status === 200;
+    expect(await eventually(proxied, 5_000)).toBe(true);
+
+    app.signal("SIGTERM");
+    expect(await eventually(async () => (await probe(app!, "/readyz"))[0] === 503, 2_000)).toBe(true);
+    expect((await probe(app, "/readyz"))[1]).toContain("[-]shutdown failed: draining");
+    expect(await probe(app, "/livez")).toEqual([200, "ok"]);
+    expect(await eventually(async () => app!.exitCode() !== null, 15_000)).toBe(true);
+    expect(app.exitCode()).toBe(0);
+  }, 90_000);
+});

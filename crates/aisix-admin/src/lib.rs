@@ -69,7 +69,7 @@ use aisix_core::config::PrometheusConfig;
 use aisix_core::snapshot::SnapshotHandle;
 use aisix_core::{AisixSnapshot, ConfigStatus};
 use aisix_obs::Metrics;
-use aisix_proxy::ModelRuntimeStatusTracker;
+use aisix_proxy::{LivezState, ModelRuntimeStatusTracker};
 use axum::routing::{get, post};
 use axum::{http::StatusCode, response::Response, Router};
 use std::sync::Arc;
@@ -85,6 +85,8 @@ pub struct MetricsState {
     /// Whether every referenced secret store has answered, or was waited
     /// for long enough.
     pub secrets_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether the gateway is draining, for `/readyz`.
+    pub livez_state: Arc<LivezState>,
 }
 
 /// Sources behind `GET /status/models` on the metrics/status listener:
@@ -221,6 +223,10 @@ pub fn build_router(state: AdminState) -> Router {
 /// [`ConfigStatus`], and [`ModelsStatusState`] handles. No admin state,
 /// no auth-protected routes, no playground.
 ///
+/// `/livez` and `/readyz` are here too, for platforms to probe. On a proxy
+/// listener a probe takes its turn with the client traffic, and if it gets no
+/// answer there, the platform restarts a gateway that is only busy.
+///
 /// `aisix-server` binds this on `observability.metrics.prometheus.addr`
 /// whenever prometheus is enabled. This is the only metrics/status surface —
 /// the same in standalone and managed mode; the admin listener never serves
@@ -231,18 +237,22 @@ pub fn metrics_router(
     prometheus: &PrometheusConfig,
     models_status: ModelsStatusState,
     secrets_ready: Arc<dyn Fn() -> bool + Send + Sync>,
+    livez_state: Arc<LivezState>,
 ) -> Router {
     let state = MetricsState {
         metrics,
         config_status,
         models_status,
         secrets_ready,
+        livez_state,
     };
     Router::new()
         .route(
             &normalized_prometheus_path(&prometheus.path),
             get(metrics_handler),
         )
+        .route("/livez", get(livez))
+        .route("/readyz", get(metrics_readyz))
         .route("/status/config", get(status_config_handler))
         .route("/status/ready", get(status_ready_handler))
         .route("/status/models", get(status_models_handler))
@@ -386,31 +396,47 @@ async fn status_config_handler(
     (StatusCode::OK, axum::Json(view)).into_response()
 }
 
+/// Why the proxy listener is not open yet, if it is not: there is no valid
+/// configuration, or a secret store it refers to has not answered.
+fn not_open_yet(state: &MetricsState) -> Option<&'static str> {
+    if !state.config_status.is_ready() {
+        Some("no configuration available")
+    } else if !(state.secrets_ready)() {
+        Some("waiting for a referenced secret store")
+    } else {
+        None
+    }
+}
+
 /// `GET /status/ready` — 503 with "no configuration available" until the
 /// first valid configuration is applied, 503 while a starting gateway waits
 /// for a secret store it refers to, 200 afterward. A liveness-agnostic
-/// readiness gate for the config source only; the admin listener's `/readyz`
-/// keeps its shutdown/staleness semantics.
+/// readiness gate for the config source only; `/readyz` also says whether the
+/// gateway is draining.
 async fn status_ready_handler(
     axum::extract::State(state): axum::extract::State<MetricsState>,
 ) -> Response {
     use axum::http::header::CONTENT_TYPE;
     use axum::response::IntoResponse;
 
-    let (status, body) = if !state.config_status.is_ready() {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no configuration available",
-        )
-    } else if !(state.secrets_ready)() {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "waiting for a referenced secret store",
-        )
-    } else {
-        (StatusCode::OK, "ok")
+    let (status, body) = match not_open_yet(&state) {
+        Some(why) => (StatusCode::SERVICE_UNAVAILABLE, why),
+        None => (StatusCode::OK, "ok"),
     };
     (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
+}
+
+/// `GET /readyz` on the metrics listener. That is open before the proxy
+/// listener is, and says so with a 503.
+async fn metrics_readyz(
+    axum::extract::State(state): axum::extract::State<MetricsState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    aisix_proxy::health::readyz_response(
+        &state.livez_state,
+        not_open_yet(&state),
+        params.contains_key("verbose"),
+    )
 }
 
 /// `GET /status/models` — the per-model runtime health view (cooldown /
@@ -621,6 +647,7 @@ mod tests {
             },
             empty_models_status(),
             Arc::new(|| true),
+            Arc::default(),
         );
 
         // The dedicated listener serves the prometheus scrape.
@@ -692,6 +719,7 @@ mod tests {
             },
             empty_models_status(),
             Arc::new(|| true),
+            Arc::default(),
         );
 
         let resp = run(
@@ -737,6 +765,7 @@ mod tests {
             },
             empty_models_status(),
             Arc::new(|| true),
+            Arc::default(),
         );
 
         // Path is normalized to a leading slash and served there.
@@ -763,11 +792,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_ready_is_503_before_config_and_200_after() {
+    async fn readiness_is_503_before_config_and_200_after() {
         use aisix_core::config_status::{
             AppliedSnapshot, ConfigStatus, LoadObservation, SourceKind,
         };
         let cs = ConfigStatus::new(SourceKind::Etcd);
+        let livez = Arc::new(LivezState::new());
         let app = metrics_router(
             Arc::new(Metrics::new(false)),
             cs.clone(),
@@ -778,7 +808,13 @@ mod tests {
             },
             empty_models_status(),
             Arc::new(|| true),
+            livez.clone(),
         );
+        let probe = |uri: &'static str| {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let answer = run(app.clone(), request);
+            async move { answer.await.status() }
+        };
 
         // Before any config: 503 "no configuration available".
         let resp = run(
@@ -795,6 +831,8 @@ mod tests {
             std::str::from_utf8(&bytes).unwrap(),
             "no configuration available"
         );
+        assert_eq!(probe("/readyz").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe("/livez").await, StatusCode::OK);
 
         // After a valid apply: 200.
         cs.record_load(LoadObservation {
@@ -812,15 +850,14 @@ mod tests {
             is_reload: true,
             wholly_rejected: false,
         });
-        let resp = run(
-            app,
-            Request::builder()
-                .uri("/status/ready")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(probe("/status/ready").await, StatusCode::OK);
+        assert_eq!(probe("/readyz").await, StatusCode::OK);
+
+        // A gateway that is stopping takes no new traffic, and is alive.
+        livez.mark_shutting_down();
+        assert_eq!(probe("/status/ready").await, StatusCode::OK);
+        assert_eq!(probe("/readyz").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(probe("/livez").await, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -867,6 +904,7 @@ mod tests {
             },
             empty_models_status(),
             Arc::new(|| true),
+            Arc::default(),
         );
         let resp = run(
             app,
@@ -930,6 +968,7 @@ mod tests {
             },
             empty_models_status(),
             Arc::new(|| true),
+            Arc::default(),
         );
         let resp = run(
             app,
@@ -1004,6 +1043,7 @@ mod tests {
                 runtime_status_tracker: Some(tracker),
             },
             Arc::new(|| true),
+            Arc::default(),
         );
         let resp = run(
             metrics_app,

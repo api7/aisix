@@ -1621,6 +1621,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
                     let secrets = Arc::clone(&secrets);
                     Arc::new(move || secrets.has_started())
                 },
+                livez_state.clone(),
             );
             Some(tokio::spawn(serve_http(
                 metrics_listener,
