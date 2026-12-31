@@ -83,7 +83,7 @@ mod managed_bundle;
 mod proxy_protocol;
 mod telemetry;
 
-use connection_limit::{Answer, Connection, ConnectionLimit, Request, Watched};
+use connection_limit::{Answer, Arriving, Connection, ConnectionLimit, Request, Watched};
 use downstream_io::{DownstreamIo, StreamBody, StreamExecutor};
 
 use aisix_admin::{AdminState, ConfigStore, EtcdConfigStore, FileManagedStore};
@@ -3460,8 +3460,7 @@ async fn accept_loop(
         let make_service = make_service.clone();
         let proxy_protocol = proxy_protocol.clone();
         let limited = connection.clone();
-        // Boxed, or the task below would hold it twice.
-        let served = Box::pin(async move {
+        let served = async move {
             let _alive = alive;
             let _counted = counted;
             // The PROXY header, the TLS handshake and the version read all
@@ -3578,17 +3577,15 @@ async fn accept_loop(
                     }
                 },
             }
-        });
-        tokio::spawn(async move {
-            match limited {
-                None => served.await,
-                Some(connection) => tokio::select! {
-                    biased;
-                    () = served => {}
-                    () = connection.dropped() => {}
-                },
+        };
+        match limited {
+            Some(limited) => {
+                tokio::task::spawn_local(Arriving::new(served, limited));
             }
-        });
+            None => {
+                tokio::spawn(served);
+            }
+        }
     }
 
     // Refuse connections immediately rather than letting the ones the
@@ -3694,44 +3691,27 @@ async fn serve_connection<I, S>(
         connection.speaks(version);
     }
     let limited = connection.clone();
-    let answer = move |mut req: axum::http::Request<hyper::body::Incoming>| {
+    let begin = move |mut req: axum::http::Request<hyper::body::Incoming>| {
         if let Some(info) = tls_info {
             req.extensions_mut().insert(info);
         }
-        let mut request = limited.as_ref().map(Connection::request);
-        let over_limit = request.as_ref().and_then(Request::over_limit);
-        let refused = over_limit.is_some();
-        if let Some(over_limit) = over_limit {
+        let request = limited.as_ref().map(Connection::request);
+        if let Some(over_limit) = request.as_ref().and_then(Request::over_limit) {
             req.extensions_mut().insert(over_limit);
-        }
-        let call = hyper::service::Service::call(&service, req);
-        async move {
-            let mut response = match call.await {
-                Ok(response) => response,
-                Err(never) => match never {},
-            };
-            if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
-                if let Some(request) = &mut request {
-                    request.upgraded();
-                }
+        } else if let Some(connection) = &limited {
+            if !matches!(req.uri().path(), "/livez" | "/readyz") {
+                connection.work_begins();
             }
-            // The connection has no place of its own to stay on.
-            if refused && version == Downstream::Http1 {
-                response.headers_mut().insert(
-                    axum::http::header::CONNECTION,
-                    axum::http::HeaderValue::from_static("close"),
-                );
-            }
-            (response, request)
         }
+        (hyper::service::Service::call(&service, req), request)
     };
-    let told_to_close = async {
-        match &connection {
-            Some(connection) => connection.told_to_close().await,
-            None => std::future::pending().await,
-        }
+    // The connection's task is woken when it is told.
+    let told_to_close = || {
+        std::future::poll_fn(|_| match &connection {
+            Some(connection) if connection.is_told_to_close() => std::task::Poll::Ready(()),
+            _ => std::task::Poll::Pending,
+        })
     };
-    tokio::pin!(told_to_close);
 
     let served = match version {
         Downstream::Http1 => {
@@ -3763,16 +3743,24 @@ async fn serve_connection<I, S>(
             let service = hyper::service::service_fn(move |req| {
                 seen.store(true, std::sync::atomic::Ordering::Relaxed);
                 retirable_tx.send_if_modified(|r| std::mem::replace(r, false));
-                let answered = answer(req);
+                let (call, request) = begin(req);
                 let retirable_tx = retirable_tx.clone();
                 async move {
-                    let (response, request) = answered.await;
+                    if let Some(request) = &request {
+                        request.turn().await;
+                    }
+                    let mut response = answer(call, request, |body| body).await;
                     if response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
                         retirable_tx.send_if_modified(|r| !std::mem::replace(r, true));
                     }
-                    Ok::<_, std::convert::Infallible>(
-                        response.map(|body| Answer::new(body, request)),
-                    )
+                    if response.body().is_over_limit() {
+                        // The connection has no place of its own to stay on.
+                        response.headers_mut().insert(
+                            axum::http::header::CONNECTION,
+                            axum::http::HeaderValue::from_static("close"),
+                        );
+                    }
+                    Ok::<_, std::convert::Infallible>(response)
                 }
             });
             let conn = http1.serve_connection(io, service).with_upgrades();
@@ -3792,7 +3780,7 @@ async fn serve_connection<I, S>(
                         conn.as_mut().graceful_shutdown();
                         retired = true;
                     }
-                    () = told_to_close.as_mut(), if !retired => {
+                    () = told_to_close(), if !retired => {
                         conn.as_mut().graceful_shutdown();
                         retired = true;
                     }
@@ -3817,12 +3805,10 @@ async fn serve_connection<I, S>(
             // Pinned by the `graceful-drain-h2` e2e spec, which fails
             // against 0.4.13.
             let service = hyper::service::service_fn(move |req| {
-                let answered = answer(req);
+                let (call, request) = begin(req);
                 async move {
-                    let (response, request) = answered.await;
-                    Ok::<_, std::convert::Infallible>(
-                        response.map(|body| Answer::new(StreamBody::new(body), request)),
-                    )
+                    let response = answer(call, request, StreamBody::new).await;
+                    Ok::<_, std::convert::Infallible>(response)
                 }
             });
             let conn = http2.serve_connection(io, service);
@@ -3835,7 +3821,7 @@ async fn serve_connection<I, S>(
                         conn.as_mut().graceful_shutdown();
                         retired = true;
                     }
-                    () = told_to_close.as_mut(), if !retired => {
+                    () = told_to_close(), if !retired => {
                         conn.as_mut().graceful_shutdown();
                         retired = true;
                     }
@@ -3849,6 +3835,25 @@ async fn serve_connection<I, S>(
         // ordinary traffic rather than a fault.
         tracing::debug!(label, error = %e, "downstream connection ended");
     }
+}
+
+/// The answer of `call`, whose body keeps `request` in progress until it is
+/// sent.
+async fn answer<B>(
+    call: impl std::future::Future<Output = Result<axum::response::Response, std::convert::Infallible>>,
+    mut request: Option<Request>,
+    into_body: impl FnOnce(axum::body::Body) -> B,
+) -> axum::http::Response<Answer<B>> {
+    let response = match call.await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(request) = &mut request {
+            request.upgraded();
+        }
+    }
+    response.map(|body| Answer::new(into_body(body), request))
 }
 
 /// Reports a worker's exit exactly once, including when a panic unwinds
@@ -3898,7 +3903,9 @@ fn run_tpc_worker(
     // upstream response is read by the same runtime that is waiting for
     // it. Marked inside the worker because the marker is per thread.
     aisix_gateway::upstream_tls::mark_worker_thread();
-    let served = rt.block_on(async move {
+    // Accepting, and connections that are new, see `connection_limit`.
+    let arriving = tokio::task::LocalSet::new();
+    let served = arriving.block_on(&rt, async move {
         // This worker's share of every configured listener, accepted
         // concurrently on its own runtime.
         let mut serving = tokio::task::JoinSet::new();
@@ -3916,7 +3923,7 @@ fn run_tpc_worker(
                     tracing::info!(%addr, label, worker, "aisix listening (https, thread-per-core)")
                 }
             }
-            serving.spawn(accept_loop(
+            serving.spawn_local(accept_loop(
                 listener,
                 router.clone(),
                 tls,
@@ -5271,7 +5278,7 @@ managed:
                         .expect("101")
                 }),
             );
-        let serving = tokio::spawn(accept_loop(
+        let serving = tokio::task::spawn_local(accept_loop(
             listener,
             router,
             None,
@@ -5319,7 +5326,7 @@ managed:
     /// afterwards gets its 101 with `Connection: upgrade` intact. Retiring
     /// it while the handler is still running would make hyper stamp
     /// `Connection: close` over it, and a WebSocket client rejects that.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn an_upgrade_after_the_drain_ended_keeps_connection_upgrade() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -5358,7 +5365,7 @@ managed:
     /// The same, on a pooled connection that has already served a request
     /// and asks to upgrade while the drain ends: it is not idle, so it is
     /// not retired under the running upgrade handler.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn an_upgrade_on_a_pooled_connection_keeps_connection_upgrade_when_the_drain_ends() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -5411,7 +5418,7 @@ managed:
     /// closes. Asserted against a real hyper client, because GOAWAY is
     /// only observable as a peer: the connection future resolves once
     /// the frame lands and the streams it permits are done.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn an_http2_downstream_is_retired_when_the_drain_starts() {
         use http_body_util::BodyExt;
 
@@ -5494,7 +5501,7 @@ managed:
             retire: retire_rx,
             cancel: cancel_rx,
         };
-        let serving = tokio::spawn(accept_loop(
+        let serving = tokio::task::spawn_local(accept_loop(
             listener,
             router,
             None,
@@ -5529,7 +5536,7 @@ managed:
         opened.elapsed().as_secs()
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "local", start_paused = true)]
     async fn a_first_request_that_does_not_arrive_whole_is_not_waited_for() {
         let harness = serve(axum::Router::new(), DownstreamTimeouts::default(), None);
         for opening in [&b"GET / HTTP/1.1\r\nHost: x\r\n"[..], b"PRI * HTTP/2.0\r\n"] {
@@ -5573,7 +5580,7 @@ managed:
         response.into_body()
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "local", start_paused = true)]
     async fn an_http2_client_is_closed_when_it_is_gone_and_not_when_it_is_idle() {
         use http_body_util::BodyExt;
 
@@ -5598,7 +5605,7 @@ managed:
 
     /// Only the stream the client stopped reading ends; neither its
     /// neighbours nor a stream whose own upstream is silent do.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn an_http2_stream_nobody_reads_is_reset_alone() {
         use http_body_util::BodyExt;
 
@@ -5653,7 +5660,7 @@ managed:
 
     /// A connection whose request never ends holds a listener that counts
     /// requests, and one that does not only for the fixed bound.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test(flavor = "local", start_paused = true)]
     async fn the_drain_waits_for_requests_and_not_for_connections() {
         use tokio::io::AsyncWriteExt;
 
@@ -5699,7 +5706,7 @@ managed:
     /// here would close an idle pooled connection, and a client
     /// dispatching onto it in that instant loses the request
     /// (AISIX-Cloud#1394).
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn an_http1_downstream_is_not_closed_when_the_drain_starts() {
         let harness = drain_harness().await;
         let tcp = tokio::net::TcpStream::connect(harness.addr)
@@ -5732,7 +5739,7 @@ managed:
     /// Retiring connections must not take the listener with it. A
     /// balancer only learns about the `/readyz` 503 on its next probe,
     /// and everything it routes here in between still has to be served.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn the_listener_keeps_accepting_after_the_drain_starts() {
         let harness = drain_harness().await;
         harness.retire.send(true).expect("retire");
@@ -5767,7 +5774,7 @@ managed:
     /// in-flight stream creation; the settled GOAWAY that bounds it only
     /// follows a PING round trip. The request lands inside that window
     /// and is one of the streams the second frame names as processed.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn an_http2_connection_opened_during_the_drain_still_serves_its_request() {
         use http_body_util::BodyExt;
 
@@ -5813,7 +5820,7 @@ managed:
     /// And the end of the drain does close it, and does return — an
     /// accept loop that outlived its cancel would hold the process up
     /// until the platform killed it.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn the_listener_stops_accepting_when_the_drain_ends() {
         let harness = drain_harness().await;
         let tcp = tokio::net::TcpStream::connect(harness.addr)
@@ -5848,7 +5855,7 @@ managed:
     /// slot comes back: every drain assertion is "at least one", so a
     /// guard that outlived its connection would keep them all green
     /// while the number climbed for the life of the process.
-    #[tokio::test]
+    #[tokio::test(flavor = "local")]
     async fn an_accepted_connection_holds_a_slot_until_its_task_ends() {
         let livez = std::sync::Arc::new(aisix_proxy::LivezState::new());
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
@@ -5856,7 +5863,7 @@ managed:
         let (_retire, retire_rx) = watch::channel(false);
         let (cancel, cancel_rx) = watch::channel(false);
         let router = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
-        let serving = tokio::spawn(accept_loop(
+        let serving = tokio::task::spawn_local(accept_loop(
             listener,
             router,
             None,
@@ -6003,7 +6010,7 @@ managed:
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()
+            .build_local(Default::default())
             .unwrap();
 
         tracing::subscriber::with_default(subscriber, || {
@@ -6099,7 +6106,7 @@ managed:
                     let addr = listener.local_addr().unwrap();
                     let (_retire, retire_rx) = watch::channel(false);
                     let (cancel, cancel_rx) = watch::channel(false);
-                    let serving = tokio::spawn(accept_loop(
+                    let serving = tokio::task::spawn_local(accept_loop(
                         listener,
                         make_proxy_router(),
                         Some(acceptor),
@@ -6151,7 +6158,7 @@ managed:
                     let addr = listener.local_addr().unwrap();
                     let (_retire, retire_rx) = watch::channel(false);
                     let (cancel, cancel_rx) = watch::channel(false);
-                    let serving = tokio::spawn(accept_loop(
+                    let serving = tokio::task::spawn_local(accept_loop(
                         listener,
                         make_proxy_router(),
                         Some(acceptor),
@@ -6192,7 +6199,7 @@ managed:
                     let addr = listener.local_addr().unwrap();
                     let (_retire, retire_rx) = watch::channel(false);
                     let (cancel, cancel_rx) = watch::channel(false);
-                    let serving = tokio::spawn(accept_loop(
+                    let serving = tokio::task::spawn_local(accept_loop(
                         listener,
                         make_proxy_router(),
                         None,

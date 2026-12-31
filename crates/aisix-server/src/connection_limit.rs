@@ -20,22 +20,29 @@
 //! ([`Watched`]): whatever still arrives is a request that was lost, and is
 //! counted.
 //!
+//! A worker without a free moment gets around to each of its requests only
+//! every few seconds, when thousands are in progress. A client that is to
+//! hear 503, or a health probe, cannot wait for that. So a new connection is
+//! served ahead of the requests in progress ([`Arriving`]), and joins them
+//! once it has a request that gets a place.
+//!
 //! Every worker has a limit of its own, and everything here happens on the
 //! worker's thread. The locks only make the types shareable; nobody waits
 //! for them.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use aisix_obs::connections::{ConnectionReading, WorkerConnections};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 
 use crate::Downstream;
 
@@ -61,22 +68,96 @@ pub(crate) struct ConnectionLimit {
     numbers: Arc<WorkerConnections>,
 }
 
-/// Each map is in the order of arrival: the first one has been there
-/// longest.
+/// Each queue and map is in the order of arrival: the first one has been
+/// there longest.
 #[derive(Default)]
 struct Places {
     /// Places taken. Above the limit only while requests are served that
     /// reached a connection before it heard that it was to close.
     used: usize,
     /// Connections that have answered every request so far.
-    idle: BTreeMap<u64, Arc<Connection>>,
+    idle: Queue,
     /// Connections without a first request.
-    new: BTreeMap<u64, Arc<Connection>>,
+    new: Queue,
     extra: BTreeMap<u64, Extra>,
     /// Closed connections that are read on. They use extra places too, but
     /// give way to everything else.
     watched: BTreeMap<u64, Arc<Connection>>,
     last_key: u64,
+}
+
+/// Connections that wait for a request, linked in the order in which they
+/// began to. Every request takes its connection out and puts it back at the
+/// end, so neither may cost more with many connections.
+#[derive(Default)]
+struct Queue {
+    slots: Vec<Waiting>,
+    free: Vec<usize>,
+    first: Option<usize>,
+    last: Option<usize>,
+}
+
+struct Waiting {
+    /// `None` while the slot is free.
+    connection: Option<Arc<Connection>>,
+    key: u64,
+    before: Option<usize>,
+    after: Option<usize>,
+}
+
+impl Queue {
+    fn len(&self) -> usize {
+        self.slots.len() - self.free.len()
+    }
+
+    /// Returns the slot, by which the connection is taken out again.
+    fn push(&mut self, key: u64, connection: Arc<Connection>) -> usize {
+        let waiting = Waiting {
+            connection: Some(connection),
+            key,
+            before: self.last,
+            after: None,
+        };
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                self.slots[slot] = waiting;
+                slot
+            }
+            None => {
+                self.slots.push(waiting);
+                self.slots.len() - 1
+            }
+        };
+        match self.last.replace(slot) {
+            Some(last) => self.slots[last].after = Some(slot),
+            None => self.first = Some(slot),
+        }
+        slot
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<Arc<Connection>> {
+        let waiting = &mut self.slots[slot];
+        let connection = waiting.connection.take()?;
+        let (before, after) = (waiting.before, waiting.after);
+        match before {
+            Some(before) => self.slots[before].after = after,
+            None => self.first = after,
+        }
+        match after {
+            Some(after) => self.slots[after].before = before,
+            None => self.last = before,
+        }
+        self.free.push(slot);
+        Some(connection)
+    }
+
+    fn first(&self) -> Option<&Waiting> {
+        Some(&self.slots[self.first?])
+    }
+
+    fn pop_first(&mut self) -> Option<Arc<Connection>> {
+        self.remove(self.first?)
+    }
 }
 
 /// Who holds an extra place.
@@ -116,10 +197,14 @@ pub(crate) struct Connection {
     flushing: AtomicBool,
     /// Bytes arrived since the last request began: a part of the next one.
     partial_request: AtomicBool,
-    /// Tells [`Connection::told_to_close`].
-    close: Notify,
-    /// Tells [`Connection::dropped`] to look at the state again.
-    changed: Notify,
+    /// The connection is to close, once whatever it has begun is done.
+    told_to_close: AtomicBool,
+    /// Tells [`Served`] to look at the state again.
+    changed: AtomicBool,
+    /// Served ahead of the requests in progress, see [`Arriving`].
+    ahead: AtomicBool,
+    /// Has had a request that is to wait for its turn like all others.
+    has_work: AtomicBool,
 }
 
 struct State {
@@ -139,15 +224,18 @@ struct State {
     socket_open: bool,
     /// When the extra place has been held long enough.
     due: Instant,
+    /// Wakes the task that serves the connection.
+    task: Option<Waker>,
 }
 
-/// Where a connection stands. The number is its key in the map it is in.
+/// Where a connection stands, with its slot in the queue or its key in the
+/// map that it is in.
 #[derive(Clone, Copy)]
 enum Standing {
     /// Has a place, and no request yet.
-    New(u64),
+    New(usize),
     /// Has a place, and answered its last request.
-    Idle(u64),
+    Idle(usize),
     /// Has a place for every request in progress, or one place while the
     /// last answer is being flushed.
     InUse,
@@ -162,13 +250,21 @@ enum Standing {
 impl State {
     fn drop_now(&mut self, connection: &Connection) {
         self.standing = Standing::Dropped;
-        connection.changed.notify_one();
+        self.tell(connection);
     }
 
     fn hold_extra_place(&mut self, key: u64, connection: &Connection) {
         self.standing = Standing::Extra(key);
         self.due = Instant::now() + EXTRA_PLACE_TIME;
-        connection.changed.notify_one();
+        self.tell(connection);
+    }
+
+    /// Have the connection's task look at what has changed.
+    fn tell(&self, connection: &Connection) {
+        connection.changed.store(true, Relaxed);
+        if let Some(task) = &self.task {
+            task.wake_by_ref();
+        }
     }
 }
 
@@ -198,17 +294,20 @@ impl ConnectionLimit {
                 upgraded: false,
                 socket_open: true,
                 due: now,
+                task: None,
             }),
             flushing: AtomicBool::new(false),
             partial_request: AtomicBool::new(false),
-            close: Notify::new(),
-            changed: Notify::new(),
+            told_to_close: AtomicBool::new(false),
+            changed: AtomicBool::new(false),
+            ahead: AtomicBool::new(false),
+            has_work: AtomicBool::new(false),
         });
         let places = &mut *self.places();
         if self.take_place(places) {
             let key = places.next_key();
-            places.new.insert(key, connection.clone());
-            connection.state().standing = Standing::New(key);
+            let slot = places.new.push(key, connection.clone());
+            connection.state().standing = Standing::New(slot);
         } else {
             let key = self.enter_extra(places, Extra::Connection(connection.clone()));
             connection.state().hold_extra_place(key, &connection);
@@ -239,18 +338,18 @@ impl ConnectionLimit {
     /// Close the connection that has waited longest without a request, and
     /// leave its place to the caller. False if none waits.
     fn close_longest_waiting(&self, places: &mut Places) -> bool {
-        let new = places
-            .new
-            .first_key_value()
-            .filter(|(_, new)| new.accepted.elapsed() >= FIRST_REQUEST_GRACE)
-            .map(|(key, _)| *key);
-        let idle = places.idle.first_key_value().map(|(key, _)| *key);
+        let had_its_time = |new: &&Waiting| {
+            let accepted = new.connection.as_ref().map(|new| new.accepted);
+            accepted.is_some_and(|accepted| accepted.elapsed() >= FIRST_REQUEST_GRACE)
+        };
+        let new = places.new.first().filter(had_its_time).map(|new| new.key);
+        let idle = places.idle.first().map(|idle| idle.key);
         let waiting = match (new, idle) {
             (Some(new), Some(idle)) if idle < new => places.idle.pop_first(),
             (Some(_), _) => places.new.pop_first(),
             (None, _) => places.idle.pop_first(),
         };
-        let Some((_, connection)) = waiting else {
+        let Some(connection) = waiting else {
             return false;
         };
         self.numbers.count_idle_closed();
@@ -264,8 +363,8 @@ impl ConnectionLimit {
         };
         if speaks_http {
             let key = self.enter_extra(places, Extra::Connection(connection.clone()));
+            connection.told_to_close.store(true, Relaxed);
             connection.state().hold_extra_place(key, &connection);
-            connection.close.notify_one();
         }
         true
     }
@@ -303,34 +402,17 @@ impl Connection {
         self.state().version = Some(version);
     }
 
-    /// Resolves when the connection is to close, once whatever it has begun
-    /// is done.
-    pub(crate) async fn told_to_close(&self) {
-        self.close.notified().await;
+    /// Whether the connection is to close, once whatever it has begun is
+    /// done. [`Served`] is polled when it is told.
+    pub(crate) fn is_told_to_close(&self) -> bool {
+        self.told_to_close.load(Relaxed)
     }
 
-    /// Resolves when the connection is to be dropped as it is.
-    pub(crate) async fn dropped(self: &Arc<Self>) {
-        loop {
-            let due = {
-                let state = self.state();
-                match state.standing {
-                    Standing::Dropped => return,
-                    Standing::Extra(_) if state.refused == 0 => Some(state.due),
-                    _ => None,
-                }
-            };
-            match due {
-                None => self.changed.notified().await,
-                Some(due) => {
-                    if tokio::time::timeout_at(due, self.changed.notified())
-                        .await
-                        .is_err()
-                    {
-                        self.extra_place_is_due();
-                    }
-                }
-            }
+    /// A request with a place begins, other than a health probe. From here on
+    /// the connection is not served ahead of others.
+    pub(crate) fn work_begins(&self) {
+        if self.ahead.load(Relaxed) {
+            self.has_work.store(true, Relaxed);
         }
     }
 
@@ -351,11 +433,9 @@ impl Connection {
                 places.used += 1;
                 let key = places.next_key();
                 state.standing = if state.had_request {
-                    places.idle.insert(key, self.clone());
-                    Standing::Idle(key)
+                    Standing::Idle(places.idle.push(key, self.clone()))
                 } else {
-                    places.new.insert(key, self.clone());
-                    Standing::New(key)
+                    Standing::New(places.new.push(key, self.clone()))
                 };
                 limit.publish(places);
                 return;
@@ -363,8 +443,8 @@ impl Connection {
             state.closing = true;
             limit.numbers.count_idle_closed();
             if state.version == Some(Downstream::Http2) {
+                self.told_to_close.store(true, Relaxed);
                 state.hold_extra_place(key, self);
-                self.close.notify_one();
                 return;
             }
         }
@@ -381,8 +461,8 @@ impl Connection {
         self.flushing.store(false, Relaxed);
         state.had_request = true;
         let has_place = match state.standing {
-            Standing::New(key) => places.new.remove(&key).is_some(),
-            Standing::Idle(key) => places.idle.remove(&key).is_some(),
+            Standing::New(slot) => places.new.remove(slot).is_some(),
+            Standing::Idle(slot) => places.idle.remove(slot).is_some(),
             // The next request, before the last answer was flushed.
             Standing::InUse if state.requests == 0 => true,
             Standing::InUse => limit.take_place(places),
@@ -425,11 +505,11 @@ impl Connection {
                 stop_reading.notify_one();
             }
         }
-        Request::Refused(Refused {
+        Request::Refused(Box::new(Refused {
             connection: self.clone(),
             stop_reading,
             extra_key,
-        })
+        }))
     }
 
     /// A request that has a place ended.
@@ -471,8 +551,7 @@ impl Connection {
             return;
         }
         let key = places.next_key();
-        places.idle.insert(key, self.clone());
-        state.standing = Standing::Idle(key);
+        state.standing = Standing::Idle(places.idle.push(key, self.clone()));
         drop(state);
         // Requests that came to closing connections went over the limit; the
         // next connection to rest brings the number back.
@@ -487,12 +566,12 @@ impl Connection {
         let mut state = self.state();
         state.socket_open = false;
         match state.standing {
-            Standing::New(key) => {
-                places.new.remove(&key);
+            Standing::New(slot) => {
+                places.new.remove(slot);
                 places.used -= 1;
             }
-            Standing::Idle(key) => {
-                places.idle.remove(&key);
+            Standing::Idle(slot) => {
+                places.idle.remove(slot);
                 places.used -= 1;
             }
             Standing::InUse if state.requests == 0 => places.used -= 1,
@@ -554,14 +633,103 @@ impl Connection {
             let _ = io.shutdown().await;
             matches!(io.read(&mut [0; 64]).await, Ok(read) if read > 0)
         };
-        tokio::select! {
-            lost = tokio::time::timeout(EXTRA_PLACE_TIME, request) => {
-                if lost == Ok(true) {
-                    self.limit.numbers.count_request_lost();
-                }
-            }
-            () = self.dropped() => {}
+        if tokio::time::timeout(EXTRA_PLACE_TIME, request).await == Ok(true) {
+            self.limit.numbers.count_request_lost();
         }
+    }
+}
+
+/// What a connection does, until that ends or the connection is to be
+/// dropped as it is. It must be all that its task does, because the
+/// connection wakes the task whenever there is something new to it. It is
+/// polled for every piece of an answer, so it looks at no more than it has
+/// to.
+pub(crate) struct Served<F> {
+    /// Boxed, or the task would hold it twice.
+    served: Pin<Box<F>>,
+    connection: Arc<Connection>,
+    task: Option<Waker>,
+    /// When the extra place has been held long enough.
+    due: Option<Pin<Box<Sleep>>>,
+}
+
+impl<F> Served<F> {
+    pub(crate) fn new(served: F, connection: Arc<Connection>) -> Self {
+        Self {
+            served: Box::pin(served),
+            connection,
+            task: None,
+            due: None,
+        }
+    }
+}
+
+impl<F: Future<Output = ()>> Future for Served<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let me = &mut *self;
+        if me.served.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        let connection = &me.connection;
+        if !(me.task.as_ref()).is_some_and(|task| task.will_wake(cx.waker())) {
+            me.task = Some(cx.waker().clone());
+            connection.state().task = me.task.clone();
+            connection.changed.store(true, Relaxed);
+        }
+        loop {
+            if connection.changed.load(Relaxed) {
+                connection.changed.store(false, Relaxed);
+                let state = connection.state();
+                let due = match state.standing {
+                    Standing::Dropped => return Poll::Ready(()),
+                    Standing::Extra(_) if state.refused == 0 => Some(state.due),
+                    _ => None,
+                };
+                me.due = due.map(|due| Box::pin(tokio::time::sleep_until(due)));
+            }
+            let due = me.due.as_mut().map(|due| due.as_mut().poll(cx));
+            if !due.is_some_and(|due| due.is_ready()) {
+                return Poll::Pending;
+            }
+            connection.extra_place_is_due();
+            connection.changed.store(true, Relaxed);
+        }
+    }
+}
+
+/// A new connection, spawned on the worker's `LocalSet`. That gets a turn
+/// after every 61 tasks of the runtime, however many are waiting there, so
+/// the connection is accepted, read and, if its request is refused or a
+/// health probe, answered without waiting for them. With the first other
+/// request it becomes a task of the runtime.
+pub(crate) struct Arriving<F>(Option<Served<F>>);
+
+impl<F> Arriving<F> {
+    pub(crate) fn new(served: F, connection: Arc<Connection>) -> Self {
+        connection.ahead.store(true, Relaxed);
+        Self(Some(Served::new(served, connection)))
+    }
+}
+
+impl<F: Future<Output = ()> + Send + 'static> Future for Arriving<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(mut served) = self.0.take() else {
+            return Poll::Ready(());
+        };
+        if Pin::new(&mut served).poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        if served.connection.has_work.load(Relaxed) {
+            served.connection.ahead.store(false, Relaxed);
+            tokio::spawn(served);
+            return Poll::Ready(());
+        }
+        self.0 = Some(served);
+        Poll::Pending
     }
 }
 
@@ -588,7 +756,8 @@ impl Drop for Socket {
 /// One request, until its answer is sent in full or it is given up.
 pub(crate) enum Request {
     Placed(Placed),
-    Refused(Refused),
+    /// Boxed, because the answer to every request carries a `Request`.
+    Refused(Box<Refused>),
 }
 
 impl Request {
@@ -601,6 +770,20 @@ impl Request {
                 stop_reading: refused.stop_reading.clone(),
             }),
         }
+    }
+
+    /// Ready once the connection's task is one of the runtime's, if it has to
+    /// become one for this request. That polls the request again.
+    pub(crate) async fn turn(&self) {
+        std::future::poll_fn(|_| match self {
+            Self::Placed(Placed(Some(connection)))
+                if connection.ahead.load(Relaxed) && connection.has_work.load(Relaxed) =>
+            {
+                Poll::Pending
+            }
+            _ => Poll::Ready(()),
+        })
+        .await
     }
 
     /// The connection has become a WebSocket session: the request ends when
@@ -648,15 +831,17 @@ impl Drop for Refused {
 /// The body of an answer, which keeps its request in progress.
 pub(crate) struct Answer<B> {
     body: B,
-    _request: Option<Request>,
+    request: Option<Request>,
 }
 
 impl<B> Answer<B> {
     pub(crate) fn new(body: B, request: Option<Request>) -> Self {
-        Self {
-            body,
-            _request: request,
-        }
+        Self { body, request }
+    }
+
+    /// Whether the worker had no place for the request.
+    pub(crate) fn is_over_limit(&self) -> bool {
+        matches!(self.request, Some(Request::Refused(_)))
     }
 }
 
@@ -712,7 +897,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Drop for Watched<S> {
             return;
         };
         if connection.watch() {
-            runtime.spawn(connection.read_on(io));
+            let reading = connection.clone().read_on(io);
+            runtime.spawn(Served::new(reading, connection));
         }
     }
 }
@@ -861,6 +1047,8 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     fn worker(max: usize) -> (Arc<ConnectionLimit>, Arc<WorkerConnections>) {
@@ -892,17 +1080,15 @@ mod tests {
         matches!(request, Request::Placed(_))
     }
 
-    /// Whether the connection has been told to close, looked at once.
-    async fn told(socket: &Socket) -> bool {
-        tokio::time::timeout(Duration::ZERO, socket.connection().told_to_close())
-            .await
-            .is_ok()
+    fn told(socket: &Socket) -> bool {
+        socket.connection().is_told_to_close()
     }
 
+    /// Whether the connection is to be dropped, looked at once.
     async fn dropped(socket: &Socket) -> bool {
-        tokio::time::timeout(Duration::ZERO, socket.connection().dropped())
-            .await
-            .is_ok()
+        let connection = socket.connection().clone();
+        let served = Served::new(std::future::pending(), connection);
+        tokio::time::timeout(Duration::ZERO, served).await.is_ok()
     }
 
     #[tokio::test(start_paused = true)]
@@ -983,17 +1169,87 @@ mod tests {
 
         // Connected before the others became idle.
         let _a = accept(&limit, Downstream::Http1);
-        assert!(told(&silent).await);
-        assert!(!told(&second).await);
+        assert!(told(&silent));
+        assert!(!told(&second));
         let _b = accept(&limit, Downstream::Http1);
-        assert!(told(&second).await);
-        assert!(!told(&first).await);
+        assert!(told(&second));
+        assert!(!told(&first));
         let _c = accept(&limit, Downstream::Http1);
-        assert!(told(&first).await);
-        assert!(!told(&busy).await);
+        assert!(told(&first));
+        assert!(!told(&busy));
         assert_eq!(numbers.read().idle_closed, 3);
         assert_eq!(places(&numbers), [1, 0, 3]);
         drop(request);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_leaves_the_queue_from_anywhere() {
+        let (limit, _) = worker(5);
+        let sockets: Vec<_> = (0..5).map(|_| limit.accept()).collect();
+        let connections: Vec<_> = sockets.iter().map(Socket::connection).collect();
+        let is = |a: &Arc<Connection>, b: &Arc<Connection>| Arc::ptr_eq(a, b);
+        let mut queue = Queue::default();
+        for all in [[0, 1, 2, 3, 4], [4, 2, 0, 1, 3]] {
+            let slots = all.map(|i| queue.push(i as u64, connections[i].clone()));
+            // The middle, the first and the last one.
+            for (at, left) in [(2, 4), (0, 3), (4, 2)] {
+                let removed = queue.remove(slots[at]).expect("it is there");
+                assert!(is(&removed, connections[all[at]]));
+                assert_eq!(queue.len(), left);
+            }
+            for i in [all[1], all[3]] {
+                assert_eq!(queue.first().expect("one is left").key, i as u64);
+                assert!(is(&queue.pop_first().expect("one is left"), connections[i]));
+            }
+            assert!(queue.pop_first().is_none());
+        }
+        assert_eq!(queue.slots.len(), 5, "slots are used again");
+    }
+
+    /// How often a worker gets around to every request in progress while a
+    /// new connection does ten steps.
+    fn rounds_of_a_new_connection(has_work: bool) -> usize {
+        const IN_PROGRESS: usize = 1000;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        tokio::task::LocalSet::new().block_on(&runtime, async move {
+            let steps = Arc::new(AtomicUsize::new(0));
+            for _ in 0..IN_PROGRESS {
+                let steps = steps.clone();
+                tokio::spawn(async move {
+                    loop {
+                        steps.fetch_add(1, Relaxed);
+                        tokio::task::yield_now().await;
+                    }
+                });
+            }
+            let (limit, _) = worker(1);
+            let socket = accept(&limit, Downstream::Http1);
+            let connection = socket.connection().clone();
+            let (done, is_done) = tokio::sync::oneshot::channel();
+            let served = async move {
+                let request = socket.connection().request();
+                if has_work {
+                    socket.connection().work_begins();
+                }
+                request.turn().await;
+                for _ in 0..10 {
+                    tokio::task::yield_now().await;
+                }
+                let _ = done.send(());
+            };
+            tokio::task::spawn_local(Arriving::new(served, connection));
+            is_done.await.expect("it ends");
+            steps.load(Relaxed) / IN_PROGRESS
+        })
+    }
+
+    #[test]
+    fn a_new_connection_goes_ahead_until_it_has_a_request_with_a_place() {
+        assert_eq!(rounds_of_a_new_connection(false), 0);
+        assert!(rounds_of_a_new_connection(true) >= 9);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1029,13 +1285,13 @@ mod tests {
         answer(&old);
         let new = accept(&limit, Downstream::Http1);
         let new_request = new.connection().request();
-        assert!(told(&old).await);
+        assert!(told(&old));
         let late = old.connection().request();
         assert!(placed(&late));
         assert_eq!(places(&numbers), [2, 0, 0]);
         drop(new_request);
         new.flushed();
-        assert!(told(&new).await, "one place too many is in use");
+        assert!(told(&new), "one place too many is in use");
         assert_eq!(places(&numbers), [1, 0, 0]);
         drop(late);
         old.flushed();
