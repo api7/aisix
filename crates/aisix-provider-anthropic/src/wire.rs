@@ -3164,6 +3164,14 @@ enum InboundUse {
 /// bypass the strip with no signal.
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
+/// Whether [`strip_billing_header_attribution`] takes the first line out of
+/// this system text.
+pub fn starts_with_billing_header(text: &str) -> bool {
+    text.trim_start()
+        .get(..BILLING_HEADER_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER_PREFIX))
+}
+
 /// What is left of one system text once the attribution line is removed.
 enum SystemText<'a> {
     /// No attribution line here — the text stands exactly as written.
@@ -3186,10 +3194,7 @@ fn without_billing_header_line(text: &str) -> SystemText<'_> {
     // measured from `trimmed`. Cutting the raw text instead would split at
     // a leading newline and leave the attribution line itself in place.
     let trimmed = text.trim_start();
-    if !trimmed
-        .get(..BILLING_HEADER_PREFIX.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER_PREFIX))
-    {
+    if !starts_with_billing_header(trimmed) {
         return SystemText::Unchanged;
     }
     match trimmed.split_once('\n') {

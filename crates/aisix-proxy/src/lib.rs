@@ -95,6 +95,7 @@ mod realtime;
 mod redact;
 mod reject;
 mod render;
+mod request_body;
 mod request_body_account;
 mod request_body_stall;
 mod request_file_ids;

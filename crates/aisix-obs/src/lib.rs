@@ -43,7 +43,8 @@ pub use access_log::{
     McpAccessLog, SemanticAccessLog, SemanticFallback,
 };
 pub use genai::{
-    genai_provider_name, GenAiRequestParams, HttpServerFacts, SpanFacts, UpstreamFacts,
+    genai_provider_name, GenAiRequestParams, HttpServerFacts, RequestFields, SpanFacts,
+    UpstreamFacts,
 };
 pub use metrics::{
     client_type_from_user_agent, A2aCallOutcome, A2aLabels, BudgetGauges, BudgetLabels,

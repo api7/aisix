@@ -37,7 +37,7 @@
 //! status-to-type mapping. (`/v1/chat/completions` continues to emit
 //! the OpenAI-shape envelope with its DP-stable taxonomy.)
 
-use aisix_core::AppliedGuardrail;
+use aisix_core::{ApiSurface, AppliedGuardrail};
 use aisix_obs::{
     content_capture_cap, AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels,
 };
@@ -63,7 +63,8 @@ use crate::auth::{AnthropicAuth, AuthenticatedKey};
 use crate::chat::sanitize_tag;
 use crate::client_ip::ClientContext;
 use crate::error::ProxyError;
-use crate::json::Json;
+use crate::json::{Json, Unread};
+use crate::request_body::{self, RequestBody, Unparsed};
 use crate::state::ProxyState;
 use crate::usage_attr::total_tokens_with_cache;
 
@@ -76,11 +77,16 @@ pub async fn messages(
     State(state): State<ProxyState>,
     AnthropicAuth(auth): AnthropicAuth,
     client: ClientContext,
-    body: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    body: Result<Unread<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let started = crate::attribution::request_started();
-    let Json(mut body) = match body {
-        Ok(j) => j,
+    let body = body.and_then(|body| {
+        RequestBody::read(body, request_body::MESSAGES_CONTENT, |bytes| {
+            request_body::may_forward(&state, &auth, ApiSurface::Messages, bytes)
+        })
+    });
+    let mut body = match body {
+        Ok(body) => body,
         Err(rej) => {
             // Classify the body-extractor failure (malformed JSON vs
             // 413 cap vs transport read error) via the shared helper so
@@ -103,8 +109,8 @@ pub async fn messages(
     let request_id = client.request_id.clone();
     crate::span_facts::note_request(
         &client,
-        body.as_object()
-            .map(aisix_obs::GenAiRequestParams::from_anthropic_messages),
+        body.is_object()
+            .then(|| aisix_obs::GenAiRequestParams::from_anthropic_messages(&body)),
     );
     let api_key_id = auth.entry.id.clone();
 
@@ -382,7 +388,7 @@ pub async fn messages(
             // request body and, without an upstream answer, this error body
             // (AISIX-Cloud#1013, #1921).
             crate::usage_attr::note_failure_request(&snapshot, || {
-                serde_json::to_string(&body).unwrap_or_default()
+                serde_json::to_string(body.value()).unwrap_or_default()
             });
             crate::usage_attr::note_client_error_body(&snapshot, || err.anthropic_body());
             // Per #655: emit one zero-token UsageEvent per FAILED attempt so
@@ -549,7 +555,7 @@ async fn dispatch(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
     auth: &AuthenticatedKey,
-    body: &mut Value,
+    body: &mut RequestBody,
     request_id: &str,
     started: Instant,
     client: &ClientContext,
@@ -622,6 +628,7 @@ async fn dispatch(
         if resolved_chain.is_empty() {
             break 'input_screen;
         }
+        let body = body.value_mut();
         // Fail CLOSED when the body cannot be parsed into something
         // scannable. This used to be `if let Ok(chat) = ...`, so a shape
         // the gateway's Anthropic parser rejects skipped the guardrail
@@ -720,8 +727,12 @@ async fn dispatch(
     }
 
     crate::usage_attr::note_failure_request(snapshot, || {
-        serde_json::to_string(&*body).unwrap_or_default()
+        serde_json::to_string(body.value()).unwrap_or_default()
     });
+    if headroom.is_some() {
+        // Compression edits what the gateway writes.
+        body.value_mut();
+    }
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);
@@ -735,10 +746,10 @@ async fn dispatch(
     // text), shared with /v1/chat/completions.
     let budget_gate = crate::budget::gate(state, snapshot)
         .with_credential_surface(crate::dispatch::CredentialSurface::Messages);
-    let pin = crate::context_pin::may_route(&model_entry.value)
+    let pin = (crate::context_pin::may_route(&model_entry.value) && body.found().gateway_state)
         .then(|| {
             crate::context_pin::messages(
-                body,
+                body.value(),
                 crate::job_ids::envelope_key(state, snapshot).as_ref(),
             )
         })
@@ -750,7 +761,7 @@ async fn dispatch(
         &model_entry,
         semantic_routes,
         request_id,
-        |blocks| crate::semantic::anthropic_prompt(body, blocks),
+        |blocks| crate::semantic::anthropic_prompt(body.value(), blocks),
         crate::routing::RoutingRequest {
             tags: &client.routing_tags,
             headers: Some(&client.headers),
@@ -886,7 +897,7 @@ async fn dispatch(
                 model_id: &target.id,
                 provider_key_id: &pk_id,
                 reservations: [reservation.as_ref(), member_reservation.as_ref()],
-                streaming: body["stream"] == true,
+                streaming: body.streams(),
             }
             .bind(headroom.as_ref());
             match crate::headroom::scope(
@@ -1056,7 +1067,7 @@ async fn dispatch(
 async fn dispatch_to_target(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
-    body: &Value,
+    body: &mut RequestBody,
     target: &crate::routing::AttemptModel,
     // Deadlines resolved by the caller across target → group → deployment
     // default (`routing::effective_timeouts`); this fn only applies them.
@@ -1116,64 +1127,100 @@ async fn dispatch_to_target(
     // it verifies thinking signatures exactly as Anthropic's API does.
     let platform = crate::dispatch::anthropic_platform_bridge(&state.hub, snapshot, model);
     let speaks_anthropic = platform.is_some() || crate::dispatch::speaks_anthropic(snapshot, model);
-    // A natively forwarded history gets back the reasoning state its own
-    // key sealed, and never an envelope; a translated one is unpacked by
-    // the parse in `cross_provider_dispatch`.
-    let replayed = if speaks_anthropic {
-        crate::dispatch::replay_native_envelopes(state, snapshot, model, platform.is_some(), body)
+    let first_party = crate::dispatch::is_first_party_anthropic(snapshot, model);
+    // None of the rewrites below has anything to do for these.
+    let as_sent = body.unparsed().is_some_and(|sent| {
+        let rewritten = if first_party {
+            sent.found.refused_by_claude
+        } else {
+            sent.found.billing_line
+        };
+        platform.is_none()
+            && !sent.found.gateway_state
+            && !rewritten
+            && request_body::forwards(snapshot, model, ApiSurface::Messages)
+    });
+    if !as_sent {
+        // Without the client's bytes, which would be a third copy of the
+        // request for as long as the upstream takes.
+        body.value_mut();
+    }
+    let body = &*body;
+    let replayed;
+    let mut mapped_effort = aisix_core::MappedEffort::AsWritten;
+    let body = if let Some(sent) = body.unparsed() {
+        TargetBody::AsSent(sent)
     } else {
-        std::borrow::Cow::Borrowed(body)
-    };
-    let body = replayed.as_ref();
-    let body = if crate::dispatch::is_first_party_anthropic(snapshot, model) {
-        aisix_provider_anthropic::claude_history(body)
-    } else if platform.is_some() {
-        match aisix_provider_anthropic::strip_billing_header_attribution(body) {
-            std::borrow::Cow::Borrowed(b) => aisix_provider_anthropic::claude_history(b),
-            std::borrow::Cow::Owned(b) => {
-                std::borrow::Cow::Owned(aisix_provider_anthropic::claude_history(&b).into_owned())
+        // A natively forwarded history gets back the reasoning state its own
+        // key sealed, and never an envelope; a translated one is unpacked by
+        // the parse in `cross_provider_dispatch`.
+        let body = body.value();
+        replayed = if speaks_anthropic {
+            crate::dispatch::replay_native_envelopes(
+                state,
+                snapshot,
+                model,
+                platform.is_some(),
+                body,
+            )
+        } else {
+            std::borrow::Cow::Borrowed(body)
+        };
+        let body = replayed.as_ref();
+        let body = if first_party {
+            aisix_provider_anthropic::claude_history(body)
+        } else if platform.is_some() {
+            match aisix_provider_anthropic::strip_billing_header_attribution(body) {
+                std::borrow::Cow::Borrowed(b) => aisix_provider_anthropic::claude_history(b),
+                std::borrow::Cow::Owned(b) => std::borrow::Cow::Owned(
+                    aisix_provider_anthropic::claude_history(&b).into_owned(),
+                ),
             }
-        }
-    } else {
-        aisix_provider_anthropic::strip_billing_header_attribution(body)
-    };
-    let (mapped, mapped_effort) = crate::effort_mapping::anthropic_request(body.as_ref(), model);
-    // One owned-or-borrowed body for this target: a rewrite either step
-    // made is the copy the passthrough edits in place, rather than a copy
-    // of a copy held across the upstream wait.
-    let body = match mapped {
-        std::borrow::Cow::Owned(mapped) => std::borrow::Cow::Owned(mapped),
-        std::borrow::Cow::Borrowed(_) => body,
+        } else {
+            aisix_provider_anthropic::strip_billing_header_attribution(body)
+        };
+        let mapped;
+        (mapped, mapped_effort) = crate::effort_mapping::anthropic_request(body.as_ref(), model);
+        // One owned-or-borrowed body for this target: a rewrite either step
+        // made is the copy the passthrough edits in place, rather than a copy
+        // of a copy held across the upstream wait.
+        TargetBody::Written(match mapped {
+            std::borrow::Cow::Owned(mapped) => std::borrow::Cow::Owned(mapped),
+            std::borrow::Cow::Borrowed(_) => body,
+        })
     };
     let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
 
-    if !speaks_anthropic {
-        return cross_provider_dispatch(
-            state,
-            snapshot,
-            &body,
-            mapped_effort,
-            model,
-            &target.id,
-            timeouts,
-            &pk_entry.value,
-            &pk_entry.id,
-            model_name,
-            request_id,
-            started,
-            attempt_started,
-            api_key_id,
-            caller,
-            resolved_chain,
-            client,
-            attempt,
-            reservation,
-            member_reservation,
-            input_redactions,
-            input_monitor_hits,
-        )
-        .await;
-    }
+    let body = match body {
+        TargetBody::Written(body) if !speaks_anthropic => {
+            return cross_provider_dispatch(
+                state,
+                snapshot,
+                &body,
+                mapped_effort,
+                model,
+                &target.id,
+                timeouts,
+                &pk_entry.value,
+                &pk_entry.id,
+                model_name,
+                request_id,
+                started,
+                attempt_started,
+                api_key_id,
+                caller,
+                resolved_chain,
+                client,
+                attempt,
+                reservation,
+                member_reservation,
+                input_redactions,
+                input_monitor_hits,
+            )
+            .await;
+        }
+        body => body,
+    };
 
     anthropic_passthrough_dispatch(
         state,
@@ -1202,6 +1249,14 @@ async fn dispatch_to_target(
     .await
 }
 
+/// The request that goes to one target.
+enum TargetBody<'a> {
+    /// The client's own bytes, but for the name of the model.
+    AsSent(&'a Unparsed),
+    /// The parsed request, with what this target needs changed.
+    Written(std::borrow::Cow<'a, Value>),
+}
+
 /// Anthropic-protocol input -> Anthropic upstream: byte-for-byte
 /// passthrough to `{api_base}/v1/messages`. Adds the `x-api-key` +
 /// `anthropic-version` headers, rewrites the request `model` to the
@@ -1211,7 +1266,7 @@ async fn dispatch_to_target(
 async fn anthropic_passthrough_dispatch(
     state: &ProxyState,
     snapshot: &aisix_core::AisixSnapshot,
-    body: std::borrow::Cow<'_, Value>,
+    body: TargetBody<'_>,
     // Set for Claude on a platform's own Messages routes
     // ([`crate::dispatch::anthropic_platform_bridge`]): the bridge sends the
     // body there and answers in the Anthropic wire, and everything after the
@@ -1251,7 +1306,13 @@ async fn anthropic_passthrough_dispatch(
     // across the await would be a third copy of the whole request. Later
     // readers (content capture, token estimation) work from the bytes; a
     // platform bridge writes its own, read back once it has answered.
-    let (mut body_bytes, is_stream, platform_body) = {
+    let (mut body_bytes, is_stream, platform_body) = 'body: {
+        let body = match body {
+            TargetBody::AsSent(sent) => {
+                break 'body (sent.with_model(&upstream_model), sent.streams(), None)
+            }
+            TargetBody::Written(body) => body,
+        };
         let only_model_renamed = match &body {
             std::borrow::Cow::Borrowed(body) if platform.is_none() => {
                 crate::util::model_only_fields(body, pk_value, Some("messages"))
