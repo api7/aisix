@@ -11,7 +11,7 @@
 //! *wire encoding*, including chunking a batch down to its own per-request
 //! byte limit inside `append_batch` (only the sink knows the encoded size).
 
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -308,6 +308,10 @@ impl SinkHandle {
         self.stats.snapshot()
     }
 
+    pub(super) fn rename(&mut self, name: &str) {
+        self.name = Arc::from(name);
+    }
+
     /// Stable sink name (logs / metrics labels).
     pub fn name(&self) -> &str {
         &self.name
@@ -338,12 +342,14 @@ impl Buffer {
 /// retry/backoff. Build with [`SinkPipeline::new`]; the caller spawns
 /// [`SinkPipeline::run`].
 pub struct SinkPipeline {
-    sink: Arc<dyn ObservabilitySink>,
+    /// Replaced only while it has [no credential](ObservabilitySink::missing_credential).
+    sink: watch::Receiver<Arc<dyn ObservabilitySink>>,
+    /// Whether it was logged that the sink has no credential.
+    waiting: AtomicBool,
     cfg: PipelineConfig,
     rx: mpsc::Receiver<Arc<SinkRecord>>,
     stats: Arc<SinkStats>,
     metrics: Option<Metrics>,
-    redactor: ErrorRedactor,
 }
 
 impl SinkPipeline {
@@ -364,23 +370,32 @@ impl SinkPipeline {
         cfg: PipelineConfig,
         metrics: Option<Metrics>,
     ) -> (SinkHandle, SinkPipeline) {
+        Self::replaceable(watch::channel(sink).1, cfg, metrics)
+    }
+
+    /// As [`Self::with_metrics`], for a sink that is replaced by a later value
+    /// of `sink` when it gets the credential it is missing.
+    pub(super) fn replaceable(
+        sink: watch::Receiver<Arc<dyn ObservabilitySink>>,
+        cfg: PipelineConfig,
+        metrics: Option<Metrics>,
+    ) -> (SinkHandle, SinkPipeline) {
         let (tx, rx) = mpsc::channel(cfg.queue_capacity);
         let stats = Arc::new(SinkStats::default());
         let handle = SinkHandle {
-            name: Arc::from(sink.name()),
+            name: Arc::from(sink.borrow().name()),
             tx,
             content_quota: Arc::new(Semaphore::new(CONTENT_QUEUE_MAX_BYTES)),
             stats: Arc::clone(&stats),
             metrics: metrics.clone(),
         };
-        let redactor = sink.error_redactor();
         let worker = SinkPipeline {
             sink,
+            waiting: AtomicBool::new(false),
             cfg,
             rx,
             stats,
             metrics,
-            redactor,
         };
         (handle, worker)
     }
@@ -404,7 +419,7 @@ impl SinkPipeline {
         let mut cancel_open = true;
 
         tracing::info!(
-            sink = %self.sink.name(),
+            sink = %self.sink.borrow().name(),
             max_batch = self.cfg.max_batch,
             flush_interval_secs = self.cfg.flush_interval.as_secs(),
             retry_budget_secs = self.cfg.retry_budget.as_secs(),
@@ -422,7 +437,7 @@ impl SinkPipeline {
                     }
                     None => {
                         self.drain(&mut buffer, &mut shutdown).await;
-                        tracing::info!(sink = %self.sink.name(), "sink pipeline: channel closed, exiting");
+                        tracing::info!(sink = %self.sink.borrow().name(), "sink pipeline: channel closed, exiting");
                         return;
                     }
                 },
@@ -434,7 +449,7 @@ impl SinkPipeline {
                         cancel_open = false;
                     } else if cancel.borrow().is_some() {
                         self.drain(&mut buffer, &mut shutdown).await;
-                        tracing::info!(sink = %self.sink.name(), "sink pipeline shutting down");
+                        tracing::info!(sink = %self.sink.borrow().name(), "sink pipeline shutting down");
                         return;
                     }
                 }
@@ -458,8 +473,14 @@ impl SinkPipeline {
         // them, and a receiver failing transiently would hold shutdown
         // for minutes.
         let unsignalled = Instant::now() + DRAIN_RETRY_BUDGET;
+        // A pipeline that is stopped is given no other sink, so without a
+        // credential there is nothing to wait for.
+        let missing = (self.sink.borrow().missing_credential()).map(str::to_owned);
         loop {
-            let deadline = shutdown.borrow().unwrap_or(unsignalled);
+            let deadline = match missing {
+                Some(_) => Instant::now(),
+                None => shutdown.borrow().unwrap_or(unsignalled),
+            };
             while buffer.len() < self.cfg.max_batch && Instant::now() < deadline {
                 match self.rx.try_recv() {
                     Ok(record) => self.push(buffer, record, Some(deadline), shutdown).await,
@@ -477,7 +498,9 @@ impl SinkPipeline {
                     lost += 1;
                 }
                 if lost > 0 {
-                    self.record_drop(lost, "shutdown drain deadline reached", "worker_stopped");
+                    let detail = missing.as_deref();
+                    let detail = detail.unwrap_or("shutdown drain deadline reached");
+                    self.record_drop(lost, detail, "worker_stopped");
                 }
                 return;
             }
@@ -499,7 +522,7 @@ impl SinkPipeline {
         let captures_sse = record.sse_wire_bytes() > 0;
         if !buffer.is_empty() {
             let captures_sse = captures_sse || buffer.captures_sse;
-            let limit = match self.sink.capabilities().max_batch_bytes {
+            let limit = match self.sink.borrow().capabilities().max_batch_bytes {
                 Some(limit) if captures_sse => limit.min(HTTP_BATCH_MAX_BYTES),
                 Some(limit) => limit,
                 None if captures_sse => HTTP_BATCH_MAX_BYTES,
@@ -554,6 +577,13 @@ impl SinkPipeline {
         let started = Instant::now();
         let mut attempt: u32 = 0;
         loop {
+            let sink = match self.usable_sink(started, deadline, shutdown).await {
+                Ok(sink) => sink,
+                Err((detail, reason)) => {
+                    self.record_drop(count, &detail, reason);
+                    return;
+                }
+            };
             let authorized;
             let batch = if batch.records.iter().any(|record| {
                 record
@@ -576,16 +606,17 @@ impl SinkPipeline {
             } else {
                 batch
             };
-            match self.append_batch(batch, &marker).await {
+            match append_batch(&*sink, batch, &marker).await {
                 Ok(ack) => {
                     self.stats.settle(count);
                     self.stats.add_sent(ack.accepted as u64);
                     self.stats.record_batch_delivered();
                     match ack.partly_rejected {
                         Some(reason) => {
-                            let detail = masked(&SinkError::Permanent(reason), &self.redactor);
+                            let detail =
+                                masked(&SinkError::Permanent(reason), &sink.error_redactor());
                             tracing::warn!(
-                                sink = %self.sink.name(),
+                                sink = %self.sink.borrow().name(),
                                 error = %detail,
                                 "the receiver refused part of an accepted batch",
                             );
@@ -599,12 +630,12 @@ impl SinkPipeline {
                     return;
                 }
                 Err(err) => {
-                    let detail = masked(&err, &self.redactor);
+                    let detail = masked(&err, &sink.error_redactor());
                     // One count per failed EXPORT ATTEMPT, so a sink that
                     // only ever succeeds on its third try is visible even
                     // though it never drops a record.
                     if let Some(m) = &self.metrics {
-                        m.record_otlp_fanout_failure(self.sink.name());
+                        m.record_otlp_fanout_failure(self.sink.borrow().name());
                     }
                     // The drain's deadline is shared by every batch it
                     // still has to send, so a batch that is not the first
@@ -620,7 +651,7 @@ impl SinkPipeline {
                         // report clean for the whole retry budget.
                         self.stats.set_error(detail.clone());
                         tracing::warn!(
-                            sink = %self.sink.name(),
+                            sink = %self.sink.borrow().name(),
                             attempt,
                             delay_ms = delay.as_millis() as u64,
                             retry_after = err.retry_after().is_some(),
@@ -647,27 +678,54 @@ impl SinkPipeline {
         }
     }
 
-    /// One delivery attempt. A panic in it — a client given a credential or an
-    /// endpoint it cannot put in a request — is a permanent failure of this
-    /// batch; it would otherwise end the exporter's worker for good.
-    async fn append_batch(&self, batch: &EventBatch, marker: &IdempotencyMarker) -> SinkResult {
-        let attempt = std::panic::AssertUnwindSafe(self.sink.append_batch(batch, marker));
-        attempt.catch_unwind().await.unwrap_or_else(|panic| {
-            let detail = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("no message");
-            let err = SinkError::Permanent(format!(
-                "delivery panicked; check the exporter's credentials, endpoint and names: {detail}"
-            ));
-            tracing::error!(
-                sink = %self.sink.name(),
-                error = %masked(&err, &self.redactor),
-                "sink delivery panicked",
-            );
-            Err(err)
-        })
+    /// The sink, once it has its credential. Waits as long as a batch first
+    /// tried at `started` is retried for; the error is why the batch is
+    /// dropped, and the reason it is counted under.
+    async fn usable_sink(
+        &self,
+        started: Instant,
+        deadline: Option<Instant>,
+        shutdown: &StopSignal,
+    ) -> Result<Arc<dyn ObservabilitySink>, (String, &'static str)> {
+        let mut sinks = self.sink.clone();
+        let mut shutdown = shutdown.clone();
+        let stopped = async {
+            // A dropped sender never signals.
+            if deadline.is_none() && shutdown.wait_for(Option::is_some).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let spent = tokio::time::sleep_until(started + self.cfg.retry_budget);
+        tokio::pin!(stopped, spent);
+        loop {
+            let sink = Arc::clone(&sinks.borrow_and_update());
+            let Some(missing) = sink.missing_credential() else {
+                if self.waiting.swap(false, Ordering::Relaxed) {
+                    tracing::info!(
+                        sink = %sink.name(),
+                        "the sink has its credential; delivering the records kept for it",
+                    );
+                }
+                return Ok(sink);
+            };
+            self.stats.set_error(missing.to_owned());
+            if !self.waiting.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    sink = %sink.name(),
+                    error = %missing,
+                    keep_secs = self.cfg.retry_budget.as_secs(),
+                    "the sink has no credential yet; keeping its records",
+                );
+            }
+            tokio::select! {
+                biased;
+                () = &mut stopped => return Err((missing.to_owned(), "worker_stopped")),
+                changed = sinks.changed() => if changed.is_err() {
+                    return Err((missing.to_owned(), "worker_stopped"));
+                },
+                () = &mut spent => return Err((missing.to_owned(), "retries_exhausted")),
+            }
+        }
     }
 
     /// How long to wait before re-attempting, or `None` when this batch is
@@ -719,17 +777,44 @@ impl SinkPipeline {
         self.stats.record_batch_failed();
         self.stats.add_dropped(count as u64);
         if let Some(m) = &self.metrics {
-            m.record_otlp_fanout_drop(self.sink.name(), reason, count as u64);
+            m.record_otlp_fanout_drop(self.sink.borrow().name(), reason, count as u64);
         }
         self.stats.set_error(detail.to_string());
         tracing::warn!(
-            sink = %self.sink.name(),
+            sink = %self.sink.borrow().name(),
             dropped = count,
             reason,
             error = %detail,
             "sink delivery dropped",
         );
     }
+}
+
+/// One delivery attempt. A panic in it — a client given a credential or an
+/// endpoint it cannot put in a request — is a permanent failure of this
+/// batch; it would otherwise end the exporter's worker for good.
+async fn append_batch(
+    sink: &dyn ObservabilitySink,
+    batch: &EventBatch,
+    marker: &IdempotencyMarker,
+) -> SinkResult {
+    let attempt = std::panic::AssertUnwindSafe(sink.append_batch(batch, marker));
+    attempt.catch_unwind().await.unwrap_or_else(|panic| {
+        let detail = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no message");
+        let err = SinkError::Permanent(format!(
+            "delivery panicked; check the exporter's credentials, endpoint and names: {detail}"
+        ));
+        tracing::error!(
+            sink = %sink.name(),
+            error = %masked(&err, &sink.error_redactor()),
+            "sink delivery panicked",
+        );
+        Err(err)
+    })
 }
 
 /// What an exporter may still spend on delivery once the process is exiting.

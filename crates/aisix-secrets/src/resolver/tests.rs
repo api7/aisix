@@ -62,7 +62,7 @@ struct Bench {
     source: SnapshotHandle<AisixSnapshot>,
     resolver: Arc<SecretResolver>,
     counted: Counted,
-    connects: Arc<Mutex<Vec<SecretStore>>>,
+    connects: Arc<Mutex<Vec<(SecretStore, bool)>>>,
     revision: i64,
 }
 
@@ -74,14 +74,14 @@ impl Bench {
         let store = Arc::<Fake>::default();
         let source = SnapshotHandle::new(AisixSnapshot::default());
         let counted = Counted::default();
-        let connects = Arc::<Mutex<Vec<SecretStore>>>::default();
+        let connects = Arc::<Mutex<Vec<(SecretStore, bool)>>>::default();
         let (seen, connected) = (Arc::clone(&connects), Arc::clone(&store));
         let resolver = Arc::new(SecretResolver::with_connect(
             source.clone(),
             file_dir,
             Box::new(counted.clone()),
-            Box::new(move |config| {
-                seen.lock().unwrap().push(config.clone());
+            Box::new(move |config, edited| {
+                seen.lock().unwrap().push((config.clone(), edited));
                 Arc::new(Arc::clone(&connected))
             }),
         ));
@@ -691,12 +691,15 @@ async fn a_store_logs_in_with_a_credential_from_a_file() {
         .lock()
         .unwrap()
         .iter()
-        .map(|store| match &store.vault.as_ref().unwrap().auth {
-            aisix_core::models::VaultAuth::Token { token, .. } => token.clone(),
-            _ => unreachable!(),
-        })
+        .map(
+            |(store, edited)| match &store.vault.as_ref().unwrap().auth {
+                aisix_core::models::VaultAuth::Token { token, .. } => (token.clone(), *edited),
+                _ => unreachable!(),
+            },
+        )
         .collect();
-    assert_eq!(tokens, ["t1", "t2"]);
+    // Only the second replaces a version that could log in.
+    assert_eq!(tokens, [("t1".into(), false), ("t2".into(), true)]);
     // Another store is no place for it.
     bench.put(STORE, "s2", {
         let mut other = vault("$secret://vault/a#k");
@@ -814,7 +817,10 @@ async fn start_up_waits_for_each_secret_and_not_for_one_of_its_store() {
     bench.stage(STORE, "s", vault("t"));
     bench.stage(KEY, "k", key("$secret://vault/a#k"));
     bench.put(KEY, "k2", key("$secret://vault/b#k"));
+    let open = || bench.resolver.state().unanswered_references();
+    assert_eq!(open(), (2, vec!["vault".into()]));
     soon().await;
+    assert_eq!(open(), (1, vec!["vault".into()]));
     assert_eq!(bench.api_key("k").unwrap(), "v");
     assert!(!bench.resolver.has_started());
     // One that was read has a value, whatever its reads give now.

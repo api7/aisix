@@ -476,13 +476,20 @@ describe("a store that is down", () => {
     await seed.createModel({ display_name: "m", provider: "openai", model_name: "gpt", provider_key_id: key.id });
     await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["m"] });
 
-    const app = await spawnApp({ etcdPrefix, snapshotCachePath, awaitProxyListener: false });
+    const app = await spawnApp({ etcdPrefix, snapshotCachePath, awaitProxyListener: false, logLevel: "info" });
     apps.push(app);
     await waitMetric(app, "aisix_secret_fetches_total", { store: "main", result: "unreachable" }, (n) => n > 0);
     expect(await ready(app)).toEqual({ status: 503, text: "waiting for a referenced secret store" });
     await expect(fetch(`${app.proxyUrl}/livez`)).rejects.toThrow();
+    const waiting = await waitForLogLine(app, (l) => l.includes("waiting for secret stores"), "the wait for the store");
+    expect(waiting).toMatch(/references\W+1\b/);
+    expect(waiting).toMatch(/stores\W+main\b/);
+    expect(waiting).toMatch(/at_most_seconds\W+60\b/);
+    const binding = (l: string) => /(?<!before )binding the proxy listener/.test(l);
+    expect(app.output().split("\n").filter(binding)).toEqual([]);
 
     await relay.release();
+    await waitForLogLine(app, binding, "the proxy listener being bound");
     await waitConfigPropagation(async () => (await ready(app)).status === 200);
     await waitConfigPropagation(async () => (await chat(app, "m")).status === 200);
     expect(upstream.receivedRequests.at(-1)!.headers.authorization).toBe(`Bearer ${value}`);
@@ -506,6 +513,158 @@ describe("a store that is down", () => {
     expect(await errorText(await chat(late, "m"))).toContain("unreachable");
     expect((await ready(late)).status).toBe(200);
   }, REFRESHED_MS + 60_000);
+
+  test("keeps the events of an exporter until its credential is there", async (ctx) => {
+    if (!reachable) return ctx.skip();
+    const name = `e2e-${randomUUID()}`;
+    await vault.write(name, { key: "collector-key" });
+    const outage = await startEtcdRelay(vault.address);
+    const collector = await startOpenAiUpstream();
+    upstream ??= await startOpenAiUpstream();
+    try {
+      const app = await spawnApp({ extra: { secrets: { startup_wait_seconds: 1 } } });
+      apps.push(app);
+      const seed = new SeedClient(etcd, app.etcdPrefix);
+      await seed.update("secret_stores", randomUUID(), store("main", outage.endpoint));
+      await seed.createObservabilityExporter({
+        name: "traces",
+        enabled: true,
+        kind: "otlp_http",
+        endpoint: collector.baseUrl,
+        headers: { "x-collector": `$secret://main/${name}#key` },
+      });
+      const key = await seed.createProviderKey({ display_name: "k", api_base: `${upstream.baseUrl}/v1`, api_key: "sk" });
+      await seed.createModel({ display_name: "m", provider: "openai", model_name: "gpt", provider_key_id: key.id });
+      await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["m"] });
+      const models = () => fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
+      await waitConfigPropagation(async () => (await models()).status === 200);
+
+      const requests: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const res = await chat(app, "m");
+        expect(res.status, await res.text()).toBe(200);
+        requests.push(res.headers.get("x-aisix-request-id")!);
+        // Past the flush interval, so that each would be a batch of its own.
+        await new Promise((done) => setTimeout(done, 1_200));
+      }
+      expect(requests.every(Boolean)).toBe(true);
+      expect(collector.receivedRequests).toEqual([]);
+
+      // No request follows: the credential alone sends them.
+      await outage.release();
+      const received = () => collector.receivedRequests.map((r) => r.body).join("\n");
+      await waitConfigPropagation(async () => requests.every((id) => received().includes(id)), REFRESHED_MS);
+      expect(new Set(collector.receivedRequests.map((r) => r.headers["x-collector"]))).toEqual(new Set(["collector-key"]));
+      await waitForLogLine(app, (l) => l.includes("the sink has no credential yet"), "the warning");
+      const output = app.output().split("\n");
+      expect(output.filter((l) => l.includes("the sink has no credential yet"))).toHaveLength(1);
+      expect(output.filter((l) => l.includes("dropped"))).toEqual([]);
+    } finally {
+      await outage.stop();
+      await collector.close();
+    }
+  }, REFRESHED_MS + 60_000);
+});
+
+describe("an AppRole login that Vault refuses", () => {
+  let app: SpawnedApp | undefined;
+  let upstream: OpenAiUpstream | undefined;
+  let dir: string | undefined;
+
+  afterAll(async () => {
+    await app?.exit();
+    await upstream?.close();
+    if (dir) await rm(dir, { recursive: true });
+  });
+
+  test("is not repeated until the store or the file with its SecretID changes, and a locked role is retried", async (ctx) => {
+    if (!reachable) return ctx.skip();
+    const base = `e2e-${randomUUID()}`;
+    const value = `sk-${randomUUID()}`;
+    await vault.write(base, { k: value });
+    await vault.call("PUT", `sys/policies/acl/${base}`, { policy: `path "secret/data/${base}" { capabilities = ["read"] }` });
+    const { accessor } = await (async () => {
+      await vault.call("POST", `sys/auth/${base}`, { type: "approle" });
+      return (await vault.call("GET", `sys/auth/${base}`)).data as { accessor: string };
+    })();
+    await vault.call("POST", `auth/${base}/role/gateway`, { token_policies: base, token_ttl: "1h" });
+    // Shorter than the defaults, so that a lock ends within the test.
+    const LOCKED_MS = 20_000;
+    await vault.call("POST", `sys/auth/${base}/tune`, {
+      user_lockout_config: {
+        lockout_threshold: "3",
+        lockout_duration: `${LOCKED_MS / 1000}s`,
+        lockout_counter_reset_duration: "15m",
+      },
+    });
+    const role_id = (await vault.call("GET", `auth/${base}/role/gateway/role-id`)).data.role_id as string;
+    const secretId = async () => (await vault.call("POST", `auth/${base}/role/gateway/secret-id`)).data.secret_id as string;
+    const locked = async () => {
+      const { by_namespace } = (await vault.call("GET", "sys/locked-users")).data as {
+        by_namespace: { mount_accessors: { mount_accessor: string }[] | null }[] | null;
+      };
+      return (by_namespace ?? []).some((n) => (n.mount_accessors ?? []).some((m) => m.mount_accessor === accessor));
+    };
+    const refusedLogin = () =>
+      fetch(`${vault.address}/v1/auth/${base}/login`, { method: "POST", body: JSON.stringify({ role_id, secret_id: "wrong" }) });
+
+    dir = await mkdtemp(join(tmpdir(), "aisix-e2e-approle-"));
+    await writeFile(join(dir, "secret-id"), "destroyed");
+    upstream = await startOpenAiUpstream();
+    app = await spawnApp({ extra: { secrets: { file_dir: dir } }, logLevel: "info" });
+    const seed = new SeedClient(etcd, app.etcdPrefix);
+    // Refreshed so rarely that every further read of a store has a cause here.
+    const approle = (name: string, secret_id: string, extra: Record<string, unknown> = {}) => ({
+      ...store(name, vault.address, { type: "approle", role_id, secret_id, mount: base }),
+      refresh_interval_seconds: 3600,
+      ...extra,
+    });
+    const one = randomUUID();
+    await seed.update("secret_stores", one, approle("one", "$secret://file/secret-id"));
+    await seed.update("secret_stores", randomUUID(), approle("two", "$secret://file/secret-id"));
+    for (const name of ["one", "two", "good"]) {
+      const key = await seed.createProviderKey({
+        display_name: name,
+        api_base: `${upstream.baseUrl}/v1`,
+        api_key: `$secret://${name}/${base}#k`,
+      });
+      await seed.createModel({ display_name: name, provider: "openai", model_name: "gpt", provider_key_id: key.id });
+    }
+    await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["one", "two", "good"] });
+
+    for (const name of ["one", "two"]) {
+      await waitForLogLine(app, (l) => l.includes("secret_id is wrong") && l.includes(name), `the refused login of ${name}`);
+    }
+    // On the schedule of other failures each store would have tried again
+    // three times by now.
+    await new Promise((done) => setTimeout(done, 9_000));
+    expect(await locked()).toBe(false);
+
+    // Any edit of the store tries once more, which makes two refusals; the
+    // third, made here, locks the role.
+    await seed.update("secret_stores", one, approle("one", "$secret://file/secret-id", { refresh_interval_seconds: 3000 }));
+    await waitMetric(app, "aisix_secret_fetches_total", { store: "one", result: "auth_failed" }, (n) => n === 2);
+    expect(await locked()).toBe(false);
+    expect((await refusedLogin()).status).toBe(400);
+    expect(await locked()).toBe(true);
+    const since = Date.now();
+
+    // Valid credentials are refused as well now, and work once the lock ends.
+    await seed.update("secret_stores", randomUUID(), approle("good", await secretId()));
+    await waitForLogLine(app, (l) => l.includes("role may be locked"), "the login refused by the lock");
+    const works = async (model: string) => (await chat(app!, model)).status === 200;
+    expect(await works("good")).toBe(false);
+    await waitConfigPropagation(() => works("good"), REFRESHED_MS);
+    const waited = Date.now() - since;
+    expect(waited).toBeGreaterThan(LOCKED_MS - 2_000);
+    expect(waited).toBeLessThan(LOCKED_MS + 40_000);
+    expect(await works("one")).toBe(false);
+
+    // The file is all that changes.
+    await writeFile(join(dir, "secret-id"), await secretId());
+    await waitConfigPropagation(async () => (await works("one")) && (await works("two")), 20_000);
+    expect(upstream.receivedRequests.at(-1)!.headers.authorization).toBe(`Bearer ${value}`);
+  }, 3 * REFRESHED_MS);
 });
 
 describe("a guardrail that is switched on with a credential that cannot be read", () => {
@@ -706,6 +865,26 @@ describe("what the control plane is told about the stores", () => {
   }, 3 * REFRESHED_MS + 60_000);
 });
 
+type Received = { path: string; headers: IncomingMessage["headers"]; body: string };
+
+/** A server that answers with a status and a JSON or XML text, and keeps what it received. */
+async function listen(servers: Server[], answer: (r: Received) => [number, string]) {
+  const received: Received[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+    req.on("end", () => {
+      const request = { path: req.url ?? "", headers: req.headers, body };
+      received.push(request);
+      const [status, text] = answer(request);
+      res.writeHead(status, text.startsWith("{") ? { "content-type": "application/json" } : {}).end(text);
+    });
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  servers.push(server);
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, received };
+}
+
 describe("AWS Secrets Manager", () => {
   let app: SpawnedApp | undefined;
   let upstream: OpenAiUpstream | undefined;
@@ -717,34 +896,16 @@ describe("AWS Secrets Manager", () => {
     for (const server of servers) await new Promise((done) => server.close(done));
   });
 
-  type Received = { headers: IncomingMessage["headers"]; body: string };
-  const listen = async (answer: (r: Received) => [number, string]) => {
-    const received: Received[] = [];
-    const server = createServer((req, res) => {
-      let body = "";
-      req.on("data", (chunk: Buffer) => (body += chunk.toString()));
-      req.on("end", () => {
-        const request = { headers: req.headers, body };
-        received.push(request);
-        const [status, text] = answer(request);
-        res.writeHead(status).end(text);
-      });
-    });
-    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-    servers.push(server);
-    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, received };
-  };
-
   test("is read as an assumed role, and a new value is followed", async () => {
     let version = "one";
     const denied = (code: string) => JSON.stringify({ __type: code, Message: "leaked detail" });
-    const manager = await listen(({ headers, body }) => {
+    const manager = await listen(servers, ({ headers, body }) => {
       const { SecretId } = JSON.parse(body) as { SecretId: string };
       if (!headers.authorization?.includes("Credential=ASSUMED/")) return [400, denied("UnrecognizedClientException")];
       if (SecretId !== "/ai//openai") return [400, denied("AccessDeniedException")];
       return [200, JSON.stringify({ SecretString: JSON.stringify({ key: `sk-aws-${version}` }) })];
     });
-    const sts = await listen(({ body }) => {
+    const sts = await listen(servers, ({ body }) => {
       const form = new URLSearchParams(body);
       if (form.get("Action") !== "AssumeRole") return [403, ""];
       if (form.get("RoleArn") !== "arn:aws:iam::1:role/r" || form.get("ExternalId") !== "ext") return [403, ""];
@@ -903,5 +1064,108 @@ describe("files, with resources.yaml", () => {
     expect(await sent()).toBe("Bearer sk-file-two");
     const output = await outputUpTo(app, await chat(app, "escaped"));
     for (const value of ["sk-outside", "sk-file-one", "sk-file-two"]) expect(output).not.toContain(value);
+  }, 60_000);
+});
+
+describe("a credential behind a byte order mark", () => {
+  let app: SpawnedApp | undefined;
+  let dir: string | undefined;
+  const servers: Server[] = [];
+
+  afterAll(async () => {
+    await app?.exit();
+    for (const server of servers) await new Promise((done) => server.close(done));
+    if (dir) await rm(dir, { recursive: true });
+  });
+
+  test("is the credential, from a file and from the environment, and a JSON one is never sent as a key", async () => {
+    const entra = await listen(servers, () => [200, JSON.stringify({ access_token: "entra-token", expires_in: 3600 })]);
+    const upstream = await listen(servers, () => [
+      200,
+      JSON.stringify({
+        id: "c",
+        object: "chat.completion",
+        created: 1,
+        model: "g",
+        choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+    ]);
+    // Each its own secret, so that each has to sign in.
+    const application = (client_secret: string) =>
+      JSON.stringify({ tenant_id: "tenant", client_id: "client", client_secret, authority_host: entra.url });
+    dir = await mkdtemp(join(tmpdir(), "aisix-e2e-bom-"));
+    for (const [name, text] of Object.entries({
+      entra: application("canary-file"),
+      "cut-off": application("canary-cut-off").slice(0, -1),
+      plain: "sk-plain",
+      members: JSON.stringify({ key: "\ufeff\u00a0sk-member\u200b" }),
+    })) {
+      await writeFile(join(dir, name), `\ufeff${text}\n`);
+    }
+
+    const azure = { provider: "azure", adapter: "azure-openai", api_base: upstream.url };
+    const openai = { provider: "openai", api_base: `${upstream.url}/v1` };
+    const keys = {
+      "entra-file": { ...azure, api_key: "$secret://file/entra" },
+      "entra-env": { ...azure, api_key: "${ENTRA}" },
+      "entra-cut-off": { ...azure, api_key: "$secret://file/cut-off" },
+      "plain-file": { ...openai, api_key: "$secret://file/plain" },
+      "plain-env": { ...openai, api_key: "${PLAIN}" },
+      member: { ...openai, api_key: "$secret://file/members#key" },
+    };
+    const injected = ["entra-file", "entra-env", "entra-cut-off"] as const;
+    app = await spawnApp({
+      logLevel: "info",
+      extra: { secrets: { file_dir: dir } },
+      extraEnv: { ENTRA: `\ufeff${application("canary-env")}`, PLAIN: "\u200bsk-env\ufeff" },
+      resourcesFile: JSON.stringify({
+        _format_version: "2",
+        provider_keys: Object.entries(keys).map(([name, key]) => ({ id: fileId(`${name}-pk`), display_name: name, ...key })),
+        models: Object.entries(keys).map(([name, { provider }]) => ({
+          id: fileId(name),
+          display_name: name,
+          provider,
+          model_name: "g",
+          provider_key_id: fileId(`${name}-pk`),
+        })),
+        passthrough_routes: injected.map((name) => ({
+          id: fileId(`${name}-route`),
+          name,
+          path_prefix: `/${name}`,
+          target_url: upstream.url,
+          provider_key_id: fileId(`${name}-pk`),
+        })),
+        api_keys: [
+          { id: fileId("caller"), key_hash: keyHash(CALLER), allowed_models: ["*"], allowed_routes: ["*"] },
+        ],
+      }),
+    });
+
+    for (const [model, value] of [
+      ["entra-file", "entra-token"],
+      ["entra-env", "entra-token"],
+      ["plain-file", "sk-plain"],
+      ["plain-env", "sk-env"],
+      ["member", "sk-member"],
+    ]) {
+      const res = await chat(app, model);
+      expect(res.status, `${model}: ${await res.text()}`).toBe(200);
+      expect(upstream.received.at(-1)!.headers.authorization, model).toBe(`Bearer ${value}`);
+    }
+    expect(entra.received.map((r) => new URLSearchParams(r.body).get("client_secret"))).toEqual(["canary-file", "canary-env"]);
+
+    const served = upstream.received.length;
+    const refused = await chat(app, "entra-cut-off");
+    expect(refused.status).toBe(401);
+    expect(await errorText(refused)).not.toContain("canary");
+    for (const name of injected) {
+      const res = await fetch(`${app.proxyUrl}/${name}/files`, { headers: { authorization: `Bearer ${CALLER}` } });
+      expect(res.status, name).toBe(400);
+      expect(await errorText(res), name).toContain("structured credential");
+    }
+    expect(upstream.received).toHaveLength(served);
+    expect(JSON.stringify(upstream.received)).not.toContain("canary");
+    expect(await outputUpTo(app, await chat(app, "entra-cut-off"))).not.toContain("canary");
   }, 60_000);
 });

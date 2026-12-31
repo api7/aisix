@@ -126,10 +126,11 @@ fn login_error(failure: &CredentialsError) -> SecretError {
         // The chain ends with the instance metadata service, and does not say
         // whether that has no credentials or gave no answer.
         CredentialsError::CredentialsNotLoaded(_) => error(
-            SecretErrorClass::Unreachable,
+            SecretErrorClass::AuthFailed,
             "there are no AWS credentials in the gateway's environment, and none came from an \
              instance metadata service",
-        ),
+        )
+        .that_may_arrive(),
         CredentialsError::ProviderTimedOut(_) => error(
             SecretErrorClass::Timeout,
             "the AWS login did not finish in time",
@@ -376,6 +377,15 @@ mod tests {
             assert_eq!(read(&server.uri(), "n").await, Err(expected), "{body}");
         }
         assert_eq!(read("http://127.0.0.1:1", "n").await, Err("unreachable"));
+    }
+
+    #[test]
+    fn missing_credentials_are_a_login_failure_that_start_up_waits_out() {
+        let missing = login_error(&CredentialsError::not_loaded("canary"));
+        assert_eq!(missing.class, SecretErrorClass::AuthFailed);
+        assert!(missing.message.starts_with("there are no AWS credentials"));
+        assert!(!missing.is_answer());
+        assert!(error(SecretErrorClass::AuthFailed, "refused").is_answer());
     }
 
     #[test]

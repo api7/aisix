@@ -31,7 +31,12 @@ pub(super) const LOGIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The longest a login is taken to last. A service may name any number of
 /// seconds, and an [`Instant`] cannot be moved by all of them.
-const MAX_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+pub(super) const MAX_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+
+/// How often a store whose login is not repeated for longer than this is
+/// looked at all the same, which costs no request: a login of another store may
+/// have been accepted.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
 /// How long something lasts that a service says lasts `seconds`.
 pub(super) fn lifetime(seconds: u64) -> Duration {
@@ -53,6 +58,14 @@ pub(super) trait Service: Send + Sync + 'static {
         LOGIN_TIMEOUT
     }
 
+    /// Whether a login with the same credential was accepted since `failed`,
+    /// which makes another one worthwhile at once.
+    fn accepted_since(&self, _failed: Instant) -> bool {
+        false
+    }
+
+    /// A failure is followed by another attempt after a [`backoff`], or at
+    /// its `retry_at`.
     async fn sign_in(&self) -> Result<Login<Self::Session>, SecretError>;
 
     /// Read `name`. `AuthFailed` says the session is no good, and
@@ -93,8 +106,8 @@ impl<S> Login<S> {
 pub(super) struct State<S> {
     pub(super) login: Option<Login<S>>,
     failures: u32,
-    /// Why the last login failed, until it may be tried again.
-    failed: Option<SecretError>,
+    /// When and why the last login failed, until it may be tried again.
+    failed: Option<(Instant, SecretError)>,
 }
 
 /// A [`Service`] with its login, one at a time per store.
@@ -149,16 +162,28 @@ impl<T: Service> SignedIn<T> {
             .unwrap_or_else(|_| Err(SecretError::broke_off()))
     }
 
+    async fn session_or_look_again(
+        &self,
+        refused: Option<&T::Session>,
+    ) -> Result<T::Session, SecretError> {
+        self.session(refused).await.map_err(|mut failed| {
+            let soon = Instant::now() + LOOK_AGAIN;
+            failed.retry_at = failed.retry_at.map(|at| at.min(soon));
+            failed
+        })
+    }
+
     /// What there is without waiting: a session, whose replacement is started
     /// when it is due, or why there can be none yet.
     fn held(&self, refused: Option<&T::Session>) -> Option<Result<T::Session, SecretError>> {
         let state = self.state.lock().expect("store login");
         let resting = (state.failed.as_ref())
-            .filter(|failed| failed.retry_at.is_some_and(|at| Instant::now() < at));
+            .filter(|(_, failed)| failed.retry_at.is_some_and(|at| Instant::now() < at))
+            .filter(|(at, _)| !self.service.accepted_since(*at));
         let live = (state.login.as_ref())
             .filter(|login| login.is_live() && refused != Some(&login.session));
         let Some(login) = live else {
-            return resting.map(|failed| Err(failed.clone()));
+            return resting.map(|(_, failed)| Err(failed.clone()));
         };
         if login.is_due() && resting.is_none() {
             if let Ok(turn) = Arc::clone(&self.turn).try_lock_owned() {
@@ -193,8 +218,10 @@ impl<T: Service> SignedIn<T> {
                 }
                 Err(mut failed) => {
                     state.failures = state.failures.saturating_add(1);
-                    failed.retry_at = Some(Instant::now() + backoff(state.failures));
-                    state.failed = Some(failed.clone());
+                    failed
+                        .retry_at
+                        .get_or_insert_with(|| Instant::now() + backoff(state.failures));
+                    state.failed = Some((Instant::now(), failed.clone()));
                     Err(failed)
                 }
             };
@@ -215,7 +242,7 @@ static QUIET: LazyLock<Dispatch> =
 
 /// `login`, failed when it takes too long. The code it shares with the
 /// providers logs every attempt; here only a change of state is logged.
-async fn bounded<L>(
+pub(super) async fn bounded<L>(
     limit: Duration,
     login: impl Future<Output = Result<L, SecretError>>,
 ) -> Result<L, SecretError> {
@@ -234,7 +261,7 @@ async fn bounded<L>(
 impl<T: Service> SecretFetcher for SignedIn<T> {
     async fn fetch(&self, name: &str) -> Result<SecretValue, SecretError> {
         let class = |read: &Result<SecretValue, SecretError>| read.as_ref().err().map(|e| e.class);
-        let session = self.session(None).await?;
+        let session = self.session_or_look_again(None).await?;
         let mut read = self.service.read(name, &session).await;
         let log_in_again = self.service.can_log_in_again()
             && match class(&read) {
@@ -243,7 +270,7 @@ impl<T: Service> SecretFetcher for SignedIn<T> {
                 _ => false,
             };
         if log_in_again {
-            let session = self.session(Some(&session)).await?;
+            let session = self.session_or_look_again(Some(&session)).await?;
             read = self.service.read(name, &session).await;
         }
         // Any other failure does not tell whether it may be read by now.

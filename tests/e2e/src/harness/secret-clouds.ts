@@ -30,9 +30,38 @@ function settings<N extends string>(cloud: string, names: readonly N[]): Record<
 
 async function call(what: string, url: string, init: RequestInit): Promise<any> {
   const res = await fetch(url, init);
-  // The answer to a write can repeat the value.
-  if (!res.ok) throw new Error(`${what}: HTTP ${res.status}`);
+  if (!res.ok) throw new Error(`${what}: HTTP ${res.status}${errorCodes(await res.text())}`);
   return res.json();
+}
+
+/**
+ * The codes a cloud gives for an error, from the fields that hold nothing
+ * else. The rest of an answer stays out: it can repeat the value written.
+ */
+export function errorCodes(answer: string): string {
+  let body: any;
+  try {
+    body = JSON.parse(answer);
+  } catch {
+    return "";
+  }
+  const { error } = body ?? {};
+  const details = Array.isArray(error?.details) ? error.details : [];
+  const codes = [
+    // AWS: `com.amazonaws.secretsmanager#AccessDeniedException`
+    body?.__type,
+    // Entra and Google token endpoints: `invalid_client`, and Entra's number
+    typeof error === "string" ? error : undefined,
+    ...(Array.isArray(body?.error_codes) ? body.error_codes : []),
+    // Key Vault: `Forbidden`, `ForbiddenByRbac`
+    error?.code,
+    error?.innererror?.code,
+    // Google: `PERMISSION_DENIED`, `SERVICE_DISABLED`
+    error?.status,
+    ...details.map((detail: any) => detail?.reason),
+  ];
+  const shown = codes.filter((code) => /^[\w.#]{1,100}$/.test(String(code ?? "")));
+  return shown.length > 0 ? ` (${shown.join(", ")})` : "";
 }
 
 function aws(): SecretCloud | undefined {

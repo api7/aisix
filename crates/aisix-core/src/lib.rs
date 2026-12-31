@@ -18,6 +18,7 @@
 
 pub mod config;
 pub mod config_status;
+pub mod credential;
 pub mod error;
 pub mod error_redaction;
 #[cfg(unix)]

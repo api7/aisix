@@ -480,7 +480,7 @@ fn validate_deployment_name(value: &str) -> Result<(), BridgeError> {
 ///   [`crate::entra_default_chain`]). `client_id` selects a user-assigned
 ///   managed identity.
 ///
-/// Detection is by the leading character of the trimmed secret —
+/// Detection is by [`is_json_document`](aisix_core::credential::is_json_document):
 /// `{` triggers JSON parse, anything else is treated as a literal
 /// api-key. Real Azure api-keys are URL-safe base64 strings, never
 /// starting with `{`, so the heuristic is unambiguous in practice.
@@ -493,7 +493,7 @@ pub(crate) enum AzureSecret {
 
 /// Whether the configured credential authenticates with an Entra token.
 pub fn uses_entra_credentials(secret: &str) -> bool {
-    secret.trim_start().starts_with('{')
+    aisix_core::credential::is_json_document(secret)
 }
 
 impl AzureSecret {
@@ -501,12 +501,10 @@ impl AzureSecret {
     /// or an Entra branch.
     ///
     /// **Audit-aware:** error messages MUST NOT echo raw secret
-    /// bytes. The branch heuristic is `starts_with('{')` after
-    /// trimming — that test does not panic, returns Bool, no leaks.
-    /// The JSON parse error message is fixed (not interpolated from
+    /// bytes. The JSON parse error message is fixed (not interpolated from
     /// serde) so partial secret contents can't surface in the error.
     pub(crate) fn parse(secret: &str) -> Result<Self, BridgeError> {
-        let trimmed = secret.trim();
+        let trimmed = aisix_core::credential::trimmed(secret);
         if trimmed.is_empty() {
             return Err(BridgeError::InvalidUpstreamCredentials(
                 "provider_key.api_key is empty".into(),
@@ -2893,6 +2891,37 @@ mod tests {
                 assert_eq!(creds.client_secret, "aad-secret-rotation-managed");
             }
             other => panic!("JSON-shaped secret must parse as AAD, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn azure_secret_behind_a_byte_order_mark_is_still_json() {
+        for around in ["\u{feff}", "\u{200b}", "\u{a0}\u{feff}\n"] {
+            let secret = format!("{around}{}{around}", aad_secret_json());
+            assert!(uses_entra_credentials(&secret));
+            assert!(matches!(
+                AzureSecret::parse(&secret).unwrap(),
+                AzureSecret::Aad(_)
+            ));
+            let cut_off = secret.replace('}', "");
+            assert!(matches!(
+                AzureSecret::parse(&cut_off).unwrap_err(),
+                BridgeError::InvalidUpstreamCredentials(_)
+            ));
+            assert!(matches!(
+                AzureSecret::parse(&format!("{around}key{around}")).unwrap(),
+                AzureSecret::ApiKey(key) if key == "key"
+            ));
+        }
+    }
+
+    #[test]
+    fn azure_secret_behind_anything_else_is_refused_and_not_a_key() {
+        for front in ["\u{200e}", "\u{2060}", "'", "\""] {
+            assert!(matches!(
+                AzureSecret::parse(&format!("{front}{}", aad_secret_json())).unwrap_err(),
+                BridgeError::InvalidUpstreamCredentials(_)
+            ));
         }
     }
 

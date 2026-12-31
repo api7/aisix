@@ -1,6 +1,6 @@
 //! When secrets are read, and the snapshot with their values.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
@@ -15,7 +15,8 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::fetch::{
-    self, backoff, caught, jittered, SecretError, SecretFetcher, SecretValue, Unusable,
+    self, backoff, caught, jittered, AppRoleLogins, SecretError, SecretFetcher, SecretValue,
+    Unusable,
 };
 use crate::rows::{Outcome, Outcomes, Problem, SecretKey, Table};
 
@@ -87,7 +88,7 @@ pub struct FailingReference {
     pub in_use_since: Option<SystemTime>,
 }
 
-type Connect = Box<dyn Fn(&SecretStore) -> Arc<dyn SecretFetcher> + Send + Sync>;
+type Connect = Box<dyn Fn(&SecretStore, bool) -> Arc<dyn SecretFetcher> + Send + Sync>;
 
 pub struct SecretResolver {
     source: SnapshotHandle<AisixSnapshot>,
@@ -145,6 +146,8 @@ struct Store {
     id: Option<String>,
     /// `None` for [`FILE_STORE`].
     config: Option<SecretStore>,
+    /// Whether it replaced a version that had its own credentials.
+    edited: bool,
     /// Changes with `config`: a read made for another epoch is not used.
     epoch: u64,
     fetcher: Option<Arc<dyn SecretFetcher>>,
@@ -169,6 +172,15 @@ struct Secret {
     outcome_is_current: bool,
     failures: u32,
     due: Option<Instant>,
+}
+
+impl Secret {
+    fn is_answered(&self) -> bool {
+        let counts = |read: u64| self.awaited.is_none_or(|after| read > after);
+        self.last_read.is_some_and(counts)
+            || matches!(&self.outcome, Some(Outcome { read, result: Err(error) })
+                if self.outcome_is_current && counts(*read) && error.is_answer())
+    }
 }
 
 #[derive(Default)]
@@ -218,6 +230,7 @@ impl Store {
         Self {
             id,
             config,
+            edited: false,
             epoch,
             fetcher: None,
             permits: Arc::new(Semaphore::new(FETCHES_PER_STORE)),
@@ -276,7 +289,10 @@ impl SecretResolver {
         file_dir: Option<&Path>,
         observer: Box<dyn SecretObserver>,
     ) -> Self {
-        Self::with_connect(source, file_dir, observer, Box::new(fetch::connect))
+        let logins = AppRoleLogins::default();
+        let connect =
+            Box::new(move |store: &SecretStore, edited| fetch::connect(store, &logins, edited));
+        Self::with_connect(source, file_dir, observer, connect)
     }
 
     fn with_connect(
@@ -447,11 +463,27 @@ impl SecretResolver {
     /// let a new gateway replace one that still has the values.
     pub async fn started(&self, at_most: Duration) {
         let mut started = self.started.subscribe();
+        let open = || {
+            let (references, stores) = self.state().unanswered_references();
+            (references, stores.join(", "))
+        };
+        if !self.has_started() {
+            let (references, stores) = open();
+            tracing::info!(
+                references,
+                stores,
+                at_most_seconds = at_most.as_secs(),
+                "waiting for secret stores before serving requests"
+            );
+        }
         if tokio::time::timeout(at_most, started.wait_for(|started| *started))
             .await
             .is_err()
         {
+            let (references, stores) = open();
             tracing::warn!(
+                references,
+                stores,
                 waited_seconds = at_most.as_secs(),
                 "starting although a referenced secret has not been read yet"
             );
@@ -570,6 +602,7 @@ impl State {
             self.clock += 1;
             let mut store = Store::new(Some(id), Some(config), self.clock);
             if let Some(before) = self.stores.remove(&name) {
+                store.edited = (before.config).is_some_and(|c| c.unresolved_secret.is_none());
                 store.last_success = before.last_success;
                 store.last_error = before.last_error;
             }
@@ -650,12 +683,18 @@ impl State {
     /// nothing about that row, and what a store answered nothing about it
     /// after it was changed.
     fn every_secret_answered(&self) -> bool {
-        self.secrets.0.values().all(|secret| {
-            let counts = |read: u64| secret.awaited.is_none_or(|after| read > after);
-            secret.last_read.is_some_and(counts)
-                || matches!(&secret.outcome, Some(Outcome { read, result: Err(error) })
-                    if secret.outcome_is_current && counts(*read) && error.is_answer())
-        })
+        self.secrets.0.values().all(Secret::is_answered)
+    }
+
+    /// How many references are to a secret that is not, and to which stores.
+    fn unanswered_references(&mut self) -> (usize, Vec<String>) {
+        let mut stores = BTreeSet::new();
+        let mut references = 0;
+        for (key, _) in self.secrets.0.iter().filter(|(_, s)| !s.is_answered()) {
+            stores.insert(key.0.clone());
+            for_each_table!(self.tables, table => references += table.references_to(key));
+        }
+        (references, stores.into_iter().collect())
     }
 
     fn start_due(&mut self, connect: &Connect) -> Vec<Read> {
@@ -675,7 +714,7 @@ impl State {
                         unresolved.class.unwrap_or(SecretErrorClass::NotConfigured),
                         "the store's own login credential could not be read",
                     ))),
-                    None => connect(config),
+                    None => connect(config, store.edited),
                 },
                 None => unreachable!("the file store has its fetcher"),
             });

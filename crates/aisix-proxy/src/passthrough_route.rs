@@ -715,11 +715,7 @@ async fn dispatch(
             // Credentials of several parts are exchanged or signed with, never
             // sent: as a header value they would hand the long-lived secret to
             // the route's target.
-            if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
-                &entry.value.api_key,
-            )
-            .is_ok()
-            {
+            if aisix_core::credential::is_json_document(&entry.value.api_key) {
                 return Err(RouteError::of(
                     ProxyError::InvalidRequest(format!(
                         "passthrough route {:?} provider_key holds a structured credential \
