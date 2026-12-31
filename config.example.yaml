@@ -175,12 +175,13 @@ proxy:
   # carries, so this is no limit on requests in progress: an HTTP/2
   # connection can carry 200 at a time. Size it by the connections expected
   # at the same time for each worker, with some room, because the kernel
-  # does not spread them evenly. A worker that has as many closes the one
-  # that has been idle longest to take a new one in. If none is idle, it
-  # answers requests on the new one with 503 and `Retry-After: 1`. /livez
-  # and /readyz are answered either way. The limit covers all proxy
-  # listeners of a worker together, not the admin and metrics listeners. It
-  # cannot be turned off. Applied at startup.
+  # does not spread them evenly. From 15/16 of the limit on, each new
+  # connection makes the worker close some of those that have been idle
+  # longest. If none is idle once the limit is reached, requests on the new
+  # one are answered with 503 and `Retry-After: 1`. /livez and /readyz are
+  # answered either way. The limit covers all proxy listeners of a worker
+  # together, not the admin and metrics listeners. It cannot be turned off.
+  # Applied at startup.
   # max_connections_per_worker: 2048
   # Entry-level URL rewriting: map legacy URL shapes onto AISIX endpoints
   # before routing. The first rule whose `match` regex matches the request

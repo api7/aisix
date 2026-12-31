@@ -78,7 +78,7 @@ pub static METRIC_VARIABLES: &[MetricVariable] = &[
     variable!("operation", "The Redis operation or A2A operation, as defined by the metric."),
     variable!("exporter", "The configured observability exporter name. Empty on component metrics other than the exporter queue."),
     variable!("agent", "The registered A2A agent name."),
-    variable!("state", "The A2A task state reported by the upstream agent. On proxy connections: busy for connections with a request in progress and WebSocket sessions, idle for connections between requests, no_request for connections that have not sent a request yet."),
+    variable!("state", "The A2A task state reported by the upstream agent. On proxy connections: busy for connections with a request in progress and WebSocket sessions, idle for connections waiting for a request."),
     variable!("hash", "The hash of the applied gateway resource configuration."),
     variable!("stat", "The allocator statistic: allocated, active, resident, mapped, retained, or metadata."),
     variable!("runtime", "The async runtime: control, or tpc-N for thread-per-core proxy worker N."),

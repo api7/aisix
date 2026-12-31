@@ -25,17 +25,23 @@ import {
 // E2E: `proxy.max_connections_per_worker`, the client connections one worker
 // holds open.
 //
-// A TCP connection counts once, however many requests it carries. When a
-// worker has as many as it may, the connection that has been idle longest
-// makes room for a new one; if there is none, requests on the new one get 503
-// with `Retry-After: 1`, in the error format of the API they called. What is
-// in progress is never touched, and the health probes are always answered.
+// A TCP connection counts once, however many requests it carries. As in NGINX,
+// a new connection makes some of those close that have been idle longest, once
+// no more than 1/16 of the limit is free: 1/8 of the idle ones, 1 at least and
+// 32 at most. If none is idle and the limit is reached, requests on the new
+// one get 503 with `Retry-After: 1`, in the error format of the API they
+// called. What is in progress is never touched, and the health probes are
+// always answered.
 
 const KEY = "sk-connection-limit";
 const MODEL = "connection-limit";
 const LIMIT = 100;
+/** With this many open, the next connection finds only 1/16 of them free. */
+const NEARLY_FULL = 94;
 /** Places beside the limit, for 503s and probes. */
 const EXTRA = 256;
+/** What the upstream says to the marker `long`. */
+const LONG = "x".repeat(73_000);
 
 /** Streams its first piece, and the rest once the caller's marker is let go. */
 interface HoldingUpstream {
@@ -75,7 +81,11 @@ async function startHoldingUpstream(): Promise<HoldingUpstream> {
           created: 1,
           model: "mock",
           choices: [
-            { index: 0, message: { role: "assistant", content: "done" }, finish_reason: "stop" },
+            {
+              index: 0,
+              message: { role: "assistant", content: marker === "long" ? LONG : "done" },
+              finish_reason: "stop",
+            },
           ],
           usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
         }),
@@ -167,10 +177,9 @@ class Connection {
 
   static async open(url: string): Promise<Connection> {
     const { protocol, port } = new URL(url);
+    const tcp = tcpConnect({ host: "127.0.0.1", port: Number(port), allowHalfOpen: true });
     const socket: Socket =
-      protocol === "https:"
-        ? tlsConnect({ host: "127.0.0.1", port: Number(port), rejectUnauthorized: false })
-        : tcpConnect({ host: "127.0.0.1", port: Number(port), allowHalfOpen: true });
+      protocol === "https:" ? tlsConnect({ socket: tcp, rejectUnauthorized: false }) : tcp;
     const connection = new Connection(socket);
     await new Promise<void>((resolve, reject) => {
       socket.once(protocol === "https:" ? "secureConnect" : "connect", () => resolve());
@@ -254,8 +263,17 @@ describe("connection limit of a proxy worker", () => {
     expect(await connection.got((r) => r.includes("first")), `${marker}: ${connection.received}`).toBe(true);
     return connection;
   };
-  const fill = (name: string) =>
-    Promise.all(Array.from({ length: LIMIT }, (_, i) => stream(`${name}-${i}-end`)));
+  /** Streams on `count` connections. Those near the limit come one by one:
+   * a connection that has not sent its request yet makes room there too. */
+  const fill = async (name: string, count = LIMIT) => {
+    const marker = (_: unknown, i: number) => `${name}-${i}-end`;
+    const markers = Array.from({ length: count }, marker);
+    const others = (await connections("busy")) + (await connections("idle"));
+    const atOnce = Math.max(NEARLY_FULL - others, 0);
+    const streams = await Promise.all(markers.slice(0, atOnce).map(stream));
+    for (const late of markers.slice(atOnce)) streams.push(await stream(late));
+    return streams;
+  };
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "aisix-connection-limit-e2e-"));
@@ -281,7 +299,7 @@ describe("connection limit of a proxy worker", () => {
     upstream.letAllGo();
     for (const connection of open.splice(0)) connection.close();
     // Nothing stays counted, whatever the case did.
-    for (const state of ["busy", "idle", "no_request"]) {
+    for (const state of ["busy", "idle"]) {
       expect(await eventually(async () => (await connections(state)) === 0), state).toBe(true);
     }
   }, 20_000);
@@ -359,17 +377,17 @@ describe("connection limit of a proxy worker", () => {
     }
 
     // The log says it once for all of them, and not request by request.
-    const line = await waitForLogLine(app, (l) => l.includes("connection limit reached"), "the warning");
+    const warning = "proxy.max_connections_per_worker connections are not enough";
+    const line = await waitForLogLine(app, (l) => l.includes(warning), "the warning");
     expect(line).toMatch(/WARN/);
-    expect(line).toMatch(/proxy\.max_connections_per_worker/);
-    expect(line).toMatch(/workers_full="?0"?/);
+    expect(line).toMatch(/workers="?0"?/);
     expect(line).toMatch(new RegExp(`limit=${LIMIT}\\b`));
     const served = header(next, "x-aisix-request-id")!;
     await waitForLogLine(app, (l) => l.includes(served), "the served request's line");
     const refused = [chat, messages, gemini].map((answer) => header(answer, "x-aisix-request-id")!);
     expect(refused.every(Boolean)).toBe(true);
     expect(completeLines(app).filter((l) => refused.some((id) => l.includes(id)))).toEqual([]);
-    expect(completeLines(app).filter((l) => l.includes("connection limit reached"))).toHaveLength(1);
+    expect(completeLines(app).filter((l) => l.includes(warning))).toHaveLength(1);
   }, 60_000);
 
   test("a client that retries gets its answer once there is room, and the 503 if there is none", async () => {
@@ -407,13 +425,8 @@ describe("connection limit of a proxy worker", () => {
   test("health probes are answered while the worker is full, however many connections say nothing", async () => {
     await fill("probes");
     const before = await scrapeMetrics(app.metricsUrl);
-    // This one is to be refused, but it has not sent all of its request.
-    const uploading = await connect();
-    const upload = rawRequest("/v1/chat/completions", chatBody("cut-off", false, 10_000));
-    uploading.socket.write(upload.slice(0, 5_000));
-    await new Promise((r) => setTimeout(r, 200));
-    const silent = EXTRA + 40;
-    for (let i = 0; i < silent; i += 1) await connect();
+    const silent: Connection[] = [];
+    for (let i = 0; i < EXTRA + 40; i += 1) silent.push(await connect());
     for (const url of [httpUrl, httpsUrl]) {
       for (const path of ["/livez", "/readyz"]) {
         const answer = await (await connect(url)).ask(rawRequest(path, ""));
@@ -424,74 +437,70 @@ describe("connection limit of a proxy worker", () => {
     // The newest get the extra places, at the cost of the oldest.
     expect(
       metricDelta(before, after, OVER_LIMIT, { result: "closed_without_answer" }),
-    ).toBeGreaterThanOrEqual(silent - EXTRA);
-    // It was the oldest. A client that got no 503 is not counted as if it had.
-    expect(await eventually(async () => uploading.ended)).toBe(true);
-    expect(uploading.received).toBe("");
+    ).toBeGreaterThanOrEqual(silent.length - EXTRA);
+    expect(await eventually(async () => silent[0].ended)).toBe(true);
+    expect(silent[silent.length - 1].ended).toBe(false);
+    // A client that got no 503 is not counted as if it had.
     expect(metricDelta(before, after, OVER_LIMIT, { result: "refused_503" })).toBe(0);
     expect(metricDelta(before, after, "aisix_proxy_requests_total", { status: "503" })).toBe(0);
   }, 60_000);
 
-  test.each(["http", "https"])("the %s connection that has been idle longest makes room for a new one", async (scheme) => {
+  test.each(["http", "https"])("the %s connections that have been idle longest make room for a new one", async (scheme) => {
     const models = rawRequest("/v1/models", "");
     const idle: Connection[] = [];
-    for (let i = 0; i < LIMIT; i += 1) idle.push(await connect(scheme === "https" ? httpsUrl : httpUrl));
+    for (let i = 0; i < NEARLY_FULL; i += 1) {
+      idle.push(await connect(scheme === "https" ? httpsUrl : httpUrl));
+    }
     // Used in another order than they were opened in, so that age alone
-    // does not pick the right one.
+    // does not pick the right ones.
     const order = [...idle.slice(40), ...idle.slice(0, 40)];
     for (const connection of order) expect(status(await connection.ask(models))).toBe(200);
-    expect(await connections("idle")).toBe(LIMIT);
+    expect(await connections("idle")).toBe(NEARLY_FULL);
     const before = await scrapeMetrics(app.metricsUrl);
 
     const chat = rawRequest("/v1/chat/completions", chatBody("newcomer", false));
-    for (let i = 0; i < 3; i += 1) expect(status(await (await connect()).ask(chat))).toBe(200);
-    expect(await eventually(async () => order.slice(0, 3).every((c) => c.ended))).toBe(true);
-    expect(order.slice(3).filter((c) => c.ended)).toHaveLength(0);
+    // 1/8 of them, and after that there is room enough for the others.
+    const closed = Math.floor(NEARLY_FULL / 8);
+    for (let i = 0; i < closed; i += 1) expect(status(await (await connect()).ask(chat))).toBe(200);
+    expect(await eventually(async () => order.slice(0, closed).every((c) => c.ended))).toBe(true);
+    expect(order.slice(closed).filter((c) => c.ended)).toHaveLength(0);
     // The others are as good as before.
-    expect(status(await order[3].ask(models))).toBe(200);
+    expect(status(await order[closed].ask(models))).toBe(200);
 
     const after = await scrapeMetrics(app.metricsUrl);
-    expect(metricDelta(before, after, OVER_LIMIT, { result: "idle_closed" })).toBe(3);
-    expect(metricDelta(before, after, OVER_LIMIT, { result: "refused_503" })).toBe(0);
+    expect(metricDelta(before, after, OVER_LIMIT, { result: "idle_closed" })).toBe(closed);
+    expect(metricDelta(before, after, OVER_LIMIT, (l) => l.result !== "idle_closed")).toBe(0);
   }, 60_000);
 
-  test("a connection that sends no request gives its place up after a second", async () => {
+  test("a connection that sends no request makes room, one that is sending does not", async () => {
     const chat = (marker: string) => rawRequest("/v1/chat/completions", chatBody(marker, false));
-    const tasks = async () =>
-      sumMetric(await scrapeMetrics(app.metricsUrl), "aisix_runtime_alive_tasks", { runtime: "tpc-0" });
-    const without = await tasks();
-    // Its head is there, its body is slow.
-    const uploading = await connect();
-    const upload = chat("slow-upload");
-    const cut = upload.indexOf("\r\n\r\n") + 10;
-    uploading.socket.write(upload.slice(0, cut));
-    expect(await eventually(async () => (await connections("busy")) === 1)).toBe(true);
-
-    const opening = Date.now();
-    await Promise.all(Array.from({ length: LIMIT - 1 }, () => connect()));
-    const filled = Date.now();
-    expect(await eventually(async () => (await connections("no_request")) === LIMIT - 1)).toBe(true);
+    // Neither the head nor the body of these is complete.
+    const sending = [await connect(), await connect()];
+    const request = chat("slow-upload");
+    const cuts = [10, request.indexOf("\r\n\r\n") + 10];
+    sending.forEach((connection, i) => connection.socket.write(request.slice(0, cuts[i])));
+    expect(await eventually(async () => (await connections("busy")) === 2)).toBe(true);
+    const silent: Connection[] = [];
+    for (let i = 2; i < NEARLY_FULL; i += 1) silent.push(await connect());
+    expect(await eventually(async () => (await connections("idle")) === silent.length)).toBe(true);
     // One for each connection at least, also for those without a request.
-    expect(await tasks()).toBeGreaterThanOrEqual(without + LIMIT);
-    const early = await (await connect()).ask(chat("early"));
-    if (Date.now() - opening < 900) expect(status(early)).toBe(503);
+    expect(
+      sumMetric(await scrapeMetrics(app.metricsUrl), "aisix_runtime_alive_tasks", { runtime: "tpc-0" }),
+    ).toBeGreaterThanOrEqual(NEARLY_FULL);
 
-    await new Promise((r) => setTimeout(r, 1_100 - Math.min(1_100, Date.now() - filled)));
-    expect(status(await (await connect()).ask(chat("late")))).toBe(200);
-
-    await new Promise((r) => setTimeout(r, 1_000));
-    // Every other place is taken from the silent ones first.
-    await Promise.all(
-      Array.from({ length: LIMIT }, async (_, i) => {
-        await (await connect()).ask(chat(`crowd-${i}`));
-      }),
-    );
-    expect(uploading.ended).toBe(false);
-    expect(status(await uploading.ask(upload.slice(cut)))).toBe(200);
+    // More than there is room for, unless the silent ones give theirs up.
+    const streams = await fill("crowd", LIMIT - 2);
+    expect(await eventually(async () => silent.every((c) => c.ended))).toBe(true);
+    expect(streams.filter((c) => c.ended)).toHaveLength(0);
+    expect(status(await (await connect()).ask(chat("one-too-many")))).toBe(503);
+    for (const [i, connection] of sending.entries()) {
+      expect(connection.ended).toBe(false);
+      expect(status(await connection.ask(request.slice(cuts[i])))).toBe(200);
+    }
   }, 60_000);
 
   test("a WebSocket session holds its place until it is closed", async () => {
-    await Promise.all(Array.from({ length: LIMIT - 1 }, (_, i) => stream(`ws-${i}-end`)));
+    await fill("ws", LIMIT - 1);
     const session = await connect();
     const upgraded = await session.ask(
       rawRequest(`/v1/realtime?model=${MODEL}`, "", {
@@ -511,6 +520,26 @@ describe("connection limit of a proxy worker", () => {
     session.close();
     expect(await eventually(async () => (await connections("busy")) === LIMIT - 1)).toBe(true);
     expect(status(await (await connect()).ask(chat))).toBe(200);
+  }, 60_000);
+
+  test("a request is refused at once, however long its body takes, and can be sent to its end", async () => {
+    await fill("upload");
+    const upload = rawRequest("/v1/chat/completions", chatBody("refused-upload", false, 100_000));
+    await Promise.all(
+      [httpUrl, httpsUrl].map(async (url) => {
+        const uploading = await connect(url);
+        expect(status(await uploading.ask(upload.slice(0, 30_000)))).toBe(503);
+        let failure: Error | undefined;
+        uploading.socket.on("error", (e) => (failure = e));
+        // Longer than the 5 seconds that a silent client gets.
+        for (let sent = 30_000; sent < upload.length; sent += 10_000) {
+          await new Promise((r) => setTimeout(r, 1_000));
+          uploading.socket.write(upload.slice(sent, sent + 10_000));
+        }
+        await new Promise((r) => setTimeout(r, 200));
+        expect(failure).toBeUndefined();
+      }),
+    );
   }, 60_000);
 
   test("a large request is refused with an answer, not with a broken connection", async () => {
@@ -552,15 +581,17 @@ describe("connection limit and HTTP/2", () => {
   const connections = async (state: string) =>
     sumMetric(await scrapeMetrics(app.metricsUrl), CONNECTIONS, { state });
 
-  /** One HTTP/2 connection, and requests on it. */
-  const http2Client = () => {
-    const session = http2.connect(app.proxyUrl);
+  /** One HTTP/2 connection with `room` for an answer that is not read yet, and
+   * requests on it. */
+  const http2Client = (room = 65_535) => {
+    const session = http2.connect(app.proxyUrl, { settings: { initialWindowSize: room } });
+    session.on("connect", () => session.setLocalWindowSize(1 << 20));
     session.on("error", () => {});
     const client = {
       goaway: false,
       closed: false,
       close: () => session.destroy(),
-      request(marker: string, stream: boolean) {
+      request(marker: string, stream: boolean, reads = true) {
         const sent = session.request({
           ":method": "POST",
           ":path": "/v1/chat/completions",
@@ -574,12 +605,13 @@ describe("connection limit and HTTP/2", () => {
           done: false,
           error: "",
           cancel: () => sent.close(http2.constants.NGHTTP2_CANCEL),
+          read: () => sent.on("data", (data: Buffer) => (answer.text += data.toString("utf8"))),
         };
         sent.on("response", (headers) => {
           answer.status = Number(headers[":status"]);
           answer.retryAfter = String(headers["retry-after"] ?? "");
         });
-        sent.on("data", (data: Buffer) => (answer.text += data.toString("utf8")));
+        if (reads) answer.read();
         sent.on("end", () => (answer.done = true));
         sent.on("error", (e: Error) => (answer.error = e.message));
         sent.end(chatBody(marker, stream));
@@ -629,6 +661,27 @@ describe("connection limit and HTTP/2", () => {
     open.push(newcomer);
     expect(status(await newcomer.ask(chat))).toBe(200);
     expect(await eventually(async () => client.goaway && client.closed)).toBe(true);
+  }, 60_000);
+
+  test("a connection is not idle while its client has no room for the end of an answer", async () => {
+    const client = http2Client(69_631);
+    const slow = client.request("long", false, false);
+    expect(await eventually(async () => slow.status === 200)).toBe(true);
+    const chat = rawRequest("/v1/chat/completions", chatBody("beside-slow", false));
+    for (let i = 0; i < 3; i += 1) {
+      await new Promise((r) => setTimeout(r, 200));
+      const beside = await Connection.open(app.proxyUrl);
+      open.push(beside);
+      expect(status(await beside.ask(chat))).toBe(503);
+    }
+    expect([await connections("busy"), await connections("idle")]).toEqual([1, 0]);
+
+    slow.read();
+    expect(await eventually(async () => slow.done || client.closed)).toBe(true);
+    expect(slow.error).toBe("");
+    expect(JSON.parse(slow.text).choices[0].message.content).toBe(LONG);
+    expect(client.goaway).toBe(false);
+    expect(await eventually(async () => (await connections("idle")) === 1)).toBe(true);
   }, 60_000);
 
   test("every request on a connection beyond the limit gets 503, and then the connection ends", async () => {

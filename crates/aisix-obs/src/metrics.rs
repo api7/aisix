@@ -145,17 +145,18 @@ pub const M_LLM_TOKENS_BY_CLIENT_TOTAL: &str = "aisix_llm_tokens_by_client_total
 /// actually reached.
 pub const M_PROXY_IN_FLIGHT: &str = "aisix_proxy_in_flight_requests";
 /// Client connections open on one proxy worker, by `worker` and `state`:
-/// `busy` (at least one request in progress, or a WebSocket session), `idle`
-/// (between requests) and `no_request` (no complete request head yet).
-/// Together they never stay above [`M_PROXY_CONNECTIONS_LIMIT`]. An HTTP/2
-/// connection counts once, however many requests it carries.
+/// `busy` (at least one request in progress, or a WebSocket session) and
+/// `idle` (waiting for a request). Together they never go above
+/// [`M_PROXY_CONNECTIONS_LIMIT`]. An HTTP/2 connection counts once, however
+/// many requests it carries.
 pub const M_PROXY_CONNECTIONS: &str = "aisix_proxy_connections";
 /// The connections each proxy worker may hold open
 /// (`proxy.max_connections_per_worker`).
 pub const M_PROXY_CONNECTIONS_LIMIT: &str = "aisix_proxy_connections_limit";
-/// What a proxy worker did once its limit was reached, by `worker` and
+/// What a proxy worker did because of its limit, by `worker` and
 /// `result`: `refused_503` (requests on connections it had no place for),
-/// `idle_closed` (idle connections closed to make room) and
+/// `idle_closed` (idle connections closed to make room, from 15/16 of the
+/// limit on) and
 /// `closed_without_answer` (connections closed because even the places that
 /// answer 503 were taken).
 pub const M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL: &str = "aisix_proxy_connections_over_limit_total";
@@ -1401,11 +1402,7 @@ impl Metrics {
         metrics::with_local_recorder(&self.inner.recorder, || {
             for reading in workers {
                 let worker = reading.worker.to_string();
-                for (state, connections) in [
-                    ("busy", reading.busy),
-                    ("idle", reading.idle),
-                    ("no_request", reading.no_request),
-                ] {
+                for (state, connections) in [("busy", reading.busy), ("idle", reading.idle)] {
                     metrics::gauge!(
                         M_PROXY_CONNECTIONS,
                         "worker" => worker.clone(),
@@ -4323,9 +4320,9 @@ mod tests {
             m.sync_connection_readings(&readings);
             m.render()
         };
-        workers[1].set_open(30, 20, 10);
+        workers[1].set_open(30, 20);
         render();
-        workers[1].set_open(3, 2, 1);
+        workers[1].set_open(3, 2);
         workers[1].count_refused();
         workers[1].count_refused();
         workers[1].count_idle_closed();
@@ -4334,7 +4331,6 @@ mod tests {
             r#"aisix_proxy_connections{worker="0",state="busy"} 0"#,
             r#"aisix_proxy_connections{worker="1",state="busy"} 3"#,
             r#"aisix_proxy_connections{worker="1",state="idle"} 2"#,
-            r#"aisix_proxy_connections{worker="1",state="no_request"} 1"#,
             "aisix_proxy_connections_limit 2048",
             r#"aisix_proxy_connections_over_limit_total{worker="1",result="refused_503"} 2"#,
             r#"aisix_proxy_connections_over_limit_total{worker="1",result="idle_closed"} 1"#,

@@ -14,12 +14,13 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use aisix_obs::memory::LocalTask;
 use axum::body::{Body, Bytes, HttpBody};
 use http_body::Frame;
+use hyper::body::Buf;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
@@ -171,9 +172,6 @@ impl DownstreamIo {
                 self.blocked_write = None;
                 if let Ok(n) = result {
                     self.written += n as u64;
-                    if let Some(limited) = &self.limited {
-                        limited.moved(n);
-                    }
                 }
                 Poll::Ready(result)
             }
@@ -218,7 +216,7 @@ impl AsyncRead for DownstreamIo {
                 if read > 0 {
                     me.last_read = Instant::now();
                     if let Some(limited) = &me.limited {
-                        limited.moved(read);
+                        limited.received();
                     }
                 }
                 Poll::Ready(result)
@@ -256,7 +254,18 @@ impl AsyncWrite for DownstreamIo {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        ready!(Pin::new(&mut self.io).poll_shutdown(cx))?;
+        if (self.limited.as_ref()).is_some_and(|limited| limited.lingers()) {
+            let mut thrown_away = [std::mem::MaybeUninit::uninit(); 4096];
+            loop {
+                let mut buf = ReadBuf::uninit(&mut thrown_away);
+                ready!(self.as_mut().poll_read(cx, &mut buf))?;
+                if buf.filled().is_empty() {
+                    break;
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -353,11 +362,34 @@ pub(crate) struct StreamBody {
     inner: Body,
     rest: Bytes,
     watch: Option<Arc<StreamWatch>>,
+    request: Option<Arc<connection_limit::Request>>,
+}
+
+/// A piece of a [`StreamBody`]. h2 drops it when it has written all of it, or
+/// never will, and that can be long after it has taken the end of the body.
+/// `request` is in progress until then.
+pub(crate) struct Piece {
+    bytes: Bytes,
+    _request: Option<Arc<connection_limit::Request>>,
+}
+
+impl Buf for Piece {
+    fn remaining(&self) -> usize {
+        self.bytes.remaining()
+    }
+
+    fn chunk(&self) -> &[u8] {
+        self.bytes.chunk()
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.bytes.advance(count)
+    }
 }
 
 impl StreamBody {
     /// Must be called on the stream's own task.
-    pub(crate) fn new(inner: Body) -> Self {
+    pub(crate) fn new(inner: Body, request: Option<connection_limit::Request>) -> Self {
         let watch = STREAM.try_with(Arc::clone).ok();
         if let Some(watch) = &watch {
             watch.set(!inner.is_end_stream());
@@ -366,36 +398,38 @@ impl StreamBody {
             inner,
             rest: Bytes::new(),
             watch,
+            request: request.map(Arc::new),
         }
     }
 }
 
 impl HttpBody for StreamBody {
-    type Data = Bytes;
+    type Data = Piece;
     type Error = axum::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+    ) -> Poll<Option<Result<Frame<Piece>, axum::Error>>> {
         let me = &mut *self;
         let polled = if me.rest.is_empty() {
             Pin::new(&mut me.inner).poll_frame(cx)
         } else {
             Poll::Ready(Some(Ok(Frame::data(std::mem::take(&mut me.rest)))))
         };
-        let Some(watch) = &me.watch else {
-            return polled;
-        };
-        watch.set(matches!(&polled, Poll::Ready(Some(Ok(_)))));
-        polled.map_ok(|frame| match frame.into_data() {
-            Ok(mut data) => {
-                if data.len() > STREAM_CHUNK {
-                    me.rest = data.split_off(STREAM_CHUNK);
+        if let Some(watch) = &me.watch {
+            watch.set(matches!(&polled, Poll::Ready(Some(Ok(_)))));
+        }
+        polled.map_ok(|frame| {
+            frame.map_data(|mut bytes| {
+                if me.watch.is_some() && bytes.len() > STREAM_CHUNK {
+                    me.rest = bytes.split_off(STREAM_CHUNK);
                 }
-                Frame::data(data)
-            }
-            Err(frame) => frame,
+                Piece {
+                    bytes,
+                    _request: me.request.clone(),
+                }
+            })
         })
     }
 

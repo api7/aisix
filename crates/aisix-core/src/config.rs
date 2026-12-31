@@ -796,10 +796,10 @@ pub struct ProxyConfig {
     /// proxy listeners of one worker share the limit; the admin, metrics and
     /// debug listeners have none.
     ///
-    /// A worker that has as many closes the connection that has been idle
-    /// longest to take a new one in. If none is idle, requests on the new
-    /// one are answered with 503 and `Retry-After: 1`. `/livez` and
-    /// `/readyz` are answered either way.
+    /// From 15/16 of the limit on, each new connection makes the worker close
+    /// some of those that have been idle longest. If none is idle once the
+    /// limit is reached, requests on the new connection are answered with 503
+    /// and `Retry-After: 1`. `/livez` and `/readyz` are answered either way.
     ///
     /// Must be at least 1. There is no value for "no limit".
     ///

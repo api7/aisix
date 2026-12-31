@@ -129,7 +129,7 @@ where
         let Self { state, mut inner } = std::mem::replace(self, ready);
         Box::pin(async move {
             if let Some(over) = crate::OverConnectionLimit::of(&request) {
-                return Ok(over.refuse(&state, request).await);
+                return Ok(over.refuse(&state, &request));
             }
             let handler = |request| async move {
                 let Ok(response) = inner.call(request).await;
