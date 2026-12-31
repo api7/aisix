@@ -11,12 +11,16 @@
 //! series are parked first and freed once nothing refers to them.
 //!
 //! What becomes of them is decided once for all series of a caller
-//! ([`Parked::settle`]). If one of them is registered again or gets a sample
-//! while they are parked, the caller is back, and all of them return with the
-//! values they had. Otherwise all of them are freed at once, and the caller
-//! counts from 0 on every one. Decided one by one, a caller that returns in
-//! between would go on from the old value on some and start again on others,
-//! and its requests and their durations would no longer add up.
+//! ([`Parked::settle`]). If the caller is back in use by then, all of them
+//! return with the values they had. Otherwise all of them are freed at once,
+//! and the caller counts from 0 on every one. Decided one by one, a caller
+//! that returns in between would go on from the old value on some and start
+//! again on others, and its requests and their durations would no longer add
+//! up.
+//!
+//! A caller is back when one of its removed series is registered again or
+//! gets a sample, and also when a series it never had is registered
+//! ([`Parked::take_counter`]): the first request may be for another model.
 
 use std::{
     borrow::Borrow,
@@ -24,7 +28,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::{
         atomic::{fence, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
 };
@@ -44,13 +48,66 @@ const CALLER_LABELS: [&str; 6] = [
     "team_name",
 ];
 
-/// The callers a series names: the place in [`CALLER_LABELS`] and the value.
-/// `unknown` and an empty value name nobody.
-fn callers(key: &Key) -> impl Iterator<Item = (usize, &str)> {
+/// A caller: the place in [`CALLER_LABELS`] and the value of the label.
+pub(crate) type Caller<'a> = (usize, &'a str);
+
+/// The callers a series names. `unknown` and an empty value name nobody.
+fn callers(key: &Key) -> impl Iterator<Item = Caller<'_>> {
     key.labels().filter_map(|label| {
         let place = CALLER_LABELS.iter().position(|name| *name == label.key())?;
         (!matches!(label.value(), "" | "unknown")).then_some((place, label.value()))
     })
+}
+
+/// Something about each caller.
+pub(crate) struct ByCaller<T>([HashMap<Box<str>, T>; CALLER_LABELS.len()]);
+
+impl<T> Default for ByCaller<T> {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| HashMap::new()))
+    }
+}
+
+impl<T> ByCaller<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.iter().all(HashMap::is_empty)
+    }
+
+    fn insert(&mut self, (place, value): Caller<'_>, item: T) {
+        self.0[place].insert(value.into(), item);
+    }
+
+    pub(crate) fn contains(&self, (place, value): Caller<'_>) -> bool {
+        self.0[place].contains_key(value)
+    }
+
+    fn get_mut(&mut self, (place, value): Caller<'_>) -> Option<&mut T> {
+        self.0[place].get_mut(value)
+    }
+
+    fn remove(&mut self, (place, value): Caller<'_>) -> Option<T> {
+        self.0[place].remove(value)
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(Caller<'_>, &mut T) -> bool) {
+        for (place, items) in self.0.iter_mut().enumerate() {
+            items.retain(|value, item| keep((place, value), item));
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Caller<'_>, &T)> {
+        self.0.iter().enumerate().flat_map(|(place, items)| {
+            items
+                .iter()
+                .map(move |(value, item)| ((place, &**value), item))
+        })
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        for (items, more) in self.0.iter_mut().zip(other.0) {
+            items.extend(more);
+        }
+    }
 }
 
 /// What [`Labels::seen`](crate::prometheus) holds before the first pass over
@@ -70,14 +127,10 @@ pub(crate) trait Removable {
     }
 }
 
-/// The place in [`CALLER_LABELS`] and the value of the narrowest label.
-pub(crate) type Caller = (usize, Box<str>);
-
 /// When each caller was last seen in use.
-#[derive(Default)]
-pub(crate) struct Callers([HashMap<Box<str>, Instant>; CALLER_LABELS.len()]);
+pub(crate) type LastUse = ByCaller<Instant>;
 
-impl Callers {
+impl LastUse {
     /// Take a sample since the last pass as a use by every caller the series
     /// names: a key in use is its user and its team in use.
     pub(crate) fn observe(&mut self, series: &impl Removable, now: Instant) {
@@ -85,36 +138,23 @@ impl Callers {
         if series.seen().swap(samples, Ordering::Relaxed) == samples {
             return;
         }
-        for (place, value) in callers(series.key()) {
-            match self.0[place].get_mut(value) {
+        for caller in callers(series.key()) {
+            match self.get_mut(caller) {
                 Some(used) => *used = now,
-                None => {
-                    self.0[place].insert(value.into(), now);
-                }
+                None => self.insert(caller, now),
             }
         }
     }
 
-    /// The caller the series belongs to, if it is not in use for `idle`. A
-    /// series that names nobody has none.
-    pub(crate) fn left(
-        &self,
-        series: &impl Removable,
-        idle: Duration,
-        now: Instant,
-    ) -> Option<Caller> {
-        let (place, value) = callers(series.key()).min_by_key(|(place, _)| *place)?;
-        self.0[place]
-            .get(value)
-            .is_none_or(|used| now.saturating_duration_since(*used) >= idle)
-            .then(|| (place, value.into()))
-    }
-
-    /// Forget the callers whose series a pass has just removed.
-    pub(crate) fn forget(&mut self, idle: Duration, now: Instant) {
-        for callers in &mut self.0 {
-            callers.retain(|_, used| now.saturating_duration_since(*used) < idle);
-        }
+    /// Take out the callers not in use for `idle`, each with room for its
+    /// series.
+    pub(crate) fn leaving(&mut self, idle: Duration, now: Instant) -> ByCaller<CallerSeries> {
+        ByCaller(self.0.each_mut().map(|callers| {
+            callers
+                .extract_if(|_, used| now.saturating_duration_since(*used) >= idle)
+                .map(|(value, _)| (value, CallerSeries::default()))
+                .collect()
+        }))
     }
 }
 
@@ -150,20 +190,23 @@ pub(crate) struct CallerSeries {
     pub(crate) distributions: Vec<Arc<DistributionSeries>>,
 }
 
+impl ByCaller<CallerSeries> {
+    /// The series of the caller that `series` belongs to: of those it names,
+    /// the narrowest. A series that names nobody belongs to nobody.
+    pub(crate) fn of(&mut self, series: &impl Removable) -> Option<&mut CallerSeries> {
+        self.get_mut(callers(series.key()).min_by_key(|(place, _)| *place)?)
+    }
+}
+
 impl CallerSeries {
     pub(crate) fn len(&self) -> usize {
         self.counters.len() + self.distributions.len()
     }
 
     /// Whether one of them got a sample since the last pass.
-    pub(crate) fn changed(&self) -> bool {
+    fn changed(&self) -> bool {
         self.counters.iter().any(|series| series.changed())
             || self.distributions.iter().any(|series| series.changed())
-    }
-
-    pub(crate) fn append(&mut self, mut other: Self) {
-        self.counters.append(&mut other.counters);
-        self.distributions.append(&mut other.distributions);
     }
 }
 
@@ -179,8 +222,8 @@ pub(crate) enum Settled {
 
 /// The series that have left the registry and may still be recorded into.
 ///
-/// The registry asks for a series here while it holds the lock of a shard,
-/// so nothing may enter the registry with this lock held.
+/// The registry asks here before it makes a series, while it holds the lock
+/// of a shard, so nothing may enter the registry with this lock held.
 #[derive(Default)]
 pub(crate) struct Parked(Mutex<ParkedSeries>);
 
@@ -188,49 +231,61 @@ pub(crate) struct Parked(Mutex<ParkedSeries>);
 struct ParkedSeries {
     counters: Set<Scalar>,
     distributions: Set<DistributionSeries>,
+    /// The callers whose series are leaving or parked, and whether the
+    /// registry has asked for a series of theirs since.
+    back: ByCaller<bool>,
 }
 
 impl Parked {
-    /// To be called before the series leave the registry, so that each can
-    /// be found in one of the two at any moment.
-    pub(crate) fn park(&self, series: &CallerSeries) {
-        let mut parked = self.0.lock().expect("parked series");
+    /// From here on, notice when one of these callers is back. To be called
+    /// before their series are looked up in the registry: one made earlier is
+    /// found there, one made later is noticed.
+    pub(crate) fn watch(&self, leaving: &ByCaller<CallerSeries>) {
+        for (caller, _) in leaving.iter() {
+            self.lock().back.insert(caller, false);
+        }
+    }
+
+    /// Park the series of a caller, unless it is back or has none. To be
+    /// called before they leave the registry, so that each can be found in
+    /// one of the two at any moment.
+    pub(crate) fn park(&self, caller: Caller<'_>, series: &CallerSeries) -> bool {
+        let mut parked = self.lock();
+        if series.len() == 0 || parked.back.get_mut(caller) == Some(&mut true) || series.changed() {
+            parked.back.remove(caller);
+            return false;
+        }
         parked
             .counters
             .extend(series.counters.iter().cloned().map(ByKey));
         parked
             .distributions
             .extend(series.distributions.iter().cloned().map(ByKey));
+        true
     }
 
-    /// The counter of `key`, for the registry to hold again. Asking for it
-    /// is a use, whether a sample has followed yet or not.
+    /// The parked counter of `key`, for the registry to hold again. If there
+    /// is none, the registry makes a new one. Either is a use by the callers
+    /// it names, whether a sample has followed yet or not.
     pub(crate) fn take_counter(&self, key: &Key) -> Option<Arc<Scalar>> {
-        take(&mut self.0.lock().expect("parked series").counters, key)
+        let mut parked = self.lock();
+        parked.note_use(key);
+        take(&mut parked.counters, key)
     }
 
     /// Like [`Self::take_counter`].
     pub(crate) fn take_distribution(&self, key: &Key) -> Option<Arc<DistributionSeries>> {
-        take(
-            &mut self.0.lock().expect("parked series").distributions,
-            key,
-        )
+        let mut parked = self.lock();
+        parked.note_use(key);
+        take(&mut parked.distributions, key)
     }
 
     /// Decide about all series of a caller at once. `series` has to be the
     /// one reference to them besides those of this set and of the handles.
-    pub(crate) fn settle(&self, series: &CallerSeries) -> Settled {
+    pub(crate) fn settle(&self, caller: Caller<'_>, series: &CallerSeries) -> Settled {
         // Held to the end: with it no handle can appear, because it would
         // come from the registry, which has to ask here first.
-        let mut parked = self.0.lock().expect("parked series");
-        let returned = !(series.counters.iter().all(|s| holds(&parked.counters, s))
-            && series
-                .distributions
-                .iter()
-                .all(|s| holds(&parked.distributions, s)));
-        if returned {
-            return Settled::InUse;
-        }
+        let mut parked = self.lock();
         let held = series.counters.iter().any(|s| Arc::strong_count(s) > 2)
             || series
                 .distributions
@@ -239,35 +294,47 @@ impl Parked {
         // Pairs with the release of the last handle, whose samples are then
         // all visible.
         fence(Ordering::Acquire);
-        if series.changed() {
+        if parked.back.get_mut(caller) == Some(&mut true) || series.changed() {
+            parked.back.remove(caller);
             return Settled::InUse;
         }
         if held {
             return Settled::Held;
         }
+        parked.back.remove(caller);
         for counter in &series.counters {
             parked.counters.remove(counter.key());
         }
         for distribution in &series.distributions {
             parked.distributions.remove(distribution.key());
         }
-        if parked.counters.is_empty() && parked.distributions.is_empty() {
-            *parked = ParkedSeries::default();
-        }
         Settled::Free
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ParkedSeries> {
+        self.0.lock().expect("parked series")
+    }
+}
+
+impl ParkedSeries {
+    fn note_use(&mut self, key: &Key) {
+        if self.back.is_empty() {
+            return;
+        }
+        for caller in callers(key) {
+            if let Some(back) = self.back.get_mut(caller) {
+                *back = true;
+            }
+        }
     }
 }
 
 fn take<S: Removable>(parked: &mut Set<S>, key: &Key) -> Option<Arc<S>> {
     let series = parked.take(key)?.0;
+    // For the next pass to count the idle time of its caller again, also
+    // when no sample follows.
     series.seen().store(NEVER_SEEN, Ordering::Relaxed);
     Some(series)
-}
-
-fn holds<S: Removable>(parked: &Set<S>, series: &Arc<S>) -> bool {
-    parked
-        .get(series.key())
-        .is_some_and(|held| Arc::ptr_eq(&held.0, series))
 }
 
 #[cfg(test)]
@@ -291,8 +358,13 @@ mod tests {
     }
 
     fn request(metrics: &Metrics, api_key_id: &str) {
+        request_for(metrics, api_key_id, "model");
+    }
+
+    fn request_for(metrics: &Metrics, api_key_id: &str, model: &str) {
         metrics.record_proxy_and_llm_request(
             RequestLabels {
+                model,
                 api_key_id,
                 team_id: "team",
                 ..RequestLabels::default()
@@ -301,6 +373,7 @@ mod tests {
         );
         metrics.record_llm_usage(
             UsageLabels {
+                model,
                 api_key_id,
                 team_id: "team",
                 ..UsageLabels::default()
@@ -315,14 +388,25 @@ mod tests {
     }
 
     fn requests_of(metrics: &Metrics, api_key_id: &str) -> Option<u64> {
-        let rendered = metrics.render();
-        let mut series = rendered.lines().filter(|line| {
-            line.starts_with("aisix_llm_requests_total{")
-                && line.contains(&format!("api_key_id=\"{api_key_id}\""))
-        });
-        let value = series.next()?.rsplit_once(' ')?.1.parse().ok()?;
-        assert_eq!(series.next(), None);
-        Some(value)
+        values(metrics, "aisix_llm_requests_total", "model")
+            .get(api_key_id)
+            .copied()
+    }
+
+    /// The value of a metric for each key.
+    fn values(metrics: &Metrics, name: &str, model: &str) -> HashMap<String, u64> {
+        let (name, model) = (format!("{name}{{"), format!(",model=\"{model}\""));
+        let mut values = HashMap::new();
+        for line in metrics.render().lines() {
+            if !line.starts_with(&name) || !line.contains(&model) {
+                continue;
+            }
+            let (_, key) = line.split_once("api_key_id=\"").unwrap();
+            let key = key.split_once('"').unwrap().0.to_owned();
+            let value = line.rsplit_once(' ').unwrap().1.parse().unwrap();
+            assert_eq!(values.insert(key, value), None, "{line}");
+        }
+        values
     }
 
     /// One turn of the server's upkeep.
@@ -396,23 +480,14 @@ mod tests {
             });
             upkeep(&metrics, start + IDLE);
 
-            let rendered = metrics.render();
-            let values = |name: &str| -> HashMap<String, u64> {
-                let name = format!("{name}{{");
-                rendered
-                    .lines()
-                    .filter(|line| line.starts_with(&name))
-                    .map(|line| {
-                        let (_, key) = line.split_once("api_key_id=\"").unwrap();
-                        let key = key.split_once('"').unwrap().0.to_owned();
-                        (key, line.rsplit_once(' ').unwrap().1.parse().unwrap())
-                    })
-                    .collect()
-            };
-            let requests = values("aisix_llm_requests_total");
+            let requests = values(&metrics, "aisix_llm_requests_total", "model");
             assert_eq!(requests.len(), KEYS);
             assert!(requests.values().all(|n| [1, BEFORE + 1].contains(n)));
-            let durations = values("aisix_llm_request_duration_seconds_count");
+            let durations = values(
+                &metrics,
+                "aisix_llm_request_duration_seconds_count",
+                "model",
+            );
             assert_eq!(durations.len(), KEYS);
             let differ: Vec<_> = keys
                 .iter()
@@ -420,6 +495,77 @@ mod tests {
                 .filter(|(_, requests, durations)| requests != durations)
                 .collect();
             assert!(differ.is_empty(), "{differ:?}");
+        }
+    }
+
+    /// The first request of a key that is back can be for a model it never
+    /// used, and so register nothing that it had.
+    #[test]
+    fn a_key_back_on_another_model_goes_on_from_its_counts() {
+        let metrics = metrics(Some(IDLE));
+        let start = Instant::now();
+        for _ in 0..5 {
+            request_for(&metrics, "back", "a");
+            request_for(&metrics, "gone", "a");
+        }
+        upkeep(&metrics, start);
+        upkeep(&metrics, start + IDLE);
+        assert_eq!(requests_of(&metrics, "back"), None);
+        let parked = metrics.removed_series_held();
+
+        request_for(&metrics, "back", "b");
+        // A minute of upkeep. That the key was back is known at the first.
+        for turn in 0..12 {
+            upkeep(&metrics, start + IDLE + Duration::from_secs(5) * turn);
+        }
+        assert!(parked > 0);
+        assert_eq!(metrics.removed_series_held(), 0);
+        for key in ["back", "gone"] {
+            request_for(&metrics, key, "a");
+        }
+        for (name, model, back, gone) in [
+            ("aisix_llm_requests_total", "a", 6, Some(1)),
+            ("aisix_llm_request_duration_seconds_count", "a", 6, Some(1)),
+            ("aisix_llm_input_tokens_total", "a", 18, Some(3)),
+            ("aisix_llm_output_tokens_total", "a", 24, Some(4)),
+            ("aisix_llm_requests_total", "b", 1, None),
+        ] {
+            let values = values(&metrics, name, model);
+            assert_eq!(values.get("back"), Some(&back), "{name}");
+            assert_eq!(values.get("gone").copied(), gone, "{name}");
+        }
+    }
+
+    /// The same while the series are leaving. The keys are back before any
+    /// of them is freed, so each has to go on from its counts.
+    #[test]
+    fn keys_back_on_another_model_during_the_pass_go_on_from_their_counts() {
+        let keys: Vec<_> = (0..512).map(|key| format!("key-{key}")).collect();
+        for _ in 0..5 {
+            let metrics = metrics(Some(IDLE));
+            let start = Instant::now();
+            for _ in 0..5 {
+                keys.iter().for_each(|key| request_for(&metrics, key, "a"));
+            }
+            upkeep(&metrics, start);
+
+            let both_ready = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    both_ready.wait();
+                    upkeep(&metrics, start + IDLE);
+                });
+                both_ready.wait();
+                keys.iter().for_each(|key| request_for(&metrics, key, "b"));
+            });
+            upkeep(&metrics, start + IDLE);
+            assert_eq!(metrics.removed_series_held(), 0);
+
+            keys.iter().for_each(|key| request_for(&metrics, key, "a"));
+            let requests = values(&metrics, "aisix_llm_requests_total", "a");
+            assert_eq!(requests.len(), keys.len());
+            let lost: Vec<_> = requests.iter().filter(|(_, n)| **n != 6).collect();
+            assert!(lost.is_empty(), "{lost:?}");
         }
     }
 

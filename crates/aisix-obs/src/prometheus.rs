@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use crate::idle_series::{Caller, CallerSeries, Callers, Parked, Removable, Settled, NEVER_SEEN};
+use crate::idle_series::{ByCaller, CallerSeries, LastUse, Parked, Removable, Settled, NEVER_SEEN};
 
 use crossbeam_queue::SegQueue;
 use metrics::{
@@ -505,9 +505,9 @@ pub(crate) struct Recorder {
 /// What the removal of idle series knows from its earlier passes.
 #[derive(Default)]
 struct IdleSeries {
-    callers: Callers,
+    last_use: LastUse,
     /// Every series still parked, and some the registry has back.
-    removed: HashMap<Caller, CallerSeries>,
+    removed: ByCaller<CallerSeries>,
 }
 
 impl Recorder {
@@ -603,36 +603,39 @@ impl Recorder {
     /// more than one of them there.
     pub(crate) fn remove_idle(&self, idle: Duration, now: std::time::Instant) -> usize {
         let mut state = self.idle.lock().expect("idle series");
-        let IdleSeries { callers, removed } = &mut *state;
+        let IdleSeries { last_use, removed } = &mut *state;
         let series = self.series();
         for counter in series.counters.iter() {
-            callers.observe(&**counter, now);
+            last_use.observe(&**counter, now);
         }
         for distribution in series.distributions.iter() {
-            callers.observe(&**distribution, now);
+            last_use.observe(&**distribution, now);
         }
-        let mut leaving: HashMap<Caller, CallerSeries> = HashMap::new();
+        let mut leaving = last_use.leaving(idle, now);
+        // Earlier series of theirs are still parked: settled first.
+        leaving.retain(|caller, _| !removed.contains(caller));
+        if leaving.is_empty() {
+            return 0;
+        }
+        // The second look at the series finds those made up to here, and what
+        // is made from here on is noticed.
+        self.parked.watch(&leaving);
+        let series = self.series();
         for counter in series.counters.iter() {
-            if let Some(caller) = callers.left(&**counter, idle, now) {
-                let series = leaving.entry(caller).or_default();
-                series.counters.push(counter.clone());
+            if let Some(caller) = leaving.of(&**counter) {
+                caller.counters.push(counter.clone());
             }
         }
         for distribution in series.distributions.iter() {
-            if let Some(caller) = callers.left(&**distribution, idle, now) {
-                let series = leaving.entry(caller).or_default();
-                series.distributions.push(distribution.clone());
+            if let Some(caller) = leaving.of(&**distribution) {
+                caller.distributions.push(distribution.clone());
             }
         }
-        callers.forget(idle, now);
         let mut count = 0;
-        for (caller, series) in leaving {
-            // In use since this pass began. A sample from here on is found
-            // when the series are settled.
-            if series.changed() {
-                continue;
+        leaving.retain(|caller, series| {
+            if !self.parked.park(caller, series) {
+                return false;
             }
-            self.parked.park(&series);
             for counter in &series.counters {
                 self.registry.delete_counter(&counter.labels.key);
             }
@@ -640,8 +643,9 @@ impl Recorder {
                 self.registry.delete_histogram(&distribution.labels.key);
             }
             count += series.len();
-            removed.entry(caller).or_default().append(series);
-        }
+            true
+        });
+        removed.extend(leaving);
         if count > 0 {
             // After the removal: a snapshot taken during it is not reused.
             self.generation[0].fetch_add(1, Ordering::Release);
@@ -657,7 +661,7 @@ impl Recorder {
         let mut state = self.idle.lock().expect("idle series");
         state
             .removed
-            .retain(|_, series| match self.parked.settle(series) {
+            .retain(|caller, series| match self.parked.settle(caller, series) {
                 Settled::Held => true,
                 Settled::Free => false,
                 Settled::InUse => {
@@ -673,7 +677,7 @@ impl Recorder {
                 }
             });
         if state.removed.is_empty() {
-            state.removed.shrink_to_fit();
+            state.removed = ByCaller::default();
         }
     }
 
@@ -681,7 +685,7 @@ impl Recorder {
     #[cfg(test)]
     pub(crate) fn removed_series_held(&self) -> usize {
         let idle = self.idle.lock().expect("idle series");
-        idle.removed.values().map(CallerSeries::len).sum()
+        idle.removed.iter().map(|(_, series)| series.len()).sum()
     }
 
     /// Remove one gauge. Unlike [`Self::remove_idle`] this parks nothing: a
@@ -1637,12 +1641,14 @@ mod tests {
         enum Back {
             ByAHandleFromBefore,
             Registered,
+            RegisteredWithoutASample,
             RegisteredJustBeforeAPass,
         }
         let start = std::time::Instant::now();
         for back in [
             Back::ByAHandleFromBefore,
             Back::Registered,
+            Back::RegisteredWithoutASample,
             Back::RegisteredJustBeforeAPass,
         ] {
             let recorder = Recorder::new(distributions());
@@ -1650,16 +1656,21 @@ mod tests {
             let errors = key_of("errors", &[("api_key_id", "a")]);
             let latency = key_of("latency", &[("api_key_id", "a")]);
             let cached = counter(&recorder, &requests);
-            cached.increment(5);
+            let mut expected = 5;
+            cached.increment(expected);
             counter(&recorder, &errors).increment(2);
             histogram(&recorder, &latency).record(0.2);
             upkeep(&recorder, start);
             assert_eq!(upkeep(&recorder, start + IDLE), 3);
             assert_eq!(recorder.series_count(), 0);
 
+            let sample = u64::from(!matches!(back, Back::RegisteredWithoutASample));
+            expected += sample;
             match back {
                 Back::ByAHandleFromBefore => cached.increment(1),
-                Back::Registered => counter(&recorder, &requests).increment(1),
+                Back::Registered | Back::RegisteredWithoutASample => {
+                    counter(&recorder, &requests).increment(sample)
+                }
                 Back::RegisteredJustBeforeAPass => {
                     recorder.settle_removed();
                     counter(&recorder, &requests).increment(1);
@@ -1669,11 +1680,40 @@ mod tests {
             drop(cached);
             assert_eq!(upkeep(&recorder, start + IDLE), 0);
             let output = recorder.render();
-            assert!(output.contains("requests{api_key_id=\"a\"} 6\n"));
+            assert!(output.contains(&format!("requests{{api_key_id=\"a\"}} {expected}\n")));
             assert!(output.contains("errors{api_key_id=\"a\"} 2\n"));
             assert!(output.contains("latency_count{api_key_id=\"a\"} 1\n"));
             assert_eq!(recorder.removed_series_held(), 0);
             assert_eq!(upkeep(&recorder, start + IDLE * 3 / 2), 0);
+            assert_eq!(upkeep(&recorder, start + IDLE * 3), 3);
+        }
+    }
+
+    /// It is in use, and its series must not be gone from a scrape.
+    #[test]
+    fn a_caller_back_before_its_series_left_keeps_them() {
+        let requests = key_of("requests", &[("api_key_id", "a")]);
+        let errors = key_of("errors", &[("api_key_id", "a")]);
+        for (sample, registration) in [(false, false), (true, false), (false, true)] {
+            let parked = Parked::default();
+            let series = Arc::new(Scalar::new(&requests));
+            let mut last_use = LastUse::default();
+            last_use.observe(&*series, std::time::Instant::now());
+            let mut leaving = last_use.leaving(Duration::ZERO, std::time::Instant::now());
+            parked.watch(&leaving);
+            leaving.of(&*series).unwrap().counters.push(series.clone());
+            if sample {
+                CounterFn::increment(&*series, 1);
+            }
+            if registration {
+                assert!(parked.take_counter(&errors).is_none());
+            }
+            leaving.retain(|caller, series| parked.park(caller, series));
+            assert_eq!(leaving.is_empty(), sample || registration);
+            assert_eq!(
+                parked.take_counter(&requests).is_none(),
+                sample || registration
+            );
         }
     }
 
