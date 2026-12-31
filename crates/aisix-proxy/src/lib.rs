@@ -714,7 +714,6 @@ async fn record_request_telemetry<F: Future<Output = Response>>(
     let sampling = usage_attr::decide_sampling(&snapshot, &request_id, trace.as_deref());
     let sse = sse_diagnostics::SseRequest::new(
         state,
-        &snapshot,
         sampling.as_ref(),
         surface,
         &request_id,

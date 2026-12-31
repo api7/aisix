@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use aisix_core::error_redaction::ErrorRedactor;
 use aisix_core::forwarded_headers::{CREDENTIAL_SLOT_HEADERS, GATEWAY_CREDENTIAL_HEADER};
-use aisix_core::{AisixSnapshot, ObservabilityExporter, ProviderKey, Rows};
+use aisix_core::{AisixSnapshot, ProviderKey};
 use aisix_gateway::response_tap::{
     has_content_encoding, is_sse, SseCredential, SseHttpTap, SseModelScope,
 };
@@ -102,7 +102,6 @@ struct Output {
 pub(crate) struct SseRequest {
     snapshot: aisix_core::snapshot::SnapshotHandle<AisixSnapshot>,
     fan_out: aisix_obs::OtlpHttpFanOut,
-    exporters: Rows<ObservabilityExporter>,
     sampling: Arc<aisix_obs::RequestSampling>,
     raw_enabled: bool,
     started: Instant,
@@ -116,7 +115,6 @@ pub(crate) struct SseRequest {
 impl SseRequest {
     pub(crate) fn new(
         state: &ProxyState,
-        snapshot: &AisixSnapshot,
         sampling: Option<&Arc<aisix_obs::RequestSampling>>,
         surface: Option<crate::operation::Surface>,
         request_id: &str,
@@ -125,12 +123,8 @@ impl SseRequest {
         started: Instant,
     ) -> Option<Arc<Self>> {
         let surface = surface?;
-        let sampling = Arc::clone(sampling?);
-        let exporters = snapshot.observability_exporters.rows();
-        let mut recording = exporters
-            .iter()
-            .filter(|e| e.value.enabled && sampling.records(e))
-            .peekable();
+        let sampling = sampling?;
+        let mut recording = sampling.recording().peekable();
         recording.peek()?;
         let raw_enabled = recording.any(|e| e.sse_tail.is_some() || e.sse_debug.is_some())
             && secrets_fit(headers, uri);
@@ -155,8 +149,7 @@ impl SseRequest {
         Some(Arc::new(Self {
             snapshot: state.snapshot.clone(),
             fan_out: state.otlp_fan_out.clone(),
-            exporters,
-            sampling,
+            sampling: Arc::clone(sampling),
             raw_enabled,
             started,
             operation: surface.operation,
@@ -218,11 +211,7 @@ impl SseRequest {
             let now = chrono::Utc::now();
             let live = self.snapshot.load();
             let condition = scope.condition_input();
-            for exporter in self
-                .exporters
-                .iter()
-                .filter(|e| e.value.enabled && self.sampling.records(e))
-            {
+            for exporter in self.sampling.recording() {
                 if !live
                     .observability_exporters
                     .get_by_id(&exporter.id)

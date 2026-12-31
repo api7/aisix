@@ -1,6 +1,6 @@
 //! Which exporters record a request, decided once, when it arrives.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use aisix_core::models::{ExporterKind, ObservabilityExporter};
 use aisix_core::{ResourceEntry, Rows};
@@ -23,7 +23,6 @@ pub struct RequestSampling {
     /// The exporters as the request found them.
     exporters: Rows<ObservabilityExporter>,
     sse_debug: bool,
-    records_spans: bool,
 }
 
 impl RequestSampling {
@@ -38,19 +37,12 @@ impl RequestSampling {
             let now = chrono::Utc::now();
             first.expires_at > now || rules.any(|rule| rule.expires_at > now)
         });
-        let mut sampling = Self {
+        Some(Self {
             request_id: request_id.to_owned(),
             bucket: OnceLock::new(),
             exporters,
             sse_debug,
-            records_spans: false,
-        };
-        sampling.records_spans = sampling.exporters.iter().any(|e| {
-            e.value.enabled
-                && matches!(e.value.kind, ExporterKind::OtlpHttp(_))
-                && sampling.records(e)
-        });
-        Some(sampling)
+        })
     }
 
     /// Whether `exporter` gets the request by its rate.
@@ -74,10 +66,18 @@ impl RequestSampling {
         self.draws(exporter) || (self.sse_debug && exporter.value.sse_debug.is_some())
     }
 
+    /// The enabled exporters that record the request, as it found them.
+    pub fn recording(&self) -> impl Iterator<Item = &Arc<ResourceEntry<ObservabilityExporter>>> {
+        self.exporters
+            .iter()
+            .filter(|e| e.value.enabled && self.records(e))
+    }
+
     /// Whether any `otlp_http` exporter records the request, so that span
     /// attributes have a reader.
     pub fn records_spans(&self) -> bool {
-        self.records_spans
+        self.recording()
+            .any(|e| matches!(e.value.kind, ExporterKind::OtlpHttp(_)))
     }
 }
 
@@ -144,7 +144,8 @@ mod tests {
         assert!(sampling.records(&store));
         assert!(sampling.records_spans());
 
-        let sampling = arrived("req", &[none, store.clone()]);
+        let off = exporter("off", json!({"enabled": false}));
+        let sampling = arrived("req", &[none, off, store.clone()]);
         assert!(sampling.records(&store));
         assert!(!sampling.records_spans());
     }
