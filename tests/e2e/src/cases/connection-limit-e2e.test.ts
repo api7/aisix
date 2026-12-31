@@ -467,13 +467,14 @@ describe("connection limit of a proxy worker", () => {
     uploading.socket.write(upload.slice(0, cut));
     expect(await eventually(async () => (await connections("busy")) === 1)).toBe(true);
 
+    const opening = Date.now();
     await Promise.all(Array.from({ length: LIMIT - 1 }, () => connect()));
     const filled = Date.now();
     expect(await eventually(async () => (await connections("no_request")) === LIMIT - 1)).toBe(true);
     // One for each connection at least, also for those without a request.
     expect(await tasks()).toBeGreaterThanOrEqual(without + LIMIT);
     const early = await (await connect()).ask(chat("early"));
-    if (Date.now() - filled < 900) expect(status(early)).toBe(503);
+    if (Date.now() - opening < 900) expect(status(early)).toBe(503);
 
     await new Promise((r) => setTimeout(r, 1_100 - Math.min(1_100, Date.now() - filled)));
     expect(status(await (await connect()).ask(chat("late")))).toBe(200);
