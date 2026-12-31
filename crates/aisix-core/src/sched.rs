@@ -19,9 +19,14 @@
 //! is the intended trade, and it is why it is only for work nothing waits
 //! on.
 //!
-//! The Prometheus exposition is the exception: a scraper waits for it, and
+//! The Prometheus exposition is different: a scraper waits for all of it and
 //! gives up after its timeout, 10 s by default. It runs above the rest and
 //! still below the request workers ([`run_awaited`]).
+//!
+//! The first reader after an apply also waits, for the configuration to be
+//! hashed. That stays at the lowest priority, because it is short: with
+//! 50,000 API keys about 20 ms of CPU time, so a second or two on a
+//! saturated core.
 //!
 //! What must NOT be demoted: the request workers themselves, and the
 //! listener serving `/livez` and `/readyz` — a liveness probe that loses
@@ -46,17 +51,28 @@ pub fn demote_current_thread() {
     set_current_priority(LOWEST_PRIORITY);
 }
 
+/// The `nice` value of the calling thread, 0 where it cannot be read.
+fn current_priority() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::getpriority_process(Some(current_thread())).unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// The calling thread as `PRIO_PROCESS` takes it: a thread id is per-thread
+/// on Linux.
+#[cfg(target_os = "linux")]
+fn current_thread() -> rustix::process::Pid {
+    rustix::process::Pid::from_raw(rustix::thread::gettid().as_raw_nonzero().get())
+        .expect("gettid returns a live thread id")
+}
+
 fn set_current_priority(nice: i32) {
     #[cfg(target_os = "linux")]
     {
-        // PRIO_PROCESS with a thread id is per-thread on Linux.
-        let _ = rustix::process::setpriority_process(
-            Some(
-                rustix::process::Pid::from_raw(rustix::thread::gettid().as_raw_nonzero().get())
-                    .expect("gettid returns a live thread id"),
-            ),
-            nice,
-        );
+        let _ = rustix::process::setpriority_process(Some(current_thread()), nice);
     }
     #[cfg(not(target_os = "linux"))]
     let _ = nice;
@@ -65,11 +81,14 @@ fn set_current_priority(nice: i32) {
 /// `nice` value for background computation: the lowest the scheduler takes.
 const LOWEST_PRIORITY: i32 = 19;
 
-/// `nice` value for computation somebody waits on. Its weight is 110 against
-/// a request worker's 1024, so it gets about a tenth of a core that a worker
-/// keeps busy, where [`LOWEST_PRIORITY`] gets 1.4%. At 5, a quarter of the
-/// core, requests around a scrape were measurably later; at 10 they were not.
-const AWAITED_PRIORITY: i32 = 10;
+/// How far computation somebody waits on is below the request workers, in
+/// `nice` steps. A difference and not a value of its own, because the whole
+/// gateway may have been started at a lower priority. Ten steps are a weight
+/// of 110 against 1024, so it gets about a tenth of a core that a worker
+/// keeps busy, where [`LOWEST_PRIORITY`] gets 1.4%. With five, a quarter of
+/// the core, requests around a scrape were measurably later; with ten they
+/// were not.
+const AWAITED_STEPS: i32 = 10;
 
 // Test seam for the spawn-refused path, which no test can provoke for
 // real without exhausting the whole test process' thread budget.
@@ -110,8 +129,12 @@ pub fn run_demoted<T: Send>(name: &'static str, work: impl FnOnce() -> T + Send)
 
 /// [`run_demoted`] for work that somebody waits on and gives up on: below the
 /// request workers, but with a share of a saturated core that lets it finish.
+///
+/// "Below" is counted from the caller, which must therefore run at the
+/// priority of the request workers.
 pub fn run_awaited<T: Send>(name: &'static str, work: impl FnOnce() -> T + Send) -> T {
-    run_at(AWAITED_PRIORITY, name, work)
+    let nice = (current_priority() + AWAITED_STEPS).min(LOWEST_PRIORITY);
+    run_at(nice, name, work)
 }
 
 fn run_at<T: Send>(nice: i32, name: &'static str, work: impl FnOnce() -> T + Send) -> T {
@@ -205,22 +228,29 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_new_thread_runs_at_its_own_priority_and_the_caller_keeps_its() {
-        fn nice_of_current_thread() -> i32 {
-            let tid = rustix::thread::gettid();
-            rustix::process::getpriority_process(Some(
-                rustix::process::Pid::from_raw(tid.as_raw_nonzero().get()).expect("live thread"),
-            ))
-            .expect("reading a thread's own priority always succeeds")
-        }
-        let before = nice_of_current_thread();
-        let inside = run_demoted("test-demoted-nice", nice_of_current_thread);
-        assert_eq!(inside, LOWEST_PRIORITY);
-        let awaited = run_awaited("test-awaited-nice", nice_of_current_thread);
-        assert_eq!(awaited, AWAITED_PRIORITY);
+        let before = current_priority();
+        let inside = run_demoted("test-demoted-nice", current_priority);
+        assert_eq!(inside, 19);
+        let awaited = run_awaited("test-awaited-nice", current_priority);
+        assert_eq!(awaited, (before + 10).min(19));
         assert_eq!(
-            nice_of_current_thread(),
+            current_priority(),
             before,
             "demotion must stay on the thread that was spawned for it",
         );
+    }
+
+    /// A gateway started with `nice -n 5` has its request workers at 5.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn awaited_work_stays_below_a_caller_that_is_not_at_the_default_priority() {
+        let before = current_priority();
+        let from = |steps: i32| {
+            run_at(before + steps, "test-lowered-caller", || {
+                run_awaited("test-awaited-nice", current_priority)
+            })
+        };
+        assert_eq!(from(1), (before + 11).min(19));
+        assert_eq!(from(19 - before), 19, "there is nothing below 19");
     }
 }
