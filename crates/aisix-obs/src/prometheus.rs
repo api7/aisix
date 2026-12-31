@@ -1634,8 +1634,17 @@ mod tests {
     /// does not use come back as well: the caller is in use.
     #[test]
     fn a_caller_back_in_time_gets_every_series_back() {
+        enum Back {
+            ByAHandleFromBefore,
+            Registered,
+            RegisteredJustBeforeAPass,
+        }
         let start = std::time::Instant::now();
-        for registered_again in [true, false] {
+        for back in [
+            Back::ByAHandleFromBefore,
+            Back::Registered,
+            Back::RegisteredJustBeforeAPass,
+        ] {
             let recorder = Recorder::new(distributions());
             let requests = key_of("requests", &[("api_key_id", "a")]);
             let errors = key_of("errors", &[("api_key_id", "a")]);
@@ -1648,10 +1657,14 @@ mod tests {
             assert_eq!(upkeep(&recorder, start + IDLE), 3);
             assert_eq!(recorder.series_count(), 0);
 
-            if registered_again {
-                counter(&recorder, &requests).increment(1);
-            } else {
-                cached.increment(1);
+            match back {
+                Back::ByAHandleFromBefore => cached.increment(1),
+                Back::Registered => counter(&recorder, &requests).increment(1),
+                Back::RegisteredJustBeforeAPass => {
+                    recorder.settle_removed();
+                    counter(&recorder, &requests).increment(1);
+                    assert_eq!(recorder.remove_idle(IDLE, start + IDLE), 0);
+                }
             }
             drop(cached);
             assert_eq!(upkeep(&recorder, start + IDLE), 0);
