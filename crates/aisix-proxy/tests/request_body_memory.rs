@@ -30,7 +30,8 @@ use aisix_provider_openai::OpenAiBridge;
 use aisix_provider_vertex::VertexBridge;
 use aisix_proxy::{build_router, ProxyState};
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::header::CONNECTION;
+use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::Router;
 use futures::StreamExt;
@@ -174,6 +175,16 @@ fn start_upstream() -> HeldUpstream {
             }
         }
     });
+    // A connection that stays open for the next request is closed after 30
+    // seconds, at any point of a later measurement, and its buffers then
+    // come off what that request seems to hold.
+    let app = app.layer(axum::middleware::map_response(
+        |mut resp: axum::response::Response| async move {
+            resp.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            resp
+        },
+    ));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
