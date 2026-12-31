@@ -145,6 +145,11 @@ async fn serve(
                 .trace
                 .as_ref()
                 .map(|trace| Arc::new(trace.next_request()));
+            crate::usage_attr::decide_sampling(
+                &state.snapshot.load(),
+                &client.request_id,
+                client.trace.as_deref(),
+            );
             tracing::error_span!(parent: None, "request", request_id = %client.request_id)
         });
         let started = Instant::now();
@@ -200,7 +205,8 @@ async fn serve(
         }
         let snap = state.snapshot.load();
         client.request_headers = crate::client_ip::capture_request_headers(&client.headers, &snap);
-        let cap = crate::usage_attr::content_cap(&snap);
+        let sampling = client.trace.as_ref().and_then(|t| t.sampling()).cloned();
+        let cap = crate::usage_attr::content_cap_for(&snap, sampling.as_deref());
         let attribution = Arc::new(
             crate::attribution::RequestAttribution::new(
                 client.user_agent.clone(),
@@ -208,7 +214,8 @@ async fn serve(
                 cap,
                 client.request_id.clone(),
             )
-            .with_downstream_tls(downstream_tls),
+            .with_downstream_tls(downstream_tls)
+            .with_sampling(sampling),
         );
         drop(snap);
         let mut task = Task {

@@ -1,0 +1,189 @@
+//! Which exporters record a request, decided once, when it arrives.
+
+use std::sync::OnceLock;
+
+use aisix_core::models::{ExporterKind, ObservabilityExporter};
+use aisix_core::{ResourceEntry, Rows};
+
+use crate::otlp_http_sink::{rate_draws, sample_bucket};
+
+/// The sampling decision of one request.
+///
+/// An `otlp_http` exporter gets the requests its `sample_rate` draws. What
+/// only it would read of another one (stream diagnostics, captured content,
+/// the request parameters of the span) is not collected in the first place.
+/// Every other kind of exporter has no rate and records every request.
+///
+/// The rates are the ones that held when the request arrived, so a rate that
+/// is edited meanwhile cannot ask for something nobody collected.
+#[derive(Debug)]
+pub struct RequestSampling {
+    request_id: String,
+    bucket: OnceLock<u64>,
+    /// The exporters as the request found them.
+    exporters: Rows<ObservabilityExporter>,
+    sse_debug: bool,
+    records_spans: bool,
+}
+
+impl RequestSampling {
+    /// `None` when no exporter is enabled.
+    pub fn at_arrival(request_id: &str, exporters: Rows<ObservabilityExporter>) -> Option<Self> {
+        let enabled = || exporters.iter().filter(|e| e.value.enabled);
+        enabled().next()?;
+        // What an SSE debug rule matches on, such as the model, is not known
+        // yet, and what it matches is exported whatever the rate says.
+        let mut rules = enabled().filter_map(|e| e.value.sse_debug.as_ref());
+        let sse_debug = rules.next().is_some_and(|first| {
+            let now = chrono::Utc::now();
+            first.expires_at > now || rules.any(|rule| rule.expires_at > now)
+        });
+        let mut sampling = Self {
+            request_id: request_id.to_owned(),
+            bucket: OnceLock::new(),
+            exporters,
+            sse_debug,
+            records_spans: false,
+        };
+        sampling.records_spans = sampling.exporters.iter().any(|e| {
+            e.value.enabled
+                && matches!(e.value.kind, ExporterKind::OtlpHttp(_))
+                && sampling.records(e)
+        });
+        Some(sampling)
+    }
+
+    /// Whether `exporter` gets the request by its rate.
+    pub fn draws(&self, exporter: &ResourceEntry<ObservabilityExporter>) -> bool {
+        let ExporterKind::OtlpHttp(now) = &exporter.value.kind else {
+            return true;
+        };
+        let at_arrival = self.exporters.iter().find(|e| e.id == exporter.id);
+        let rate = match at_arrival.map(|e| &e.value.kind) {
+            Some(ExporterKind::OtlpHttp(then)) => then.sample_rate,
+            _ => now.sample_rate,
+        };
+        rate_draws(rate, || {
+            *self.bucket.get_or_init(|| sample_bucket(&self.request_id))
+        })
+    }
+
+    /// Whether the request is recorded for `exporter`: its rate draws it, or
+    /// an SSE debug rule may still ask for it.
+    pub fn records(&self, exporter: &ResourceEntry<ObservabilityExporter>) -> bool {
+        self.draws(exporter) || (self.sse_debug && exporter.value.sse_debug.is_some())
+    }
+
+    /// Whether any `otlp_http` exporter records the request, so that span
+    /// attributes have a reader.
+    pub fn records_spans(&self) -> bool {
+        self.records_spans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aisix_core::ResourceTable;
+    use serde_json::{json, Value};
+
+    fn exporter(id: &str, more: Value) -> ResourceEntry<ObservabilityExporter> {
+        let mut row = json!({"name": id, "kind": "otlp_http", "endpoint": "http://127.0.0.1:9"});
+        for (key, value) in more.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+        ResourceEntry::new(id, serde_json::from_value(row).unwrap(), 1)
+    }
+
+    fn arrived(id: &str, exporters: &[ResourceEntry<ObservabilityExporter>]) -> RequestSampling {
+        let table = ResourceTable::default();
+        for exporter in exporters {
+            table.insert(exporter.clone());
+        }
+        RequestSampling::at_arrival(id, table.rows()).unwrap()
+    }
+
+    fn debug_rule(expires_at: chrono::DateTime<chrono::Utc>) -> Value {
+        json!({"sample_rate": 0, "sse_debug": {
+            "expires_at": expires_at, "conditions": [], "sample_rate": 1,
+            "max_requests": 1, "max_bytes": 1024,
+        }})
+    }
+
+    #[test]
+    fn the_rate_draws_the_same_requests_as_it_does_without_a_decision() {
+        let half = exporter("half", json!({"sample_rate": 0.5}));
+        let mut drawn = 0;
+        for id in (0..1000).map(|i| format!("req-{i}")) {
+            let sampling = arrived(&id, std::slice::from_ref(&half));
+            let expected = crate::otlp_http_sink::otlp_should_sample(Some(0.5), &id);
+            assert_eq!(sampling.draws(&half), expected, "{id}");
+            assert_eq!(sampling.records(&half), expected, "{id}");
+            assert_eq!(sampling.records_spans(), expected, "{id}");
+            drawn += u32::from(expected);
+        }
+        assert!((400..600).contains(&drawn), "{drawn} of 1000");
+    }
+
+    #[test]
+    fn each_exporter_has_its_own_rate_and_only_otlp_has_one() {
+        let none = exporter("none", json!({"sample_rate": 0}));
+        let all = exporter("all", json!({}));
+        let store = ResourceEntry::<ObservabilityExporter>::new(
+            "store",
+            serde_json::from_value(json!({
+                "name": "store", "kind": "object_store", "provider": "s3", "bucket": "b",
+                "prefix": "p", "region": "r", "credential_ref": "c", "sample_rate": 0,
+            }))
+            .unwrap(),
+            1,
+        );
+        let sampling = arrived("req", &[none.clone(), all.clone(), store.clone()]);
+        assert!(!sampling.records(&none));
+        assert!(sampling.records(&all));
+        assert!(sampling.records(&store));
+        assert!(sampling.records_spans());
+
+        let sampling = arrived("req", &[none, store.clone()]);
+        assert!(sampling.records(&store));
+        assert!(!sampling.records_spans());
+    }
+
+    #[test]
+    fn a_rate_edited_later_does_not_change_the_decision() {
+        let at = |rate: f64| exporter("edited", json!({"sample_rate": rate}));
+        assert!(!arrived("req", &[at(0.0)]).draws(&at(1.0)));
+        assert!(arrived("req", &[at(1.0)]).draws(&at(0.0)));
+        // An exporter added meanwhile has only its own rate to go by.
+        let other = exporter("other", json!({}));
+        let sampling = arrived("req", &[other]);
+        assert!(sampling.draws(&at(1.0)));
+        assert!(!sampling.draws(&at(0.0)));
+    }
+
+    #[test]
+    fn a_live_sse_debug_rule_records_what_the_rate_leaves_out() {
+        let live = exporter(
+            "e",
+            debug_rule(chrono::Utc::now() + chrono::TimeDelta::hours(1)),
+        );
+        let sampling = arrived("req", std::slice::from_ref(&live));
+        assert!(sampling.records(&live));
+        assert!(sampling.records_spans());
+        assert!(!sampling.draws(&live));
+
+        let over = exporter(
+            "e",
+            debug_rule(chrono::Utc::now() - chrono::TimeDelta::hours(1)),
+        );
+        assert!(!arrived("req", std::slice::from_ref(&over)).records(&over));
+    }
+
+    #[test]
+    fn there_is_nothing_to_decide_without_an_enabled_exporter() {
+        assert!(RequestSampling::at_arrival("req", Rows::default()).is_none());
+        let table = ResourceTable::default();
+        table.insert(exporter("off", json!({"enabled": false})));
+        assert!(RequestSampling::at_arrival("req", table.rows()).is_none());
+    }
+}

@@ -26,7 +26,7 @@
 //! Attached guardrails do not run here, and nothing is redacted: that is the
 //! product decision for these endpoints (`guardrail_coverage` declares it).
 
-use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
+use aisix_obs::{AccessLog, CapturedContent, UsageEvent};
 use axum::extract::{FromRequest, State};
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
@@ -445,13 +445,7 @@ async fn dispatch(
         ));
     }
 
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(&model_name, &model_entry.id, &model_entry.value);

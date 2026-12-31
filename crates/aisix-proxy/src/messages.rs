@@ -38,9 +38,7 @@
 //! the OpenAI-shape envelope with its DP-stable taxonomy.)
 
 use aisix_core::{ApiSurface, AppliedGuardrail};
-use aisix_obs::{
-    content_capture_cap, AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels,
-};
+use aisix_obs::{AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels};
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
@@ -107,11 +105,11 @@ pub async fn messages(
         }
     };
     let request_id = client.request_id.clone();
-    crate::span_facts::note_request(
-        &client,
+    let stream = body.get("stream") == Some(&serde_json::Value::Bool(true));
+    crate::span_facts::note_request(&client, stream, || {
         body.is_object()
-            .then(|| aisix_obs::GenAiRequestParams::from_anthropic_messages(&body)),
-    );
+            .then(|| aisix_obs::GenAiRequestParams::from_anthropic_messages(&body))
+    });
     let api_key_id = auth.entry.id.clone();
 
     let model_name = body
@@ -1683,13 +1681,7 @@ async fn anthropic_passthrough_dispatch(
         // Content capture: prompt up front; the response is already assembled
         // into `usage.response_text` by the frame parser and preserved (not
         // taken) when `content_cap` is set. Both gated.
-        let content_cap = content_capture_cap(
-            snapshot
-                .observability_exporters
-                .rows()
-                .iter()
-                .map(|e| &e.value),
-        );
+        let content_cap = crate::usage_attr::content_cap(snapshot);
         let captured_prompt_c = crate::usage_attr::CapturedRequest::new(content_cap, || {
             crate::util::outbound_text(&body_bytes)
         });
@@ -2044,16 +2036,7 @@ async fn anthropic_passthrough_dispatch(
         // text for content-capturing exporters (gated). Built here, before
         // `json_body` is rendered into the response; threaded to `fan_out` via
         // `DispatchOutcome`, never to the CP sink.
-        let captured_content = content_capture_cap(
-            state
-                .snapshot
-                .load()
-                .observability_exporters
-                .rows()
-                .iter()
-                .map(|e| &e.value),
-        )
-        .map(|cap| {
+        let captured_content = crate::usage_attr::content_cap(&state.snapshot.load()).map(|cap| {
             CapturedContent::new(
                 &crate::util::outbound_text(&body_bytes),
                 &anthropic_response_text(&json_body),
@@ -2692,13 +2675,7 @@ async fn cross_provider_dispatch(
         };
         // Content capture: prompt up front, response assembled in the stream
         // into `comp.response_text`. Both gated on `content_cap`.
-        let content_cap = content_capture_cap(
-            snapshot
-                .observability_exporters
-                .rows()
-                .iter()
-                .map(|e| &e.value),
-        );
+        let content_cap = crate::usage_attr::content_cap(snapshot);
         let captured_prompt_for_telem =
             crate::usage_attr::CapturedRequest::new(content_cap, || {
                 serde_json::to_string(body).unwrap_or_default()
@@ -3073,14 +3050,7 @@ async fn cross_provider_dispatch(
     if resp.id.is_empty() {
         json["id"] = format!("msg_{}", Uuid::new_v4().simple()).into();
     }
-    let captured_content = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    )
-    .map(|cap| {
+    let captured_content = crate::usage_attr::content_cap(snapshot).map(|cap| {
         CapturedContent::new(
             &serde_json::to_string(body).unwrap_or_default(),
             &resp.message.content_str(),

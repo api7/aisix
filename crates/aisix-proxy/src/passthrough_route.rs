@@ -889,14 +889,7 @@ async fn dispatch(
 
     // Content capture (exporter-gated): the request body text, in the same
     // exporter-only channel the typed endpoints use.
-    let content_cap = aisix_obs::content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    )
-    .map(|cap| cap as usize);
+    let content_cap = crate::usage_attr::content_cap(snapshot).map(|cap| cap as usize);
     let capture = |body: &[u8]| capture_source(body, content_cap.unwrap_or_default());
 
     // The rewrites of a relayed body: the gateway's own markers, which no

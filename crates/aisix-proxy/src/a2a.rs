@@ -41,7 +41,7 @@ use aisix_a2a::{
     canonical_operation, is_stream_end, is_streaming_operation, request_text,
     upstream_from_a2a_agent, A2aBridge, A2aCallFacts, A2aError, HttpBridge, ResultText,
 };
-use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
+use aisix_obs::{AccessLog, CapturedContent, UsageEvent};
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -1614,9 +1614,12 @@ fn emit_a2a_usage_counted(
     // travel to the control plane — the usage event carries counts only. The
     // captured text is the message parts, not the JSON-RPC envelopes, so it
     // reads as a prompt and a completion rather than as protocol scaffolding.
-    let exporters = crate::usage_attr::live_exporters(state, snap);
-    let captured = content_capture_cap(exporters.iter().map(|e| &e.value))
-        .map(|cap| CapturedContent::new(&call.text.request, &response_text, cap as usize));
+    let sampling = trace.and_then(|trace| trace.sampling());
+    let captured = crate::usage_attr::content_cap_for(
+        &state.snapshot.load(),
+        sampling.map(std::sync::Arc::as_ref),
+    )
+    .map(|cap| CapturedContent::new(&call.text.request, &response_text, cap as usize));
     crate::usage_attr::emit_usage(
         state,
         snap,
