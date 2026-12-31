@@ -170,20 +170,18 @@ proxy:
   # with (about 17 MiB cl100k, 27 MiB o200k, 39 MiB o200k_harmony).
   # Applied at startup.
   # workers: 4
-  # How many places each worker has. A request in progress takes one until
-  # its answer is sent in full, and a connection without a request takes
-  # one: an HTTP/1.1 connection always takes one, a WebSocket session takes
-  # one, and an HTTP/2 connection takes as many as it has requests in
-  # progress, one at the least. When all are taken, the worker closes the
-  # connection that has waited longest without a request, and if there is
-  # none it answers a new request with 503 and `Retry-After: 1`. /livez and
-  # /readyz are answered either way. The limit covers all proxy listeners
-  # of a worker together, not the admin and metrics listeners. It cannot be
-  # turned off. A request in progress holds about 130 KB plus three to four
-  # times its body, so 4096 fits a worker with 2 GB of memory while requests
-  # are up to about 110 KB on average; lower it for larger ones. Applied at
-  # startup.
-  # max_connections_per_worker: 4096
+  # How many client connections each worker holds open. A TCP connection
+  # counts once, whatever version it speaks and however many requests it
+  # carries, so this is no limit on requests in progress: an HTTP/2
+  # connection can carry 200 at a time. Size it by the connections expected
+  # at the same time for each worker, with some room, because the kernel
+  # does not spread them evenly. A worker that has as many closes the one
+  # that has been idle longest to take a new one in. If none is idle, it
+  # answers requests on the new one with 503 and `Retry-After: 1`. /livez
+  # and /readyz are answered either way. The limit covers all proxy
+  # listeners of a worker together, not the admin and metrics listeners. It
+  # cannot be turned off. Applied at startup.
+  # max_connections_per_worker: 2048
   # Entry-level URL rewriting: map legacy URL shapes onto AISIX endpoints
   # before routing. The first rule whose `match` regex matches the request
   # path rewrites it (once, no cascading); the request then flows through

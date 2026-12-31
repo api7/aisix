@@ -76,9 +76,6 @@ impl DownstreamIo {
         write_stall: Option<Duration>,
         limited: Option<connection_limit::Socket>,
     ) -> Self {
-        if let Some(limited) = &limited {
-            limited.belongs_to(descriptor(&io));
-        }
         Self {
             io,
             written: 0,
@@ -106,8 +103,7 @@ impl DownstreamIo {
     /// that the socket buffer is full, which a slow reader keeps it for
     /// minutes at a time; this moves whenever the client takes anything.
     fn taken(&self) -> u64 {
-        self.written
-            .saturating_sub(unacknowledged(descriptor(&self.io)))
+        self.written.saturating_sub(unacknowledged(&self.io))
     }
 
     fn poll_write_stalled(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
@@ -167,13 +163,16 @@ impl DownstreamIo {
         cx: &mut Context<'_>,
         written: Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
+        if let Some(limited) = &self.limited {
+            limited.wrote(written.is_ready());
+        }
         match written {
             Poll::Ready(result) => {
                 self.blocked_write = None;
                 if let Ok(n) = result {
                     self.written += n as u64;
                     if let Some(limited) = &self.limited {
-                        limited.written(n);
+                        limited.moved(n);
                     }
                 }
                 Poll::Ready(result)
@@ -183,23 +182,15 @@ impl DownstreamIo {
     }
 }
 
+/// Bytes written to `io` that the peer has not acknowledged yet.
 #[cfg(target_os = "linux")]
-fn descriptor(io: &TcpStream) -> i32 {
-    std::os::fd::AsRawFd::as_raw_fd(io)
-}
+fn unacknowledged(io: &TcpStream) -> u64 {
+    use std::os::fd::AsRawFd;
 
-#[cfg(not(target_os = "linux"))]
-fn descriptor(_io: &TcpStream) -> i32 {
-    -1
-}
-
-/// Bytes written to the open `socket` that the peer has not acknowledged yet.
-#[cfg(target_os = "linux")]
-pub(crate) fn unacknowledged(socket: i32) -> u64 {
     let mut queued: libc::c_int = 0;
-    // SAFETY: SIOCOUTQ (the socket name of TIOCOUTQ) writes one int, and
-    // fails on what is not an open descriptor.
-    let rc = unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &mut queued) };
+    // SAFETY: the descriptor is open for as long as `io` is borrowed, and
+    // SIOCOUTQ (the socket name of TIOCOUTQ) writes one int.
+    let rc = unsafe { libc::ioctl(io.as_raw_fd(), libc::TIOCOUTQ, &mut queued) };
     if rc == 0 {
         u64::try_from(queued).unwrap_or(0)
     } else {
@@ -209,7 +200,7 @@ pub(crate) fn unacknowledged(socket: i32) -> u64 {
 
 /// Elsewhere only what the socket buffer accepted counts as taken.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn unacknowledged(_socket: i32) -> u64 {
+fn unacknowledged(_io: &TcpStream) -> u64 {
     0
 }
 
@@ -223,8 +214,12 @@ impl AsyncRead for DownstreamIo {
         let before = buf.filled().len();
         match Pin::new(&mut me.io).poll_read(cx, buf) {
             Poll::Ready(result) => {
-                if buf.filled().len() > before {
+                let read = buf.filled().len() - before;
+                if read > 0 {
                     me.last_read = Instant::now();
+                    if let Some(limited) = &me.limited {
+                        limited.moved(read);
+                    }
                 }
                 Poll::Ready(result)
             }
@@ -257,11 +252,7 @@ impl AsyncWrite for DownstreamIo {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let flushed = Pin::new(&mut self.io).poll_flush(cx);
-        if let (Poll::Ready(Ok(())), Some(limited)) = (&flushed, &self.limited) {
-            limited.flushed();
-        }
-        flushed
+        Pin::new(&mut self.io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -280,35 +271,17 @@ tokio::task_local! {
 /// control is closed. A body that was polled and had nothing yet is an
 /// upstream that is silent, and is not timed.
 #[derive(Default)]
-struct StreamWatch {
-    waiting: Mutex<Option<Instant>>,
-    /// For a refused request, ready when it has lost its place.
-    refused: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
-}
+struct StreamWatch(Mutex<Option<Instant>>);
 
 impl StreamWatch {
     fn set(&self, waiting: bool) {
-        *self.waiting.lock().unwrap() = waiting.then(Instant::now);
-    }
-
-    /// Resolves once the stream is to be dropped. Polled only after the
-    /// stream itself, which says in its first poll whether it is refused.
-    async fn given_up(&self, write_stall: Option<Duration>) {
-        let refused = self.refused.lock().unwrap().take();
-        match (refused, write_stall) {
-            (Some(place_lost), _) => tokio::select! {
-                () = place_lost => {}
-                () = self.stalled(connection_limit::EXTRA_PLACE_TIME) => {}
-            },
-            (None, Some(limit)) => self.stalled(limit).await,
-            (None, None) => std::future::pending().await,
-        }
+        *self.0.lock().unwrap() = waiting.then(Instant::now);
     }
 
     /// Resolves once the client has taken nothing for `limit`.
     async fn stalled(&self, limit: Duration) {
         loop {
-            let since = *self.waiting.lock().unwrap();
+            let since = *self.0.lock().unwrap();
             let now = Instant::now();
             match since {
                 Some(since) if now >= since + limit => return,
@@ -328,23 +301,11 @@ pub(crate) struct StreamExecutor {
     pub(crate) connection: Option<Arc<connection_limit::Connection>>,
 }
 
-impl<F> hyper::rt::Executor<F> for StreamExecutor
-where
-    F: Future<Output = ()> + Send + 'static,
-{
-    fn execute(&self, stream: F) {
-        let watch = Arc::new(StreamWatch::default());
-        let write_stall = self.write_stall;
-        let stream = async move {
-            tokio::select! {
-                biased;
-                () = STREAM.scope(watch.clone(), stream) => {}
-                () = watch.given_up(write_stall) => {
-                    tracing::debug!("the client stopped reading an HTTP/2 response; resetting the stream");
-                }
-            }
-        };
-        if (self.connection.as_ref()).is_some_and(|connection| connection.is_ahead()) {
+impl StreamExecutor {
+    /// A stream is served ahead of the requests in progress as long as its
+    /// connection is.
+    fn spawn(&self, stream: impl Future<Output = ()> + Send + 'static) {
+        if (self.connection.as_ref()).is_some_and(|connection| connection.is_arriving()) {
             let alive = LocalTask::new();
             tokio::task::spawn_local(async move {
                 let _alive = alive;
@@ -356,17 +317,30 @@ where
     }
 }
 
-/// The current task serves an HTTP/2 stream whose request is refused. Such a
-/// stream has an extra place, for a short time, and is dropped when it loses
-/// it. A client that takes the answer never notices: what is sent of it when
-/// the stream is first polled needs no place.
-pub(crate) fn stream_is_refused(refused: &connection_limit::Refused) {
-    let place_lost = Box::pin(refused.place_lost());
-    let _ = STREAM.try_with(|watch| *watch.refused.lock().unwrap() = Some(place_lost));
+impl<F> hyper::rt::Executor<F> for StreamExecutor
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    fn execute(&self, stream: F) {
+        let Some(limit) = self.write_stall else {
+            self.spawn(stream);
+            return;
+        };
+        let watch = Arc::new(StreamWatch::default());
+        self.spawn(async move {
+            tokio::select! {
+                biased;
+                () = STREAM.scope(watch.clone(), stream) => {}
+                () = watch.stalled(limit) => {
+                    tracing::debug!("the client stopped reading an HTTP/2 response; resetting the stream");
+                }
+            }
+        });
+    }
 }
 
 /// The most a [`StreamBody`] hands hyper at once: HTTP/2's default maximum
-/// frame, so splitting there adds no frames.
+/// frame, so splitting adds no frames.
 const STREAM_CHUNK: usize = 16 * 1024;
 
 /// A response body on an HTTP/2 stream, telling [`StreamExecutor`] when the
@@ -375,11 +349,6 @@ const STREAM_CHUNK: usize = 16 * 1024;
 /// Large chunks are split, because hyper asks for the next one only once the
 /// client has made room for all of the last: a slow client would look
 /// stalled for as long as one large chunk takes it.
-///
-/// For the same reason the last byte of an answer is a chunk of its own.
-/// hyper drops the body with its last chunk, however much of that the client
-/// has room for. Like this, the body is there until the client has made room
-/// for the whole answer, and so is the place that the request takes.
 pub(crate) struct StreamBody {
     inner: Body,
     rest: Bytes,
@@ -423,8 +392,6 @@ impl HttpBody for StreamBody {
             Ok(mut data) => {
                 if data.len() > STREAM_CHUNK {
                     me.rest = data.split_off(STREAM_CHUNK);
-                } else if data.len() > 1 && me.inner.is_end_stream() {
-                    me.rest = data.split_off(data.len() - 1);
                 }
                 Frame::data(data)
             }

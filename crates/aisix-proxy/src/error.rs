@@ -422,8 +422,8 @@ pub enum ProxyError {
     /// `downstream.request_body_stall_timeout_secs` (RFC 9110 §15.5.9).
     #[error("no request body data arrived for {timeout_secs} seconds")]
     RequestBodyStalled { timeout_secs: u64 },
-    /// Every place of the worker that accepted the connection is taken by a
-    /// request in progress (`proxy.max_connections_per_worker`).
+    /// The worker that accepted the connection has no place for it
+    /// (`proxy.max_connections_per_worker`).
     #[error("the gateway has reached its connection limit; try again later")]
     ConnectionLimitReached,
     #[error(transparent)]
@@ -702,7 +702,7 @@ impl ProxyError {
             // header and body agree — SDKs back off on the header.
             ProxyError::BudgetExceeded(r) => r.retry_after_seconds,
             // The shortest wait the header can say: a place is free again
-            // as soon as any request ends.
+            // as soon as any connection has nothing to do.
             ProxyError::ConnectionLimitReached => Some(1),
             // Forward an upstream 429's Retry-After hint so SDK clients
             // back off on the provider's actual cool-down instead of a

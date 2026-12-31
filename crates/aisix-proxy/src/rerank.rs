@@ -1160,7 +1160,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
-            max_connections_per_worker: 4096,
+            max_connections_per_worker: 2048,
         }
     }
 

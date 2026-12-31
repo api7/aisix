@@ -93,7 +93,7 @@ impl Service<Request> for BeforeRouting {
 }
 
 /// `record_request_telemetry` around `enforce_request_body_limit`, for a
-/// request the worker has a place for (see `over_limit`). See
+/// request whose connection has a place (see `over_limit`). See
 /// `apply_shared_proxy_layers`.
 #[derive(Clone)]
 pub(crate) struct RequestLayers<S> {

@@ -83,7 +83,7 @@ mod managed_bundle;
 mod proxy_protocol;
 mod telemetry;
 
-use connection_limit::{Answer, Arriving, Connection, ConnectionLimit, Request, Watched};
+use connection_limit::{Connection, ConnectionLimit, Request};
 use downstream_io::{DownstreamIo, StreamBody, StreamExecutor};
 
 use aisix_admin::{AdminState, ConfigStore, EtcdConfigStore, FileManagedStore};
@@ -2967,8 +2967,8 @@ struct ListenerBind {
 /// 4-tuple. That spreads evenly across many client connections and
 /// unevenly across few.
 ///
-/// Each worker holds `max_connections` connections and requests in progress
-/// at the most (see [`connection_limit`]).
+/// Each worker holds `max_connections` client connections at the most (see
+/// [`connection_limit`]).
 #[allow(clippy::too_many_arguments)]
 async fn serve_listeners(
     binds: Vec<ListenerBind>,
@@ -3533,7 +3533,6 @@ async fn accept_loop(
                         }
                     };
                     let deadline = tokio::time::Instant::now() + window;
-                    let stream = Watched::new(stream, connection.clone());
                     match first_bytes(stream, first, deadline).await {
                         Ok(stream) => {
                             serve_connection(
@@ -3547,16 +3546,10 @@ async fn accept_loop(
                         }
                     }
                 }
-                None => match sniff_downstream_version(
-                    Watched::new(stream, connection.clone()),
-                    deadline,
-                )
-                .await
-                {
+                None => match sniff_downstream_version(stream, deadline).await {
                     Ok((version, mut stream)) => {
                         if version == Downstream::Http2 {
-                            let socket = &mut stream.inner.inner().inner;
-                            socket.close_when_http2_peer_is_lost();
+                            stream.inner.inner.close_when_http2_peer_is_lost();
                         }
                         serve_connection(
                             stream, version, service, None, &http1, timeouts, deadline, shutdown,
@@ -3571,8 +3564,8 @@ async fn accept_loop(
             }
         };
         match limited {
-            Some(limited) => {
-                tokio::task::spawn_local(Arriving::new(served, limited));
+            Some(connection) => {
+                tokio::task::spawn_local(connection_limit::arrive(connection, Box::pin(served)));
             }
             None => {
                 tokio::spawn(served);
@@ -3653,7 +3646,7 @@ async fn accept_loop(
 /// hyper's own timer for it is the idle timeout, which is off by default.
 ///
 /// `connection` is the connection as the worker's limit sees it: it hears of
-/// every request, and tells when the connection is to make room for another.
+/// every request, and says when the connection is to close.
 #[allow(clippy::too_many_arguments)]
 async fn serve_connection<I, S>(
     io: I,
@@ -3679,35 +3672,23 @@ async fn serve_connection<I, S>(
 {
     let io = hyper_util::rt::TokioIo::new(io);
     let service = hyper_util::service::TowerToHyperService::new(service);
-    if let Some(connection) = &connection {
-        connection.speaks(version);
-    }
     let limited = connection.clone();
     let begin = move |mut req: axum::http::Request<hyper::body::Incoming>| {
         if let Some(info) = tls_info {
             req.extensions_mut().insert(info);
         }
-        if let Some(connection) = limited.as_ref().filter(|c| c.is_told_to_close()) {
-            if req.headers().contains_key(axum::http::header::UPGRADE) {
-                connection.may_upgrade();
-            }
-        }
-        let request = limited.as_ref().map(Connection::request);
+        let is_probe = matches!(req.uri().path(), "/livez" | "/readyz");
+        let request = limited.as_ref().map(|c| c.request(is_probe));
         if let Some(over_limit) = request.as_ref().and_then(Request::over_limit) {
             req.extensions_mut().insert(over_limit);
-        } else if let Some(connection) = &limited {
-            if !matches!(req.uri().path(), "/livez" | "/readyz") {
-                connection.work_begins();
-            }
         }
         (hyper::service::Service::call(&service, req), request)
     };
-    // The connection's task is woken when it is told.
-    let told_to_close = || {
-        std::future::poll_fn(|_| match &connection {
-            Some(connection) if connection.is_told_to_close() => std::task::Poll::Ready(()),
-            _ => std::task::Poll::Pending,
-        })
+    let told_to_close = || async {
+        match &connection {
+            Some(connection) => connection.told_to_close().await,
+            None => std::future::pending().await,
+        }
     };
 
     let served = match version {
@@ -3743,15 +3724,15 @@ async fn serve_connection<I, S>(
                 let (call, request) = begin(req);
                 let retirable_tx = retirable_tx.clone();
                 async move {
-                    if let Some(request) = &request {
-                        request.turn().await;
+                    if request.as_ref().is_some_and(|r| r.joins_others) {
+                        tokio::task::yield_now().await;
                     }
+                    let has_place = request.as_ref().is_none_or(|r| r.has_place);
                     let mut response = answer(call, request, |body| body).await;
                     if response.status() != axum::http::StatusCode::SWITCHING_PROTOCOLS {
                         retirable_tx.send_if_modified(|r| !std::mem::replace(r, true));
                     }
-                    if response.body().is_over_limit() {
-                        // The connection has no place of its own to stay on.
+                    if !has_place {
                         response.headers_mut().insert(
                             axum::http::header::CONNECTION,
                             axum::http::HeaderValue::from_static("close"),
@@ -3804,9 +3785,6 @@ async fn serve_connection<I, S>(
             let service = hyper::service::service_fn(move |req| {
                 let (call, request) = begin(req);
                 async move {
-                    if let Some(Request::Refused(refused)) = &request {
-                        downstream_io::stream_is_refused(refused);
-                    }
                     let response = answer(call, request, StreamBody::new).await;
                     Ok::<_, std::convert::Infallible>(response)
                 }
@@ -3845,13 +3823,13 @@ async fn serve_connection<I, S>(
     }
 }
 
-/// The answer of `call`, whose body keeps `request` in progress until it is
-/// sent.
-async fn answer<B>(
+/// The answer of `call`, whose body keeps `request` in progress until hyper
+/// has taken the last of it.
+async fn answer<B: http_body::Body>(
     call: impl std::future::Future<Output = Result<axum::response::Response, std::convert::Infallible>>,
     mut request: Option<Request>,
     into_body: impl FnOnce(axum::body::Body) -> B,
-) -> axum::http::Response<Answer<B>> {
+) -> axum::http::Response<impl http_body::Body<Data = B::Data, Error = B::Error>> {
     let response = match call.await {
         Ok(response) => response,
         Err(never) => match never {},
@@ -3861,7 +3839,12 @@ async fn answer<B>(
             request.upgraded();
         }
     }
-    response.map(|body| Answer::new(into_body(body), request))
+    response.map(|body| {
+        http_body_util::BodyExt::map_err(into_body(body), move |error| {
+            let _until_the_body_is_dropped = &request;
+            error
+        })
+    })
 }
 
 /// Reports a worker's exit exactly once, including when a panic unwinds
@@ -3914,6 +3897,7 @@ fn run_tpc_worker(
     // Accepting, and connections that are new, see `connection_limit`.
     let arriving = tokio::task::LocalSet::new();
     let served = arriving.block_on(&rt, async move {
+        tokio::task::spawn_local(limit.clone().watch_extra_places());
         // This worker's share of every configured listener, accepted
         // concurrently on its own runtime.
         let mut serving = tokio::task::JoinSet::new();
@@ -4148,8 +4132,8 @@ mod tests {
 
     /// A worker's limit as the proxy's listeners have it, far from full.
     fn limit() -> Option<Arc<ConnectionLimit>> {
-        let numbers = aisix_obs::connections::WorkerConnections::new(0, 4096);
-        Some(ConnectionLimit::new(4096, Arc::new(numbers)))
+        let numbers = aisix_obs::connections::WorkerConnections::new(0, 2048);
+        Some(ConnectionLimit::new(2048, Arc::new(numbers)))
     }
 
     use clap::Parser;
@@ -5375,42 +5359,10 @@ managed:
         harness.serving.await.expect("join").expect("serve");
     }
 
-    /// The same, when the connection is to make room for another one just as
-    /// its upgrade request arrives.
+    /// A request that comes just as its connection is told to close, because
+    /// another one needs its place, is on a connection without a place.
     #[tokio::test(flavor = "local")]
-    async fn an_upgrade_that_crosses_the_closing_of_its_connection_is_not_told_to_close() {
-        let router = axum::Router::new()
-            .route("/", axum::routing::get(|| async { "ok" }))
-            .route(
-                "/session",
-                axum::routing::get(|| async {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    axum::http::Response::builder()
-                        .status(axum::http::StatusCode::SWITCHING_PROTOCOLS)
-                        .header("connection", "upgrade")
-                        .header("upgrade", "websocket")
-                        .body(axum::body::Body::empty())
-                        .expect("101")
-                }),
-            );
-        let (addr, _limit) = serve_with_places(2, router);
-        let mut tcp = idle_connection(addr).await;
-        // The upgrade gets the place of this one.
-        let _idle = idle_connection(addr).await;
-        // Both reach the worker in the same turn, the new connection first.
-        let _other = std::net::TcpStream::connect(addr).expect("connect");
-        let upgrade = b"GET /session HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\n\
-                        upgrade: websocket\r\n\r\n";
-        tcp.try_write(upgrade).expect("write");
-        let head = head_of(&mut tcp).await;
-        assert!(head.starts_with("http/1.1 101"), "{head}");
-        assert!(head.contains("\r\nconnection: upgrade\r\n"), "{head}");
-    }
-
-    /// A request that comes just as its connection is to make room needs a
-    /// place like any other, so the handlers never have more than the limit.
-    #[tokio::test(flavor = "local")]
-    async fn a_request_that_crosses_the_closing_of_its_connection_is_not_one_too_many() {
+    async fn a_request_that_crosses_the_closing_of_its_connection_gets_a_503() {
         use tokio::io::AsyncWriteExt;
 
         let refused_or_served = |req: axum::extract::Request| async move {
@@ -5419,7 +5371,7 @@ managed:
                 None => (axum::http::StatusCode::OK, "ok"),
             }
         };
-        let (addr, _limit) = serve_with_places(1, axum::Router::new().fallback(refused_or_served));
+        let (addr, _) = serve_with_places(1, axum::Router::new().fallback(refused_or_served));
         const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nhost: a\r\n\r\n";
         for http2 in [false, true, false] {
             // Both reach the worker in the same turn, the new connection first.
@@ -5478,15 +5430,18 @@ managed:
     fn serve_with_places(
         places: usize,
         router: axum::Router,
-    ) -> (std::net::SocketAddr, Arc<ConnectionLimit>) {
+    ) -> (
+        std::net::SocketAddr,
+        Arc<aisix_obs::connections::WorkerConnections>,
+    ) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let addr = listener.local_addr().expect("addr");
         let numbers = Arc::new(aisix_obs::connections::WorkerConnections::new(
             0,
             places as u64,
         ));
-        let limit = ConnectionLimit::new(places, numbers);
-        let its = limit.clone();
+        let limit = ConnectionLimit::new(places, numbers.clone());
+        tokio::task::spawn_local(limit.clone().watch_extra_places());
         tokio::task::spawn_local(async move {
             let (_retire, retire) = watch::channel(false);
             let (_cancel, cancel) = watch::channel(false);
@@ -5499,135 +5454,99 @@ managed:
                 timeouts,
                 shutdown,
                 "test",
-                Some(its),
+                Some(limit),
                 None,
                 None,
             )
             .await
         });
-        (addr, limit)
+        (addr, numbers)
     }
 
-    /// An HTTP/2 answer is complete for hyper once all of it waits to be
-    /// sent, which is long before a slow client has it. The connection is
-    /// told to make room then, and must not be cut off meanwhile.
+    /// hyper has taken all of an HTTP/2 answer long before the kernel has it,
+    /// if the client reads slowly. The connection is not idle meanwhile.
     #[tokio::test(flavor = "local")]
-    async fn a_slow_http2_client_gets_its_whole_answer_before_it_makes_room() {
-        use http_body_util::BodyExt;
-        const SIZE: usize = 300 * 1024;
+    async fn an_http2_connection_is_busy_until_its_answers_are_written() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const STREAMS: usize = 100;
+        const SIZE: usize = 200 * 1024;
         let answer = axum::routing::get(|| async { vec![b'x'; SIZE] });
-        let (addr, limit) = serve_with_places(1, axum::Router::new().route("/", answer));
-        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let executor = hyper_util::rt::TokioExecutor::new();
-        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(executor)
-            .initial_stream_window_size(65_535)
-            .initial_connection_window_size(65_535)
-            .handshake(hyper_util::rt::TokioIo::new(tcp))
-            .await
-            .expect("handshake");
-        tokio::spawn(conn);
-        let request = axum::http::Request::get("http://a/");
-        let request = request.body(axum::body::Body::empty()).expect("request");
-        let response = sender.send_request(request).await.expect("answer");
-        let (mut body, mut read, mut other) = (response.into_body(), 0, None);
-        let began = std::time::Instant::now();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.unwrap_or_else(|e| panic!("after {read} of {SIZE} bytes: {e:?}"));
-            read += frame.into_data().map_or(0, |data| data.len());
-            // From now on somebody else needs the place.
-            other.get_or_insert_with(|| limit.accept());
-            tokio::time::sleep(Duration::from_millis(700)).await;
+        let (addr, numbers) = serve_with_places(1, axum::Router::new().route("/", answer));
+        let frame = |kind: u8, flags: u8, stream: u32, payload: &[u8]| {
+            let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+            frame.extend([kind, flags]);
+            frame.extend(stream.to_be_bytes());
+            frame.extend(payload);
+            frame
+        };
+        // Room for everything: 1 GiB on each stream, and on the connection.
+        const ROOM: [u8; 4] = (1u32 << 30).to_be_bytes();
+        let mut opening = HTTP2_PREFACE.to_vec();
+        opening.extend(frame(4, 0, 0, &[&[0, 4][..], &ROOM].concat()));
+        opening.extend(frame(8, 0, 0, &ROOM));
+        for stream in 0..STREAMS as u32 {
+            // GET http://a/
+            let head = [0x82, 0x86, 0x84, 0x41, 1, b'a'];
+            opening.extend(frame(1, 0x5, 2 * stream + 1, &head));
         }
-        assert_eq!(read, SIZE);
-        assert!(
-            began.elapsed() > Duration::from_secs(11),
-            "faster than what this is about"
-        );
+        let mut slow = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        slow.write_all(&opening).await.expect("write");
+
+        // Nothing is read, and nobody else gets the place.
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut other = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            other
+                .write_all(b"GET /livez HTTP/1.1\r\nhost: a\r\n\r\n")
+                .await
+                .expect("write");
+            let head = head_of(&mut other).await;
+            assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+            assert_eq!(numbers.read().busy, 1);
+        }
+
+        let mut data = 0;
+        while data < STREAMS * SIZE {
+            let mut head = [0; 9];
+            slow.read_exact(&mut head).await.expect("a frame");
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            let read = slow.read_exact(&mut vec![0; length]).await;
+            read.expect("the frame's payload");
+            assert!(!matches!(head[3], 3 | 7), "neither RST_STREAM nor GOAWAY");
+            data += if head[3] == 0 { length } else { 0 };
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((numbers.read().busy, numbers.read().idle), (0, 1));
     }
 
-    /// A client can keep an answer from being sent by leaving no room for it.
-    /// No more refused requests wait for that than there are extra places,
-    /// and each only for a while.
+    /// The requests of an HTTP/2 connection share its place, and it is idle
+    /// once its client has given up the last of them.
     #[tokio::test(flavor = "local")]
-    async fn refused_http2_requests_nobody_takes_the_answers_of_are_reset() {
-        use futures::StreamExt;
-        use http_body_util::BodyExt;
-
-        const LARGE: usize = 100_000;
-        type Refused = Arc<std::sync::atomic::AtomicUsize>;
-        /// Gone with its answer.
-        struct Counted(Refused);
-        impl Drop for Counted {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
+    async fn an_http2_connection_is_idle_once_its_requests_are_given_up() {
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let _ = started.send(());
+                std::future::pending::<()>()
+            }),
+        );
+        let (addr, numbers) = serve_with_places(1, router);
+        let (sender, _connection) = http2_client(addr, 65_535).await;
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let mut sender = sender.clone();
+            requests.spawn(async move { http2_answer(&mut sender, "/").await });
         }
-        let refused = Refused::default();
-        let (finish, finished) = watch::channel(false);
-        let count = refused.clone();
-        let router = axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let (count, mut finished) = (count.clone(), finished.clone());
-            async move {
-                if (req.extensions().get::<aisix_proxy::OverConnectionLimit>()).is_none() {
-                    let large = req.uri().path() == "/large";
-                    let _ = finished.wait_for(|finished| large || *finished).await;
-                    return axum::body::Body::from(vec![b'x'; if large { LARGE } else { 0 }]);
-                }
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let answer = (Counted(count), "refused");
-                axum::body::Body::from_stream(
-                    futures::stream::iter([answer])
-                        .map(|(_counted, answer)| Ok::<_, std::io::Error>(answer)),
-                )
-            }
-        });
-        let waiting = || refused.load(std::sync::atomic::Ordering::Relaxed);
-        let (addr, _limit) = serve_with_places(2, router);
-
-        // One request in progress on each connection, which takes its place.
-        // One client leaves no room on any stream, the other lets an answer
-        // that it does not read take all the room there is.
-        let mut served = Vec::new();
-        let mut connections = Vec::new();
-        for (path, size, window, all) in [("/", 0, 0, 5 << 20), ("/large", LARGE, 1 << 20, 65_535)]
-        {
-            let (sender, connection) = http2_client_with(addr, window, all).await;
-            let mut first = sender.clone();
-            connections.push((sender, connection));
-            let answer = tokio::spawn(async move { http2_get(&mut first, path).await });
-            served.push((answer, size));
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            starts.recv().await.expect("each is served");
         }
-        let mut answers = Vec::new();
-        for (sender, _) in &connections {
-            for _ in 0..190 {
-                answers.push(http2_get(&mut sender.clone(), "/").await);
-            }
-        }
-        let places = connection_limit::EXTRA_PLACES;
-        assert!((places - 10..=places).contains(&waiting()), "{}", waiting());
-
-        // Who takes the answer gets it, also without an extra place.
-        let (mut sender, _connection) = http2_client(addr, 65_535).await;
-        for _ in 0..3 {
-            let answer = http2_get(&mut sender, "/").await.collect().await;
-            assert_eq!(answer.expect("answer").to_bytes(), "refused");
-        }
-        tokio::time::sleep(connection_limit::EXTRA_PLACE_TIME).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(waiting(), 0);
-        // (hyper's client reports a CANCEL as the end of the body.)
-        for answer in answers {
-            let got = answer.collect().await.map(|all| all.to_bytes());
-            assert!(matches!(&got, Ok(got) if got.is_empty()), "{got:?}");
-        }
-        finish.send(true).expect("finish");
-        for (answer, size) in served {
-            let answer = answer.await.expect("the request beside them is served");
-            let answer = answer.collect().await.expect("all of it").to_bytes();
-            assert_eq!(answer.len(), size);
-        }
-        assert!((connections.iter()).all(|(_, connection)| !connection.is_finished()));
+        let open = || (numbers.read().busy, numbers.read().idle);
+        assert_eq!(open(), (1, 0));
+        requests.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(open(), (0, 1));
     }
 
     /// The same, on a pooled connection that has already served a request
@@ -5821,15 +5740,6 @@ managed:
         addr: std::net::SocketAddr,
         window: u32,
     ) -> (Http2Sender, tokio::task::JoinHandle<hyper::Result<()>>) {
-        http2_client_with(addr, window, 5 << 20).await
-    }
-
-    /// The same, for `all` bytes of all responses together.
-    async fn http2_client_with(
-        addr: std::net::SocketAddr,
-        window: u32,
-        all: u32,
-    ) -> (Http2Sender, tokio::task::JoinHandle<hyper::Result<()>>) {
         let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
         // Nagle would hold a PING's answer back for real milliseconds, which
         // are minutes on a paused clock.
@@ -5837,7 +5747,6 @@ managed:
         let (sender, conn) =
             hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
                 .initial_stream_window_size(window)
-                .initial_connection_window_size(all)
                 .handshake(hyper_util::rt::TokioIo::new(tcp))
                 .await
                 .expect("h2 handshake");
@@ -5882,40 +5791,6 @@ managed:
         );
         let body = http2_get(&mut sender, "/").await;
         assert_eq!(body.collect().await.expect("body").to_bytes(), "ok");
-    }
-
-    /// The last of an answer waits in the gateway as well until the client has
-    /// room for it, so the place of the request is not free before.
-    #[tokio::test(flavor = "local")]
-    async fn an_http2_request_keeps_its_place_until_there_is_room_for_all_of_its_answer() {
-        use http_body_util::BodyExt;
-
-        let router = axum::Router::new().fallback(|req: axum::extract::Request| async move {
-            match req.extensions().get::<aisix_proxy::OverConnectionLimit>() {
-                Some(_) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, vec![]),
-                None => (axum::http::StatusCode::OK, vec![b'x'; 12_250]),
-            }
-        });
-        let (addr, _limit) = serve_with_places(1, router);
-        let (mut sender, _connection) = http2_client(addr, 1_024).await;
-        let mut first = http2_get(&mut sender, "/").await;
-        let mut read = 0;
-        for enough in [0, 5_000, 10_000] {
-            while read < enough {
-                let frame = first.frame().await.expect("more").expect("a frame");
-                read += frame.into_data().expect("data").len();
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let next = http2_answer(&mut sender, "/").await;
-            assert_eq!(next.status(), 503, "after {read} bytes");
-        }
-        let rest = first.collect().await.expect("the rest").to_bytes().len();
-        assert_eq!(read + rest, 12_250);
-        // Now it is free, and again when the client does not want the answer.
-        for _ in 0..2 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            drop(http2_get(&mut sender, "/").await);
-        }
     }
 
     /// Only the stream the client stopped reading ends; neither its
@@ -6339,7 +6214,7 @@ managed:
                         real_ip: Default::default(),
                         request_id: Default::default(),
                         workers: None,
-                        max_connections_per_worker: 4096,
+                        max_connections_per_worker: 2048,
                         url_rewrites: Vec::new(),
                         expose_debug_headers: false,
                     };
