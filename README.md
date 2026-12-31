@@ -205,12 +205,13 @@ Covered by 183 end-to-end scenario files (496 cases) that run against real gatew
   observability exporters, rate-limit policies, OIDC providers) as the same documents the
   gateway reads from etcd, loaded by the same code. `aisix validate` checks a file offline;
   `SIGHUP` reloads it.
-- **Operational endpoints** — `/livez` and `/readyz` on the proxy listener; `/status/config`,
-  `/status/ready`, `/status/models`, and Prometheus `/metrics` on a dedicated metrics
-  listener (`:9090`). The admin listener (`:3001`) additionally serves a **read-only**
-  resource surface, OpenAPI 3 with a Scalar UI, and a playground. Resources are managed
-  declaratively — through the `resources_file` (reloaded on SIGHUP) or direct etcd
-  writes — not through the admin listener; its former write endpoints were removed.
+- **Operational endpoints** — `/livez`, `/readyz`, `/status/config`, `/status/ready`,
+  `/status/models`, and Prometheus `/metrics` on a dedicated metrics listener (`:9090`);
+  `/livez` and `/readyz` on the proxy listener too. The admin listener (`:3001`) additionally
+  serves a **read-only** resource surface, OpenAPI 3 with a Scalar UI, and a playground.
+  Resources are managed declaratively — through the `resources_file` (reloaded on SIGHUP)
+  or direct etcd writes — not through the admin listener; its former write endpoints were
+  removed.
 
 ## 🔌 Supported providers
 
@@ -303,6 +304,7 @@ crates/
 ├── aisix-guardrails     pre/post content-policy hooks
 ├── aisix-hooks          macros a program that embeds the gateway can replace
 ├── aisix-obs            tracing, metrics, access log, exporters
+├── aisix-secrets        `$secret://` references resolved from Vault and files
 └── aisix-server         the `aisix` library and binary — bootstrap + CLI
 ```
 

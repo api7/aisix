@@ -30,7 +30,8 @@ use aisix_provider_openai::OpenAiBridge;
 use aisix_provider_vertex::VertexBridge;
 use aisix_proxy::{build_router, ProxyState};
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::header::CONNECTION;
+use axum::http::{HeaderValue, Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::Router;
 use futures::StreamExt;
@@ -174,6 +175,16 @@ fn start_upstream() -> HeldUpstream {
             }
         }
     });
+    // A connection that stays open for the next request is closed after 30
+    // seconds, at any point of a later measurement, and its buffers then
+    // come off what that request seems to hold.
+    let app = app.layer(axum::middleware::map_response(
+        |mut resp: axum::response::Response| async move {
+            resp.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            resp
+        },
+    ));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -360,6 +371,15 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
         ("model-rerank", "reranker", "openai", "rerank-v3", PK_ID),
         ("model-speech", "speaker", "openai", "tts-1", PK_ID),
         ("model-chat-b", "vision-b", "openai", "gpt-4o-mini", PK_ID),
+        // The upstreams know these by the same name.
+        ("model-gpt", "gpt-4o", "openai", "gpt-4o", PK_ID),
+        (
+            "model-sonnet",
+            "claude-sonnet-4-5",
+            "anthropic",
+            "claude-sonnet-4-5",
+            ANTHROPIC_PK_ID,
+        ),
     ] {
         let model: Model = serde_json::from_str(&format!(
             r#"{{"display_name":"{name}","provider":"{provider}","model_name":"{upstream}","provider_key_id":"{pk_id}"}}"#
@@ -373,6 +393,47 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
     ))
     .unwrap();
     snap.apikeys.insert(ResourceEntry::new("key-1", key, 1));
+    // Groups whose first target, of the client's protocol, cannot be reached,
+    // and whose second one speaks the other.
+    for (group, provider, second) in [
+        ("claude-then-vision", "anthropic", "vision"),
+        ("gpt-then-claude", "openai", "claude"),
+    ] {
+        let (pk_id, first) = (
+            format!("pk-closed-{provider}"),
+            format!("closed-{provider}"),
+        );
+        let pk = serde_json::from_value(serde_json::json!({
+            "display_name": first, "provider": provider, "adapter": provider,
+            "api_key": "sk-upstream", "api_base": "http://127.0.0.1:1",
+        }))
+        .unwrap();
+        snap.provider_keys
+            .insert(ResourceEntry::new(&*pk_id, pk, 1));
+        for (name, model) in [
+            (
+                &*first,
+                serde_json::json!({
+                    "display_name": first, "provider": provider, "model_name": "closed",
+                    "provider_key_id": pk_id,
+                }),
+            ),
+            (
+                group,
+                serde_json::json!({
+                    "display_name": group,
+                    "routing": {
+                        "strategy": "failover",
+                        "targets": [{"model": first}, {"model": second}],
+                    },
+                }),
+            ),
+        ] {
+            let model: Model = serde_json::from_value(model).unwrap();
+            snap.models
+                .insert(ResourceEntry::new(format!("model-{name}"), model, 1));
+        }
+    }
     // A model whose effort mapping rewrites every request it serves.
     let effort: Model = serde_json::from_str(&format!(
         r#"{{"display_name":"effort","provider":"openai","model_name":"gpt-4o","provider_key_id":"{PK_ID}","effort_mapping":{{"":"low"}}}}"#
@@ -386,6 +447,31 @@ fn snapshot(api_base: &str, capture_content: bool) -> AisixSnapshot {
     .unwrap();
     snap.models
         .insert(ResourceEntry::new("model-panel", panel, 1));
+    for (id, model) in [
+        (
+            "model-router",
+            serde_json::json!({
+                "display_name": "router",
+                "semantic": {
+                    "embedding_model": "router-embedder",
+                    "routes": [{"name": "r", "target": "vision", "examples": ["x"]}],
+                    "default": "vision",
+                    "match": {"threshold": 0.5},
+                },
+            }),
+        ),
+        (
+            "model-router-embedder",
+            serde_json::json!({
+                "display_name": "router-embedder", "provider": "openai",
+                "model_name": "text-embedding-3-small", "provider_key_id": PK_ID,
+                "embedding": {"dimensions": 2},
+            }),
+        ),
+    ] {
+        let model: Model = serde_json::from_value(model).unwrap();
+        snap.models.insert(ResourceEntry::new(id, model, 1));
+    }
     // An exporter that captures full content, so every route also builds
     // its captured prompt: that copy must not be held across the wait
     // either. Nothing is delivered — the proxy only reads the setting.
@@ -417,6 +503,7 @@ fn router(api_base: &str, capture_content: bool) -> Router {
         tls: None,
         listeners: Vec::new(),
         workers: None,
+        max_connections_per_worker: 2048,
     };
     build_router(
         ProxyState::new(
@@ -498,6 +585,13 @@ fn image_generation_body((count, bytes): (usize, usize)) -> String {
         serde_json::json!({"model": "vision", "prompt": "x", "reference_images": vec![SLOT; count]}),
         blobs(count, bytes),
     )
+}
+
+/// `body` with another model's name, in what the client says about its
+/// request, before that of its own.
+fn after_another_name(body: String) -> String {
+    let body = body.strip_prefix('{').unwrap();
+    format!(r#"{{"metadata":{{"model":"vision"}},{body}"#)
 }
 
 /// Builds a request body of `(blocks, bytes per block)`.
@@ -650,6 +744,44 @@ fn responses_body((images, image_bytes): (usize, usize)) -> String {
     )
 }
 
+/// Stands in a request for the schema that [`schema_body`] gives it.
+const SCHEMA: &str = "<schema>";
+
+/// `request` with a JSON schema of `(properties, bytes of each description)`.
+fn schema_body(request: serde_json::Value, (count, bytes): (usize, usize)) -> String {
+    let properties: serde_json::Map<_, _> = (0..count)
+        .map(|i| {
+            let property = serde_json::json!({"type": "string", "description": SLOT});
+            (format!("p{i}"), property)
+        })
+        .collect();
+    let schema = serde_json::json!({"type": "object", "properties": properties}).to_string();
+    let request = request
+        .to_string()
+        .replacen(&format!("\"{SCHEMA}\""), &schema, 1);
+    fill(serde_json::from_str(&request).unwrap(), blobs(count, bytes))
+}
+
+/// A Chat request with a small output schema that takes `spelling` to write.
+fn chat_with_schema_spelled(spelling: &str) -> String {
+    format!(
+        r#"{{"model":"vision","messages":[{{"role":"user","content":"hi"}}],"response_format":{{"type":"json_schema","json_schema":{{"name":"answer","schema":{{"type":"object",{spelling}}}}}}}}}"#
+    )
+}
+
+/// With descriptions of 14 KB, each letter of which is an escape of six bytes.
+fn escaped_schema_body(size: (usize, usize)) -> String {
+    let letters = if size == LARGE { 14_000 } else { 100 };
+    let description = r"\u0061".repeat(letters);
+    chat_with_schema_spelled(&format!(r#""description":"{description}""#))
+}
+
+/// With as much space in it as `size` says.
+fn spaced_schema_body((blocks, block_bytes): (usize, usize)) -> String {
+    let space = " ".repeat(blocks * block_bytes);
+    chat_with_schema_spelled(&format!(r#"{space}"description":"x""#))
+}
+
 fn rerank_body((documents, document_bytes): (usize, usize)) -> String {
     fill(
         serde_json::json!({"model": "reranker", "query": "which one?", "documents": vec![SLOT; documents]}),
@@ -730,6 +862,7 @@ async fn held_while_pending(
     upstream: &mut HeldUpstream,
     path: &str,
     (passed, requests): (usize, usize),
+    excerpt: bool,
     make_body: impl FnOnce() -> String,
 ) -> (isize, isize, usize) {
     upstream.hold.send_replace(true);
@@ -754,9 +887,10 @@ async fn held_while_pending(
             .await
             .expect("upstream never received the request")
             .unwrap();
-        assert!(
-            received >= body_len / 2,
-            "{path}: upstream read only {received} bytes"
+        assert_eq!(
+            excerpt,
+            received < body_len / 2,
+            "{path}: upstream read {received} bytes"
         );
     }
     // Let anything transient from the send settle before sampling.
@@ -782,16 +916,24 @@ async fn in_flight_multiplier(
     upstream: &mut HeldUpstream,
     family: &Family,
 ) -> (f64, f64) {
-    let (small_held, small_peak, small_len) =
-        held_while_pending(app, upstream, family.path, family.calls(), || {
-            (family.body)(SMALL)
-        })
-        .await;
-    let (large_held, large_peak, large_len) =
-        held_while_pending(app, upstream, family.path, family.calls(), || {
-            (family.body)(LARGE)
-        })
-        .await;
+    let (small_held, small_peak, small_len) = held_while_pending(
+        app,
+        upstream,
+        family.path,
+        family.calls(),
+        family.excerpt,
+        || (family.body)(SMALL),
+    )
+    .await;
+    let (large_held, large_peak, large_len) = held_while_pending(
+        app,
+        upstream,
+        family.path,
+        family.calls(),
+        family.excerpt,
+        || (family.body)(LARGE),
+    )
+    .await;
     let per_byte =
         |large: isize, small: isize| (large - small) as f64 / (large_len - small_len) as f64;
     (
@@ -872,6 +1014,9 @@ struct Family {
     /// Calls answered before the measured ones are made (an ensemble's
     /// panel, when the judge is measured).
     passed: usize,
+    /// The measured call carries only some of the caller's text (a semantic
+    /// router's question to its embedding model), no wire copy of the body.
+    excerpt: bool,
     /// Bound on the highest point while the request is sent, where one is
     /// enforced.
     peak: Option<f64>,
@@ -891,6 +1036,7 @@ impl Family {
             body,
             requests: 1,
             passed: 0,
+            excerpt: false,
             peak: None,
             parsed: 1,
             capture_content: true,
@@ -904,7 +1050,8 @@ impl Family {
     /// The parsed copies of the request, plus one wire body per
     /// upstream call in flight.
     fn limit(&self) -> f64 {
-        (self.parsed + self.requests) as f64 + MARGIN
+        let wire = if self.excerpt { 0 } else { self.requests };
+        (self.parsed + wire) as f64 + MARGIN
     }
 }
 
@@ -1069,6 +1216,158 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
                 messages_to_openai_body,
             )
         },
+        // The client's own bytes went to the first target, and are of no use
+        // for the second one.
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "messages, fail-over to openai (no content capture)",
+                "/v1/messages",
+                |size| messages_body_for("claude-then-vision", size),
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "chat, fail-over to anthropic (no content capture)",
+                "/v1/chat/completions",
+                |size| chat_body_for("gpt-then-claude", size),
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "responses, fail-over to anthropic (no content capture)",
+                "/v1/responses",
+                |size| {
+                    responses_to_anthropic_body(size).replacen(
+                        "\"claude\"",
+                        "\"gpt-then-claude\"",
+                        1,
+                    )
+                },
+            )
+        },
+        // Another model's name comes first, one that the client's own bytes
+        // could go to.
+        Family {
+            requests: 2,
+            capture_content: false,
+            ..Family::new(
+                "ensemble panel (no content capture)",
+                "/v1/chat/completions",
+                ensemble_body,
+            )
+        },
+        Family {
+            requests: 2,
+            capture_content: false,
+            ..Family::new(
+                "ensemble panel, after another name (no content capture)",
+                "/v1/chat/completions",
+                |size| after_another_name(ensemble_body(size)),
+            )
+        },
+        Family {
+            excerpt: true,
+            capture_content: false,
+            ..Family::new(
+                "chat, semantic router, after another name (no content capture)",
+                "/v1/chat/completions",
+                |size| after_another_name(chat_body_for("router", size)),
+            )
+        },
+        Family {
+            excerpt: true,
+            capture_content: false,
+            ..Family::new(
+                "messages, semantic router, after another name (no content capture)",
+                "/v1/messages",
+                |size| {
+                    after_another_name(messages_body_for("router", size)).replacen(
+                        "\"vision\"",
+                        "\"claude\"",
+                        1,
+                    )
+                },
+            )
+        },
+        Family {
+            excerpt: true,
+            capture_content: false,
+            ..Family::new(
+                "responses, semantic router, after another name (no content capture)",
+                "/v1/responses",
+                |size| {
+                    let body = responses_body(size).replacen("\"vision\"", "\"router\"", 1);
+                    after_another_name(body)
+                },
+            )
+        },
+        // What is not content is built beside the client's own bytes, so it
+        // has to be small.
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "messages, output schema (no content capture)",
+                "/v1/messages",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "claude",
+                            "max_tokens": 64,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "output_config": {"format": {
+                                "type": "json_schema",
+                                "schema": SCHEMA,
+                            }},
+                        }),
+                        size,
+                    )
+                },
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "responses, output schema (no content capture)",
+                "/v1/responses",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "vision",
+                            "input": "hi",
+                            "text": {"format": {
+                                "type": "json_schema",
+                                "name": "answer",
+                                "schema": SCHEMA,
+                            }},
+                        }),
+                        size,
+                    )
+                },
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "chat, output schema (no content capture)",
+                "/v1/chat/completions",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "vision",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "response_format": {
+                                "type": "json_schema",
+                                "json_schema": {"name": "answer", "schema": SCHEMA},
+                            },
+                        }),
+                        size,
+                    )
+                },
+            )
+        },
         Family {
             peak: Some(2.0 + MARGIN),
             capture_content: false,
@@ -1115,6 +1414,7 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             &mut upstream,
             family.path,
             family.calls(),
+            family.excerpt,
             || (family.body)(SMALL),
         )
         .await;
@@ -1144,7 +1444,43 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             peak: Some(2.0 + MARGIN),
             ..Family::new("messages stream", "/v1/messages", messages_body)
         },
+        Family::new("responses stream (same name)", "/v1/responses", |size| {
+            responses_body(size).replacen("\"vision\"", "\"gpt-4o\"", 1)
+        }),
+        Family::new("messages stream (same name)", "/v1/messages", |size| {
+            messages_body_for("claude-sonnet-4-5", size)
+        }),
         Family::new("chat stream", "/v1/chat/completions", tiny_chat_body),
+        // The estimate of the tokens leaves these out.
+        Family {
+            parsed: 0,
+            ..Family::new("chat stream, functions", "/v1/chat/completions", |size| {
+                schema_body(
+                    serde_json::json!({
+                        "model": "vision",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "functions": [{"name": "answer", "parameters": SCHEMA}],
+                    }),
+                    size,
+                )
+            })
+        },
+        Family {
+            parsed: 0,
+            ..Family::new(
+                "chat stream, escaped output schema",
+                "/v1/chat/completions",
+                escaped_schema_body,
+            )
+        },
+        Family {
+            parsed: 0,
+            ..Family::new(
+                "chat stream, spaced output schema",
+                "/v1/chat/completions",
+                spaced_schema_body,
+            )
+        },
         Family::new("messages stream (bridged)", "/v1/messages", |size| {
             tiny_messages_body_for("vision", size)
         }),
@@ -1168,12 +1504,13 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             held_while_streaming(&uncaptured_app, &mut upstream, family, LARGE).await;
         let held = (large - small) as f64 / (large_len - small_len) as f64;
         let peak = (large_peak - small_peak) as f64 / (large_len - small_len) as f64;
+        // The bridged Responses stream keeps the few fields it echoes too.
+        let limit = family.parsed as f64 + 2.0 * MARGIN;
         eprintln!(
-            "{}: {held:.4}x held during stream (limit 1.2x), peak {peak:.4}x",
+            "{}: {held:.4}x held during stream (limit {limit:.1}x), peak {peak:.4}x",
             family.name
         );
-        // The bridged Responses stream keeps the few fields it echoes too.
-        if held > 1.0 + 2.0 * MARGIN || family.peak.is_some_and(|limit| peak > limit) {
+        if held > limit || family.peak.is_some_and(|limit| peak > limit) {
             stream_failures.push(format!("{}: held {held:.4}x, peak {peak:.4}x", family.name));
         }
     }

@@ -267,6 +267,17 @@ pub struct GenAiRequestParams {
     pub openai_service_tier: Option<String>,
 }
 
+/// The top-level fields of a request body, however it is held.
+pub trait RequestFields {
+    fn get(&self, key: &str) -> Option<&Value>;
+}
+
+impl RequestFields for Map<String, Value> {
+    fn get(&self, key: &str) -> Option<&Value> {
+        self.get(key)
+    }
+}
+
 fn num(v: Option<&Value>) -> Option<f64> {
     v.and_then(Value::as_f64)
 }
@@ -299,7 +310,7 @@ fn strings(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn service_tier(body: &Map<String, Value>) -> Option<String> {
+fn service_tier(body: &impl RequestFields) -> Option<String> {
     body.get("service_tier")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty() && *t != "auto")
@@ -358,7 +369,7 @@ impl GenAiRequestParams {
     }
 
     /// `/v1/messages` (Anthropic Messages).
-    pub fn from_anthropic_messages(body: &Map<String, Value>) -> Self {
+    pub fn from_anthropic_messages(body: &impl RequestFields) -> Self {
         Self {
             max_tokens: int(body.get("max_tokens")),
             temperature: num(body.get("temperature")),
@@ -371,7 +382,7 @@ impl GenAiRequestParams {
     }
 
     /// `/v1/responses` (OpenAI Responses).
-    pub fn from_openai_responses(body: &Map<String, Value>) -> Self {
+    pub fn from_openai_responses(body: &impl RequestFields) -> Self {
         Self {
             max_tokens: int(body.get("max_output_tokens")),
             temperature: num(body.get("temperature")),

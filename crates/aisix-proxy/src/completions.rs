@@ -18,7 +18,7 @@
 
 use aisix_core::AppliedGuardrail;
 use aisix_gateway::{BridgeCapability, BridgeError, ChatResponse, FinishReason, UsageStats};
-use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
+use aisix_obs::{AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
@@ -151,11 +151,11 @@ pub async fn completions(
         }
     };
     let request_id = client.request_id.clone();
-    crate::span_facts::note_request(
-        &client,
+    let stream = body.get("stream") == Some(&serde_json::Value::Bool(true));
+    crate::span_facts::note_request(&client, stream, || {
         body.as_object()
-            .map(aisix_obs::GenAiRequestParams::from_openai_completions),
-    );
+            .map(aisix_obs::GenAiRequestParams::from_openai_completions)
+    });
     let api_key_id = auth.entry.id.clone();
     let model_name = body
         .get("model")
@@ -506,13 +506,7 @@ async fn dispatch(
     // Content capture (AISIX-Cloud#947): the client-facing request body
     // (post-redaction, so masked PII stays masked in the exported content),
     // gated on an exporter actually wanting content.
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(model_name, &model_entry.id, &model_entry.value);
@@ -1415,6 +1409,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 2048,
         }
     }
 

@@ -77,6 +77,7 @@ mod json;
 mod json_splice;
 mod jwt;
 mod jwt_index;
+mod layers;
 mod mcp;
 mod mcp_auth;
 mod mcp_oauth;
@@ -94,6 +95,7 @@ mod realtime;
 mod redact;
 mod reject;
 mod render;
+mod request_body;
 mod request_body_account;
 mod request_body_stall;
 mod request_file_ids;
@@ -143,10 +145,12 @@ pub use request_body_account::in_flight_request_bodies;
 pub use request_id::DownstreamScheme;
 pub use state::{CacheBackends, ProxyState, SemanticRedisCell};
 
+use std::future::Future;
+
 use aisix_obs::{AccessLog, CancelledLabels};
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Request};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use axum::Router;
@@ -336,48 +340,13 @@ pub fn build_router(state: ProxyState) -> Router {
     // original host), so it must not fall into a typed route that
     // happens to share the path. URL rewriting runs before this dispatch,
     // so both host and path routes see the rewritten URI.
-    // Wrapped unconditionally: routes arrive dynamically via the
-    // snapshot, and the per-request probe is one arc-swap load plus a
-    // scan of the (typically tiny) route table. Matched requests go to
-    // `host_entry_stack`, which carries the same shared layers as the
-    // main stack (see above).
-    let router = Router::new()
-        .fallback_service(router)
-        .layer(middleware::from_fn_with_state(
-            (state.clone(), host_entry_stack),
-            passthrough_route::host_dispatch,
-        ));
-
-    // Pre-routing URL rewriting (`proxy.url_rewrites`). `Router::layer`
-    // middleware runs AFTER route matching, so a URI rewritten there could
-    // never change which route matches. Wrapping the whole router as the
-    // fallback of an outer router — whose "routing" trivially resolves to
-    // that fallback — gives the rewrite layer a genuine pre-routing seat:
-    // it mutates the URI, then the inner router matches on the rewritten
-    // path. Built only when rules are configured, so the default path pays
-    // nothing. See rewrite.rs.
-    let router = if state.url_rewrites.is_empty() {
-        router
-    } else {
-        Router::new()
-            .fallback_service(router)
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                rewrite::rewrite_request_uri,
-            ))
-    };
-
-    // Outermost: mint the request id into the request extensions
-    // before any handler/extractor runs — including the rewrite layer,
-    // whose fired/failed log lines must carry the request span — and
-    // stamp it onto every response (including the short-circuited 4xx
-    // from the layers above) so the whole proxy family carries
-    // `x-aisix-request-id` and it equals the telemetry request_id. See
-    // request_id.rs.
-    router.layer(middleware::from_fn_with_state(
-        state,
-        request_id::ensure_request_id,
-    ))
+    //
+    // `Router::layer` middleware runs AFTER route matching, so a URI
+    // rewritten there could never change which route matches. Serving the
+    // whole router as the fallback of an outer router — whose "routing"
+    // trivially resolves to that fallback — gives everything that comes
+    // before routing a genuine seat in front of it.
+    Router::new().fallback_service(layers::BeforeRouting::new(state, router, host_entry_stack))
 }
 
 /// The per-request layers every proxy-listener path shares, applied to the
@@ -411,22 +380,16 @@ fn apply_shared_proxy_layers(
     state: &ProxyState,
     body_limit: usize,
 ) -> Router<ProxyState> {
-    // One `layer` call for all four: each one boxes the service and its
-    // future once more. A `ServiceBuilder` lists them outermost first.
+    // One `layer` call for all: each one boxes the service and its future
+    // once more. A `ServiceBuilder` lists them outermost first.
     router.layer(
         ServiceBuilder::new()
             .layer(SetResponseHeaderLayer::overriding(
                 header::SERVER,
                 SERVER_HEADER_VALUE.clone(),
             ))
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                record_request_telemetry,
-            ))
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                enforce_request_body_limit,
-            ))
+            // `record_request_telemetry` around `enforce_request_body_limit`.
+            .layer(layers::RequestLayers::layer(state.clone()))
             .layer(if body_limit > 0 {
                 axum::extract::DefaultBodyLimit::max(body_limit)
             } else {
@@ -710,10 +673,10 @@ const CLIENT_DISCONNECTED_KIND: &str = "client_disconnected";
 /// cell (`attribution::emit_access_log`), and the guard writes it when it
 /// drops — the body fully handed to the server or dropped, or no head at
 /// all — which is the first moment both sizes are final.
-async fn record_request_telemetry(
-    State(state): State<ProxyState>,
+async fn record_request_telemetry<F: Future<Output = Response>>(
+    state: &ProxyState,
     request: Request<axum::body::Body>,
-    next: Next,
+    next: impl FnOnce(Request<axum::body::Body>) -> F,
 ) -> Response {
     // Normalize to a bounded route template BEFORE using the path as a
     // metric label. This middleware runs before authentication and before
@@ -742,9 +705,16 @@ async fn record_request_telemetry(
         .unwrap_or_default();
     let started = std::time::Instant::now();
     let surface = operation::surface_for_endpoint(endpoint);
+    // Which exporters record the request is settled here, once: everything
+    // that only an exporter reads asks this decision before it is collected.
+    let trace = request
+        .extensions()
+        .get::<std::sync::Arc<aisix_obs::RequestTraceBundle>>()
+        .cloned();
+    let sampling = usage_attr::decide_sampling(&snapshot, &request_id, trace.as_deref());
     let sse = sse_diagnostics::SseRequest::new(
-        &state,
-        &snapshot,
+        state,
+        sampling.as_ref(),
         surface,
         &request_id,
         request.headers(),
@@ -759,11 +729,12 @@ async fn record_request_telemetry(
         attribution::RequestAttribution::new(
             user_agent,
             client_ip::exported_header_names(&snapshot, true),
-            usage_attr::content_cap(&snapshot),
+            usage_attr::content_cap_for(&snapshot, sampling.as_deref()),
             request_id.clone(),
         )
         .started_at(started)
         .with_sse(sse)
+        .with_sampling(sampling)
         .with_downstream_tls(downstream_tls),
     );
     // The access-log line is held on the cell until the guard below finishes
@@ -798,10 +769,7 @@ async fn record_request_telemetry(
         // Read here rather than off the `ClientContext`, which `/mcp` and
         // `/a2a` never build — a cancelled request on those routes would
         // otherwise be the only one of its family with no trace.
-        trace: request
-            .extensions()
-            .get::<std::sync::Arc<aisix_obs::RequestTraceBundle>>()
-            .cloned(),
+        trace,
         started,
     };
     let in_flight = InFlightGuard::new(
@@ -838,7 +806,7 @@ async fn record_request_telemetry(
     }
     let handled = tokio::select! {
         biased;
-        response = attribution::scope(attribution, next.run(request)) => Some(response),
+        response = attribution::scope(attribution, next(request)) => Some(response),
         // Drops the handler, as hyper does when the caller leaves later.
         Ok(()) = abandoned => None,
     };
@@ -863,7 +831,7 @@ async fn record_request_telemetry(
         guard.attribution.count_target_refusal(&state.metrics);
     }
     guard.attribution.note_head_written();
-    capture_streamed_output(&state, output_endpoint, &response, &guard.attribution);
+    capture_streamed_output(state, output_endpoint, &response, &guard.attribution);
     guard.attribution.sse_response_head(&response);
     guard.phase = GuardPhase::Body {
         owed: response.status().is_success()
@@ -911,9 +879,8 @@ fn capture_streamed_output(
     if wire == aisix_obs::OutputWire::OpenAiResponses {
         cell.observe_responses_finish();
     }
-    let snapshot = state.snapshot.load();
-    let exporters = snapshot.observability_exporters.rows();
-    if let Some(cap) = aisix_obs::content_capture_cap(exporters.iter().map(|e| &e.value)) {
+    let cap = usage_attr::content_cap_for(&state.snapshot.load(), cell.sampling.as_deref());
+    if let Some(cap) = cap {
         cell.capture_stream_output(aisix_obs::OutputCollector::new(wire, cap as usize));
     }
 }
@@ -1485,10 +1452,10 @@ impl ClientCancelGuard {
 /// every other terminal path emits — the handler it never reached can't
 /// do it. The logged latency spans the body drain below, which is what
 /// an oversize request actually costs the gateway.
-async fn enforce_request_body_limit(
-    State(state): State<ProxyState>,
+async fn enforce_request_body_limit<F: Future<Output = Response>>(
+    state: &ProxyState,
     request: Request<axum::body::Body>,
-    next: Next,
+    next: impl FnOnce(Request<axum::body::Body>) -> F,
 ) -> Response {
     let started = std::time::Instant::now();
     // /v1/messages must emit the Anthropic-shape error envelope
@@ -1539,7 +1506,7 @@ async fn enforce_request_body_limit(
     let first = content_lengths.next();
     if content_lengths.next().is_some() {
         return reject::reject_before_dispatch(
-            &state,
+            state,
             request.method().as_str(),
             endpoint,
             &request_id_of(&request),
@@ -1580,7 +1547,7 @@ async fn enforce_request_body_limit(
                 drain_body(request.into_body()).await
             };
             record_body_limit_rejection(
-                &state,
+                state,
                 endpoint,
                 method.as_str(),
                 &request_id,
@@ -1589,7 +1556,7 @@ async fn enforce_request_body_limit(
                 started,
             );
             return reject::reject_before_dispatch(
-                &state,
+                state,
                 method.as_str(),
                 endpoint,
                 &request_id,
@@ -1617,7 +1584,7 @@ async fn enforce_request_body_limit(
     };
     let (body, account) = request_body_account::counted(body);
     parts.extensions.insert(account);
-    let handled = next.run(Request::from_parts(parts, body));
+    let handled = next(Request::from_parts(parts, body));
     let Some((limit, stalled)) = stalled else {
         return handled.await;
     };
@@ -1626,7 +1593,7 @@ async fn enforce_request_body_limit(
         response = handled => response,
         // Drops the handler, which is waiting for a body that is not coming.
         () = stalled => reject::reject_before_dispatch(
-            &state,
+            state,
             method.as_str(),
             endpoint,
             &request_id,
@@ -1831,9 +1798,8 @@ fn warn_allowed(outcome: DrainOutcome) -> bool {
     true
 }
 
-/// Takes no [`ProxyState`]: liveness answers whether the process should
-/// be restarted, and nothing about the gateway's state changes that
-/// answer. See [`crate::health::livez_response`].
+/// Whether the process should be restarted. See
+/// [`crate::health::livez_response`].
 async fn livez(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
@@ -1964,6 +1930,23 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// Each request allocates the state of its handler and moves it several
+    /// times. The state is as large as its largest branch, so one that few
+    /// requests take belongs in a box when a limit is passed here.
+    #[test]
+    fn the_state_of_a_handler_stays_small() {
+        fn size<A, B, C, D, F>(_: impl Fn(A, B, C, D) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        for (handler, size, limit) in [
+            ("chat", size(crate::chat::chat_completions), 12_000),
+            ("messages", size(crate::messages::messages), 9_000),
+            ("responses", size(crate::responses::responses), 17_000),
+        ] {
+            assert!(size <= limit, "{handler}: {size} bytes, at most {limit}");
+        }
+    }
+
     fn cfg() -> ProxyConfig {
         ProxyConfig {
             addr: "127.0.0.1:0".into(),
@@ -1976,6 +1959,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 2048,
         }
     }
 
@@ -3219,6 +3203,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 2048,
         };
         ProxyState::new(handle, hub, &cfg).without_cache()
     }
@@ -10431,6 +10416,88 @@ data: [DONE]\n\n",
         );
     }
 
+    /// What only an exporter reads is collected for a request that one of
+    /// them records, and for no other.
+    #[tokio::test]
+    async fn an_unsampled_request_collects_nothing_for_an_exporter() {
+        use axum::extract::FromRequestParts as _;
+
+        async fn collected(more: serde_json::Value) -> (bool, Option<u32>, String, bool) {
+            let mut row = serde_json::json!({
+                "name": "e", "kind": "otlp_http", "endpoint": "http://127.0.0.1:9",
+                "content_mode": "full", "content_max_bytes": 4096,
+            });
+            for (key, value) in more.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            let snap = AisixSnapshot::new();
+            let row = serde_json::from_value(row).unwrap();
+            snap.observability_exporters
+                .insert(ResourceEntry::new("e", row, 1));
+            let state = &build_state(snap, Arc::new(Hub::new()));
+            let (seen, found) = tokio::sync::oneshot::channel();
+            let handler = |request: Request<Body>| async move {
+                let (mut parts, _) = request.into_parts();
+                let client = client_ip::ClientContext::from_request_parts(&mut parts, state)
+                    .await
+                    .unwrap();
+                span_facts::note_request(&client, true, || {
+                    Some(aisix_obs::GenAiRequestParams {
+                        stream: true,
+                        seed: Some(7),
+                        ..Default::default()
+                    })
+                });
+                let request = client.trace.unwrap().span_facts(None).request.unwrap();
+                let _ = seen.send((
+                    attribution::sse_request().is_some(),
+                    usage_attr::content_cap(&state.snapshot.load()),
+                    format!("stream {} seed {:?}", request.stream, request.seed),
+                    attribution::handle().unwrap(),
+                ));
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .body(Body::empty())
+                .unwrap();
+            request_id::ensure_request_id(state, request, |request| {
+                record_request_telemetry(state, request, handler)
+            })
+            .await;
+            let (sse, cap, request, cell) = found.await.unwrap();
+            (sse, cap, request, cell.captures_stream_output())
+        }
+
+        let everything = (
+            true,
+            Some(4096),
+            "stream true seed Some(7)".to_owned(),
+            true,
+        );
+        let nothing = (false, None, "stream true seed None".to_owned(), false);
+        let debug_until = |expires_at: chrono::DateTime<chrono::Utc>| {
+            serde_json::json!({"sample_rate": 0, "sse_debug": {
+                "expires_at": expires_at, "conditions": [], "sample_rate": 1,
+                "max_requests": 1, "max_bytes": 1024,
+            }})
+        };
+        let (now, hour) = (chrono::Utc::now(), chrono::TimeDelta::hours(1));
+        for (exporter, expected) in [
+            (serde_json::json!({}), &everything),
+            (serde_json::json!({"sample_rate": 1}), &everything),
+            (serde_json::json!({"sample_rate": 0}), &nothing),
+            (debug_until(now + hour), &everything),
+            (debug_until(now - hour), &nothing),
+        ] {
+            assert_eq!(&collected(exporter.clone()).await, expected, "{exporter}");
+        }
+    }
+
     /// Build a guard in its body phase, as the middleware leaves one when a
     /// handler has returned an open-ended body nobody has read yet.
     ///
@@ -11106,6 +11173,37 @@ data: [DONE]\n\n",
             "a panicking handler was miscounted as a client cancel: {}",
             probe.render()
         );
+    }
+
+    /// The same through the layers themselves: the panic reaches the server,
+    /// and the request is neither left in flight nor counted as a cancel.
+    #[tokio::test]
+    async fn a_panicking_handler_unwinds_through_the_layers() {
+        async fn blow_up() -> &'static str {
+            panic!("handler blew up")
+        }
+        let state = build_state(AisixSnapshot::new(), Arc::new(Hub::new()));
+        let routes = Router::new().route("/v1/chat/completions", post(blow_up));
+        let router = apply_shared_proxy_layers(routes, &state, 1024).with_state(state.clone());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .body(Body::empty())
+            .unwrap();
+
+        let result = tokio::spawn(run(router, request)).await;
+
+        assert!(result.is_err_and(|error| error.is_panic()));
+        let rendered = state.metrics.render();
+        let in_flight: Vec<_> = rendered
+            .lines()
+            .filter(|line| line.starts_with("aisix_proxy_in_flight_requests{"))
+            .collect();
+        assert!(
+            matches!(in_flight[..], [line] if line.ends_with(" 0")),
+            "{in_flight:?}"
+        );
+        assert!(!rendered.contains(CANCEL_METRIC), "{rendered}");
     }
 
     /// A mid-stream hang-up is NOT a head-phase cancel. By the time SSE

@@ -580,6 +580,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "aisix-secrets"
+version = "0.0.0"
+dependencies = [
+ "aisix-core",
+ "aisix-gateway",
+ "aisix-provider-azure-openai",
+ "aisix-provider-vertex",
+ "async-trait",
+ "aws-credential-types",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "futures",
+ "rand 0.8.7",
+ "rcgen",
+ "reqwest 0.12.28",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "aisix-server"
 version = "0.0.0"
 dependencies = [
@@ -600,6 +629,7 @@ dependencies = [
  "aisix-proxy",
  "aisix-ratelimit",
  "aisix-redis",
+ "aisix-secrets",
  "anyhow",
  "async-trait",
  "axum",

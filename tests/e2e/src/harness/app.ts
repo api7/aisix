@@ -129,6 +129,8 @@ export interface AppOverrides {
    * otherwise depends on that choice.
    */
   workers?: number;
+  /** `proxy.max_connections_per_worker`. Omitted, the binary's default applies. */
+  maxConnectionsPerWorker?: number;
   /**
    * Log level for the spawned binary. Defaults to `warn` — quiet enough
    * that the suite's output stays readable. Tests that assert on a line
@@ -446,6 +448,9 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
       ...(overrides.realIp ? { real_ip: overrides.realIp } : {}),
       ...(overrides.requestId ? { request_id: overrides.requestId } : {}),
       ...(overrides.workers !== undefined ? { workers: overrides.workers } : {}),
+      ...(overrides.maxConnectionsPerWorker !== undefined
+        ? { max_connections_per_worker: overrides.maxConnectionsPerWorker }
+        : {}),
       ...(overrides.urlRewrites ? { url_rewrites: overrides.urlRewrites } : {}),
       ...(overrides.exposeDebugHeaders !== undefined
         ? { expose_debug_headers: overrides.exposeDebugHeaders }

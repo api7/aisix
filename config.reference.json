@@ -71,6 +71,7 @@
           "request_ttft": null
         },
         "client_type_rules": [],
+        "expire_after_idle_secs": 0,
         "labels": {},
         "prometheus": {
           "addr": "0.0.0.0:9090",
@@ -90,6 +91,7 @@
       "addr": "0.0.0.0:3000",
       "expose_debug_headers": false,
       "listeners": [],
+      "max_connections_per_worker": 2048,
       "real_ip": {
         "header": "x-forwarded-for",
         "recursive": false,
@@ -111,6 +113,10 @@
       "redis": null
     },
     "resources_file": null,
+    "secrets": {
+      "file_dir": null,
+      "startup_wait_seconds": 60
+    },
     "shutdown": {
       "min_drain_secs": 30
     },

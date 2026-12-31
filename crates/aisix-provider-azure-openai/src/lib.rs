@@ -73,6 +73,7 @@ mod bridge;
 mod cohere;
 mod endpoint;
 mod entra_default_chain;
+mod service_login;
 mod wire;
 
 pub use bridge::{
@@ -83,3 +84,5 @@ pub use endpoint::{
     auth_header, cohere_auth_header, cohere_endpoint_url, dated_api_version, endpoint_url,
     uses_v1_route, AzureOperation, CohereOperation,
 };
+pub use entra_default_chain::{process_env, EnvReader};
+pub use service_login::EntraLogin;

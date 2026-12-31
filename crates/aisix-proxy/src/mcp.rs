@@ -783,13 +783,7 @@ async fn dispatch(
     // Resolved before the write-backs so the response is buffered when
     // capture needs it even without a guardrail chain.
     let capture_cap = if is_tool_call {
-        aisix_obs::content_capture_cap(
-            snapshot
-                .observability_exporters
-                .rows()
-                .iter()
-                .map(|e| &e.value),
-        )
+        crate::usage_attr::content_cap(&snapshot)
     } else {
         None
     };
@@ -2217,6 +2211,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 2048,
         }
     }
 

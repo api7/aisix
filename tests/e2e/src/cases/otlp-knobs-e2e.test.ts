@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   pickFreePort,
   spawnApp,
@@ -25,11 +26,11 @@ import {
 //   3. `sample_rate: 0` ships nothing; the same traffic against a
 //      rate-1.0 exporter (positive control) ships spans — proving the
 //      absence was the sampler, not a broken pipeline.
+//   4. The rate in force when a request arrives holds until it ends, in
+//      both directions: a stream in flight is neither exported by a rate
+//      raised meanwhile nor lost to one lowered meanwhile.
 
-const CALLER_PLAINTEXT = "sk-otlp-knobs-caller-PLAINTEXT";
-const CALLER_KEY_HASH = createHash("sha256")
-  .update(CALLER_PLAINTEXT)
-  .digest("hex");
+const callerKey = (route: string) => `sk-${route}-caller-PLAINTEXT`;
 const PROVIDER_SECRET = "sk-mock-otlp-knobs";
 
 interface OtlpReceiver {
@@ -81,34 +82,40 @@ async function startOtlpReceiver(): Promise<OtlpReceiver> {
   };
 }
 
-async function seedRouting(seed: SeedClient, upstream: OpenAiUpstream) {
+/** A model of its own on `upstream`, and a key that may call it. */
+async function seedRouting(seed: SeedClient, upstream: OpenAiUpstream, route = "otlp-knobs") {
   const pk = await seed.createProviderKey({
-    display_name: "otlp-knobs-pk",
+    display_name: `${route}-pk`,
     api_key: PROVIDER_SECRET,
     api_base: `${upstream.baseUrl}/v1`,
   });
   await seed.createModel({
-    display_name: "otlp-knobs-model",
+    display_name: `${route}-model`,
     provider: "openai",
     model_name: "gpt-4o-mini",
     provider_key_id: pk.id,
   });
   await seed.createApiKey({
-    key_hash: CALLER_KEY_HASH,
-    allowed_models: ["otlp-knobs-model"],
+    key_hash: createHash("sha256").update(callerKey(route)).digest("hex"),
+    allowed_models: [`${route}-model`],
   });
 }
 
-async function chat(app: SpawnedApp, content: string) {
+async function chat(
+  app: SpawnedApp,
+  content: string,
+  { route = "otlp-knobs", stream = false } = {},
+) {
   return fetch(`${app.proxyUrl}/v1/chat/completions`, {
     method: "POST",
     headers: {
-      authorization: `Bearer ${CALLER_PLAINTEXT}`,
+      authorization: `Bearer ${callerKey(route)}`,
       "content-type": "application/json",
     },
     body: JSON.stringify({
-      model: "otlp-knobs-model",
+      model: `${route}-model`,
       messages: [{ role: "user", content }],
+      ...(stream ? { stream: true, seed: 7 } : {}),
     }),
   });
 }
@@ -310,6 +317,87 @@ describe("otlp exporter knobs e2e (#519 B.2): sample_rate + content capture", ()
       await waitForSpan(otlpAll, (a) => "aisix.request_id" in a, 15_000);
       // … so the rate-0 silence is the sampler, not a dead pipeline.
       expect(otlpZero.spanAttrs).toHaveLength(0);
+    },
+    60_000,
+  );
+
+  test(
+    "a rate edited during a stream applies to later requests only",
+    async (ctx) => {
+      if (!etcdReachable || !upstream) {
+        ctx.skip();
+        return;
+      }
+      let finish!: () => void;
+      const finished = new Promise<void>((resolve) => (finish = resolve));
+      const chunk = (delta: object, finish_reason: string | null) =>
+        JSON.stringify({
+          id: "chatcmpl-held", object: "chat.completion.chunk", created: 1, model: "gpt-4o-mini",
+          choices: [{ index: 0, delta, finish_reason }],
+        });
+      const held = await startOpenAiUpstream({
+        streamEvents: [
+          chunk({ role: "assistant", content: "held " }, null),
+          chunk({ content: "answer" }, null),
+          chunk({}, "stop"),
+          "[DONE]",
+        ],
+        afterFirstEvent: finished,
+      });
+      const [raised, lowered] = [await startOtlpReceiver(), await startOtlpReceiver()];
+      receivers.push(raised, lowered);
+      const app = await spawnApp();
+      apps.push(app);
+      try {
+        const seed = new SeedClient(new EtcdClient(), app.etcdPrefix);
+        const exporter = (name: string, recv: OtlpReceiver, sample_rate: number) =>
+          seed.createObservabilityExporter({
+            name, enabled: true, kind: "otlp_http", endpoint: recv.url, sample_rate, content_mode: "full",
+          });
+        const up = await exporter("otlp-raised", raised, 0);
+        const down = await exporter("otlp-lowered", lowered, 1);
+        await seedRouting(seed, held, "otlp-held");
+        const live = (route: string) => {
+          const probe = new ProxyClient(app.proxyUrl, callerKey(route));
+          return waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+        };
+        // Written last, so everything before it is live once it answers.
+        await seedRouting(seed, upstream, "otlp-before");
+        await live("otlp-before");
+
+        const stream = await chat(app, "in flight while the rates change", {
+          route: "otlp-held", stream: true,
+        });
+        expect(stream.status).toBe(200);
+        const streamed = stream.headers.get("x-aisix-request-id")!;
+        const reader = stream.body!.getReader();
+        await reader.read();
+
+        await seed.update("observability_exporters", up.id, { ...up.value, sample_rate: 1 });
+        await seed.update("observability_exporters", down.id, { ...down.value, sample_rate: 0 });
+        await seedRouting(seed, upstream, "otlp-after");
+        await live("otlp-after");
+
+        finish();
+        while (!(await reader.read()).done);
+        const of = (id: string) => (a: Record<string, string>) => a["aisix.request_id"] === id;
+        const span = await waitForSpan(lowered, (a) => of(streamed)(a) && "gen_ai.input.messages" in a);
+        expect(span["gen_ai.input.messages"]).toContain("in flight while the rates change");
+        expect(span["gen_ai.output.messages"]).toContain("held answer");
+        expect(span["gen_ai.request.seed"]).toBe("7");
+
+        const last = await chat(app, "after the stream", { route: "otlp-after" });
+        await last.text();
+        const lastId = last.headers.get("x-aisix-request-id")!;
+        await waitForSpan(raised, of(lastId));
+        // Stopping sends what is still queued, so what is missing now never comes.
+        await app.stop();
+        expect(raised.spanAttrs.some(of(streamed))).toBe(false);
+        expect(lowered.spanAttrs.some(of(lastId))).toBe(false);
+      } finally {
+        finish();
+        await held.close();
+      }
     },
     60_000,
   );

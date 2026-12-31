@@ -13,7 +13,7 @@
 //! etcd path: `{prefix}/provider_keys/{uuid}`. Secondary index on
 //! `display_name`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -187,6 +187,11 @@ pub struct ProviderKey {
     /// itself, so nothing here is consulted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolve_addresses: Option<Vec<IpAddr>>,
+
+    /// Set while a credential of this row is a secret reference with no
+    /// value. Never part of the document.
+    #[serde(skip)]
+    pub unresolved_secret: Option<crate::models::UnresolvedSecret>,
 
     /// Filled in by the snapshot loader from the etcd key path.
     #[serde(skip)]
@@ -632,6 +637,11 @@ pub struct RequestOverrides {
     /// (`content-type`, `content-encoding`, `content-length`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub default_headers: HashMap<String, String>,
+
+    /// The names in `default_headers` whose value was read from a secret
+    /// store. Such a value is never a template. Never part of the document.
+    #[serde(skip)]
+    pub literal_headers: HashSet<String>,
 
     /// Inbound client headers forwarded to the upstream, as single-`*`
     /// glob patterns matched case-insensitively against the header name
@@ -1092,6 +1102,7 @@ mod tests {
             strip_headers: default_strip_headers(),
             tls: None,
             resolve_addresses: None,
+            unresolved_secret: None,
             runtime_id: String::new(),
         };
         let s = serde_json::to_string(&original).unwrap();

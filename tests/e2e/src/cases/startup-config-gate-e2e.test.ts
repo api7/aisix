@@ -260,6 +260,6 @@ describe("the proxy listener waits for the first configuration", () => {
     app.signal("SIGTERM");
     await exited;
     expect(await waitForOutput(app, "aisix shut down cleanly", 1_000)).toBe(true);
-    expect(app.output()).not.toContain("first configuration applied — binding the proxy listener");
+    expect(app.output()).not.toContain("first configuration applied");
   });
 });

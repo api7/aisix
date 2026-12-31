@@ -43,6 +43,16 @@ const GUARDRAIL_SECRET_KEYS: &[&str] = &[
     "session_token",
 ];
 
+/// The credentials a secret store signs in with, at any nesting depth.
+const SECRET_STORE_SECRET_KEYS: &[&str] = &[
+    "token",
+    "secret_id",
+    "secret_access_key",
+    "session_token",
+    "client_secret",
+    "service_account_json",
+];
+
 /// The assembled export, ready to emit as YAML plus the side-channel
 /// information the command reports on stderr.
 pub struct ExportDocument {
@@ -383,6 +393,13 @@ pub fn build_export_document(
         "ID_SIGNING_KEY",
         |_| String::new(),
         |doc, ctx| { redact_top_level(doc, "secret", ctx) }
+    );
+    export!(
+        secret_stores,
+        "secret_stores",
+        "SECRET_STORE",
+        |s| s.name.clone(),
+        |doc, ctx| redact_by_key(doc, SECRET_STORE_SECRET_KEYS, ctx)
     );
     export!(pricing, "pricing", "PRICING", |p| p.key.clone(), |_, _| {});
     export!(

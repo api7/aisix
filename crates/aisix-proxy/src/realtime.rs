@@ -1296,6 +1296,8 @@ async fn run_session(
         transcription,
         provider_label,
     } = prep;
+    let sampling = client.trace.as_ref().and_then(|trace| trace.sampling());
+    let sampling = sampling.map(std::sync::Arc::as_ref);
 
     let guardrail_ctx = aisix_guardrails::RequestContext {
         passthrough_route_id: "",
@@ -1470,12 +1472,12 @@ async fn run_session(
                         aisix_gateway::capture_header_values(&refused.headers, &names);
                 }
                 event.upstream_latency_ms = crate::attempt::measured_ms(dial_started.elapsed());
-                failure_response_content(&snap, &refused.body)
+                failure_response_content(&snap, sampling, &refused.body)
             });
             let content = upstream_content.or_else(|| {
                 client_error_frame
                     .as_deref()
-                    .and_then(|frame| failure_response_content(&snap, frame.as_bytes()))
+                    .and_then(|frame| failure_response_content(&snap, sampling, frame.as_bytes()))
             });
             crate::usage_attr::emit_usage(
                 &state,
@@ -1521,7 +1523,7 @@ async fn run_session(
     let mut cancelled = CancelledResponses::default();
     let mut open = OpenResponses::default();
     let mut key = SessionKey::new(&state, &auth, &model_entry, &requested_model);
-    let mut captured = crate::usage_attr::content_cap(&state.snapshot.load())
+    let mut captured = crate::usage_attr::content_cap_for(&state.snapshot.load(), sampling)
         .filter(|_| {
             use aisix_guardrails::Guardrail;
             !chain.redacts_output() && !chain.stream_output_policy().holds_back()
@@ -1969,7 +1971,7 @@ async fn run_session(
     let usage_model = crate::usage_attr::usage_event_model_label(&snap, &requested_model);
     let content = refusal_frame
         .as_deref()
-        .and_then(|frame| failure_response_content(&snap, frame.as_bytes()))
+        .and_then(|frame| failure_response_content(&snap, sampling, frame.as_bytes()))
         .or_else(|| {
             let (content, cap) =
                 captured.filter(|_| session_error.is_some() && !event.guardrail_blocked)?;
@@ -1983,7 +1985,7 @@ async fn run_session(
         .or_else(|| {
             client_error_frame
                 .as_deref()
-                .and_then(|frame| failure_response_content(&snap, frame.as_bytes()))
+                .and_then(|frame| failure_response_content(&snap, sampling, frame.as_bytes()))
         });
     crate::usage_attr::emit_usage(
         &state,
@@ -2107,12 +2109,13 @@ where
 /// The response column of a failure row, under a full-content export only.
 fn failure_response_content(
     snap: &aisix_core::AisixSnapshot,
+    sampling: Option<&aisix_obs::RequestSampling>,
     body: &[u8],
 ) -> Option<aisix_obs::CapturedContent> {
     if body.is_empty() {
         return None;
     }
-    let cap = crate::usage_attr::content_cap(snap)?;
+    let cap = crate::usage_attr::content_cap_for(snap, sampling)?;
     Some(aisix_obs::CapturedContent::new(
         "",
         &String::from_utf8_lossy(body),
@@ -3256,6 +3259,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 2048,
         }
     }
 

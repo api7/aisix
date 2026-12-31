@@ -537,6 +537,17 @@ describe("failure rows carry request and response bodies", () => {
       target_url: passthroughUpstream.baseUrl,
       provider_key_id: truncatedPk.id,
     });
+    const unreadPk = await seed.createProviderKey({
+      display_name: "row-unread",
+      api_key: "$secret://file/absent",
+      api_base: passthroughUpstream.baseUrl,
+    });
+    await seed.createPassthroughRoute({
+      name: "row-passthrough-unread",
+      path_prefix: "/row-passthrough-unread",
+      target_url: passthroughUpstream.baseUrl,
+      provider_key_id: unreadPk.id,
+    });
     await seed.createPassthroughRoute({
       name: "row-passthrough-jsonl",
       path_prefix: "/row-passthrough-jsonl",
@@ -925,6 +936,16 @@ describe("failure rows carry request and response bodies", () => {
     const row = await rowOf(res.headers.get("x-aisix-request-id")!, "the passthrough row");
     expect(row.get("prompt")).toContain("passthrough-prompt");
     expect(row.get("response")).toContain("sentinel-passthrough-answer");
+  });
+
+  test("a passthrough request whose credential could not be read carries its body", async () => {
+    if (!etcdReachable) return;
+    const res = await post("/row-passthrough-unread/anything", { model: "unread-credential-model", messages: [{ role: "user", content: "unread-credential-prompt" }] });
+    expect(res.status).toBe(401);
+    expect(await res.text()).toContain("secret store");
+    const row = await rowOf(res.headers.get("x-aisix-request-id")!, "the unread credential's row");
+    expect(requestText(row)).toContain("unread-credential-prompt");
+    expect(row.get("requested_model")).toBe("unread-credential-model");
   });
 
   test("a passthrough JSONL failure records the upstream lines verbatim", async () => {

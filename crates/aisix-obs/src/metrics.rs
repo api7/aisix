@@ -144,6 +144,21 @@ pub const M_LLM_TOKENS_BY_CLIENT_TOTAL: &str = "aisix_llm_tokens_by_client_total
 /// request families, which label the completed request with the target it
 /// actually reached.
 pub const M_PROXY_IN_FLIGHT: &str = "aisix_proxy_in_flight_requests";
+/// Client connections open on one proxy worker, by `worker` and `state`:
+/// `busy` (at least one request in progress, or a WebSocket session) and
+/// `idle` (waiting for a request). Together they never go above
+/// [`M_PROXY_CONNECTIONS_LIMIT`]. An HTTP/2 connection counts once, however
+/// many requests it carries.
+pub const M_PROXY_CONNECTIONS: &str = "aisix_proxy_connections";
+/// The connections each proxy worker may hold open
+/// (`proxy.max_connections_per_worker`).
+pub const M_PROXY_CONNECTIONS_LIMIT: &str = "aisix_proxy_connections_limit";
+/// What a proxy worker did because of its limit, by `worker` and `result`:
+/// `idle_closed` (connections closed to make room while they waited for
+/// another request, from 15/16 of the limit on) and `rejected` (new
+/// connections closed before anything was answered on them, because every
+/// place was taken or to make room for a newer one).
+pub const M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL: &str = "aisix_proxy_connections_over_limit_total";
 pub const M_PROXY_REQUESTS_TOTAL: &str = "aisix_proxy_requests_total";
 pub const M_PROXY_FAILED_REQUESTS_TOTAL: &str = "aisix_proxy_failed_requests_total";
 pub const M_PROXY_REQUEST_DURATION: &str = "aisix_proxy_request_duration_seconds";
@@ -607,6 +622,10 @@ pub const M_COMPONENT_BYTES: &str = "aisix_component_bytes";
 /// Heap profiles taken, by `trigger` (`auto` for a memory threshold,
 /// `manual` for `GET /debug/pprof/heap`) and `result` (`ok`, `error`).
 pub const M_HEAP_PROFILE_DUMPS_TOTAL: &str = "aisix_heap_profile_dumps_total";
+/// Reads of secrets from external stores. `result` is `ok` or an error class.
+pub const M_SECRET_FETCHES_TOTAL: &str = "aisix_secret_fetches_total";
+/// Secret references whose last read gave no value, by store.
+pub const M_SECRET_REFERENCES_FAILING: &str = "aisix_secret_references_failing";
 
 /// Default bucket edges for [`M_REQUEST_E2E_LATENCY_SECONDS`], spanning the
 /// full client-perceived range: a millisecond-scale rejection or cache hit
@@ -790,6 +809,8 @@ struct MetricsInner {
     /// Populated on the registration path only (a worker-cache miss), so
     /// the steady-state emit never touches this lock.
     retirable: Mutex<HashMap<Box<str>, RetirableSeries>>,
+    /// Set when the series of callers that have gone quiet are removed.
+    idle_removal: Option<IdleRemoval>,
     /// Runtimes and stores read at scrape time by [`Metrics::sync_memory`].
     memory: crate::memory::MemoryProbes,
     /// Exporter names reported on the previous scrape, so a removed
@@ -798,6 +819,25 @@ struct MetricsInner {
     /// Usage delivery to the control plane, written by the telemetry
     /// sender and read by budget enforcement.
     usage_delivery: crate::usage_delivery::UsageDeliveryHealth,
+}
+
+/// The state of [`Metrics::remove_idle_series`].
+struct IdleRemoval {
+    /// How long a caller is not in use before its series go.
+    idle: Duration,
+    /// When the next pass over all series is due.
+    next_pass: Mutex<std::time::Instant>,
+}
+
+impl IdleRemoval {
+    /// The longest time between two passes. A pass costs CPU for every
+    /// series there is, and one that removes something makes every worker
+    /// look up its handles again.
+    const LONGEST_PERIOD: Duration = Duration::from_secs(600);
+
+    fn period(&self) -> Duration {
+        (self.idle / 6).min(Self::LONGEST_PERIOD)
+    }
 }
 
 /// A gauge family whose label set can outlive what it describes.
@@ -849,8 +889,10 @@ struct RetirableSeries {
     /// STALE series stays registered rather than dropped, because a name
     /// can come back: a rename reverted re-enables a label set whose handle
     /// every worker still caches, so it would never re-register, and the
-    /// next rename away from it would leave it frozen.
-    retired: bool,
+    /// next rename away from it would leave it frozen. Only
+    /// [`Metrics::remove_idle_series`] drops one, together with the handles
+    /// the workers cache.
+    retired: Option<std::time::Instant>,
 }
 
 impl RetirableSeries {
@@ -1010,6 +1052,19 @@ struct WorkerCache {
 thread_local! {
     static WORKER_CACHE: std::cell::RefCell<WorkerCache> =
         std::cell::RefCell::new(WorkerCache::default());
+
+    /// See [`mark_worker_thread`].
+    static ON_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Mark the calling thread as one that runs a proxy worker's own runtime,
+/// registered with [`crate::memory::register_runtime`].
+///
+/// While idle series are removed, only such a thread caches handles. A
+/// handle keeps its series in memory, and no other thread can be told to let
+/// go of it.
+pub fn mark_worker_thread() {
+    ON_WORKER.set(true);
 }
 
 /// Selects which [`WorkerCache`] map a handle shape lives in.
@@ -1107,6 +1162,18 @@ impl Metrics {
         buckets: &HistogramBuckets,
         labels: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<Self, String> {
+        Self::new_with_expire_after_idle(env_id, buckets, labels, None)
+    }
+
+    /// Like [`Metrics::new_with_labels`], removing the series of a caller
+    /// that has not been in use for `expire_after_idle`
+    /// (`observability.metrics.expire_after_idle_secs`). `None` keeps them all.
+    pub fn new_with_expire_after_idle(
+        env_id: &str,
+        buckets: &HistogramBuckets,
+        labels: &std::collections::BTreeMap<String, Vec<String>>,
+        expire_after_idle: Option<Duration>,
+    ) -> Result<Self, String> {
         let selection = LabelSelection::compile(labels)?;
         // Buckets ONLY for the SLO histograms and the guardrail latency
         // histogram: with `metrics-exporter-prometheus`, a distribution
@@ -1154,6 +1221,10 @@ impl Metrics {
                 },
                 config_labels: Mutex::new(ConfigLabelState::default()),
                 retirable: Mutex::new(HashMap::new()),
+                idle_removal: expire_after_idle.map(|idle| IdleRemoval {
+                    idle,
+                    next_pass: Mutex::new(std::time::Instant::now()),
+                }),
                 memory: crate::memory::MemoryProbes::new(),
                 last_exporters: Mutex::new(Vec::new()),
                 usage_delivery: crate::usage_delivery::UsageDeliveryHealth::default(),
@@ -1199,6 +1270,26 @@ impl Metrics {
     /// [`Self::sync_memory`].
     pub fn memory_probes(&self) -> &crate::memory::MemoryProbes {
         &self.inner.memory
+    }
+
+    /// Count one read of a secret from the store `store`.
+    pub fn record_secret_fetch(&self, store: &str, result: &'static str) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            metrics::counter!(
+                M_SECRET_FETCHES_TOTAL,
+                "store" => store.to_owned(),
+                "result" => result,
+            )
+            .increment(1);
+        });
+    }
+
+    /// Report how many references to `store` currently fail.
+    pub fn set_secret_references_failing(&self, store: &str, count: usize) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            metrics::gauge!(M_SECRET_REFERENCES_FAILING, "store" => store.to_owned())
+                .set(count as f64);
+        });
     }
 
     /// Count one heap profile taken.
@@ -1301,6 +1392,37 @@ impl Metrics {
         });
     }
 
+    /// Reflect each proxy worker's connections into the recorder. Called at
+    /// scrape time.
+    pub fn sync_connections(&self) {
+        self.sync_connection_readings(&crate::connections::read());
+    }
+
+    fn sync_connection_readings(&self, workers: &[crate::connections::ConnectionReading]) {
+        metrics::with_local_recorder(&self.inner.recorder, || {
+            for reading in workers {
+                let worker = reading.worker.to_string();
+                for (state, connections) in [("busy", reading.busy), ("idle", reading.idle)] {
+                    metrics::gauge!(
+                        M_PROXY_CONNECTIONS,
+                        "worker" => worker.clone(),
+                        "state" => state,
+                    )
+                    .set(connections as f64);
+                }
+                metrics::gauge!(M_PROXY_CONNECTIONS_LIMIT).set(reading.limit as f64);
+                for (result, count) in reading.over_limit() {
+                    metrics::counter!(
+                        M_PROXY_CONNECTIONS_OVER_LIMIT_TOTAL,
+                        "worker" => worker.clone(),
+                        "result" => result,
+                    )
+                    .absolute(count);
+                }
+            }
+        });
+    }
+
     /// Remember one series of a retirable gauge family.
     ///
     /// Called from the REGISTRATION path only — a worker-cache miss — so
@@ -1329,7 +1451,7 @@ impl Metrics {
                 family,
                 metric,
                 labels: labels.iter().map(|(n, v)| (*n, Box::from(*v))).collect(),
-                retired: false,
+                retired: None,
             },
         );
     }
@@ -1389,6 +1511,7 @@ impl Metrics {
             let mut map = self.inner.retirable.lock().expect("retirable registry");
             map.drain().collect()
         };
+        let now = std::time::Instant::now();
         let mut retired = 0usize;
         let mut keep = Vec::with_capacity(taken.len());
         metrics::with_local_recorder(&self.inner.recorder, || {
@@ -1418,12 +1541,13 @@ impl Metrics {
                 };
                 let liveness = is_live(view).into();
                 if liveness == GaugeLiveness::Live {
-                    series.retired = false;
+                    series.retired = None;
                     keep.push((key, series));
                     continue;
                 }
-                if !series.retired {
+                if series.retired.is_none() {
                     retired += 1;
+                    series.retired = Some(now);
                 }
                 // The presence flag is boolean and its documented cleared
                 // value is 0; everything else carries a quantity and
@@ -1439,7 +1563,6 @@ impl Metrics {
                     .map(|(n, v)| metrics::Label::new(*n, v.to_string()))
                     .collect();
                 metrics::gauge!(series.metric, labels).set(value);
-                series.retired = true;
                 keep.push((key, series));
             }
         });
@@ -1448,6 +1571,82 @@ impl Metrics {
             map.entry(key).or_insert(series);
         }
         retired
+    }
+
+    /// Remove the series of every caller that has not been in use for
+    /// `observability.metrics.expire_after_idle_secs`, and the gauges
+    /// [`Self::retire_stale_gauges`] retired that long ago. Does nothing
+    /// while the setting is off.
+    ///
+    /// To be called after every [`Self::run_upkeep`], which lets go of the
+    /// list of series the last scrape left behind. Most calls only free what
+    /// an earlier one removed, see [`crate::idle_series`].
+    pub fn remove_idle_series(&self) {
+        self.remove_idle_series_at(std::time::Instant::now());
+    }
+
+    pub(crate) fn remove_idle_series_at(&self, now: std::time::Instant) {
+        let Some(removal) = &self.inner.idle_removal else {
+            return;
+        };
+        self.inner.handle.settle_removed();
+        {
+            let mut next = removal.next_pass.lock().expect("next pass");
+            if now < *next {
+                return;
+            }
+            *next = now + removal.period();
+        }
+        let removed = self.inner.handle.remove_idle(removal.idle, now)
+            + self.remove_retired_gauges(removal.idle, now);
+        if removed > 0 {
+            Self::let_go_of_removed();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn removed_series_held(&self) -> usize {
+        self.inner.handle.removed_series_held()
+    }
+
+    /// Remove the gauges retired `idle` ago, returning how many.
+    fn remove_retired_gauges(&self, idle: Duration, now: std::time::Instant) -> usize {
+        // Out of the registry of retirable series first: a request that
+        // registers one of them again from here on puts it back there too.
+        let gone: Vec<RetirableSeries> = self
+            .inner
+            .retirable
+            .lock()
+            .expect("retirable registry")
+            .extract_if(|_, series| {
+                series
+                    .retired
+                    .is_some_and(|at| now.saturating_duration_since(at) >= idle)
+            })
+            .map(|(_, series)| series)
+            .collect();
+        for series in &gone {
+            let labels: Vec<metrics::Label> = series
+                .labels
+                .iter()
+                .map(|(n, v)| metrics::Label::new(*n, v.to_string()))
+                .collect();
+            self.inner
+                .recorder
+                .remove_gauge(&metrics::Key::from_parts(series.metric, labels));
+        }
+        gone.len()
+    }
+
+    /// Have every worker drop its cached handles, by a task on its runtime.
+    ///
+    /// After the removal, never before: a cache filled from here on has no
+    /// handle of a removed series. What a worker records until its task has
+    /// run is not lost, see [`crate::idle_series`].
+    fn let_go_of_removed() {
+        crate::memory::for_each_runtime(|_, runtime| {
+            runtime.spawn(async { drop(WORKER_CACHE.take()) });
+        });
     }
 
     /// Render the current metric values in Prometheus text exposition format.
@@ -2135,6 +2334,9 @@ impl Metrics {
             }
             let handle = register();
             use_handle(&handle);
+            if self.inner.idle_removal.is_some() && !ON_WORKER.get() {
+                return;
+            }
             if map.len() >= WORKER_CACHE_CAPACITY {
                 if let Some(evicted) = map.keys().next().cloned() {
                     map.remove(&evicted);
@@ -4101,6 +4303,41 @@ mod tests {
             RequestOutcome::from_status(502),
             RequestOutcome::UpstreamError
         );
+    }
+
+    /// Each worker's connections and events are series of their own, and a scrape
+    /// shows the numbers as they are then.
+    #[test]
+    fn each_workers_connections_are_rendered_as_they_are_now() {
+        use crate::connections::WorkerConnections;
+        let m = Metrics::new(false);
+        let workers = [
+            WorkerConnections::new(0, 2048),
+            WorkerConnections::new(1, 2048),
+        ];
+        let render = || {
+            let readings: Vec<_> = workers.iter().map(WorkerConnections::read).collect();
+            m.sync_connection_readings(&readings);
+            m.render()
+        };
+        workers[1].set_open(30, 20);
+        render();
+        workers[1].set_open(3, 2);
+        workers[1].count_rejected();
+        workers[1].count_rejected();
+        workers[1].count_idle_closed();
+        let out = render();
+        for line in [
+            r#"aisix_proxy_connections{worker="0",state="busy"} 0"#,
+            r#"aisix_proxy_connections{worker="1",state="busy"} 3"#,
+            r#"aisix_proxy_connections{worker="1",state="idle"} 2"#,
+            "aisix_proxy_connections_limit 2048",
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="rejected"} 2"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="1",result="idle_closed"} 1"#,
+            r#"aisix_proxy_connections_over_limit_total{worker="0",result="rejected"} 0"#,
+        ] {
+            assert!(out.lines().any(|l| l == line), "{line} missing in:\n{out}");
+        }
     }
 
     /// Both halves of the apply pair have to reach the registry — a

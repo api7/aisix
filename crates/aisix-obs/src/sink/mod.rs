@@ -224,6 +224,14 @@ pub trait ObservabilitySink: Send + Sync + 'static {
     /// sizing, partial-success).
     fn capabilities(&self) -> SinkCapabilities;
 
+    /// Why the sink cannot deliver yet: a credential it needs has not been
+    /// read. The pipeline keeps the records meanwhile, calls
+    /// [`Self::append_batch`] only on a sink that returns `None`, and is given
+    /// another sink once there is a credential.
+    fn missing_credential(&self) -> Option<&str> {
+        None
+    }
+
     /// Deliver one batch. The pipeline retains ownership of `batch` and
     /// retries on [`SinkError::Transient`]; `marker` is the idempotency
     /// marker for this batch (or [`IdempotencyMarker::None`] for

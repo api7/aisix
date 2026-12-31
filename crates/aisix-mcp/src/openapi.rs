@@ -213,8 +213,19 @@ impl OpenApiBridge {
         let request = match server.auth_type {
             McpAuthType::None => request,
             McpAuthType::Bearer | McpAuthType::ApiKey | McpAuthType::OAuth2 if replaced => request,
-            McpAuthType::Bearer => request.bearer_auth(server.secret.as_deref().unwrap_or("")),
             McpAuthType::ApiKey if claims(api_key_header.to_ascii_lowercase().as_str()) => request,
+            McpAuthType::OAuth2TokenExchange if claims("authorization") => request,
+            McpAuthType::Bearer
+            | McpAuthType::ApiKey
+            | McpAuthType::OAuth2
+            | McpAuthType::OAuth2TokenExchange
+                if server.unresolved_secret.is_some() =>
+            {
+                return Err(McpError::UnresolvedSecret(
+                    crate::bridge::unresolved_secret(server),
+                ));
+            }
+            McpAuthType::Bearer => request.bearer_auth(server.secret.as_deref().unwrap_or("")),
             McpAuthType::ApiKey => {
                 request.header(api_key_header, server.secret.as_deref().unwrap_or(""))
             }
@@ -233,7 +244,6 @@ impl OpenApiBridge {
                 }
                 None => request,
             },
-            McpAuthType::OAuth2TokenExchange if claims("authorization") => request,
             McpAuthType::OAuth2TokenExchange => {
                 request.bearer_auth(self.token_exchange().token(deadline).await?)
             }

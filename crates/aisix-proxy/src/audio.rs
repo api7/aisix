@@ -19,7 +19,7 @@
 
 use aisix_core::AppliedGuardrail;
 use aisix_gateway::{ChatMessage, ChatResponse, FinishReason, UsageStats};
-use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
+use aisix_obs::{AccessLog, CapturedContent, UsageEvent};
 use axum::body::Bytes;
 use axum::extract::{Multipart, State};
 use axum::http::{header, HeaderMap};
@@ -2254,13 +2254,7 @@ async fn multipart_dispatch(
     // logs for transcription input); the text form fields (model, prompt,
     // language, …) are captured verbatim, POST-redaction so a masked
     // `prompt` field stays masked in the exported content.
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
     let captured_prompt = crate::usage_attr::CapturedRequest::new(content_cap, || {
         captured_transcription_fields(&fields)
     });
@@ -3497,14 +3491,7 @@ async fn speech_dispatch(
     // response is NOT captured — LiteLLM logs no TTS response either. Built once
     // the upstream has answered: a copy made before would be held for the whole
     // wait.
-    let captured_content = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    )
-    .map(|cap| {
+    let captured_content = crate::usage_attr::content_cap(snapshot).map(|cap| {
         CapturedContent::new(
             &serde_json::to_string(&body).unwrap_or_default(),
             "",
@@ -4154,6 +4141,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 2048,
         }
     }
 

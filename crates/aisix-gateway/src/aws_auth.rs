@@ -163,6 +163,70 @@ pub fn credentials_refused(err: &CredentialsError) -> bool {
     )
 }
 
+/// Why a role was refused. It shows as its text alone, so that the errors
+/// that carry it read as before.
+struct RoleRefused(String);
+
+impl std::fmt::Display for RoleRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Debug for RoleRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for RoleRefused {}
+
+/// Whether a credential service answered [`sign_in`] and refused. Unlike
+/// [`credentials_refused`] it leaves out a broken configuration, and counts
+/// what the default chain reports like any other failure: a role it may not
+/// assume, or a container's endpoint that refuses.
+pub fn login_refused(err: &CredentialsError) -> bool {
+    use aws_sdk_sts::error::ProvideErrorMetadata;
+    use aws_sdk_sts::operation::{
+        assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError,
+    };
+    let mut cause = std::error::Error::source(err);
+    while let Some(e) = cause {
+        let code = e
+            .downcast_ref::<AssumeRoleWithWebIdentityError>()
+            .map(ProvideErrorMetadata::code)
+            .or_else(|| {
+                e.downcast_ref::<AssumeRoleError>()
+                    .map(ProvideErrorMetadata::code)
+            });
+        if let Some(code) = code {
+            return code.is_some_and(|code| {
+                !code.contains("Throttl")
+                    && !matches!(
+                        code,
+                        "IDPCommunicationError" | "InternalFailure" | "ServiceUnavailable"
+                    )
+            });
+        }
+        if e.is::<RoleRefused>() {
+            return true;
+        }
+        // The SDK has the status of a container's endpoint only as text.
+        let text = e.to_string();
+        if let Some((_, status)) = text.split_once("HTTP credential provider: StatusCode(") {
+            return status.starts_with('4') && !status.starts_with("429");
+        }
+        cause = e.source();
+    }
+    false
+}
+
+/// Credentials for `spec` fetched now, for a caller that keeps them itself
+/// and bounds the call in time. Every other caller wants [`resolve`].
+pub async fn sign_in(spec: &AwsAuthSpec) -> Result<Credentials, CredentialsError> {
+    CredentialSource::new(spec).fetch().await
+}
+
 /// The authentication for `spec`. Credentials that are fetched rather than
 /// configured come from one provider per distinct `spec`, shared by every
 /// caller, so a refresh is paid once per configuration rather than once per
@@ -198,11 +262,7 @@ pub fn resolve(spec: &AwsAuthSpec) -> AwsAuth {
                 providers.clear();
             }
             let provider = SharedCredentialsProvider::new(RefreshingCredentials {
-                source: Arc::new(CredentialSource {
-                    spec: spec.clone(),
-                    cached: Mutex::new(None),
-                    sdk_config: Mutex::new(None),
-                }),
+                source: Arc::new(CredentialSource::new(spec)),
                 fetching: SharedFetch::default(),
             });
             providers.insert(spec.clone(), provider.clone());
@@ -283,6 +343,14 @@ fn same_failure(err: &CredentialsError) -> CredentialsError {
 }
 
 impl CredentialSource {
+    fn new(spec: &AwsAuthSpec) -> Self {
+        Self {
+            spec: spec.clone(),
+            cached: Mutex::new(None),
+            sdk_config: Mutex::new(None),
+        }
+    }
+
     fn last(&self) -> Option<(Credentials, SystemTime)> {
         self.cached
             .lock()
@@ -473,12 +541,15 @@ impl CredentialSource {
                 // A refusal (access denied, malformed role) is the
                 // configuration's to fix; anything else may pass.
                 let status = e.raw_response().map(|r| r.status().as_u16());
-                let throttled = e.as_service_error().and_then(|s| {
-                    use aws_sdk_sts::error::ProvideErrorMetadata as _;
-                    s.code().map(|c| c.contains("Throttl"))
-                }) == Some(true);
+                let throttled = status == Some(429)
+                    || e.as_service_error().and_then(|s| {
+                        use aws_sdk_sts::error::ProvideErrorMetadata as _;
+                        s.code().map(|c| c.contains("Throttl"))
+                    }) == Some(true);
                 match status {
-                    Some(400..=499) if !throttled => CredentialsError::invalid_configuration(msg),
+                    Some(400..=499) if !throttled => {
+                        CredentialsError::invalid_configuration(RoleRefused(msg))
+                    }
                     _ => CredentialsError::provider_error(msg),
                 }
             })?;

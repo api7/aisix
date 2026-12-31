@@ -25,8 +25,9 @@ import { pickFreePort } from "./ports.js";
  * whose peer has gone quiet; etcd sees a client that stopped reading,
  * which is how a watch falls behind.
  *
- * The target is always `etcdEndpoint()`, so the relay stays on this
- * fork's own cluster.
+ * The target is `etcdEndpoint()` unless one is given, so the relay stays on
+ * this fork's own cluster. A spec about another service's outage gives that
+ * service's URL.
  */
 export interface EtcdRelay {
   /** Endpoint to put in the gateway's `etcd.endpoints`. */
@@ -52,10 +53,10 @@ export interface EtcdRelay {
   stop(): Promise<void>;
 }
 
-export async function startEtcdRelay(): Promise<EtcdRelay> {
-  const target = new URL(etcdEndpoint());
+export async function startEtcdRelay(endpoint = etcdEndpoint()): Promise<EtcdRelay> {
+  const target = new URL(endpoint);
   if (!target.port) {
-    throw new Error(`etcd endpoint ${target.href} has no port; the relay cannot target it`);
+    throw new Error(`endpoint ${target.href} has no port; the relay cannot target it`);
   }
   const targetHost = target.hostname;
   const targetPort = Number(target.port);

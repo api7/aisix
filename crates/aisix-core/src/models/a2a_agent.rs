@@ -125,6 +125,11 @@ pub struct A2aAgent {
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 
+    /// Set while a credential of this row is a secret reference with no
+    /// value. Never part of the document.
+    #[serde(skip)]
+    pub unresolved_secret: Option<crate::models::UnresolvedSecret>,
+
     /// Filled in by the snapshot loader from the etcd key path.
     #[serde(skip)]
     pub(crate) runtime_id: String,
@@ -461,6 +466,7 @@ mod tests {
             timeout_ms: None,
             forward_client_headers: Vec::new(),
             enabled: true,
+            unresolved_secret: None,
             runtime_id: String::new(),
         };
         let s = serde_json::to_string(&original).unwrap();

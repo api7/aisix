@@ -425,6 +425,11 @@ pub struct ObservabilityExporter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sse_debug: Option<SseDebug>,
 
+    /// Set while a credential of this row is a secret reference with no
+    /// value. Never part of the document.
+    #[serde(skip)]
+    pub unresolved_secret: Option<crate::models::UnresolvedSecret>,
+
     /// etcd-key uuid. Filled by the loader and never included in the JSON payload.
     #[serde(skip)]
     pub(crate) runtime_id: String,

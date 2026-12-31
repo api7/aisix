@@ -13,6 +13,10 @@ use crate::BridgeError;
 /// expires while the request is mid-flight.
 const TOKEN_REFRESH_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 
+/// Longest a token is cached. A login service may name any number of seconds,
+/// and an [`Instant`] cannot be moved by all of them.
+const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+
 /// Longest one token mint may take. Requests that miss the cache together
 /// wait for one mint, so a stalled one must give up rather than hold them.
 pub const MINT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -92,6 +96,7 @@ impl TokenCache {
                 let (access_token, expires_in_secs) = within(budget, mint).await?;
                 let expires_at = Instant::now()
                     + Duration::from_secs(expires_in_secs)
+                        .min(MAX_TOKEN_LIFETIME)
                         .saturating_sub(TOKEN_REFRESH_SAFETY_MARGIN);
                 let cached = CachedToken {
                     access_token: access_token.clone(),
@@ -124,6 +129,17 @@ mod tests {
     async fn minted(token: &str, after: Duration) -> Result<(String, u64), BridgeError> {
         tokio::time::sleep(after).await;
         Ok((token.to_string(), 3600))
+    }
+
+    #[tokio::test]
+    async fn a_token_may_last_any_number_of_seconds() {
+        let mint = || async { Ok(("t".to_owned(), u64::MAX)) };
+        let cache = TokenCache::default();
+        assert_eq!(
+            cache.get("k".into(), MINT_TIMEOUT, mint).await.unwrap(),
+            "t"
+        );
+        assert!(unexpired(&cache.tokens, "k").is_some());
     }
 
     #[tokio::test(start_paused = true)]

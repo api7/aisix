@@ -253,6 +253,9 @@ pub struct RequestTraceBundle {
     /// input items, which decides per key whether its attempts were
     /// bridged — and so which upstream address their spans report.
     declares_additional_tools: AtomicBool,
+    /// Which exporters record the request, set once it has arrived. Unset
+    /// when no exporter was enabled then.
+    sampling: OnceLock<Arc<crate::RequestSampling>>,
 }
 
 impl RequestTraceBundle {
@@ -278,6 +281,7 @@ impl RequestTraceBundle {
             http: None,
             request: OnceLock::new(),
             declares_additional_tools: AtomicBool::new(false),
+            sampling: OnceLock::new(),
         }
     }
 
@@ -292,6 +296,15 @@ impl RequestTraceBundle {
     pub fn with_http_server(mut self, http: crate::genai::HttpServerFacts) -> Self {
         self.http = Some(Arc::new(http));
         self
+    }
+
+    /// Keep the request's sampling decision for every event it emits.
+    pub fn set_sampling(&self, sampling: Arc<crate::RequestSampling>) {
+        let _ = self.sampling.set(sampling);
+    }
+
+    pub fn sampling(&self) -> Option<&Arc<crate::RequestSampling>> {
+        self.sampling.get()
     }
 
     /// Record the caller's GenAI request parameters. The first call wins:

@@ -1084,6 +1084,9 @@ impl ServerHandler for McpGateway {
                         None,
                     );
                 }
+                if let McpError::UnresolvedSecret(reason) = error {
+                    return ErrorData::internal_error(reason, None);
+                }
                 ErrorData::internal_error(
                     format!("upstream MCP server '{server}' failed to call tool"),
                     None,

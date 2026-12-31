@@ -21,6 +21,7 @@ use super::passthrough_route::PassthroughRoute;
 use super::pricing::Pricing;
 use super::provider_key::ProviderKey;
 use super::rate_limit_policy::RateLimitPolicy;
+use super::secret_store::SecretStore;
 use super::team::Team;
 use super::usage_accounting::UsageAccounting;
 use super::user::User;
@@ -121,6 +122,9 @@ pub struct AisixSnapshot {
     /// signed with: `/aisix/<env>/id_signing_key/<env-id>` — a singleton
     /// row.
     pub id_signing_key: Arc<ResourceTable<IdSigningKey>>,
+    /// External stores the `$secret://` references in the other tables
+    /// name: `/aisix/<env>/secret_stores/<uuid>`.
+    pub secret_stores: Arc<ResourceTable<SecretStore>>,
 }
 
 impl AisixSnapshot {
@@ -154,6 +158,7 @@ impl AisixSnapshot {
             + self.budget_policy.len()
             + self.usage_accounting.len()
             + self.id_signing_key.len()
+            + self.secret_stores.len()
     }
 
     /// Whether estimated usage is kept out of token rate limits. Two rows

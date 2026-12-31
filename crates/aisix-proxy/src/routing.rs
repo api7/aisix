@@ -697,7 +697,7 @@ where
         credential_surface,
     );
     'targets: for (i, target) in attempt_models.into_iter().enumerate() {
-        let pk_id = crate::dispatch::resolve_provider_key(snapshot, &target.model)
+        let pk_id = crate::dispatch::referenced_provider_key(snapshot, &target.model)
             .map(|e| e.id.clone())
             .unwrap_or_default();
         // The routing target's name on the attempt record; empty for a
@@ -1107,6 +1107,16 @@ impl std::fmt::Debug for RoutingRegistry {
     }
 }
 
+/// The targets of which one is tried first, as far as the configuration says.
+pub(crate) fn may_come_first(routing: &Routing) -> Vec<RoutingTarget> {
+    let mut tiers = partition_by_priority(&routing.targets).into_iter();
+    let mut first = tiers.next().unwrap_or_default();
+    if routing.strategy == RoutingStrategy::Failover {
+        first.truncate(1);
+    }
+    first
+}
+
 /// Split targets into priority tiers, highest priority first, declaration
 /// order preserved within each tier. Every target defaults to priority 0,
 /// so an unconfigured group is a single tier and this is a no-op shape.
@@ -1440,7 +1450,7 @@ pub(crate) fn filter_attempt_models(
     let mut unhealthy = Vec::new();
     let mut first_recovery: Option<SystemTime> = None;
 
-    for attempt in attempts.iter().cloned() {
+    for attempt in attempts {
         let stale_after = crate::health::stale_after(&attempt.model);
         let snapshot = runtime_status.status_with_stale(&attempt.id, stale_after);
         match snapshot.status {
@@ -1493,7 +1503,7 @@ pub(crate) fn filter_attempt_models(
         // `try_anyway` dispatches the unfiltered list, so nothing was
         // dropped and there is no exclusion to report.
         _ => FilterOutcome::Selected {
-            attempts,
+            attempts: unhealthy,
             excluded: Vec::new(),
         },
     }
@@ -2132,6 +2142,29 @@ mod tests {
                 assert_eq!(before, after, "key k{i} moved although its target survived");
             }
         }
+    }
+
+    #[test]
+    fn the_targets_that_may_come_first_are_those_the_strategy_picks_from() {
+        let targets = |priorities: [i32; 3]| -> Vec<RoutingTarget> {
+            ["a", "b", "c"]
+                .iter()
+                .zip(priorities)
+                .map(|(name, priority)| RoutingTarget::new(*name).with_priority(priority))
+                .collect()
+        };
+        for (strategy, priorities, expected) in [
+            (RoutingStrategy::Failover, [0, 0, 0], &["a"][..]),
+            (RoutingStrategy::Failover, [0, 1, 1], &["b"]),
+            (RoutingStrategy::RoundRobin, [0, 0, 0], &["a", "b", "c"]),
+            (RoutingStrategy::LeastBusy, [1, 0, 1], &["a", "c"]),
+        ] {
+            let routing = r(strategy, targets(priorities), None);
+            let first = may_come_first(&routing);
+            let first: Vec<_> = first.iter().map(|target| &*target.model).collect();
+            assert_eq!(first, expected, "{strategy:?} {priorities:?}");
+        }
+        assert!(may_come_first(&r(RoutingStrategy::Failover, vec![], None)).is_empty());
     }
 
     #[test]
@@ -3106,6 +3139,7 @@ mod tests {
                 real_ip: Default::default(),
                 request_id: Default::default(),
                 workers: None,
+                max_connections_per_worker: 2048,
                 url_rewrites: Vec::new(),
                 expose_debug_headers: false,
             },
@@ -4187,10 +4221,11 @@ mod tests {
         let t = crate::ModelRuntimeStatusTracker::new();
         t.mark_unhealthy("a", Some(503), "background_check_failed");
         t.mark_unhealthy("b", Some(503), "background_check_failed");
-        let attempts = vec![am("a"), am("b")];
+        let attempts = vec![am("b"), am("a")];
         match filter_attempt_models(&t, attempts, WhenAllUnavailablePolicy::TryAnyway, false) {
             FilterOutcome::Selected { attempts, excluded } => {
-                assert_eq!(attempts.len(), 2);
+                let ids: Vec<_> = attempts.iter().map(|a| a.id.as_str()).collect();
+                assert_eq!(ids, ["b", "a"]);
                 // Nothing was dropped: `try_anyway` dispatches the whole
                 // list, so reporting an exclusion here would be a lie.
                 assert!(excluded.is_empty());

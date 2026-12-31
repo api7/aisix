@@ -1,6 +1,6 @@
 export { spawnApp, type SpawnedApp, type AppOverrides } from "./app.js";
 export { AdminClient, waitConfigPropagation, awaitWindowHeadroom } from "./admin.js";
-export { completeLines, waitForLogLine, waitForLogLines } from "./logs.js";
+export { completeLines, outputUpTo, waitForLogLine, waitForLogLines } from "./logs.js";
 export { ProxyClient, type ProxyResponse } from "./proxy.js";
 export { EtcdClient, etcdEndpoint } from "./etcd.js";
 export { startEtcdRelay, type EtcdRelay } from "./etcd-relay.js";
@@ -60,6 +60,8 @@ export {
 export { startMockControlPlane, type MockControlPlane, type StoreRecord } from "./managed-cp.js";
 export { OAuthMcpUpstream, type OAuthMcpUpstreamOptions } from "./upstream-oauth-mcp.js";
 export { startMockOidcProvider, type MockOidcProvider } from "./mock-oidc-provider.js";
+export { secretClouds, type SecretCloud } from "./secret-clouds.js";
+export { VaultClient } from "./vault.js";
 export { startPrefixStrippingProxy } from "./prefix-proxy.js";
 export {
   Browser,

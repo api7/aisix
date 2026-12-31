@@ -137,6 +137,10 @@ describe("model group targets that cannot serve", () => {
       await cools(`bad-slot-${strategy}`);
       await group(`slot-${strategy}`, [`bad-slot-${strategy}`, "good"], { strategy, max_fallbacks: 0 });
     }
+    await cools("bad-first-budget");
+    await direct("bad-second-budget", { cooldown: { enabled: false } });
+    await direct("reserve");
+    await group("one-fallback", ["bad-first-budget", "bad-second-budget", "reserve"], { max_fallbacks: 1 });
     await cools("bad-long", 300);
     await cools("bad-short", 60);
     await group("all-cooling", ["bad-long", "bad-short"]);
@@ -237,6 +241,20 @@ describe("model group targets that cannot serve", () => {
       expect(text).toContain('"content":"good"');
     }
     expect(upstream!.calls(bad)).toBe(calls);
+  });
+
+  test("one fallback permits two attempts even when the first target is cooling", async (ctx) => {
+    if (!app) return ctx.skip();
+    const calls = () => ["bad-first-budget", "bad-second-budget", "reserve"].map((m) => upstream!.calls(m));
+
+    const first = await post("one-fallback");
+    expect(first.status, first.text).toBe(502);
+    expect(calls()).toEqual([1, 1, 0]);
+
+    const second = await post("one-fallback");
+    expect(second.status, second.text).toBe(200);
+    expect(JSON.parse(second.text).choices[0].message.content).toBe("reserve");
+    expect(calls()).toEqual([1, 2, 1]);
   });
 
   test("a group that is all cooling down answers 503 with the shortest wait", async (ctx) => {
@@ -353,6 +371,7 @@ describe("model group targets that cannot serve", () => {
 
   test("targets that are all over their limits answer with the wait that ends first", async (ctx) => {
     if (!app) return ctx.skip();
+    await awaitWindowHeadroom();
     for (let i = 0; i < 2; i++) expect((await post("limited")).status).toBe(200);
     for (const endpoint of ["chat", "messages", "responses", "embeddings"]) {
       for (const extra of endpoint === "chat" ? [{}, { stream: true }] : [{}]) {

@@ -74,6 +74,8 @@ tempfile.workspace = true
 wiremock.workspace = true
 log = "0.4"
 tracing-log = "0.2"
+# The CPU time of a thread, for how much of a busy core a render gets.
+rustix = { workspace = true, features = ["time"] }
 # `test-util` plays the delivery retry ladder out on a paused clock: the
 # budget is minutes of wall time and the cases assert where each attempt
 # lands in it.

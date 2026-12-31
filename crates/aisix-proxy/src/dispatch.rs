@@ -127,11 +127,34 @@ pub(crate) fn resolve_chat_bridge(hub: &Hub, key: &ProviderKey) -> Option<Arc<dy
     }
 }
 
-/// Look up the `ProviderKey` a given `Model` references. Returns a
-/// 400 if the Model is a virtual router (those don't dispatch
-/// directly — caller should walk `routing.targets` first), or if the
-/// referenced ProviderKey row is missing from the snapshot.
+/// Refuse a key whose credential could not be read from its secret store.
+/// Like any other target the gateway has no usable credential for, it is a
+/// failed attempt that a routing group moves past.
+pub(crate) fn require_resolved(key: &ProviderKey) -> Result<(), BridgeError> {
+    match &key.unresolved_secret {
+        Some(unresolved) => Err(BridgeError::InvalidUpstreamCredentials(format!(
+            "provider key {unresolved}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Look up the `ProviderKey` to call a given `Model` with. Fails as
+/// [`referenced_provider_key`] does, and as [`require_resolved`] does.
 pub(crate) fn resolve_provider_key(
+    snapshot: &AisixSnapshot,
+    model: &Model,
+) -> Result<Arc<ResourceEntry<ProviderKey>>, ProxyError> {
+    let entry = referenced_provider_key(snapshot, model)?;
+    require_resolved(&entry.value)?;
+    Ok(entry)
+}
+
+/// The `ProviderKey` a given `Model` references, to read anything but its
+/// credentials from. Returns a 400 if the Model is a virtual router (those
+/// don't dispatch directly — caller should walk `routing.targets` first), or
+/// if the referenced ProviderKey row is missing from the snapshot.
+pub(crate) fn referenced_provider_key(
     snapshot: &AisixSnapshot,
     model: &Model,
 ) -> Result<Arc<ResourceEntry<ProviderKey>>, ProxyError> {
@@ -400,7 +423,7 @@ pub(crate) fn messages_reach_claude(
 ) -> bool {
     platform
         || is_first_party_anthropic(snapshot, model)
-        || resolve_provider_key(snapshot, model)
+        || referenced_provider_key(snapshot, model)
             .ok()
             .and_then(|pk| resolve_base_url_for(&pk.value, ApiSurface::Messages).ok())
             .and_then(|base| reqwest::Url::parse(&base).ok())
@@ -452,7 +475,7 @@ pub(crate) fn serves_natively(
     model: &Model,
     surface: ApiSurface,
 ) -> bool {
-    let pk = resolve_provider_key(snapshot, model).ok();
+    let pk = referenced_provider_key(snapshot, model).ok();
     serves_natively_with(model, pk.as_ref().map(|e| &e.value), surface)
 }
 
@@ -523,7 +546,7 @@ pub(crate) fn responses_served_natively(
     model: &Model,
     declares_additional_tools: bool,
 ) -> bool {
-    let pk = resolve_provider_key(snapshot, model).ok();
+    let pk = referenced_provider_key(snapshot, model).ok();
     responses_served_natively_with(
         model,
         pk.as_ref().map(|e| &e.value),
@@ -1236,21 +1259,22 @@ pub(crate) fn upstream_body_is_sse(headers: &axum::http::HeaderMap) -> bool {
 /// that used to bound it lives only on the SSE branch. Pass the streaming
 /// budget here for that case; `None` where the request-level timeout is
 /// already in force.
-pub(crate) async fn json_body_within(
+pub(crate) fn json_body_within(
     resp: reqwest::Response,
     deadline: Option<std::time::Duration>,
     started: Instant,
-) -> Result<serde_json::Value, BridgeError> {
+) -> impl std::future::Future<Output = Result<serde_json::Value, BridgeError>> {
+    use futures::future::{Either, FutureExt};
     let read = aisix_gateway::upstream_json(resp, started);
     match deadline {
-        Some(d) => tokio::time::timeout(d, read)
-            .await
-            .map_err(|_| BridgeError::Timeout {
+        Some(d) => Either::Left(tokio::time::timeout(d, read).map(move |read| {
+            read.map_err(|_| BridgeError::Timeout {
                 elapsed_ms: d.as_millis() as u64,
                 cause: "upstream answered a streaming request with a JSON body that stalled"
                     .to_string(),
-            })?,
-        None => read.await,
+            })?
+        })),
+        None => Either::Right(read),
     }
 }
 

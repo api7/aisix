@@ -123,6 +123,10 @@ pub struct Config {
     /// secret: supply it through `AISIX_ID_SIGNING_KEY` rather than the file.
     #[serde(default)]
     pub id_signing_key: Option<crate::models::HmacSecret>,
+    /// Where credentials in resource documents may be read from besides the
+    /// `secret_stores` resources — see [`SecretsConfig`].
+    #[serde(default)]
+    pub secrets: SecretsConfig,
     /// Keys the loaded file or environment carried that name no setting:
     /// the dotted path, and the `AISIX_*` variable that set it, if one did.
     /// See [`Config::ignored_keys`].
@@ -786,6 +790,23 @@ pub struct ProxyConfig {
     /// Applied at startup. Changing it requires a restart.
     #[serde(default)]
     pub workers: Option<usize>,
+    /// How many client connections each proxy worker holds open. A TCP
+    /// connection counts once, whatever version it speaks and however many
+    /// requests it carries, so this is no limit on requests in progress. The
+    /// proxy listeners of one worker share the limit; the admin, metrics and
+    /// debug listeners have none.
+    ///
+    /// From 15/16 of the limit on, each new connection makes the worker close
+    /// some of those that have been idle longest. If none is idle once the
+    /// limit is reached, the new connection is closed at once, before anything
+    /// is read from it, and without an answer. That holds for a health probe
+    /// of a proxy listener too.
+    ///
+    /// Must be at least 1. There is no value for "no limit".
+    ///
+    /// Applied at startup. Changing it requires a restart.
+    #[serde(default = "ProxyConfig::default_max_connections_per_worker")]
+    pub max_connections_per_worker: usize,
     /// Entry-level URL rewrite rules, applied to every proxy-listener
     /// request **before** all routing, including host-based passthrough
     /// (the admin and metrics listeners are unaffected). The first rule
@@ -821,6 +842,10 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     const fn default_body_limit() -> usize {
         0
+    }
+
+    const fn default_max_connections_per_worker() -> usize {
+        2048
     }
 
     /// The listeners the proxy actually binds, resolving the shorthand
@@ -1211,7 +1236,7 @@ pub struct AdminConfig {
     /// (etcd or file) mode. The proxy and the metrics/status listener are
     /// unaffected, so resources are managed declaratively — a resources
     /// file, or direct writes to the configuration store — with
-    /// `GET /status/config` and the proxy `GET /livez` as the operational
+    /// `GET /status/config`, `GET /livez` and `GET /readyz` as the operational
     /// feedback. Managed mode never binds the admin listener regardless.
     /// Defaults to `true`.
     #[serde(default = "AdminConfig::default_enabled")]
@@ -1493,6 +1518,25 @@ pub struct MetricsConfig {
     /// Prometheus scrape surface. Validated at boot (fail-fast), never
     /// hot-reloaded.
     pub buckets: HistogramBucketsConfig,
+    /// Remove the series of an API key (or of a user or a team, on the
+    /// metrics that name no key) that has had no request for this many
+    /// seconds, from `/metrics` and from memory. The gauges of a rate limit
+    /// go this long after the key or its limit is gone, those of a budget
+    /// this long after the key is gone. `0`, the default, keeps every series
+    /// until the gateway restarts. A request counts when it ends, so this
+    /// has to be longer than the longest one. Read at startup.
+    pub expire_after_idle_secs: u64,
+}
+
+impl MetricsConfig {
+    /// The shortest [`Self::expire_after_idle_secs`]. Below a usual scrape
+    /// interval, a series could go before Prometheus has read it.
+    pub const SHORTEST_EXPIRE_AFTER_IDLE_SECS: u64 = 60;
+
+    /// [`Self::expire_after_idle_secs`], `None` when it is off.
+    pub fn expire_after_idle(&self) -> Option<Duration> {
+        (self.expire_after_idle_secs > 0).then(|| Duration::from_secs(self.expire_after_idle_secs))
+    }
 }
 
 fn deserialize_metric_labels<'de, D>(
@@ -1568,6 +1612,16 @@ pub struct PrometheusConfig {
 
 impl PrometheusConfig {
     pub const DEFAULT_ADDR: &'static str = "0.0.0.0:9090";
+
+    /// What the metrics listener serves beside the scrape endpoint, so `path`
+    /// cannot be one of them.
+    pub const OTHER_PATHS: [&'static str; 5] = [
+        "/livez",
+        "/readyz",
+        "/status/config",
+        "/status/ready",
+        "/status/models",
+    ];
 }
 
 impl Default for PrometheusConfig {
@@ -2312,6 +2366,41 @@ impl Default for ShutdownConfig {
     }
 }
 
+/// Gateway-local sources of `$secret://` references.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct SecretsConfig {
+    /// Directory `$secret://file/<path>` references are read below, such as
+    /// a mounted Kubernetes Secret. A file outside it is never read, through
+    /// a symlink or otherwise. Unset (or empty), such references cannot be
+    /// read.
+    pub file_dir: Option<String>,
+    /// How long a starting gateway stays unready for referenced secrets that
+    /// could not be read yet because the store does not answer or limits the
+    /// requests, in seconds. An answer such as "not found" ends the wait for
+    /// its secret. `0` does not wait.
+    pub startup_wait_seconds: u64,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            file_dir: None,
+            startup_wait_seconds: 60,
+        }
+    }
+}
+
+impl SecretsConfig {
+    pub fn file_dir(&self) -> Option<&std::path::Path> {
+        self.file_dir
+            .as_deref()
+            .filter(|dir| !dir.trim().is_empty())
+            .map(std::path::Path::new)
+    }
+}
+
 /// Every top-level setting of [`Config`], spelled as the environment
 /// source sees it — `AISIX_` stripped and lowercased.
 ///
@@ -2320,7 +2409,7 @@ impl Default for ShutdownConfig {
 /// injects such variables, rather than reported as an ignored key.
 /// `config_top_level_keys_match_the_struct` fails the build when a field
 /// is added or renamed without this list following.
-const TOP_LEVEL_ENV_KEYS: [&str; 14] = [
+const TOP_LEVEL_ENV_KEYS: [&str; 15] = [
     "admin",
     "bedrock_endpoint_url",
     "cache",
@@ -2333,6 +2422,7 @@ const TOP_LEVEL_ENV_KEYS: [&str; 14] = [
     "proxy",
     "ratelimit",
     "resources_file",
+    "secrets",
     "shutdown",
     "upstream",
 ];
@@ -2877,12 +2967,40 @@ impl Config {
                 "proxy.workers must be at least 1 (omit it to use the default)".into(),
             ));
         }
+        if self.proxy.max_connections_per_worker == 0 {
+            return Err(BootstrapError::Config(
+                "proxy.max_connections_per_worker must be at least 1 (omit it to use the \
+                 default); there is no value for no limit"
+                    .into(),
+            ));
+        }
         // The dedicated metrics listener address must be a bindable
         // socket address — it is always bound when prometheus is enabled.
         let metrics_addr = &self.observability.metrics.prometheus.addr;
         if metrics_addr.parse::<std::net::SocketAddr>().is_err() {
             return Err(BootstrapError::Config(format!(
                 "observability.metrics.prometheus.addr invalid socket address: {metrics_addr}"
+            )));
+        }
+        let prometheus = &self.observability.metrics.prometheus;
+        let path = prometheus.path.trim().trim_start_matches('/');
+        if prometheus.enabled
+            && PrometheusConfig::OTHER_PATHS
+                .iter()
+                .any(|other| &other[1..] == path)
+        {
+            return Err(BootstrapError::Config(format!(
+                "observability.metrics.prometheus.path cannot be /{path}: the metrics listener \
+                 serves something else there"
+            )));
+        }
+        let expire_after_idle = self.observability.metrics.expire_after_idle_secs;
+        if (1..MetricsConfig::SHORTEST_EXPIRE_AFTER_IDLE_SECS).contains(&expire_after_idle) {
+            return Err(BootstrapError::Config(format!(
+                "observability.metrics.expire_after_idle_secs must be 0 (never remove a series) or \
+                 at least {} (got {expire_after_idle}): a series could otherwise be removed before \
+                 Prometheus has scraped it",
+                MetricsConfig::SHORTEST_EXPIRE_AFTER_IDLE_SECS
             )));
         }
         let debug = &self.observability.debug;
@@ -2941,6 +3059,11 @@ impl Config {
                 .map_err(BootstrapError::Config)?;
         }
         if let Some(secret) = &self.id_signing_key {
+            if secret.is_secret_reference() {
+                return Err(BootstrapError::Config(
+                    "id_signing_key must be the secret itself, not a secret reference".into(),
+                ));
+            }
             if secret.len_bytes() < crate::models::HMAC_SECRET_MIN_BYTES {
                 return Err(BootstrapError::Config(format!(
                     "id_signing_key must be at least {} bytes long (got {})",
@@ -5368,6 +5491,78 @@ observability:
     }
 
     #[test]
+    fn rejects_a_prometheus_path_that_the_metrics_listener_uses() {
+        let load = |path: &str, enabled: bool| {
+            let f = write_yaml(&format!(
+                r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+observability:
+  metrics:
+    prometheus:
+      enabled: {enabled}
+      path: "{path}"
+"#
+            ));
+            Config::load_from_path(Some(f.path()))
+        };
+        for path in ["/livez", "readyz", "/status/config"] {
+            let err = load(path, true).unwrap_err().to_string();
+            assert!(err.contains("prometheus.path cannot be /"), "{path}: {err}");
+            assert!(load(path, false).is_ok(), "there is no listener then");
+        }
+        assert!(load("/livez/metrics", true).is_ok());
+    }
+
+    #[test]
+    fn expire_after_idle_secs_is_off_or_at_least_a_minute() {
+        let load = |line: &str| {
+            let f = write_yaml(&format!(
+                r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+observability:
+  metrics:
+    prometheus: {{}}
+    {line}
+"#
+            ));
+            Config::load_from_path(Some(f.path()))
+        };
+        for (line, idle) in [
+            ("", None),
+            ("expire_after_idle_secs: 0", None),
+            ("expire_after_idle_secs: 60", Some(60)),
+            ("expire_after_idle_secs: 86400", Some(86_400)),
+        ] {
+            let cfg = load(line).unwrap();
+            assert_eq!(
+                cfg.observability.metrics.expire_after_idle(),
+                idle.map(Duration::from_secs),
+                "{line:?}"
+            );
+        }
+        for refused in [1, 59] {
+            let err = load(&format!("expire_after_idle_secs: {refused}")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("observability.metrics.expire_after_idle_secs"),
+                "error should name the bad field: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn debug_listener_and_auto_dump_default_on() {
         let f = write_yaml(
             r#"
@@ -5679,6 +5874,7 @@ observability:
             "outbound": {},
             "downstream": {},
             "shutdown": {},
+            "secrets": {},
             "managed": {},
         }))
         .expect("defaults must deserialize");
@@ -6364,5 +6560,60 @@ admin:
             .unwrap_err()
             .to_string();
         assert!(err.contains("proxy.workers"), "unexpected error: {err}");
+    }
+
+    fn with_max_connections(setting: &str) -> Result<Config, BootstrapError> {
+        let f = write_yaml(&format!(
+            r#"
+etcd:
+  endpoints: ["http://localhost:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+{setting}
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+"#
+        ));
+        Config::load_from_path(Some(f.path()))
+    }
+
+    /// The limit is on unless somebody chose another one, and cannot be
+    /// taken away.
+    #[test]
+    fn connections_per_worker_are_limited_by_default() {
+        let limit = |setting| {
+            let config = with_max_connections(setting).unwrap();
+            config.proxy.max_connections_per_worker
+        };
+        assert_eq!(limit(""), 2048);
+        assert_eq!(limit("  max_connections_per_worker: 1"), 1);
+        let err = with_max_connections("  max_connections_per_worker: 0")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("proxy.max_connections_per_worker"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn the_startup_signing_key_is_never_a_secret_reference() {
+        let f = write_yaml(
+            r#"
+etcd:
+  endpoints: ["http://localhost:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  addr: "127.0.0.1:3001"
+  admin_keys: ["k1"]
+id_signing_key: "$secret://vault/a-long-enough-reference#key"
+"#,
+        );
+        let err = Config::load_from_path(Some(f.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a secret reference"), "{err}");
     }
 }

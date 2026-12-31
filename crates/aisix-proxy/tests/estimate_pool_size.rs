@@ -44,6 +44,7 @@ async fn pool_has_one_thread_per_configured_worker() {
         tls: None,
         listeners: Vec::new(),
         workers: Some(workers),
+        max_connections_per_worker: 2048,
     };
     aisix_proxy::configure_estimate_pool(&config);
 

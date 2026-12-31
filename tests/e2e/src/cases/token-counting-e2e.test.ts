@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
+  awaitWindowHeadroom,
   EtcdClient,
   ProxyClient,
   SeedClient,
@@ -726,6 +727,7 @@ describe("token counting on three ingresses", () => {
 
   test("counts neither check nor consume a rate limit", async (ctx) => {
     if (!app) return ctx.skip();
+    await awaitWindowHeadroom();
     expect((await chat("tc-local", EXHAUSTED)).status).toBe(200);
     expect((await chat("tc-local", EXHAUSTED)).status).toBe(429);
     for (const ingress of INGRESSES) {

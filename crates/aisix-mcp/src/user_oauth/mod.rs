@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aisix_core::models::UnresolvedSecret;
 use aisix_core::McpServer;
 use futures::future::{BoxFuture, FutureExt, Shared};
 use serde::{Deserialize, Serialize};
@@ -169,6 +170,8 @@ pub struct UserOAuthServer {
     pub url: String,
     client_id: Option<String>,
     client_secret: Option<String>,
+    /// Why `client_secret` is missing although the server has one.
+    unresolved_secret: Option<UnresolvedSecret>,
     authorization_url: Option<String>,
     token_url: Option<String>,
     registration_url: Option<String>,
@@ -188,6 +191,7 @@ impl UserOAuthServer {
             url: server.url.clone(),
             client_id: non_empty(&server.client_id),
             client_secret: non_empty(&server.secret),
+            unresolved_secret: server.unresolved_secret.clone(),
             authorization_url: non_empty(&server.authorization_url),
             token_url: non_empty(&server.token_url),
             registration_url: non_empty(&server.registration_url),
@@ -197,6 +201,17 @@ impl UserOAuthServer {
                 .map(Duration::from_millis)
                 .unwrap_or(crate::bridge::DEFAULT_UPSTREAM_TIMEOUT),
         }
+    }
+
+    /// Refuse what needs the client secret while there is none: without it the
+    /// gateway would present itself as another kind of client.
+    fn require_client_secret(&self) -> Result<(), UserOAuthFailure> {
+        let Some(unresolved) = &self.unresolved_secret else {
+            return Ok(());
+        };
+        tracing::warn!(target: "aisix::mcp_oauth", server = %self.name, reason = %unresolved,
+            "the server's OAuth client cannot be used");
+        Err(UserOAuthFailure::Unavailable)
     }
 
     /// How `url`, about to be fetched for this server, is treated: as the
@@ -862,6 +877,13 @@ impl UserOAuthManager {
         // Past this point a proactive refresh can fall back on the token it
         // was replacing, for what is left of its life.
         let fallback = replacing.fallback(&record, now);
+        if let (Some(unresolved), Err(failure)) =
+            (&server.unresolved_secret, server.require_client_secret())
+        {
+            return fallback.ok_or_else(|| {
+                UserOAuthError::with_diagnostic(failure, format!("MCP server {unresolved}"))
+            });
+        }
 
         let Some(refresh_token) = record.refresh_token.clone() else {
             if let Some(token) = fallback {
@@ -1407,6 +1429,57 @@ mod tests {
         assert_eq!(
             manager.access_token(&server(), &subject).await.as_deref(),
             Ok("still-good")
+        );
+    }
+
+    /// With its secret missing, the gateway would be another kind of client to
+    /// the upstream. Nothing is asked of it, and no sign-in is thrown away.
+    #[tokio::test]
+    async fn a_server_without_its_client_secret_neither_refreshes_nor_forgets() {
+        let upstream = RotatingUpstream::start("old", Duration::ZERO, 3600).await;
+        let mut server = server_at(&upstream.token_url, Duration::from_secs(5));
+        server.unresolved_secret = Some(UnresolvedSecret {
+            store: "vault".into(),
+            field: "secret".into(),
+            class: None,
+        });
+        let store = Arc::new(MemoryStore::default());
+        let subject = UserSubject::member("u");
+        store_token(store.as_ref(), &server, "old", -1).await;
+        let manager = Arc::new(UserOAuthManager::new(store.clone()));
+        assert_eq!(
+            manager.access_token(&server, &subject).await,
+            Err(UserOAuthFailure::Unavailable)
+        );
+        assert_eq!(upstream.refreshes(), 0);
+        let started = manager
+            .begin_upstream(&server, "https://gw.example/cb", "s", "c", None)
+            .await;
+        assert_eq!(started.err(), Some(UserOAuthFailure::Unavailable));
+
+        // A token that has not ended needs no client secret.
+        let held = UserSubject::member("signed-in");
+        manager.remember(
+            &token_key(&server, &held),
+            &TokenRecord {
+                access_token: "held".to_owned(),
+                refresh_token: None,
+                expires_at: Some(unix_now() + 3600),
+                resource: None,
+                registered_client: None,
+                redirect_uri: None,
+                issuer: None,
+            },
+        );
+        assert_eq!(
+            manager.access_token(&server, &held).await.as_deref(),
+            Ok("held")
+        );
+
+        server.unresolved_secret = None;
+        assert_eq!(
+            manager.access_token(&server, &subject).await.as_deref(),
+            Ok("new-1")
         );
     }
 

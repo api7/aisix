@@ -563,6 +563,10 @@ pub enum BridgeError {
     StreamAborted,
 }
 
+/// Ends a [`BridgeError::TokenExchangeDecode`] whose answer arrived whole. One
+/// that broke off says how instead.
+pub const NOT_A_TOKEN: &str = "could not decode the access token response";
+
 impl BridgeError {
     /// Convenience constructor for synthesised upstream errors (tests,
     /// cooldown fixtures) where no real upstream envelope is involved.
@@ -765,8 +769,7 @@ impl BridgeError {
             let reason = if err.is_timeout() {
                 "timed out while receiving the response body"
             } else {
-                crate::upstream_http::transport_diagnostic(&err)
-                    .unwrap_or("could not decode the access token response")
+                crate::upstream_http::transport_diagnostic(&err).unwrap_or(NOT_A_TOKEN)
             };
             Self::TokenExchangeDecode(format!(
                 "{phase} at {endpoint} returned HTTP {status}: {reason}"
@@ -937,11 +940,11 @@ pub async fn upstream_error_within<F: std::future::Future<Output = BridgeError>>
     read: impl FnOnce(reqwest::Response) -> F,
 ) -> BridgeError {
     let Some(d) = deadline else {
-        return read(resp).await;
+        return Box::pin(read(resp)).await;
     };
     let status = resp.status().as_u16();
     let retry_after = parse_retry_after(resp.headers());
-    tokio::time::timeout(d, read(resp))
+    tokio::time::timeout(d, Box::pin(read(resp)))
         .await
         .unwrap_or_else(|_| {
             let reason = format!("timed out after {}ms", d.as_millis());
@@ -1214,19 +1217,22 @@ impl<'de> serde::Deserialize<'de> for TopLevelError {
 /// Read a 2xx body and decode it as the success shape `T`, unless it
 /// reports an in-band error ([`in_band_error_in_body`]), which is returned
 /// instead. A body that is neither is [`BridgeError::UpstreamDecode`].
-pub async fn decode_success_body<T: serde::de::DeserializeOwned>(
+pub fn decode_success_body<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     wire: UpstreamWire,
     started: std::time::Instant,
-) -> Result<T, BridgeError> {
-    let body = crate::upstream_body(resp)
-        .await
-        .map_err(|e| crate::upstream_http::upstream_body_read_error(&e, started))?;
-    if let Some(err) = in_band_error_in_body(&body, wire) {
-        return Err(err);
+) -> impl std::future::Future<Output = Result<T, BridgeError>> {
+    let body = crate::upstream_body(resp);
+    async move {
+        let body = body
+            .await
+            .map_err(|e| crate::upstream_http::upstream_body_read_error(&e, started))?;
+        if let Some(err) = in_band_error_in_body(&body, wire) {
+            return Err(err);
+        }
+        crate::json::from_slice(&body)
+            .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
     }
-    crate::json::from_slice(&body)
-        .map_err(|e| BridgeError::upstream_json_decode("upstream response", &e))
 }
 
 /// [`capture_in_band_error`] over an already-parsed payload.
@@ -1544,6 +1550,37 @@ pub enum NativeMessages {
     Stream(BoxStream<'static, Result<bytes::Bytes, BridgeError>>),
 }
 
+/// Chat Completions requests that were not parsed: the bytes the client sent,
+/// with what [`ChatText::needs`] names replaced in them.
+#[async_trait]
+pub trait ChatText: Send + Sync {
+    /// `None` when requests to this key's upstream are the bridge's to write.
+    fn needs(&self, key: &ProviderKey) -> Option<ChatTextNeeds>;
+
+    /// [`Bridge::chat`]
+    async fn send(
+        &self,
+        body: bytes::Bytes,
+        ctx: &BridgeContext,
+    ) -> Result<ChatResponse, BridgeError>;
+
+    /// [`Bridge::chat_stream`]
+    async fn send_stream(
+        &self,
+        body: bytes::Bytes,
+        ctx: &BridgeContext,
+    ) -> Result<ChatChunkStream, BridgeError>;
+}
+
+/// Where an upstream differs from the client's Chat Completions request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTextNeeds {
+    /// It takes `max_tokens` under the name `max_completion_tokens`.
+    pub renamed_token_cap: bool,
+    /// It has no `developer` role.
+    pub no_developer_role: bool,
+}
+
 /// The provider-agnostic chat operation. Implementors live in the
 /// individual `aisix-provider-*` crates.
 #[async_trait]
@@ -1615,6 +1652,12 @@ pub trait Bridge: Send + Sync + 'static {
         ctx: &BridgeContext,
     ) -> Result<ChatChunkStream, BridgeError> {
         self.chat_stream(&req, ctx).await
+    }
+
+    /// For a bridge whose upstream takes a client's Chat Completions
+    /// request in the client's own bytes.
+    fn chat_text(&self) -> Option<&dyn ChatText> {
+        None
     }
 
     /// Embedding call: text(s) → float vectors. Providers that do not

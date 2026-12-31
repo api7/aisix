@@ -1075,9 +1075,15 @@ enum BodyField {
     Nested,
 }
 
+/// Whether a raw-body key holds a tool-call id, which can carry a thought
+/// signature.
+pub fn is_tool_call_id_key(key: &str) -> bool {
+    matches!(key, "id" | "call_id" | "tool_call_id" | "tool_use_id")
+}
+
 fn body_field(key: &str, value: &Value) -> BodyField {
     match (key, value) {
-        ("id" | "call_id" | "tool_call_id" | "tool_use_id", _) => BodyField::ToolCallId,
+        _ if is_tool_call_id_key(key) => BodyField::ToolCallId,
         ("arguments", _) | ("input", Value::Object(_)) => BodyField::Arguments,
         _ => BodyField::Nested,
     }

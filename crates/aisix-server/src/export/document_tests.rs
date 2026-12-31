@@ -284,6 +284,8 @@ const USER: &str = "2c3d4e5f-6071-4829-9bac-1d2e3f4a5b6c";
 const ENV: &str = "3d4e5f60-7182-493a-acbd-2e3f4a5b6c7d";
 const PRICE: &str = "4e5f6071-8293-4a4b-bdce-3f4a5b6c7d8e";
 const CATALOG_PRICE: &str = "5f607182-93a4-4b5c-8edf-4a5b6c7d8e9f";
+const STORE: &str = "718293a4-b5c6-4d7e-8f90-1a2b3c4d5e70";
+const REFERRING_KEY: &str = "8293a4b5-c6d7-4e8f-9a01-2b3c4d5e6f71";
 const BUDGET: &str = "60718293-a4b5-4c6d-9fe0-5b6c7d8e9fa0";
 
 /// One document of every kind beside the ones `rows()` carries that the
@@ -306,6 +308,23 @@ fn every_other_kind() -> Vec<RawEntry> {
             "/aisix/id_signing_key",
             ENV,
             json!({"secret": "0123456789abcdef0123456789abcdef"}),
+        ),
+        (
+            "/aisix/secret_stores",
+            STORE,
+            json!({"name": "vault", "type": "vault", "vault": {
+                "address": "https://vault.example.com",
+                "auth": {"type": "approle", "role_id": "r", "secret_id": "live-secret-id"},
+            }}),
+        ),
+        (
+            "/aisix/provider_keys",
+            REFERRING_KEY,
+            json!({
+                "display_name": "referring",
+                "api_key": "$secret://vault/openai#api_key",
+                "request": {"default_headers": {"x-tenant": "$secret://vault/openai#tenant"}},
+            }),
         ),
         (
             "/aisix/pricing",
@@ -355,6 +374,7 @@ fn every_kind_the_gateway_reads_is_exported_except_budgets() {
         ("budget_policy", ENV),
         ("usage_accounting", ENV),
         ("id_signing_key", ENV),
+        ("secret_stores", STORE),
         ("pricing", PRICE),
     ] {
         assert_eq!(find(&doc, kind)[0]["id"], json!(id), "{kind}");
@@ -390,13 +410,32 @@ fn every_kind_the_gateway_reads_is_exported_except_budgets() {
 }
 
 #[test]
+fn a_reference_is_exported_as_it_is_and_the_store_credential_is_not() {
+    let doc = export_entries(&every_other_kind());
+    let key = find(&doc, "provider_keys")[0].clone();
+    let yaml = super::super::yaml_emit::emit_yaml(&doc).unwrap();
+    // `$$` is how the file spells a `$` that starts no variable.
+    assert_eq!(key["api_key"], "$$secret://vault/openai#api_key");
+    assert_eq!(
+        key["request"]["default_headers"]["x-tenant"],
+        "$$secret://vault/openai#tenant"
+    );
+    assert!(!yaml.contains("live-secret-id"), "{yaml}");
+    assert_eq!(
+        doc.secret_placeholders.len(),
+        2,
+        "{:?}",
+        doc.secret_placeholders
+    );
+}
+
+#[test]
 fn every_exported_kind_loads_back_from_the_file() {
     let doc = export_entries(&every_other_kind());
     let yaml = super::super::yaml_emit::emit_yaml(&doc).unwrap();
-    // The signing secret is the one placeholder in this file; the operator
-    // supplies it.
+    // The operator supplies the values of the placeholders.
     let supplied = |name: &str| {
-        name.contains("ID_SIGNING_KEY")
+        name.starts_with("AISIXSECRET")
             .then(|| "0123456789abcdef0123456789abcdef".to_string())
     };
     let entries = aisix_etcd::file_source::read_str(&yaml, "exported.yaml", 1, &supplied)
@@ -412,6 +451,16 @@ fn every_exported_kind_loads_back_from_the_file() {
     assert!(loaded.global_pricing.get_by_id(CATALOG_PRICE).is_some());
     assert!(loaded.pricing.get_by_id(CATALOG_PRICE).is_none());
     assert!(loaded.budgets.is_empty());
+    assert!(loaded.secret_stores.get_by_id(STORE).is_some());
+    assert_eq!(
+        loaded
+            .provider_keys
+            .get_by_id(REFERRING_KEY)
+            .unwrap()
+            .value
+            .api_key,
+        "$secret://vault/openai#api_key"
+    );
 }
 
 #[test]

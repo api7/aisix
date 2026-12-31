@@ -23,6 +23,7 @@
 //! "the gateway does not abort on a single bad entry; it serves the
 //! rest."
 
+use aisix_core::credential::trim_fields;
 use aisix_core::models::guardrail::HeadroomConfig;
 use aisix_core::models::{
     validate_a2a_agent_lenient, validate_apikey_lenient, validate_cache_policy_lenient,
@@ -37,9 +38,9 @@ use aisix_core::models::{
 };
 use aisix_core::models::{
     validate_budget_lenient, validate_budget_policy_lenient, validate_id_signing_key_lenient,
-    validate_pricing_lenient, validate_team_lenient, validate_usage_accounting_lenient,
-    validate_user_lenient, Budget, BudgetPolicy, IdSigningKey, Pricing, Team, UsageAccounting,
-    User,
+    validate_pricing_lenient, validate_secret_store_lenient, validate_team_lenient,
+    validate_usage_accounting_lenient, validate_user_lenient, Budget, BudgetPolicy, IdSigningKey,
+    Pricing, SecretStore, Team, UsageAccounting, User,
 };
 use aisix_core::resource::ResourceEntry;
 use aisix_core::AisixSnapshot;
@@ -373,7 +374,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                 }
             }
             "provider_keys" => {
-                if let Some(entry) = validate_and_parse::<ProviderKey>(
+                if let Some(mut entry) = validate_and_parse::<ProviderKey>(
                     &raw.key,
                     raw.revision,
                     parsed,
@@ -381,6 +382,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     validate_provider_key_lenient,
                     &mut stats,
                 ) {
+                    trim_fields(&mut entry.value);
                     snapshot.provider_keys.insert(entry);
                 }
             }
@@ -406,6 +408,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                             entry.value.enabled = true;
                         }
                     }
+                    trim_fields(&mut entry.value);
                     snapshot.guardrails.insert(entry);
                 }
             }
@@ -445,7 +448,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                 }
             }
             "observability_exporters" => {
-                if let Some(entry) = validate_and_parse::<ObservabilityExporter>(
+                if let Some(mut entry) = validate_and_parse::<ObservabilityExporter>(
                     &raw.key,
                     raw.revision,
                     parsed,
@@ -453,6 +456,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     validate_observability_exporter_lenient,
                     &mut stats,
                 ) {
+                    trim_fields(&mut entry.value);
                     snapshot.observability_exporters.insert(entry);
                 }
             }
@@ -480,7 +484,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
             "mcp_servers" => {
                 // An OpenAPI document that yields no tool would register a
                 // server serving nothing — rejected like a schema failure.
-                if let Some(entry) = validate_and_parse_with_semantics::<McpServer>(
+                if let Some(mut entry) = validate_and_parse_with_semantics::<McpServer>(
                     &raw.key,
                     raw.revision,
                     parsed,
@@ -489,6 +493,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     |s| s.validate_semantics(),
                     &mut stats,
                 ) {
+                    trim_fields(&mut entry.value);
                     snapshot.mcp_servers.insert(entry);
                 }
             }
@@ -517,7 +522,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                 }
             }
             "a2a_agents" => {
-                if let Some(entry) = validate_and_parse::<A2aAgent>(
+                if let Some(mut entry) = validate_and_parse::<A2aAgent>(
                     &raw.key,
                     raw.revision,
                     parsed,
@@ -525,6 +530,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     validate_a2a_agent_lenient,
                     &mut stats,
                 ) {
+                    trim_fields(&mut entry.value);
                     snapshot.a2a_agents.insert(entry);
                 }
             }
@@ -536,7 +542,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                 // rejects such rows the same way a schema failure is
                 // rejected, so a provider that could not verify anything
                 // never enters the snapshot.
-                if let Some(entry) = validate_and_parse_with_semantics::<OidcProvider>(
+                if let Some(mut entry) = validate_and_parse_with_semantics::<OidcProvider>(
                     &raw.key,
                     raw.revision,
                     parsed,
@@ -545,6 +551,7 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     |p| p.validate_semantics(),
                     &mut stats,
                 ) {
+                    trim_fields(&mut entry.value);
                     snapshot.oidc_providers.insert(entry);
                 }
             }
@@ -636,6 +643,19 @@ pub fn build_snapshot(prefixes: &PrefixSet, entries: &[RawEntry]) -> (AisixSnaps
                     &mut stats,
                 ) {
                     snapshot.id_signing_key.insert(entry);
+                }
+            }
+            "secret_stores" => {
+                if let Some(mut entry) = validate_and_parse::<SecretStore>(
+                    &raw.key,
+                    raw.revision,
+                    parsed,
+                    &value,
+                    validate_secret_store_lenient,
+                    &mut stats,
+                ) {
+                    trim_fields(&mut entry.value);
+                    snapshot.secret_stores.insert(entry);
                 }
             }
             "usage_accounting" => {
@@ -813,6 +833,7 @@ fn schema_reported_resource(row_kind: &str) -> Option<&'static str> {
         "observability_exporters" => Some("observability_exporter"),
         "models" => Some("model"),
         "rate_limit_policies" => Some("rate_limit_policy"),
+        "secret_stores" => Some("secret_store"),
         _ => None,
     }
 }
@@ -931,6 +952,7 @@ fn warn_partial_compat_deduped(key: &str, kind: &str, fields: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aisix_core::models::CredentialFields;
 
     /// The environment prefix alone — what every case below that says
     /// nothing about scopes is built on.
@@ -1193,6 +1215,90 @@ mod tests {
         assert_eq!(stats.accepted, 1);
         assert_eq!(snap.provider_keys.len(), 1);
         assert!(stats.rejections.is_empty());
+    }
+
+    /// Every kind with a credential, so that a value written straight into
+    /// `resources.yaml` works like one the control plane has saved.
+    #[test]
+    fn credentials_load_without_what_surrounds_them() {
+        let secret = "\u{feff}s-1\n";
+        let rows = [
+            (
+                "provider_keys",
+                serde_json::json!({"display_name": "k", "api_key": secret}),
+            ),
+            (
+                "guardrails",
+                serde_json::json!({"name": "g", "hook_point": "input", "kind": "lakera", "api_key": secret}),
+            ),
+            (
+                "guardrails",
+                serde_json::json!({
+                    "name": "h", "enabled": false, "hook_point": "input", "kind": "pii",
+                    "headroom": {"api_base": "http://h.test", "api_key": secret},
+                }),
+            ),
+            (
+                "observability_exporters",
+                serde_json::json!({
+                    "name": "o", "kind": "otlp_http", "endpoint": "http://o.test",
+                    "headers": {"x-key": secret},
+                }),
+            ),
+            (
+                "mcp_servers",
+                serde_json::json!({"name": "m", "url": "http://m.test", "auth_type": "bearer", "secret": secret}),
+            ),
+            (
+                "a2a_agents",
+                serde_json::json!({"name": "a", "url": "http://a.test", "auth_type": "bearer", "secret": secret}),
+            ),
+            (
+                "oidc_providers",
+                serde_json::json!({
+                    "name": "i", "issuer": "https://i.test", "audiences": ["x"],
+                    "login": {"client_id": "c", "client_secret": secret},
+                }),
+            ),
+            (
+                "secret_stores",
+                serde_json::json!({
+                    "name": "v", "type": "vault",
+                    "vault": {"address": "http://v.test", "auth": {"type": "token", "token": secret}},
+                }),
+            ),
+        ];
+        let entries: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, row))| {
+                raw(
+                    &format!("/aisix/{kind}/r-{i}"),
+                    row.to_string().as_bytes(),
+                    1,
+                )
+            })
+            .collect();
+        let (snap, stats) = build_snapshot(&env_prefixes(), &entries);
+        assert_eq!(stats.accepted, rows.len(), "{:?}", stats.rejections);
+
+        let mut found = Vec::new();
+        fn credentials<T: CredentialFields>(entry: &ResourceEntry<T>, found: &mut Vec<String>) {
+            let mut row = entry.value.clone();
+            row.visit_credentials(&mut |_, value| found.push(value.clone()));
+        }
+        credentials(&snap.provider_keys.get_by_id("r-0").unwrap(), &mut found);
+        credentials(&snap.guardrails.get_by_id("r-1").unwrap(), &mut found);
+        credentials(&snap.guardrails.get_by_id("r-2").unwrap(), &mut found);
+        credentials(
+            &snap.observability_exporters.get_by_id("r-3").unwrap(),
+            &mut found,
+        );
+        credentials(&snap.mcp_servers.get_by_id("r-4").unwrap(), &mut found);
+        credentials(&snap.a2a_agents.get_by_id("r-5").unwrap(), &mut found);
+        credentials(&snap.oidc_providers.get_by_id("r-6").unwrap(), &mut found);
+        credentials(&snap.secret_stores.get_by_id("r-7").unwrap(), &mut found);
+        assert_eq!(found, vec!["s-1"; rows.len()]);
     }
 
     #[test]

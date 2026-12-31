@@ -51,17 +51,10 @@ pub(crate) async fn plan(
         if let Some(gate) = routing.budget {
             gate.check_entry_model(&entry.value.tags, &[])?;
         }
-        let dispatch = crate::semantic::resolve(
-            state,
-            snapshot,
-            entry,
-            model_name,
-            routes,
-            &prompt(crate::semantic::InjectedBlocks::of(routing.headers)),
-            request_id,
-            routing,
-            session,
-        )
+        let prompt = prompt(crate::semantic::InjectedBlocks::of(routing.headers));
+        let dispatch = Box::pin(crate::semantic::resolve(
+            state, snapshot, entry, model_name, routes, &prompt, request_id, routing, session,
+        ))
         .await?;
         return Ok(DispatchPlan {
             attempts: dispatch.attempts,
@@ -172,8 +165,14 @@ impl DispatchPlan {
         let Some(group) = &self.group else {
             return Ok(());
         };
-        match crate::quota::reserve_semantic_group(state, snapshot, auth, &group.id, &group.value)
-            .await
+        match Box::pin(crate::quota::reserve_semantic_group(
+            state,
+            snapshot,
+            auth,
+            &group.id,
+            &group.value,
+        ))
+        .await
         {
             Ok(reserved) => {
                 request.merge(reserved);

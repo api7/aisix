@@ -19,7 +19,7 @@ use aisix_gateway::{
     BridgeCapability, BridgeError, ChatFormat, ChatMessage, EmbeddingObject, EmbeddingRequest,
     TokenInput,
 };
-use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
+use aisix_obs::{AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde::de::{SeqAccess, Visitor};
@@ -264,14 +264,13 @@ pub async fn embeddings(
         }
     };
     let model_name = body.model.clone();
-    crate::span_facts::note_request(
-        &client,
+    crate::span_facts::note_request(&client, false, || {
         Some(aisix_obs::GenAiRequestParams {
             encoding_formats: aisix_obs::genai::span_strings(body.encoding_format.as_deref()),
             embedding_dimensions: body.dimensions.map(i64::from),
             ..Default::default()
-        }),
-    );
+        })
+    });
     // One snapshot for the whole request (#941): dispatch, the terminal
     // metric emit and the usage event all read this handle instead of
     // loading their own. The request's view of config is therefore frozen
@@ -614,13 +613,7 @@ async fn dispatch(
     // (post-#932-redaction) is the prompt; the full response JSON — vectors
     // included, matching LiteLLM's logging payload — is the response, both
     // truncated at the largest cap an enabled exporter wants.
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
     // The name the caller addressed, kept before `body` is consumed below —
     // the response echoes it rather than the id the provider reports (the
     // `model_echo` contract).
@@ -1265,6 +1258,7 @@ mod tests {
             tls: None,
             listeners: Vec::new(),
             workers: None,
+            max_connections_per_worker: 2048,
         }
     }
 

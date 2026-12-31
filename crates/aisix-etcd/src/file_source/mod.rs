@@ -28,11 +28,13 @@
 //! What is this module's own is the channel: reading the file, `${VAR}`
 //! interpolation of string scalars ([`yaml`]), and the conversion to keys.
 //! A problem there — an unreadable file, invalid YAML, an entry without a
-//! UUID `id`, two entries of one kind sharing an id, an unset variable —
+//! UUID `id`, two entries of one kind sharing an id, an unset variable, a
+//! `$secret://` reference that names no store ([`secret_refs`]) —
 //! means the file cannot be turned into a set of etcd rows at all, so it
 //! fails the load as a whole: at boot the gateway does not start, and on
 //! a SIGHUP reload the previous configuration keeps serving.
 
+mod secret_refs;
 mod yaml;
 
 pub use yaml::EnvLookup;
@@ -235,6 +237,8 @@ pub fn read_str(
             "`{GLOBAL_SECTION}` must be a mapping of resource collections"
         ))),
     }
+
+    errors.extend(secret_refs::check(&entries));
 
     if errors.is_empty() {
         // Key order, as etcd returns a range: rows sharing a name then

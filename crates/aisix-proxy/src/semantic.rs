@@ -1213,6 +1213,7 @@ fn classifier_target(
                         classifier.provider_key_id
                     )
                 })?;
+            crate::dispatch::require_resolved(&pk.value).map_err(|e| e.to_string())?;
             (pk, None)
         }
     };

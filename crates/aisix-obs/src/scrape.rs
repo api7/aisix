@@ -52,9 +52,11 @@ impl Scrape {
     ///
     /// `render` is called with a sink it must feed in order; the sink
     /// returns `false` once nothing is reading any more. It runs on a
-    /// blocking thread at background priority — the exposition is
-    /// hundreds of megabytes of text at this cardinality on a core a
-    /// request worker also wants, and it is a scrape: late is fine.
+    /// blocking thread below the priority of the request workers — the
+    /// exposition is hundreds of megabytes of text at this cardinality on
+    /// a core a request worker also wants. Not at the lowest priority: the
+    /// scraper gives up after its timeout, and at 1.4% of a saturated core
+    /// a large exposition never got there in time.
     ///
     /// The render is paced by the response, so a reader that stops
     /// costs a stalled render rather than a growing buffer, and a
@@ -94,7 +96,7 @@ impl Scrape {
                     stalled: false,
                 };
                 tokio::task::spawn_blocking(move || {
-                    aisix_core::run_demoted("metrics-render", || {
+                    aisix_core::run_awaited("metrics-render", || {
                         render(&mut |piece| handover.give(Bytes::from(piece)))
                     });
                     handover.stalled
@@ -212,12 +214,11 @@ mod tests {
     /// 13.6x as long per byte on a warm registry.
     ///
     /// The handover is driven from a plain thread rather than through
-    /// `Scrape::stream`, whose renderer runs at the lowest CPU priority
-    /// there is: on a saturated runner that thread is late by whole
-    /// seconds whether it waits or polls, which says nothing about the
-    /// handover. And both sides are measured rather than assumed, since
-    /// the same runner stretches the reader's own sleeps well past
-    /// `READER_LATENCY` too.
+    /// `Scrape::stream`, whose renderer runs at a lower CPU priority than
+    /// the reader: on a saturated runner that thread is late whether it
+    /// waits or polls, which says nothing about the handover. And both
+    /// sides are measured rather than assumed, since the same runner
+    /// stretches the reader's own sleeps well past `READER_LATENCY` too.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reader_only_costs_the_render_its_own_latency() {
         const PIECES: usize = 1200;
@@ -272,6 +273,81 @@ mod tests {
             "a reader that spent {reading:?} on its own latency over {PIECES} \
              pieces then spent {waiting:?} waiting for the next piece — the \
              renderer is waiting on something other than the reader",
+        );
+    }
+
+    /// On a core that something else keeps busy, a render must get a share
+    /// that lets it finish before the scraper gives up.
+    ///
+    /// The share is what is measured, not the time a render takes: both
+    /// threads are always runnable on the same core, so the scheduler gives
+    /// them CPU time by their priorities alone, however fast the machine is
+    /// and whatever else runs on that core. The lowest priority gets 1.5% of
+    /// what the busy thread gets, the render's 10.7%.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_render_gets_a_share_of_a_busy_core() {
+        use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+
+        fn cpu_time() -> Duration {
+            let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+            Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        }
+        fn pin_to_the_first_core() {
+            let allowed = sched_getaffinity(None).expect("the cores this process may use");
+            let mut first = CpuSet::new();
+            first.set(
+                (0..CpuSet::MAX_CPU)
+                    .find(|core| allowed.is_set(*core))
+                    .expect("at least one core"),
+            );
+            sched_setaffinity(None, &first).expect("a thread may give up cores");
+        }
+
+        let busy_ns = Arc::new(AtomicU64::new(0));
+        let over = Arc::new(AtomicBool::new(false));
+        let busy = std::thread::spawn({
+            let (busy_ns, over) = (Arc::clone(&busy_ns), Arc::clone(&over));
+            move || {
+                pin_to_the_first_core();
+                while !over.load(Ordering::Relaxed) {
+                    busy_ns.store(cpu_time().as_nanos() as u64, Ordering::Relaxed);
+                }
+            }
+        });
+        let shares = Arc::new(std::sync::Mutex::new((0, 0)));
+        let body = Scrape::default().stream({
+            let (busy_ns, shares) = (Arc::clone(&busy_ns), Arc::clone(&shares));
+            move |_| {
+                pin_to_the_first_core();
+                while busy_ns.load(Ordering::Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                let (busy_before, before) = (busy_ns.load(Ordering::Relaxed), cpu_time());
+                let started = std::time::Instant::now();
+                while started.elapsed() < Duration::from_secs(1) {
+                    std::hint::spin_loop();
+                }
+                *shares.lock().unwrap() = (
+                    (cpu_time() - before).as_nanos() as u64,
+                    busy_ns.load(Ordering::Relaxed) - busy_before,
+                );
+            }
+        });
+        collect(body).await;
+        over.store(true, Ordering::Relaxed);
+        busy.join().expect("the busy thread ends");
+
+        let (render, busy) = *shares.lock().unwrap();
+        assert!(
+            render * 20 > busy,
+            "the render got {render} ns of CPU time while a busy thread on its core got {busy}",
+        );
+        assert!(
+            render * 4 < busy,
+            "the render got {render} ns of CPU time and took more than a fifth of the core \
+             from a busy thread, which got {busy}",
         );
     }
 
