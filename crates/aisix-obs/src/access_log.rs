@@ -98,6 +98,9 @@ use std::time::Duration;
 
 use crate::usage::clip_model_name;
 
+/// The target of an access log line, which is this module's path.
+pub(crate) const TARGET: &str = module_path!();
+
 /// `observability.access_log`, installed once by [`crate::init_tracing`].
 /// Checked where every access-log line is written rather than expressed
 /// as a filter directive, so no `RUST_LOG` spelling can bring the lines

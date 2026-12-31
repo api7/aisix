@@ -369,6 +369,11 @@ describe("tags from JWT claims on bearer tokens", () => {
       "the dropped-claim line",
     );
     expect(line).not.toContain("value-that-must-not-be-logged");
+    await waitForLogLine(
+      app,
+      (l) => l.includes("proxy request completed") && l.includes(res.requestId),
+      "the request's access-log line",
+    );
     expect(app.output()).not.toContain("value-that-must-not-be-logged");
   });
 
