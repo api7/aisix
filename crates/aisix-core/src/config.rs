@@ -1504,17 +1504,17 @@ pub struct MetricsConfig {
     /// this long after the key is gone. `0`, the default, keeps every series
     /// until the gateway restarts. A request counts when it ends, so this
     /// has to be longer than the longest one. Read at startup.
-    pub series_idle_secs: u64,
+    pub expire_after_idle_secs: u64,
 }
 
 impl MetricsConfig {
-    /// The shortest [`Self::series_idle_secs`]. Below a usual scrape
+    /// The shortest [`Self::expire_after_idle_secs`]. Below a usual scrape
     /// interval, a series could go before Prometheus has read it.
-    pub const SHORTEST_SERIES_IDLE_SECS: u64 = 60;
+    pub const SHORTEST_EXPIRE_AFTER_IDLE_SECS: u64 = 60;
 
-    /// [`Self::series_idle_secs`], `None` when it is off.
-    pub fn series_idle(&self) -> Option<Duration> {
-        (self.series_idle_secs > 0).then(|| Duration::from_secs(self.series_idle_secs))
+    /// [`Self::expire_after_idle_secs`], `None` when it is off.
+    pub fn expire_after_idle(&self) -> Option<Duration> {
+        (self.expire_after_idle_secs > 0).then(|| Duration::from_secs(self.expire_after_idle_secs))
     }
 }
 
@@ -2944,13 +2944,13 @@ impl Config {
                 "observability.metrics.prometheus.addr invalid socket address: {metrics_addr}"
             )));
         }
-        let series_idle = self.observability.metrics.series_idle_secs;
-        if (1..MetricsConfig::SHORTEST_SERIES_IDLE_SECS).contains(&series_idle) {
+        let expire_after_idle = self.observability.metrics.expire_after_idle_secs;
+        if (1..MetricsConfig::SHORTEST_EXPIRE_AFTER_IDLE_SECS).contains(&expire_after_idle) {
             return Err(BootstrapError::Config(format!(
-                "observability.metrics.series_idle_secs must be 0 (never remove a series) or \
-                 at least {} (got {series_idle}): a series could otherwise be removed before \
+                "observability.metrics.expire_after_idle_secs must be 0 (never remove a series) or \
+                 at least {} (got {expire_after_idle}): a series could otherwise be removed before \
                  Prometheus has scraped it",
-                MetricsConfig::SHORTEST_SERIES_IDLE_SECS
+                MetricsConfig::SHORTEST_EXPIRE_AFTER_IDLE_SECS
             )));
         }
         let debug = &self.observability.debug;
@@ -5441,7 +5441,7 @@ observability:
     }
 
     #[test]
-    fn series_idle_secs_is_off_or_at_least_a_minute() {
+    fn expire_after_idle_secs_is_off_or_at_least_a_minute() {
         let load = |line: &str| {
             let f = write_yaml(&format!(
                 r#"
@@ -5462,22 +5462,22 @@ observability:
         };
         for (line, idle) in [
             ("", None),
-            ("series_idle_secs: 0", None),
-            ("series_idle_secs: 60", Some(60)),
-            ("series_idle_secs: 86400", Some(86_400)),
+            ("expire_after_idle_secs: 0", None),
+            ("expire_after_idle_secs: 60", Some(60)),
+            ("expire_after_idle_secs: 86400", Some(86_400)),
         ] {
             let cfg = load(line).unwrap();
             assert_eq!(
-                cfg.observability.metrics.series_idle(),
+                cfg.observability.metrics.expire_after_idle(),
                 idle.map(Duration::from_secs),
                 "{line:?}"
             );
         }
         for refused in [1, 59] {
-            let err = load(&format!("series_idle_secs: {refused}")).unwrap_err();
+            let err = load(&format!("expire_after_idle_secs: {refused}")).unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("observability.metrics.series_idle_secs"),
+                    .contains("observability.metrics.expire_after_idle_secs"),
                 "error should name the bad field: {err}"
             );
         }

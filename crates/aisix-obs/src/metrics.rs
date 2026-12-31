@@ -1147,17 +1147,17 @@ impl Metrics {
         buckets: &HistogramBuckets,
         labels: &std::collections::BTreeMap<String, Vec<String>>,
     ) -> Result<Self, String> {
-        Self::new_with_series_idle(env_id, buckets, labels, None)
+        Self::new_with_expire_after_idle(env_id, buckets, labels, None)
     }
 
     /// Like [`Metrics::new_with_labels`], removing the series of a caller
-    /// that has not been in use for `series_idle`
-    /// (`observability.metrics.series_idle_secs`). `None` keeps them all.
-    pub fn new_with_series_idle(
+    /// that has not been in use for `expire_after_idle`
+    /// (`observability.metrics.expire_after_idle_secs`). `None` keeps them all.
+    pub fn new_with_expire_after_idle(
         env_id: &str,
         buckets: &HistogramBuckets,
         labels: &std::collections::BTreeMap<String, Vec<String>>,
-        series_idle: Option<Duration>,
+        expire_after_idle: Option<Duration>,
     ) -> Result<Self, String> {
         let selection = LabelSelection::compile(labels)?;
         // Buckets ONLY for the SLO histograms and the guardrail latency
@@ -1206,7 +1206,7 @@ impl Metrics {
                 },
                 config_labels: Mutex::new(ConfigLabelState::default()),
                 retirable: Mutex::new(HashMap::new()),
-                idle_removal: series_idle.map(|idle| IdleRemoval {
+                idle_removal: expire_after_idle.map(|idle| IdleRemoval {
                     idle,
                     next_pass: Mutex::new(std::time::Instant::now()),
                 }),
@@ -1528,7 +1528,7 @@ impl Metrics {
     }
 
     /// Remove the series of every caller that has not been in use for
-    /// `observability.metrics.series_idle_secs`, and the gauges
+    /// `observability.metrics.expire_after_idle_secs`, and the gauges
     /// [`Self::retire_stale_gauges`] retired that long ago. Does nothing
     /// while the setting is off.
     ///

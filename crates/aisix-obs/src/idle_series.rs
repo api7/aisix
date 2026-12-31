@@ -1,5 +1,5 @@
 //! Removal of the series of callers that have gone quiet
-//! (`observability.metrics.series_idle_secs`). Off by default.
+//! (`observability.metrics.expire_after_idle_secs`). Off by default.
 //!
 //! A series is judged by the caller it names, never by itself: a caller in
 //! use keeps every series it has, however long one of them went without a
@@ -281,7 +281,7 @@ mod tests {
     const IDLE: Duration = Duration::from_secs(3600);
 
     fn metrics(idle: Option<Duration>) -> Metrics {
-        Metrics::new_with_series_idle(
+        Metrics::new_with_expire_after_idle(
             "env",
             &HistogramBuckets::default(),
             &Default::default(),

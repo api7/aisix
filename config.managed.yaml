@@ -236,11 +236,13 @@ observability:
       # AISIX_OBSERVABILITY__METRICS__PROMETHEUS__ADDR.
       addr: "0.0.0.0:9090"
     # Remove the series of an API key that has had no request for this many
-    # seconds, from /metrics and from memory. 0 keeps every series until the
-    # gateway restarts; 86400 (24 hours) is recommended where keys come and
-    # go. See config.example.yaml for the full annotation. Override with
-    # AISIX_OBSERVABILITY__METRICS__SERIES_IDLE_SECS.
-    series_idle_secs: 0
+    # seconds, from /metrics and from memory. The key itself and what
+    # Prometheus has stored already are not affected. 0 keeps every series
+    # until the gateway restarts; 86400 (24 hours) is recommended where keys
+    # come and go. Restart after changing this. See config.example.yaml for
+    # the full annotation. Override with
+    # AISIX_OBSERVABILITY__METRICS__EXPIRE_AFTER_IDLE_SECS.
+    expire_after_idle_secs: 0
     # Optional User-Agent rules for client_type in usage events, observability
     # exports, and the aisix_llm_tokens_by_client_total metric. The first matching
     # regex takes precedence over built-in clients. See config.example.yaml.

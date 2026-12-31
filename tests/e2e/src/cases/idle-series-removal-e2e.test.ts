@@ -13,7 +13,7 @@ import {
   type SpawnedApp,
 } from "../harness/index.js";
 
-// `observability.metrics.series_idle_secs`: the series of an API key without a
+// `observability.metrics.expire_after_idle_secs`: the series of an API key without a
 // request for that long leave /metrics, except the gauges that show the state
 // of its limits and budget. Set to its shortest value here, a minute, which
 // every test of this file shares by running at the same time.
@@ -94,7 +94,7 @@ describe("removal of the series of idle keys", () => {
     app = await spawnApp({
       resourcesFile: resources(upstream.baseUrl, failing.baseUrl),
       workers: 2,
-      extraEnv: { AISIX_OBSERVABILITY__METRICS__SERIES_IDLE_SECS: String(IDLE_SECS) },
+      extraEnv: { AISIX_OBSERVABILITY__METRICS__EXPIRE_AFTER_IDLE_SECS: String(IDLE_SECS) },
     });
     expect(await droppedRows(app)).toEqual({ rejected: [], unknown_kinds: [] });
   });

@@ -71,13 +71,13 @@
           "request_ttft": null
         },
         "client_type_rules": [],
+        "expire_after_idle_secs": 0,
         "labels": {},
         "prometheus": {
           "addr": "0.0.0.0:9090",
           "enabled": true,
           "path": "/metrics"
-        },
-        "series_idle_secs": 0
+        }
       },
       "service_name": "aisix"
     },

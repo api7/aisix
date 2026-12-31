@@ -279,8 +279,12 @@ observability:
     # A key used again counts from 0, like a new one: `increase()` can miss
     # what it did before the first scrape. The shorter this is, the more often
     # that happens to keys that are only used now and then.
-    # Env: AISIX_OBSERVABILITY__METRICS__SERIES_IDLE_SECS=86400
-    series_idle_secs: 0
+    #
+    # Only metrics are removed, not the API key itself, nor what Prometheus has
+    # stored already. It happens in the background, up to 10 minutes after the
+    # time is over. Restart after changing this.
+    # Env: AISIX_OBSERVABILITY__METRICS__EXPIRE_AFTER_IDLE_SECS=86400
+    expire_after_idle_secs: 0
     # Optional User-Agent rules for client_type in usage events, observability
     # exports, and the aisix_llm_tokens_by_client_total metric. The first matching
     # rule takes precedence over built-in clients. `pattern` is a case-insensitive,
