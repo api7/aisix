@@ -3,6 +3,7 @@ import { createServer, type Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
+  ProxyClient,
   SeedClient,
   pickFreePort,
   spawnApp,
@@ -356,12 +357,10 @@ describe("otlp exporter knobs e2e (#519 B.2): sample_rate + content capture", ()
         const up = await exporter("otlp-raised", raised, 0);
         const down = await exporter("otlp-lowered", lowered, 1);
         await seedRouting(seed, held, "otlp-held");
-        const live = (route: string) =>
-          waitConfigPropagation(async () => {
-            const r = await chat(app, "edit-probe", { route });
-            await r.text();
-            return r.status === 200;
-          });
+        const live = (route: string) => {
+          const probe = new ProxyClient(app.proxyUrl, callerKey(route));
+          return waitConfigPropagation(async () => (await probe.listModels()).status === 200);
+        };
         // Written last, so everything before it is live once it answers.
         await seedRouting(seed, upstream, "otlp-before");
         await live("otlp-before");
@@ -391,6 +390,8 @@ describe("otlp exporter knobs e2e (#519 B.2): sample_rate + content capture", ()
         await last.text();
         const lastId = last.headers.get("x-aisix-request-id")!;
         await waitForSpan(raised, of(lastId));
+        // Stopping sends what is still queued, so what is missing now never comes.
+        await app.stop();
         expect(raised.spanAttrs.some(of(streamed))).toBe(false);
         expect(lowered.spanAttrs.some(of(lastId))).toBe(false);
       } finally {

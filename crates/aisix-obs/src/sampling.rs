@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use aisix_core::models::{ExporterKind, ObservabilityExporter};
 use aisix_core::{ResourceEntry, Rows};
+use chrono::{DateTime, Utc};
 
 use crate::otlp_http_sink::{rate_draws, sample_bucket};
 
@@ -22,7 +23,8 @@ pub struct RequestSampling {
     bucket: OnceLock<u64>,
     /// The exporters as the request found them.
     exporters: Rows<ObservabilityExporter>,
-    sse_debug: bool,
+    /// When the request arrived, if any of them has an SSE debug rule.
+    debug_at: Option<DateTime<Utc>>,
 }
 
 impl RequestSampling {
@@ -30,18 +32,14 @@ impl RequestSampling {
     pub fn at_arrival(request_id: &str, exporters: Rows<ObservabilityExporter>) -> Option<Self> {
         let enabled = || exporters.iter().filter(|e| e.value.enabled);
         enabled().next()?;
-        // What an SSE debug rule matches on, such as the model, is not known
-        // yet, and what it matches is exported whatever the rate says.
-        let mut rules = enabled().filter_map(|e| e.value.sse_debug.as_ref());
-        let sse_debug = rules.next().is_some_and(|first| {
-            let now = chrono::Utc::now();
-            first.expires_at > now || rules.any(|rule| rule.expires_at > now)
-        });
+        let debug_at = enabled()
+            .any(|e| e.value.sse_debug.is_some())
+            .then(Utc::now);
         Some(Self {
             request_id: request_id.to_owned(),
             bucket: OnceLock::new(),
             exporters,
-            sse_debug,
+            debug_at,
         })
     }
 
@@ -64,9 +62,15 @@ impl RequestSampling {
     }
 
     /// Whether the request is recorded for `exporter`: its rate draws it, or
-    /// an SSE debug rule may still ask for it.
+    /// its SSE debug rule had not expired. What a rule matches on, such as the
+    /// model, is not known when the request arrives, and what it matches is
+    /// exported whatever the rate says.
     pub fn records(&self, exporter: &ResourceEntry<ObservabilityExporter>) -> bool {
-        self.draws(exporter) || (self.sse_debug && exporter.value.sse_debug.is_some())
+        self.draws(exporter)
+            || self
+                .debug_at
+                .zip(exporter.value.sse_debug.as_ref())
+                .is_some_and(|(arrived, rule)| rule.expires_at > arrived)
     }
 
     /// The enabled exporters that record the request, as it found them.
@@ -186,6 +190,12 @@ mod tests {
             debug_rule(chrono::Utc::now() - chrono::TimeDelta::hours(1)),
         );
         assert!(!arrived("req", std::slice::from_ref(&over)).records(&over));
+
+        // The live rule of another exporter does not revive it.
+        let other = ResourceEntry::new("other", live.value.clone(), 1);
+        let sampling = arrived("req", &[over.clone(), other.clone()]);
+        assert!(sampling.records(&other));
+        assert!(!sampling.records(&over));
     }
 
     #[test]

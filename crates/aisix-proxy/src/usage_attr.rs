@@ -800,7 +800,8 @@ pub(crate) async fn note_rejected_request_body(
     let Some(cap) = content_cap_for(snap, None).map(|cap| cap as usize) else {
         return;
     };
-    if let Some(captured) = capture_rejected_request_body(body, cap, request_body_limit).await {
+    let captured = capture_rejected_request_body(body, cap, request_body_limit).await;
+    if let Some(captured) = captured.filter(|_| content_cap(snap).is_some()) {
         crate::attribution::note_failure_request(captured);
     }
 }

@@ -490,6 +490,8 @@ describe("DashScope Fun-ASR native tasks", () => {
       const of = (task: string) => sampled.spans.filter(s => s.attributes["gen_ai.response.id"] === task);
       await usage(next.id);
       await waitConfigPropagation(async () => of(id).length > 0);
+      // Longer than an exporter waits for a batch to fill.
+      await new Promise((r) => setTimeout(r, 2_500));
       expect(of(next.id)).toHaveLength(0);
     } finally {
       client.ws.close();
