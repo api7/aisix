@@ -12,7 +12,7 @@
 
 use aisix_core::AppliedGuardrail;
 use aisix_gateway::{BridgeCapability, BridgeError};
-use aisix_obs::{content_capture_cap, AccessLog, CapturedContent, UsageEvent};
+use aisix_obs::{AccessLog, CapturedContent, UsageEvent};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
@@ -417,13 +417,7 @@ async fn dispatch(
     // Content capture (#700): the client-facing request body
     // (post-#932-redaction) is the prompt; the response is the image JSON
     // with its base64 replaced by a placeholder, truncated at the cap.
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
 
     let model_rl =
         crate::quota::ModelRateLimit::from_model(model_name, &model_entry.id, &model_entry.value);

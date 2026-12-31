@@ -35,7 +35,7 @@
 //! the live-relay plumbing (#998) is a follow-up, not a Phase 1 rider.
 
 use aisix_core::AppliedGuardrail;
-use aisix_obs::{content_capture_cap, CapturedContent};
+use aisix_obs::CapturedContent;
 use axum::body::Bytes;
 use axum::extract::{Multipart, State};
 use axum::http::header;
@@ -478,13 +478,7 @@ async fn dispatch(
     // binary field is represented by its sha256, text fields verbatim
     // POST-redaction (the audio convention); the response side is the
     // image JSON with its base64 replaced (the generations convention).
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
     let captured_prompt =
         crate::usage_attr::CapturedRequest::new(content_cap, || captured_edit_fields(&fields));
     if let Some(prompt) = &captured_prompt {

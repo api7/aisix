@@ -705,9 +705,16 @@ async fn record_request_telemetry<F: Future<Output = Response>>(
         .unwrap_or_default();
     let started = std::time::Instant::now();
     let surface = operation::surface_for_endpoint(endpoint);
+    // Which exporters record the request is settled here, once: everything
+    // that only an exporter reads asks this decision before it is collected.
+    let trace = request
+        .extensions()
+        .get::<std::sync::Arc<aisix_obs::RequestTraceBundle>>()
+        .cloned();
+    let sampling = usage_attr::decide_sampling(&snapshot, &request_id, trace.as_deref());
     let sse = sse_diagnostics::SseRequest::new(
         state,
-        &snapshot,
+        sampling.as_ref(),
         surface,
         &request_id,
         request.headers(),
@@ -722,11 +729,12 @@ async fn record_request_telemetry<F: Future<Output = Response>>(
         attribution::RequestAttribution::new(
             user_agent,
             client_ip::exported_header_names(&snapshot, true),
-            usage_attr::content_cap(&snapshot),
+            usage_attr::content_cap_for(&snapshot, sampling.as_deref()),
             request_id.clone(),
         )
         .started_at(started)
         .with_sse(sse)
+        .with_sampling(sampling)
         .with_downstream_tls(downstream_tls),
     );
     // The access-log line is held on the cell until the guard below finishes
@@ -761,10 +769,7 @@ async fn record_request_telemetry<F: Future<Output = Response>>(
         // Read here rather than off the `ClientContext`, which `/mcp` and
         // `/a2a` never build — a cancelled request on those routes would
         // otherwise be the only one of its family with no trace.
-        trace: request
-            .extensions()
-            .get::<std::sync::Arc<aisix_obs::RequestTraceBundle>>()
-            .cloned(),
+        trace,
         started,
     };
     let in_flight = InFlightGuard::new(
@@ -874,9 +879,8 @@ fn capture_streamed_output(
     if wire == aisix_obs::OutputWire::OpenAiResponses {
         cell.observe_responses_finish();
     }
-    let snapshot = state.snapshot.load();
-    let exporters = snapshot.observability_exporters.rows();
-    if let Some(cap) = aisix_obs::content_capture_cap(exporters.iter().map(|e| &e.value)) {
+    let cap = usage_attr::content_cap_for(&state.snapshot.load(), cell.sampling.as_deref());
+    if let Some(cap) = cap {
         cell.capture_stream_output(aisix_obs::OutputCollector::new(wire, cap as usize));
     }
 }
@@ -10411,6 +10415,88 @@ data: [DONE]\n\n",
             "{} ms",
             event.upstream_latency_ms
         );
+    }
+
+    /// What only an exporter reads is collected for a request that one of
+    /// them records, and for no other.
+    #[tokio::test]
+    async fn an_unsampled_request_collects_nothing_for_an_exporter() {
+        use axum::extract::FromRequestParts as _;
+
+        async fn collected(more: serde_json::Value) -> (bool, Option<u32>, String, bool) {
+            let mut row = serde_json::json!({
+                "name": "e", "kind": "otlp_http", "endpoint": "http://127.0.0.1:9",
+                "content_mode": "full", "content_max_bytes": 4096,
+            });
+            for (key, value) in more.as_object().unwrap() {
+                row[key] = value.clone();
+            }
+            let snap = AisixSnapshot::new();
+            let row = serde_json::from_value(row).unwrap();
+            snap.observability_exporters
+                .insert(ResourceEntry::new("e", row, 1));
+            let state = &build_state(snap, Arc::new(Hub::new()));
+            let (seen, found) = tokio::sync::oneshot::channel();
+            let handler = |request: Request<Body>| async move {
+                let (mut parts, _) = request.into_parts();
+                let client = client_ip::ClientContext::from_request_parts(&mut parts, state)
+                    .await
+                    .unwrap();
+                span_facts::note_request(&client, true, || {
+                    Some(aisix_obs::GenAiRequestParams {
+                        stream: true,
+                        seed: Some(7),
+                        ..Default::default()
+                    })
+                });
+                let request = client.trace.unwrap().span_facts(None).request.unwrap();
+                let _ = seen.send((
+                    attribution::sse_request().is_some(),
+                    usage_attr::content_cap(&state.snapshot.load()),
+                    format!("stream {} seed {:?}", request.stream, request.seed),
+                    attribution::handle().unwrap(),
+                ));
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .body(Body::empty())
+                .unwrap();
+            request_id::ensure_request_id(state, request, |request| {
+                record_request_telemetry(state, request, handler)
+            })
+            .await;
+            let (sse, cap, request, cell) = found.await.unwrap();
+            (sse, cap, request, cell.captures_stream_output())
+        }
+
+        let everything = (
+            true,
+            Some(4096),
+            "stream true seed Some(7)".to_owned(),
+            true,
+        );
+        let nothing = (false, None, "stream true seed None".to_owned(), false);
+        let debug_until = |expires_at: chrono::DateTime<chrono::Utc>| {
+            serde_json::json!({"sample_rate": 0, "sse_debug": {
+                "expires_at": expires_at, "conditions": [], "sample_rate": 1,
+                "max_requests": 1, "max_bytes": 1024,
+            }})
+        };
+        let (now, hour) = (chrono::Utc::now(), chrono::TimeDelta::hours(1));
+        for (exporter, expected) in [
+            (serde_json::json!({}), &everything),
+            (serde_json::json!({"sample_rate": 1}), &everything),
+            (serde_json::json!({"sample_rate": 0}), &nothing),
+            (debug_until(now + hour), &everything),
+            (debug_until(now - hour), &nothing),
+        ] {
+            assert_eq!(&collected(exporter.clone()).await, expected, "{exporter}");
+        }
     }
 
     /// Build a guard in its body phase, as the middleware leaves one when a

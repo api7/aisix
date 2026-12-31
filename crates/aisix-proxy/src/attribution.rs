@@ -867,6 +867,8 @@ pub(crate) struct RequestAttribution {
     /// See [`aisix_gateway::response_tap`].
     response_tap: Arc<aisix_gateway::ResponseHeaderTap>,
     pub(crate) sse: Option<Arc<crate::sse_diagnostics::SseRequest>>,
+    /// Which exporters record the request.
+    pub(crate) sampling: Option<Arc<aisix_obs::RequestSampling>>,
 }
 
 impl RequestAttribution {
@@ -915,6 +917,7 @@ impl RequestAttribution {
             arrived: self.arrived,
             response_tap: Arc::default(),
             sse: None,
+            sampling: self.sampling.clone(),
         }
     }
 
@@ -933,6 +936,14 @@ impl RequestAttribution {
             )),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_sampling(
+        mut self,
+        sampling: Option<Arc<aisix_obs::RequestSampling>>,
+    ) -> Self {
+        self.sampling = sampling;
+        self
     }
 
     pub(crate) fn with_sse(mut self, sse: Option<Arc<crate::sse_diagnostics::SseRequest>>) -> Self {
@@ -1010,6 +1021,11 @@ impl RequestAttribution {
     pub(crate) fn capture_stream_output(&self, collector: aisix_obs::OutputCollector) {
         self.lock().stream_output = Some(collector);
         self.bodies.capturing_output.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn captures_stream_output(&self) -> bool {
+        self.lock().stream_output.is_some()
     }
 
     pub(crate) fn observe_response_output(&self, data: &[u8]) {
@@ -1448,6 +1464,10 @@ pub(crate) fn current() -> Option<Resolved> {
 
 pub(crate) fn sse_request() -> Option<Arc<crate::sse_diagnostics::SseRequest>> {
     CURRENT.try_with(|a| a.sse.clone()).ok().flatten()
+}
+
+pub(crate) fn sampling() -> Option<Arc<aisix_obs::RequestSampling>> {
+    CURRENT.try_with(|a| a.sampling.clone()).ok().flatten()
 }
 
 pub(crate) fn handle() -> Option<Arc<RequestAttribution>> {

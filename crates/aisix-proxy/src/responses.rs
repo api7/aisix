@@ -16,9 +16,7 @@
 
 use aisix_core::ApiSurface;
 use aisix_gateway::{ChatFormat, ChatMessage, Role};
-use aisix_obs::{
-    content_capture_cap, AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels,
-};
+use aisix_obs::{AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels};
 use axum::extract::State;
 use axum::http::{HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
@@ -256,11 +254,11 @@ pub async fn responses(
         (Default::default(), Ok(()))
     };
     let request_id = client.request_id.clone();
-    crate::span_facts::note_request(
-        &client,
+    let stream = body.get("stream") == Some(&serde_json::Value::Bool(true));
+    crate::span_facts::note_request(&client, stream, || {
         body.is_object()
-            .then(|| aisix_obs::GenAiRequestParams::from_openai_responses(&body)),
-    );
+            .then(|| aisix_obs::GenAiRequestParams::from_openai_responses(&body))
+    });
     if let Some(trace) = &client.trace {
         if declares_additional_tools(&body) {
             trace.note_declares_additional_tools();
@@ -1443,13 +1441,7 @@ async fn responses_to_target(
     // `None` when none do (AISIX-Cloud#947). The captured prompt is the
     // client-facing request body (post-#932-redaction), not the rewritten
     // outbound one, so the log shows what the caller sent.
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
     let pk_entry = crate::dispatch::resolve_provider_key(snapshot, model)?;
     // Resolved PK id for per-PK telemetry attribution on the emitted
     // UsageEvent (AISIX-Cloud#867).
@@ -2673,13 +2665,7 @@ async fn responses_cross_provider_to_target(
     // Content capture (AISIX-Cloud#947), same contract as the verbatim
     // target: prompt = the client-facing Responses request body
     // (post-#932-redaction), gated on an exporter actually wanting content.
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
 
     let provider = model
         .provider

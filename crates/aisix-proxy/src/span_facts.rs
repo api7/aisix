@@ -206,11 +206,26 @@ fn upstream_base(
 /// Record the caller's GenAI request parameters on the request's trace
 /// bundle, for the inference span. A body that is not a JSON object (the
 /// extractor already refused anything else) records nothing.
+///
+/// `params` runs only for a request whose spans are recorded. Any other keeps
+/// just whether it streams, for readers of the bundle besides the exporters.
 pub(crate) fn note_request(
     client: &crate::client_ip::ClientContext,
-    params: Option<aisix_obs::GenAiRequestParams>,
+    stream: bool,
+    params: impl FnOnce() -> Option<aisix_obs::GenAiRequestParams>,
 ) {
-    if let (Some(trace), Some(params)) = (&client.trace, params) {
+    let Some(trace) = &client.trace else {
+        return;
+    };
+    let params = if trace.sampling().is_some_and(|s| s.records_spans()) {
+        params()
+    } else {
+        stream.then(|| aisix_obs::GenAiRequestParams {
+            stream,
+            ..Default::default()
+        })
+    };
+    if let Some(params) = params {
         trace.set_genai_request(params);
     }
 }

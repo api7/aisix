@@ -437,6 +437,51 @@ pub(crate) fn live_exporters(
     state.snapshot.load().observability_exporters.rows()
 }
 
+/// Decide which exporters record the request `trace` belongs to, now that it
+/// has arrived. `None` when no exporter is enabled.
+pub(crate) fn decide_sampling(
+    snap: &AisixSnapshot,
+    request_id: &str,
+    trace: Option<&aisix_obs::RequestTraceBundle>,
+) -> Option<Arc<aisix_obs::RequestSampling>> {
+    let exporters = snap.observability_exporters.rows();
+    let sampling = Arc::new(aisix_obs::RequestSampling::at_arrival(
+        request_id, exporters,
+    )?);
+    if let Some(trace) = trace {
+        trace.set_sampling(Arc::clone(&sampling));
+    }
+    Some(sampling)
+}
+
+/// The [`live_exporters`], or none of them when no enabled one records the
+/// request `sampling` was decided for: it is then served as if no exporter
+/// were configured.
+fn recording_exporters(
+    state: &ProxyState,
+    snap: &AisixSnapshot,
+    sampling: Option<&aisix_obs::RequestSampling>,
+) -> aisix_core::Rows<aisix_core::ObservabilityExporter> {
+    let exporters = live_exporters(state, snap);
+    if recorded_by(&exporters, sampling).any(|e| e.enabled) {
+        exporters
+    } else {
+        aisix_core::Rows::default()
+    }
+}
+
+/// The exporters that record the request `sampling` was decided for, every
+/// one of them without a decision.
+fn recorded_by<'a>(
+    exporters: &'a [Arc<ResourceEntry<aisix_core::ObservabilityExporter>>],
+    sampling: Option<&'a aisix_obs::RequestSampling>,
+) -> impl Iterator<Item = &'a aisix_core::ObservabilityExporter> {
+    exporters
+        .iter()
+        .filter(move |e| sampling.is_none_or(|sampling| sampling.records(e)))
+        .map(|e| &e.value)
+}
+
 /// Total token cost of a request as committed against TPM/TPD rate limits
 /// (and reported as the prometheus usage total): prompt + completion +
 /// Anthropic cache creation/read. Anthropic reports cache tokens as counters
@@ -664,9 +709,19 @@ pub(crate) fn apply_jwt_identity(
 }
 
 /// The content cap the snapshot's enabled exporters ask for, `None` when none
-/// of them runs at `content_mode: full`.
+/// of them runs at `content_mode: full` and records the current request.
 pub(crate) fn content_cap(snap: &AisixSnapshot) -> Option<u32> {
-    aisix_obs::content_capture_cap(snap.observability_exporters.rows().iter().map(|e| &e.value))
+    content_cap_for(snap, crate::attribution::sampling().as_deref())
+}
+
+/// [`content_cap`] for a request whose cell is out of reach, or without
+/// `sampling` whatever request it is.
+pub(crate) fn content_cap_for(
+    snap: &AisixSnapshot,
+    sampling: Option<&aisix_obs::RequestSampling>,
+) -> Option<u32> {
+    let exporters = snap.observability_exporters.rows();
+    aisix_obs::content_capture_cap(recorded_by(&exporters, sampling))
 }
 
 /// The request side of a content capture, held while the upstream answers.
@@ -735,16 +790,18 @@ pub(crate) fn mask_unparsed_request(
 
 /// A route can already know its rejection before it needs the request body.
 /// Under full export, keep the available prefix without letting the read or
-/// its result change that rejection.
+/// its result change that rejection. The access log reports the size of what
+/// was read, so whether it is read does not depend on the request's sampling.
 pub(crate) async fn note_rejected_request_body(
     snap: &AisixSnapshot,
     body: axum::body::Body,
     request_body_limit: usize,
 ) {
-    let Some(cap) = content_cap(snap).map(|cap| cap as usize) else {
+    let Some(cap) = content_cap_for(snap, None).map(|cap| cap as usize) else {
         return;
     };
-    if let Some(captured) = capture_rejected_request_body(body, cap, request_body_limit).await {
+    let captured = capture_rejected_request_body(body, cap, request_body_limit).await;
+    if let Some(captured) = captured.filter(|_| content_cap(snap).is_some()) {
         crate::attribution::note_failure_request(captured);
     }
 }
@@ -1674,7 +1731,8 @@ pub(crate) fn emit_usage(
     if state.usage_sink.is_enabled() {
         event.usage_request = Some(crate::attribution::usage_request());
     }
-    let exporters = live_exporters(state, snap);
+    let sampling = trace.and_then(|trace| trace.sampling());
+    let exporters = recording_exporters(state, snap, sampling.map(Arc::as_ref));
     if exporters.is_empty() && !(terminal && crate::attribution::has_internal_calls()) {
         // The sink is the event's only reader.
         state.usage_sink.try_emit(surface.handler, event, labels);
@@ -1705,23 +1763,22 @@ pub(crate) fn emit_usage(
         },
         other => other,
     };
-    let failure_content = aisix_obs::content_capture_cap(exporters.iter().map(|e| &e.value))
-        .and_then(|cap| {
-            failure_row_content(
-                &event,
-                content,
-                upstream_body.as_ref(),
-                terminal,
-                cap as usize,
-            )
-        });
+    let recorded = || recorded_by(&exporters, sampling.map(Arc::as_ref));
+    let failure_content = aisix_obs::content_capture_cap(recorded()).and_then(|cap| {
+        failure_row_content(
+            &event,
+            content,
+            upstream_body.as_ref(),
+            terminal,
+            cap as usize,
+        )
+    });
     let content = failure_content.as_ref().or(content);
     // Export-only span facts: the request-scoped ones the bundle holds, and
     // this event's own upstream, read off the request's snapshot. Only the
     // OTLP encoder reads them, so nothing is resolved without one.
-    let facts = exporters
-        .iter()
-        .any(|e| e.value.enabled && matches!(e.value.kind, aisix_core::ExporterKind::OtlpHttp(_)))
+    let facts = recorded()
+        .any(|e| e.enabled && matches!(e.kind, aisix_core::ExporterKind::OtlpHttp(_)))
         .then(|| {
             let mut upstream = crate::span_facts::upstream_facts(
                 snap,
@@ -1753,6 +1810,7 @@ pub(crate) fn emit_usage(
             let live = state.snapshot.clone();
             let exported = Arc::clone(&event);
             let exported_content = content.cloned();
+            let sampling = sampling.cloned();
             sse_request.deliver_at_end(Box::new(move |request, downstream| {
                 let diagnostics = request.export(
                     upstream_sse.as_deref(),
@@ -1767,6 +1825,7 @@ pub(crate) fn emit_usage(
                     emission.as_ref(),
                     facts.as_ref(),
                     diagnostics.as_ref(),
+                    sampling.as_deref(),
                     exporters.iter().map(Arc::as_ref),
                 );
                 for child in children {
@@ -1787,15 +1846,18 @@ pub(crate) fn emit_usage(
                 emission.as_ref(),
                 facts.as_ref(),
                 diagnostics.as_ref(),
+                sampling.map(Arc::as_ref),
                 exporters.iter().map(Arc::as_ref),
             );
         }
     } else {
-        state.otlp_fan_out.fan_out(
+        state.otlp_fan_out.fan_out_with_sse(
             &event,
             content,
             emission.as_ref(),
             facts.as_ref(),
+            None,
+            sampling.map(Arc::as_ref),
             exporters.iter().map(Arc::as_ref),
         );
     }
@@ -1848,6 +1910,7 @@ struct InternalCallExport {
     event: Arc<UsageEvent>,
     emission: Option<aisix_obs::trace::TraceEmission>,
     facts: Option<Arc<aisix_obs::SpanFacts>>,
+    sampling: Option<Arc<aisix_obs::RequestSampling>>,
 }
 
 impl InternalCallExport {
@@ -1856,11 +1919,13 @@ impl InternalCallExport {
         fan_out: &aisix_obs::OtlpHttpFanOut,
         exporters: &[Arc<ResourceEntry<aisix_core::ObservabilityExporter>>],
     ) {
-        fan_out.fan_out(
+        fan_out.fan_out_with_sse(
             &self.event,
             None,
             self.emission.as_ref(),
             self.facts.as_ref(),
+            None,
+            self.sampling.as_deref(),
             exporters.iter().map(Arc::as_ref),
         );
     }
@@ -1888,7 +1953,8 @@ fn emit_internal_calls(
     if calls.is_empty() {
         return deferred;
     }
-    let exporters = live_exporters(state, snap);
+    let sampling = trace.and_then(|trace| trace.sampling());
+    let exporters = recording_exporters(state, snap, sampling.map(Arc::as_ref));
     for mut call in calls {
         let provider_key_id = std::mem::take(&mut call.provider_key_id);
         let attributable = call.dispatched && !call.caller_credential;
@@ -1920,11 +1986,8 @@ fn emit_internal_calls(
         if exporters.is_empty() {
             continue;
         }
-        let facts = exporters
-            .iter()
-            .any(|e| {
-                e.value.enabled && matches!(e.value.kind, aisix_core::ExporterKind::OtlpHttp(_))
-            })
+        let facts = recorded_by(&exporters, sampling.map(Arc::as_ref))
+            .any(|e| e.enabled && matches!(e.kind, aisix_core::ExporterKind::OtlpHttp(_)))
             .then(|| {
                 std::sync::Arc::new(aisix_obs::SpanFacts {
                     upstream: crate::span_facts::upstream_facts(
@@ -1940,6 +2003,7 @@ fn emit_internal_calls(
             event: Arc::new(event),
             emission,
             facts,
+            sampling: sampling.cloned(),
         };
         if defer_export {
             deferred.push(export);

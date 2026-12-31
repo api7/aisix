@@ -26,6 +26,7 @@ pub mod metrics;
 pub mod otlp_http_sink;
 pub mod output;
 mod prometheus;
+mod sampling;
 mod scrape;
 pub mod sink;
 pub mod sse_diagnostics;
@@ -58,6 +59,7 @@ pub use otlp_http_sink::{content_capture_cap, OtlpHttpFanOut, OtlpSink};
 pub use output::{
     responses_finish_reason, OutputCapture, OutputCollector, OutputWire, ResponsesFinishObserver,
 };
+pub use sampling::RequestSampling;
 pub use sink::{
     AliyunSlsSink, BatchUnit, CapturedContent, ChannelKey, DatadogSink, EventBatch,
     ExporterPipelines, IdempotencyMarker, IdempotencyScheme, ObservabilitySink, OrderingScope,

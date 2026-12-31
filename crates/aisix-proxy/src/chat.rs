@@ -22,9 +22,7 @@ use aisix_core::models::{CacheScope, SemanticCacheConfig};
 use aisix_core::{AisixSnapshot, AppliedGuardrail};
 use aisix_gateway::{BridgeError, ChatFormat, ChatResponse};
 use aisix_guardrails::GuardrailVerdict;
-use aisix_obs::{
-    content_capture_cap, AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels,
-};
+use aisix_obs::{AccessLog, CapturedContent, LatencyLabels, UsageEvent, UsageLabels};
 use axum::extract::State;
 use axum::http::HeaderValue;
 use axum::response::sse::{Event, Sse};
@@ -436,7 +434,7 @@ pub(crate) async fn serve(
     let request_id = client.request_id.clone();
     let api_key_id = auth.entry.id.clone();
     let model_name = req.model().to_owned();
-    crate::span_facts::note_request(client, Some(req.params()));
+    crate::span_facts::note_request(client, req.is_streaming(), || Some(req.params()));
 
     // Filled by `dispatch` once the per-request guardrail chain resolves;
     // read below to attach `applied_guardrails` to the telemetry event on
@@ -1926,13 +1924,7 @@ async fn dispatch(
     // Largest content cap any enabled content-capturing exporter wants, or
     // `None` when none do — computed once so each response path (cache hit /
     // upstream) only captures when an exporter actually consumes it.
-    let content_cap = content_capture_cap(
-        snapshot
-            .observability_exporters
-            .rows()
-            .iter()
-            .map(|e| &e.value),
-    );
+    let content_cap = crate::usage_attr::content_cap(snapshot);
     let virtual_entry =
         crate::model_resolve::resolve_model(snapshot, req.model()).ok_or_else(|| {
             DispatchFailure::new(

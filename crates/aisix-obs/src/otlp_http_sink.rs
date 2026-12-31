@@ -61,6 +61,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use crate::metrics::Metrics;
+use crate::sampling::RequestSampling;
 use crate::sink::is_mcp;
 use crate::sink::{
     build_object_store_sink, resolve_datadog_credential, resolve_sls_credential, AliyunSlsSink,
@@ -366,9 +367,13 @@ impl OtlpHttpFanOut {
     ) where
         I: IntoIterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
     {
-        self.fan_out_with_sse(event, content, trace, facts, None, exporters);
+        self.fan_out_with_sse(event, content, trace, facts, None, None, exporters);
     }
 
+    /// `sampling` is the decision taken when the request arrived. Without one
+    /// (a record that belongs to no request, such as a batch's), the current
+    /// rate decides on the event's own id.
+    #[allow(clippy::too_many_arguments)]
     pub fn fan_out_with_sse<'a, I>(
         &self,
         event: &Arc<UsageEvent>,
@@ -376,6 +381,7 @@ impl OtlpHttpFanOut {
         trace: Option<&crate::trace::TraceEmission>,
         facts: Option<&Arc<crate::genai::SpanFacts>>,
         sse: Option<&SseExport>,
+        sampling: Option<&RequestSampling>,
         exporters: I,
     ) where
         I: IntoIterator<Item = &'a ResourceEntry<ObservabilityExporter>>,
@@ -407,15 +413,17 @@ impl OtlpHttpFanOut {
 
             let capture = sse.and_then(|sse| sse.capture(entry));
 
-            // Per-request sampling (#519 B.2), decided before any pipeline
-            // work, so an unsampled request enqueues nothing for THIS exporter
-            // (other exporters in the loop still see the event). Deterministic
-            // on `request_id`, so every attempt span of one request drops or
-            // ships together.
+            // Per-request sampling (#519 B.2), before any pipeline work, so an
+            // unsampled request enqueues nothing for THIS exporter (other
+            // exporters in the loop still see the event). One decision holds
+            // for every event of a request, so all its attempt spans drop or
+            // ship together.
             if let ExporterKind::OtlpHttp(cfg) = &exp.kind {
-                if !capture.as_ref().is_some_and(|(_, mode, _)| mode.is_full())
-                    && !otlp_should_sample(cfg.sample_rate, &event.request_id)
-                {
+                let drawn = match sampling {
+                    Some(sampling) => sampling.draws(entry),
+                    None => otlp_should_sample(cfg.sample_rate, &event.request_id),
+                };
+                if !drawn && !capture.as_ref().is_some_and(|(_, mode, _)| mode.is_full()) {
                     continue;
                 }
             }
@@ -663,7 +671,13 @@ fn sample_salt() -> u64 {
 /// Note this samples per REQUEST, not per caller: a caller that reuses one id
 /// across many requests still gets one decision for all of them, so a heavily
 /// id-reusing client can skew what fraction of total traffic an exporter sees.
-fn otlp_should_sample(rate: Option<f64>, request_id: &str) -> bool {
+pub(crate) fn otlp_should_sample(rate: Option<f64>, request_id: &str) -> bool {
+    rate_draws(rate, || sample_bucket(request_id))
+}
+
+/// Whether `rate` draws the request whose [`sample_bucket`] is `bucket`,
+/// which is asked for only when the rate leaves it open.
+pub(crate) fn rate_draws(rate: Option<f64>, bucket: impl FnOnce() -> u64) -> bool {
     let rate = rate.unwrap_or(1.0);
     if rate >= 1.0 {
         return true;
@@ -672,7 +686,11 @@ fn otlp_should_sample(rate: Option<f64>, request_id: &str) -> bool {
         return false;
     }
     let threshold = (rate * SAMPLE_PRECISION as f64).round() as u64;
-    salted_request_hash(request_id) % SAMPLE_PRECISION < threshold
+    bucket() < threshold
+}
+
+pub(crate) fn sample_bucket(request_id: &str) -> u64 {
+    salted_request_hash(request_id) % SAMPLE_PRECISION
 }
 
 fn sse_debug_should_sample(rate: f64, hash: u64) -> bool {
@@ -2334,6 +2352,7 @@ mod tests {
             None,
             None,
             Some(&observed),
+            None,
             [&ResourceEntry::new("disabled", exporter, 1)],
         );
         assert!(fan_out.exporter_stats().is_empty());
