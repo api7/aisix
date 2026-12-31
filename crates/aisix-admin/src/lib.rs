@@ -1728,6 +1728,8 @@ mod tests {
                 addr: "0.0.0.0:9090".into(),
             },
             empty_models_status(),
+            Arc::new(|| true),
+            Arc::default(),
         );
         for uri in ["/metrics", "/status/ready"] {
             let resp = run(
