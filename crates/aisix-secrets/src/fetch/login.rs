@@ -33,6 +33,11 @@ pub(super) const LOGIN_TIMEOUT: Duration = Duration::from_secs(8);
 /// seconds, and an [`Instant`] cannot be moved by all of them.
 pub(super) const MAX_LIFETIME: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
 
+/// How often a store whose login is not repeated for longer than this is
+/// looked at all the same, which costs no request: a login of another store may
+/// have been accepted.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
+
 /// How long something lasts that a service says lasts `seconds`.
 pub(super) fn lifetime(seconds: u64) -> Duration {
     Duration::from_secs(seconds).min(MAX_LIFETIME)
@@ -157,6 +162,17 @@ impl<T: Service> SignedIn<T> {
             .unwrap_or_else(|_| Err(SecretError::broke_off()))
     }
 
+    async fn session_or_look_again(
+        &self,
+        refused: Option<&T::Session>,
+    ) -> Result<T::Session, SecretError> {
+        self.session(refused).await.map_err(|mut failed| {
+            let soon = Instant::now() + LOOK_AGAIN;
+            failed.retry_at = failed.retry_at.map(|at| at.min(soon));
+            failed
+        })
+    }
+
     /// What there is without waiting: a session, whose replacement is started
     /// when it is due, or why there can be none yet.
     fn held(&self, refused: Option<&T::Session>) -> Option<Result<T::Session, SecretError>> {
@@ -245,7 +261,7 @@ pub(super) async fn bounded<L>(
 impl<T: Service> SecretFetcher for SignedIn<T> {
     async fn fetch(&self, name: &str) -> Result<SecretValue, SecretError> {
         let class = |read: &Result<SecretValue, SecretError>| read.as_ref().err().map(|e| e.class);
-        let session = self.session(None).await?;
+        let session = self.session_or_look_again(None).await?;
         let mut read = self.service.read(name, &session).await;
         let log_in_again = self.service.can_log_in_again()
             && match class(&read) {
@@ -254,7 +270,7 @@ impl<T: Service> SecretFetcher for SignedIn<T> {
                 _ => false,
             };
         if log_in_again {
-            let session = self.session(Some(&session)).await?;
+            let session = self.session_or_look_again(Some(&session)).await?;
             read = self.service.read(name, &session).await;
         }
         // Any other failure does not tell whether it may be read by now.

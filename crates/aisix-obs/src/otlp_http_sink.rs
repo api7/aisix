@@ -263,8 +263,9 @@ impl OtlpHttpFanOut {
         let fingerprint = match &exp.kind {
             ExporterKind::OtlpHttp(cfg) => {
                 fingerprint_otlp(cfg)
-                    ^ (exp.unresolved_secret.as_ref())
-                        .map_or(0, |reason| fnv1a_64(reason.to_string().as_bytes()))
+                    ^ exp.unresolved_secret.as_ref().map_or(0, |reason| {
+                        fnv1a_64(reason.to_string().as_bytes()) ^ record_contents(exp)
+                    })
             }
             ExporterKind::AliyunSls(cfg) => fingerprint_sls(cfg),
             ExporterKind::ObjectStore(cfg) => fingerprint_object_store(cfg, sse_raw),
@@ -4662,5 +4663,70 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(f.exporter_stats()["traces"].sent, 0);
+    }
+
+    /// What an exporter captures is edited while its credential is missing.
+    #[tokio::test]
+    async fn events_captured_by_other_settings_are_not_kept() {
+        let receiver = wiremock::MockServer::builder().start().await;
+        let row = |settings: &serde_json::Value, unresolved: bool| {
+            let mut config = serde_json::json!({
+                "name": "traces", "kind": "otlp_http", "endpoint": receiver.uri(),
+            });
+            let settings = settings.as_object().unwrap().clone();
+            config.as_object_mut().unwrap().extend(settings);
+            let mut exporter: ObservabilityExporter = serde_json::from_value(config).unwrap();
+            exporter.unresolved_secret = unresolved.then(|| UnresolvedSecret {
+                store: "vault".into(),
+                field: "headers.x-key".into(),
+                class: None,
+            });
+            aisix_core::ResourceEntry::new("id", exporter, 1)
+        };
+        let snapshot = |row| {
+            let snap = AisixSnapshot::new();
+            snap.observability_exporters.insert(row);
+            snap
+        };
+        let plain = serde_json::json!({});
+        for before in [
+            serde_json::json!({"content_mode": "full"}),
+            serde_json::json!({"request_headers": ["x-a"]}),
+        ] {
+            receiver.reset().await;
+            wiremock::Mock::given(wiremock::matchers::any())
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&receiver)
+                .await;
+            let old = row(&before, true);
+            let handle = SnapshotHandle::new(snapshot(old.clone()));
+            let f = OtlpHttpFanOut::new();
+            let (_cancel, cancel) = tokio::sync::watch::channel(false);
+            tokio::spawn(f.clone().reap_on_config_change(handle.clone(), cancel));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let emit = |row: &ResourceEntry<ObservabilityExporter>, id: &str| {
+                let mut event = sample_event();
+                event.request_id = id.into();
+                f.fan_out(&Arc::new(event), None, None, None, [row]);
+            };
+            emit(&old, "kept-before-the-edit");
+            handle.store(snapshot(row(&plain, true)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            emit(&row(&plain, true), "after-the-edit");
+            emit(&old, "of-a-request-from-before");
+            handle.store(snapshot(row(&plain, false)));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while f.exporter_stats()["traces"].sent == 0 {
+                assert!(std::time::Instant::now() < deadline, "not delivered");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            f.shutdown().await;
+            let requests = receiver.received_requests().await.unwrap();
+            let sent = (requests.iter())
+                .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+                .collect::<String>();
+            assert!(sent.contains("after-the-edit"), "{sent}");
+            assert!(!sent.contains("before"), "{sent}");
+        }
     }
 }

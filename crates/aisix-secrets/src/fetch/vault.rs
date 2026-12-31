@@ -877,7 +877,9 @@ mod tests {
         };
         let (one, two) = (store(false), store(false));
         assert_eq!(read(&one).await, Err("auth_failed"));
-        assert_eq!(read(&two).await, Err("auth_failed"));
+        // The resolver reads again when the error says so.
+        let retry_at = two.fetch("openai").await.unwrap_err().retry_at.unwrap();
+        assert!(retry_at <= Instant::now() + Duration::from_secs(60));
         elapse(1).await;
         assert_eq!(read(&store(true)).await.unwrap(), "a");
         assert_eq!(read(&one).await.unwrap(), "a");
