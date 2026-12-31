@@ -520,6 +520,7 @@ describe("a store that is down", () => {
     await vault.write(name, { key: "collector-key" });
     const outage = await startEtcdRelay(vault.address);
     const collector = await startOpenAiUpstream();
+    upstream ??= await startOpenAiUpstream();
     try {
       const app = await spawnApp({ extra: { secrets: { startup_wait_seconds: 1 } } });
       apps.push(app);
@@ -535,7 +536,8 @@ describe("a store that is down", () => {
       const key = await seed.createProviderKey({ display_name: "k", api_base: `${upstream.baseUrl}/v1`, api_key: "sk" });
       await seed.createModel({ display_name: "m", provider: "openai", model_name: "gpt", provider_key_id: key.id });
       await seed.createApiKey({ key_hash: keyHash(CALLER), allowed_models: ["m"] });
-      await waitConfigPropagation(async () => (await chat(app, "m")).status === 200);
+      const models = () => fetch(`${app.proxyUrl}/v1/models`, { headers: { authorization: `Bearer ${CALLER}` } });
+      await waitConfigPropagation(async () => (await models()).status === 200);
 
       const requests: string[] = [];
       for (let i = 0; i < 4; i++) {
@@ -553,6 +555,7 @@ describe("a store that is down", () => {
       const received = () => collector.receivedRequests.map((r) => r.body).join("\n");
       await waitConfigPropagation(async () => requests.every((id) => received().includes(id)), REFRESHED_MS);
       expect(new Set(collector.receivedRequests.map((r) => r.headers["x-collector"]))).toEqual(new Set(["collector-key"]));
+      await waitForLogLine(app, (l) => l.includes("the sink has no credential yet"), "the warning");
       const output = app.output().split("\n");
       expect(output.filter((l) => l.includes("the sink has no credential yet"))).toHaveLength(1);
       expect(output.filter((l) => l.includes("dropped"))).toEqual([]);
@@ -610,8 +613,10 @@ describe("an AppRole login that Vault refuses", () => {
     upstream = await startOpenAiUpstream();
     app = await spawnApp({ extra: { secrets: { file_dir: dir } }, logLevel: "info" });
     const seed = new SeedClient(etcd, app.etcdPrefix);
+    // Refreshed so rarely that every further read of a store has a cause here.
     const approle = (name: string, secret_id: string, extra: Record<string, unknown> = {}) => ({
       ...store(name, vault.address, { type: "approle", role_id, secret_id, mount: base }),
+      refresh_interval_seconds: 3600,
       ...extra,
     });
     const one = randomUUID();
@@ -637,8 +642,8 @@ describe("an AppRole login that Vault refuses", () => {
 
     // Any edit of the store tries once more, which makes two refusals; the
     // third, made here, locks the role.
-    await seed.update("secret_stores", one, approle("one", "$secret://file/secret-id", { refresh_interval_seconds: 40 }));
-    await new Promise((done) => setTimeout(done, 5_000));
+    await seed.update("secret_stores", one, approle("one", "$secret://file/secret-id", { refresh_interval_seconds: 3000 }));
+    await waitMetric(app, "aisix_secret_fetches_total", { store: "one", result: "auth_failed" }, (n) => n === 2);
     expect(await locked()).toBe(false);
     expect((await refusedLogin()).status).toBe(400);
     expect(await locked()).toBe(true);

@@ -42,6 +42,9 @@ struct Running {
     /// Hash of the exporter's delivery-relevant config. A change rebuilds the
     /// pipeline (old stops, new starts).
     fingerprint: u64,
+    /// What its records hold. Those kept for want of a credential go only to
+    /// a sink that takes the same.
+    contents: u64,
     handle: SinkHandle,
     sink: watch::Sender<Arc<dyn ObservabilitySink>>,
     cancel: watch::Sender<Option<Instant>>,
@@ -135,21 +138,25 @@ impl ExporterPipelines {
         fingerprint: u64,
         build: impl FnOnce() -> Arc<dyn ObservabilitySink>,
     ) -> SinkHandle {
-        self.get_or_create_if(key, key, fingerprint, || true, build)
+        self.get_or_create_if(key, key, fingerprint, |_| true, || (build(), 0))
             .expect("admitted unconditionally")
     }
 
     /// As [`Self::get_or_create`], but a pipeline is (re)started only when
     /// `admit` holds. `admit` runs under the same lock as [`Self::retain`],
     /// so a caller that judges liveness from state published before a
-    /// `retain` cannot start a pipeline that `retain` has already stopped.
+    /// `retain` cannot start a pipeline that `retain` has already stopped. It
+    /// is told whether the running pipeline keeps records for want of a
+    /// credential, which any sink it admits would be handed. `build` also
+    /// says what records the sink takes: when that differs, the kept ones are
+    /// dropped with the old pipeline.
     pub fn get_or_create_if(
         &self,
         key: &str,
         name: &str,
         fingerprint: u64,
-        admit: impl FnOnce() -> bool,
-        build: impl FnOnce() -> Arc<dyn ObservabilitySink>,
+        admit: impl FnOnce(bool) -> bool,
+        build: impl FnOnce() -> (Arc<dyn ObservabilitySink>, u64),
     ) -> Option<SinkHandle> {
         let mut running = self.running.lock();
         if let Some(existing) = running.get(key) {
@@ -157,13 +164,15 @@ impl ExporterPipelines {
                 return Some(existing.handle.clone());
             }
         }
-        if !admit() {
+        if !admit(running.get(key).is_some_and(Running::lacks_credential)) {
             return None;
         }
-        let sink = build();
+        let (sink, contents) = build();
         // One that has delivered nothing for want of a credential goes on with
         // the records it kept.
-        if let Some(waiting) = running.get_mut(key).filter(|r| r.lacks_credential()) {
+        if let Some(waiting) = (running.get_mut(key))
+            .filter(|running| running.lacks_credential() && running.contents == contents)
+        {
             waiting.handle.rename(name);
             waiting.name = name.to_string();
             waiting.fingerprint = fingerprint;
@@ -188,6 +197,7 @@ impl ExporterPipelines {
             Running {
                 name: name.to_string(),
                 fingerprint,
+                contents,
                 handle: handle.clone(),
                 sink,
                 cancel: cancel_tx,
@@ -668,8 +678,8 @@ mod tests {
                 "a",
                 name,
                 fingerprint,
-                || true,
-                locked(name, missing, &delivered),
+                |_| true,
+                || (locked(name, missing, &delivered)(), 0),
             )
             .unwrap()
         };

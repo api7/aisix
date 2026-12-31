@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 use url::Url;
 
-use super::login::{lifetime, Login, Service, SignedIn, LOGIN_TIMEOUT};
+use super::login::{bounded, lifetime, Login, Service, SignedIn, LOGIN_TIMEOUT, MAX_LIFETIME};
 use super::{denied, read_body, unexpected, SecretError, SecretFetcher, SecretValue};
 
 const SERVICE_ACCOUNT_TOKEN: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -51,22 +51,27 @@ impl Refusal {
     }
 }
 
-/// How the last login ended, locked during one.
-type LastLogin = Arc<tokio::sync::Mutex<Option<Refusal>>>;
+/// How the logins with one credential ended.
+#[derive(Default)]
+struct SharedLogin {
+    /// The last one, when it was refused. Locked during a login.
+    refusal: tokio::sync::Mutex<Option<Refusal>>,
+    accepted: Mutex<Option<Instant>>,
+}
 
 /// The AppRole logins of a gateway's stores. Vault counts refusals by role, so
 /// stores that log in with the same credential share one attempt.
 #[derive(Default)]
-pub(crate) struct AppRoleLogins(Mutex<HashMap<AppRoleLogin, LastLogin>>);
+pub(crate) struct AppRoleLogins(Mutex<HashMap<AppRoleLogin, Arc<SharedLogin>>>);
 
 impl AppRoleLogins {
-    fn of(&self, login: AppRoleLogin) -> LastLogin {
+    fn of(&self, login: AppRoleLogin) -> Arc<SharedLogin> {
         let mut logins = self.0.lock().expect("AppRole logins");
         // A refusal outlives the store: one that is deleted and written
         // again has the same credential.
-        logins.retain(|_, last| {
-            Arc::strong_count(last) > 1
-                || (last.try_lock())
+        logins.retain(|_, shared| {
+            Arc::strong_count(shared) > 1
+                || (shared.refusal.try_lock())
                     .is_ok_and(|last| last.as_ref().is_some_and(|refusal| !refusal.is_over()))
         });
         Arc::clone(logins.entry(login).or_default())
@@ -78,8 +83,8 @@ pub(super) struct Vault {
     config: VaultStoreConfig,
     address: Url,
     service_account_token: PathBuf,
-    /// For an AppRole login: how the last one with its credential ended.
-    last_login: Option<LastLogin>,
+    /// For an AppRole login.
+    shared_login: Option<Arc<SharedLogin>>,
     /// Set when the store was edited: only a refusal of a login started since
     /// then counts, as the edit may come with a repair of the role.
     edited: Option<Instant>,
@@ -191,7 +196,7 @@ impl Vault {
             config: config.clone(),
             address,
             service_account_token,
-            last_login: None,
+            shared_login: None,
             edited: edited.then(Instant::now),
         };
         if let VaultAuth::Approle {
@@ -208,7 +213,7 @@ impl Vault {
                 role_id: role_id.clone(),
                 secret_id: secret_id.clone(),
             };
-            vault.last_login = Some(logins.of(login));
+            vault.shared_login = Some(logins.of(login));
         }
         Ok(vault)
     }
@@ -481,21 +486,39 @@ impl Service for Vault {
         !matches!(self.config.auth, VaultAuth::Token { .. })
     }
 
+    /// An AppRole login has its own limit, which does not count the wait for
+    /// the other stores' logins.
+    async fn login_timeout(&self) -> Duration {
+        match self.shared_login {
+            Some(_) => MAX_LIFETIME,
+            None => LOGIN_TIMEOUT,
+        }
+    }
+
+    fn accepted_since(&self, failed: Instant) -> bool {
+        (self.shared_login.as_ref())
+            .and_then(|shared| *shared.accepted.lock().expect("AppRole login"))
+            .is_some_and(|accepted| accepted > failed)
+    }
+
     async fn sign_in(&self) -> Result<Login<Token>, SecretError> {
-        let Some(last_login) = &self.last_login else {
+        let Some(shared) = &self.shared_login else {
             return self.log_in().await;
         };
-        let mut last_login = last_login.lock().await;
-        let refusal = (last_login.as_ref())
+        let mut last = shared.refusal.lock().await;
+        let refusal = (last.as_ref())
             .filter(|refusal| !refusal.is_over())
             .filter(|refusal| self.edited.is_none_or(|edited| refusal.asked >= edited));
         if let Some(refusal) = refusal {
             return Err(refusal.error.clone());
         }
         let asked = Instant::now();
-        let login = self.log_in().await;
+        let login = bounded(LOGIN_TIMEOUT, self.log_in()).await;
+        if login.is_ok() {
+            *shared.accepted.lock().expect("AppRole login") = Some(Instant::now());
+        }
         let refused = login.as_ref().err().filter(|e| e.retry_at.is_some());
-        *last_login = refused.cloned().map(|error| Refusal { asked, error });
+        *last = refused.cloned().map(|error| Refusal { asked, error });
         login
     }
 
@@ -826,6 +849,61 @@ mod tests {
             let other = json!({"type": "approle", "role_id": "r", "secret_id": "other"});
             assert_eq!(read(&store(other, false)).await, Err("auth_failed"));
             assert_eq!(requests(&server, LOGIN).await, 4);
+        }
+    }
+
+    /// One store was edited after the role was repaired in Vault.
+    #[tokio::test]
+    async fn an_accepted_credential_ends_the_wait_of_the_other_stores() {
+        let server = MockServer::builder().start().await;
+        Mock::given(path(LOGIN))
+            .respond_with(refused(400, "invalid role or secret ID"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(LOGIN))
+            .respond_with(login("t", 300))
+            .mount(&server)
+            .await;
+        Mock::given(path(SECRET))
+            .respond_with(secret("a"))
+            .mount(&server)
+            .await;
+        let logins = AppRoleLogins::default();
+        let store = |edited| {
+            let config = config(&server, approle());
+            let vault = Vault::new(&config, "/nonexistent".into(), &logins, edited);
+            super::fetcher(vault.unwrap())
+        };
+        let (one, two) = (store(false), store(false));
+        assert_eq!(read(&one).await, Err("auth_failed"));
+        assert_eq!(read(&two).await, Err("auth_failed"));
+        elapse(1).await;
+        assert_eq!(read(&store(true)).await.unwrap(), "a");
+        assert_eq!(read(&one).await.unwrap(), "a");
+        assert_eq!(read(&two).await.unwrap(), "a");
+    }
+
+    #[tokio::test]
+    async fn stores_wait_for_each_others_login_without_a_timeout() {
+        let server = MockServer::builder().start().await;
+        Mock::given(path(LOGIN))
+            .respond_with(login("t", 300).set_delay(LOGIN_TIMEOUT * 2 / 5))
+            .mount(&server)
+            .await;
+        Mock::given(path(SECRET))
+            .respond_with(secret("a"))
+            .mount(&server)
+            .await;
+        let logins = AppRoleLogins::default();
+        let reads = (0..3).map(|_| {
+            let config = config(&server, approle());
+            let vault = Vault::new(&config, "/nonexistent".into(), &logins, false);
+            let store = super::fetcher(vault.unwrap());
+            async move { read(&store).await }
+        });
+        for read in futures::future::join_all(reads).await {
+            assert_eq!(read.unwrap(), "a");
         }
     }
 
