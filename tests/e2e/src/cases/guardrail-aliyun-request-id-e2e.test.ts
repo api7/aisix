@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import {
   EtcdClient,
   SeedClient,
+  outputUpTo,
   pickFreePort,
   spawnApp,
   startOpenAiUpstream,
@@ -344,8 +345,9 @@ describe("aliyun guardrail e2e: upstream RequestId is preserved and correlatable
     expect(line).toContain(`aliyun_code=200`);
 
     // #153: Aliyun echoes the offending text back; it must not reach a log.
-    expect(app.output()).not.toContain(RISK_WORDS);
-    expect(app.output()).not.toContain("RiskPositions");
+    const output = await outputUpTo(app, res);
+    expect(output).not.toContain(RISK_WORDS);
+    expect(output).not.toContain("RiskPositions");
   });
 
   test("streamed output block: the SSE generator keeps the request span", async (ctx) => {

@@ -10,6 +10,7 @@ import {
   startMockSls,
   startOpenAiUpstream,
   waitConfigPropagation,
+  waitForLogLine,
   waitForSlsLog,
   type MockSls,
   type OpenAiUpstream,
@@ -1816,6 +1817,8 @@ describe("Vertex Gemini: generated images on chat completions", () => {
 
       await expect.poll(() => JSON.stringify(otlp!.spans).includes(`${tag}-failed`), { timeout: 10_000 }).toBe(true);
       expect(JSON.stringify(otlp!.spans).includes(MARKER)).toBe(false);
+      const lastId = failed.headers.get("x-aisix-request-id")!;
+      await waitForLogLine(app!, (l) => l.includes("proxy request completed") && l.includes(lastId), "the last request's access-log line");
       expect(app!.output().includes(MARKER)).toBe(false);
     });
 
