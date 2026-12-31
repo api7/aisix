@@ -64,13 +64,28 @@ impl<T: JsonRequest> Unread<T> {
     }
 }
 
+/// Whether `content_type` is JSON, written as clients usually do.
+fn is_json(content_type: &HeaderValue) -> bool {
+    content_type == "application/json"
+        || [
+            "application/json; charset=utf-8",
+            "application/json;charset=utf-8",
+        ]
+        .iter()
+        .any(|usual| {
+            usual
+                .as_bytes()
+                .eq_ignore_ascii_case(content_type.as_bytes())
+        })
+}
+
 #[axum::async_trait]
 impl<T: JsonRequest, S: Send + Sync> FromRequest<S> for Unread<T> {
     type Rejection = JsonRejection;
 
     async fn from_request(req: Request, state: &S) -> Result<Self, JsonRejection> {
         let content_type = req.headers().get(header::CONTENT_TYPE);
-        if content_type.is_none_or(|value| value != "application/json") {
+        if !content_type.is_some_and(is_json) {
             // Another spelling, or none: axum's to judge.
             let axum::Json(value) = axum::Json::from_request(req, state).await?;
             return Ok(Self::Value(value));
@@ -149,17 +164,21 @@ mod tests {
             (b"", false),
         ];
         for (body, read) in bodies {
-            let [ours, axums] =
-                both::<aisix_gateway::ChatFormat>(Some("application/json"), body).await;
-            assert_eq!(ours, axums);
-            assert_eq!(ours.is_ok(), *read, "{}", String::from_utf8_lossy(body));
-            let [ours, axums] = both::<Value>(Some("application/json"), body).await;
-            assert_eq!(ours, axums);
+            for json in ["application/json", "application/json; charset=utf-8"] {
+                let [ours, axums] = both::<aisix_gateway::ChatFormat>(Some(json), body).await;
+                assert_eq!(ours, axums);
+                assert_eq!(ours.is_ok(), *read, "{}", String::from_utf8_lossy(body));
+                let [ours, axums] = both::<Value>(Some(json), body).await;
+                assert_eq!(ours, axums);
+            }
         }
         for (content_type, read) in [
             (Some("application/json"), true),
             (Some("Application/JSON; charset=utf-8"), true),
+            (Some("application/json;charset=UTF-8"), true),
+            (Some("application/json; charset=latin1"), true),
             (Some("application/vnd.x+json"), true),
+            (Some("application/json; charset"), false),
             (Some("text/plain"), false),
             (Some("application/jsonl"), false),
             (None, false),

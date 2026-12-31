@@ -1259,21 +1259,22 @@ pub(crate) fn upstream_body_is_sse(headers: &axum::http::HeaderMap) -> bool {
 /// that used to bound it lives only on the SSE branch. Pass the streaming
 /// budget here for that case; `None` where the request-level timeout is
 /// already in force.
-pub(crate) async fn json_body_within(
+pub(crate) fn json_body_within(
     resp: reqwest::Response,
     deadline: Option<std::time::Duration>,
     started: Instant,
-) -> Result<serde_json::Value, BridgeError> {
+) -> impl std::future::Future<Output = Result<serde_json::Value, BridgeError>> {
+    use futures::future::{Either, FutureExt};
     let read = aisix_gateway::upstream_json(resp, started);
     match deadline {
-        Some(d) => tokio::time::timeout(d, read)
-            .await
-            .map_err(|_| BridgeError::Timeout {
+        Some(d) => Either::Left(tokio::time::timeout(d, read).map(move |read| {
+            read.map_err(|_| BridgeError::Timeout {
                 elapsed_ms: d.as_millis() as u64,
                 cause: "upstream answered a streaming request with a JSON body that stalled"
                     .to_string(),
-            })?,
-        None => read.await,
+            })?
+        })),
+        None => Either::Right(read),
     }
 }
 
