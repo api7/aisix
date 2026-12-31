@@ -76,12 +76,6 @@ const FLUSH_BYTES: usize = 4 * 1024 * 1024;
 /// any other.
 pub(crate) const CAPACITY: usize = 32_768 + 16_384;
 
-/// The most bytes of several lines in one `write`: `PIPE_BUF`. A pipe takes
-/// up to that many whole or not at all, even when it is full and
-/// non-blocking, so lines written together are never cut where lines
-/// written one by one would not be.
-const BATCH_BYTES: usize = 4096;
-
 struct Shared {
     queue: ArrayQueue<Vec<u8>>,
     /// Bytes of the lines in `queue`.
@@ -150,59 +144,18 @@ impl Shared {
     }
 }
 
-/// Whole lines to go out in one `write`.
-#[derive(Default)]
-struct Batch {
-    bytes: Vec<u8>,
-    /// Where each line in `bytes` ends.
-    ends: Vec<usize>,
-}
-
-impl Batch {
-    /// Whether `line` can join the lines that are here already. A line
-    /// longer than [`BATCH_BYTES`] goes out by itself.
-    fn has_room_for(&self, line: &[u8]) -> bool {
-        self.ends.is_empty() || self.bytes.len() + line.len() <= BATCH_BYTES
-    }
-
-    fn push(&mut self, line: &[u8]) {
-        self.bytes.extend_from_slice(line);
-        self.ends.push(self.bytes.len());
-    }
-
-    /// Write the lines and forget them. `done` hears of each line, in
-    /// order, whether the sink took it.
-    ///
-    /// When the sink does not take them together, each line gets a
-    /// `write_all` of its own, so what it refuses is what it would refuse
-    /// without batches.
-    fn write_to(&mut self, sink: &mut impl Write, mut done: impl FnMut(bool)) {
-        let written = match self.ends.len() {
-            0 | 1 => 0,
-            _ => sink.write(&self.bytes).unwrap_or(0),
-        };
-        let mut start = 0;
-        for end in self.ends.drain(..) {
-            let rest = &self.bytes[written.clamp(start, end)..end];
-            done(sink.write_all(rest).is_ok());
-            start = end;
-        }
-        self.bytes.clear();
-        // Does nothing unless a very long line has grown it.
-        self.bytes.shrink_to(BATCH_BYTES);
-    }
-}
-
 /// A sink that is non-blocking and full (`WouldBlock`) is waited for, as a
 /// blocking one is: a second of access log lines in one go is more than the
-/// 64 KiB of a pipe, however fast its reader is. One that takes nothing for
-/// [`Self::patience`] refuses each line at once from then on, until it takes
-/// one again.
+/// 64 KiB of a pipe, however fast its reader is. When its reader reads
+/// nothing for [`Self::patience`], every line that does not fit is refused
+/// at once from then on, until the reader goes on.
 struct Patient<S> {
     sink: S,
     patience: Duration,
-    /// Since when the sink has taken nothing.
-    full_since: Option<Instant>,
+    /// Since when the sink is full, and how many bytes it has to take until
+    /// it is clear that somebody reads: as many as did not fit. Shorter lines
+    /// may still fit without that.
+    full: Option<(Instant, usize)>,
 }
 
 impl<S: Write> Write for Patient<S> {
@@ -210,14 +163,17 @@ impl<S: Write> Write for Patient<S> {
         loop {
             match self.sink.write(bytes) {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    let since = *self.full_since.get_or_insert_with(Instant::now);
+                    let (since, _) = *self.full.get_or_insert((Instant::now(), bytes.len()));
                     if since.elapsed() >= self.patience {
                         return Err(error);
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 result => {
-                    self.full_since = None;
+                    if let (Ok(taken), Some((_, missing))) = (&result, &mut self.full) {
+                        *missing = missing.saturating_sub(*taken);
+                    }
+                    self.full = self.full.filter(|(_, missing)| *missing > 0);
                     return result;
                 }
             }
@@ -339,7 +295,7 @@ impl LogWriter {
         let mut sink = Patient {
             sink,
             patience: interval,
-            full_since: None,
+            full: None,
         };
         let shared = Arc::new(Shared {
             queue: ArrayQueue::new(capacity),
@@ -357,7 +313,6 @@ impl LogWriter {
                 // queued line reaches the log, and anything waiting on it
                 // is holding memory.
                 let _ = worker.writer.set(std::thread::current());
-                let mut batch = Batch::default();
                 let mut unreported = 0_u64;
                 // Lines the sink refused since it last accepted one.
                 let mut failed = 0_u64;
@@ -366,25 +321,19 @@ impl LogWriter {
                     // with a line already taken off the queue.
                     worker.writing.store(true, Ordering::Release);
                     let mut wrote = false;
-                    let mut done = |taken: bool| {
-                        wrote = true;
-                        if taken {
-                            // Reported only once lines get through again:
-                            // before that the report would be lost too.
-                            unreported += std::mem::take(&mut failed);
-                        } else {
-                            failed += 1;
-                            DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
-                        }
-                    };
                     while let Some(line) = worker.queue.pop() {
                         worker.queued_bytes.fetch_sub(line.len(), Ordering::Relaxed);
-                        if !batch.has_room_for(&line) {
-                            batch.write_to(&mut sink, &mut done);
+                        match sink.write_all(&line) {
+                            // Reported only once lines get through again:
+                            // before that the report would be lost too.
+                            Ok(()) => unreported += std::mem::take(&mut failed),
+                            Err(_) => {
+                                failed += 1;
+                                DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                            }
                         }
-                        batch.push(&line);
+                        wrote = true;
                     }
-                    batch.write_to(&mut sink, &mut done);
                     if wrote {
                         let _ = sink.flush();
                     }
@@ -860,18 +809,13 @@ mod tests {
     }
 
     #[test]
-    fn access_lines_that_fill_the_buffer_are_written_together_whole_and_in_order() {
+    fn access_lines_that_fill_the_buffer_are_written_whole_and_in_order() {
         let writes = Writes::default();
         let (queue, writer) = LogWriter::start_flushing_every(NEVER, writes.clone(), CAPACITY);
         let mut sent = String::new();
         let mut n = 0;
         while sent.len() < 2 * FLUSH_BYTES {
-            // Of 300 to 1,000 bytes, and one in a hundred too long for a batch.
-            let len = if n % 100 == 99 {
-                6000
-            } else {
-                300 + n * 7 % 700
-            };
+            let len = 300 + n * 7 % 700;
             let line = format!("{n:0>len$}\n");
             let mut writer = queue.make_writer();
             writer.may_wait = true;
@@ -888,13 +832,6 @@ mod tests {
         assert!(writer.shutdown(Duration::from_secs(5)));
         assert_eq!(writer.depth(), (0, 0));
         assert!(writes.text() == sent, "every line once, in order");
-        let writes = writes.0.lock().unwrap();
-        for write in writes.iter() {
-            assert!(write.ends_with(b"\n"), "a line was split");
-            let lines = write.iter().filter(|b| **b == b'\n').count();
-            assert!(write.len() <= BATCH_BYTES || lines == 1, "{lines} lines");
-        }
-        assert!(writes.len() * 3 < n, "{n} lines in {} writes", writes.len());
     }
 
     /// A non-blocking pipe: it holds so many bytes, and is full until its
@@ -970,83 +907,62 @@ mod tests {
         assert!(pipe.read().starts_with(b"later\n"));
     }
 
-    /// What reaches a sink that takes some bytes and refuses others, line by
-    /// line and in batches.
     #[test]
-    fn a_batch_loses_the_lines_that_would_be_lost_one_by_one() {
-        /// Like a full pipe that is not blocking: takes a `write` whole or
-        /// not at all, as its reader makes room now and then.
-        struct Full {
-            taken: Vec<u8>,
-            room: usize,
-        }
-        impl Write for Full {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if bytes.len() > self.room {
-                    self.room += 7;
-                    return Err(std::io::ErrorKind::WouldBlock.into());
-                }
-                self.room -= bytes.len();
-                self.taken.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
+    fn short_lines_that_still_fit_do_not_make_the_writer_wait_again() {
+        let _owns = owning_the_drop_counter();
+        let before = dropped_total();
+        // Room for the short lines and for none of the long ones.
+        let pipe = Pipe::default();
+        let held = Pipe::HOLDS - 8 * 430;
+        pipe.0.lock().unwrap().resize(held, b'.');
+        let patience = Duration::from_millis(300);
+        let (queue, writer) = LogWriter::start_flushing_every(patience, pipe.clone(), CAPACITY);
+        for n in 0..8 {
+            for len in [3600, 430] {
+                let line = format!("{n:0>width$}\n", width = len - 1);
+                queue.make_writer().write_all(line.as_bytes()).unwrap();
             }
         }
-
-        let mut batch = Batch::default();
-        for n in 10..30 {
-            assert!(batch.has_room_for(&line(n)));
-            batch.push(&line(n));
-        }
-        let mut sink = Full {
-            taken: Vec::new(),
-            room: 20,
-        };
-        let mut done = Vec::new();
-        batch.write_to(&mut sink, |taken| done.push(taken));
-        assert_eq!(done.len(), 20, "each line is accounted for");
-        assert!(done.contains(&true) && done.contains(&false), "{done:?}");
-        let expected: Vec<u8> = (10..30)
-            .zip(&done)
-            .filter(|(_, taken)| **taken)
-            .flat_map(|(n, _)| line(n))
-            .collect();
-        assert_eq!(sink.taken, expected, "a line is whole or missing");
-        assert!(batch.bytes.is_empty() && batch.ends.is_empty());
+        assert!(writer.shutdown(4 * patience), "one wait for all");
+        assert_eq!(dropped_total() - before, 8);
+        let lines = String::from_utf8(pipe.read().split_off(held)).unwrap();
+        let expected: String = (0..8).map(|n| format!("{n:0>429}\n")).collect();
+        assert_eq!(lines, expected, "what fits arrives");
     }
 
     #[test]
-    fn a_batch_that_is_cut_goes_on_where_it_was_cut() {
-        /// Takes ten bytes of the first `write`, then refuses the second one.
-        struct Hiccup(Vec<u8>, u32);
-        impl Write for Hiccup {
+    fn what_still_fits_in_a_blocking_sink_is_written_when_its_reader_stops() {
+        /// Waits until the bytes fit.
+        struct Blocking(Pipe);
+        impl Write for Blocking {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.1 += 1;
-                let n = match self.1 {
-                    1 => 10,
-                    2 => return Err(std::io::ErrorKind::StorageFull.into()),
-                    _ => bytes.len(),
-                };
-                self.0.extend_from_slice(&bytes[..n]);
-                Ok(n)
+                loop {
+                    match self.0.write(bytes) {
+                        Err(_) => std::thread::sleep(Duration::from_millis(1)),
+                        taken => return taken,
+                    }
+                }
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
 
-        let mut batch = Batch::default();
-        for n in 1..=3 {
-            batch.push(&line(n));
+        // Room for four of six lines.
+        let pipe = Pipe::default();
+        let held = Pipe::HOLDS - 4 * 512;
+        pipe.0.lock().unwrap().resize(held, b'.');
+        let (queue, writer) =
+            LogWriter::start_flushing_every(NEVER, Blocking(pipe.clone()), CAPACITY);
+        for n in 0..6 {
+            let mut writer = queue.make_writer();
+            writer.may_wait = true;
+            writer.write_all(format!("{n:0>511}\n").as_bytes()).unwrap();
         }
-        let (mut sink, mut done) = (Hiccup(Vec::new(), 0), Vec::new());
-        batch.write_to(&mut sink, |taken| done.push(taken));
-        // As one `write_all` per line would leave it on a disk that is full
-        // for a moment.
-        assert_eq!(sink.0, b"line-1\nlinline-3\n");
-        assert_eq!(done, [true, false, true]);
+        assert!(!writer.shutdown(Duration::from_millis(200)));
+        let lines = String::from_utf8(pipe.0.lock().unwrap()[held..].to_vec()).unwrap();
+        let expected: String = (0..4).map(|n| format!("{n:0>511}\n")).collect();
+        assert_eq!(lines, expected);
     }
 
     #[test]
