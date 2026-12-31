@@ -33,6 +33,8 @@ static TEXT_PLAIN_UTF8: HeaderValue = HeaderValue::from_static("text/plain; char
 #[derive(Debug, Default)]
 pub struct LivezState {
     shutting_down: AtomicBool,
+    /// The proxy listeners are still to be opened.
+    opening: AtomicBool,
     /// Requests currently being served on the proxy listener, raised and
     /// lowered by the telemetry middleware's RAII guard. Read by the
     /// shutdown coordinator to decide when closing the listener can no
@@ -78,6 +80,17 @@ impl LivezState {
 
     pub fn mark_shutting_down(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
+    }
+
+    /// The proxy listeners are opened later, once there is a configuration.
+    /// `/readyz` says so until [`Self::opened`].
+    pub fn opens_later(&self) {
+        self.opening.store(true, Ordering::Relaxed);
+    }
+
+    /// All proxy listeners take connections now.
+    pub fn opened(&self) {
+        self.opening.store(false, Ordering::Relaxed);
     }
 
     /// Raise the in-flight count. Pair with [`Self::leave`]; the proxy
@@ -210,9 +223,11 @@ pub fn config_readiness_block(last_apply_age: Option<Duration>) -> Option<&'stat
 
 /// `GET /livez` — process liveness: should this instance be RESTARTED?
 ///
-/// Answering at all is the check. The listener is bound and the runtime
-/// is servicing requests, which is the whole of what a liveness probe
-/// decides, so this never fails.
+/// It fails when a proxy worker hangs ([`aisix_obs::hanging_worker`]): the
+/// clients whose connections the kernel gives to it get no answer, and only a
+/// restart helps. A worker that ends brings the process down by itself. That
+/// the gateway is busy, or has no place for another connection, is no reason
+/// to restart it, and does not make this fail.
 ///
 /// A draining instance answers `200` like any other. Draining is
 /// deliberate work, not a fault: an instance that has been told to shut
@@ -237,16 +252,22 @@ pub fn livez_response(verbose: bool) -> Response {
         (X_CONTENT_TYPE_OPTIONS.clone(), NOSNIFF.clone()),
     ];
 
+    if aisix_obs::hanging_worker::is_any() {
+        let body = "[+]ping ok\n[-]workers failed: one hangs\nlivez check failed";
+        return (StatusCode::SERVICE_UNAVAILABLE, headers, body).into_response();
+    }
     if !verbose {
         return (StatusCode::OK, headers, "ok").into_response();
     }
 
-    (StatusCode::OK, headers, "[+]ping ok\nlivez check passed\n").into_response()
+    let body = "[+]ping ok\n[+]workers ok\nlivez check passed\n";
+    (StatusCode::OK, headers, body).into_response()
 }
 
 /// `GET /readyz` — readiness (traffic eligibility), distinct from `/livez`
-/// (process liveness). Returns 503 while draining (graceful shutdown) or
-/// while config isn't fresh (still starting up, or a wedged watch), so
+/// (process liveness). Returns 503 while draining (graceful shutdown),
+/// while config isn't fresh (still starting up, or a wedged watch), until
+/// the proxy listeners are open, or when `/livez` fails, so
 /// Kubernetes keeps the instance out of the Service endpoints until it can
 /// actually serve. `config_block` is the result of
 /// [`config_readiness_block`]; pass `None` when no freshness signal is
@@ -272,6 +293,18 @@ pub fn readyz_response(
             failed = true;
             body.push_str("[-]config failed: not ready\n");
         }
+    }
+    if livez.opening.load(Ordering::Relaxed) {
+        failed = true;
+        body.push_str("[-]listeners failed: not open yet\n");
+    } else {
+        body.push_str("[+]listeners ok\n");
+    }
+    if aisix_obs::hanging_worker::is_any() {
+        failed = true;
+        body.push_str("[-]workers failed: one hangs\n");
+    } else {
+        body.push_str("[+]workers ok\n");
     }
 
     let headers = [
@@ -1763,6 +1796,23 @@ mod tests {
             readyz.status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "the drain has to be visible somewhere, and readiness is where",
+        );
+    }
+
+    #[tokio::test]
+    async fn readyz_waits_for_the_listeners() {
+        let state = LivezState::new();
+        state.opens_later();
+        let resp = readyz_response(&state, None, true);
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(text.contains("[+]config ok") && text.contains("[-]listeners failed"));
+
+        state.opened();
+        assert_eq!(
+            readyz_response(&state, None, false).status(),
+            StatusCode::OK
         );
     }
 

@@ -15,6 +15,7 @@
 
 pub mod access_log;
 pub mod genai;
+pub mod hanging_worker;
 pub mod heap_profile;
 mod idle_series;
 mod log_format;

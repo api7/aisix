@@ -234,7 +234,8 @@ observability:
       # the same in every deployment mode. Expose this port in your
       # deployment and point Prometheus at it. Let platform health checks
       # probe /livez and /readyz here: the proxy listeners serve them too,
-      # but there a probe competes with the client traffic. Override with
+      # but there a probe competes with the client traffic. `path` cannot be
+      # one of these two. Override with
       # AISIX_OBSERVABILITY__METRICS__PROMETHEUS__ADDR.
       addr: "0.0.0.0:9090"
     # Remove the series of an API key that has had no request for this many

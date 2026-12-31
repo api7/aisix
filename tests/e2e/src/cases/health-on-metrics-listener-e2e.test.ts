@@ -76,6 +76,7 @@ describe("health checks on the metrics listener", () => {
     const [starting, why] = await probe(app, "/readyz");
     expect(starting).toBe(503);
     expect(why).toContain("[-]config failed");
+    expect(why).toContain("[-]listeners failed");
     expect(why).toContain("[+]shutdown ok");
     await expect(fetch(`${app.proxyUrl}/livez`)).rejects.toThrow();
 
@@ -83,8 +84,8 @@ describe("health checks on the metrics listener", () => {
     await relay?.release();
     expect(await eventually(async () => (await probe(app!, "/readyz"))[0] === 200, 60_000)).toBe(true);
     expect(await probe(app, "/readyz")).toEqual([200, "ok"]);
-    const proxied = async () => (await fetch(`${app!.proxyUrl}/readyz`).catch(() => undefined))?.status === 200;
-    expect(await eventually(proxied, 5_000)).toBe(true);
+    // From then on the proxy listener takes connections.
+    expect((await fetch(`${app.proxyUrl}/readyz`)).status).toBe(200);
 
     app.signal("SIGTERM");
     expect(await eventually(async () => (await probe(app!, "/readyz"))[0] === 503, 2_000)).toBe(true);

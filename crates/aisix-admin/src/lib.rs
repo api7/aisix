@@ -426,8 +426,8 @@ async fn status_ready_handler(
     (status, [(CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
 
-/// `GET /readyz` on the metrics listener. That is open before the proxy
-/// listener is, and says so with a 503.
+/// `GET /readyz` on the metrics listener, which is open before the proxy
+/// listeners are.
 async fn metrics_readyz(
     axum::extract::State(state): axum::extract::State<MetricsState>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
@@ -833,6 +833,9 @@ mod tests {
         );
         assert_eq!(probe("/readyz").await, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(probe("/livez").await, StatusCode::OK);
+        for path in PrometheusConfig::OTHER_PATHS {
+            assert_ne!(probe(path).await, StatusCode::NOT_FOUND, "{path}");
+        }
 
         // After a valid apply: 200.
         cs.record_load(LoadObservation {

@@ -1469,6 +1469,7 @@ async fn run(mut cfg: Config) -> anyhow::Result<()> {
     let exporter_fan_out = proxy_state.otlp_fan_out.clone();
     let health_tracker = proxy_state.health.clone();
     let livez_state = proxy_state.livez.clone();
+    livez_state.opens_later();
     let runtime_status_tracker = proxy_state.runtime_status.clone();
     let background_snapshot = snapshot_handle.clone();
     let background_hub = hub.clone();
@@ -3016,6 +3017,9 @@ async fn serve_listeners(
         }
         per_worker.push(mine);
     }
+    if let Some(drain) = &drain {
+        drain.opened();
+    }
 
     // One slot per worker so no worker blocks reporting its exit.
     let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(workers);
@@ -3798,7 +3802,8 @@ fn run_tpc_worker(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    aisix_obs::memory::register_runtime(format!("tpc-{worker}"), rt.handle().clone());
+    let name = format!("{}{worker}", aisix_obs::hanging_worker::WORKER);
+    aisix_obs::memory::register_runtime(name, rt.handle().clone());
     aisix_obs::metrics::mark_worker_thread();
     // Every dispatch from this thread now uses this thread's pool, so an
     // upstream response is read by the same runtime that is waiting for
