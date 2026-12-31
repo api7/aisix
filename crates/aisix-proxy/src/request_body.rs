@@ -49,7 +49,7 @@ pub(crate) const RESPONSES_CONTENT: &[&str] = &[
 ];
 
 /// Those of a Chat Completions request.
-pub(crate) const CHAT_CONTENT: &[&str] = &["messages", "tools", "functions"];
+pub(crate) const CHAT_CONTENT: &[&str] = &["messages", "tools"];
 
 pub(crate) struct RequestBody<T = Value> {
     /// `None` when the request was read as a whole, and once it may have been
@@ -396,6 +396,21 @@ impl Unparsed {
 /// More keys than this in one object are not compared with each other.
 const MAX_KEYS: usize = 64;
 
+/// Of more than this in the fields that are not content, the gateway would
+/// hold a second copy beside the bytes: a large schema, for one.
+const MAX_KEPT: usize = 16 * 1024;
+
+/// About what `value` takes in memory.
+fn kept_size(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(list) => list.iter().map(kept_size).sum(),
+            Value::Object(object) => object.iter().map(|(k, v)| k.len() + kept_size(v)).sum(),
+            _ => 0,
+        }
+}
+
 /// serde_json builds something else than an object from one with such a key.
 const SERDE_JSON_KEY: &str = "$serde_json::private::";
 
@@ -456,6 +471,7 @@ impl<'de> Visitor<'de> for TopLevel {
         let mut walked = Walked::default();
         let mut fields = Map::new();
         let (mut model, mut token_cap, mut messages) = (None, None, !self.chat);
+        let mut kept = 0;
         while let Some(key) = map.next_key::<&'de str>()? {
             walked.key(0, key)?;
             match key {
@@ -470,6 +486,9 @@ impl<'de> Visitor<'de> for TopLevel {
                     messages = true;
                     continue;
                 }
+                // Of a stream, the bytes are kept to its end to estimate the
+                // tokens, and the estimate leaves these out.
+                "functions" if self.chat => return Err(A::Error::custom("not a usual field")),
                 "max_tokens" => token_cap = Some(key),
                 _ => {}
             }
@@ -480,6 +499,10 @@ impl<'de> Visitor<'de> for TopLevel {
                 keep,
             })?;
             if let (true, Seen::Value(value)) = (keep, value) {
+                kept += kept_size(&value);
+                if kept > MAX_KEPT {
+                    return Err(A::Error::custom("too much beside the content"));
+                }
                 fields.insert(key.to_owned(), value);
             }
         }
@@ -855,6 +878,7 @@ pub(crate) fn may_forward_chat(state: &ProxyState, auth: &AuthenticatedKey, byte
     // The key of a cached answer is made of the content.
     let policies = state.snapshot.load().cache_policies.entries();
     !policies.iter().any(|policy| policy.value.enabled)
+        && !holds_functions(bytes)
         && may_forward_to(state, auth, bytes, |snapshot, model| {
             provider_key(snapshot, model).is_some_and(|key| {
                 crate::dispatch::resolve_chat_bridge(&state.hub, &key.value)
@@ -929,6 +953,11 @@ fn holds_gateway_state(bytes: &[u8]) -> bool {
 /// What newer clients call the system prompt.
 fn holds_developer_role(bytes: &[u8]) -> bool {
     memmem::find(bytes, b"\"developer\"").is_some()
+}
+
+/// What tools were called at first.
+fn holds_functions(bytes: &[u8]) -> bool {
+    memmem::find(bytes, b"\"functions\"").is_some()
 }
 
 /// The thinking of a model that does not sign it, in a history that goes on
@@ -1075,6 +1104,8 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let numbers = vec!["1"; MAX_KEPT / size_of::<Value>()].join(",");
+        let large = format!(r#"{{"model":"m","messages":[],"metadata":[{numbers}]}}"#);
         for text in [
             // Not a request.
             "",
@@ -1116,6 +1147,8 @@ mod tests {
             r#"{"model":"m","messages":[{"type":"\u0074hinking"}]}"#,
             r#"{"model":"m","messages":[{"id":"\u0074oolu"}]}"#,
             &wide,
+            // Held twice.
+            &large,
         ] {
             assert!(walk(text).is_none(), "{text}");
             assert!(
@@ -1469,6 +1502,11 @@ mod tests {
             let text = message(&format!(r#""role" : "{role}","content":"\"developer\"""#));
             assert_eq!(chat(&text).unwrap().found.developer_role, found);
             assert_eq!(holds_developer_role(text.as_bytes()), found, "{text}");
+        }
+        for (more, found) in [(r#","functions" : []"#, true), (r#","tools":[]"#, false)] {
+            let text = request(more, "user");
+            assert_eq!(chat(&text).is_none(), found, "{text}");
+            assert_eq!(holds_functions(text.as_bytes()), found, "{text}");
         }
         for text in [
             r#"{"model":"m"}"#.to_owned(),

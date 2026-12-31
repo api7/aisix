@@ -700,6 +700,24 @@ fn responses_body((images, image_bytes): (usize, usize)) -> String {
     )
 }
 
+/// Stands in a request for the schema that [`schema_body`] gives it.
+const SCHEMA: &str = "<schema>";
+
+/// `request` with a JSON schema of `(properties, bytes of each description)`.
+fn schema_body(request: serde_json::Value, (count, bytes): (usize, usize)) -> String {
+    let properties: serde_json::Map<_, _> = (0..count)
+        .map(|i| {
+            let property = serde_json::json!({"type": "string", "description": SLOT});
+            (format!("p{i}"), property)
+        })
+        .collect();
+    let schema = serde_json::json!({"type": "object", "properties": properties}).to_string();
+    let request = request
+        .to_string()
+        .replacen(&format!("\"{SCHEMA}\""), &schema, 1);
+    fill(serde_json::from_str(&request).unwrap(), blobs(count, bytes))
+}
+
 fn rerank_body((documents, document_bytes): (usize, usize)) -> String {
     fill(
         serde_json::json!({"model": "reranker", "query": "which one?", "documents": vec![SLOT; documents]}),
@@ -1151,6 +1169,70 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
                 },
             )
         },
+        // What is not content is built beside the client's own bytes, so it
+        // has to be small.
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "messages, output schema (no content capture)",
+                "/v1/messages",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "claude",
+                            "max_tokens": 64,
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "output_config": {"format": {
+                                "type": "json_schema",
+                                "schema": SCHEMA,
+                            }},
+                        }),
+                        size,
+                    )
+                },
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "responses, output schema (no content capture)",
+                "/v1/responses",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "vision",
+                            "input": "hi",
+                            "text": {"format": {
+                                "type": "json_schema",
+                                "name": "answer",
+                                "schema": SCHEMA,
+                            }},
+                        }),
+                        size,
+                    )
+                },
+            )
+        },
+        Family {
+            capture_content: false,
+            ..Family::new(
+                "chat, output schema (no content capture)",
+                "/v1/chat/completions",
+                |size| {
+                    schema_body(
+                        serde_json::json!({
+                            "model": "vision",
+                            "messages": [{"role": "user", "content": "hi"}],
+                            "response_format": {
+                                "type": "json_schema",
+                                "json_schema": {"name": "answer", "schema": SCHEMA},
+                            },
+                        }),
+                        size,
+                    )
+                },
+            )
+        },
         Family {
             peak: Some(2.0 + MARGIN),
             capture_content: false,
@@ -1233,6 +1315,20 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             messages_body_for("claude-sonnet-4-5", size)
         }),
         Family::new("chat stream", "/v1/chat/completions", tiny_chat_body),
+        // The estimate of the tokens leaves these out.
+        Family {
+            parsed: 0,
+            ..Family::new("chat stream, functions", "/v1/chat/completions", |size| {
+                schema_body(
+                    serde_json::json!({
+                        "model": "vision",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "functions": [{"name": "answer", "parameters": SCHEMA}],
+                    }),
+                    size,
+                )
+            })
+        },
         Family::new("messages stream (bridged)", "/v1/messages", |size| {
             tiny_messages_body_for("vision", size)
         }),
@@ -1256,12 +1352,13 @@ async fn request_body_is_held_at_most_twice_while_upstream_is_pending() {
             held_while_streaming(&uncaptured_app, &mut upstream, family, LARGE).await;
         let held = (large - small) as f64 / (large_len - small_len) as f64;
         let peak = (large_peak - small_peak) as f64 / (large_len - small_len) as f64;
+        // The bridged Responses stream keeps the few fields it echoes too.
+        let limit = family.parsed as f64 + 2.0 * MARGIN;
         eprintln!(
-            "{}: {held:.4}x held during stream (limit 1.2x), peak {peak:.4}x",
+            "{}: {held:.4}x held during stream (limit {limit:.1}x), peak {peak:.4}x",
             family.name
         );
-        // The bridged Responses stream keeps the few fields it echoes too.
-        if held > 1.0 + 2.0 * MARGIN || family.peak.is_some_and(|limit| peak > limit) {
+        if held > limit || family.peak.is_some_and(|limit| peak > limit) {
             stream_failures.push(format!("{}: held {held:.4}x, peak {peak:.4}x", family.name));
         }
     }
