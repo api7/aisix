@@ -35,7 +35,10 @@ const sse = (content: string) =>
     choices: [{ index: 0, delta: { content }, finish_reason: null }],
   })}\n\n`;
 
-/** `flood` streams 12 MiB as fast as it is taken; `silent` pauses for twice the stall limit. */
+/**
+ * `flood` streams 12 MiB as fast as it is taken, `endless` does so until it is cut;
+ * `silent` pauses for twice the stall limit.
+ */
 async function answer(prompt: string, res: ServerResponse): Promise<void> {
   if (prompt === "plain") {
     res.writeHead(200, { "content-type": "application/json" }).end(
@@ -56,7 +59,8 @@ async function answer(prompt: string, res: ServerResponse): Promise<void> {
     await sleep(STALL_S * 2_000);
     res.write(sse("after"));
   } else {
-    for (let i = 0; i < FLOOD_CHUNKS && !res.destroyed; i++) {
+    const chunks = prompt === "endless" ? Infinity : FLOOD_CHUNKS;
+    for (let i = 0; i < chunks && !res.destroyed; i++) {
       if (!res.write(sse(CHUNK_TEXT))) await Promise.race([once(res, "drain"), once(res, "close")]);
     }
   }
@@ -187,7 +191,9 @@ api_keys:
   }, 30_000);
 
   test("a response nobody reads ends its upstream call", async () => {
-    const body = chatBody("flood");
+    // Not `flood`: the socket buffers on the way can hold all of it, and an
+    // upstream call that is over is never cut.
+    const body = chatBody("endless");
     const { socket } = await dial();
     socket.pause();
     const cuts = cutAt.length;
