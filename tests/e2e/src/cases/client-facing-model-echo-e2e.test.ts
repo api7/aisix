@@ -364,10 +364,10 @@ describe("client-facing model echo e2e: the response names what the caller asked
     expect(text).toContain('"delta":"ok"');
   });
 
-  test("/v1/chat/completions keeps the alias and usage across text and extended chunks", async (ctx) => {
+  test.for(["absent", "null"])("/v1/chat/completions streams text before the tail with usage %s", async (usageField, ctx) => {
     if (!etcdReachable || !app || !seed) return void ctx.skip();
 
-    const alias = "echo-chat-text";
+    const alias = `echo-chat-text-${usageField}`;
     const header = {
       id: "chatcmpl-echo",
       object: "chat.completion.chunk",
@@ -376,40 +376,68 @@ describe("client-facing model echo e2e: the response names what the caller asked
     };
     const usage = { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 };
     const words = ["The", " moon", " is", " bright."];
+    const sse = (event: object) => `data: ${JSON.stringify(event)}\n\n`;
+    const deltas = words.map((content, i) =>
+      sse({
+        ...header,
+        ...(i === 2 ? { id: "chatcmpl-changed", system_fingerprint: "fp_echo" } : {}),
+        ...(usageField === "null" ? { usage: null } : {}),
+        choices: [{ index: 0, delta: { content }, finish_reason: null, logprobs: null }],
+      }),
+    );
+    // Hold everything after the first two complete events until the caller
+    // has received both, regardless of how HTTP splits or combines writes.
+    let release!: () => void;
     const upstream = await startOpenAiUpstream({
-      streamEvents: [
-        ...words.map((content, i) =>
-          JSON.stringify({
-            ...header,
-            ...(i === 2 ? { system_fingerprint: "fp_echo" } : {}),
-            choices: [{ index: 0, delta: { content }, finish_reason: null, logprobs: null }],
-          }),
-        ),
-        JSON.stringify({ ...header, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
-        JSON.stringify({ ...header, choices: [], usage }),
-        "[DONE]",
+      rawStreamFrames: [
+        deltas[0] + deltas[1],
+        ...deltas.slice(2),
+        sse({ ...header, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+        sse({ ...header, choices: [], usage }),
+        "data: [DONE]\n\n",
       ],
+      afterFirstEvent: new Promise<void>((resolve) => { release = resolve; }),
     });
     upstreams.push(upstream);
     await seedAlias(alias, upstream);
 
-    const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
-      method: "POST",
-      headers: HEADERS,
-      body: JSON.stringify({
-        model: alias,
-        messages: [{ role: "user", content: "Describe the moon." }],
-        stream: true,
-        stream_options: { include_usage: true },
-      }),
-    });
-    expect(res.status).toBe(200);
-    const text = await res.text();
+    let text = "";
+    const events: string[] = [];
+    try {
+      const res = await fetch(`${app.proxyUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: HEADERS,
+        signal: AbortSignal.timeout(5_000),
+        body: JSON.stringify({
+          model: alias,
+          messages: [{ role: "user", content: "Describe the moon." }],
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += value;
+        const complete = (pending + value).split(/\r?\n\r?\n/);
+        pending = complete.pop()!;
+        for (const frame of complete) {
+          if (!frame.startsWith("data:")) continue;
+          events.push(frame.slice(5).trim());
+          if (events.length === 2) {
+            expect(events.map((s) => JSON.parse(s).choices[0].delta.content)).toEqual(words.slice(0, 2));
+            release();
+          }
+        }
+      }
+      expect(pending).toBe("");
+    } finally {
+      release();
+    }
     expectAliasNotUpstreamId(text, alias);
-    const events = text
-      .split(/\r?\n/)
-      .filter((s) => s.startsWith("data:"))
-      .map((s) => s.slice(5).trim());
     expect(events.pop()).toBe("[DONE]");
     const frames = events.map((s) => JSON.parse(s));
     expect(frames).toHaveLength(words.length + 2);
