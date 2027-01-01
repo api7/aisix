@@ -20,7 +20,6 @@
 //! - elapsed deadline → `BridgeError::Timeout { elapsed_ms }`
 
 use aisix_core::{ProviderKey, RequestOverrides, ResponseOverrides};
-use aisix_gateway::bridge::{ChatEvent, ChatEventStream};
 use aisix_gateway::structured_output::close_object_schemas;
 use aisix_gateway::url_cache::{cached_endpoint_url, EndpointUrl};
 use aisix_gateway::{
@@ -307,8 +306,7 @@ impl OpenAiBridge {
         body: Bytes,
         has_mid_instruction: bool,
         ctx: &BridgeContext,
-        relay: Option<Relay>,
-    ) -> Result<ChatEventStream, BridgeError> {
+    ) -> Result<ChatChunkStream, BridgeError> {
         let key = api_key(ctx)?;
         let upstream = upstream_model(ctx)?;
         let headers = build_request_headers(key, &ctx.request_id, true, &ctx.header_ctx())?;
@@ -349,7 +347,7 @@ impl OpenAiBridge {
         let header_tier = aisix_gateway::chat::gemini_header_service_tier(resp.headers());
         let byte_stream = aisix_gateway::upstream_sse_stream(resp);
         let indexer = ToolCallIndexer::for_provider_key(&ctx.provider_key_id);
-        let stream = build_chunk_stream(byte_stream, reasoning_path, header_tier, indexer, relay);
+        let stream = build_chunk_stream(byte_stream, reasoning_path, header_tier, indexer);
         Ok(Box::pin(stream))
     }
 }
@@ -1034,9 +1032,8 @@ impl Bridge for OpenAiBridge {
         };
         // The owned request is not needed past its wire bytes.
         drop(req);
-        self.send_chat_stream(url, body, has_mid_instruction, ctx, None)
+        self.send_chat_stream(url, body, has_mid_instruction, ctx)
             .await
-            .map(normalized)
     }
 }
 
@@ -1067,75 +1064,8 @@ impl ChatText for OpenAiBridge {
     ) -> Result<ChatChunkStream, BridgeError> {
         api_key(ctx)?;
         upstream_model(ctx)?;
-        self.send_chat_stream(self.chat_url(ctx)?, body, false, ctx, None)
+        self.send_chat_stream(self.chat_url(ctx)?, body, false, ctx)
             .await
-            .map(normalized)
-    }
-
-    async fn relay_stream(
-        &self,
-        body: Bytes,
-        ctx: &BridgeContext,
-        alias: &str,
-        created: i64,
-    ) -> Result<ChatEventStream, BridgeError> {
-        api_key(ctx)?;
-        upstream_model(ctx)?;
-        let relay = Relay {
-            model_json: serde_json::to_string(alias).expect("JSON model name"),
-            created: created.to_string(),
-        };
-        self.send_chat_stream(self.chat_url(ctx)?, body, false, ctx, Some(relay))
-            .await
-    }
-}
-
-struct Relay {
-    model_json: String,
-    created: String,
-}
-
-fn normalized(events: ChatEventStream) -> ChatChunkStream {
-    Box::pin(events.map(|item| {
-        item.map(|event| match event {
-            ChatEvent::Chunk(chunk) => chunk,
-            ChatEvent::Text(_) => unreachable!("no relay was requested"),
-        })
-    }))
-}
-
-/// Wait for a plain text chunk before trying the narrow decoder. A
-/// provider that sends extension fields should not pay for two JSON
-/// decodes on every subsequent frame.
-enum TextMode {
-    Detect,
-    Plain,
-    Off,
-}
-
-impl TextMode {
-    fn observe(&mut self, chunks: &[ChatChunk]) {
-        if !matches!(self, Self::Detect) {
-            return;
-        }
-        let [chunk] = chunks else { return };
-        let delta = &chunk.delta;
-        if delta.content.is_some()
-            && delta.role.is_none()
-            && delta.reasoning_content.is_none()
-            && delta.tool_calls.is_none()
-            && delta.audio.is_none()
-            && delta.extra.is_empty()
-            && chunk.choice_index == 0
-            && chunk.provider_fields.choice.is_empty()
-            && chunk.provider_fields.response.is_empty()
-            && chunk.service_tier.is_none()
-            && chunk.usage.is_none()
-            && chunk.logprobs.is_none()
-            && chunk.finish_reason.is_none()
-        {
-            *self = Self::Plain;
-        }
     }
 }
 
@@ -1144,15 +1074,12 @@ fn build_chunk_stream<S>(
     reasoning_path: Option<String>,
     header_tier: Option<aisix_gateway::ServiceTier>,
     mut tool_call_indexer: ToolCallIndexer,
-    mut relay: Option<Relay>,
-) -> impl futures::Stream<Item = Result<ChatEvent, BridgeError>> + Send
+) -> impl futures::Stream<Item = Result<ChatChunk, BridgeError>> + Send
 where
     S: futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Send + 'static,
 {
     async_stream::try_stream! {
         let mut decoder = SseDecoder::new();
-        let mut text = if reasoning_path.is_none() { TextMode::Detect } else { TextMode::Off };
-        let mut first_id = String::new();
         let mut stream = Box::pin(byte_stream);
         'outer: while let Some(next) = stream.next().await {
             let chunk = next.map_err(|e| BridgeError::http_transport(&e))?;
@@ -1163,40 +1090,9 @@ where
                         break 'outer;
                     }
                     SseEvent::Data(payload) => {
-                        if matches!(text, TextMode::Plain) && payload.contains(r#""content""#) {
-                            if let Some(plain) = crate::relay::parse_text(&payload) {
-                                // A changed upstream id needs the normal stream-id stamp.
-                                let plain = match &relay {
-                                    Some(target) if header_tier.is_none() && plain.id() == first_id => {
-                                        match plain.relay(&target.model_json, &target.created) {
-                                            Ok(frame) => {
-                                                yield ChatEvent::Text(frame);
-                                                continue;
-                                            }
-                                            Err(plain) => plain,
-                                        }
-                                    }
-                                    _ => plain,
-                                };
-                                yield ChatEvent::Chunk(plain.into_chunk().with_fallback_service_tier(&header_tier));
-                                continue;
-                            }
-                            text = TextMode::Off;
-                        }
                         let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
-                        let chunks = stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer);
-                        text.observe(&chunks);
-                        for chunk in chunks {
-                            // The proxy stamps the first delivered id. Stay on its
-                            // renderer if the provider ever starts without a stable id.
-                            if relay.is_some() {
-                                if chunk.id.is_empty() || (!first_id.is_empty() && chunk.id != first_id) {
-                                    relay = None;
-                                } else if first_id.is_empty() {
-                                    first_id.clone_from(&chunk.id);
-                                }
-                            }
-                            yield ChatEvent::Chunk(chunk.with_fallback_service_tier(&header_tier));
+                        for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
+                            yield chunk.with_fallback_service_tier(&header_tier);
                         }
                     }
                 }
@@ -1213,7 +1109,7 @@ where
             Some(SseEvent::Data(payload)) => {
                 let parsed = parse_stream_chunk(&payload, reasoning_path.as_deref())?;
                 for chunk in stream_chunk_into_chat_chunks(parsed, &mut tool_call_indexer) {
-                    yield ChatEvent::Chunk(chunk.with_fallback_service_tier(&header_tier));
+                    yield chunk.with_fallback_service_tier(&header_tier);
                 }
             }
             Some(SseEvent::Done) | None => {}
@@ -1250,74 +1146,6 @@ fn parse_stream_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn relay_needs_plain_text_and_a_stable_id_and_preserves_extensions() {
-        let delta = r#"{"id":"c","object":"chat.completion.chunk","created":17,"model":"origin","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}"#;
-        let changed = delta.replace(r#""c""#, r#""other""#);
-        let extra = delta.replace(r#""choices""#, r#""system_fingerprint":"fp","choices""#);
-        let frames = [delta, delta, &changed, &extra, delta]
-            .map(|data| Ok(bytes::Bytes::from(format!("data: {data}\n\n"))));
-        let stream = build_chunk_stream(
-            futures::stream::iter(frames),
-            None,
-            None,
-            ToolCallIndexer::for_provider_key("pk"),
-            Some(Relay {
-                model_json: r#""alias""#.into(),
-                created: "77".into(),
-            }),
-        );
-        futures::pin_mut!(stream);
-        assert!(matches!(stream.next().await, Some(Ok(ChatEvent::Chunk(_)))));
-        let ChatEvent::Text(frame) = stream.next().await.unwrap().unwrap() else {
-            panic!("expected relay")
-        };
-        let rendered: Value = serde_json::from_str(&frame.data).unwrap();
-        assert_eq!(rendered["model"], "alias");
-        assert_eq!(rendered["created"], 77);
-        assert_eq!(rendered["choices"][0]["delta"]["content"], "hello");
-        for index in 0..3 {
-            let ChatEvent::Chunk(chunk) = stream.next().await.unwrap().unwrap() else {
-                panic!("expected normal rendering")
-            };
-            assert_eq!(chunk.id, if index == 0 { "other" } else { "c" });
-            assert_eq!(chunk.delta.content.as_deref(), Some("hello"));
-            if index == 1 {
-                assert_eq!(chunk.provider_fields.response["system_fingerprint"], "fp");
-            }
-        }
-        assert!(stream.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn no_relay_for_absent_initial_id_or_custom_reasoning() {
-        let delta = r#"{"id":"c","object":"chat.completion.chunk","created":17,"model":"origin","choices":[{"index":0,"delta":{"content":"hello"}}]}"#;
-        for reasoning in [None, Some("delta.other".to_owned())] {
-            let first = if reasoning.is_none() {
-                delta.replace(r#""c""#, r#""""#)
-            } else {
-                delta.to_owned()
-            };
-            let frames = [first.as_str(), delta, delta]
-                .map(|data| Ok(bytes::Bytes::from(format!("data: {data}\n\n"))));
-            let stream = build_chunk_stream(
-                futures::stream::iter(frames),
-                reasoning,
-                None,
-                ToolCallIndexer::for_provider_key("pk"),
-                Some(Relay {
-                    model_json: r#""alias""#.into(),
-                    created: "77".into(),
-                }),
-            );
-            futures::pin_mut!(stream);
-            for _ in 0..3 {
-                assert!(matches!(stream.next().await, Some(Ok(ChatEvent::Chunk(_)))));
-            }
-            assert!(stream.next().await.is_none());
-        }
-    }
 
     /// A body whose only change is `model` keeps its fields where the caller
     /// put them, with or without overrides to apply.

@@ -117,28 +117,6 @@ pub(crate) fn complete_chunks(
     }))
 }
 
-/// Plain Chat text frames carry choice zero and no finish signal.
-pub(crate) fn complete_events(
-    upstream: aisix_gateway::bridge::ChatEventStream,
-    mut finish: AnswerFinish,
-) -> aisix_gateway::bridge::ChatEventStream {
-    use aisix_gateway::bridge::ChatEvent;
-    Box::pin(upstream.take_while(move |item| {
-        let keep = match item {
-            Ok(ChatEvent::Chunk(chunk)) => {
-                finish.observe(chunk);
-                true
-            }
-            Ok(ChatEvent::Text(_)) => {
-                finish.finished_with(0, "");
-                true
-            }
-            Err(err) => !finish.completes_despite(err),
-        };
-        std::future::ready(keep)
-    }))
-}
-
 /// [`complete_chunks`] for a native Gemini stream, which may carry Google's
 /// error in a frame of its own.
 pub(crate) fn complete_frames(upstream: FrameStream, mut finish: AnswerFinish) -> FrameStream {
