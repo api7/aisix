@@ -39,7 +39,7 @@ use std::io::IsTerminal as _;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use aisix_core::ObservabilityConfig;
+use aisix_core::{LogFormat, LogOutput, ObservabilityConfig};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 pub use access_log::{
@@ -117,6 +117,12 @@ const ACCESS_LOG_DIRECTIVE: &str = "aisix_obs::access_log=info";
 pub const FIPS_STATUS_TARGET: &str = "aisix::fips";
 const FIPS_STATUS_DIRECTIVE: &str = "aisix::fips=info";
 
+/// Target of startup warnings about unknown configuration keys.
+/// [`build_filter`] keeps it at `warn` whatever the level, so those warnings
+/// stay visible without bypassing the configured log format or output stream.
+pub const CONFIG_WARNING_TARGET: &str = "aisix::config";
+const CONFIG_WARNING_DIRECTIVE: &str = "aisix::config=warn";
+
 /// Whether `log_level` is a lone word that names no level. The filter syntax
 /// reads such a word as a module name, so `warning` would mean "only the
 /// module called warning" and silence everything else.
@@ -131,8 +137,9 @@ fn is_unknown_level(log_level: &str) -> bool {
 }
 
 /// The subscriber's level filter: `RUST_LOG` when set, else the
-/// configured level, with [`QUIET_TARGETS`], [`FIPS_STATUS_DIRECTIVE`] and,
-/// when the access log is on, [`ACCESS_LOG_DIRECTIVE`] applied on top.
+/// configured level, with [`QUIET_TARGETS`], [`FIPS_STATUS_DIRECTIVE`],
+/// [`CONFIG_WARNING_DIRECTIVE`] and, when the access log is on,
+/// [`ACCESS_LOG_DIRECTIVE`] applied on top.
 fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
     let level = if is_unknown_level(&cfg.log_level) {
         ObservabilityConfig::default().log_level
@@ -156,7 +163,10 @@ fn build_filter(cfg: &ObservabilityConfig) -> Result<EnvFilter, ObsError> {
 
 fn apply_fixed_directives(mut filter: EnvFilter, cfg: &ObservabilityConfig) -> EnvFilter {
     let access_log = cfg.access_log.then_some(ACCESS_LOG_DIRECTIVE);
-    let fixed = QUIET_TARGETS.iter().copied().chain([FIPS_STATUS_DIRECTIVE]);
+    let fixed = QUIET_TARGETS
+        .iter()
+        .copied()
+        .chain([FIPS_STATUS_DIRECTIVE, CONFIG_WARNING_DIRECTIVE]);
     for directive in fixed.chain(access_log) {
         filter = filter.add_directive(directive.parse().expect("the fixed directives are valid"));
     }
@@ -173,6 +183,24 @@ fn no_upgrade_request<S: tracing::Subscriber>() -> impl tracing_subscriber::Laye
     })
 }
 
+fn build_fmt_layer<S, W>(
+    format: LogFormat,
+    is_tty: bool,
+    writer: W,
+) -> Box<dyn tracing_subscriber::Layer<S> + Send + Sync>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    match format {
+        LogFormat::Text if is_tty => fmt::layer().with_ansi(true).with_writer(writer).boxed(),
+        LogFormat::Text => log_format::plain_layer(writer).boxed(),
+        // Keep event fields under `fields` (no `flatten_event`) so fields such
+        // as `level` or `target` on an event never collide with the envelope.
+        LogFormat::Json => fmt::layer().json().with_writer(writer).boxed(),
+    }
+}
+
 /// Install a process-wide tracing subscriber.
 pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
     let filter = build_filter(cfg)?;
@@ -181,19 +209,24 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
     // consumer that stops reading costs log lines instead of request
     // latency — see `log_writer`.
     //
-    // Colorize only for a human at a terminal. When stderr is a pipe or a
-    // file — every real deployment, where logs go to a container runtime and
-    // on to a log store — the escapes land BETWEEN a field's name and its
-    // value, so `grep 'aliyun_request_id=<id>'` matches nothing and the
-    // structured fields are only searchable by bare value
+    // In text mode, colorize only for a human at a terminal. When the target
+    // stream is a pipe or a file — every real deployment, where logs go to a
+    // container runtime and on to a log store — the escapes land BETWEEN a
+    // field's name and its value, so `grep 'aliyun_request_id=<id>'` matches
+    // nothing and the structured fields are only searchable by bare value
     // (AISIX-Cloud#1060). tracing-subscriber's `ansi` default feature is on
     // and it does not probe the writer itself.
-    let (queue, writer) = log_writer::LogWriter::start(std::io::stderr(), log_writer::CAPACITY);
-    let fmt_layer = if std::io::stderr().is_terminal() {
-        fmt::layer().with_ansi(true).with_writer(queue).boxed()
-    } else {
-        log_format::plain_layer(queue).boxed()
+    let (is_tty, (queue, writer)) = match cfg.log_output {
+        LogOutput::Stderr => (
+            std::io::stderr().is_terminal(),
+            log_writer::LogWriter::start(std::io::stderr(), log_writer::CAPACITY),
+        ),
+        LogOutput::Stdout => (
+            std::io::stdout().is_terminal(),
+            log_writer::LogWriter::start(std::io::stdout(), log_writer::CAPACITY),
+        ),
     };
+    let fmt_layer = build_fmt_layer(cfg.log_format, is_tty, queue);
 
     if tracing_subscriber::registry()
         .with(filter)
@@ -213,6 +246,8 @@ pub fn init_tracing(cfg: &ObservabilityConfig) -> Result<(), ObsError> {
     tracing::info!(
         service = %cfg.service_name,
         level = %cfg.log_level,
+        format = %cfg.log_format,
+        output = %cfg.log_output,
         "tracing initialised",
     );
     if is_unknown_level(&cfg.log_level) {
@@ -348,7 +383,8 @@ mod tests {
         assert!(named_off.contains("the access-log line"), "{named_off}");
     }
 
-    /// The FIPS status line is written at any level, and raises nothing else.
+    /// The FIPS status line and ignored-key config warnings are written at
+    /// any level, and raise nothing else.
     #[test]
     fn the_fips_status_line_is_written_whatever_the_level() {
         for base in ["warn", "error", "off"] {
@@ -361,10 +397,16 @@ mod tests {
                 .with(fmt::layer().with_ansi(false).with_writer(writer.clone()));
             tracing::subscriber::with_default(subscriber, || {
                 tracing::info!(target: FIPS_STATUS_TARGET, "FIPS 140-3 mode is on");
+                tracing::warn!(target: CONFIG_WARNING_TARGET, "unknown key ignored");
+                tracing::warn!(target: "aisix", "another warning line");
                 tracing::info!(target: "aisix", "another startup line");
             });
             let logged = String::from_utf8_lossy(&writer.buf.lock().unwrap()).into_owned();
             assert!(logged.contains("FIPS 140-3 mode is on"), "{base}: {logged}");
+            assert!(logged.contains("unknown key ignored"), "{base}: {logged}");
+            if base != "warn" {
+                assert!(!logged.contains("another warning line"), "{base}: {logged}");
+            }
             assert!(!logged.contains("another startup line"), "{base}: {logged}");
         }
     }
@@ -399,6 +441,137 @@ mod tests {
             &cfg,
         );
         assert_eq!(build_filter(&cfg).unwrap().to_string(), filter.to_string());
+    }
+
+    #[test]
+    fn json_format_emits_structured_lines_without_ansi_or_key_collision() {
+        let writer = VecWriter::default();
+        let subscriber = tracing_subscriber::registry().with(build_fmt_layer(
+            LogFormat::Json,
+            true,
+            writer.clone(),
+        ));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                service = "aisix",
+                level = "warn",
+                format = "json",
+                output = "stdout",
+                "tracing initialised"
+            );
+            let span =
+                tracing::error_span!("request", request_id = "req-1", peer = "127.0.0.1:12345");
+            let _entered = span.enter();
+            AccessLog {
+                method: "POST",
+                path: "/v1/chat/completions",
+                status: 200,
+                latency: Duration::from_millis(12),
+                duration: Duration::from_millis(15),
+                provider: Some("openai"),
+                model: Some("gpt-4o-mini"),
+                upstream_model: Some("gpt-4o-mini"),
+                provider_key_id: Some("pk-1"),
+                api_key_id: Some("ak-1"),
+                prompt_tokens: Some(3),
+                completion_tokens: Some(1),
+                total_tokens: Some(4),
+                request_id: "req-1",
+                provider_request_id: None,
+                served_by_model: None,
+                routing_attempt_count: Some(1),
+                routing_fallback_count: Some(0),
+                error_kind: None,
+                error: None,
+                mcp: None,
+                cache: None,
+                request_body_bytes: Some(42),
+                response_body_bytes: Some(128),
+            }
+            .emit();
+        });
+        let raw = String::from_utf8(writer.buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            !raw.contains("\x1b["),
+            "JSON output must not contain ANSI: {raw}"
+        );
+        let lines: Vec<serde_json::Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("each line must be valid JSON"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{raw}");
+
+        let boot = &lines[0];
+        assert_eq!(boot["level"], "INFO");
+        assert!(boot["timestamp"].is_string());
+        assert!(boot["target"].is_string());
+        assert_eq!(boot["fields"]["message"], "tracing initialised");
+        assert_eq!(boot["fields"]["level"], "warn");
+        assert_eq!(boot["fields"]["format"], "json");
+        assert_eq!(boot["fields"]["output"], "stdout");
+
+        let access = &lines[1];
+        assert_eq!(access["level"], "INFO");
+        assert_eq!(access["target"], access_log::TARGET);
+        assert_eq!(access["fields"]["message"], "proxy request completed");
+        assert_eq!(access["fields"]["status_code"], 200);
+        assert_eq!(access["fields"]["request_id"], "req-1");
+        assert_eq!(access["span"]["request_id"], "req-1");
+        assert_eq!(access["span"]["peer"], "127.0.0.1:12345");
+    }
+
+    #[test]
+    fn json_format_through_log_writer_keeps_escaped_content_on_one_line() {
+        let sink = VecWriter::default();
+        let (queue, writer) = log_writer::LogWriter::start(sink.clone(), 16);
+        let subscriber =
+            tracing_subscriber::registry().with(build_fmt_layer(LogFormat::Json, false, queue));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(error = "line1\nline2\r\"quoted\"", "upstream failed");
+        });
+        assert!(writer.shutdown(Duration::from_secs(5)));
+
+        let raw = String::from_utf8(sink.buf.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1, "expected single NDJSON line, got: {raw:?}");
+        let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed["fields"]["message"], "upstream failed");
+        assert_eq!(parsed["fields"]["error"], "line1\nline2\r\"quoted\"");
+    }
+
+    #[test]
+    fn text_format_uses_ansi_only_on_a_terminal() {
+        let plain = VecWriter::default();
+        let plain_sub = tracing_subscriber::registry().with(build_fmt_layer(
+            LogFormat::Text,
+            false,
+            plain.clone(),
+        ));
+        tracing::subscriber::with_default(plain_sub, || {
+            tracing::warn!(k = "v", "plain line");
+        });
+        let plain_out = String::from_utf8(plain.buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            !plain_out.contains("\x1b["),
+            "non-TTY must not emit ANSI: {plain_out:?}"
+        );
+        assert!(plain_out.contains("plain line"), "{plain_out}");
+
+        let tty = VecWriter::default();
+        let tty_sub = tracing_subscriber::registry().with(build_fmt_layer(
+            LogFormat::Text,
+            true,
+            tty.clone(),
+        ));
+        tracing::subscriber::with_default(tty_sub, || {
+            tracing::warn!(k = "v", "tty line");
+        });
+        let tty_out = String::from_utf8(tty.buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            tty_out.contains("\x1b["),
+            "TTY text output should emit ANSI: {tty_out:?}"
+        );
+        assert!(tty_out.contains("tty line"), "{tty_out}");
     }
 
     #[test]

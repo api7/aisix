@@ -1333,6 +1333,46 @@ pub struct ProxyListener {
     pub tls: Option<TlsConfig>,
 }
 
+/// Encoding of process and access log lines (`observability.log_format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// Human-readable text (ANSI-colored only on a terminal).
+    #[default]
+    Text,
+    /// Structured single-line JSON (NDJSON).
+    Json,
+}
+
+impl std::fmt::Display for LogFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Text => "text",
+            Self::Json => "json",
+        })
+    }
+}
+
+/// Output stream for process and access log lines (`observability.log_output`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum LogOutput {
+    #[default]
+    Stderr,
+    Stdout,
+}
+
+impl std::fmt::Display for LogOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stderr => "stderr",
+            Self::Stdout => "stdout",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default)]
@@ -1341,6 +1381,12 @@ pub struct ObservabilityConfig {
     pub service_name: String,
     #[serde(default = "ObservabilityConfig::default_log_level")]
     pub log_level: String,
+    /// Encoding of process and access log lines (`text` or `json`).
+    #[serde(default)]
+    pub log_format: LogFormat,
+    /// Output stream for process and access log lines (`stderr` or `stdout`).
+    #[serde(default)]
+    pub log_output: LogOutput,
     /// Write one access-log line per request. On, the line is written
     /// whatever the log level; off, it is never written. Every other log
     /// line is unaffected.
@@ -1427,6 +1473,8 @@ impl Default for ObservabilityConfig {
         Self {
             service_name: Self::default_service_name(),
             log_level: Self::default_log_level(),
+            log_format: LogFormat::default(),
+            log_output: LogOutput::default(),
             access_log: Self::default_access_log(),
             metrics: MetricsConfig::default(),
             debug: DebugListenerConfig::default(),
@@ -5916,6 +5964,8 @@ admin:
         );
         let cfg = Config::load_from_path(Some(f.path())).unwrap();
         assert_eq!(cfg.observability.log_level, "warn");
+        assert_eq!(cfg.observability.log_format, LogFormat::Text);
+        assert_eq!(cfg.observability.log_output, LogOutput::Stderr);
         assert_eq!(cfg.observability.service_name, "aisix");
         assert!(cfg.observability.access_log);
         assert_eq!(cfg.managed.mtls_dir, "/var/lib/aisix/mtls");
@@ -6593,6 +6643,121 @@ admin:
             .to_string();
         assert!(
             err.contains("proxy.max_connections_per_worker"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn observability_log_format_and_output_parse_from_yaml() {
+        for (format_yaml, expected_format) in [("text", LogFormat::Text), ("json", LogFormat::Json)]
+        {
+            for (output_yaml, expected_output) in
+                [("stderr", LogOutput::Stderr), ("stdout", LogOutput::Stdout)]
+            {
+                let f = write_yaml(&format!(
+                    r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  admin_keys: ["k1"]
+observability:
+  log_format: "{format_yaml}"
+  log_output: "{output_yaml}"
+"#
+                ));
+                let cfg = Config::load_from_path(Some(f.path())).unwrap();
+                assert_eq!(cfg.observability.log_format, expected_format);
+                assert_eq!(cfg.observability.log_output, expected_output);
+                assert_eq!(cfg.observability.log_format.to_string(), format_yaml);
+                assert_eq!(cfg.observability.log_output.to_string(), output_yaml);
+            }
+        }
+    }
+
+    #[test]
+    fn observability_log_format_and_output_env_overrides() {
+        if !in_child_with_env(
+            "observability_log_format_and_output_env_overrides",
+            "TEST_ENV_LOG_FORMAT_OUTPUT_CHILD",
+            &[
+                ("AISIX_OBSERVABILITY__LOG_FORMAT", "json"),
+                ("AISIX_OBSERVABILITY__LOG_OUTPUT", "stdout"),
+            ],
+        ) {
+            return;
+        }
+
+        let f = write_yaml(ENV_TEST_CONFIG);
+        let cfg = Config::load_from_path(Some(f.path())).unwrap();
+        assert_eq!(cfg.observability.log_format, LogFormat::Json);
+        assert_eq!(cfg.observability.log_output, LogOutput::Stdout);
+    }
+
+    #[test]
+    fn observability_log_format_and_output_reject_invalid_yaml_values() {
+        for (key, value) in [("log_format", "xml"), ("log_output", "file")] {
+            let f = write_yaml(&format!(
+                r#"
+etcd:
+  endpoints: ["http://127.0.0.1:2379"]
+proxy:
+  addr: "0.0.0.0:3000"
+admin:
+  admin_keys: ["k1"]
+observability:
+  {key}: "{value}"
+"#
+            ));
+            let err = Config::load_from_path(Some(f.path()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("observability.{key}")),
+                "unexpected error for {key}={value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn observability_log_format_and_output_reject_invalid_env_values() {
+        if !in_child_with_env(
+            "observability_log_format_and_output_reject_invalid_env_values",
+            "TEST_ENV_INVALID_LOG_FORMAT_CHILD",
+            &[("AISIX_OBSERVABILITY__LOG_FORMAT", "xml")],
+        ) {
+            return;
+        }
+
+        let f = write_yaml(ENV_TEST_CONFIG);
+        let err = Config::load_from_path(Some(f.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("observability.log_format")
+                && err.contains("AISIX_OBSERVABILITY__LOG_FORMAT"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn observability_log_output_rejects_invalid_env_value() {
+        if !in_child_with_env(
+            "observability_log_output_rejects_invalid_env_value",
+            "TEST_ENV_INVALID_LOG_OUTPUT_CHILD",
+            &[("AISIX_OBSERVABILITY__LOG_OUTPUT", "file")],
+        ) {
+            return;
+        }
+
+        let f = write_yaml(ENV_TEST_CONFIG);
+        let err = Config::load_from_path(Some(f.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("observability.log_output")
+                && err.contains("AISIX_OBSERVABILITY__LOG_OUTPUT"),
             "unexpected error: {err}"
         );
     }
