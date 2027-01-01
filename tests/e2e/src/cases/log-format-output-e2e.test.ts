@@ -81,11 +81,14 @@ async function waitForStreamLine(
   }
 }
 
+async function stopAndDrain(app: SpawnedApp): Promise<void> {
+  await app.stop();
+  await app.waitForStreamsClosed();
+}
+
 function parseLines(raw: string): Array<Record<string, any>> {
-  const lines = raw.split("\n");
-  // Drop an unterminated trailing fragment when reading from a live pipe.
-  if (!raw.endsWith("\n")) lines.pop();
-  return lines
+  return raw
+    .split("\n")
     .filter((line) => line.length > 0)
     .map((line) => JSON.parse(line) as Record<string, any>);
 }
@@ -114,6 +117,7 @@ describe("observability.log_format and observability.log_output", () => {
       (line) => line.includes(ACCESS_LINE) && line.includes(`request_id="${id}"`),
       "plain-text access-log line on stderr",
     );
+    await stopAndDrain(app);
     expect(access).toContain("status_code=200");
     expect(access).not.toContain("\x1b[");
     expect(() => JSON.parse(access)).toThrow();
@@ -136,6 +140,7 @@ describe("observability.log_format and observability.log_output", () => {
       (line) => line.includes(ACCESS_LINE) && line.includes(id),
       "JSON access-log line on stderr",
     );
+    await stopAndDrain(app);
 
     expect(app.stderr()).not.toContain("\x1b[");
     const access = parseLines(app.stderr()).find(
@@ -160,9 +165,11 @@ describe("observability.log_format and observability.log_output", () => {
       (line) => line.includes(ACCESS_LINE) && line.includes(`request_id="${id}"`),
       "plain-text access-log line on stdout",
     );
+    await stopAndDrain(app);
     expect(access).toContain("status_code=200");
     expect(access).not.toContain("\x1b[");
     expect(() => JSON.parse(access)).toThrow();
+    expect(app.stdout()).not.toContain("\x1b[");
     expect(app.stderr()).toBe("");
   });
 
@@ -180,6 +187,8 @@ describe("observability.log_format and observability.log_output", () => {
       (line) => line.includes("AISIX_ADMIN__TSL"),
       "JSON ignored-key warning on stdout",
     );
+    await stopAndDrain(app);
+    expect(app.stdout()).not.toContain("\x1b[");
     const warning = parseLines(app.stdout()).find((entry) =>
       String(entry.fields?.message ?? "").includes("AISIX_ADMIN__TSL"),
     );
@@ -204,6 +213,7 @@ describe("observability.log_format and observability.log_output", () => {
       (line) => line.includes(ACCESS_LINE) && line.includes(id),
       "JSON access-log line on stdout",
     );
+    await stopAndDrain(app);
 
     const rawStdout = app.stdout();
     expect(rawStdout).not.toContain("\x1b[");
@@ -245,7 +255,9 @@ describe("observability.log_format and observability.log_output", () => {
       (line) => line.includes(ACCESS_LINE) && line.includes(id),
       "env-overridden JSON access-log line on stdout",
     );
+    await stopAndDrain(app);
 
+    expect(app.stdout()).not.toContain("\x1b[");
     const parsed = parseLines(app.stdout());
     const access = parsed.find(
       (entry) => entry.fields?.message === ACCESS_LINE && entry.fields?.request_id === id,

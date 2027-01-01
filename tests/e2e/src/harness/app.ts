@@ -302,6 +302,11 @@ export interface SpawnedApp {
    * shutdown initiated via `signal()` actually terminates the process.
    */
   waitForExit(timeoutMs?: number): Promise<void>;
+  /**
+   * Resolves once the process has exited and both stdout and stderr pipes
+   * have closed (so buffered pipe output is completely drained).
+   */
+  waitForStreamsClosed(timeoutMs?: number): Promise<void>;
   /** Exit code once the process has exited; `null` before, or on a signal. */
   exitCode(): number | null;
   exit(): Promise<void>;
@@ -579,7 +584,13 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
     stdio: ["ignore", "pipe", "pipe"],
     env: childEnv,
   });
-  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  let isClosed = false;
+  const closed = new Promise<void>((resolve) =>
+    child.once("close", () => {
+      isClosed = true;
+      resolve();
+    }),
+  );
 
   let outputBuf = "";
   let stdoutBuf = "";
@@ -736,6 +747,21 @@ async function spawnAppOnce(overrides: AppOverrides = {}): Promise<SpawnedApp> {
         }, timeoutMs);
         child.once("exit", onExit);
       });
+    },
+    waitForStreamsClosed(timeoutMs = 10_000) {
+      if (isClosed) return Promise.resolve();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        closed.then(() => {
+          if (timer !== undefined) clearTimeout(timer);
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`aisix stdio pipes did not close within ${timeoutMs}ms`)),
+            timeoutMs,
+          );
+        }),
+      ]);
     },
     async exit() {
       try {
