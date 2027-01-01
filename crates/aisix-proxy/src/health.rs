@@ -270,8 +270,8 @@ pub fn livez_response(verbose: bool) -> Response {
 /// the proxy listeners are open, or when `/livez` fails, so
 /// Kubernetes keeps the instance out of the Service endpoints until it can
 /// actually serve. `config_block` is the result of
-/// [`config_readiness_block`]; pass `None` when no freshness signal is
-/// wired (readiness then gates on shutdown only).
+/// [`config_readiness_block`]; pass `None` when config does not block
+/// readiness (readiness then gates on shutdown only).
 pub fn readyz_response(
     livez: &LivezState,
     config_block: Option<&'static str>,
